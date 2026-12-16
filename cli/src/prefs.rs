@@ -24,6 +24,12 @@ pub struct ModelPrefs {
 fn state_file_path() -> Option<PathBuf> {
     // The config path helper owns the `$SAKANA_HOME` resolution.
     let config = sakanacode_core::project_config::global_config_path()?;
+    if sakanacode_core::providers::active().is_chatgpt() {
+        return Some(config.parent()?.join(format!(
+            "state-{}.json",
+            sakanacode_core::providers::active().id
+        )));
+    }
     Some(config.parent()?.join(STATE_FILE_NAME))
 }
 

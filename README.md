@@ -58,6 +58,26 @@ repository root. For more details see the [CLI guide](cli/README.md#build).
 
 ## Configuration
 
+### ChatGPT Plus or Pro
+
+Use [Sign in with ChatGPT](https://developers.openai.com/siwc) to charge eligible
+requests to your plan without an OpenAI API key. Complete the browser prompt
+on the machine running the CLI.
+
+```sh
+sakana login chatgpt
+export SAKANA_PROVIDER=chatgpt
+sakana doctor
+sakana
+```
+
+ChatGPT mode ignores gateway URLs and API keys. Clear any gateway-specific
+`SAKANA_MODEL` to use the first available model. Run `unset SAKANA_PROVIDER`
+to switch back. See [authentication](cli/README.md#auth--environment) for
+account selection and usage limits.
+
+### Responses API gateway
+
 This example uses the bundled provider configuration and a local gateway
 serving the OpenAI Responses API on port 8000. Replace `your-model-id` with
 a model ID supported by your gateway. Supply `SAKANA_API_KEY` through the environment
@@ -73,7 +93,7 @@ sakana doctor
 If you use `$SAKANA_HOME/providers.json` (default `~/.sakana/providers.json`), the CLI selects the first provider
 and uses its `env_keys`.
 
-The CLI reads model credentials only from environment variables. Saved
+For API key providers, the CLI reads keys from environment variables. Saved
 desktop keys are ignored. Without a custom endpoint, set `SAKANA_API_KEY`
 for the default Sakana API. The same settings apply to `sakana exec` and
 `sakana resume`. See [provider configuration](cli/README.md#auth--environment).

@@ -6,6 +6,7 @@
 //!   exec [PROMPT] / -p → one headless turn; prompt from stdin when piped.
 //!   module list|check  → inspect middleware / validate Wasm (middleware + engine).
 //!   module new|build   → scaffold / build Wasm plugins.
+//!   login chatgpt      → authorize ChatGPT plan usage in the browser.
 //!   doctor             → report the effective config + auth state.
 //!   update / install   → self-update a release build / adopt one as the
 //!                        self-updating install.
@@ -41,7 +42,7 @@ use anyhow::Result;
 use sakanacode_core::client::DEFAULT_MODEL;
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
 use sakanacode_core::session::store::SessionStore;
-use sakanacode_core::{model_catalog, providers};
+use sakanacode_core::{chatgpt, model_catalog, providers};
 
 use cli::{Cli, Command, ModuleCmd};
 
@@ -74,7 +75,23 @@ async fn run(args: Cli) -> Result<()> {
             .and_then(|path| load_runtime_section::<ClientConfig>(&path, "client").ok()?)
             .and_then(|config| config.web_search)
             .unwrap_or(true);
-    let saved = prefs::load();
+    let mut saved = prefs::load();
+    let mut listed = model_catalog::model_ids();
+    let chatgpt = providers::active().is_chatgpt();
+    if chatgpt
+        && matches!(
+            &args.command,
+            None | Some(Command::Exec { .. } | Command::Resume { .. })
+        )
+    {
+        // Both exec and the TUI need an account-specific default before the first turn.
+        listed = model_catalog::refresh("").await?;
+        anyhow::ensure!(
+            !listed.is_empty(),
+            "no models available for this ChatGPT account"
+        );
+        saved.model = saved.model.filter(|m| listed.contains(m));
+    }
     let (model, effort, model_named) = resolve_model(
         [
             args.model.clone(),
@@ -86,7 +103,7 @@ async fn run(args: Cli) -> Result<()> {
             std::env::var("SAKANA_REASONING_EFFORT").ok(),
             saved.reasoning_effort.filter(|e| !e.trim().is_empty()),
         ],
-        &model_catalog::model_ids(),
+        &listed,
     );
     let client = spawn::ClientSettings {
         model,
@@ -158,6 +175,20 @@ async fn run(args: Cli) -> Result<()> {
                 check,
             } => module::build_plugins(&cwd, &manifests, all, check),
         },
+        Some(Command::Login { .. }) => {
+            let login = chatgpt::BrowserLogin::start().await?;
+            eprintln!(
+                "Continue with ChatGPT in your browser. If it doesn't open, visit:\n{}",
+                login.manual_url()
+            );
+            login.open_browser();
+            login.finish().await?;
+            eprintln!(
+                "Signed in to ChatGPT ({}). Run `export SAKANA_PROVIDER=chatgpt` to use your plan.",
+                chatgpt::account()?
+            );
+            Ok(())
+        }
         Some(Command::Doctor) => {
             if let Some(path) = global_config_path() {
                 load_runtime_section::<ClientConfig>(&path, "client").map_err(|error| {

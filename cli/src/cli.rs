@@ -9,6 +9,7 @@
 //!   - `exec [PROMPT]` / `-p`        → one headless turn; stdin when piped.
 //!   - `module list|check`           → inspect / validate wasm middlewares.
 //!   - `module new|build`            → scaffold / build wasm plugins.
+//!   - `login chatgpt`               → authorize ChatGPT plan usage.
 //!   - `doctor`                      → report effective config + auth state.
 //!   - `update`                      → install the latest release now.
 //!   - `install`                     → adopt this release binary as the
@@ -36,7 +37,7 @@ use clap::{Parser, Subcommand, ValueEnum};
     version = crate::update::VERSION,
     about = "Sakana Code — a coding agent in your terminal.",
     disable_help_subcommand = true,
-    after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana doctor                check provider config and sandbox\n  sakana update                install the latest release\n\nPROVIDER:\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
+    after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana doctor                check provider config and sandbox\n  sakana update                install the latest release\n\nPROVIDER:\n  SAKANA_PROVIDER  Set to chatgpt after running sakana login chatgpt\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
 )]
 pub struct Cli {
     /// Override the model for this run (over SAKANA_MODEL).
@@ -149,7 +150,13 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ModuleCmd,
     },
-    /// Check the model endpoint, API key configuration, and workspace.
+    /// Continue with ChatGPT in the system browser.
+    Login {
+        /// Account provider to authorize.
+        #[arg(default_value = "chatgpt", value_parser = ["chatgpt"])]
+        provider: String,
+    },
+    /// Check the model endpoint, authentication, and workspace.
     Doctor,
     /// Install the latest release now. Release builds also update in the
     /// background while the terminal UI runs (`SAKANA_DISABLE_AUTOUPDATE=1`
@@ -467,13 +474,13 @@ mod tests {
     }
 
     #[test]
-    fn provider_configuration_is_external() {
-        for command in ["login", "logout"] {
-            assert_eq!(
-                try_parse(&[command]).unwrap_err().kind(),
-                clap::error::ErrorKind::InvalidSubcommand
-            );
-        }
+    fn only_chatgpt_has_a_login_command() {
+        assert!(matches!(
+            parse(&["login", "chatgpt"]).command,
+            Some(Command::Login { .. })
+        ));
+        assert!(try_parse(&["login", "sakana"]).is_err());
+        assert!(try_parse(&["logout"]).is_err());
         assert!(matches!(parse(&["doctor"]).command, Some(Command::Doctor)));
     }
 

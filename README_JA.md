@@ -50,6 +50,21 @@ Cargo の既定のインストール先は `~/.cargo/bin` です。複数の `sa
 
 ## 設定
 
+### ChatGPT Plus または Pro
+
+公式の [Sign in with ChatGPT](https://developers.openai.com/siwc) を使うと、OpenAI API キーなしでプランの利用枠を使えます。CLI を実行している端末のブラウザーで認証してください。
+
+```sh
+sakana login chatgpt
+export SAKANA_PROVIDER=chatgpt
+sakana doctor
+sakana
+```
+
+ChatGPT モードではゲートウェイの URL と API キーは使いません。ゲートウェイ用の `SAKANA_MODEL` を解除すると、アカウントで利用可能な最初のモデルが選択されます。`unset SAKANA_PROVIDER` で元の設定に戻せます。
+
+### Responses API ゲートウェイ
+
 以下は、組み込みのプロバイダー設定を使い、ローカルのポート 8000 で動作する OpenAI Responses API 互換のゲートウェイに接続する例です。`your-model-id` はゲートウェイがサポートするモデル ID に置き換えてください。Bearer トークンが必要な場合は、環境変数 `SAKANA_API_KEY` も設定してください。
 
 ```sh
@@ -60,7 +75,7 @@ sakana doctor
 
 `sakana doctor` はローカルの設定を確認するだけで、モデルにリクエストを送りません。`$SAKANA_HOME/providers.json`（既定では `~/.sakana/providers.json`）を使う場合、CLI は先頭のプロバイダーを選び、その `env_keys` に従って環境変数を読み取ります。
 
-CLI はモデルの認証情報を環境変数からのみ取得します。デスクトップアプリに保存したキーは使用しません。既定の Sakana API を使う場合は `SAKANA_API_KEY` を設定してください。`sakana exec` と `sakana resume` にも同じ設定が適用されます。詳しくは[プロバイダーの設定](cli/README.md#auth--environment)をご覧ください。
+API キーを使う場合、CLI は環境変数からキーを取得します。デスクトップアプリに保存したキーは使用しません。既定の Sakana API を使う場合は `SAKANA_API_KEY` を設定してください。`sakana exec` と `sakana resume` にも同じ設定が適用されます。詳しくは[プロバイダーの設定](cli/README.md#auth--environment)をご覧ください。
 
 ## 使い方
 

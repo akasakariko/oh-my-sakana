@@ -65,6 +65,11 @@ fn middleware_notes(cwd: &std::path::Path) -> Vec<String> {
 /// read live, and answers the `/model` picker with the live list.
 pub(crate) fn spawn_model_discovery() -> oneshot::Receiver<Vec<String>> {
     let (models_tx, models_rx) = oneshot::channel();
+    if providers::active().is_chatgpt() {
+        // Already fetched at startup to resolve the account's default model.
+        let _ = models_tx.send(sakanacode_core::model_catalog::model_ids());
+        return models_rx;
+    }
     let api_key = api_key();
     tokio::spawn(async move {
         if let Ok(models) = sakanacode_core::model_catalog::refresh(&api_key).await {

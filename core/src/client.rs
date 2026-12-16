@@ -225,6 +225,14 @@ impl LlmClient {
     /// to the system key saved by a frontend. The CLI uses `new_http` instead.
     pub fn from_env() -> Result<Self, anyhow::Error> {
         let provider = crate::providers::active();
+        if provider.is_chatgpt() {
+            crate::chatgpt::check()?;
+            let model = std::env::var("SAKANA_MODEL")
+                .ok()
+                .or_else(|| crate::model_catalog::model_ids().into_iter().next())
+                .context("set SAKANA_MODEL to a ChatGPT model slug")?;
+            return Ok(Self::Http(HttpClient::chatgpt(&model)));
+        }
         let base_url = provider.resolved_base_url();
         let api_key = provider
             .api_key_from_env()

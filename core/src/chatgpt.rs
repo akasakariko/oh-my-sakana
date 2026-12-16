@@ -1,0 +1,296 @@
+//! Sign in with ChatGPT for open-source clients. Only the fixed OpenAI endpoints
+//! below may receive credentials. The CLI never handles a bearer token.
+
+mod login;
+mod models;
+
+pub use models::display_name;
+pub(crate) use models::list_models;
+
+use std::fs::File;
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context, Result};
+use reqwest::{Client, Response};
+use serde::{Deserialize, Serialize};
+
+use crate::credentials;
+
+pub use login::BrowserLogin;
+
+pub(crate) const RESOURCE: &str = "https://api.openai.com/v1";
+const TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
+const LOGIN_REQUIRED: &str = "sign in with `sakana login chatgpt`";
+const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
+const REFRESH_LIFETIME: i64 = 30 * 24 * 60 * 60;
+
+/// Local label for the selected ChatGPT account or workspace.
+pub fn account() -> Result<String> {
+    let label = std::env::var("SAKANA_CHATGPT_ACCOUNT").unwrap_or_else(|_| "default".into());
+    ensure!(
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "SAKANA_CHATGPT_ACCOUNT must contain only letters, digits, '-' or '_'"
+    );
+    Ok(label)
+}
+
+fn http() -> Result<Client> {
+    Ok(Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?)
+}
+
+// Re-read under an OS lock. A refresh token can only be used once, including
+// when discovery, inference, and another CLI process race to renew it.
+async fn lock() -> Result<File> {
+    tokio::task::spawn_blocking(|| {
+        let dir = crate::project_config::global_config_dir().context("no Sakana home directory")?;
+        std::fs::create_dir_all(&dir)?;
+        let file = File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join("chatgpt.lock"))?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await?
+}
+
+#[derive(Deserialize, Serialize)]
+struct Registration {
+    client_id: String,
+    subject: String,
+    tokens: Option<Tokens>,
+}
+
+impl Registration {
+    fn load(label: &str) -> Result<Option<Self>> {
+        credentials::get("system", &format!("chatgpt-account-{label}"))
+            .map(|blob| serde_json::from_str(&blob).context("invalid ChatGPT registration"))
+            .transpose()
+    }
+
+    fn save(&self, label: &str) -> Result<()> {
+        credentials::set(
+            "system",
+            &format!("chatgpt-account-{label}"),
+            &serde_json::to_string(self)?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Tokens {
+    access_token: String,
+    refresh_token: String,
+    id_token: Option<String>,
+    expires_at: i64,
+    refresh_expires_at: i64,
+    scope: String,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: String,
+    id_token: Option<String>,
+    token_type: String,
+    expires_in: i64,
+    scope: Option<String>,
+}
+
+impl TokenResponse {
+    fn tokens(self, previous: Option<&Tokens>, now: i64) -> Result<Tokens> {
+        let scope = self
+            .scope
+            .or_else(|| previous.map(|tokens| tokens.scope.clone()))
+            .unwrap_or_default();
+        ensure!(
+            scope.split_ascii_whitespace().any(|s| s == PLAN_SCOPE),
+            "ChatGPT plan usage was not granted. Enable it in ChatGPT and {LOGIN_REQUIRED}"
+        );
+        ensure!(
+            self.token_type.eq_ignore_ascii_case("bearer")
+                && self.expires_in > 0
+                && !self.access_token.is_empty()
+                && !self.refresh_token.is_empty(),
+            "invalid OpenAI token response"
+        );
+        Ok(Tokens {
+            access_token: self.access_token,
+            refresh_token: self.refresh_token,
+            // Only the ID token verified during browser sign-in is a login hint.
+            id_token: previous.map_or(self.id_token, |t| t.id_token.clone()),
+            expires_at: now
+                .checked_add(self.expires_in)
+                .context("invalid token lifetime")?,
+            refresh_expires_at: now + REFRESH_LIFETIME,
+            scope,
+        })
+    }
+}
+
+fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+/// Check the selected registration without refreshing or exposing its tokens.
+pub fn check() -> Result<()> {
+    let tokens = Registration::load(&account()?)?
+        .and_then(|r| r.tokens)
+        .context(LOGIN_REQUIRED)?;
+    ensure!(
+        tokens.refresh_expires_at > now(),
+        "ChatGPT session expired, {LOGIN_REQUIRED}"
+    );
+    Ok(())
+}
+
+async fn rejected(response: Response) -> bool {
+    let error = response
+        .json::<serde_json::Value>()
+        .await
+        .unwrap_or_default();
+    let code = error["error"]
+        .as_str()
+        .or_else(|| error["error"]["code"].as_str());
+    matches!(
+        code,
+        Some(
+            "invalid_grant"
+                | "invalid_refresh_token"
+                | "token_expired"
+                | "refresh_token_expired"
+                | "refresh_token_invalidated"
+                | "refresh_token_reused"
+        )
+    )
+}
+
+pub(crate) async fn authorize(
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::RequestBuilder, crate::client::LlmError> {
+    let token = access_token()
+        .await
+        .map_err(|err| crate::client::LlmError::Other(err.to_string()))?;
+    Ok(request.bearer_auth(token))
+}
+
+async fn access_token() -> Result<String> {
+    let label = account()?;
+    let _lock = lock().await?;
+    let mut registration = Registration::load(&label)?.context(LOGIN_REQUIRED)?;
+    let tokens = registration.tokens.take().context(LOGIN_REQUIRED)?;
+    let now = now();
+    if tokens.expires_at > now + 60 {
+        return Ok(tokens.access_token);
+    }
+    if tokens.refresh_expires_at <= now {
+        registration.save(&label)?;
+        bail!("ChatGPT session expired, {LOGIN_REQUIRED}");
+    }
+    let refreshed = refresh(
+        http()?.post(TOKEN_URL),
+        &registration.client_id,
+        &tokens,
+        now,
+    )
+    .await?;
+    registration.tokens = refreshed;
+    registration.save(&label)?;
+    Ok(registration.tokens.context(LOGIN_REQUIRED)?.access_token)
+}
+
+// None is a confirmed invalidation. A transient error must leave the vault alone.
+async fn refresh(
+    request: reqwest::RequestBuilder,
+    client_id: &str,
+    tokens: &Tokens,
+    now: i64,
+) -> Result<Option<Tokens>> {
+    let response = request
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("refresh_token", &tokens.refresh_token),
+            ("resource", RESOURCE),
+        ])
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        if status.is_client_error() && rejected(response).await {
+            return Ok(None);
+        }
+        bail!("ChatGPT token refresh failed ({status})");
+    }
+    let replacement = response
+        .json::<TokenResponse>()
+        .await?
+        .tokens(Some(tokens), now)?;
+    Ok(Some(replacement))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn refresh_rotates_the_pair_and_distinguishes_revocation_from_outages() {
+        let server = MockServer::start().await;
+        let grant = serde_json::json!({
+            "token_type": "Bearer", "access_token": "new", "refresh_token": "replacement", "expires_in": 3600
+        });
+        let missing_scope: TokenResponse = serde_json::from_value(grant.clone()).unwrap();
+        assert!(missing_scope.tokens(None, 0).is_err());
+        let old = Tokens {
+            access_token: "expired".into(),
+            refresh_token: "previous".into(),
+            id_token: Some("verified".into()),
+            expires_at: 0,
+            refresh_expires_at: 1000,
+            scope: PLAN_SCOPE.into(),
+        };
+        let client = http().unwrap();
+        for status in [200, 400, 503] {
+            let body = if status == 200 {
+                grant.clone()
+            } else {
+                serde_json::json!({"error":"invalid_grant"})
+            };
+            Mock::given(method("POST"))
+                .and(body_string_contains("grant_type=refresh_token"))
+                .and(body_string_contains("client_id=issued"))
+                .and(body_string_contains("refresh_token=previous"))
+                .and(body_string_contains(
+                    "resource=https%3A%2F%2Fapi.openai.com%2Fv1",
+                ))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = refresh(client.post(server.uri()), "issued", &old, 100).await;
+            match status {
+                200 => {
+                    let new = result.unwrap().unwrap();
+                    assert_eq!(new.access_token, "new");
+                    assert_eq!(new.refresh_token, "replacement");
+                    assert_eq!(new.id_token, old.id_token);
+                    assert_eq!(new.expires_at, 3700);
+                    assert_eq!(new.refresh_expires_at, 100 + REFRESH_LIFETIME);
+                    assert_eq!(new.scope, PLAN_SCOPE);
+                }
+                400 => assert!(result.unwrap().is_none()),
+                _ => assert!(result.is_err()),
+            }
+            server.reset().await;
+        }
+    }
+}

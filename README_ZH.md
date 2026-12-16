@@ -49,6 +49,21 @@ Cargo 默认将可执行文件安装到 `~/.cargo/bin`。如果电脑上装有�
 
 ## 配置
 
+### ChatGPT Plus 或 Pro
+
+通过官方 [Sign in with ChatGPT](https://developers.openai.com/siwc) 使用订阅额度，无需 OpenAI API Key。在运行 CLI 的机器上完成浏览器授权。
+
+```sh
+sakana login chatgpt
+export SAKANA_PROVIDER=chatgpt
+sakana doctor
+sakana
+```
+
+ChatGPT 模式会忽略网关地址和 API Key。如果之前设置了网关专用的 `SAKANA_MODEL`，请先取消该变量以使用账号可用的首个模型。运行 `unset SAKANA_PROVIDER` 即可切回原来的配置。
+
+### Responses API 网关
+
 下面的示例使用内置的服务商配置。假设本地网关在 8000 端口提供兼容 OpenAI Responses API 的服务，请在启动 `sakana` 的终端中设置环境变量，将 `your-model-id` 换成网关支持的模型 ID。如果网关要求 Bearer 令牌，还需设置 `SAKANA_API_KEY`。
 
 ```sh
@@ -59,7 +74,7 @@ sakana doctor
 
 `sakana doctor` 只检查本地配置，不会向模型发送请求。如果使用自定义的 `$SAKANA_HOME/providers.json`（默认路径为 `~/.sakana/providers.json`），CLI 会选择其中的第一个服务商，并按其 `env_keys` 读取环境变量。
 
-CLI 从环境变量读取模型凭据，忽略桌面应用保存的密钥。使用默认的 Sakana API 时，必须设置 `SAKANA_API_KEY`。`sakana exec` 和 `sakana resume` 也使用相同的配置。详见[服务商配置](cli/README.md#auth--environment)。
+使用 API Key 时，CLI 从环境变量读取密钥，忽略桌面应用保存的密钥。使用默认的 Sakana API 时，必须设置 `SAKANA_API_KEY`。`sakana exec` 和 `sakana resume` 也使用相同的配置。详见[服务商配置](cli/README.md#auth--environment)。
 
 ## 使用
 

@@ -23,12 +23,27 @@ use crate::constants::llm_api::HTTP2_RESPONSE_HEADERS_TIMEOUT as RESPONSE_HEADER
 use crate::constants::llm_api::STREAM_IDLE_TIMEOUT;
 use crate::retry::TimeoutOrCancelled;
 
+#[derive(Clone)]
+enum Auth {
+    ApiKey(String),
+    ChatGpt,
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ApiKey(_) => "ApiKey",
+            Self::ChatGpt => "ChatGPT",
+        })
+    }
+}
+
 /// Talks to an OpenAI-compatible `/responses` endpoint.
 #[derive(Clone, Debug)]
 pub struct Client {
     http: reqwest::Client,
     base_url: String,
-    api_key: String,
+    auth: Auth,
     model: String,
     /// `reasoning.effort` for every request; `None` omits the field and leaves
     /// the effort to the provider's default.
@@ -49,8 +64,25 @@ impl Client {
         api_key: A,
         model: M,
     ) -> Self {
+        Self::build(base_url.into(), Auth::ApiKey(api_key.into()), model.into())
+    }
+
+    /// Use the selected ChatGPT account with OpenAI's public Responses API.
+    pub fn chatgpt(model: &str) -> Self {
+        Self::build(
+            crate::chatgpt::RESOURCE.to_owned(),
+            Auth::ChatGpt,
+            model.to_owned(),
+        )
+    }
+
+    fn build(base_url: String, auth: Auth, model: String) -> Self {
+        let mut builder = reqwest::Client::builder();
+        if matches!(auth, Auth::ChatGpt) {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
         Self {
-            http: reqwest::Client::builder()
+            http: builder
                 .connect_timeout(CONNECT_TIMEOUT)
                 .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
                 .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
@@ -58,9 +90,9 @@ impl Client {
                 .http2_keep_alive_while_idle(true)
                 .build()
                 .expect("default reqwest client must build"),
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            api_key: api_key.into(),
-            model: model.into(),
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            auth,
+            model,
             reasoning_effort: None,
             enable_web_search: true,
             metadata: BTreeMap::new(),
@@ -157,6 +189,22 @@ impl Client {
         }
 
         let mut tools: Vec<Value> = tools.iter().map(ToolSpec::to_json_value).collect();
+        if matches!(self.auth, Auth::ChatGpt) {
+            body["store"] = false.into();
+            for item in body["input"].as_array_mut().unwrap() {
+                if item["role"] == "system" {
+                    item["role"] = "developer".into();
+                }
+            }
+            if !tools.is_empty() {
+                tools = vec![serde_json::json!({
+                    "type": "namespace", "name": "sakana", "description": "Oh My Sakana tools",
+                    "tools": tools,
+                })];
+            }
+        } else if !self.metadata.is_empty() {
+            body["metadata"] = serde_json::json!(self.metadata);
+        }
         if self.enable_web_search {
             tools.push(serde_json::json!({"type": "web_search"}));
         }
@@ -167,9 +215,6 @@ impl Client {
             body["tools"] = serde_json::json!(tools);
         }
 
-        if !self.metadata.is_empty() {
-            body["metadata"] = serde_json::json!(self.metadata);
-        }
         body
     }
 
@@ -194,9 +239,11 @@ impl Client {
                 .post(format!("{}/responses", self.base_url))
                 .header(USER_AGENT, &self.client_name)
                 .json(&body);
-            if !self.api_key.trim().is_empty() {
-                request = request.bearer_auth(&self.api_key);
-            }
+            request = match &self.auth {
+                Auth::ChatGpt => crate::chatgpt::authorize(request).await?,
+                Auth::ApiKey(key) if !key.trim().is_empty() => request.bearer_auth(key),
+                Auth::ApiKey(_) => request,
+            };
             if let Some(session_id) = &self.session_id {
                 request = request.header("x-session-affinity", session_id);
                 request = request.header("x-session-id", session_id);
@@ -319,6 +366,49 @@ mod tests {
     use super::*;
     use crate::client::NullHandler;
     use crate::retry::MaybeRetryable;
+
+    #[test]
+    fn chatgpt_uses_stateless_streaming_and_namespaced_functions_only_on_opt_in() {
+        let mut stream = StreamAccumulator::new(NullHandler);
+        stream.ingest(r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","namespace":"sakana","call_id":"call_1","name":"read_file","arguments":"{}"}}"#);
+        let messages = [
+            Message::system("instructions"),
+            Message::user("hello"),
+            stream.into_message(),
+            Message::tool_result("call_1", "contents"),
+        ];
+        let tools = [ToolSpec::function(
+            "read_file".into(),
+            "Read".into(),
+            serde_json::json!({"type":"object"}),
+        )
+        .unwrap()];
+        let chatgpt = Client::chatgpt("slug").with_metadata([("client", "test")]);
+        assert_eq!(chatgpt.base_url, "https://api.openai.com/v1");
+        let payload = chatgpt.build_request_payload(&messages, &tools);
+        assert_eq!(payload["store"], false);
+        assert_eq!(payload["stream"], true);
+        assert_eq!(payload["input"][0]["role"], "developer");
+        assert_eq!(payload["input"][2]["namespace"], "sakana");
+        assert_eq!(
+            payload["input"][2]["call_id"],
+            payload["input"][3]["call_id"]
+        );
+        assert_eq!(payload["input"][3]["type"], "function_call_output");
+        assert!(payload.get("previous_response_id").is_none());
+        assert!(payload.get("metadata").is_none());
+        assert_eq!(payload["tools"][0]["type"], "namespace");
+        assert_eq!(payload["tools"][0]["tools"][0]["name"], "read_file");
+        assert_eq!(payload["tools"][1]["type"], "web_search");
+
+        let gateway =
+            Client::new(chatgpt.base_url, "key", "slug").with_metadata([("client", "test")]);
+        let ordinary = gateway.build_request_payload(&messages, &tools);
+        assert!(ordinary.get("store").is_none());
+        assert_eq!(ordinary["metadata"]["client"], "test");
+        assert_eq!(ordinary["input"][0]["role"], "system");
+        assert_eq!(ordinary["tools"][0]["type"], "function");
+    }
 
     /// A 96x96 solid #DC1414 (unambiguously red) PNG, base64. Used by the live
     /// vision check below.

@@ -26,7 +26,18 @@ pub async fn run(
         ..
     } = client;
 
-    let api_key = spawn::model_api_key(&base);
+    let chatgpt = providers::active().is_chatgpt();
+    let auth = if chatgpt {
+        sakanacode_core::chatgpt::check().map(|()| "ChatGPT (saved session)")
+    } else {
+        spawn::model_api_key(&base).map(|key| {
+            if key.is_empty() {
+                "unset (no Authorization header)"
+            } else {
+                "found (env)"
+            }
+        })
+    };
     let in_git = cwd.ancestors().any(|p| p.join(".git").exists());
 
     println!("sakana doctor");
@@ -34,15 +45,18 @@ pub async fn run(
     println!("  install    {}", crate::update::describe());
     println!("  cwd        {}", cwd.display());
     println!("  base url   {base}");
-    println!("  model      {model}");
+    if chatgpt {
+        println!("  account    {}", sakanacode_core::chatgpt::account()?);
+    }
+    if chatgpt && !client.model_named && sakanacode_core::model_catalog::model_ids().is_empty() {
+        println!("  model      selected from ChatGPT at startup");
+    } else {
+        println!("  model      {model}");
+    }
     println!("  effort     {}", effort.as_deref().unwrap_or("none"));
     println!("  web search {}", if *web_search { "on" } else { "off" });
-    let key_status = match &api_key {
-        Ok(key) if key.is_empty() => "unset (no Authorization header)",
-        Ok(_) => "found (env)",
-        Err(_) => "missing",
-    };
-    println!("  api key    {key_status}");
+    let label = if chatgpt { "auth   " } else { "api key" };
+    println!("  {label}    {}", auth.as_ref().unwrap_or(&"missing"));
     // The same resolution a run performs, so doctor gates on it too.
     let engine_check = spawn::resolve_engine(engine, cwd);
     match &engine_check {
@@ -88,6 +102,6 @@ pub async fn run(
         None => println!("  log        none — no home folder"),
     }
 
-    api_key?;
+    auth?;
     engine_check.map(drop)
 }
