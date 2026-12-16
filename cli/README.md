@@ -45,6 +45,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/usage` | Show plan usage percentages and when limits reset |
 | `/model [name]` | Switch the model and reasoning effort |
 | `/effort [level]` | Switch the reasoning effort (`high`, `xhigh`) |
+| `/goal [objective]` | [Start or inspect a session goal](../docs/USER_GUIDE.md#session-goals-oms); use `pause`, `resume` or `clear` to manage it |
 | `/compact` | Compact the conversation to free up context |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the prompt in `$VISUAL` or `$EDITOR` |

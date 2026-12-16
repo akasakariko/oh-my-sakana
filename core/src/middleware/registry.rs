@@ -148,6 +148,7 @@ impl MiddlewareRegistry {
         &mut self,
         parameters: &crate::project_config::ComponentParametersConfig,
     ) {
+        let _ = self.register(super::goal::Goals.into());
         for embedded in crate::std_modules::MIDDLEWARE {
             match embedded.manifest().and_then(|manifest| {
                 let mut imp = super::wasm::Impl::embedded(manifest, embedded.wasm())?;

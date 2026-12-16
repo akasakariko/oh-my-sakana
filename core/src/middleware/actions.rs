@@ -8,17 +8,18 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::errors::InvokeError;
-#[cfg(test)]
 use super::types::{
     Message, ModelResponseRewrite, ModelResponseRewriteType, ModelShortCircuit,
-    ModelShortCircuitType, ModelSystemAppend, ModelSystemAppendType, ModelToolInject,
-    ModelToolInjectType, ToolDecisionAction, ToolDecisionActionType, ToolInputRewrite,
-    ToolInputRewriteType, ToolParameters, ToolResultRewrite, ToolResultRewriteType,
-    ToolShortCircuit, ToolShortCircuitType,
+    ModelShortCircuitType, ModelToolInject, ModelToolInjectType, ToolParameters,
 };
 pub use super::types::{MiddlewareAction, MiddlewareDiagnostic, ToolDecision};
-use super::types::{ModelSystemReplace, ModelSystemReplaceType};
 #[cfg(test)]
+use super::types::{
+    ModelSystemAppend, ModelSystemAppendType, ToolDecisionAction, ToolDecisionActionType,
+    ToolInputRewrite, ToolInputRewriteType, ToolResultRewrite, ToolResultRewriteType,
+    ToolShortCircuit, ToolShortCircuitType,
+};
+use super::types::{ModelSystemReplace, ModelSystemReplaceType};
 use super::types::{SessionContinue, SessionContinueType};
 
 impl MiddlewareAction {
@@ -58,8 +59,11 @@ impl MiddlewareAction {
         .into()
     }
 
-    #[cfg(test)]
-    pub fn model_tool_inject<N, D>(name: N, description: D, parameters: ToolParameters) -> Self
+    pub(crate) fn model_tool_inject<N, D>(
+        name: N,
+        description: D,
+        parameters: ToolParameters,
+    ) -> Self
     where
         N: Into<String>,
         D: Into<String>,
@@ -73,8 +77,7 @@ impl MiddlewareAction {
         .into()
     }
 
-    #[cfg(test)]
-    pub fn model_response_rewrite(message: Message) -> Self {
+    pub(crate) fn model_response_rewrite(message: Message) -> Self {
         ModelResponseRewrite {
             message,
             type_: ModelResponseRewriteType::ModelResponseRewrite,
@@ -82,8 +85,7 @@ impl MiddlewareAction {
         .into()
     }
 
-    #[cfg(test)]
-    pub fn model_short_circuit(message: Message) -> Self {
+    pub(crate) fn model_short_circuit(message: Message) -> Self {
         ModelShortCircuit {
             message,
             type_: ModelShortCircuitType::ModelShortCircuit,
@@ -131,8 +133,7 @@ impl MiddlewareAction {
         .into()
     }
 
-    #[cfg(test)]
-    pub fn session_continue<T: Into<String>>(content: T) -> Self {
+    pub(crate) fn session_continue<T: Into<String>>(content: T) -> Self {
         SessionContinue {
             content: content.into(),
             type_: SessionContinueType::SessionContinue,

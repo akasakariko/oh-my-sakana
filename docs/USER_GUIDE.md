@@ -159,6 +159,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
 | `/effort [level]` | Switch reasoning effort (`high`, `xhigh`) |
+| `/goal [objective]` | Set or inspect a persistent session goal; see [Session goals](#session-goals-oms) |
 | `/compact` | Compact conversation history to free up context window space |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the current prompt draft in `$VISUAL` or `$EDITOR` |
@@ -169,6 +170,24 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/login` | Sign in and store an API key |
 | `/logout` | Sign out and remove the stored API key |
 | `/exit` (alias: `/quit`) | Quit Sakana Code |
+
+### Session goals (OMS)
+
+In this fork's interactive CLI, try a goal with a concrete acceptance check:
+
+```text
+/goal Fix the failing parser tests, run the suite and report the results
+/goal
+/goal pause
+/goal resume
+/goal clear
+```
+
+`/goal` (or `/goal status`) shows the objective, status, latest report and run usage. The goal is saved with the session. After reopening with `sakana resume`, inspect it and use `/goal resume` to continue. Clear unfinished work before replacing it. Clearing the goal does not erase chat history.
+
+The `@oms/goal` middleware asks the model to call `update_goal` with evidence. A new progress report starts another turn. Completion, a blocker, an interruption (Esc or Ctrl+C), or missing, invalid or repeated progress stops the loop. The model reports verification; the CLI does not independently judge success. Use `/goal pause` for the next model boundary, or interrupt to stop the current request. Existing tool permissions and host continuation limits still apply.
+
+Each start or explicit resume allows up to 8 goal turns or 32 model calls. For an optional soft token limit, start with e.g. `/goal --tokens 20000 Fix the parser tests`. The limit uses provider-reported input plus output tokens and is checked **between turns**, so one turn can exceed it. Resuming starts a fresh allowance. This command requires a tool-calling model; it is not a background job or a headless `sakana exec` command.
 
 ### CLI Keyboard Shortcuts
 

@@ -17,6 +17,7 @@ mod actions;
 mod apply;
 pub mod audit;
 mod errors;
+mod goal;
 mod registry;
 pub(crate) mod runtime;
 mod types;
@@ -106,6 +107,11 @@ pub trait Middleware: Send + Sync {
     fn handles(&self, point: &str) -> bool;
     fn priority(&self) -> i64;
     fn description(&self) -> &str;
+
+    /// Commands offered by a native module. The host stamps the module id.
+    fn slash_commands(&self, _ui_kind: &str) -> Vec<ExtCmd> {
+        Vec::new()
+    }
 
     /// Source file of the middleware.
     fn source(&self) -> Option<&str> {
@@ -237,9 +243,6 @@ impl MiddlewareImpl {
     }
 
     /// List the slash commands this middleware offers for `context`.
-    ///
-    /// Only Wasm modules can offer commands for now; no hard-coded
-    /// middleware needs one yet.
     async fn slash_commands(
         &self,
         client: &crate::client::LlmClient,
@@ -248,7 +251,7 @@ impl MiddlewareImpl {
     ) -> Vec<ExtCmd> {
         match self {
             Self::Wasm(imp) => imp.slash_commands(client, roots, context).await,
-            Self::Builtin(_) => Vec::new(),
+            Self::Builtin(imp) => imp.slash_commands(&context.ui_kind),
         }
     }
 }
