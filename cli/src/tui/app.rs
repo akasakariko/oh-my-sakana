@@ -7,6 +7,7 @@
 //! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`.
 
 mod chrome;
+mod clipboard;
 mod composer;
 mod events;
 mod keys;

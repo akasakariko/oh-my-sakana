@@ -26,6 +26,11 @@ const PASTE_BLOCK_LINES: usize = 10;
 /// Paste labels in a text as `(start, index into pastes)`, in text order.
 type Labels = Vec<(usize, usize)>;
 
+enum Paste {
+    Text(String),
+    Image(Vec<u8>),
+}
+
 /// One editing operation on the composer. The keys that produce each one are
 /// listed in `Edit::from_key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,10 +76,9 @@ pub struct Composer {
     /// returns to the original column instead of drifting left. Any other key
     /// clears it.
     goal_col: Option<usize>,
-    /// Large pastes as `(label, content)`. The label stands in the text and
-    /// edits as one unit; submitting sends the content. Kept until then even
-    /// when the label is deleted, so undo can bring it back.
-    pastes: Vec<(String, String)>,
+    /// Labels edit as one unit. Keep their contents until submission so
+    /// undo can restore a deleted label without rereading the clipboard.
+    pastes: Vec<(String, Paste)>,
     /// The labels in the text. Position, not wording, is what makes text a
     /// label: the same words typed or pasted by hand are plain text.
     labels: Labels,
@@ -218,9 +222,8 @@ impl Composer {
     pub fn paste(&mut self, text: &str) {
         let lines = text.lines().count();
         let chars = text.chars().count();
-        self.coalescing = false;
         if chars <= PASTE_BLOCK_CHARS && lines <= PASTE_BLOCK_LINES {
-            self.insert(text);
+            self.insert_paste(text);
         } else {
             let size = if lines > 1 {
                 format!("+{lines} lines")
@@ -228,22 +231,65 @@ impl Composer {
                 format!("{chars} chars")
             };
             let label = format!("[Pasted text #{} {size}]", self.pastes.len() + 1);
-            let at = self.cursor;
-            self.insert(&label);
-            self.labels.push((at, self.pastes.len()));
-            self.labels.sort_unstable();
-            self.pastes.push((label, text.to_string()));
+            self.insert_label(label, Paste::Text(text.to_string()));
         }
+    }
+
+    fn insert_paste(&mut self, text: &str) {
+        self.coalescing = false;
+        self.insert(text);
         self.coalescing = false;
     }
 
-    /// The text with every paste label replaced by what was pasted.
+    fn insert_label(&mut self, label: String, paste: Paste) {
+        let at = self.cursor;
+        self.insert_paste(&label);
+        self.labels.push((at, self.pastes.len()));
+        self.labels.sort_unstable();
+        self.pastes.push((label, paste));
+    }
+
+    pub fn paste_image(&mut self, png: Vec<u8>) {
+        let number = self
+            .pastes
+            .iter()
+            .filter(|(_, p)| matches!(p, Paste::Image(_)))
+            .count()
+            + 1;
+        self.insert_label(format!("[Image #{number}]"), Paste::Image(png));
+    }
+
+    /// Only live image labels, in the order the user sees them.
+    pub fn images(&self) -> impl Iterator<Item = &[u8]> {
+        self.labels
+            .iter()
+            .filter_map(|&(_, index)| match &self.pastes[index].1 {
+                Paste::Image(png) => Some(png.as_slice()),
+                Paste::Text(_) => None,
+            })
+    }
+
+    /// Expand text pastes and keep the image references in the prompt.
     pub fn expanded(&self) -> String {
+        self.expand_labels(true)
+    }
+
+    /// Prompt history can only restore text. Do not recall stale image labels.
+    pub fn text_only(&self) -> String {
+        self.expand_labels(false)
+    }
+
+    fn expand_labels(&self, include_images: bool) -> String {
         let mut out = String::new();
         let mut at = 0;
         for (range, &(_, paste)) in self.label_ranges().into_iter().zip(&self.labels) {
             out.push_str(&self.text[at..range.start]);
-            out.push_str(&self.pastes[paste].1);
+            let (label, content) = &self.pastes[paste];
+            out.push_str(match content {
+                Paste::Text(text) => text,
+                Paste::Image(_) if include_images => label,
+                Paste::Image(_) => "",
+            });
             at = range.end;
         }
         out.push_str(&self.text[at..]);

@@ -15,7 +15,9 @@ pub(super) fn run(app: &mut App, args: &str) {
     // Do not follow links: even a dangling symlink occupies the destination.
     match app.cwd.join("AGENTS.md").symlink_metadata() {
         Ok(_) => app.note("AGENTS.md already exists in this workspace. Nothing changed.".into()),
-        Err(e) if e.kind() == ErrorKind::NotFound => app.send_prompt(PROMPT.trim().into(), false),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            app.send_prompt(PROMPT.trim().into(), Default::default())
+        }
         Err(e) => app.note(format!("Could not check AGENTS.md: {e}. Nothing changed.")),
     }
 }

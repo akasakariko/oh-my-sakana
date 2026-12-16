@@ -8,6 +8,7 @@ use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyMod
 use sakanacode_core::session::client::UserInputOptions;
 use sakanacode_core::transcript::new_session_id;
 
+use super::clipboard;
 use super::composer::Edit;
 use super::modal::Panel;
 use super::op::{Operation, TurnState};
@@ -83,20 +84,25 @@ impl App {
             CtEvent::Key(_) => {}
             // The modal and the tool view own the input while open.
             CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
-            CtEvent::Paste(s) => {
-                // An edit like any other: it ends the history walk.
-                self.history.end_walk();
-                self.clear_armed = false;
-                self.transient_note = None;
-                // Terminals send a pasted line break as `\r` (or `\r\n`);
-                // the composer's line break is `\n`.
-                self.composer
-                    .paste(&s.replace("\r\n", "\n").replace('\r', "\n"));
-                self.palette_selected = 0;
-            }
+            CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
             _ => {}
         }
+    }
+
+    fn paste(&mut self, text: &str, read_png: impl FnOnce() -> Option<Vec<u8>>) {
+        if text.is_empty() {
+            let Some(png) = read_png() else { return };
+            self.composer.paste_image(png);
+        } else {
+            // Terminals may send pasted line breaks as CR or CRLF.
+            self.composer
+                .paste(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        }
+        self.history.end_walk();
+        self.clear_armed = false;
+        self.transient_note = None;
+        self.palette_selected = 0;
     }
 
     fn on_key(&mut self, key: KeyEvent) {
@@ -273,8 +279,11 @@ impl App {
         // as ordinary prompts.
         if let Some((name, args)) = slash::parse(&text) {
             if slash::extension_command(&name, &self.ext_cmds).is_some() {
-                self.composer.clear_submitted();
-                self.submit_prompt_with_options(text, true);
+                self.submit_draft(text, true);
+                return;
+            }
+            if self.composer.images().next().is_some() {
+                self.note("· Remove the image before running a local command.".into());
                 return;
             }
             // Never persist learning inputs or single-use approval IDs.
@@ -285,24 +294,40 @@ impl App {
             self.run_slash(&name, &args);
             return;
         }
+        self.submit_draft(text, false);
+    }
+
+    fn submit_draft(&mut self, text: String, is_cmd: bool) {
+        let kept = clipboard::keep_images(&self.cwd, &self.session_id, self.composer.images());
+        let attachments = match kept {
+            Ok(images) => images,
+            Err(err) => {
+                self.note(format!("· Could not attach screenshot: {err:#}"));
+                return;
+            }
+        };
+        if attachments.is_empty() {
+            self.remember(&text);
+        } else {
+            let prompt = self.composer.text_only();
+            if !prompt.trim().is_empty() {
+                self.remember(prompt.trim());
+            }
+        }
         self.composer.clear_submitted();
-        self.submit_prompt(text);
-    }
-
-    /// Record `text` in prompt history and submit it to the session.
-    pub fn submit_prompt(&mut self, text: String) {
-        self.submit_prompt_with_options(text, false);
-    }
-
-    /// Record and submit a prompt, optionally marking it as a middleware command.
-    fn submit_prompt_with_options(&mut self, text: String, is_cmd: bool) {
-        self.remember(&text);
-        self.send_prompt(text, is_cmd);
+        self.send_prompt(
+            text,
+            UserInputOptions {
+                attachments,
+                is_cmd,
+                ..Default::default()
+            },
+        );
     }
 
     /// Send without recording a second history entry when a built-in
     /// expands the command the user already typed into a model prompt.
-    pub(super) fn send_prompt(&mut self, text: String, is_cmd: bool) {
+    pub(super) fn send_prompt(&mut self, text: String, options: UserInputOptions) {
         self.learning = Default::default();
         if self.is_busy() {
             // A running turn reads it before its next model call; otherwise
@@ -314,10 +339,9 @@ impl App {
             self.submitter.user_input_with_options(
                 text.clone(),
                 UserInputOptions {
-                    attachments: Vec::new(),
                     client_message_id: client_message_id.clone(),
                     try_steering: true,
-                    is_cmd,
+                    ..options
                 },
             );
             self.steering.push((client_message_id, text));
@@ -326,13 +350,7 @@ impl App {
         // The core does not echo user input back, so commit it immediately,
         // then submit and remember the id its events will carry.
         self.commit(Block::User(text.clone()));
-        let sub_id = self.submitter.user_input_with_options(
-            text,
-            UserInputOptions {
-                is_cmd,
-                ..UserInputOptions::default()
-            },
-        );
+        let sub_id = self.submitter.user_input_with_options(text, options);
         // Optimistic; TurnStarted confirms and refreshes the state.
         self.op = Operation::Turn(TurnState::new(sub_id));
     }
@@ -346,6 +364,10 @@ impl App {
 
     /// Ctrl+G: `/edit` seeded with the draft, refused mid-turn the same way.
     fn request_edit(&mut self) {
+        if self.composer.images().next().is_some() {
+            self.note("· Remove images before opening the text editor.".into());
+            return;
+        }
         let draft = self.composer.expanded();
         self.run_slash("edit", &draft);
     }
@@ -824,6 +846,28 @@ mod tests {
         app.on_term_event(k(KeyCode::Enter));
         assert_eq!(app.composer.text, "one\n");
         assert!(matches!(app.transcript.blocks(), [Block::Banner]));
+    }
+
+    #[tokio::test]
+    async fn an_empty_paste_attaches_only_images_still_in_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = mk_in(dir.path().to_owned());
+        let png = b"\x89PNG\r\n\x1a\n";
+        app.paste("look ", || panic!("text should not read the clipboard"));
+        app.paste("", || Some(png.to_vec()));
+        assert_eq!(app.composer.text, "look [Image #1]");
+        app.on_term_event(k(KeyCode::Backspace));
+        assert_eq!(app.composer.text, "look ");
+        assert!(app.composer.images().next().is_none());
+        app.on_term_event(ctrl('z'));
+        app.submit();
+
+        let files = dir.path().join(".sakana/sessions/test-session-id.files");
+        let file = std::fs::read_dir(files).unwrap().next().unwrap().unwrap();
+        assert_eq!(std::fs::read(file.path()).unwrap(), png);
+        assert!(app.composer.is_empty());
+        app.on_term_event(k(KeyCode::Up));
+        assert_eq!(app.composer.text, "look");
     }
 
     /// A large paste shows as a label; submitting sends what was pasted.
