@@ -46,6 +46,9 @@ anyhow = "1"
 ts-rs = { version = "11", features = ["serde-json-impl"] }
 keyring = { version = "3", optional = true, features = ["apple-native", "windows-native", "sync-secret-service"] }
 rand = "0.8"
+jsonwebtoken = { version = "9.3", default-features = false }
+serde_urlencoded = "0.7"
+uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
 toml = "0.8"
 path-clean = "1"

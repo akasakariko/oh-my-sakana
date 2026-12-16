@@ -99,6 +99,7 @@ running turn to stop.
 | `engine::EngineBuilder` | Selects the built-in agent loop or a Wasm engine. |
 | `session::store::SessionStore` | SQLite index of sessions across workspaces (`$SAKANA_HOME/sessions.db`). |
 | `project_config` | Global `$SAKANA_HOME/config.toml` and workspace `.sakana/config.toml`. |
+| `chatgpt::BrowserLogin` | Sign in with ChatGPT using a loopback callback and PKCE. |
 | `credentials` | Credential vault: the OS keychain with the `keychain` feature, otherwise `$SAKANA_HOME/credentials.json`. |
 | `sandbox` | Kernel confinement for the processes tools spawn. |
 | `transcript`, `attachments` | JSONL session transcripts and files kept with a session. |
@@ -108,7 +109,9 @@ running turn to stop.
 | Variable | Effect |
 | --- | --- |
 | `SAKANA_HOME` | Base directory for config, sessions, and credentials (default `~/.sakana`). |
-| `SAKANA_API_KEY` | `LlmClient::from_env` falls back to the system credential. The CLI builds its client with `new_http` and reads model keys only from the provider environment. |
+| `SAKANA_PROVIDER` | Set to `chatgpt` to use a saved ChatGPT subscription with the public OpenAI API. |
+| `SAKANA_CHATGPT_ACCOUNT` | Local account label for ChatGPT sign-in and requests (default `default`). |
+| `SAKANA_API_KEY` | For API key providers, `LlmClient::from_env` falls back to the system credential. The CLI reads keys only from the provider environment. |
 | `SAKANA_MODEL` | Default model id. |
 | `SAKANA_REASONING_EFFORT` | Default reasoning effort. |
 | `SAKANA_MAX_RETRIES` | Overrides the default retry budget. |

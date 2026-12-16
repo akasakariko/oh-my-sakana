@@ -16,6 +16,7 @@ sakana exec "fix the tests"   # run one prompt headlessly and exit
 echo "prompt" | sakana -p     # pipe a prompt in from stdin
 sakana exec … --json          # emit machine-readable JSONL event stream
 sakana exec … -o out.md       # write the final assistant message to a file
+sakana login chatgpt          # authorize ChatGPT plan usage in a browser
 sakana doctor                 # report effective config, auth, and sandbox state
 sakana update                 # install the latest release (release builds)
 sakana module list            # list middleware modules + load status
@@ -112,12 +113,34 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
 
 ## Auth & environment
 
+### ChatGPT subscription
+
+Run `sakana login chatgpt` and approve plan usage in your browser. Then set
+`export SAKANA_PROVIDER=chatgpt` for the TUI, `exec` and `resume`. Login alone
+leaves the existing provider selected. Use `unset SAKANA_PROVIDER` to return
+to it. ChatGPT mode ignores gateway settings and uses OpenAI's public
+`/v1/models` and `/v1/responses` endpoints. Use `/model` to choose a model or
+set `SAKANA_MODEL` to an available slug.
+
+Set `SAKANA_CHATGPT_ACCOUNT` before login and when running the CLI to select
+a separate account or workspace. The default label is `default`. Use
+letters, digits, underscores or hyphens. Run `sakana doctor` to check the
+selected label and local session without calling OpenAI.
+
+The CLI stores credentials in the OS keychain on keychain builds or in
+`$SAKANA_HOME/credentials.json` (0600 on Unix). It refreshes access tokens
+and saves the replacement refresh token automatically. Sign in again if the
+session expires. Set per-app limits or disconnect the app in
+[ChatGPT Settings](https://chatgpt.com/settings/usage).
+
+### API keys and gateways
+
 - Set `SAKANA_BASE_URL` to the API base URL, such as `http://localhost:8000/v1`.
   The CLI appends `/responses` for inference and `/models` for discovery.
 - Set `SAKANA_API_KEY` in the environment when the provider requires a bearer
   token. It is required for the default Sakana API. With a custom endpoint
-  and no key, the CLI omits the `Authorization` header. Saved account keys
-  are never read, written or deleted by the CLI for model access.
+  and no key, the CLI omits the `Authorization` header. Gateway requests
+  never use saved desktop keys or ChatGPT tokens.
 - A custom `$SAKANA_HOME/providers.json` selects its first provider and its
   own `env_keys`. `SAKANA_HOME` defaults to `~/.sakana`.
 - `SAKANA_MODEL` and `SAKANA_REASONING_EFFORT` override the defaults.

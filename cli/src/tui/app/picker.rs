@@ -189,7 +189,10 @@ impl ModelPicker {
             Step::Model => self
                 .models
                 .iter()
-                .map(|m| (m.clone(), String::new()))
+                .map(|m| {
+                    let name = sakanacode_core::chatgpt::display_name(m).unwrap_or_default();
+                    (m.clone(), name)
+                })
                 .collect(),
             Step::Effort => self
                 .efforts

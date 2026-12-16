@@ -53,9 +53,15 @@ pub struct ClientSettings {
 
 impl ClientSettings {
     pub fn client(&self) -> Result<LlmClient> {
-        let base_url = providers::active().resolved_base_url();
-        let key = model_api_key(&base_url)?;
-        Ok(LlmClient::new_http(base_url, key, &self.model)
+        let provider = providers::active();
+        let client = if provider.is_chatgpt() {
+            LlmClient::Http(sakanacode_core::client::HttpClient::chatgpt(&self.model))
+        } else {
+            let base_url = provider.resolved_base_url();
+            let key = model_api_key(&base_url)?;
+            LlmClient::new_http(base_url, key, &self.model)
+        };
+        Ok(client
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
             .with_web_search(self.web_search))
     }

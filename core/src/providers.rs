@@ -1,5 +1,5 @@
-//! The model provider: the first entry of `~/.sakana/providers.json`, or the
-//! bundled default when that file is missing.
+//! The model provider selected by `SAKANA_PROVIDER=chatgpt`, otherwise the
+//! first `~/.sakana/providers.json` entry or the bundled default.
 //!
 //! The app never writes that file, so a change to the bundled default still
 //! reaches everyone who didn't make one.
@@ -29,6 +29,9 @@ struct ProvidersFile {
 enum Login {
     #[default]
     NotSupported,
+    // Only explicit selection can authorize access to the ChatGPT vault.
+    #[serde(skip)]
+    ChatGpt,
     Sakana {
         console_url: String,
     },
@@ -148,9 +151,7 @@ pub struct Provider {
     /// Method for model listing
     #[serde(default)]
     model_list: ModelListOp,
-    /// Provider specific method for obtaining a key.
-    ///
-    /// Currently only supported for sakana providers.
+    /// Provider-specific login method.
     #[serde(default)]
     login: Login,
     /// Method for querying the user's quota.
@@ -159,6 +160,24 @@ pub struct Provider {
 }
 
 impl Provider {
+    fn chatgpt() -> Self {
+        Self {
+            id: format!("chatgpt-{}", crate::chatgpt::account().unwrap_or_default()),
+            base_url: crate::chatgpt::RESOURCE.to_owned(),
+            reasoning_efforts: Vec::new(),
+            model_override: BTreeMap::new(),
+            env_keys: EnvKeys::default(),
+            model_list: ModelListOp::default(),
+            login: Login::ChatGpt,
+            quota: QuotaMethod::Unknown,
+        }
+    }
+
+    /// Whether requests use the dedicated ChatGPT subscription transport.
+    pub fn is_chatgpt(&self) -> bool {
+        self.login == Login::ChatGpt
+    }
+
     /// The efforts `model_id` accepts: its own list, else the provider's.
     pub fn efforts_for(&self, model_id: &str) -> Cow<'_, [String]> {
         self.model_override
@@ -194,6 +213,9 @@ impl Provider {
     /// An empty key sends no Authorization header. An empty model list is allowed;
     /// the caller decides whether to fall back to its default choices.
     pub async fn list_models(&self, api_key: &str) -> Result<Vec<ModelMetadata>, LlmError> {
+        if self.is_chatgpt() {
+            return crate::chatgpt::list_models().await;
+        }
         match &self.model_list {
             ModelListOp::ModelsApi { extra_headers } => {
                 self.list_models_by_models_api(api_key, extra_headers).await
@@ -343,8 +365,13 @@ pub fn bundled() -> &'static Provider {
 
 /// The active provider, read once per process.
 pub fn active() -> &'static Provider {
-    static CUSTOM: LazyLock<Option<Provider>> =
-        LazyLock::new(|| file_path().and_then(|path| first_provider(&path).ok()));
+    static CUSTOM: LazyLock<Option<Provider>> = LazyLock::new(|| {
+        if std::env::var("SAKANA_PROVIDER").as_deref() == Ok("chatgpt") {
+            Some(Provider::chatgpt())
+        } else {
+            file_path().and_then(|path| first_provider(&path).ok())
+        }
+    });
     CUSTOM.as_ref().unwrap_or_else(bundled)
 }
 
@@ -375,6 +402,9 @@ fn api_key_envs_in(text: &str) -> Vec<String> {
 /// on this at startup: falling back to the bundled provider would send the
 /// user's key to the wrong endpoint.
 pub fn check() -> anyhow::Result<()> {
+    if active().is_chatgpt() {
+        return crate::chatgpt::account().map(drop);
+    }
     file_path().map_or(Ok(()), |path| check_at(&path))
 }
 

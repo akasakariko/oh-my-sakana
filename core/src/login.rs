@@ -236,7 +236,7 @@ async fn handle_connection(
 }
 
 /// Read one HTTP request: headers, then exactly Content-Length body bytes.
-async fn read_request(stream: &mut TcpStream) -> Option<String> {
+pub(crate) async fn read_request(stream: &mut TcpStream) -> Option<String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -252,7 +252,7 @@ async fn read_request(stream: &mut TcpStream) -> Option<String> {
                 })
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            let total = end + 4 + content_length;
+            let total = (end + 4).checked_add(content_length)?;
             if total > MAX_REQUEST_BYTES {
                 return None;
             }
@@ -270,7 +270,7 @@ async fn read_request(stream: &mut TcpStream) -> Option<String> {
     }
 }
 
-fn request_line(req: &str) -> Option<(&str, &str)> {
+pub(crate) fn request_line(req: &str) -> Option<(&str, &str)> {
     let mut parts = req.lines().next()?.split_whitespace();
     Some((parts.next()?, parts.next()?))
 }
