@@ -119,10 +119,10 @@ Open **Settings** with `⌘,` (`Ctrl+,` on Windows / Linux; press `Esc` or click
 
 ### Installation & Authentication
 
-Install the `sakana` CLI on macOS or Linux:
+Install this fork on macOS or Linux (see [prerequisites](../README.md#install)):
 
 ```sh
-curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh
+cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
 Sign in and verify your setup:
@@ -160,6 +160,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
 | `/effort [level]` | Switch reasoning effort (`high`, `xhigh`) |
 | `/goal [objective]` | Set or inspect a persistent session goal; see [Session goals](#session-goals-oms) |
+| `/learn [instruction]` | [Review a rule or skill before saving it](#learning-from-a-session-oms) |
 | `/compact` | Compact conversation history to free up context window space |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the current prompt draft in `$VISUAL` or `$EDITOR` |
@@ -188,6 +189,42 @@ In this fork's interactive CLI, try a goal with a concrete acceptance check:
 The `@oms/goal` middleware asks the model to call `update_goal` with evidence. A new progress report starts another turn. Completion, a blocker, an interruption (Esc or Ctrl+C), or missing, invalid or repeated progress stops the loop. The model reports verification; the CLI does not independently judge success. Use `/goal pause` for the next model boundary, or interrupt to stop the current request. Existing tool permissions and host continuation limits still apply.
 
 Each start or explicit resume allows up to 8 goal turns or 32 model calls. For an optional soft token limit, start with e.g. `/goal --tokens 20000 Fix the parser tests`. The limit uses provider-reported input plus output tokens and is checked **between turns**, so one turn can exceed it. Resuming starts a fresh allowance. This command requires a tool-calling model; it is not a background job or a headless `sakana exec` command.
+
+### Learning from a session (OMS)
+
+```text
+/learn
+/learn Always run vitest with --pool=forks in this project
+/learn show
+/learn revise Limit this rule to the integration tests
+/learn approve <id>
+/learn reject
+```
+
+Run `/learn` after correcting a mistake. It compares recent messages, looks for a
+reusable fix, and can return **no lesson**. With an instruction, it focuses on
+that request instead. Use `/learn -- <instruction>` to teach text starting with
+a command word. Only the interactive CLI supports this command.
+
+The current model receives a bounded selection of recent user/assistant text
+and excerpts from existing instructions in the chosen scope. The request has
+no tools or web search. Tool output and attachments are excluded. Common
+credential patterns are filtered, but do not include secrets.
+
+The CLI shows an in-memory `learning_proposal.md` preview: type, scope, reason,
+target and exact change. A rule goes in the project's `AGENTS.md`; a procedure
+becomes `.agents/skills/<name>/SKILL.md`. Existing skills (including those in
+`.sakana/skills`) are updated in place. To target a **user skill** instead, use
+`/learn --global <instruction>` (same skill directories under your home).
+Sakana does not load a global `AGENTS.md`.
+
+Nothing is written until you type `/learn approve` with the preview's current ID.
+`show` redisplays it, `revise` requests a new preview and ID, and `reject`
+cancels or discards it. A new prompt, a session change, or an intervening file
+edit invalidates the approval. Read-only sessions and protected skill directories
+(including in default workspace-write mode) give a **preview only**: apply the
+shown change manually if appropriate. This never changes permissions or marks the
+project trusted. Reopen the CLI to refresh skill commands.
 
 ### CLI Keyboard Shortcuts
 

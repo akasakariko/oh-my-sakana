@@ -8,6 +8,7 @@
 
 mod compact;
 mod copy;
+pub(super) mod learn;
 mod logout;
 mod model;
 mod rename;
@@ -127,6 +128,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         desc: "Switch the reasoning effort",
         needs_idle: true,
         run: model::effort,
+    },
+    SlashCmd {
+        name: "learn",
+        aliases: &[],
+        desc: "Review a reusable lesson before saving a rule or skill",
+        needs_idle: true,
+        run: learn::run,
     },
     SlashCmd {
         name: "compact",
@@ -491,7 +499,10 @@ mod tests {
             .collect();
         assert_eq!(
             gated,
-            ["model", "effort", "compact", "copy", "edit", "clear", "resume", "fork", "login"]
+            [
+                "model", "effort", "learn", "compact", "copy", "edit", "clear", "resume", "fork",
+                "login"
+            ]
         );
 
         for name in gated {

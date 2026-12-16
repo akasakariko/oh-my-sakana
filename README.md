@@ -1,4 +1,4 @@
-# Sakana Code
+# Oh My Sakana (OMS)
 
 <a href="https://sakana.ai/"><img src="https://img.shields.io/badge/by%20sakana.ai-E10600" alt="by sakana.ai" /></a>
 <a href="https://crates.io/crates/sakanacode"><img src="https://img.shields.io/crates/v/sakanacode?label=crates.io%20(cli)" alt="sakanacode on crates.io" /></a>
@@ -23,40 +23,33 @@ the `sakana` CLI and the `sakanacode-core` Rust library.
 
 ## Install
 
-### CLI from official releases (macOS, Linux)
+### Oh My Sakana CLI (macOS, Linux)
+
+This fork adds [`/goal`](docs/USER_GUIDE.md#session-goals-oms) and
+[`/learn`](docs/USER_GUIDE.md#learning-from-a-session-oms) to the interactive
+`sakana` CLI. The upstream installer and crates.io package do **not** install
+this fork.
+
+With Git, current stable Rust/Cargo and a native C/C++ toolchain installed:
 
 ```sh
-curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh
-```
-
-(This installer requires `curl`, `tar`, `gzip`, `mktemp` and `sha256sum` (or 
-`shasum`) to be installed.)
-
-Then sign in and start a session:
-
-```sh
+cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 sakana login
 sakana
 ```
 
-On a headless or SSH host, `sakana login --manual` accepts a pasted API key;
-setting `SAKANA_API_KEY` skips the login step entirely.
+Cargo uses `~/.cargo/bin` by default. If you also have the upstream CLI,
+check `command -v sakana` and run `~/.cargo/bin/sakana` directly if needed.
+Check `/help` for `/learn` and `/goal`. To update, rerun the Cargo command
+above; source builds don't auto-update. The bundled Wasm components are
+already checked in.
 
-The installer places `sakana` in `~/.local/bin` and adds that directory to
-your shell's PATH. The installed CLI keeps itself up to date; see
-[Updates](cli/README.md#updates). `sakana doctor` reports whether this machine
-can enforce the sandbox (on Linux, Landlock on kernel 6.2+; bubblewrap is used
-for extra protection when available).
+From a local checkout, run `cargo install --path cli --locked` at the
+repository root. For more details see the [CLI guide](cli/README.md#build).
 
-### CLI from crates.io
-
-```sh
-cargo install sakanacode
-```
-
-### Build CLI from source
-
-See [cli/README.md](cli/README.md).
+For SSH or headless sign-in, use `sakana login --manual`. Setting
+`SAKANA_API_KEY` skips login. `sakana doctor` checks configuration,
+authentication and sandbox support.
 
 ### Desktop app from official releases (macOS)
 

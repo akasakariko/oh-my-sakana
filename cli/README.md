@@ -46,6 +46,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/model [name]` | Switch the model and reasoning effort |
 | `/effort [level]` | Switch the reasoning effort (`high`, `xhigh`) |
 | `/goal [objective]` | [Start or inspect a session goal](../docs/USER_GUIDE.md#session-goals-oms); use `pause`, `resume` or `clear` to manage it |
+| `/learn [instruction]` | [Propose a rule or skill](../docs/USER_GUIDE.md#learning-from-a-session-oms); review, revise, approve by ID or reject |
 | `/compact` | Compact the conversation to free up context |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the prompt in `$VISUAL` or `$EDITOR` |
@@ -132,29 +133,15 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
 
 ## Updates
 
-Install Sakana Code CLI with our auto-installer:
+To install or update **Oh My Sakana**, use this fork's Git URL. See
+[Install](../README.md#install) for prerequisites and PATH notes.
 
-```bash
-curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh
+```sh
+cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-Each version lives in `$SAKANA_HOME/cli/versions/<version>`; `current` points
-at the one `~/.local/bin/sakana` runs. The terminal UI checks for a new
-release channel shortly after launch and every six hours, installs it in the 
-background, and shows
-`✓ updated to <version> · restart to apply` at the bottom right. Open sessions
-keep their version; the next launch runs the new one.
-
-- `sakana update` installs the latest release now.
-- `SAKANA_DISABLE_AUTOUPDATE=1` stops the background install.
-- `sakana install` adopts the running release binary and repairs the link.
-  When `~/.local/bin` is not on your PATH, it adds one line to your shell's
-  profile (`.zshrc`, bash's login profile on macOS or `.bashrc`, or fish's
-  `conf.d`); `SAKANA_NO_MODIFY_PATH=1` skips that.
-- `doctor` reports the install line.
-- `sakana show-third-party-licenses` pages the dependency license texts the
-  release binary embeds (in `less`); source builds do not carry the command.
-- Source builds (`cargo build`) never update themselves.
+Cargo builds don't update themselves. `sakana update` and automatic release
+updates apply to upstream release installations, not this fork's source build.
 
 ## Build
 

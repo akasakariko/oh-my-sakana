@@ -277,9 +277,10 @@ impl App {
                 self.submit_prompt_with_options(text, true);
                 return;
             }
-            // Recorded like any other line: a shell's history keeps its
-            // commands too, and `/model` is as worth recalling as a prompt.
-            self.remember(&text);
+            // Never persist learning inputs or single-use approval IDs.
+            if name != "learn" {
+                self.remember(&text);
+            }
             self.composer.clear_submitted();
             self.run_slash(&name, &args);
             return;
@@ -295,6 +296,7 @@ impl App {
 
     /// Record and submit a prompt, optionally marking it as a middleware command.
     fn submit_prompt_with_options(&mut self, text: String, is_cmd: bool) {
+        self.learning = Default::default();
         self.remember(&text);
         if self.is_busy() {
             // A running turn reads it before its next model call; otherwise

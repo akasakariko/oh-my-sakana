@@ -49,6 +49,7 @@ pub mod constants;
 pub mod credentials;
 pub mod engine;
 pub(crate) mod error;
+pub mod learn;
 pub mod login;
 pub mod middleware;
 pub mod model_catalog;

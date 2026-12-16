@@ -258,6 +258,26 @@ impl Policy {
             .with_context(|| format!("Failed to write file {}", path.display()))
     }
 
+    /// Apply a reviewed, fixed-path edit. Unlike ordinary file-tool writes,
+    /// neither a redirected parent nor a symlinked leaf is an acceptable
+    /// substitute for the path the user reviewed.
+    pub(crate) fn confined_write_nofollow(
+        &self,
+        path: &Path,
+        content: &[u8],
+    ) -> anyhow::Result<()> {
+        let (root, rel) = self.locate_write(path, false)?;
+        anyhow::ensure!(root.join(&rel) == path, "redirected write target");
+        let (dir, leaf) = open_parent_nofollow(&root, &rel, true)?;
+        match dir.symlink_metadata(leaf) {
+            Ok(meta) => anyhow::ensure!(meta.is_file(), "not a regular file"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        write_atomic_in_dir(&dir, leaf, content)?;
+        Ok(())
+    }
+
     /// Remove the file at `path`. A symlinked `path` is unlinked itself; its
     /// target stays.
     pub(crate) fn confined_remove(&self, path: &Path) -> anyhow::Result<()> {

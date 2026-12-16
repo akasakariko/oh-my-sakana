@@ -152,6 +152,9 @@ pub struct App {
     /// This workspace's past prompts and the `Up`/`Down` walk through them.
     history: crate::history::History,
 
+    /// In-memory /learn review; never part of the conversation or its transcript on disk.
+    learning: slash::learn::Learning,
+
     // ── lifecycle ──
     pub should_quit: bool,
     /// Ctrl+C with an empty composer arms a quit; a second press within the
@@ -229,6 +232,7 @@ impl App {
             last_width: 80,
             composer: Composer::new(),
             composer_top: 0,
+            learning: Default::default(),
             should_quit: false,
             exit_armed: false,
             clear_armed: false,
@@ -334,6 +338,7 @@ impl App {
 
     /// Point the app at the submitter of a freshly respawned session.
     pub fn rebind(&mut self, submitter: Submitter) {
+        self.learning = Default::default();
         self.submitter = submitter;
         self.ext_cmds.clear();
         // The new session inherits no continuation from the old one.
@@ -355,6 +360,7 @@ impl App {
 
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
+        self.learning = Default::default();
         self.session_id = id;
         self.ext_cmds.clear();
         self.has_turns = false;
@@ -390,6 +396,7 @@ impl App {
     /// Time tick from the event loop: advances the animation frame and, while
     /// an operation runs, the swimming fish.
     pub fn on_tick(&mut self) {
+        slash::learn::poll(self);
         self.anim_frame = self.anim_frame.wrapping_add(1);
         self.swim
             .tick(self.op.is_active(), fish::roam_bound(self.last_width));
