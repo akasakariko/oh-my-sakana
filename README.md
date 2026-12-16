@@ -7,7 +7,7 @@
 <a href="https://github.com/SakanaAI/SakanaCode/blob/main/LICENSE"><img src="https://img.shields.io/github/license/SakanaAI/SakanaCode" alt="license file" /></a>
 
 <p align="center">
-  <img src="assets/logo.png" alt="Sakana Code" width="128" />
+  <img src="assets/oms-logo.png" alt="Oh My Sakana" width="128" />
 </p>
 
 <p align="center">
