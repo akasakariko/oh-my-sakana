@@ -192,9 +192,11 @@ impl Client {
             let mut request = self
                 .http
                 .post(format!("{}/responses", self.base_url))
-                .bearer_auth(&self.api_key)
                 .header(USER_AGENT, &self.client_name)
                 .json(&body);
+            if !self.api_key.trim().is_empty() {
+                request = request.bearer_auth(&self.api_key);
+            }
             if let Some(session_id) = &self.session_id {
                 request = request.header("x-session-affinity", session_id);
                 request = request.header("x-session-id", session_id);
@@ -335,9 +337,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "hits the live Sakana AI API; run with --ignored"]
     async fn input_image_reaches_the_model() {
-        let client = crate::client::LlmClient::from_env().expect(
-            "need an API key: run `sakana login` or set SAKANA_API_KEY (model defaults to fugu)",
-        );
+        let client =
+            crate::client::LlmClient::from_env().expect("set SAKANA_API_KEY for the live check");
 
         let mut user =
             Message::user("What single color fills this image? Answer with just the color word.");
@@ -411,6 +412,33 @@ mod tests {
             .build_request_payload(&[Message::user("hi")], &[tool]);
         assert_eq!(body["tools"][0], schema);
         assert!(body["tools"][0].get("strict").is_none());
+    }
+
+    #[tokio::test]
+    async fn authorization_is_sent_only_with_a_key() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_raw(
+                "data: {\"type\":\"response.completed\"}\n\n",
+                "text/event-stream",
+            ),
+        )
+        .await;
+        for key in ["", "key"] {
+            Client::new(server.uri(), key, "model")
+                .stream(
+                    &[Message::user("hi")],
+                    &[],
+                    NullHandler,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests[0].headers.contains_key("authorization"));
+        assert_eq!(requests[1].headers["authorization"], "Bearer key");
     }
 
     /// Every request names its client; blank or unsafe names are ignored.

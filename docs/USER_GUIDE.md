@@ -2,7 +2,7 @@
 
 [English](USER_GUIDE.md) | [日本語](USER_GUIDE_JA.md)
 
-Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`sakana`)** for macOS and Linux. Both surfaces share the same Rust core (`sakanacode-core`), session store, credentials, skills, and WebAssembly plugin runtime.
+Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`sakana`)** for macOS and Linux. Both surfaces share the same Rust core (`sakanacode-core`), session store, skills, and WebAssembly plugin runtime.
 
 ---
 
@@ -125,15 +125,19 @@ Install this fork on macOS or Linux (see [prerequisites](../README.md#install)):
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-Sign in and verify your setup:
+The CLI takes its model key from the provider environment and ignores saved
+desktop credentials. For the default Sakana API, set `SAKANA_API_KEY` in your
+shell or launcher. For a local Responses API server, use its base URL and
+model ID. Supply a key only if that server requires one.
 
 ```sh
-sakana login             # Opens browser sign-in (falls back to manual paste over SSH)
-sakana login --manual    # Paste an API key directly in the terminal
-sakana login --browser   # Force browser sign-in
-sakana doctor            # Verify configuration, credentials, and sandbox support
-sakana logout            # Remove stored API key
+export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
+export SAKANA_MODEL=your-model-id
+sakana doctor            # Check local settings without sending a model request
 ```
+
+With a custom endpoint and no key, requests omit the `Authorization` header.
+These settings also apply to headless runs and resumed sessions.
 
 ### Starting & Resuming Sessions
 
@@ -169,8 +173,6 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/resume` | Open the session picker to switch to a past session in this workspace |
 | `/fork` | Copy the current session into a new one and continue there; the original stays in `/resume` |
 | `/rename <name>` | Give the current session a memorable name for `/resume` (empty clears the name) |
-| `/login` | Sign in and store an API key |
-| `/logout` | Sign out and remove the stored API key |
 | `/exit` (alias: `/quit`) | Quit Sakana Code |
 
 ### Project instructions (OMS)
@@ -334,7 +336,7 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 
 | Variable | Description |
 | --- | --- |
-| `SAKANA_API_KEY` | API key override for authenticating model requests |
+| `SAKANA_API_KEY` | Bearer token for model requests, required for the default API |
 | `SAKANA_BASE_URL` | API base URL override (default: `https://api.sakana.ai/v1`) |
 | `SAKANA_MODEL` | Default model identifier |
 | `SAKANA_REASONING_EFFORT` | Default reasoning effort (`high`, `xhigh`) |
@@ -348,7 +350,7 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | Path | Purpose |
 | --- | --- |
 | `~/.sakana/config.toml` | User configuration (default model, `[runtime.client] web_search`, registered Wasm tool manifests) |
-| `~/.sakana/credentials.json` | Fallback credential file on Linux and unsigned source builds (`0600` permissions; signed macOS builds use macOS Keychain `sakanacode`) |
+| `~/.sakana/credentials.json` | File store for desktop or plugin credentials (`0600`). The CLI ignores stored model keys. |
 | `~/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
 | `~/.sakana/skills/<name>/SKILL.md` | User-level skills loaded across all workspaces |
 | `~/.agents/skills/<name>/SKILL.md` | User-level skills shared with other agents |
@@ -377,7 +379,7 @@ For settings available from more than one source, explicit CLI flags take preced
 | **Global / User** | `~/.sakana/config.toml`<br>(or `$SAKANA_HOME/config.toml`) | Shared across all workspaces. Common settings include `[runtime.client]`, `[runtime.context]`, `[runtime.tool_activation]`, `[runtime.tool_services]`, and `[runtime.component_parameters]`. |
 | **Project / Workspace** | `<workspace>/.sakana/config.toml` | Can be committed to version control. Controls `[runtime.middleware_activation]` for that workspace. Individual middleware modules are enabled unless explicitly disabled or the master switch is off. |
 
-> **Security Note:** Do not put API keys or credentials in `config.toml`. Authentication tokens are stored securely in the macOS Keychain (`sakanacode`) or in `~/.sakana/credentials.json` with restricted `0600` permissions.
+> **Security Note:** Do not put API keys or credentials in `config.toml`. Supply the CLI model key through the provider environment.
 
 ### Supported Keys & Sections
 

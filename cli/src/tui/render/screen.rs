@@ -46,7 +46,7 @@ impl Screen {
 
     /// Forget everything painted. The next draw repaints the whole tail from
     /// the current cursor row — used at startup and after a suspend, when
-    /// foreign output (login prompts, shell) moved the cursor. The width
+    /// foreign output (editor, shell) moved the cursor. The width
     /// stays: a terminal resized meanwhile (under the Ctrl+O view, the
     /// picker, an editor) re-wrapped the scrollback, so the next frame
     /// reflows.
@@ -172,7 +172,7 @@ impl Screen {
     /// row began.
     ///
     /// Used before flows that take the whole screen and come back (the session
-    /// selector, login, editor, Ctrl+O) and when the session exits: leaving
+    /// selector, editor, Ctrl+O) and when the session exits: leaving
     /// the tail behind would stamp the composer, the palette and the
     /// status line into real scrollback, where they would sit forever as a
     /// dead copy of a UI that has since moved on.

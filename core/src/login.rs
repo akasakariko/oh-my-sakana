@@ -116,9 +116,7 @@ pub async fn login(manual: bool) -> Result<serde_json::Map<String, serde_json::V
         .map_err(|_| LoginError::StartSession)?;
 
     eprintln!("Opening browser to complete login:\n\n  {}\n", login.url);
-    eprintln!(
-        "(If the browser does not open, copy the URL above. Stuck? Try `sakana login --manual`.)"
-    );
+    eprintln!("(If the browser does not open, copy the URL above.)");
     open_browser(&login.url);
 
     let callback = login.finish().await.map_err(|_| LoginError::Timeout)?;

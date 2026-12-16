@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use sakanacode_core::middleware::ExtCmd;
 use sakanacode_core::model_catalog;
-use sakanacode_core::providers::{self, Quota};
+use sakanacode_core::providers::Quota;
 use sakanacode_core::session::client::Submitter;
 use sakanacode_core::session::store::SessionStore;
 
@@ -60,8 +60,6 @@ struct LiveTool {
 pub enum Request {
     /// Respawn the session on the same id, under the current mode and model.
     Restart,
-    /// Run the sign-in picker, which takes the whole screen.
-    Login,
     /// Hard-wipe the terminal and start a new chat (`/clear`).
     Clear,
     /// Run the session selector, which takes the whole screen.
@@ -122,9 +120,6 @@ pub struct App {
     /// What the app last asked `tui::run` to do. Consumed by
     /// [`App::take_request`].
     request: Option<Request>,
-    /// Lines `tui::run` prints on the plain terminal after the TUI exits
-    /// (`/logout` closes the app; its outcome must outlive the alt screen).
-    exit_notes: Vec<String>,
     /// The context size the core last reported (`TokenUsage`), if any turn
     /// has settled yet. The exact number that drives auto-compaction.
     context_tokens: Option<u64>,
@@ -217,7 +212,6 @@ impl App {
             allow_network,
             mode,
             request: None,
-            exit_notes: Vec::new(),
             context_tokens: None,
             last_reply: None,
             continuation_pending: None,
@@ -321,7 +315,7 @@ impl App {
     }
 
     /// Push a quiet notice line into the transcript (used by `tui::run` to
-    /// report the outcome of flows it owns, like login).
+    /// report the outcome of flows it owns).
     pub fn note(&mut self, text: String) {
         self.commit(Block::Raw(text));
     }
@@ -464,18 +458,14 @@ impl App {
         }
     }
 
-    /// Lines to print on the plain terminal after the TUI exits (see
-    /// `/logout`); clears them. An installed update says it runs from
-    /// the next launch — the status line that said so is gone.
-    pub fn take_exit_notes(&mut self) -> Vec<String> {
-        let mut notes = std::mem::take(&mut self.exit_notes);
-        if notes.is_empty() {
-            if let Some(id) = self.resumable_session() {
-                let handle = resume_handle(&self.store, id);
-                notes.push(format!(
-                    "Resume this session with:\n  sakana resume {handle}"
-                ));
-            }
+    /// Resume and update hints to print after restoring the terminal.
+    pub fn exit_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(id) = self.resumable_session() {
+            let handle = resume_handle(&self.store, id);
+            notes.push(format!(
+                "Resume this session with:\n  sakana resume {handle}"
+            ));
         }
         if let Some(crate::update::Status::Installed(version)) = &self.update {
             notes.push(format!(
@@ -509,15 +499,6 @@ fn resume_handle(store: &SessionStore, id: &str) -> String {
 /// and the session selector's title row all show.
 pub fn workspace_label(cwd: &std::path::Path) -> String {
     cwd_label(cwd)
-}
-
-/// A notice when an environment key shadows the stored key: `HttpClient::from_env`
-/// prefers `SAKANA_API_KEY` over the stored key, so login and logout do not change
-/// what sessions actually use until it is unset.
-pub fn env_key_note() -> Option<String> {
-    providers::active().api_key_from_env().map(|_| {
-        "Note: the environment variable for the API key is set and takes precedence over the stored key".to_string()
-    })
 }
 
 #[cfg(test)]

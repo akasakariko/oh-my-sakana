@@ -333,16 +333,19 @@ impl Provider {
     }
 }
 
+/// Provider shipped with the library, before user configuration or URL overrides.
+pub fn bundled() -> &'static Provider {
+    static BUNDLED: LazyLock<Provider> = LazyLock::new(|| {
+        parse_first_provider(BUNDLED_FILE).expect("bundled providers.json parses")
+    });
+    &BUNDLED
+}
+
 /// The active provider, read once per process.
 pub fn active() -> &'static Provider {
-    static ACTIVE: LazyLock<Provider> = LazyLock::new(|| {
-        file_path()
-            .and_then(|path| first_provider(&path).ok())
-            .unwrap_or_else(|| {
-                parse_first_provider(BUNDLED_FILE).expect("bundled providers.json parses")
-            })
-    });
-    &ACTIVE
+    static CUSTOM: LazyLock<Option<Provider>> =
+        LazyLock::new(|| file_path().and_then(|path| first_provider(&path).ok()));
+    CUSTOM.as_ref().unwrap_or_else(bundled)
 }
 
 /// The API-key variables of every provider in the user's file and the bundled

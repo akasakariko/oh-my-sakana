@@ -19,14 +19,27 @@ use sakanacode_core::agent::{AgentState, UiKind};
 use sakanacode_core::client::LlmClient;
 use sakanacode_core::engine::EngineBuilder;
 use sakanacode_core::policy::Policy;
+use sakanacode_core::providers;
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
 
 use crate::cli::PermissionMode;
 
-/// What a session's client is built with, on top of the key and endpoint the
-/// environment and `login` supply.
+/// The default API needs a key. Custom endpoints may handle authentication
+/// themselves. Never forward a stored desktop credential to a gateway.
+pub fn model_api_key(base_url: &str) -> Result<String> {
+    let key = providers::active().api_key_from_env().unwrap_or_default();
+    anyhow::ensure!(
+        !key.is_empty()
+            || base_url.trim_end_matches('/')
+                != providers::bundled().base_url.trim_end_matches('/'),
+        "set SAKANA_BASE_URL for your model endpoint or SAKANA_API_KEY for the default provider"
+    );
+    Ok(key)
+}
+
+/// Session settings applied to the active provider.
 #[derive(Clone, Debug)]
 pub struct ClientSettings {
     pub model: String,
@@ -40,8 +53,9 @@ pub struct ClientSettings {
 
 impl ClientSettings {
     pub fn client(&self) -> Result<LlmClient> {
-        Ok(LlmClient::from_env()?
-            .with_model(&self.model)
+        let base_url = providers::active().resolved_base_url();
+        let key = model_api_key(&base_url)?;
+        Ok(LlmClient::new_http(base_url, key, &self.model)
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
             .with_web_search(self.web_search))
     }

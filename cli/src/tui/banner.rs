@@ -46,25 +46,6 @@ fn version_tag(version: &str) -> Span<'static> {
     Span::styled(format!("v{version}"), Style::default().fg(theme::dim()))
 }
 
-/// The wordmark line at the two-space margin.
-///
-/// Shared with the onboarding screen so the brand reads identically there.
-pub fn wordmark(version: Option<&str>) -> Line<'static> {
-    let mut spans = vec![Span::raw(ui::MARGIN), name()];
-    if let Some(version) = version {
-        spans.extend([Span::raw(ui::MARGIN), version_tag(version)]);
-    }
-    Line::from(spans)
-}
-
-/// The one-line tagline under the onboarding wordmark.
-pub fn tagline() -> Line<'static> {
-    Line::from(Span::styled(
-        "  The intelligence of a school, in your terminal".to_string(),
-        Style::default().fg(theme::muted()),
-    ))
-}
-
 /// One school row: `fish` muted marks, the one at `red` (if any) swimming the
 /// other way in brand red, `indent` cells in from the margin.
 fn school_row(indent: usize, fish: usize, gap: usize, red: Option<usize>) -> Vec<Span<'static>> {

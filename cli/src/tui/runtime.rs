@@ -1,7 +1,6 @@
 //! The session run loop: the terminal, the conversation, and the [`App`]
 //! between them. Owns what the app cannot do itself — respawning the
-//! session, and the flows that take the whole screen (sign-in, the session
-//! selector, the external editor).
+//! session, and full-screen flows such as the session selector and editor.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +8,6 @@ use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::Event as CtEvent;
-use jiff::tz::TimeZone;
 use sakanacode_core::client::LlmClient;
 use sakanacode_core::providers::Quota;
 use sakanacode_core::session::client::Conversation;
@@ -19,21 +17,17 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::app::{App, Block, Request};
 use super::notice::Notice;
-use super::onboarding;
 use super::program_resume;
 use super::progress;
 use super::render::{draw_exit_frame, draw_frame, Screen};
 use super::session_picker;
-use super::status::{self, Status};
+use super::status;
 use super::terminal::{AltScreen, RawGuard, TerminalGuard};
 use super::theme;
 use crate::cli::{self, PermissionMode};
 use crate::spawn::{self, ClientSettings};
 
-/// The session's moving parts, owned in one place so the lifecycle steps
-/// below are METHODS instead of a 190-line loop juggling locals. The
-/// respawn sequence in particular exists once ([`Runtime::respawn_with`])
-/// instead of copied into the login and mode-change arms.
+/// Owns the terminal and the current conversation for the session loop.
 struct Runtime {
     app: App,
     convo: Conversation,
@@ -239,7 +233,6 @@ impl Runtime {
             Request::Restart => {
                 self.respawn_with(self.client()?).await;
             }
-            Request::Login => self.login().await?,
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
@@ -250,52 +243,6 @@ impl Runtime {
                     self.quota_rx = Some(super::spawn_quota_query());
                 }
             }
-        }
-        Ok(())
-    }
-
-    /// `/login` takes the whole screen for the first-run sign-in picker
-    /// (browser or paste), the way `/resume` does for the selector.
-    async fn login(&mut self) -> Result<()> {
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
-        let stored = {
-            // The alt-screen guard restores raw mode on drop, so the inline
-            // surface has to re-enter it below.
-            let mut guard = TerminalGuard::new()?;
-            status::set(Status::SignIn);
-            onboarding::run(
-                &mut guard,
-                &mut self.term_rx,
-                session_picker::Context::InSession,
-            )
-            .await
-        };
-        self.guard.resume()?;
-        self.screen.reset();
-        // Cancelled: the stored key and the session stay as they were.
-        let Some(signed_in) = stored? else {
-            return Ok(());
-        };
-        match self.client() {
-            Ok(client) => {
-                self.respawn_with(client).await;
-                self.app.note(format!(
-                    "· Signed in — key saved to {}; the session reconnected",
-                    signed_in.store
-                ));
-                if let Some(credit) = &signed_in.promotion_credit {
-                    self.app
-                        .note(format!("· {}", credit.grant_message(&TimeZone::system())));
-                }
-                if let Some(note) = super::app::env_key_note() {
-                    self.app.note(format!("· {note}"));
-                }
-            }
-            // Key stored but unusable (should not happen): keep the old
-            // session rather than dying inside the TUI.
-            Err(e) => self.app.note(format!(
-                "· Sign-in saved a key, but it can't be used: {e:#}"
-            )),
         }
         Ok(())
     }
@@ -339,10 +286,7 @@ impl Runtime {
     /// `/resume`: hand the whole screen to the session selector, then reopen
     /// whatever it returns.
     ///
-    /// The selector is full-screen (choosing a conversation is its own task,
-    /// not a dropdown over the one you are reading), so the inline surface
-    /// steps aside exactly as it does for `/login` — except this flow borrows
-    /// an alternate screen, so the picker never lands in real scrollback.
+    /// The alternate screen keeps the selector out of the scrollback.
     async fn resume(&mut self) -> Result<()> {
         let sessions = crate::sessions::list_sessions(&self.store, self.app.cwd());
         if sessions.is_empty() {
@@ -450,9 +394,7 @@ impl Runtime {
     }
 
     /// Rebuild the conversation (same session id, current mode) and rebind
-    /// the submitter — the ONE respawn sequence, shared by login and
-    /// mode-change. The old conversation holds the session until it has shut
-    /// down, so that comes first.
+    /// the submitter. Shut down the old conversation first to release its session.
     async fn respawn_with(&mut self, client: LlmClient) {
         self.convo.shutdown().await;
         match self.respawn(client.clone(), self.convo.session_id().to_string()) {
@@ -548,10 +490,8 @@ impl Runtime {
 
 /// The session event loop.
 ///
-/// The chat itself never touches the alternate screen — onboarding still
-/// borrows one (a short, genuinely full-screen flow) and drops it before
-/// this loop starts, and the Ctrl+O view borrows one the loop keeps running
-/// under. Every flow that takes the screen erases the tail first.
+/// The chat runs inline. The session picker and Ctrl+O view borrow the
+/// alternate screen after erasing the tail.
 pub(super) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
@@ -561,35 +501,15 @@ pub(super) async fn run(
     resume: super::Resume,
     store: Arc<SessionStore>,
 ) -> Result<()> {
-    // First, so the least type-ahead is lost to the terminal query.
+    // Report missing provider configuration before querying the terminal.
+    let client = super::client(&settings)?;
     theme::init();
-    let ready_client = super::client(&settings).ok();
-    // Before raw mode, like onboarding: a broken engine is an error in the
-    // user's shell, and the wasm compile cost is paid here rather than
-    // behind a repainting tail.
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     let middleware_notes = super::middleware_notes(&cwd);
     let workspace_label = super::app::workspace_label(&cwd);
 
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<CtEvent>();
     let mut input: Option<super::input::InputHandle> = None;
-
-    // No key: onboarding runs on the alt screen, and the guard is dropped
-    // before the inline surface starts, so the sign-in never lands in the
-    // shell's scrollback.
-    let (client, onboarded) = match ready_client {
-        Some(client) => (client, None),
-        None => {
-            let mut guard = TerminalGuard::new()?;
-            input = Some(super::input::spawn_thread(term_tx.clone()));
-            status::set(Status::SignIn);
-            match onboarding::run(&mut guard, &mut term_rx, session_picker::Context::Launch).await?
-            {
-                Some(signed_in) => (super::client(&settings)?, Some(signed_in)),
-                None => return Ok(()),
-            }
-        }
-    };
 
     // `resume` with no id: the selector runs BEFORE anything is spawned, on
     // its own screen, so the first thing the user sees is the list — not a
@@ -605,7 +525,7 @@ pub(super) async fn run(
                 super::Resume::Fresh
             } else {
                 let mut picker_guard = TerminalGuard::new()?;
-                input.get_or_insert_with(|| super::input::spawn_thread(term_tx.clone()));
+                input = Some(super::input::spawn_thread(term_tx.clone()));
                 let picked = session_picker::run(
                     &mut picker_guard,
                     &mut term_rx,
@@ -626,7 +546,7 @@ pub(super) async fn run(
         other => other,
     };
 
-    // Past the engine check and sign-in, so a launch that ends there leaves
+    // Past the client and engine checks, so a launch that ends there leaves
     // no copy behind to be the next `resume --last`.
     let resume = match resume {
         super::Resume::Fork(source) => {
@@ -636,7 +556,7 @@ pub(super) async fn run(
     };
 
     // Spawn before raw mode: a trust question is ordinary terminal input, and
-    // the input reader started by onboarding or the picker must not take it.
+    // the input reader started by the picker must not take it.
     if let Some(input) = &input {
         input.pause();
     }
@@ -691,12 +611,6 @@ pub(super) async fn run(
     if let Some(warning) = sakanacode_core::sandbox::warning(&policy) {
         app.commit(Block::Notice(Notice::sandbox(warning)));
     }
-    if let Some(signed_in) = onboarded {
-        app.note(format!("· Signed in — key saved to {}", signed_in.store));
-        if let Some(credit) = &signed_in.promotion_credit {
-            app.note(format!("· {}", credit.grant_message(&TimeZone::system())));
-        }
-    }
     if engine.label != "builtin" {
         app.note(format!("· Engine: {}", engine.label));
     }
@@ -735,8 +649,8 @@ pub(super) async fn run(
     }
     // After an error too, so it prints under the transcript instead of over
     // a composer left on screen.
-    let mut app = rt.shutdown();
-    for note in app.take_exit_notes() {
+    let app = rt.shutdown();
+    for note in app.exit_notes() {
         eprintln!("{note}");
     }
     outcome

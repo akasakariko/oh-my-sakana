@@ -16,10 +16,6 @@ sakana exec "fix the tests"   # run one prompt headlessly and exit
 echo "prompt" | sakana -p     # pipe a prompt in from stdin
 sakana exec … --json          # emit machine-readable JSONL event stream
 sakana exec … -o out.md       # write the final assistant message to a file
-sakana login                  # browser sign-in; stores the key on this machine
-sakana login --manual         # paste a key instead (default over SSH / headless)
-sakana login --browser        # force the browser flow
-sakana logout                 # remove the stored key
 sakana doctor                 # report effective config, auth, and sandbox state
 sakana update                 # install the latest release (release builds)
 sakana module list            # list middleware modules + load status
@@ -55,8 +51,6 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/resume` | Reopen a past session in this workspace |
 | `/fork` | Continue in a copy of this session |
 | `/rename <name>` | Name this session so `/resume` can find it |
-| `/login` | Sign in and store an API key on this machine |
-| `/logout` | Sign out and remove the stored API key |
 | `/exit` (alias: `/quit`) | Quit Sakana Code |
 
 ### Keyboard shortcuts
@@ -118,10 +112,15 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
 
 ## Auth & environment
 
-- Signed macOS release builds use the system Keychain (service `sakanacode`).
-  Linux builds and default source builds use `$SAKANA_HOME/credentials.json`
-  (owner-only, plain text; `SAKANA_HOME` defaults to `~/.sakana`).
-- Env: `SAKANA_API_KEY`, `SAKANA_MODEL`, and `SAKANA_REASONING_EFFORT` override the defaults.
+- Set `SAKANA_BASE_URL` to the API base URL, such as `http://localhost:8000/v1`.
+  The CLI appends `/responses` for inference and `/models` for discovery.
+- Set `SAKANA_API_KEY` in the environment when the provider requires a bearer
+  token. It is required for the default Sakana API. With a custom endpoint
+  and no key, the CLI omits the `Authorization` header. Saved account keys
+  are never read, written or deleted by the CLI for model access.
+- A custom `$SAKANA_HOME/providers.json` selects its first provider and its
+  own `env_keys`. `SAKANA_HOME` defaults to `~/.sakana`.
+- `SAKANA_MODEL` and `SAKANA_REASONING_EFFORT` override the defaults.
 - Theme: the terminal UI asks the terminal for its background and paints a
   dark or a light palette to match; `SAKANA_THEME=dark` or `light` forces one.
 - Web search: the provider's `web_search` tool is on by default. Switch it
@@ -129,8 +128,9 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
   `[runtime.client] web_search = false` in `$SAKANA_HOME/config.toml`.
   `doctor` reports the effective setting.
 - Configuration reference: see [Configuration Reference (`config.toml`)](../docs/USER_GUIDE.md#4-configuration-reference-configtoml) for supported keys, types, precedence, and working examples.
-- `doctor` exits non-zero when no key is configured, so it works as a
-  preflight check in scripts.
+- `sakana doctor` checks local settings without contacting the provider.
+  It exits non-zero if neither a custom endpoint nor a key is configured,
+  or if the selected engine fails to load.
 
 ## Updates
 

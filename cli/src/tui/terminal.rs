@@ -124,7 +124,7 @@ impl Drop for TerminalGuard {
 /// RAII guard for the session: raw mode + bracketed paste, but NO alternate
 /// screen — the chat shares the main buffer with the shell so finalized
 /// output lands in real scrollback. (`TerminalGuard` above remains for
-/// onboarding, the one genuinely full-screen flow.) Stderr is redirected exactly as
+/// the full-screen session picker.) Stderr is redirected exactly as
 /// for the alt screen; a stray `eprintln!` would corrupt real scrollback
 /// permanently, which is worse, not better.
 pub struct RawGuard;
@@ -183,7 +183,7 @@ fn push_keyboard_enhancement() {
 }
 
 /// Whether this process has a keyboard-flags push to pop. `restore` also runs
-/// with none (onboarding before the session, a panic hook after a guard
+/// with none (the session picker before chat, a panic hook after a guard
 /// drop), and a pop there would take the flags of whatever launched us.
 static KEYBOARD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
