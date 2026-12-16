@@ -1,0 +1,89 @@
+# Oh My Sakana (OMS)
+
+[English](README.md) · 简体中文
+
+<p align="center">
+  <img src="assets/oms-logo.png" alt="Oh My Sakana" width="128" />
+</p>
+
+<p align="center">
+  <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
+</p>
+
+Oh My Sakana 是一款可扩展的终端编程助手。你可以在项目目录里启动 `sakana` 与它对话，也可以在脚本里调用它来执行任务。
+OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，命令和配置可能会调整。
+
+<p align="center">
+  <img src="assets/cli.png" alt="在终端中让编程助手用 Three.js 创建可交互的三维鱼群" width="640" />
+</p>
+
+## 安装
+
+### Oh My Sakana CLI（macOS、Linux）
+
+请先安装 Git、稳定版 Rust（含 Cargo）和本机 C/C++ 编译工具链，然后运行以下命令。
+
+```sh
+cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
+```
+
+Cargo 默认将可执行文件安装到 `~/.cargo/bin`。如果电脑上装有多个版本，可以用 `command -v sakana` 检查实际路径，或直接运行 `~/.cargo/bin/sakana`。
+
+源码安装的版本不会自动更新。需要更新时，重新运行上面的安装命令即可。仓库已包含预编译的 Wasm 组件。
+
+如果已克隆仓库，也可以在仓库根目录运行 `cargo install --path cli --locked`。详见[本地构建说明](cli/README.md#build)。
+
+## 配置
+
+下面的示例使用内置的服务商配置。假设本地网关在 8000 端口提供兼容 OpenAI Responses API 的服务，请在启动 `sakana` 的终端中设置环境变量，将 `your-model-id` 换成网关支持的模型 ID。如果网关要求 Bearer 令牌，还需设置 `SAKANA_API_KEY`。
+
+```sh
+export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
+export SAKANA_MODEL=your-model-id
+sakana doctor
+```
+
+`sakana doctor` 只检查本地配置，不会向模型发送请求。如果使用自定义的 `$SAKANA_HOME/providers.json`（默认路径为 `~/.sakana/providers.json`），CLI 会选择其中的第一个服务商，并按其 `env_keys` 读取环境变量。
+
+CLI 从环境变量读取模型凭据，忽略桌面应用保存的密钥。使用默认的 Sakana API 时，必须设置 `SAKANA_API_KEY`。`sakana exec` 和 `sakana resume` 也使用相同的配置。详见[服务商配置](cli/README.md#auth--environment)。
+
+## 使用
+
+在项目目录中，根据需要选择一条命令运行。
+
+```sh
+sakana                            # 启动交互式会话
+sakana resume --last              # 恢复最近一次会话
+sakana exec "介绍一下这个项目"    # 执行一次任务后退出
+```
+
+在交互式会话中输入 `/help`，即可查看命令和快捷键。
+
+## 文档
+
+- 用户指南（[英文](docs/USER_GUIDE.md#2-interactive-cli-sakana-tui) / [日文](docs/USER_GUIDE_JA.md#2-対話型-clisakana-tui)）介绍安装、交互操作、脚本调用、权限和配置。
+- [CLI 参考](cli/README.md)列出了命令、快捷键和非交互模式参数。
+- [核心库文档](core/README.md)介绍 Rust API、构建与测试方法以及 TypeScript 绑定。
+
+## 参与贡献
+
+描述问题时，请提供复现步骤、预期结果和实际输出。分享日志前，请删除密钥和私人信息。
+
+- 贡献指南（[英文](CONTRIBUTING.md) / [日文](CONTRIBUTING_JA.md)）
+
+## 项目来源
+
+OMS 是基于 Sakana AI 的 [Sakana Code](https://github.com/SakanaAI/SakanaCode) 独立维护的项目。上游的[桌面应用](https://sakana.ai/code)、安装脚本和 crates.io 软件包与 OMS 分开发布。
+
+### 上游资料
+
+- [Sakana Code 支持说明](SUPPORT.md)
+- 隐私政策（[英文](PRIVACY_POLICY.md) / [日文](PRIVACY_POLICY_JA.md)）
+- 安全政策（[英文](SECURITY.md) / [日文](SECURITY_JA.md)）
+
+## 许可证
+
+Copyright 2026 Sakana AI K.K. 本仓库的第一方代码采用 [Apache License 2.0](LICENSE)。第三方代码和资源保留各自的许可证。
+
+仓库中复制的 Wasmtime WIT 文件沿用[上游许可证](core/third_party/wasmtime-wasi-http-46.0.1_wit/LICENSE)。
+运行 `sakana show-license` 可查看当前构建包含的许可声明。只有在构建时嵌入了第三方许可证文本，才会提供 `sakana show-third-party-licenses` 命令。
