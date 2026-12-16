@@ -1,6 +1,6 @@
 # Oh My Sakana (OMS)
 
-English · [简体中文](README_ZH.md)
+English · [简体中文](README_ZH.md) · [日本語](README_JA.md)
 
 <p align="center">
   <img src="assets/oms-logo.png" alt="Oh My Sakana" width="128" />
