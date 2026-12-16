@@ -4,9 +4,8 @@
 //! selector owns the screen, because choosing which conversation to reopen is
 //! its own task, not a dropdown over a conversation you are still reading.
 //! Reached two ways: `sakana resume` opens it before any session starts,
-//! and `/resume` opens it mid-session (the inline surface suspends the way it
-//! does for `/login`). What comes back is a [`Picked`], which the caller turns
-//! into a resume-respawn.
+//! and `/resume` opens it mid-session. The caller uses [`Picked`] to
+//! decide which session to reopen.
 //!
 //! [`SessionPicker`] is the pure half — list, search, selection, painted rows —
 //! and [`run`] is the loop that owns the alt screen and the keyboard. Every

@@ -23,8 +23,6 @@ pub enum Status {
     Done,
     /// The last operation failed and the user has not typed since.
     Error,
-    /// The sign-in screen is up; nothing runs until the user signs in.
-    SignIn,
 }
 
 /// The status the terminal is known to hold; `None` before the first report
@@ -69,7 +67,6 @@ fn report(status: Status) -> String {
         Status::Working => "working",
         Status::Done => "done",
         Status::Error => "error",
-        Status::SignIn => "blocked:kind=auth",
     };
     format!("\x1b]7501;state={state}:app=sakana-code\x1b\\")
 }
@@ -96,10 +93,6 @@ mod tests {
         assert_eq!(
             report(Status::Error),
             "\x1b]7501;state=error:app=sakana-code\x1b\\"
-        );
-        assert_eq!(
-            report(Status::SignIn),
-            "\x1b]7501;state=blocked:kind=auth:app=sakana-code\x1b\\"
         );
     }
 

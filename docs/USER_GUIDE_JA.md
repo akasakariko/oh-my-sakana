@@ -2,7 +2,7 @@
 
 [English](USER_GUIDE.md) | [日本語](USER_GUIDE_JA.md)
 
-Sakana Code（サカナコード）は、**macOS デスクトップアプリ（GUI）** および macOS / Linux 向けの **ターミナル CLI（`sakana`）** として利用できる AI コーディング・ナレッジエージェントです。両インターフェースは共通の Rust コア（`sakanacode-core`）、セッションストア、認証情報、スキル、および WebAssembly プラグイン実行基盤を共有しています。
+Sakana Code（サカナコード）は、**macOS デスクトップアプリ（GUI）** および macOS / Linux 向けの **ターミナル CLI（`sakana`）** として利用できる AI コーディング・ナレッジエージェントです。両インターフェースは共通の Rust コア（`sakanacode-core`）、セッションストア、スキル、および WebAssembly プラグイン実行基盤を共有しています。
 
 ---
 
@@ -125,15 +125,15 @@ macOS または Linux で OMS 版をインストールします（[必要な環�
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-サインインと動作確認：
+CLI はプロバイダーの環境変数からモデル用の API キーを読み取ります。デスクトップアプリに保存したキーは使用しません。既定の Sakana API を利用する場合は、シェルまたは起動スクリプトで `SAKANA_API_KEY` を設定してください。ローカルの Responses API サーバーを使う場合は、接続先とモデル ID を指定し、サーバーが認証を要求する場合にのみキーを設定します。
 
 ```sh
-sakana login             # ブラウザサインインを開く（SSH 接続時は手動貼り付けに自動フォールバック）
-sakana login --manual    # ターミナル上で API キーを直接手動貼り付け
-sakana login --browser   # ブラウザサインインを強制
-sakana doctor            # 設定、認証状態、サンドボックス対応状況を確認
-sakana logout            # 保存されている API キーを削除
+export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
+export SAKANA_MODEL=your-model-id
+sakana doctor            # モデルにリクエストを送信せずに設定を確認
 ```
+
+独自の接続先を指定してキーを設定しない場合、`Authorization` ヘッダーは送信されません。ヘッドレス実行やセッションの再開にも同じ設定が適用されます。
 
 ### セッションの開始と再開
 
@@ -168,8 +168,6 @@ sakana resume --last --fork   # セッション（名前・ID・--last で指定
 | `/resume` | セッションピッカーを開き、このワークスペースの過去セッションに切り替え |
 | `/fork` | 現在のセッションを新しいセッションにコピーして続行（元のセッションは `/resume` に残る） |
 | `/rename <name>` | `/resume` で見つけやすいようにセッションに名前を付与（空文字で解除） |
-| `/login` | サインインして API キーを保存 |
-| `/logout` | サインアウトして保存された API キーを削除 |
 | `/exit`（別名: `/quit`） | Sakana Code を終了 |
 
 ### セッションの目標（OMS）
@@ -301,7 +299,7 @@ cat prompt.txt | sakana exec -
 
 | 環境変数 | 説明 |
 | --- | --- |
-| `SAKANA_API_KEY` | モデルリクエストの認証に使用する API キー |
+| `SAKANA_API_KEY` | モデルリクエストの認証に使用する API キー（既定の API では必須） |
 | `SAKANA_BASE_URL` | API ベース URL（デフォルト: `https://api.sakana.ai/v1`） |
 | `SAKANA_MODEL` | デフォルトで使用するモデル名 |
 | `SAKANA_REASONING_EFFORT` | デフォルトの推論エフォート（`high`, `xhigh`） |
@@ -315,7 +313,7 @@ cat prompt.txt | sakana exec -
 | パス | 用途 |
 | --- | --- |
 | `~/.sakana/config.toml` | ユーザー設定（デフォルトモデル、`[runtime.client] web_search`、Wasm ツール登録など） |
-| `~/.sakana/credentials.json` | Linux および未署名ビルドでの認証情報ファイル（`0600` 権限。署名済み macOS ビルドはキーチェーンを使用） |
+| `~/.sakana/credentials.json` | デスクトップアプリまたはプラグインの認証情報ファイル（`0600` 権限）。CLI は保存済みのモデル用キーを使用しません。 |
 | `~/.sakana/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
 | `~/.sakana/skills/<name>/SKILL.md` | 全ワークスペースで読み込まれるユーザー共通スキル |
 | `~/.agents/skills/<name>/SKILL.md` | 他のエージェントとも共有できるユーザー共通スキル |
@@ -344,7 +342,7 @@ Sakana Code は、ユーザー共通およびプロジェクト個別で、手�
 | **グローバル / ユーザ** | `~/.sakana/config.toml`<br>（または `$SAKANA_HOME/config.toml`） | すべてのワークスペース共通。主な設定は `[runtime.client]`、`[runtime.context]`、`[runtime.tool_activation]`、`[runtime.tool_services]`、`[runtime.component_parameters]` です。 |
 | **プロジェクト / ワークスペース** | `<workspace>/.sakana/config.toml` | リポジトリにコミットして共有できます。そのワークスペースの `[runtime.middleware_activation]` を制御します。全体設定が有効であれば、明示的に無効化していないミドルウェアは有効です。 |
 
-> **セキュリティに関する注意：** API キーや秘密情報を `config.toml` に記述しないでください。認証情報は macOS キーチェーン（`sakanacode`）またはアクセス権限が制限された `~/.sakana/credentials.json`（`0600`）に安全に保存されます。
+> **セキュリティに関する注意：** API キーや秘密情報を `config.toml` に記述しないでください。CLI のモデル用キーはプロバイダーの環境変数に設定してください。
 
 ### 設定キー一覧
 

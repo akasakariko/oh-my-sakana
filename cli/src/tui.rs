@@ -1,9 +1,7 @@
 //! Interactive terminal UI. The chat renders INLINE in the main terminal
 //! buffer (see [`render`]): finalized output becomes real scrollback, and
-//! only a small live tail repaints. This layer owns the pieces both the
-//! session loop and the alt-screen onboarding flow share — client and engine
-//! setup, the input thread, model discovery — and the event fold seam
-//! ([`app::App`]) is the same in-process seam the Tauri GUI drives.
+//! only a small live tail repaints. This layer owns client setup, the
+//! input thread, model discovery and the event loop.
 
 mod app;
 mod banner;
@@ -13,7 +11,6 @@ mod fish;
 mod input;
 mod markdown;
 mod notice;
-mod onboarding;
 // `main` takes the terminal's token through this before any thread starts.
 pub mod program_resume;
 mod progress;
@@ -77,12 +74,9 @@ pub(crate) fn spawn_model_discovery() -> oneshot::Receiver<Vec<String>> {
     models_rx
 }
 
-/// The key the client is built with: the environment's, else the stored one.
+/// Background requests use the same provider environment as inference.
 fn api_key() -> String {
-    providers::active()
-        .api_key_from_env()
-        .or_else(sakanacode_core::credentials::load_api_key)
-        .unwrap_or_default()
+    providers::active().api_key_from_env().unwrap_or_default()
 }
 
 /// Ask the provider for the user's quota, for `/usage`.

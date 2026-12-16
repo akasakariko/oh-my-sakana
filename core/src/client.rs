@@ -222,14 +222,14 @@ impl LlmClient {
 
     /// Build from env: SAKANA_BASE_URL (else the active provider's),
     /// SAKANA_API_KEY, SAKANA_MODEL, and SAKANA_REASONING_EFFORT. Falls back
-    /// to the key saved by `sakana login`.
+    /// to the system key saved by a frontend. The CLI uses `new_http` instead.
     pub fn from_env() -> Result<Self, anyhow::Error> {
         let provider = crate::providers::active();
         let base_url = provider.resolved_base_url();
         let api_key = provider
             .api_key_from_env()
             .or_else(crate::credentials::load_api_key)
-            .context("no API key: run `sakana login` or set SAKANA_API_KEY")?;
+            .context("no API key: set SAKANA_API_KEY")?;
         let model = std::env::var("SAKANA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
         let effort = std::env::var("SAKANA_REASONING_EFFORT").unwrap_or_default();
         Ok(Self::new_http(base_url, api_key, model).with_reasoning_effort(&effort))

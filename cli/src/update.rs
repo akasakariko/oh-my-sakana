@@ -25,8 +25,6 @@ use base64::Engine;
 use semver::Version;
 use tokio::sync::mpsc;
 
-use sakanacode_core::providers;
-
 /// The running version: the stamp CI bakes into release builds, else the
 /// crate version.
 pub const VERSION: &str = match option_env!("SAKANA_RELEASE_VERSION") {
@@ -164,11 +162,7 @@ pub fn install() -> Result<()> {
         }
         println!("  {PATH_LINE}");
     }
-    if providers::active().api_key_from_env().is_none()
-        && sakanacode_core::credentials::load_api_key().is_none()
-    {
-        println!("next: sakana login");
-    }
+    println!("next: sakana doctor");
     Ok(())
 }
 

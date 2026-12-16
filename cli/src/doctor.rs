@@ -9,10 +9,8 @@ use sakanacode_core::providers;
 use crate::cli::PermissionMode;
 use crate::spawn::{self, ClientSettings};
 
-/// Report the EFFECTIVE configuration (after env resolution and the
-/// permission flags) and whether a usable API key exists. Prints to stdout and
-/// exits non-zero when no key is found — or when a selected `--engine` fails
-/// its load probe — so scripts can use it as a preflight check.
+/// Check provider configuration and the selected engine without making a
+/// model request. An explicit endpoint can handle authentication itself.
 pub async fn run(
     cwd: &Path,
     mode: PermissionMode,
@@ -28,10 +26,7 @@ pub async fn run(
         ..
     } = client;
 
-    // Mirror `Client::from_env`'s key resolution: SAKANA_API_KEY first, then the
-    // key stored by `login`.
-    let has_env_key = providers::active().api_key_from_env().is_some();
-    let has_key = has_env_key || sakanacode_core::credentials::load_api_key().is_some();
+    let api_key = spawn::model_api_key(&base);
     let in_git = cwd.ancestors().any(|p| p.join(".git").exists());
 
     println!("sakana doctor");
@@ -42,18 +37,12 @@ pub async fn run(
     println!("  model      {model}");
     println!("  effort     {}", effort.as_deref().unwrap_or("none"));
     println!("  web search {}", if *web_search { "on" } else { "off" });
-    println!(
-        "  api key    {}",
-        if has_key {
-            if has_env_key {
-                "found (env)"
-            } else {
-                "found (login)"
-            }
-        } else {
-            "MISSING — run `sakana login`"
-        }
-    );
+    let key_status = match &api_key {
+        Ok(key) if key.is_empty() => "unset (no Authorization header)",
+        Ok(_) => "found (env)",
+        Err(_) => "missing",
+    };
+    println!("  api key    {key_status}");
     // The same resolution a run performs, so doctor gates on it too.
     let engine_check = spawn::resolve_engine(engine, cwd);
     match &engine_check {
@@ -99,6 +88,6 @@ pub async fn run(
         None => println!("  log        none — no home folder"),
     }
 
-    anyhow::ensure!(has_key, "no API key configured (run `sakana login`)");
+    api_key?;
     engine_check.map(drop)
 }

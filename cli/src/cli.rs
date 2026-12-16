@@ -9,8 +9,6 @@
 //!   - `exec [PROMPT]` / `-p`        → one headless turn; stdin when piped.
 //!   - `module list|check`           → inspect / validate wasm middlewares.
 //!   - `module new|build`            → scaffold / build wasm plugins.
-//!   - `login [--manual|--browser]`  → store an API key on this machine.
-//!   - `logout`                      → remove the stored API key.
 //!   - `doctor`                      → report effective config + auth state.
 //!   - `update`                      → install the latest release now.
 //!   - `install`                     → adopt this release binary as the
@@ -38,7 +36,7 @@ use clap::{Parser, Subcommand, ValueEnum};
     version = crate::update::VERSION,
     about = "Sakana Code — a coding agent in your terminal.",
     disable_help_subcommand = true,
-    after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana login                 sign in and store an API key\n  sakana doctor                check config + auth\n  sakana update                install the latest release"
+    after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana doctor                check provider config and sandbox\n  sakana update                install the latest release\n\nPROVIDER:\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
 )]
 pub struct Cli {
     /// Override the model for this run (over SAKANA_MODEL).
@@ -146,24 +144,12 @@ pub enum Command {
         #[arg(long, requires = "target")]
         fork: bool,
     },
-    /// Sign in and store an API key on this machine.
-    Login {
-        /// Paste an API key manually instead of the browser flow.
-        #[arg(long, conflicts_with = "browser")]
-        manual: bool,
-        /// Use the browser sign-in flow (the default, except over SSH or
-        /// without a display, where the paste flow is used).
-        #[arg(long)]
-        browser: bool,
-    },
-    /// Remove the stored API key from this machine.
-    Logout,
     /// Inspect and validate the project's wasm middleware modules.
     Module {
         #[command(subcommand)]
         cmd: ModuleCmd,
     },
-    /// Validate the environment, auth, and workspace.
+    /// Check the model endpoint, API key configuration, and workspace.
     Doctor,
     /// Install the latest release now. Release builds also update in the
     /// background while the terminal UI runs (`SAKANA_DISABLE_AUTOUPDATE=1`
@@ -175,8 +161,7 @@ pub enum Command {
     Install,
     /// Print the complete license texts and required notices for this build.
     /// The output goes to stdout and can be saved with
-    /// `sakana show-license > licenses.txt`. It works offline and without
-    /// login.
+    /// `sakana show-license > licenses.txt`. It works offline.
     ShowLicense,
     /// Page the third-party license texts this binary embeds with `less`.
     ///
@@ -409,31 +394,6 @@ mod tests {
         assert!(parse(&[]).command.is_none());
     }
 
-    #[test]
-    fn login_variants() {
-        match parse(&["login"]).command {
-            Some(Command::Login { manual, browser }) => {
-                assert!(!manual);
-                assert!(!browser);
-            }
-            other => panic!("expected Login, got {other:?}"),
-        }
-        match parse(&["login", "--manual"]).command {
-            Some(Command::Login { manual, browser }) => {
-                assert!(manual);
-                assert!(!browser);
-            }
-            other => panic!("expected Login, got {other:?}"),
-        }
-        match parse(&["login", "--browser"]).command {
-            Some(Command::Login { manual, browser }) => {
-                assert!(!manual);
-                assert!(browser);
-            }
-            other => panic!("expected Login, got {other:?}"),
-        }
-    }
-
     /// `exec` takes an optional prompt and the output flags; bare `-p` (the
     /// stdin shape) parses as the `-` sentinel; `-p` with a value carries it.
     #[test]
@@ -507,8 +467,13 @@ mod tests {
     }
 
     #[test]
-    fn logout_and_doctor_are_subcommands() {
-        assert!(matches!(parse(&["logout"]).command, Some(Command::Logout)));
+    fn provider_configuration_is_external() {
+        for command in ["login", "logout"] {
+            assert_eq!(
+                try_parse(&[command]).unwrap_err().kind(),
+                clap::error::ErrorKind::InvalidSubcommand
+            );
+        }
         assert!(matches!(parse(&["doctor"]).command, Some(Command::Doctor)));
     }
 

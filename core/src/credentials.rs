@@ -91,7 +91,7 @@ fn validate(what: &str, part: &str, allow_separator: bool) -> Result<()> {
 const SYSTEM_NAMESPACE: &str = "system";
 const SYSTEM_KEY: &str = "api_key";
 
-/// API key saved by a previous `sakana login`.
+/// System API key saved by a frontend.
 pub fn load_api_key() -> Option<String> {
     get(SYSTEM_NAMESPACE, SYSTEM_KEY)
 }

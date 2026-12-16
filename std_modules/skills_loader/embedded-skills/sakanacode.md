@@ -15,7 +15,8 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 ## Key facts
 
 - **Platforms:** The Desktop app runs on macOS (universal binary). The terminal CLI (`sakana`) runs on macOS and Linux.
-- **Sign-in:** Authenticate via browser (`sakana login` in CLI, or **Settings → Account → Sign in** in the GUI) or paste an API key (`sakana login --manual`, `SAKANA_API_KEY`, or the API Key field in **Settings → Account**). Signed macOS builds share credentials via the macOS Keychain (`sakanacode`).
+- **CLI model access:** Set `SAKANA_BASE_URL` to a Responses API endpoint and `SAKANA_MODEL` to a model ID. Supply `SAKANA_API_KEY` through the environment if the endpoint needs a bearer token. The default endpoint requires a key. The CLI ignores saved account keys.
+- **Desktop sign-in:** Use **Settings → Account → Sign in** or the API Key field in the GUI.
 - **UI language:** English and Japanese (follows OS language by default; configurable in **Settings → General → Language**).
 - **Models & Effort:** Defaults to Sakana AI's `Fugu Max` model optimized for agentic coding and tool use, with selectable reasoning effort (`high`, `xhigh`).
 
@@ -23,7 +24,7 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 
 - `sakana` — Launch interactive TUI in the current directory (`-C <dir>` to specify workspace).
 - `sakana resume` — Open interactive picker to reopen a past session (`sakana resume --last` for most recent, or `sakana resume "<name or id>"`).
-- `sakana doctor` — Verify configuration, credentials, and sandbox support.
+- `sakana doctor` — Inspect provider configuration and sandbox support without contacting the model.
 - `sakana update` — Update to the latest CLI release.
 
 ### CLI Slash Commands
@@ -41,7 +42,6 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 | `/clear` | Clear the screen and start a fresh chat session |
 | `/resume` | Reopen a past session in this workspace |
 | `/rename <name>` | Name the current session so `/resume` can find it |
-| `/login` / `/logout` | Sign in or remove the stored API key |
 | `/exit` (or `/quit`) | Quit Sakana Code |
 
 ### CLI Keyboard Shortcuts
@@ -86,7 +86,7 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 
 ### Configuration Reference (`config.toml`)
 
-Sakana Code accepts hand-authored TOML configuration at the global level (`~/.sakana/config.toml` or `$SAKANA_HOME/config.toml`) and the project level (`<workspace>/.sakana/config.toml`). Secrets such as API keys are stored in the OS Keychain or `~/.sakana/credentials.json` and are **never** stored in `config.toml`.
+Sakana Code accepts hand-authored TOML configuration at the global level (`~/.sakana/config.toml` or `$SAKANA_HOME/config.toml`) and the project level (`<workspace>/.sakana/config.toml`). Keep secrets out of `config.toml`. The CLI reads model keys from the provider environment. Desktop and plugin credentials can use the OS Keychain or `~/.sakana/credentials.json`.
 
 **Precedence:**
 For settings available from multiple sources: explicit CLI flags > environment variables > the applicable config file > built-in defaults. Project configuration controls middleware activation only; it does not override global settings.

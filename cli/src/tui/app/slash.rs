@@ -10,7 +10,6 @@ mod compact;
 mod copy;
 mod init;
 pub(super) mod learn;
-mod logout;
 mod model;
 mod rename;
 
@@ -193,20 +192,6 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: rename::run,
     },
     SlashCmd {
-        name: "login",
-        aliases: &[],
-        desc: "Sign in and store an API key on this machine",
-        needs_idle: true,
-        run: login,
-    },
-    SlashCmd {
-        name: "logout",
-        aliases: &[],
-        desc: "Sign out and remove the stored API key",
-        needs_idle: false,
-        run: logout::run,
-    },
-    SlashCmd {
         name: "exit",
         aliases: &["quit"],
         desc: "Quit Sakana Code",
@@ -295,12 +280,6 @@ fn fork(app: &mut App, _args: &str) {
     } else {
         app.note("· Nothing to fork yet".to_string());
     }
-}
-
-/// `/login`: the sign-in picker takes the whole screen and the session
-/// respawns with the new key, so `tui::run` owns the flow.
-fn login(app: &mut App, _args: &str) {
-    app.request = Some(Request::Login);
 }
 
 fn exit(app: &mut App, _args: &str) {
@@ -506,7 +485,7 @@ mod tests {
             gated,
             [
                 "model", "effort", "init", "learn", "compact", "copy", "edit", "clear", "resume",
-                "fork", "login"
+                "fork"
             ]
         );
 

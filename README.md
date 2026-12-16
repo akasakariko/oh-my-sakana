@@ -35,7 +35,17 @@ With Git, current stable Rust/Cargo and a native C/C++ toolchain installed:
 
 ```sh
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
-sakana login
+```
+
+Configure your provider in the shell or launcher that starts `sakana`.
+For example, if a local gateway serves the OpenAI Responses API on port 8000,
+use its base URL and model ID. Supply `SAKANA_API_KEY` through the environment
+if the gateway requires a bearer token.
+
+```sh
+export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
+export SAKANA_MODEL=your-model-id
+sakana doctor
 sakana
 ```
 
@@ -48,9 +58,10 @@ already checked in.
 From a local checkout, run `cargo install --path cli --locked` at the
 repository root. For more details see the [CLI guide](cli/README.md#build).
 
-For SSH or headless sign-in, use `sakana login --manual`. Setting
-`SAKANA_API_KEY` skips login. `sakana doctor` checks configuration,
-authentication and sandbox support.
+The CLI reads model credentials only from the provider environment. Saved
+desktop keys are ignored. Without a custom endpoint, set `SAKANA_API_KEY`
+for the default Sakana API. The same settings apply to `sakana exec` and
+`sakana resume`. See [provider configuration](cli/README.md#auth--environment).
 
 ### Desktop app from official releases (macOS)
 

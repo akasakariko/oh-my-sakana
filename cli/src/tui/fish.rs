@@ -1,12 +1,7 @@
 //! The swimming fish — sakanacode's identity mark.
 //!
-//! Every animated appearance of the fish builds on this one component:
-//! [`Swim`] holds the continuous position, and [`line`]/[`line_in`] render
-//! it swimming the full-width water. The chat shows that line above the
-//! working words in its always-reserved live region (`transcript.rs`), and
-//! the onboarding screen shows the same line under its header — one fish,
-//! identical everywhere. (The static school in the banner is layout art,
-//! not animation — it lives in `banner.rs`.)
+//! The chat draws the swimming fish above the working words. The static
+//! school in the startup banner lives in banner.rs.
 //!
 //! Mode is body language only: motion (still at rest, swimming while busy)
 //! and coat (soft red, brand red, water blue) — geometry never changes with
@@ -16,7 +11,7 @@
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use super::theme::{self, glyph};
+use super::theme::glyph;
 
 /// The narrowest aquarium (in cells), for tiny terminals.
 const ROAM_MIN: usize = 7;
@@ -81,11 +76,6 @@ fn swimming(swim: &Swim, bound: usize, style: Style) -> Vec<Span<'static>> {
     ]
 }
 
-/// The aquarium line in the fish's default coat, soft brand red.
-pub fn line(swim: &Swim, width: u16) -> Line<'static> {
-    line_in(swim, width, theme::brand_soft())
-}
-
 /// The aquarium line in a caller-chosen coat: the lone fish on a line of
 /// its own, roaming the screen-wide lane. Words never render here — mode is
 /// expressed only through the coat and whether it moves.
@@ -100,6 +90,7 @@ pub fn line_in(swim: &Swim, width: u16, color: Color) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme;
 
     /// Drive `n` ticks and collect each position.
     fn path(swim: &mut Swim, n: usize, busy: bool, bound: usize) -> Vec<usize> {
@@ -117,7 +108,7 @@ mod tests {
         let mut swim = Swim::default();
         path(&mut swim, roam_bound(120), true, roam_bound(120));
         assert_eq!(swim.pos, roam_bound(120), "reaches the far wall");
-        let row = flat(&line(&swim, 120).spans);
+        let row = flat(&line_in(&swim, 120, theme::brand_soft()).spans);
         assert_eq!(
             row.trim_end().len(),
             118,
@@ -152,7 +143,7 @@ mod tests {
             let mut swim = Swim::default();
             path(&mut swim, 100, true, roam_bound(120));
             // Painted at the narrow width before any tick has run.
-            let row = flat(&line(&swim, 40).spans);
+            let row = flat(&line_in(&swim, 40, theme::brand_soft()).spans);
             assert!(row.contains(glyph::FISH), "the fish is on screen: {row:?}");
             assert_eq!(row.trim_end().len(), 38, "inside the right margin");
             swim.tick(busy, roam_bound(40));
@@ -179,9 +170,9 @@ mod tests {
         assert_eq!(swim.pos, 10, "rest: the fish stays where the turn left it");
     }
 
-    /// The default coat is the soft brand red; a caller can pick another.
+    /// The fish uses the color selected by the caller.
     #[test]
-    fn the_coat_defaults_to_brand_red_and_is_configurable() {
+    fn the_coat_is_configurable() {
         let fish_style = |l: Line| {
             l.spans
                 .iter()
@@ -190,7 +181,10 @@ mod tests {
                 .expect("a fish span")
         };
         let swim = Swim::default();
-        assert_eq!(fish_style(line(&swim, 80)).fg, Some(theme::brand_soft()));
+        assert_eq!(
+            fish_style(line_in(&swim, 80, theme::brand_soft())).fg,
+            Some(theme::brand_soft())
+        );
         assert_eq!(
             fish_style(line_in(&swim, 80, theme::water())).fg,
             Some(theme::water())

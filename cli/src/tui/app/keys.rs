@@ -1143,27 +1143,17 @@ mod tests {
         assert_eq!(app.take_request(), None, "the flag is consumed");
     }
 
-    /// /login raises the flag `tui::run` consumes to run the suspend flow —
-    /// only when idle (the flow respawns the session, which would kill a
-    /// running turn). No test drives /logout end-to-end: its effect handler
-    /// touches the real credential vault.
     #[tokio::test]
-    async fn slash_login_requests_the_suspend_flow_only_when_idle() {
+    async fn account_commands_are_unknown_and_leave_the_session_open() {
         let mut app = mk();
-        app.composer.set("/login".to_string());
-        app.submit();
-        assert_eq!(app.take_request(), Some(Request::Login));
-
-        let mut app = mk();
-        app.op = Operation::Turn(TurnState::new("t".into()));
-        app.composer.set("/login".to_string());
-        app.submit();
-        assert_eq!(app.take_request(), None);
-        assert!(app
-            .transcript
-            .blocks()
-            .iter()
-            .any(|b| matches!(b, Block::Raw(t) if t.contains("is running")),));
+        for command in ["/login", "/logout"] {
+            app.composer.set(command.to_owned());
+            app.submit();
+            assert!(
+                matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("Unknown command"))
+            );
+            assert!(!app.should_quit && app.take_request().is_none());
+        }
     }
 
     /// /exit quits; an unknown command hints instead of submitting.

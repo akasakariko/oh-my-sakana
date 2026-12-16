@@ -46,9 +46,10 @@ After changing exported Rust types, run
 `cargo test --manifest-path core/Cargo.toml export_bindings`.
 After changing `protocol/`, run `./protocol/check-contracts.sh`.
 
-For CLI development, `SAKANA_API_KEY` skips `sakana login`, and `SAKANA_HOME`
-(default `~/.sakana`) isolates state; use a temp directory. `SAKANA_BASE_URL`,
-`SAKANA_MODEL`, and `SAKANA_REASONING_EFFORT` override defaults.
+For CLI development, isolate state with a temporary `SAKANA_HOME` (default
+`~/.sakana`). Configure a Responses API endpoint with `SAKANA_BASE_URL` and
+supply `SAKANA_API_KEY` if required. `SAKANA_MODEL` and
+`SAKANA_REASONING_EFFORT` override defaults.
 
 # Guidelines
 

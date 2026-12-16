@@ -108,7 +108,7 @@ running turn to stop.
 | Variable | Effect |
 | --- | --- |
 | `SAKANA_HOME` | Base directory for config, sessions, and credentials (default `~/.sakana`). |
-| `SAKANA_API_KEY` | API key override; `LlmClient::from_env` otherwise uses the key saved by `sakana login`. |
+| `SAKANA_API_KEY` | `LlmClient::from_env` falls back to the system credential. The CLI builds its client with `new_http` and reads model keys only from the provider environment. |
 | `SAKANA_MODEL` | Default model id. |
 | `SAKANA_REASONING_EFFORT` | Default reasoning effort. |
 | `SAKANA_MAX_RETRIES` | Overrides the default retry budget. |

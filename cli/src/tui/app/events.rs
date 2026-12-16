@@ -1533,11 +1533,11 @@ mod tests {
         use sakanacode_core::agent::UiKind;
 
         let mut app = mk();
-        assert!(app.take_exit_notes().is_empty());
+        assert!(app.exit_notes().is_empty());
 
         app.show_resumed_session("1786500123456-a7c3f10e".to_string());
         assert_eq!(
-            app.take_exit_notes(),
+            app.exit_notes(),
             vec!["Resume this session with:\n  sakana resume a7c3f10e"]
         );
 
@@ -1546,7 +1546,7 @@ mod tests {
             .unwrap();
         app.store.rename(&app.session_id, "bugfix").unwrap();
         assert_eq!(
-            app.take_exit_notes(),
+            app.exit_notes(),
             vec!["Resume this session with:\n  sakana resume bugfix"]
         );
 
@@ -1554,17 +1554,8 @@ mod tests {
             .rename(&app.session_id, "the flaky wasm hunt")
             .unwrap();
         assert_eq!(
-            app.take_exit_notes(),
+            app.exit_notes(),
             vec!["Resume this session with:\n  sakana resume \"the flaky wasm hunt\""]
-        );
-
-        // Sign-out (`/logout`) populates exit_notes ahead of shutdown and
-        // does not advertise resuming while signed out.
-        app.exit_notes
-            .push("Logged out. Key removed from this machine.".to_string());
-        assert_eq!(
-            app.take_exit_notes(),
-            vec!["Logged out. Key removed from this machine."]
         );
     }
 }

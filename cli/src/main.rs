@@ -4,8 +4,6 @@
 //!   resume [ID]        → reopen a past session; no id opens the picker.
 //!                        `--fork` opens a copy of it instead.
 //!   exec [PROMPT] / -p → one headless turn; prompt from stdin when piped.
-//!   login [--manual]   → store an API key on this machine.
-//!   logout             → remove the stored API key.
 //!   module list|check  → inspect middleware / validate Wasm (middleware + engine).
 //!   module new|build   → scaffold / build Wasm plugins.
 //!   doctor             → report the effective config + auth state.
@@ -25,7 +23,6 @@ mod licenses;
 mod logger;
 mod module;
 mod prefs;
-mod promotion_credit;
 mod sessions;
 mod spawn;
 mod tui;
@@ -136,27 +133,6 @@ async fn run(args: Cli) -> Result<()> {
             )
             .await
         }
-        Some(Command::Login { manual, browser }) => {
-            // Browser flow by default; paste-a-key on `--manual`, when the
-            // provider has no browser flow, or when no local browser can reach
-            // this host and `--browser` does not force it.
-            let no_browser_flow =
-                !manual && !browser && providers::active().sakana_console_url().is_none();
-            let no_browser_here = !manual && !browser && !no_browser_flow && browser_unavailable();
-            if no_browser_here {
-                eprintln!(
-                    "No local browser here (SSH session or no display); using the paste-a-key flow.\n\
-                     Pass `--browser` to use the browser flow anyway.\n"
-                );
-            }
-            let extra =
-                sakanacode_core::login::login(manual || no_browser_flow || no_browser_here).await?;
-            if let Some(credit) = promotion_credit::PromotionCredit::from_callback(&extra) {
-                eprintln!("{}", credit.grant_message(&jiff::tz::TimeZone::system()));
-            }
-            Ok(())
-        }
-        Some(Command::Logout) => logout(),
         Some(Command::Module { cmd }) => match cmd {
             ModuleCmd::List { verbose } => module::list(&cwd, verbose, args.json),
             ModuleCmd::Check { manifest } => module::check(&cwd, &manifest),
@@ -290,34 +266,6 @@ fn resumable(session: sessions::SessionSummary) -> Result<String> {
     Ok(session.transcript.id)
 }
 
-/// Remove the stored API key and point at the console for server-side revocation.
-/// True when the browser sign-in cannot finish on this machine: over SSH the
-/// browser runs elsewhere, so the console page's loopback POST never reaches
-/// this host; on Linux with no display there is no browser to open.
-fn browser_unavailable() -> bool {
-    no_local_browser(cfg!(target_os = "linux"), |key| {
-        std::env::var_os(key).is_some_and(|v| !v.is_empty())
-    })
-}
-
-fn no_local_browser(linux: bool, is_set: impl Fn(&str) -> bool) -> bool {
-    is_set("SSH_CONNECTION")
-        || is_set("SSH_TTY")
-        || (linux && !is_set("DISPLAY") && !is_set("WAYLAND_DISPLAY"))
-}
-
-fn logout() -> Result<()> {
-    if sakanacode_core::credentials::delete_api_key()? {
-        eprintln!("Logged out. Key removed from this machine.");
-        if let Some(console) = providers::active().sakana_console_url() {
-            eprintln!("To revoke the key server-side, delete it at {console}/api-keys");
-        }
-    } else {
-        eprintln!("Not logged in.");
-    }
-    Ok(())
-}
-
 /// The model for a run that neither the flag nor the environment names: the
 /// saved `/model` pick, else the built-in default, each only while `listed`
 /// offers it or is empty; else that list's first entry.
@@ -367,7 +315,7 @@ fn resolve_model(
 
 #[cfg(test)]
 mod tests {
-    use super::{no_local_browser, resolve_model, unnamed_model, DEFAULT_MODEL};
+    use super::{resolve_model, unnamed_model, DEFAULT_MODEL};
 
     fn some(s: &str) -> Option<String> {
         Some(s.to_string())
@@ -447,17 +395,5 @@ mod tests {
             effort([some("no-such-effort"), None, None]).as_deref(),
             Some(first)
         );
-    }
-
-    #[test]
-    fn ssh_or_displayless_linux_has_no_local_browser() {
-        let env = |set: &'static [&'static str]| move |key: &str| set.contains(&key);
-        assert!(no_local_browser(false, env(&["SSH_CONNECTION"])));
-        assert!(no_local_browser(true, env(&["SSH_TTY", "DISPLAY"])));
-        assert!(no_local_browser(true, env(&[])));
-        assert!(!no_local_browser(true, env(&["WAYLAND_DISPLAY"])));
-        assert!(!no_local_browser(true, env(&["DISPLAY"])));
-        // macOS and Windows have no display variable to check.
-        assert!(!no_local_browser(false, env(&[])));
     }
 }
