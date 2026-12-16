@@ -296,8 +296,14 @@ impl App {
 
     /// Record and submit a prompt, optionally marking it as a middleware command.
     fn submit_prompt_with_options(&mut self, text: String, is_cmd: bool) {
-        self.learning = Default::default();
         self.remember(&text);
+        self.send_prompt(text, is_cmd);
+    }
+
+    /// Send without recording a second history entry when a built-in
+    /// expands the command the user already typed into a model prompt.
+    pub(super) fn send_prompt(&mut self, text: String, is_cmd: bool) {
+        self.learning = Default::default();
         if self.is_busy() {
             // A running turn reads it before its next model call; otherwise
             // the core queues it behind the work already in line. Held until

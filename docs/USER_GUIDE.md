@@ -159,6 +159,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
 | `/effort [level]` | Switch reasoning effort (`high`, `xhigh`) |
+| `/init` | [Create a project guide](#project-instructions-oms) if the workspace has no `AGENTS.md` |
 | `/goal [objective]` | Set or inspect a persistent session goal; see [Session goals](#session-goals-oms) |
 | `/learn [instruction]` | [Review a rule or skill before saving it](#learning-from-a-session-oms) |
 | `/compact` | Compact conversation history to free up context window space |
@@ -171,6 +172,21 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/login` | Sign in and store an API key |
 | `/logout` | Sign out and remove the stored API key |
 | `/exit` (alias: `/quit`) | Quit Sakana Code |
+
+### Project instructions (OMS)
+
+Start `sakana` in the directory you want to document (or use `sakana -C <dir>`),
+then enter `/init` with no arguments. If `AGENTS.md` already exists there, the
+CLI skips the model call and leaves it alone.
+
+Like [Codex's `/init`](https://developers.openai.com/codex/cli/slash-commands/),
+this starts a normal model turn, not a fixed template or a `sakana init` shell
+command. The model inspects the project and writes a guide covering its layout,
+build and test commands, and contribution conventions. Normal tool permissions
+apply. In read-only mode the model is asked to show a draft instead.
+
+Review the file before committing it. The built-in instructions loader includes
+it on subsequent model calls. Use `/learn` to propose individual rules later.
 
 ### Session goals (OMS)
 

@@ -25,7 +25,8 @@ the `sakana` CLI and the `sakanacode-core` Rust library.
 
 ### Oh My Sakana CLI (macOS, Linux)
 
-This fork adds [`/goal`](docs/USER_GUIDE.md#session-goals-oms) and
+This fork adds [`/init`](docs/USER_GUIDE.md#project-instructions-oms),
+[`/goal`](docs/USER_GUIDE.md#session-goals-oms) and
 [`/learn`](docs/USER_GUIDE.md#learning-from-a-session-oms) to the interactive
 `sakana` CLI. The upstream installer and crates.io package do **not** install
 this fork.
@@ -40,7 +41,7 @@ sakana
 
 Cargo uses `~/.cargo/bin` by default. If you also have the upstream CLI,
 check `command -v sakana` and run `~/.cargo/bin/sakana` directly if needed.
-Check `/help` for `/learn` and `/goal`. To update, rerun the Cargo command
+Check `/help` for `/init`, `/goal` and `/learn`. To update, rerun the Cargo command
 above; source builds don't auto-update. The bundled Wasm components are
 already checked in.
 

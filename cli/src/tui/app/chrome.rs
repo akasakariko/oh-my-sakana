@@ -31,9 +31,23 @@ impl App {
             .rows((width as usize).saturating_sub(3).max(1))
     }
 
-    /// The slash palette's rows (none while it is closed).
-    fn palette_lines(&self) -> Vec<Line<'static>> {
-        slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds)
+    /// Two rules around the input, the input itself, and the status line.
+    fn composer_height(&self, width: u16) -> u16 {
+        3 + self.composer_rows(width).len().clamp(1, COMPOSER_MAX_ROWS) as u16
+    }
+
+    /// Scroll the palette within the space left above the composer, keeping
+    /// the selection visible even when middleware adds more commands.
+    fn palette_lines(&self, width: u16, available: u16) -> Vec<Line<'static>> {
+        let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
+        if rows.is_empty() {
+            return rows;
+        }
+        let limit = available.saturating_sub(self.composer_height(width)) as usize;
+        let start = (self.palette_selected + 1)
+            .min(rows.len())
+            .saturating_sub(limit);
+        rows.into_iter().skip(start).take(limit).collect()
     }
 
     /// Rows the inline tail occupies at `width`: live region + palette +
@@ -48,10 +62,14 @@ impl App {
         if let Some(modal) = &self.modal {
             return live + modal.lines(width, height.saturating_sub(live)).len() as u16;
         }
-        // Two composer rules and the status line.
-        let fixed = live + self.palette_lines().len() as u16 + 3;
-        let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS) as u16;
-        fixed + text_rows.min(height.saturating_sub(fixed)).max(1)
+        // Keep at least one input row. Do not let the command list push
+        // the last line of the transcript into immutable scrollback.
+        let base = (live + self.composer_height(width))
+            .min(height)
+            .max(live + 4);
+        let room = height.saturating_sub(base + 1) as usize;
+        let matches = slash::match_count(&self.composer.text, &self.ext_cmds);
+        base + matches.min(room) as u16
     }
 
     /// Paint the inline tail (live region, palette, composer, status)
@@ -74,7 +92,7 @@ impl App {
             Paragraph::new(lines).render(chunks[1], buf);
             return None;
         }
-        let palette = self.palette_lines();
+        let palette = self.palette_lines(area.width, area.height.saturating_sub(live.len() as u16));
 
         let chunks = Layout::vertical([
             Constraint::Length(live.len() as u16),
@@ -329,6 +347,24 @@ mod tests {
         };
         assert!(row(h - 1).contains("shift+tab"), "status on the bottom row");
         assert!(row(h - 2).starts_with('─'), "composer bottom rule above it");
+    }
+
+    #[tokio::test]
+    async fn short_palette_scrolls_with_the_selection_and_keeps_the_composer() {
+        use crossterm::event::KeyCode;
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let mut app = mk();
+        typ(&mut app, "/");
+        for command in ["/help", "/exit"] {
+            let h = app.tail_height(80, 12);
+            assert!(h < 12, "leave a transcript row visible");
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, h));
+            assert!(app.render_tail_into(&mut buf).is_some(), "input cursor");
+            let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains(command), "selected command: {command}");
+            app.on_term_event(k(KeyCode::Up));
+        }
     }
 
     /// A prompt longer than the composer wraps at the terminal width and

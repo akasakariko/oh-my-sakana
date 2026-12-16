@@ -8,6 +8,7 @@
 
 mod compact;
 mod copy;
+mod init;
 pub(super) mod learn;
 mod logout;
 mod model;
@@ -32,9 +33,8 @@ pub(super) struct SlashCmd {
     aliases: &'static [&'static str],
     /// One-line description shown by `/help`.
     desc: &'static str,
-    /// Refused with [`BUSY`] while a response runs: the command respawns or
-    /// rewrites the session, which would strand the running turn, or reads
-    /// the reply that turn is still writing (`/copy`).
+    /// Refused with [`BUSY`] while a response runs: the command requires a
+    /// separate turn, changes the session, or needs the complete reply.
     needs_idle: bool,
     /// The handler, given what followed the command name, trimmed.
     run: fn(&mut App, &str),
@@ -128,6 +128,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         desc: "Switch the reasoning effort",
         needs_idle: true,
         run: model::effort,
+    },
+    SlashCmd {
+        name: "init",
+        aliases: &[],
+        desc: "Create an AGENTS.md guide for this workspace",
+        needs_idle: true,
+        run: init::run,
     },
     SlashCmd {
         name: "learn",
@@ -487,9 +494,7 @@ mod tests {
         assert!(last_note(&app).contains("Unknown command /nope"));
     }
 
-    /// The commands that respawn or rewrite the session, and `/copy`, whose
-    /// reply is not whole yet, wait for the running response; the rest read
-    /// state or write metadata and run mid-turn.
+    /// Gated commands must leave an in-flight turn undisturbed.
     #[tokio::test]
     async fn gated_commands_wait_for_an_idle_session() {
         let gated: Vec<_> = COMMANDS
@@ -500,8 +505,8 @@ mod tests {
         assert_eq!(
             gated,
             [
-                "model", "effort", "learn", "compact", "copy", "edit", "clear", "resume", "fork",
-                "login"
+                "model", "effort", "init", "learn", "compact", "copy", "edit", "clear", "resume",
+                "fork", "login"
             ]
         );
 

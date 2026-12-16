@@ -738,7 +738,7 @@ mod tests {
             "the composer is on screen before the exit"
         );
 
-        // Typing `/` opens the full 13-row slash palette and scrolls the
+        // Typing `/` opens the slash palette and scrolls the
         // viewport up; typing `exit` narrows the palette to `/exit`.
         typ(&mut app, "/");
         frame(&mut app, &mut screen, &mut term);
