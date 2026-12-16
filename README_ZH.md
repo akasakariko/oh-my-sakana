@@ -19,7 +19,21 @@ OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，
 
 ## 安装
 
-### Oh My Sakana CLI（macOS、Linux）
+### 安装预编译版本（macOS、Linux）
+
+在 Apple Silicon 或 Intel Mac，以及 ARM64 或 x86_64 Linux 上，可以直接安装[最新发布版](https://github.com/akasakariko/oh-my-sakana/releases/latest)，无需安装 Rust。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+sakana --version
+```
+
+[安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `sakana` 安装到 `~/.local/bin`。重新运行第一条命令即可更新。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
+
+上面的 `export` 只对当前终端生效。要让新终端也能找到 `sakana`，请将安装目录加入 shell 启动文件中的 `PATH`。
+
+### 从源码安装（main 分支）
 
 请先安装 Git、稳定版 Rust（含 Cargo）和本机 C/C++ 编译工具链，然后运行以下命令。
 

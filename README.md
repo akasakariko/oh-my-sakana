@@ -21,7 +21,26 @@ so commands and configuration may change.
 
 ## Install
 
-### Oh My Sakana CLI (macOS, Linux)
+### Install a prebuilt binary (macOS and Linux)
+
+Install the [latest release](https://github.com/akasakariko/oh-my-sakana/releases/latest) on Apple Silicon or Intel Macs and on ARM64 or x86_64 Linux. No Rust toolchain is required.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+sakana --version
+```
+
+The [installer](install.sh) downloads the archive for your platform, verifies
+its SHA-256 checksum and installs `sakana` in `~/.local/bin`. Rerun the first
+command to update. To choose another directory, export `OMS_INSTALL_DIR`
+before running the installer.
+
+The `export` above applies to the current shell. To make `sakana` available
+in new terminals, add the installation directory to `PATH` in your shell
+startup file.
+
+### Build from source (main branch)
 
 With Git, current stable Rust/Cargo and a native C/C++ toolchain installed:
 
