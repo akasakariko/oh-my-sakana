@@ -73,6 +73,13 @@ def exercise(work, web, port, stem, asset, requests):
         return binary
 
     def package(binary, destination):
+        if debug:
+            # Keep local diagnostic builds inside the production size limits
+            # without changing the Cargo target or the shipped packager.
+            staged = work / "test-oms"
+            shutil.copy2(binary, staged)
+            subprocess.run(["strip", "-S", staged], check=True)
+            binary = staged
         subprocess.run(
             ["sh", ROOT / "cli/package_release.sh", binary, stem, destination],
             cwd=ROOT,
@@ -85,8 +92,10 @@ def exercise(work, web, port, stem, asset, requests):
     # An isolated copy lets us test the public binary's exact CLI/update path
     # without adding a configurable feed to the real updater.
     cli = work / "cli"
-    shutil.copytree(ROOT / "cli", cli, ignore=shutil.ignore_patterns("target"))
-    for sibling in ("core", "protocol", "sdk", "std_modules", "test_modules"):
+    shutil.copytree(ROOT / "cli", cli, ignore=shutil.ignore_patterns("target", "__pycache__"))
+    replace_once(cli / "Cargo.toml", 'path = "../core"',
+                 f'path = {json.dumps(str(ROOT / "core"))}')
+    for sibling in ("protocol", "sdk", "std_modules", "test_modules"):
         (work / sibling).symlink_to(ROOT / sibling, target_is_directory=True)
     updater = cli / "src/update.rs"
     replace_once(updater,
@@ -111,6 +120,7 @@ def exercise(work, web, port, stem, asset, requests):
     oms = bin_dir / "oms"
     env = dict(os.environ, HOME=str(home), SAKANA_HOME=str(home / ".sakana"),
                NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+    env.pop("OMS_INSTALL_DIR", None)
     subprocess.run(["sh", installer], cwd=home, check=True,
                    env=dict(env, OMS_INSTALL_DIR=str(bin_dir)), timeout=120)
 
@@ -132,7 +142,8 @@ def exercise(work, web, port, stem, asset, requests):
     stable_metadata = metadata.read_text()
     metadata.write_text(json.dumps(dict(tag_name="v0.0.12-rc.1", draft=False, prerelease=False)))
     requests.clear()
-    assert "not a stable OMS version" in invoke("update", success=False)
+    refused = invoke("update", success=False)
+    assert "not a stable OMS version" in refused, refused
     assert requests == ["/latest"], requests
     metadata.write_text(stable_metadata)
     assert oms.stat().st_ino == old_inode
@@ -140,7 +151,8 @@ def exercise(work, web, port, stem, asset, requests):
     checksum = newer / (asset + ".sha256")
     good_checksum = checksum.read_bytes()
     checksum.write_text(f"{'0' * 64}  {asset}\n")
-    assert "SHA-256 mismatch" in invoke("update", success=False)
+    refused = invoke("update", success=False)
+    assert "SHA-256 mismatch" in refused, refused
     assert oms.stat().st_ino == old_inode
     assert invoke("--version").strip() == f"oms {OLD}"
 
