@@ -80,6 +80,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
 | `/effort [level]` | Switch reasoning effort (`high`, `xhigh`) |
+| `/plan [task]` | [Plan before coding](#plan-before-coding-oms) and decide when to implement |
 | `/init` | [Create a project guide](#project-instructions-oms) if the workspace has no `AGENTS.md` |
 | `/goal [objective]` | Set or inspect a persistent session goal; see [Session goals](#session-goals-oms) |
 | `/learn [instruction]` | [Review a rule or skill before saving it](#learning-from-a-session-oms) |
@@ -91,6 +92,31 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/fork` | Copy the current session into a new one and continue there; the original stays in `/resume` |
 | `/rename <name>` | Give the current session a memorable name for `/resume` (empty clears the name) |
 | `/exit` (alias: `/quit`) | Quit OMS |
+
+### Plan before coding (OMS)
+
+In the interactive CLI, enter `/plan` or start with a task, for example
+`/plan Find out why the parser drops empty fields`. Discuss the approach in
+ordinary messages. Even in full-access mode, the planner only has native
+project reads and bounded literal search. It cannot run a shell, edit files,
+search the web, call plugins or start subagents. OMS still saves the
+conversation as usual.
+
+After a complete proposal, use ↑/↓ and Enter to choose:
+
+- **Implement in this session** keeps the discussion and tool results.
+- **Clear context and implement in a new session** passes only the approved
+  plan to a new chat in the same project. The old chat remains in `/resume`.
+- **Stay in Plan mode** (default, also Esc) lets you ask for changes.
+
+Use Page Up/Page Down to review a long proposal. Type `/plan` to reopen the
+choices or `/plan cancel` to leave without running anything. Implementation
+restores the permissions you started with, including read-only restrictions.
+If OMS cannot verify the saved discussion, neither implementation choice
+starts. The live plan stays available to review with `/plan` or copy with
+`/copy`; retry requires a new approval.
+Plan mode is interactive only: resuming a saved chat does not resume this
+mode or automatically implement a proposal.
 
 ### Project instructions (OMS)
 

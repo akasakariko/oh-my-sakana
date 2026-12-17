@@ -29,8 +29,10 @@ pub(super) enum Panel {
     Status(StatusInfo),
     /// `/help`.
     Help(Vec<ExtCmd>),
-    /// `/model` and `/effort`: the one panel that takes a choice.
+    /// `/model` and `/effort`: choose a model and effort.
     Model(ModelPicker),
+    /// Keep the proposal visible above these choices.
+    Plan(super::plan::Decision),
 }
 
 /// How often an open `/usage` panel asks the provider again.
@@ -91,6 +93,7 @@ impl Modal {
             Panel::Status(_) => "Status".to_string(),
             Panel::Help(_) => "Help".to_string(),
             Panel::Model(picker) => picker.title(),
+            Panel::Plan(_) => "Implement this plan?".into(),
         }
     }
 
@@ -118,6 +121,7 @@ impl Modal {
             Panel::Status(info) => status_lines(info, width),
             Panel::Help(commands) => help_lines(width, commands),
             Panel::Model(picker) => picker.rows(),
+            Panel::Plan(decision) => decision.rows(),
         }
     }
 
@@ -128,18 +132,16 @@ impl Modal {
         let body = self.body(width);
         // The rule and a blank row above the body, a blank row below it.
         let room = |keys: &[Line]| (max_rows as usize).saturating_sub(3 + keys.len()).max(1);
-        let (keys, top) = match &self.panel {
-            // A list follows its selection instead of scrolling by hand.
-            Panel::Model(picker) => {
-                let keys = ui::hints(
-                    &[
-                        ("↑↓", "browse"),
-                        ("enter", picker.enter_verb()),
-                        ("esc", "cancel"),
-                    ],
-                    width,
-                );
-                let (room, selected) = (room(&keys), picker.selected());
+        // A list follows its selection instead of scrolling by hand.
+        let choice = match &self.panel {
+            Panel::Model(picker) => Some((picker.selected(), picker.enter_verb(), "cancel")),
+            Panel::Plan(decision) => Some((decision.index(), "select", "keep planning")),
+            _ => None,
+        };
+        let (keys, top) = match choice {
+            Some((selected, enter, esc)) => {
+                let keys = ui::hints(&[("↑↓", "browse"), ("enter", enter), ("esc", esc)], width);
+                let room = room(&keys);
                 let top = self
                     .top
                     .get()
@@ -147,7 +149,7 @@ impl Modal {
                     .max((selected + 1).saturating_sub(room));
                 (keys, top)
             }
-            _ => {
+            None => {
                 let mut keys = ui::hints(&[("esc", "close")], width);
                 if body.len() > room(&keys) {
                     keys = ui::hints(&[("↑↓", "scroll"), ("esc", "close")], width);

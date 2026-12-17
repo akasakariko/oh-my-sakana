@@ -30,7 +30,7 @@ use crate::protocol::{Event, EventMsg, UserInputPayload};
 use crate::session::store::SessionStore;
 use crate::session::Session;
 use crate::tools::capability::ToolCapability;
-use crate::tools::registry::root_registry;
+use crate::tools::registry::{planning_registry, root_registry, ToolRegistry};
 use crate::tools::tooldefs::{ToolArgs, ToolOutput};
 
 /// Identify the source of a message waiting in an agent's mailbox.
@@ -209,6 +209,8 @@ pub struct AgentState {
     client: LlmClient,
     /// System prompts
     system_prompts: Arc<[Message]>,
+    /// Selects an isolated registry, not a deny list of known write tools.
+    pub(crate) planning: bool,
     /// Which tool modules of the shared registry this agent may see and call.
     tool_activation: ToolActivation,
     /// Which services of those modules are on.
@@ -256,6 +258,7 @@ impl AgentState {
             agent_id: generate_random_agent_id(basename),
             client: self.client.clone(),
             system_prompts: Arc::clone(&self.system_prompts),
+            planning: self.planning,
             tool_activation: self.tool_activation.clone(),
             tool_services: self.tool_services.clone(),
             cwd: self.cwd.clone(),
@@ -288,6 +291,7 @@ impl AgentState {
             agent_id: generate_random_agent_id("root"),
             client,
             system_prompts: Arc::from([Message::system(DEFAULT_SYSTEM_PROMPT)]),
+            planning: false,
             tool_activation: ToolActivation::default(),
             tool_services: ToolServiceActivation::default(),
             cwd: cwd.to_path_buf(),
@@ -331,6 +335,7 @@ impl AgentState {
                 agent_id: generate_random_agent_id("test"),
                 client,
                 system_prompts: Arc::from(vec![Message::system(DEFAULT_SYSTEM_PROMPT)]),
+                planning: false,
                 tool_activation: ToolActivation::default(),
                 tool_services: ToolServiceActivation::default(),
                 cwd,
@@ -367,6 +372,7 @@ impl AgentState {
                 agent_id: generate_random_agent_id("test"),
                 client,
                 system_prompts: Arc::from(vec![Message::system(DEFAULT_SYSTEM_PROMPT)]),
+                planning: false,
                 tool_activation: ToolActivation::default(),
                 tool_services: ToolServiceActivation::default(),
                 cwd: cwd.to_path_buf(),
@@ -391,6 +397,21 @@ impl AgentState {
         Self::new(client, Path::new(""))
             .with_tool_activation(&ToolActivation::load_global())
             .with_tool_services(&ToolServiceActivation::load_global())
+    }
+
+    /// A read-only planning session uses only the built-in engine and native
+    /// inspection tools. In particular, extensions cannot intercept a call,
+    /// run a command at turn end, or continue a goal during deliberation.
+    pub fn planner(client: LlmClient, cwd: &Path) -> Self {
+        let mut agent = Self::new(client.with_web_search(false), cwd)
+            .with_policy(Policy::planning(cwd))
+            .with_tool_activation(&ToolActivation::load_global())
+            .with_middleware_activation_config(MiddlewareActivation {
+                enabled: false,
+                ..Default::default()
+            });
+        agent.planning = true;
+        agent
     }
 
     /// Hide the tool named `name` from this agent and refuse calls to it.
@@ -578,10 +599,18 @@ impl AgentState {
         Ok(())
     }
 
+    fn registry(&self) -> std::sync::MutexGuard<'static, ToolRegistry> {
+        if self.planning {
+            planning_registry()
+        } else {
+            root_registry()
+        }
+    }
+
     /// Specs of the tools this agent's activation enables.
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         // this needs copy because root_registry is a mutex and can be invalidated.
-        root_registry()
+        self.registry()
             .specs(&self.tool_activation, &self.tool_services)
             .cloned()
             .collect()
@@ -591,7 +620,8 @@ impl AgentState {
     ///
     /// Empty for a tool this agent cannot call.
     pub fn declared_tool_capabilities(&self, name: &str) -> Vec<ToolCapability> {
-        root_registry().declared_for(name, &self.tool_activation, &self.tool_services)
+        self.registry()
+            .declared_for(name, &self.tool_activation, &self.tool_services)
     }
 
     pub const fn policy(&self) -> &Policy {
@@ -616,7 +646,9 @@ impl AgentState {
         // Checked here, not only when listing specs: the model may still name
         // a tool that is off (from older history, or by guessing), and a
         // default-off module must stay uncallable.
-        let tool = root_registry().get_impl(name, &self.tool_activation, &self.tool_services);
+        let tool = self
+            .registry()
+            .get_impl(name, &self.tool_activation, &self.tool_services);
         let Some(tool) = tool else {
             anyhow::bail!("unknown tool: {name}")
         };

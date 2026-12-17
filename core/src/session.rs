@@ -151,7 +151,7 @@ pub struct Session {
     /// The user's cap on the auto-compaction threshold, if any.
     compact_override: Option<u64>,
     /// Append-only on-disk log of the message history.
-    transcript: Transcript,
+    transcript: Arc<Transcript>,
     /// Cancel token of the running turn, if any.
     task_cancellation_token: Mutex<Option<CancellationToken>>,
     /// The latest foreground task, so a stopping session can wait for it.
@@ -176,7 +176,7 @@ impl Session {
         S: Into<String>,
     {
         let id = id.into();
-        let transcript = Transcript::open(agent_state.cwd(), &id);
+        let transcript = Arc::new(Transcript::open(agent_state.cwd(), &id));
         let system_prompts = agent_state.system_prompts().to_vec();
         let context_tokens = approx_history_tokens(&system_prompts);
         let session = Self {
@@ -225,7 +225,7 @@ impl Session {
             return Self::new(id, agent_state);
         }
         // Append-only reopen; the system prompt already lives in the log.
-        let transcript = Transcript::open(cwd, &id);
+        let transcript = Arc::new(Transcript::open(cwd, &id));
         let session = Self::from_parts(id, transcript, history, agent_state);
         session
             .agent_state
@@ -245,7 +245,7 @@ impl Session {
     /// is correct on the first turn (a resumed session may already be near limit).
     fn from_parts(
         id: String,
-        transcript: Transcript,
+        transcript: Arc<Transcript>,
         history: Vec<Message>,
         agent_state: Arc<AgentState>,
     ) -> Self {
@@ -266,6 +266,51 @@ impl Session {
             agent_state,
         };
         session.index_opened();
+        session
+    }
+
+    /// Before handing an approved plan to an implementation agent, prove
+    /// that the saved history matches the planner the user is looking at.
+    fn verify_plan_transcript(&self) -> anyhow::Result<()> {
+        let records = self.transcript.verified_records()?;
+        anyhow::ensure!(
+            records.iter().any(|record| matches!(record, Record::Message { message, .. } if message.is_user_input())),
+            "the planning transcript has no saved user turn"
+        );
+        let (saved, queued, _) = restore(records);
+        anyhow::ensure!(
+            queued.is_empty() && self.queue.lock().unwrap().is_empty(),
+            "the planning session still has queued work"
+        );
+        let live = self.history.lock().unwrap();
+        anyhow::ensure!(
+            live.len() == saved.len(),
+            "the saved transcript does not match the live planning discussion"
+        );
+        for (live, saved) in live.iter().zip(saved) {
+            anyhow::ensure!(
+                serde_json::to_vec(live)? == serde_json::to_vec(&saved)?,
+                "the saved transcript does not match the live planning discussion"
+            );
+        }
+        drop(live);
+        Ok(())
+    }
+
+    /// Keep the writer (and its exclusive lock) and carry the live history
+    /// across an agent change. A new session must use `Session::new` instead.
+    fn rebind_agent(&self, agent_state: Arc<AgentState>) -> Self {
+        let session = Self::from_parts(
+            self.id.clone(),
+            Arc::clone(&self.transcript),
+            self.history.lock().unwrap().clone(),
+            agent_state,
+        );
+        session
+            .agent_state
+            .middleware_host()
+            .restore_state(&self.id);
+        *session.accepted.lock().unwrap() = self.accepted.lock().unwrap().clone();
         session
     }
 
@@ -1264,6 +1309,17 @@ impl Session {
             // so `model.after_response` does not see it either.
             reply
         } else {
+            // A request-scoped instruction, never written into the transcript:
+            // same-session approval must return to the normal agent prompt.
+            if agent_state.planning {
+                // The stock prompt explicitly instructs the model to edit.
+                messages.retain(|m| {
+                    m.role != "system"
+                        || m.content.as_deref()
+                            != Some(crate::constants::agent::DEFAULT_SYSTEM_PROMPT)
+                });
+                messages.insert(0, Message::system(include_str!("plan.md")));
+            }
             // The history keeps the user's images as files: load them now.
             for message in &mut messages {
                 crate::attachments::load_images(
@@ -1845,6 +1901,56 @@ mod tests {
     use crate::session::store::SessionStore;
     use crate::tools::registry::{root_registry, ModuleSpec};
     use crate::tools::tooldefs::{ToolImpl, ToolOutput};
+
+    #[tokio::test]
+    async fn planning_instructions_are_request_scoped_and_fresh_execution_drops_history() {
+        use crate::client::mock::{completion_response, request_has_message_containing};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("ok"))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let agent = Arc::new(AgentState::new(client.clone(), cwd.path()));
+        let planner = Arc::new(AgentState::planner(client, cwd.path()));
+        let cancel = CancellationToken::new();
+        let session = Session::new("discussion", Arc::clone(&agent));
+        session.record(Message::user("old investigation"));
+        drop(session);
+        let planning = Session::resume("discussion".into(), planner);
+        planning.call_llm("discuss", &cancel).await.unwrap();
+        drop(planning);
+
+        let here = Session::resume("discussion".into(), Arc::clone(&agent));
+        let fresh = Session::new("fresh", agent);
+        for session in [here, fresh] {
+            session.record(Message::user("implement accepted plan"));
+            session.call_llm("implement", &cancel).await.unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        for (i, req) in requests.iter().enumerate() {
+            assert_eq!(
+                request_has_message_containing(req, "system", "Plan mode is active"),
+                i == 0
+            );
+            assert_eq!(
+                request_has_message_containing(req, "user", "old investigation"),
+                i != 2
+            );
+            assert_eq!(
+                request_has_message_containing(req, "user", "implement accepted plan"),
+                i != 0
+            );
+            assert_eq!(
+                req.headers["x-session-id"],
+                if i == 2 { "fresh" } else { "discussion" }
+            );
+        }
+    }
 
     #[tokio::test]
     async fn session_affinity_survives_retries_turns_and_resume_without_crossing_sessions() {

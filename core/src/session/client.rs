@@ -11,6 +11,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use crate::agent::AgentState;
+use crate::engine::EngineImpl;
 use crate::middleware::ExtCmd;
 use crate::protocol::{Attachment, Event, Op, Submission, UserInputPayload};
 use crate::session::trusted_repos;
@@ -108,7 +109,7 @@ pub struct Conversation {
     rx_event: UnboundedReceiver<Event>,
     id: String,
     transcript_path: PathBuf,
-    agent_state: Weak<AgentState>,
+    session: Weak<Session>,
     main_loop: Option<JoinHandle<()>>,
 }
 
@@ -136,32 +137,18 @@ impl Conversation {
 
     /// Build a conversation around an already minted session id.
     fn spawn_with_id(id: String, agent_state: AgentState) -> Self {
-        let cwd = agent_state.cwd();
-        let transcript_path = transcript::session_file_path(cwd, &id);
-        let (tx_sub, rx_sub) = mpsc::unbounded_channel::<Submission>();
-        let (tx_event, rx_event) = mpsc::unbounded_channel::<Event>();
-        let agent_state = Arc::new(
+        let (events, rx_event) = mpsc::unbounded_channel();
+        let agent = Arc::new(
             agent_state
-                .with_event_sender(tx_event)
+                .with_event_sender(events)
                 .refresh_middleware_host(),
         );
-        let agent_state_weak = Arc::downgrade(&agent_state);
-        let engine = agent_state
+        let engine = agent
             .engine_builder()
             .build()
             .expect("Engine should be built without an error");
-        let sub = Submitter::new(tx_sub);
-        let session = Arc::new(Session::new(id.clone(), agent_state).with_submitter(sub.clone()));
-        session.spawn_agent_initialization();
-        let main_loop = tokio::spawn(engine.main_loop(session, rx_sub));
-        Self {
-            sub,
-            rx_event,
-            id,
-            transcript_path,
-            agent_state: agent_state_weak,
-            main_loop: Some(main_loop),
-        }
+        let session = Session::new(id, agent);
+        Self::launch(session, engine, rx_event)
     }
 
     /// Resume an existing session with an explicit agent state. The transcript
@@ -190,38 +177,94 @@ impl Conversation {
         session_id: &str,
         agent_state: AgentState,
     ) -> Result<Self, OpenSessionError> {
-        let cwd = agent_state.cwd();
-        let transcript_path = transcript::session_file_path(cwd, session_id);
-        let (tx_sub, rx_sub) = mpsc::unbounded_channel::<Submission>();
-        let (tx_event, rx_event) = mpsc::unbounded_channel::<Event>();
-        let agent_state = Arc::new(
+        let (events, rx_event) = mpsc::unbounded_channel();
+        let agent = Arc::new(
             agent_state
-                .with_event_sender(tx_event)
+                .with_event_sender(events)
                 .refresh_middleware_host(),
         );
-        let agent_state_weak = Arc::downgrade(&agent_state);
-        let engine = agent_state
+        let engine = agent
             .engine_builder()
             .build()
             .expect("Engine should be built without an error");
-        let sub = Submitter::new(tx_sub);
-        let session = Session::resume(session_id.to_owned(), agent_state);
+        let session = Session::resume(session_id.to_owned(), agent);
         if session.transcript.in_use() {
             return Err(OpenSessionError::SessionInUse {
                 session_id: session_id.to_owned(),
             });
         }
+        Ok(Self::launch(session, engine, rx_event))
+    }
+
+    /// Replace the idle planner only after its investigation is recoverable.
+    /// The same-session path transfers the live history and locked writer
+    /// without ever reopening the transcript or releasing the lock.
+    /// On any error the original conversation remains bound to the planner.
+    ///
+    /// The frontend must own submissions during this transition and may
+    /// call only after the planner's completed-turn event.
+    pub async fn finish_planning(
+        &mut self,
+        agent_state: AgentState,
+        fresh: bool,
+    ) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context as _};
+
+        let current = self
+            .session
+            .upgrade()
+            .context("the planner is no longer running")?;
+        ensure!(
+            current.agent_state.planning && !agent_state.planning,
+            "expected a planner and an implementation agent"
+        );
+        ensure!(
+            current.agent_state.cwd() == agent_state.cwd(),
+            "the project changed"
+        );
+        // TurnComplete precedes the cleanup guard; wait for its final
+        // transcript appends before taking the checkpoint.
+        current.wait_task().await;
+        current.verify_plan_transcript()?;
+        let (events, rx_event) = mpsc::unbounded_channel();
+        let agent = Arc::new(
+            agent_state
+                .with_event_sender(events)
+                .refresh_middleware_host(),
+        );
+        let engine = agent.engine_builder().build()?;
+        let session = if fresh {
+            let new = Session::new(transcript::new_session_id(), agent);
+            new.transcript
+                .verified_records()
+                .context("could not save the new session")?;
+            new
+        } else {
+            current.rebind_agent(agent)
+        };
+        // No fallible operation remains once the planner has shut down.
+        self.shutdown().await;
+        *self = Self::launch(session, engine, rx_event);
+        Ok(())
+    }
+
+    fn launch(session: Session, engine: EngineImpl, rx_event: UnboundedReceiver<Event>) -> Self {
+        let id = session.id.clone();
+        let transcript_path = session.transcript.path().to_owned();
+        let (tx_sub, rx_sub) = mpsc::unbounded_channel::<Submission>();
+        let sub = Submitter::new(tx_sub);
         let session = Arc::new(session.with_submitter(sub.clone()));
+        let weak = Arc::downgrade(&session);
         session.spawn_agent_initialization();
         let main_loop = tokio::spawn(engine.main_loop(session, rx_sub));
-        Ok(Self {
+        Self {
             sub,
             rx_event,
-            id: session_id.to_owned(),
+            id,
             transcript_path,
-            agent_state: agent_state_weak,
+            session: weak,
             main_loop: Some(main_loop),
-        })
+        }
     }
 
     /// A clonable submit handle, for driving the conversation from other tasks.
@@ -258,7 +301,9 @@ impl Conversation {
     ///
     /// This is to provide a proper UI with auto completion.
     pub fn ext_cmds(&self) -> Vec<ExtCmd> {
-        self.agent_state.upgrade().map_or_default(|p| p.ext_cmds())
+        self.session
+            .upgrade()
+            .map_or_default(|s| s.agent_state.ext_cmds())
     }
 }
 
@@ -268,6 +313,139 @@ impl Drop for Conversation {
         if self.main_loop.is_some() {
             self.sub.interrupt();
             self.sub.submit(Op::End);
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan_handoff_tests {
+    use super::*;
+    use crate::client::mock::completion_response;
+    use crate::client::LlmClient;
+    use crate::protocol::EventMsg;
+    use std::path::Path;
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    fn execution(client: LlmClient, cwd: &Path) -> AgentState {
+        use crate::project_config::MiddlewareActivation;
+        AgentState::new(client, cwd).with_middleware_activation_config(MiddlewareActivation {
+            enabled: false,
+            ..Default::default()
+        })
+    }
+
+    async fn mock() -> (MockServer, LlmClient) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response(
+                "<proposed_plan>Approved task</proposed_plan>",
+            ))
+            .mount(&server)
+            .await;
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        (server, client)
+    }
+
+    async fn turn(convo: &mut Conversation, prompt: &str) {
+        let id = convo
+            .submitter()
+            .user_input_with_options(prompt.to_owned(), Default::default());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = convo.next_event().await.expect("session stopped");
+                if event.id == id && event.msg.ends_turn() {
+                    assert_eq!(event.msg, EventMsg::TurnComplete);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn both_plan_handoffs_reject_writes_lost_after_a_valid_prefix() {
+        for fresh in [false, true] {
+            let (mock, llm) = mock().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path();
+            let mut convo = Conversation::spawn_unchecked(AgentState::planner(llm.clone(), cwd));
+            turn(&mut convo, "saved older prefix").await;
+            let planner = convo.session.upgrade().unwrap();
+            planner.wait_task().await;
+            let _original_writer = planner.transcript.inject_write_failure();
+            turn(&mut convo, "reviewed investigation not on disk").await;
+            let original_id = convo.session_id().to_owned();
+            let err = convo
+                .finish_planning(execution(llm, cwd), fresh)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("incomplete"), "{err:#}");
+            assert_eq!(convo.session_id(), original_id);
+            assert!(Weak::ptr_eq(&convo.session, &Arc::downgrade(&planner)));
+            assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+            assert!(planner.agent_state.planning);
+            let records = transcript::read_records(convo.transcript_path()).unwrap();
+            let messages = crate::session::rebuild(records);
+            assert!(messages
+                .iter()
+                .any(|m| m.content.as_deref() == Some("saved older prefix")));
+            assert!(!messages
+                .iter()
+                .any(|m| m.content.as_deref() == Some("reviewed investigation not on disk")));
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn either_plan_handoff_can_retry_after_the_original_transcript_returns() {
+        use crate::client::mock::request_has_message_containing;
+
+        for fresh in [false, true] {
+            let (mock, llm) = mock().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path();
+            let mut convo = Conversation::spawn_unchecked(AgentState::planner(llm.clone(), cwd));
+            turn(&mut convo, "investigation unique to planner").await;
+            let original_id = convo.session_id().to_owned();
+            let file = convo.transcript_path().to_owned();
+            let saved = file.with_extension("saved");
+            std::fs::rename(&file, &saved).unwrap();
+            // Even an identical-looking replacement file is not the held log.
+            std::fs::copy(&saved, &file).unwrap();
+            let err = convo
+                .finish_planning(execution(llm.clone(), cwd), fresh)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("no longer points"), "{err:#}");
+            assert_eq!(convo.session_id(), original_id);
+            assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+            assert!(convo.session.upgrade().unwrap().agent_state.planning);
+
+            std::fs::rename(&saved, &file).unwrap();
+            convo
+                .finish_planning(execution(llm, cwd), fresh)
+                .await
+                .unwrap();
+            assert_eq!(convo.session_id() != original_id, fresh);
+            turn(&mut convo, "Implement approved task").await;
+            let requests = mock.received_requests().await.unwrap();
+            let last = requests.last().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                request_has_message_containing(last, "user", "investigation unique to planner"),
+                !fresh
+            );
+            assert!(!request_has_message_containing(
+                last,
+                "system",
+                "Plan mode is active"
+            ));
+            assert!(transcript::summarize(&file)
+                .is_some_and(|summary| summary.turns > 0 && !summary.damaged));
         }
     }
 }

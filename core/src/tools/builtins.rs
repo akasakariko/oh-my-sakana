@@ -20,6 +20,7 @@
 
 mod cont;
 mod fs;
+pub(super) mod planning;
 #[cfg(target_os = "windows")]
 mod powershell;
 mod process_output;

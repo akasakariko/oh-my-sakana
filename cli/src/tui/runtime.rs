@@ -194,6 +194,29 @@ impl Runtime {
             Request::Restart => {
                 self.respawn_with(self.client()?).await;
             }
+            Request::StartPlan(task) => {
+                let planner =
+                    sakanacode_core::agent::AgentState::planner(self.client()?, &self.cwd)
+                        .with_ui_kind(&sakanacode_core::agent::UiKind::Cli)
+                        .with_session_store(Arc::clone(&self.store));
+                self.convo.shutdown().await;
+                // We already trust the current workspace. Never submit the
+                // task to a normal conversation if binding the planner fails.
+                self.convo = Conversation::resume_unchecked(self.convo.session_id(), planner)?;
+                self.app.rebind(self.convo.submitter());
+                self.app.start_planning(task);
+            }
+            Request::Implement { plan, fresh } => {
+                if let Err(error) = self.finish_planning(fresh).await {
+                    self.app.implementation_blocked(plan, &error);
+                } else {
+                    if fresh {
+                        self.app.set_session_id(self.convo.session_id().to_string());
+                    }
+                    self.app.rebind(self.convo.submitter());
+                    self.app.implement_plan(plan, fresh);
+                }
+            }
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
@@ -206,6 +229,18 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    async fn finish_planning(&mut self, fresh: bool) -> Result<()> {
+        let agent = spawn::agent_state(
+            self.client()?,
+            &self.cwd,
+            self.app.mode(),
+            self.allow_network,
+            self.engine.builder.clone(),
+            Arc::clone(&self.store),
+        );
+        self.convo.finish_planning(agent, fresh).await
     }
 
     /// The app already reset the transcript. The next frame replaces the
