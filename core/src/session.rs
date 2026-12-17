@@ -1468,7 +1468,7 @@ impl Session {
             // The host's own edits run inside the pass: after the handlers
             // that may change the result and before those that cannot, so the
             // latter see the result committed to session history.
-            let after_audit = self
+            let after = self
                 .middleware_host()
                 .reduce_tool_after(
                     &self.middleware_turn_context(id),
@@ -1489,7 +1489,7 @@ impl Session {
                     },
                 )
                 .await;
-            if let Some(audit) = after_audit {
+            if let Some(audit) = after.audit {
                 self.record_middleware(id, Some(call.id.clone()), audit);
             }
             (output, exit_code, media)

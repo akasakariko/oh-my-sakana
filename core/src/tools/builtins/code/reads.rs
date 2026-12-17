@@ -39,14 +39,19 @@ pub(super) struct Reply {
     id: u32,
     ok: bool,
     value: String,
+    truncated: bool,
 }
 
 pub(super) async fn invoke(args: &ToolArgs, index: usize, request: Request) -> Reply {
     let result = request.execute(args, index).await;
+    let ok = result.is_ok();
+    let (value, truncated) =
+        result.unwrap_or_else(|err| (super::bounded(err.to_string(), 512), false));
     Reply {
         id: request.id,
-        ok: result.is_ok(),
-        value: result.unwrap_or_else(|err| super::bounded(err.to_string(), 512)),
+        ok,
+        value,
+        truncated,
     }
 }
 
@@ -74,7 +79,7 @@ fn relative(path: &str) -> Result<PathBuf> {
 }
 
 impl Request {
-    async fn execute(&self, args: &ToolArgs, index: usize) -> Result<String> {
+    async fn execute(&self, args: &ToolArgs, index: usize) -> Result<(String, bool)> {
         let rel = relative(&self.path)?;
         let path = if rel.as_os_str().is_empty() {
             Path::new(".")
@@ -125,7 +130,7 @@ impl Request {
         let prefix = prefix.to_owned();
         let mut value =
             tokio::task::spawn_blocking(move || read(&cwd, &rel, &policy, kind, &prefix)).await??;
-        let audit = host
+        let after = host
             .reduce_tool_after(
                 &context,
                 &call,
@@ -138,7 +143,7 @@ impl Request {
                 |_| Vec::new(),
             )
             .await;
-        if let (Some(turn), Some(audit)) = (turn, audit) {
+        if let (Some(turn), Some(audit)) = (turn, after.audit) {
             turn.audit(&call.id, audit);
         }
         ensure!(
@@ -151,7 +156,7 @@ impl Request {
             // result or fall back to unfiltered names.
             value = validated_listing(value)?;
         }
-        Ok(value)
+        Ok((value, after.truncated))
     }
 }
 

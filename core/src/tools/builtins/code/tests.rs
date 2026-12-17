@@ -89,6 +89,56 @@ async fn promise_batch_returns_only_the_aggregate() {
 }
 
 #[tokio::test]
+async fn grep_rejects_a_file_result_truncated_by_middleware() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("short"),
+        "TODO: short\nWarning: tool output truncated\n",
+    )
+    .unwrap();
+    let padding = "sample line\n".repeat(2_500);
+    fs::write(
+        root.join("large"),
+        format!("{padding}TODO: in the middle\n{padding}"),
+    )
+    .unwrap();
+    let script = r#"
+        const [short, noMatch, large] = await Promise.allSettled([
+            tools.grep({path:"short", pattern:"TODO"}),
+            tools.grep({path:"short", pattern:"missing"}),
+            tools.grep({path:"large", pattern:"TODO"}),
+        ]);
+        return [
+            short.value,
+            noMatch.value,
+            large.status,
+            large.reason?.message ?? large.value,
+        ];
+    "#;
+    let full = run(agent(root), script).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&full).unwrap(),
+        json!([["TODO: short"], [], "fulfilled", ["TODO: in the middle"]])
+    );
+    let filtered = run(
+        agent(root).with_middleware_activation_config(MiddlewareActivation::default()),
+        script,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&filtered).unwrap(),
+        json!([
+            ["TODO: short"],
+            [],
+            "rejected",
+            "cannot grep a truncated file result"
+        ])
+    );
+}
+
+#[tokio::test]
 async fn read_is_text_and_partial_failure_can_be_handled() {
     let tmp = tempfile::tempdir().unwrap();
     let value = "引号\" \0\nitem\u{2028}line";

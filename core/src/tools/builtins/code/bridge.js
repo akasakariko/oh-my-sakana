@@ -19,17 +19,19 @@ const bridge = (() => {
             queue.push({kind, path, id, prefix});
         });
     }
-    const read = ({path}) => request("read", path);
+    const read = ({path}) => request("read", path).then(({value}) => value);
     const tools = Object.freeze({
         read,
         read_file: read,
         ls: async ({path = ".", prefix = ""} = {}) => {
             if (typeof prefix !== "string") throw new TypeError("Expected a literal prefix");
-            return JSON.parse(await request("ls", path, prefix));
+            return JSON.parse((await request("ls", path, prefix)).value);
         },
         grep: async ({path, pattern}) => {
             if (typeof pattern !== "string") throw new TypeError("Expected a literal string");
-            return (await read({path})).split(/\r?\n/).filter(line => line.includes(pattern));
+            const {value, truncated} = await request("read", path);
+            if (truncated) throw new Error("cannot grep a truncated file result");
+            return value.split(/\r?\n/).filter(line => line.includes(pattern));
         },
     });
     function clip(str, budget) {
@@ -66,10 +68,10 @@ const bridge = (() => {
             queue = [];
             return JSON.stringify(result || {calls});
         },
-        settle({id, ok, value}) {
+        settle({id, ok, value, truncated}) {
             const handler = pending.get(id);
             pending.delete(id);
-            if (ok) handler.resolve(value);
+            if (ok) handler.resolve({value, truncated});
             else handler.reject(new Error(value));
         },
     });

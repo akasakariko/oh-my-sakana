@@ -162,6 +162,12 @@ pub enum ToolResultTarget {
     Intermediate,
 }
 
+pub struct ToolAfterResult {
+    pub audit: Option<MiddlewarePointAudit>,
+    /// Whether a handler or the host marked this result as truncated.
+    pub truncated: bool,
+}
+
 /// Per-project middleware state. Compiled implementations live in the shared
 /// registry; this value owns only activation, roots, state, and the LLM client.
 pub struct MiddlewareHost {
@@ -532,15 +538,19 @@ impl MiddlewareHost {
         target: ToolResultTarget,
         prior_edits: Vec<&'static str>,
         host_edit: impl FnOnce(&mut String) -> Vec<&'static str> + Send,
-    ) -> Option<MiddlewarePointAudit> {
+    ) -> ToolAfterResult {
         let (changers, observers): (Vec<_>, Vec<_>) = self
             .handlers(POINT_TOOL_AFTER_EXECUTE)
             .into_iter()
             .partition(MiddlewareImpl::may_change_tool_result);
         if changers.is_empty() && (observers.is_empty() || target == ToolResultTarget::Intermediate)
         {
-            host_edit(output);
-            return None;
+            let host_edits = host_edit(output);
+            return ToolAfterResult {
+                audit: None,
+                truncated: prior_edits.contains(&ToolResultEdit::TRUNCATED)
+                    || host_edits.contains(&ToolResultEdit::TRUNCATED),
+            };
         }
         let mut edits: Vec<_> = prior_edits
             .into_iter()
@@ -563,13 +573,19 @@ impl MiddlewareHost {
             apply_tool_after_actions(imp.id(), actions, output, media, &mut edits, &mut audit);
         }
         edits.extend(host_edit(output).into_iter().map(ToolResultEdit::by_host));
+        let truncated = edits
+            .iter()
+            .any(|edit| edit.edit_kind_code == ToolResultEdit::TRUNCATED);
         if target == ToolResultTarget::Intermediate {
             // Retain the fact of a rewrite, never the raw private result.
             for action in &mut audit.applied {
                 action.before = None;
                 action.after = None;
             }
-            return audit.into_nonempty();
+            return ToolAfterResult {
+                audit: audit.into_nonempty(),
+                truncated,
+            };
         }
         let payload = tool_after_payload(call, output, &edits, media, success, used);
         for imp in &observers {
@@ -587,7 +603,10 @@ impl MiddlewareHost {
                 reject_wrong_hook(POINT_TOOL_AFTER_EXECUTE, imp.id(), &action, &mut audit);
             }
         }
-        audit.into_nonempty()
+        ToolAfterResult {
+            audit: audit.into_nonempty(),
+            truncated,
+        }
     }
 
     /// Collect the slash commands offered by the activated middleware.
