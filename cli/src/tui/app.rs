@@ -16,6 +16,7 @@ mod modes;
 mod op;
 mod picker;
 mod replay;
+mod scrollback;
 mod slash;
 mod stream;
 mod tool;
@@ -60,7 +61,7 @@ struct LiveTool {
 pub enum Request {
     /// Respawn the session on the same id, under the current mode and model.
     Restart,
-    /// Hard-wipe the terminal and start a new chat (`/clear`).
+    /// Start a new chat (`/clear`).
     Clear,
     /// Run the session selector, which takes the whole screen.
     Resume,
@@ -78,9 +79,8 @@ pub struct App {
     submitter: Submitter,
 
     // ── committed transcript ──
-    /// The committed blocks, their paint cache, and the inline flush
-    /// watermark (see [`transcript::Transcript`]).
     transcript: transcript::Transcript,
+    scrollback: scrollback::Scrollback,
 
     // ── live (current operation) ──
     /// What the session is doing right now (see [`op::Operation`]).
@@ -221,6 +221,7 @@ impl App {
             history: crate::history::History::load(&cwd),
             cwd,
             transcript: transcript::Transcript::new(),
+            scrollback: Default::default(),
             op: op::Operation::Idle(None),
             anim_frame: 0,
             swim: fish::Swim::default(),
@@ -311,6 +312,7 @@ impl App {
     /// Drop the transcript back to just the banner (`/clear`).
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
+        self.scrollback = Default::default();
         self.last_reply = None;
     }
 
@@ -410,10 +412,6 @@ impl App {
     /// Show a resumed session: drop the current view and replay the
     /// transcript the core just reopened, so the conversation on screen is
     /// everything that was said in it.
-    ///
-    /// The view resets to the banner: at launch nothing has been printed
-    /// yet, and a mid-session resume wipes the terminal first, so there is
-    /// never an older banner left above this one.
     ///
     /// Called by `tui::run` right after the respawn, since only it knows the
     /// respawn succeeded.

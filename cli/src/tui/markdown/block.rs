@@ -103,9 +103,7 @@ impl<'a> BlockRenderer<'a> {
             let gutter_w = 2; // "│ "
             let code_max = self.width.saturating_sub(gutter_w).max(1);
             for line in body {
-                // WRAP, never truncate: painted output can end up in
-                // immutable terminal scrollback, so a clipped code line is
-                // content lost forever, not just content hidden.
+                // Wrap long code lines: the chat only scrolls vertically.
                 for row in wrap_plain(line, code_max) {
                     self.out.push(Line::from(vec![
                         dim(format!("{} ", glyph::V)),

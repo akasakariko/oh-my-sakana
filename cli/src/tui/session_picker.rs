@@ -261,6 +261,14 @@ impl SessionPicker {
         match ev {
             // Press only: Kitty-protocol terminals also send Release/Repeat.
             CtEvent::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
+            CtEvent::Mouse(mouse) => {
+                match mouse.kind {
+                    crossterm::event::MouseEventKind::ScrollUp => self.move_sel(-1),
+                    crossterm::event::MouseEventKind::ScrollDown => self.move_sel(1),
+                    _ => {}
+                }
+                None
+            }
             // The search field is one line: a paste's line breaks are dropped.
             CtEvent::Paste(text) => {
                 text.chars()

@@ -92,9 +92,8 @@ impl Streamer {
     /// A stream retry replays from the start: drop the partial tail and
     /// FORGET the committed prefix — the retry is a new attempt whose text
     /// may differ, and it commits fresh from its own start. Returns whether
-    /// a prefix had been committed: those rows are immutable (possibly
-    /// already real terminal scrollback), so the abandoned partial cannot
-    /// be retracted — the caller marks the discontinuity instead.
+    /// a prefix had been committed. The transcript retains those rows, so
+    /// the caller marks the discontinuity instead of retracting them.
     pub(super) fn on_retry(&mut self) -> bool {
         let abandoned = !self.prefix.is_empty();
         // Full reset: the scanner's offsets refer to the dropped tail.

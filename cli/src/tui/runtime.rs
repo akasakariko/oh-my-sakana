@@ -19,10 +19,10 @@ use super::app::{App, Block, Request};
 use super::notice::Notice;
 use super::program_resume;
 use super::progress;
-use super::render::{draw_exit_frame, draw_frame, Screen};
+use super::render::{draw_frame, Screen};
 use super::session_picker;
 use super::status;
-use super::terminal::{AltScreen, RawGuard, TerminalGuard};
+use super::terminal::TerminalGuard;
 use super::theme;
 use crate::cli::{self, PermissionMode};
 use crate::spawn::{self, ClientSettings};
@@ -32,9 +32,7 @@ struct Runtime {
     app: App,
     convo: Conversation,
     screen: Screen,
-    /// The alternate screen while the Ctrl+O view is open.
-    alt: Option<AltScreen>,
-    guard: RawGuard,
+    guard: TerminalGuard,
     input: super::input::InputHandle,
     term_rx: mpsc::UnboundedReceiver<CtEvent>,
     /// Model discovery's one answer; `None` once it has arrived or failed.
@@ -46,7 +44,7 @@ struct Runtime {
     quota_rx: Option<oneshot::Receiver<Quota>>,
     tick: tokio::time::Interval,
     /// Interactive drag-resize delivers a burst of Resize events, and every
-    /// intermediate width would erase-and-repaint the tail. Hold repaints
+    /// intermediate width would rewrap the transcript. Hold repaints
     /// until the size has been stable for a beat, so one drag costs one
     /// repaint (Codex debounces its reflow the same way).
     resize_hold: Option<std::time::Instant>,
@@ -68,9 +66,7 @@ struct Runtime {
 /// What a pick from the selector means for the running session.
 #[derive(Debug, PartialEq, Eq)]
 enum Resumption {
-    /// The pick IS the running session. Nothing to do, and everything to
-    /// lose: replaying it would print every turn a second time, under the
-    /// copy already in the terminal's scrollback.
+    /// Do not reopen the session that is already running.
     AlreadyHere,
     /// Reopen another session.
     Switch(String),
@@ -99,43 +95,8 @@ enum Flow {
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
-    /// One frame: the Ctrl+O view on the alternate screen while it is open,
-    /// else the chat.
-    ///
-    /// The chat's committed rows are only printed by its own frames, so the
-    /// rows a turn commits under the view wait in the transcript and print,
-    /// in order, on the first frame after it closes.
-    fn draw(&mut self) -> Result<()> {
-        match (self.app.tool_view_open(), self.alt.is_some()) {
-            (true, false) => {
-                // The `/resume` move: the tail leaves with the screen and is
-                // repainted from the same row when the chat comes back.
-                self.screen.erase_tail(&mut std::io::stdout().lock())?;
-                self.alt = Some(AltScreen::enter()?);
-            }
-            (false, true) => self.close_alt(),
-            _ => {}
-        }
-        match &mut self.alt {
-            Some(alt) => {
-                let app = &mut self.app;
-                alt.draw(|frame| {
-                    let area = frame.area();
-                    app.render_tool_view(area, frame.buffer_mut());
-                })
-            }
-            None => self.draw_if_ready(),
-        }
-    }
-
-    /// Back to the main screen; the next chat frame repaints the tail.
-    fn close_alt(&mut self) {
-        self.alt = None;
-        self.screen.reset();
-    }
-
     /// One chat frame, unless a resize debounce is holding repaints.
-    fn draw_if_ready(&mut self) -> Result<()> {
+    fn draw(&mut self) -> Result<()> {
         match self.resize_hold {
             Some(until) if std::time::Instant::now() < until => Ok(()),
             _ => {
@@ -247,13 +208,9 @@ impl Runtime {
         Ok(())
     }
 
-    /// `/clear`, Codex semantics: hard-wipe the terminal — visible screen AND
-    /// scrollback — and start a NEW chat under a fresh session id. The app
-    /// already reset its transcript to the banner; the wipe homes the cursor
-    /// and forgets the painted state, so the next draw flushes that banner as
-    /// the fresh header from the top row.
+    /// The app already reset the transcript. The next frame replaces the
+    /// previous chat in place, without clearing the shell's own scrollback.
     fn clear(&mut self) -> Result<()> {
-        self.screen.hard_clear(&mut std::io::stdout().lock())?;
         self.convo = self.spawn(self.client()?);
         self.app.set_session_id(self.convo.session_id().to_string());
         self.app.rebind(self.convo.submitter());
@@ -266,7 +223,6 @@ impl Runtime {
     /// Nothing is sent here: the composer is the user's prompt, and Enter is
     /// what sends it.
     fn edit(&mut self, seed: &str) -> Result<()> {
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
         self.input.pause();
         super::terminal::restore();
         let outcome = super::editor::open_editor(seed);
@@ -294,39 +250,25 @@ impl Runtime {
                 .note("· No past sessions in this workspace yet".to_string());
             return Ok(());
         }
-        // Wipe the tail before the alt screen takes over: left in place, the
-        // composer and status line would stay behind as dead scrollback
-        // under a UI that has moved on.
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
-        let picked = {
-            // The alt-screen guard restores raw mode on drop, so the inline
-            // surface has to re-enter it below.
-            let mut guard = TerminalGuard::new()?;
-            session_picker::run(
-                &mut guard,
-                &mut self.term_rx,
-                sessions,
-                Some(self.convo.session_id().to_string()),
-                session_picker::Context::InSession,
-                &self.workspace_label,
-            )
-            .await
-        };
-        self.guard.resume()?;
+        self.guard.prepare_picker()?;
+        let picked = session_picker::run(
+            &mut self.guard,
+            &mut self.term_rx,
+            sessions,
+            Some(self.convo.session_id().to_string()),
+            session_picker::Context::InSession,
+            &self.workspace_label,
+        )
+        .await?;
         self.screen.reset();
-        match resumption(picked?, self.convo.session_id()) {
+        match resumption(picked, self.convo.session_id()) {
             Resumption::AlreadyHere => {
                 self.app.note("· Already on this session".to_string());
             }
-            // Switching conversations REPLACES what is on screen, so wipe the
-            // terminal the way `/clear` does and let the replay flush from a
-            // clean top row. Without the wipe the two conversations run
-            // together in the scrollback with only a note between them.
             // Opened before the current one closes, so a session held by
             // another process leaves this one untouched.
             Resumption::Switch(id) => match self.respawn(self.client()?, id.clone()) {
                 Ok(convo) => {
-                    self.screen.hard_clear(&mut std::io::stdout().lock())?;
                     std::mem::replace(&mut self.convo, convo).shutdown().await;
                     self.app.rebind(self.convo.submitter());
                     self.app.show_resumed_session(id);
@@ -469,29 +411,16 @@ impl Runtime {
         }
     }
 
-    /// The exit frame (the loop's draw sits at its TOP, so blocks committed
-    /// on the quitting event flush here), then the terminal restore.
-    /// Best-effort: a dying stdout must not skip the restore. Returns the
-    /// app for the exit notes.
-    fn shutdown(mut self) -> App {
-        if self.alt.is_some() {
-            self.close_alt();
-        }
-        let _ = draw_exit_frame(
-            &mut self.app,
-            &mut self.screen,
-            &mut std::io::stdout().lock(),
-        );
+    /// Restore the caller's terminal before printing any exit notes.
+    fn shutdown(self) -> App {
         drop(self.convo);
         drop(self.guard);
         self.app
     }
 }
 
-/// The session event loop.
-///
-/// The chat runs inline. The session picker and Ctrl+O view borrow the
-/// alternate screen after erasing the tail.
+/// The session event loop. Chat, tool details and the in-session picker
+/// share one alternate screen, including while a response is streaming.
 pub(super) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
@@ -587,8 +516,7 @@ pub(super) async fn run(
     let convo = convo?;
     let session_id = convo.session_id().to_string();
 
-    // Raw mode WITHOUT the alternate screen; restored on drop and panic.
-    let guard = RawGuard::new()?;
+    let guard = TerminalGuard::new()?;
     let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
 
     let mut app = App::new(
@@ -622,7 +550,6 @@ pub(super) async fn run(
         app,
         convo,
         screen: Screen::new(),
-        alt: None,
         guard,
         input,
         term_rx,
@@ -647,8 +574,6 @@ pub(super) async fn run(
     if rt.app.should_quit && rt.advertised.is_some() {
         program_resume::withdraw();
     }
-    // After an error too, so it prints under the transcript instead of over
-    // a composer left on screen.
     let app = rt.shutdown();
     for note in app.exit_notes() {
         eprintln!("{note}");
@@ -661,11 +586,6 @@ mod tests {
     use super::*;
 
     /// Re-picking the session already running is a no-op, not a replay.
-    ///
-    /// The current session is normally the most recently updated, so it is
-    /// the picker's default selection — Enter on it used to print the whole
-    /// conversation a second time, under the copy already in the terminal's
-    /// scrollback, which no erase can take back.
     #[test]
     fn re_picking_the_running_session_changes_nothing() {
         use session_picker::Picked;

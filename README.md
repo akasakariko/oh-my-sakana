@@ -108,6 +108,7 @@ sakana resume --last                # Resume the latest session
 sakana exec "Explain this project"  # Run one task and exit
 ```
 
+Interactive sessions run fullscreen. Scroll with the mouse wheel or `Page Up` / `Page Down`, and press `Ctrl+End` to follow new messages.
 Enter `/help` in an interactive session to see commands and shortcuts.
 
 ## Documentation

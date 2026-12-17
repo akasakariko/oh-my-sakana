@@ -224,6 +224,11 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("alt+left / right", "Move by word"),
     ("ctrl+z", "Undo the last edit"),
     ("ctrl+g", "Edit the prompt in $VISUAL or $EDITOR"),
+    ("pgup / pgdn", "Scroll the conversation by half a page"),
+    (
+        "ctrl+home / end",
+        "Jump to the first row / follow live output",
+    ),
     ("ctrl+o", "Show every tool call in full"),
     ("esc", "Stop the response; twice to clear what you typed"),
     ("ctrl+c", "Stop, clear, then quit"),

@@ -30,6 +30,15 @@ sakana module build guard/manifest.toml
 Running `sakana` (or `sakana resume`) opens the interactive terminal UI in the
 current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 
+Interactive sessions use the terminal’s alternate screen. The prompt and status
+stay at the bottom. Scroll up to read earlier messages without being pulled
+back as new text arrives. Press `Ctrl+End` to follow the latest output again.
+Quitting restores the shell without clearing its scrollback.
+
+The CLI captures the mouse wheel. To select text, use your terminal’s selection
+modifier while dragging, or run `/copy` to copy the last reply. Non-interactive
+commands such as `sakana -p` do not enter fullscreen.
+
 ### Slash commands
 
 Type `/` in the composer to open the command palette (`Up`/`Down` to select,
@@ -66,7 +75,9 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor by word |
-| `Ctrl+A` / `Ctrl+E` (or `Home` / `End`) | Jump to the start / end of the line |
+| Mouse wheel / `Page Up` / `Page Down` | Scroll through the conversation |
+| `Ctrl+Home` / `Ctrl+End` | Jump to the first / latest message (also `Home` / `End` with an empty prompt) |
+| `Ctrl+A` / `Ctrl+E` (or `Home` / `End` while editing) | Jump to the start / end of the line |
 | `Ctrl+W` / `Alt+Backspace` | Delete the word before the cursor |
 | `Ctrl+U` / `Ctrl+K` | Delete to the start / end of the line |
 | `Esc` | Stop the running response, close an open modal, or press twice to clear what you typed |

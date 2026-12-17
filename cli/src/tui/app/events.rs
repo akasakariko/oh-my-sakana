@@ -316,14 +316,6 @@ impl App {
             },
         }
     }
-
-    /// Exit cuts a running turn short and no settling event follows: commit
-    /// what it streamed, so the last frame prints it before the tail goes.
-    pub(in crate::tui) fn settle_for_exit(&mut self) {
-        if matches!(self.op, Operation::Turn(_)) {
-            self.finish(Finish::Aborted);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -396,9 +388,10 @@ mod tests {
 
     /// The pending messages' text, as the live region paints it.
     fn live_text(app: &App) -> String {
-        app.live_lines_capped(80, usize::MAX)
-            .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+        app.live_lines(80)
+            .into_iter()
+            .chain(app.activity_lines(80))
+            .flat_map(|l| l.spans.into_iter().map(|s| s.content.into_owned()))
             .collect()
     }
 

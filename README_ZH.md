@@ -86,6 +86,7 @@ sakana resume --last              # 恢复最近一次会话
 sakana exec "介绍一下这个项目"    # 执行一次任务后退出
 ```
 
+交互会话使用全屏界面。用滚轮或 `Page Up` / `Page Down` 回看对话，按 `Ctrl+End` 回到最新消息。
 在交互式会话中输入 `/help`，即可查看命令和快捷键。
 
 ## 文档

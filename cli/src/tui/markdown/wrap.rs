@@ -184,9 +184,8 @@ pub(super) fn wrap_inline(
 
 /// Hard-wrap a plain string into rows of at most `max` display columns.
 ///
-/// Content-preserving by contract: used where painted text cannot re-wrap
-/// later (fenced code headed for terminal scrollback, the inline surface's
-/// streaming window), so dropping columns would LOSE them.
+/// Preserve all text in fenced code and streaming replies, even when
+/// the terminal is narrower than the longest word.
 pub(in crate::tui) fn wrap_plain(s: &str, max: usize) -> Vec<String> {
     let max = max.max(1);
     let mut rows = Vec::new();

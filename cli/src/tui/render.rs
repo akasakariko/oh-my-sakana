@@ -1,16 +1,5 @@
-//! The inline surface: main-buffer rendering with native scrollback.
-//!
-//! Instead of owning the whole alternate screen, this surface prints
-//! finalized transcript blocks ONCE — they scroll into the terminal's real
-//! scrollback and become the terminal's rows — and keeps only a small live
-//! tail (running tools, streamed text, fish, composer, status) repainted in
-//! place at the bottom. The user scrolls, searches, and selects with their
-//! terminal's own machinery; the transcript survives exit in the shell.
-//!
-//! This file owns the frame; the concerns live in their own files: the
-//! frame diff in [`screen`], the cell-to-escape encoding in [`ansi`], the
-//! named escape sequences in [`esc`]. The event loop that calls it is in
-//! `runtime`.
+//! A single fullscreen surface for chat and tool details. The transcript
+//! scrolls inside the app; the footer stays at the bottom of the terminal.
 
 mod ansi;
 mod esc;
@@ -20,80 +9,48 @@ use std::io::Write;
 
 use anyhow::Result;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use super::app::App;
+use ansi::{line_to_ansi, row_to_ansi};
 pub(super) use screen::Screen;
 
-/// Rows of transcript replayed after a width change. Codex's cap for
-/// xterm.js terminals, whose scrollback keeps about this much; replaying
-/// more is work the terminal throws away.
-const REFLOW_MAX_ROWS: usize = 3_000;
-
-/// One frame: replay the transcript if the width changed, flush newly
-/// committed blocks, paint the tail.
-pub(super) fn draw_frame<W: Write>(app: &mut App, screen: &mut Screen, w: &mut W) -> Result<()> {
-    let size = crossterm::terminal::size()?;
-    draw_frame_at(app, screen, w, size)
+pub(super) fn draw_frame(app: &mut App, screen: &mut Screen, w: &mut impl Write) -> Result<()> {
+    draw_frame_at(app, screen, w, crossterm::terminal::size()?)
 }
 
-/// [`draw_frame`] with the size injected (testable without a terminal).
-///
-/// Transcript delivery is a TRANSACTION owned here: pending blocks are
-/// inspected without mutation, and the watermark advances only after the
-/// write succeeded — a failed write leaves them pending for the next frame.
-///
-/// A width change follows Codex's resize reflow: the terminal re-wrapped
-/// every row it holds, in ways that differ per terminal, so the transcript
-/// in memory is the only truth left. Clear the terminal, scrollback
-/// included, and emit the flushed blocks again at the new width; the same
-/// call then runs the stable pass that flushes pending blocks — callers
-/// never coordinate follow-up frames. Whatever the terminal showed before
-/// the session started goes with the clear.
-fn draw_frame_at<W: Write>(
+/// Size is injected so tests can drive the real frame without a terminal.
+fn draw_frame_at(
     app: &mut App,
     screen: &mut Screen,
-    w: &mut W,
-    size: (u16, u16),
+    w: &mut impl Write,
+    (width, height): (u16, u16),
 ) -> Result<()> {
-    let (tw, th) = size;
-    let tail_h = app.tail_height(tw, th);
-    let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
-    let cursor = app.render_tail_into(&mut buf);
-    if screen.needs_reflow(tw) {
-        let replay = app.recent_committed_lines(tw, REFLOW_MAX_ROWS);
-        screen.hard_clear(w)?;
-        screen.draw(w, (tw, th), &replay, &buf, cursor)?;
+    if width == 0 || height == 0 {
+        screen.reset();
+        return Ok(());
     }
-    let batch = app.peek_unflushed(tw);
-    screen.draw(w, (tw, th), &batch.lines, &buf, cursor)?;
-    app.mark_flushed(batch.cursor);
-    Ok(())
-}
-
-/// The last frame before exit: settle a turn cut short, flush what is
-/// pending, then wipe the tail so the shell prompt starts directly under the
-/// transcript, with no composer, fish, status line or palette gap behind it.
-pub(super) fn draw_exit_frame<W: Write>(
-    app: &mut App,
-    screen: &mut Screen,
-    w: &mut W,
-) -> Result<()> {
-    let size = crossterm::terminal::size()?;
-    draw_exit_frame_at(app, screen, w, size)
-}
-
-/// [`draw_exit_frame`] with the size injected.
-fn draw_exit_frame_at<W: Write>(
-    app: &mut App,
-    screen: &mut Screen,
-    w: &mut W,
-    size: (u16, u16),
-) -> Result<()> {
-    app.settle_for_exit();
-    draw_frame_at(app, screen, w, size)?;
-    screen.erase_tail(w)?;
-    Ok(())
+    if app.tool_view_open() {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        app.render_tool_view(area, &mut buf);
+        let rows = (0..height).map(|y| row_to_ansi(&buf, y, &[])).collect();
+        return Ok(screen.draw(w, width, rows, None)?);
+    }
+    let footer = app.tail_height(width, height);
+    let chat = height.saturating_sub(footer);
+    let mut rows = app.chat_rows(width, chat, |line| line_to_ansi(line, width));
+    rows.resize_with(usize::from(chat), String::new);
+    let mut buf = Buffer::empty(Rect::new(0, 0, width, footer));
+    // A very short terminal may not even fit the footer. Keep its bottom
+    // rows and never place the cursor outside the physical screen.
+    let clipped = footer.saturating_sub(height);
+    let cursor = app
+        .render_tail_into(&mut buf)
+        .filter(|p| p.x < width && (clipped..footer).contains(&p.y))
+        .map(|p| Position::new(p.x, chat + (p.y - clipped)));
+    rows.extend((clipped..footer).map(|y| row_to_ansi(&buf, y, &[])));
+    Ok(screen.draw(w, width, rows, cursor)?)
 }
 
 #[cfg(test)]
@@ -194,8 +151,12 @@ mod tests {
                             'C' => self.col += n,
                             'D' => self.col = self.col.saturating_sub(n),
                             'H' => {
-                                self.row = 0;
-                                self.col = 0;
+                                let mut coords = params
+                                    .split(';')
+                                    .map(|v| v.parse::<usize>().unwrap_or(1) - 1);
+                                self.row = coords.next().unwrap_or(0);
+                                self.col = coords.next().unwrap_or(0);
+                                assert!(self.row < H && self.col < W);
                             }
                             'J' if n == 0 => {
                                 let (row, col) = (self.row, self.col);
@@ -267,8 +228,8 @@ mod tests {
         let visible = term.rows.join("\n");
         assert!(visible.contains("stream line 39"), "stream tail visible");
         assert!(
-            visible.contains("lines streaming"),
-            "window marker shown: {visible}"
+            !visible.contains("stream line 0\n"),
+            "old rows are off-screen"
         );
         let leaked = term
             .scrolled
@@ -305,7 +266,7 @@ mod tests {
     }
 
     /// With blank-line boundaries in the stream, finished paragraphs flow
-    /// into the terminal's record WHILE streaming — and each lands exactly
+    /// into the transcript while streaming, and each lands exactly
     /// once after finalize reconciles against the committed prefix.
     #[tokio::test]
     async fn streaming_paragraphs_flow_into_history_incrementally() {
@@ -321,8 +282,9 @@ mod tests {
             frame(&mut app, &mut screen, &mut term);
         }
 
-        // Mid-stream: early paragraphs already left the live window and
-        // entered the record.
+        // Early paragraphs are already scrollable while the turn is running.
+        app.on_term_event(k(KeyCode::Home));
+        frame(&mut app, &mut screen, &mut term);
         let all = term.everything();
         assert!(
             all.contains("paragraph number 0 content"),
@@ -340,7 +302,9 @@ mod tests {
         app.on_core_event(ev("s", EventMsg::TurnComplete));
         frame(&mut app, &mut screen, &mut term);
 
-        let all = term.everything();
+        let all = app
+            .chat_rows(W as u16, 200, |line| line.to_string())
+            .join("\n");
         for i in 0..12 {
             assert_eq!(
                 all.matches(&format!("paragraph number {i} content"))
@@ -409,57 +373,20 @@ mod tests {
         }
     }
 
-    /// A width change clears the terminal, scrollback included, and replays
-    /// the flushed transcript at the new width — once, with nothing of the
-    /// old paint left to show twice.
     #[tokio::test]
-    async fn a_width_change_clears_and_replays_the_transcript() {
-        let mut app = mk();
-        let mut screen = Screen::new();
-        let mut out = Vec::new();
-        app.commit(Block::Raw("an earlier line".into()));
-        draw_frame_at(&mut app, &mut screen, &mut out, (80, H as u16)).unwrap();
-
-        let mut out = Vec::new();
-        draw_frame_at(&mut app, &mut screen, &mut out, (50, H as u16)).unwrap();
-        let out = String::from_utf8(out).unwrap();
-        let cleared = out
-            .find("\x1b[2J\x1b[3J")
-            .expect("screen and scrollback wiped");
-        assert_eq!(out.matches("an earlier line").count(), 1, "{out:?}");
-        assert!(
-            out.find("an earlier line").unwrap() > cleared,
-            "replayed after the wipe"
-        );
-
-        // Same width again: nothing is cleared or replayed.
-        let mut out = Vec::new();
-        draw_frame_at(&mut app, &mut screen, &mut out, (50, H as u16)).unwrap();
-        let out = String::from_utf8(out).unwrap();
-        assert!(!out.contains("\x1b[2J") && !out.contains("an earlier line"));
-    }
-
-    /// A resize while a full-screen flow (the Ctrl+O view, the picker, an
-    /// editor) held the terminal still reflows the chat it returns to.
-    #[tokio::test]
-    async fn a_width_change_under_a_full_screen_flow_reflows() {
+    async fn reflow_repaints_without_erasing_shell_history() {
         let mut app = mk();
         let mut screen = Screen::new();
         app.commit(Block::Raw("an earlier line".into()));
         draw_frame_at(&mut app, &mut screen, &mut Vec::new(), (80, H as u16)).unwrap();
-        screen.erase_tail(&mut Vec::new()).unwrap();
-        screen.reset();
-
-        let mut out = Vec::new();
-        draw_frame_at(&mut app, &mut screen, &mut out, (50, H as u16)).unwrap();
-        let out = String::from_utf8(out).unwrap();
-        let cleared = out
-            .find("\x1b[2J\x1b[3J")
-            .expect("screen and scrollback wiped");
-        assert!(
-            out.find("an earlier line").unwrap() > cleared,
-            "replayed after the wipe"
-        );
+        for width in [50, 70] {
+            let mut out = Vec::new();
+            draw_frame_at(&mut app, &mut screen, &mut out, (width, H as u16)).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(!out.contains("\x1b[3J") && !out.contains('\n'));
+            assert_eq!(out.matches("an earlier line").count(), 1);
+            screen.reset(); // e.g. an external editor
+        }
     }
 
     /// The delivery transaction: ONE `draw_frame_at` call — reflow or not —
@@ -500,11 +427,9 @@ mod tests {
         assert_eq!(term.everything().matches("quiet quit note").count(), 1);
     }
 
-    /// The watermark advances only after a successful write: a failed write
-    /// leaves the blocks pending, and the next healthy frame delivers them —
-    /// exactly once, no loss.
+    /// A failed write invalidates the diff without losing cached rows.
     #[tokio::test]
-    async fn failed_write_leaves_blocks_pending_for_the_next_frame() {
+    async fn failed_write_repaints_cached_blocks_on_the_next_frame() {
         struct FailingWriter;
         impl std::io::Write for FailingWriter {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -594,11 +519,11 @@ mod tests {
         assert_eq!(all.matches("attempt two full").count(), 1);
     }
 
-    /// The `/compact` lifecycle on the inline surface: the start note
+    /// The `/compact` lifecycle on the alternate screen: the start note
     /// flushes once, the working line shows the compaction words while it
     /// runs, and the outcome lands exactly once with no stray notes.
     #[tokio::test]
-    async fn compaction_flow_renders_inline() {
+    async fn compaction_flow_renders_fullscreen() {
         let mut app = mk();
         let mut screen = Screen::new();
         let mut term = MiniTerm::new();
@@ -710,100 +635,116 @@ mod tests {
         assert_eq!(all.matches("tool-output-line").count(), 1);
     }
 
-    /// The exit frame through a replayed terminal.
-    fn exit_frame(app: &mut App, screen: &mut Screen, term: &mut MiniTerm) {
-        let mut out = Vec::new();
-        draw_exit_frame_at(app, screen, &mut out, (W as u16, H as u16)).unwrap();
-        term.feed(std::str::from_utf8(&out).unwrap());
-    }
-
-    /// Exiting via `/exit` (after opening the `/` slash palette, which grows
-    /// the tail and scrolls the viewport up) flushes any pending transcript
-    /// lines and erases the entire live tail, parking the cursor immediately
-    /// below the transcript with no composer, fish, status line, or palette
-    /// gap left behind.
     #[tokio::test]
-    async fn exit_after_slash_palette_erases_tail_and_leaves_no_gap() {
+    async fn scrolling_anchors_history_and_keeps_input_at_the_bottom() {
+        use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
         let mut app = mk();
         let mut screen = Screen::new();
         let mut term = MiniTerm::new();
-        frame(&mut app, &mut screen, &mut term);
-
-        for i in 0..15 {
-            app.commit(Block::Raw(format!("transcript line {i}")));
-        }
-        frame(&mut app, &mut screen, &mut term);
-        assert!(
-            term.rows.join("\n").contains("Ask Sakana Code"),
-            "the composer is on screen before the exit"
-        );
-
-        // Typing `/` opens the slash palette and scrolls the
-        // viewport up; typing `exit` narrows the palette to `/exit`.
-        typ(&mut app, "/");
-        frame(&mut app, &mut screen, &mut term);
-        assert!(
-            term.rows.join("\n").contains("/help"),
-            "slash palette is visible before submitting /exit"
-        );
-        typ(&mut app, "exit");
-        frame(&mut app, &mut screen, &mut term);
-
-        // Submitting `/exit` closes the palette and requests quit.
-        app.on_term_event(k(KeyCode::Enter));
-        assert!(app.should_quit);
-        exit_frame(&mut app, &mut screen, &mut term);
-
-        // The transcript holds none of these strings, so the rows at and
-        // below the cursor being blank covers the fish and the status line.
-        let visible = term.rows.join("\n");
-        assert!(
-            !visible.contains("/help") && !visible.contains("Ask Sakana Code"),
-            "no composer or palette remains on screen: {visible}"
-        );
-        let last_transcript_row = term
-            .rows
-            .iter()
-            .rposition(|r| r.contains("transcript line 14"))
-            .expect("last transcript line stays visible on screen");
-        assert_eq!(
-            term.row,
-            last_transcript_row + 1,
-            "cursor parks on the row immediately below the last transcript line"
-        );
-        assert!(
-            term.rows[term.row..].iter().all(|r| r.is_empty()),
-            "all rows from the cursor to the bottom of the screen are blank: {:?}",
-            &term.rows[term.row..]
-        );
-    }
-
-    /// Exiting mid-turn keeps what the turn streamed: the live text is the
-    /// only copy on screen, so it commits before the tail is erased.
-    #[tokio::test]
-    async fn exit_mid_turn_keeps_the_streamed_reply() {
-        let mut app = mk();
-        let mut screen = Screen::new();
-        let mut term = MiniTerm::new();
-        frame(&mut app, &mut screen, &mut term);
-
+        app.commit(Block::Raw(
+            (0..50).map(|i| format!("line {i:02}\n")).collect(),
+        ));
         app.on_core_event(ev("s", EventMsg::TurnStarted));
-        app.on_core_event(ev(
-            "s",
-            EventMsg::AgentMessageDelta {
-                delta: "half an answer".into(),
-            },
+        let delta = |rows| ev("s", EventMsg::AgentMessageDelta { delta: rows });
+        frame(&mut app, &mut screen, &mut term);
+        let bottom = term.rows[0].clone();
+        assert!(term.everything().contains("line 49"));
+        let wheel = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 5,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        app.on_term_event(wheel(MouseEventKind::ScrollUp));
+        frame(&mut app, &mut screen, &mut term);
+        assert_ne!(term.rows[0], bottom);
+        assert!(term.everything().contains("Ctrl+End"));
+        app.on_term_event(wheel(MouseEventKind::ScrollDown));
+        frame(&mut app, &mut screen, &mut term);
+        assert_eq!(term.rows[0], bottom);
+        app.on_term_event(k(KeyCode::PageUp));
+        frame(&mut app, &mut screen, &mut term);
+        let anchored = term.rows[..10].to_vec();
+        app.on_core_event(delta("line 50\nline 51\n".into()));
+        frame(&mut app, &mut screen, &mut term);
+        assert_eq!(term.rows[..10], anchored);
+        app.on_core_event(delta("\nnext paragraph".into()));
+        frame(&mut app, &mut screen, &mut term);
+        assert_eq!(term.rows[..10], anchored);
+        assert!(term.rows[H - 3].contains("Ask Sakana Code"));
+        assert_eq!(term.row, H - 3);
+        app.on_term_event(k(KeyCode::PageDown));
+        frame(&mut app, &mut screen, &mut term);
+        assert_ne!(term.rows[..10], anchored);
+        app.on_term_event(k(KeyCode::End));
+        frame(&mut app, &mut screen, &mut term);
+        assert!(term.everything().contains("next paragraph"));
+        assert!(!term.everything().contains("Ctrl+End"));
+        assert!(term.scrolled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plain_end_edits_a_draft_while_ctrl_end_follows_the_live_stream() {
+        use super::super::app::test_support::kmod;
+        use crossterm::event::KeyModifiers;
+        let mut app = mk();
+        let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        let delta = |rows| ev("s", EventMsg::AgentMessageDelta { delta: rows });
+        app.on_core_event(delta((0..50).map(|i| format!("line {i:02}\n")).collect()));
+        frame(&mut app, &mut screen, &mut term);
+        app.on_term_event(k(KeyCode::PageUp));
+        frame(&mut app, &mut screen, &mut term);
+        let top = term.rows[0].clone();
+        assert!(top.contains("line "));
+        app.on_core_event(delta("line 50\nline 51".into()));
+        typ(&mut app, "draft");
+        app.on_term_event(k(KeyCode::Home));
+        app.on_term_event(k(KeyCode::End));
+        frame(&mut app, &mut screen, &mut term);
+        assert_eq!(term.rows[0], top);
+        assert!(!term.everything().contains("line 51"));
+        app.on_term_event(kmod(KeyCode::End, KeyModifiers::CONTROL));
+        frame(&mut app, &mut screen, &mut term);
+        assert!(term.everything().contains("line 51"));
+        assert!(term.everything().contains("draft"));
+    }
+
+    #[tokio::test]
+    async fn history_is_not_limited_to_the_cache_and_clear_discards_it() {
+        let mut app = mk();
+        let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        app.commit(Block::Raw(
+            (0..3500).map(|i| format!("item {i}\n")).collect(),
         ));
         frame(&mut app, &mut screen, &mut term);
-        exit_frame(&mut app, &mut screen, &mut term);
+        assert!(term.everything().contains("item 3499"));
+        app.on_term_event(k(KeyCode::Home));
+        frame(&mut app, &mut screen, &mut term);
+        assert!(term.everything().contains("item 0\n"));
+        app.commit(Block::Raw("later".into()));
+        frame(&mut app, &mut screen, &mut term);
+        assert!(term.everything().contains("item 0\n"));
+        typ(&mut app, "/clear");
+        app.on_term_event(k(KeyCode::Enter));
+        let out = frame(&mut app, &mut screen, &mut term);
+        assert!(!out.contains("\x1b[3J"));
+        assert!(!term.everything().contains("item "));
+        assert!(term.everything().contains("Ask Sakana Code"));
+    }
 
-        let all = term.everything();
-        assert_eq!(all.matches("half an answer").count(), 1, "{all}");
-        assert!(all.contains("Interrupted"), "{all}");
-        assert!(
-            term.rows[term.row..].iter().all(|r| r.is_empty()),
-            "the tail is gone: {:?}",
-            &term.rows[term.row..]
-        );
+    #[tokio::test]
+    async fn small_terminal_keeps_cursor_in_bounds() {
+        let mut app = mk();
+        let mut screen = Screen::new();
+        for size in [(0, 0), (1, 1), (2, 3), (10, 4), (30, 7), (80, 20)] {
+            let mut out = Vec::new();
+            draw_frame_at(&mut app, &mut screen, &mut out, size).unwrap();
+            assert!(!String::from_utf8(out).unwrap().contains("\x1b[3J"));
+        }
     }
 }

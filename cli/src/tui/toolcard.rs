@@ -514,7 +514,7 @@ pub(in crate::tui) fn clip_text(text: &str, max: usize) -> String {
 /// a 2-wide CJK char that doesn't fit in the last remaining column is dropped.
 /// No padding — rows are only as wide as their content.
 ///
-/// Shared with the pickers: any row painted into the fixed-size inline tail
+/// Shared with the pickers: any row painted into the fixed-size footer
 /// has to be clipped the same way, or it smears the frame.
 pub(in crate::tui) fn clip_row(content: Vec<Span<'static>>, width: usize) -> Line<'static> {
     let mut out: Vec<Span<'static>> = Vec::new();

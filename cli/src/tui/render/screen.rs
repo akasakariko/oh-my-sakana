@@ -1,413 +1,117 @@
-//! The differential renderer: previous tail vs next tail, minimal rewrites.
-//!
-//! Follows pi-tui's model (see also Codex's scroll-region variant): keep the
-//! previously painted tail rows, diff, move the cursor to the first changed
-//! row, rewrite only what changed. New committed lines are emitted with
-//! `\r\n` so the terminal scrolls them into history naturally; anything that
-//! has scrolled off is immutable. A suspend is answered by a full repaint of
-//! the tail only. A width change cannot be: the terminal re-wraps what it
-//! holds in ways that differ per terminal, so the caller clears it and
-//! replays the transcript (see [`Screen::needs_reflow`]).
+//! Absolute row diff for the alternate screen. No line feeds, cursor climbs,
+//! scroll regions or terminal scrollback clearing, even on resize.
 
-use std::io::Write;
+use std::fmt::Write as _;
+use std::io::{self, Write};
 
-use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
-use ratatui::text::Line;
 
-use super::ansi::{line_to_ansi, row_to_ansi};
 use super::esc;
 
-/// Differential renderer for the live tail.
-///
-/// Tracks the rows painted last frame and the row the hardware cursor was
-/// parked on, so each frame starts by climbing back to the tail's first row.
-/// All coordinates are RELATIVE to the tail — the renderer never needs to
-/// know where on the screen it sits, which is what makes natural scrolling
-/// (committed lines pushing everything up) free.
+#[derive(Default)]
 pub(in crate::tui) struct Screen {
-    /// Painted tail rows as of the last frame, as escape strings.
-    prev: Vec<String>,
-    /// Row within the tail where the hardware cursor was left.
-    cursor_row: usize,
+    rows: Vec<String>,
+    cursor: Option<Position>,
     width: u16,
-    height: u16,
 }
 
 impl Screen {
     pub(in crate::tui) fn new() -> Self {
-        Self {
-            prev: Vec::new(),
-            cursor_row: 0,
-            width: 0,
-            height: 0,
-        }
+        Self::default()
     }
 
-    /// Forget everything painted. The next draw repaints the whole tail from
-    /// the current cursor row — used at startup and after a suspend, when
-    /// foreign output (editor, shell) moved the cursor. The width
-    /// stays: a terminal resized meanwhile (under the Ctrl+O view, the
-    /// picker, an editor) re-wrapped the scrollback, so the next frame
-    /// reflows.
+    /// Another application or the session picker drew over the chat.
     pub(in crate::tui) fn reset(&mut self) {
-        self.prev.clear();
-        self.cursor_row = 0;
-        self.height = 0;
+        self.rows.clear();
     }
 
-    /// Whether `tw` differs from the width of the last paint. The terminal
-    /// has then RE-WRAPPED every row it holds, and neither the diff model
-    /// nor any cursor climb describes the screen any more: where the cursor
-    /// lands after a re-wrap, and which rows the re-wrap pushed into
-    /// scrollback, differ per terminal (iTerm2 keeps the cursor on its
-    /// logical row; xterm.js shifts it and archives rows). The caller
-    /// [`Self::hard_clear`]s and replays the transcript instead.
-    pub(super) fn needs_reflow(&self, tw: u16) -> bool {
-        self.width != 0 && tw != self.width
-    }
-
-    /// Paint one width-stable frame.
-    ///
-    /// `flush` is committed transcript lines to emit into scrollback (each
-    /// exactly once); `tail` is the full live tail painted into a buffer;
-    /// `cursor` is the composer's cursor within that buffer. Width-CHANGED
-    /// frames follow a [`Self::hard_clear`] (see [`Self::needs_reflow`]).
-    pub(super) fn draw<W: Write>(
+    pub(super) fn draw(
         &mut self,
-        w: &mut W,
-        size: (u16, u16),
-        flush: &[Line<'static>],
-        tail: &Buffer,
-        cursor: Option<Position>,
-    ) -> std::io::Result<()> {
-        let (tw, th) = size;
-        let (rows, cursor) = clip_rows(tail, th, cursor);
-
-        let full = !flush.is_empty()
-            || tw != self.width
-            || th != self.height
-            || rows.len() != self.prev.len();
-
-        let mut out = String::new();
-        out.push_str(esc::SYNC_BEGIN);
-        out.push_str(esc::CURSOR_HIDE);
-        out.push('\r');
-        if self.cursor_row > 0 {
-            out.push_str(&esc::up(self.cursor_row));
-        }
-
-        let cur = if full {
-            // Wipe the old tail, emit committed lines (they scroll into the
-            // terminal's history), then repaint the whole tail under them.
-            out.push_str(esc::ERASE_BELOW);
-            for line in flush {
-                out.push_str(&line_to_ansi(line, tw));
-                out.push_str("\r\n");
-            }
-            emit_rows(&mut out, &rows)
-        } else {
-            let mut at = 0usize; // current row, tail-relative
-            for (i, row) in rows.iter().enumerate() {
-                if self.prev[i] == *row {
-                    continue;
-                }
-                move_rows(&mut out, at, i);
-                out.push('\r');
-                out.push_str(esc::ERASE_ROW);
-                out.push_str(row);
-                at = i;
-            }
-            at
-        };
-
-        self.park_and_store(&mut out, cur, rows, cursor, tw, th);
-        w.write_all(out.as_bytes())?;
-        w.flush()
-    }
-
-    /// Park the hardware cursor and store the frame state. `cur` is the
-    /// tail-relative row the emit left the cursor on.
-    ///
-    /// With no composer cursor (clipped out of the tail) park on the last
-    /// row and KEEP it hidden — the alt-screen surface hides it in exactly
-    /// this case, and a visible cursor on the status line reads as a glitch.
-    fn park_and_store(
-        &mut self,
-        out: &mut String,
-        cur: usize,
+        w: &mut impl Write,
+        width: u16,
         rows: Vec<String>,
         cursor: Option<Position>,
-        tw: u16,
-        th: u16,
-    ) {
-        let park = cursor.unwrap_or(Position::new(0, rows.len().saturating_sub(1) as u16));
-        move_rows(out, cur, park.y as usize);
-        out.push('\r');
-        if park.x > 0 {
-            out.push_str(&esc::right(park.x as usize));
+    ) -> io::Result<()> {
+        let repaint = self.width != width || self.rows.len() != rows.len();
+        if !repaint && self.cursor == cursor && self.rows == rows {
+            return Ok(());
         }
-        if cursor.is_some() {
+        let mut out = String::from(esc::SYNC_BEGIN);
+        out.push_str(esc::CURSOR_HIDE);
+        for (y, row) in rows.iter().enumerate() {
+            if repaint || self.rows[y] != *row {
+                write!(out, "\x1b[{};1H{}{row}", y + 1, esc::ERASE_ROW)
+                    .expect("writing to a String");
+            }
+        }
+        if let Some(p) = cursor {
+            write!(out, "\x1b[{};{}H", p.y + 1, p.x + 1).expect("writing to a String");
             out.push_str(esc::CURSOR_SHOW);
         }
         out.push_str(esc::SYNC_END);
 
-        self.cursor_row = park.y as usize;
-        self.prev = rows;
-        self.width = tw;
-        self.height = th;
-    }
-
-    /// `/clear` and a width change: hard-wipe the terminal — visible screen
-    /// AND scrollback — and forget the painted state. The sequence homes the cursor, so the
-    /// next draw repaints from the top row with no climb.
-    pub(in crate::tui) fn hard_clear<W: Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        w.write_all(esc::HARD_CLEAR.as_bytes())?;
-        w.flush()?;
-        self.reset();
-        Ok(())
-    }
-
-    /// Wipe the painted tail off the screen, leaving the cursor where its top
-    /// row began.
-    ///
-    /// Used before flows that take the whole screen and come back (the session
-    /// selector, editor, Ctrl+O) and when the session exits: leaving
-    /// the tail behind would stamp the composer, the palette and the
-    /// status line into real scrollback, where they would sit forever as a
-    /// dead copy of a UI that has since moved on.
-    pub(in crate::tui) fn erase_tail<W: Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        if self.prev.is_empty() {
-            return Ok(());
+        if let Err(err) = w.write_all(out.as_bytes()).and_then(|()| w.flush()) {
+            // A short write can leave a partial update. Release sync if the
+            // terminal is still there, and retry from a clean diff next time.
+            self.reset();
+            let _ = w.write_all(esc::SYNC_END.as_bytes());
+            let _ = w.flush();
+            return Err(err);
         }
-        let mut out = String::new();
-        move_rows(&mut out, self.cursor_row, 0);
-        out.push('\r');
-        out.push_str(esc::ERASE_BELOW);
-        w.write_all(out.as_bytes())?;
-        w.flush()?;
-        self.reset();
+        self.rows = rows;
+        self.cursor = cursor;
+        self.width = width;
         Ok(())
-    }
-}
-
-/// Convert the tail buffer to painted rows, clipped to the screen height.
-///
-/// A tail taller than the screen keeps its BOTTOM rows (composer and status
-/// live there). Never let tail rows scroll into history — that would leave
-/// immutable junk copies above. The cursor shifts with the clip and drops
-/// out when its row is cut.
-fn clip_rows(tail: &Buffer, th: u16, cursor: Option<Position>) -> (Vec<String>, Option<Position>) {
-    let mut rows: Vec<String> = (0..tail.area.height)
-        .map(|y| row_to_ansi(tail, y, &[]))
-        .collect();
-    let max_rows = th.max(1) as usize;
-    let mut cursor = cursor;
-    if rows.len() > max_rows {
-        let cut = rows.len() - max_rows;
-        rows.drain(..cut);
-        cursor = cursor
-            .and_then(|p| (p.y as usize >= cut).then(|| Position::new(p.x, p.y - cut as u16)));
-    }
-    (rows, cursor)
-}
-
-/// Print the tail rows, `\r\n`-separated, assuming the cursor sits at the
-/// tail's first row with everything below already cleared. Returns the
-/// tail-relative row the cursor ends on.
-fn emit_rows(out: &mut String, rows: &[String]) -> usize {
-    for (i, row) in rows.iter().enumerate() {
-        if i > 0 {
-            out.push_str("\r\n");
-        }
-        out.push_str(row);
-    }
-    rows.len().saturating_sub(1)
-}
-
-/// Emit a relative vertical cursor move from tail row `from` to `to`.
-fn move_rows(out: &mut String, from: usize, to: usize) {
-    if to > from {
-        out.push_str(&esc::down(to - from));
-    } else if from > to {
-        out.push_str(&esc::up(from - to));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::layout::Rect;
-    use ratatui::style::Style;
 
-    fn tail_buf(rows: &[&str], width: u16) -> Buffer {
-        let area = Rect::new(0, 0, width, rows.len() as u16);
-        let mut buf = Buffer::empty(area);
-        for (y, r) in rows.iter().enumerate() {
-            buf.set_string(0, y as u16, r, Style::default());
-        }
-        buf
-    }
-
-    fn draw_str(
-        screen: &mut Screen,
-        size: (u16, u16),
-        flush: &[Line<'static>],
-        rows: &[&str],
-        cursor: Option<Position>,
-    ) -> String {
+    fn draw(screen: &mut Screen, width: u16, rows: &[&str], cursor: Option<Position>) -> String {
         let mut out = Vec::new();
-        let buf = tail_buf(rows, size.0);
-        screen.draw(&mut out, size, flush, &buf, cursor).unwrap();
+        let rows = rows.iter().map(|s| s.to_string()).collect();
+        screen.draw(&mut out, width, rows, cursor).unwrap();
         String::from_utf8(out).unwrap()
     }
 
-    /// `/clear` hard-wipes the screen AND the scrollback in ONE write
-    /// (Terminal.app and Warp drop scrollback unreliably across separate
-    /// writes), then the next draw repaints from the homed cursor at the
-    /// top — no climb from the stale anchor.
     #[test]
-    fn hard_clear_purges_and_repaints_from_the_top() {
-        let mut s = Screen::new();
-        draw_str(
-            &mut s,
-            (40, 12),
-            &[],
-            &["live row", "composer", "status"],
-            Some(Position::new(2, 1)),
+    fn idle_frames_are_silent_and_updates_only_touch_changed_rows() {
+        let mut screen = Screen::new();
+        let cursor = Some(Position::new(2, 1));
+        let first = draw(&mut screen, 40, &["abc", "draft"], cursor);
+        assert!(first.starts_with("\x1b[?2026h\x1b[?25l"));
+        assert!(first.ends_with("\x1b[2;3H\x1b[?25h\x1b[?2026l"));
+        assert!(draw(&mut screen, 40, &["abc", "draft"], cursor).is_empty());
+        let changed = draw(&mut screen, 40, &["new", "draft"], cursor);
+        assert!(changed.contains("\x1b[1;1H\x1b[2Knew"));
+        assert!(!changed.contains("draft"));
+        let moved = draw(
+            &mut screen,
+            40,
+            &["new", "draft"],
+            Some(Position::new(3, 1)),
         );
-        let mut out = Vec::new();
-        s.hard_clear(&mut out).unwrap();
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H",
-            "the exact Codex sequence, as one write"
-        );
-        let next = draw_str(&mut s, (40, 12), &[], &["fresh tail"], None);
-        assert!(
-            !next.contains("\x1b[1A") && !next.contains("\x1b[3A"),
-            "no cursor climb — the painted state was forgotten"
-        );
-        assert!(next.contains("fresh tail"));
+        assert!(!moved.contains("\x1b[2K"));
+        assert!(moved.contains("\x1b[2;4H"));
+        let hidden = draw(&mut screen, 40, &["new", "draft"], None);
+        assert!(hidden.contains("\x1b[?25l") && !hidden.contains("\x1b[?25h"));
     }
 
-    /// First frame: committed lines flush above, the tail paints below, and
-    /// everything is wrapped in one synchronized update.
     #[test]
-    fn first_frame_flushes_then_paints_tail() {
-        let mut s = Screen::new();
-        let flush = vec![Line::raw("banner line")];
-        let out = draw_str(&mut s, (40, 12), &flush, &["fish row", "status row"], None);
-        assert!(out.starts_with("\x1b[?2026h"), "sync begin");
-        assert!(out.ends_with("\x1b[?2026l"), "sync end");
-        assert!(out.contains("\x1b[0J"), "old tail wiped before flush");
-        let flush_at = out.find("banner line").unwrap();
-        let tail_at = out.find("fish row").unwrap();
-        assert!(flush_at < tail_at, "committed lines land ABOVE the tail");
-        assert!(out.contains("status row"));
-    }
-
-    /// An identical frame repaints nothing — no row text, no clears.
-    #[test]
-    fn unchanged_frame_writes_no_rows() {
-        let mut s = Screen::new();
-        draw_str(&mut s, (40, 12), &[], &["fish row", "status row"], None);
-        let out = draw_str(&mut s, (40, 12), &[], &["fish row", "status row"], None);
-        assert!(!out.contains("fish row") && !out.contains("status row"));
-        assert!(!out.contains("\x1b[2K") && !out.contains("\x1b[0J"));
-    }
-
-    /// A one-row change rewrites exactly that row.
-    #[test]
-    fn single_row_change_rewrites_only_that_row() {
-        let mut s = Screen::new();
-        draw_str(&mut s, (40, 12), &[], &["fish row", "status row"], None);
-        let out = draw_str(&mut s, (40, 12), &[], &["fish ROW2", "status row"], None);
-        assert_eq!(out.matches("\x1b[2K").count(), 1, "one row cleared");
-        assert!(out.contains("fish ROW2"));
-        assert!(!out.contains("status row"), "unchanged row untouched");
-    }
-
-    /// Committed lines are emitted exactly once — the next frame does not
-    /// repeat them.
-    #[test]
-    fn flush_lines_are_emitted_once() {
-        let mut s = Screen::new();
-        let flush = vec![Line::raw("committed once")];
-        draw_str(&mut s, (40, 12), &flush, &["tail"], None);
-        let out = draw_str(&mut s, (40, 12), &[], &["tail"], None);
-        assert!(!out.contains("committed once"));
-    }
-
-    /// A width change forces a full repaint of the tail.
-    #[test]
-    fn width_change_repaints_everything() {
-        let mut s = Screen::new();
-        draw_str(&mut s, (40, 12), &[], &["fish row", "status row"], None);
-        let out = draw_str(&mut s, (39, 12), &[], &["fish row", "status row"], None);
-        assert!(out.contains("\x1b[0J"));
-        assert!(out.contains("fish row") && out.contains("status row"));
-    }
-
-    /// A tail taller than the screen keeps its bottom rows; the top must
-    /// never print (it would scroll immutable junk into the history).
-    #[test]
-    fn oversized_tail_is_clipped_to_its_bottom() {
-        let mut s = Screen::new();
-        let rows: Vec<String> = (0..10).map(|i| format!("row {i}")).collect();
-        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
-        let out = draw_str(&mut s, (40, 4), &[], &refs, None);
-        assert!(!out.contains("row 0") && !out.contains("row 5"));
-        assert!(out.contains("row 9"), "bottom row survives");
-    }
-
-    /// Without a composer cursor the hardware cursor stays HIDDEN — the
-    /// alt-screen surface hides it in the same case, and a visible cursor
-    /// parked on the status line reads as a glitch.
-    #[test]
-    fn no_cursor_position_keeps_the_cursor_hidden() {
-        let mut s = Screen::new();
-        let out = draw_str(&mut s, (40, 12), &[], &["live", "status"], None);
-        assert!(out.contains("\x1b[?25l"), "hidden during repaint");
-        assert!(!out.contains("\x1b[?25h"), "and left hidden");
-    }
-
-    /// `erase_tail` climbs back to the tail's first row, clears from there to
-    /// the bottom of the screen, and forgets the painted state so the next
-    /// draw (or the user's shell on exit) starts cleanly under the transcript.
-    #[test]
-    fn erase_tail_climbs_to_top_wipes_and_resets() {
-        let mut s = Screen::new();
-        draw_str(
-            &mut s,
-            (40, 12),
-            &[],
-            &["live", "composer", "status"],
-            Some(Position::new(2, 1)),
-        );
-        let mut out = Vec::new();
-        s.erase_tail(&mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
-        assert_eq!(out, "\x1b[1A\r\x1b[0J", "up from row 1 to row 0, then ED");
-
-        let next = draw_str(&mut s, (40, 12), &[], &["live", "composer", "status"], None);
-        assert!(next.contains("\x1b[0J"), "state forgotten: full repaint");
-        assert!(next.contains("composer"), "rows repainted");
-    }
-
-    /// The cursor parks at the composer position, relative to the tail.
-    #[test]
-    fn cursor_parks_at_composer() {
-        let mut s = Screen::new();
-        let out = draw_str(
-            &mut s,
-            (40, 12),
-            &[],
-            &["live", "composer", "status"],
-            Some(Position::new(4, 1)),
-        );
-        // Ends parked on row 1 col 4: up from row 2 (last painted), then CUF 4.
-        assert!(out.contains("\x1b[1A\r\x1b[4C\x1b[?25h"));
-        assert_eq!(s.cursor_row, 1);
+    fn resize_and_return_from_picker_repaint_without_touching_scrollback() {
+        let mut screen = Screen::new();
+        for (width, rows) in [
+            (40, &["abc", "next"][..]),
+            (30, &["abc", "next"]),
+            (30, &["abc"]),
+        ] {
+            let frame = draw(&mut screen, width, rows, None);
+            assert!(frame.contains("abc"));
+            assert!(!frame.contains('\n') && !frame.contains("\x1b[3J"));
+        }
+        screen.reset();
+        assert!(draw(&mut screen, 30, &["abc"], None).contains("abc"));
     }
 }
