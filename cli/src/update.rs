@@ -319,7 +319,6 @@ fn extract_tar_gz(archive: &[u8], staged: &Path) -> Result<()> {
     Ok(())
 }
 
-
 /// Minimal single-entry ZIP reader for the Windows release archive, so the
 /// updater needs no extra dependency. Only a stored or deflated regular
 /// file named `oms.exe` is accepted; sizes and CRC come from the central
@@ -377,8 +376,8 @@ fn extract_zip(archive: &[u8], staged: &Path) -> Result<()> {
         archive.get(local..local + 4) == Some(b"PK\x03\x04"),
         "invalid zip local header"
     );
-    let data_start = local + 30 + u16_at(archive, local + 26)? as usize
-        + u16_at(archive, local + 28)? as usize;
+    let data_start =
+        local + 30 + u16_at(archive, local + 26)? as usize + u16_at(archive, local + 28)? as usize;
     let data = archive
         .get(data_start..data_start + compressed)
         .context("truncated zip entry data")?;
@@ -504,7 +503,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(asset("windows", "x86_64").unwrap(), "oms-windows-x86_64.zip");
+        assert_eq!(
+            asset("windows", "x86_64").unwrap(),
+            "oms-windows-x86_64.zip"
+        );
         assert!(asset("windows", "aarch64").is_err());
         assert!(asset("linux", "arm").is_err());
     }
@@ -650,7 +652,6 @@ mod tests {
         }
         Ok(())
     }
-
 
     fn stored_zip(name: &str, body: &[u8]) -> Vec<u8> {
         let crc = crc32(body);

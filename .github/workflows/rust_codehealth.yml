@@ -243,6 +243,10 @@ jobs:
         Get-ChildItem "$env:RUNNER_TEMP/std-modules" -Directory | ForEach-Object {
           $name = $_.Name
           Copy-Item "$($_.FullName)/$name.wasm" "std_modules/$name/$name.wasm" -Force
+          # embedded_wasm entries are symlinks into std_modules; remove the
+          # link first or Copy-Item resolves it and copies a file onto itself.
+          Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+          Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
           Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
           Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
         }
