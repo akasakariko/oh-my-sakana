@@ -1,7 +1,7 @@
 //! The license texts shipped inside this CLI build.
 //!
-//! `sakana show-license` prints the first-party Apache license and the
-//! third-party notices to stdout. `sakana show-third-party-licenses` pages the
+//! `oms show-license` prints the first-party Apache license and the
+//! third-party notices to stdout. `oms show-third-party-licenses` pages the
 //! same third-party notices with `less`.
 
 use std::io::{self, Write};
@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 const FIRST_PARTY_LICENSE: &str = include_str!("../LICENSE");
 
 /// Print the complete license texts to stdout, so users can save them with
-/// `sakana show-license > licenses.txt`. The texts are compiled in, so this works
+/// `oms show-license > licenses.txt`. The texts are compiled in, so this works
 /// offline and always matches the installed version.
 pub fn print() -> io::Result<()> {
     let notices = crate::build_constants::THIRD_PARTY_LICENSES;

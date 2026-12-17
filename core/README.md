@@ -3,7 +3,7 @@
 Frontend-agnostic runtime for Sakana Code. It owns the agent loop, sessions and
 transcripts, the model client, built-in and Wasm tools, sandbox policy,
 middleware and engine hooks, credentials, and configuration. Frontends drive it
-in-process through `Conversation::spawn`; the `sakana` CLI is one such frontend
+in-process through `Conversation::spawn`; the `oms` CLI is one such frontend
 and contains no agent logic of its own.
 
 This file is included as the crate's rustdoc (`src/lib.rs`), so it doubles as

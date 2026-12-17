@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests cli/install.sh: pipes it to a shell, as `curl ... | sh` does, against a
+# Pipe both installers to a shell, as `curl ... | sh` does, against a
 # local file server (python3) that serves a stand-in release.
 #
 #   cli/install_test.sh [SHELL...]    (default: sh)
@@ -44,6 +44,37 @@ test_cases() {
 
   run_install "script without pins refuses an archive that is not its .sha256" "$unpinned" wrong-sha256-file
   expect_refused "sakana.tar.gz.sha256"
+}
+
+# Run the OMS installer against the same local server, including the release
+# before the rename. Leave the old archive available during the checksum test.
+test_oms_install() {
+  case_name="OMS installs alongside sakana"
+  home="$work/oms-home-$shell"
+  bin="$home/custom bin"
+  site="$work/www/oms-$shell"
+  mkdir -p "$bin" "$site"
+  sed "s|^base=.*|base=http://127.0.0.1:$port/oms-$shell|" "$(dirname "$unpinned")/../install.sh" > "$home/install.sh"
+  printf '#!/bin/sh\necho upstream\n' > "$bin/sakana"
+  chmod +x "$bin/sakana"
+  cp "$bin/sakana" "$home/original"
+
+  for name in sakana oms; do
+    asset="$name-$os-$arch.tar.gz"
+    printf '#!/bin/sh\necho %s\n' "$name" > "$home/$name"
+    COPYFILE_DISABLE=1 tar -czf "$site/$asset" -C "$home" "$name"
+    echo "$(sha256 "$site/$asset")  $asset" > "$site/$asset.sha256"
+    HOME="$home" OMS_INSTALL_DIR="$bin" "$shell_path" -s < "$home/install.sh" > "$work/output" 2>&1 || fail "installing $asset failed"
+    cmp -s "$home/$name" "$bin/oms" && [ -x "$bin/oms" ] || fail "wrong oms executable"
+    cmp -s "$home/original" "$bin/sakana" || fail "changed the existing sakana"
+  done
+
+  echo "$(sha256 "$home/original")  $asset" > "$site/$asset.sha256"
+  if HOME="$home" OMS_INSTALL_DIR="$bin" "$shell_path" -s < "$home/install.sh" > "$work/output" 2>&1; then
+    fail "accepted a bad checksum"
+  fi
+  cmp -s "$home/oms" "$bin/oms" || fail "replaced oms after a bad checksum"
+  cmp -s "$home/original" "$bin/sakana" || fail "changed sakana after a bad checksum"
 }
 
 prepare_fixtures() {
@@ -226,6 +257,7 @@ for shell in "$@"; do
   shell_path="$(command -v "$shell")"
   failures_before="$failures"
   test_cases
+  test_oms_install
   [ "$failures" -gt "$failures_before" ] || echo "ok [$shell]"
 done
 if [ "$failures" -gt 0 ]; then

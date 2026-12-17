@@ -11,7 +11,7 @@ English · [简体中文](README_ZH.md) · [日本語](README_JA.md)
 </p>
 
 Oh My Sakana is an extensible coding agent for the terminal. Use the
-`sakana` CLI to work interactively in a project or run tasks from scripts.
+`oms` CLI to work interactively in a project or run tasks from scripts.
 The agent runs on the `sakanacode-core` Rust library. OMS is experimental,
 so commands and configuration may change.
 
@@ -21,6 +21,8 @@ so commands and configuration may change.
 
 ## Install
 
+If you used `sakana` to launch OMS, switch your scripts to `oms`. The installer leaves any existing `sakana` command alone. Your `~/.sakana` data and `SAKANA_*` settings still work.
+
 ### Install a prebuilt binary (macOS and Linux)
 
 Install the [latest release](https://github.com/akasakariko/oh-my-sakana/releases/latest) on Apple Silicon or Intel Macs and on ARM64 or x86_64 Linux. No Rust toolchain is required.
@@ -28,15 +30,15 @@ Install the [latest release](https://github.com/akasakariko/oh-my-sakana/release
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-sakana --version
+oms --version
 ```
 
 The [installer](install.sh) downloads the archive for your platform, verifies
-its SHA-256 checksum and installs `sakana` in `~/.local/bin`. Rerun the first
+its SHA-256 checksum and installs `oms` in `~/.local/bin`. Rerun the first
 command to update. To choose another directory, export `OMS_INSTALL_DIR`
 before running the installer.
 
-The `export` above applies to the current shell. To make `sakana` available
+The `export` above applies to the current shell. To make `oms` available
 in new terminals, add the installation directory to `PATH` in your shell
 startup file.
 
@@ -48,8 +50,8 @@ With Git, current stable Rust/Cargo and a native C/C++ toolchain installed:
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-Cargo uses `~/.cargo/bin` by default. If you also have another `sakana` installation,
-check `command -v sakana` and run `~/.cargo/bin/sakana` directly if needed.
+Cargo uses `~/.cargo/bin` by default. If you also have another `oms` installation,
+check `command -v oms` and run `~/.cargo/bin/oms` directly if needed.
 To update, rerun the Cargo command above. Source builds don't auto-update. The bundled Wasm components are
 already checked in.
 
@@ -65,10 +67,10 @@ requests to your plan without an OpenAI API key. Complete the browser prompt
 on the machine running the CLI.
 
 ```sh
-sakana login chatgpt
+oms login chatgpt
 export SAKANA_PROVIDER=chatgpt
-sakana doctor
-sakana
+oms doctor
+oms
 ```
 
 ChatGPT mode ignores gateway URLs and API keys. Clear any gateway-specific
@@ -86,33 +88,33 @@ if the gateway requires a bearer token.
 ```sh
 export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
 export SAKANA_MODEL=your-model-id
-sakana doctor
+oms doctor
 ```
 
-`sakana doctor` checks local settings without sending a model request.
+`oms doctor` checks local settings without sending a model request.
 If you use `$SAKANA_HOME/providers.json` (default `~/.sakana/providers.json`), the CLI selects the first provider
 and uses its `env_keys`.
 
 For API key providers, the CLI reads keys from environment variables. Saved
 desktop keys are ignored. Without a custom endpoint, set `SAKANA_API_KEY`
-for the default Sakana API. The same settings apply to `sakana exec` and
-`sakana resume`. See [provider configuration](cli/README.md#auth--environment).
+for the default Sakana API. The same settings apply to `oms exec` and
+`oms resume`. See [provider configuration](cli/README.md#auth--environment).
 
 ## Usage
 
 Choose a command to run from your project directory:
 
 ```sh
-sakana                              # Start an interactive session
-sakana resume --last                # Resume the latest session
-sakana exec "Explain this project"  # Run one task and exit
+oms                              # Start an interactive session
+oms resume --last                # Resume the latest session
+oms exec "Explain this project"  # Run one task and exit
 ```
 
 Enter `/help` in an interactive session to see commands and shortcuts.
 
 ## Documentation
 
-- **[User Guide (English)](docs/USER_GUIDE.md#2-interactive-cli-sakana-tui) / [ユーザーガイド (日本語)](docs/USER_GUIDE_JA.md#2-対話型-clisakana-tui):** Setup, interactive CLI, headless scripting, permissions, and configuration.
+- **[User Guide (English)](docs/USER_GUIDE.md#2-interactive-cli-oms-tui) / [ユーザーガイド (日本語)](docs/USER_GUIDE_JA.md#2-対話型-clioms-tui):** Setup, interactive CLI, headless scripting, permissions, and configuration.
 - **[CLI Reference](cli/README.md):** Commands, slash commands, keybindings, and headless flags.
 - **[Core library](core/README.md):** Rust API, build and test instructions, and TypeScript bindings.
 
@@ -143,6 +145,6 @@ keep their own licenses.
 
 The copied Wasmtime WIT files retain their
 [upstream license](core/third_party/wasmtime-wasi-http-46.0.1_wit/LICENSE).
-Run `sakana show-license` to print the notices included in your build.
-`sakana show-third-party-licenses` is available only in builds that embed
+Run `oms show-license` to print the notices included in your build.
+`oms show-third-party-licenses` is available only in builds that embed
 third-party license texts.

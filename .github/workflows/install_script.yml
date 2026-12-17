@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     paths: &paths
+      - install.sh
+      - .github/workflows/release.yml
       - cli/install.sh
       - cli/install_test.sh
       - .github/workflows/install_script.yml

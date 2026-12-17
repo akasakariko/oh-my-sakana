@@ -1,4 +1,4 @@
-//! Headless one-shot mode: `sakana exec "<prompt>"` / `-p` runs a single
+//! Headless one-shot mode: `oms exec "<prompt>"` / `-p` runs a single
 //! turn of the same `Conversation` the TUI uses, then exits — the scripting
 //! and piping surface, following the codex `exec` output contract.
 //!
@@ -53,7 +53,7 @@ pub struct Options {
 
 /// Run a single turn and exit. `Error` terminal → exit(1); `TurnAborted` →
 /// exit(130); `TurnComplete` → exit(0). `prompt: None` reads the prompt from
-/// stdin (the `echo "…" | sakana -p` shape).
+/// stdin (the `echo "…" | oms -p` shape).
 ///
 /// In `--json` mode even pre-flight failures (no key, empty prompt, broken
 /// engine) keep the contract: a `turn.failed` line on stdout, exit 1, stderr

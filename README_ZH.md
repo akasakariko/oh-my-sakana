@@ -10,7 +10,7 @@
   <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
 </p>
 
-Oh My Sakana 是一款可扩展的终端编程助手。你可以在项目目录里启动 `sakana` 与它对话，也可以在脚本里调用它来执行任务。
+Oh My Sakana 是一款可扩展的终端编程助手。你可以在项目目录里启动 `oms` 与它对话，也可以在脚本里调用它来执行任务。
 OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，命令和配置可能会调整。
 
 <p align="center">
@@ -19,6 +19,8 @@ OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，
 
 ## 安装
 
+如果你之前用 `sakana` 启动 OMS，请将脚本中的命令改为 `oms`。安装程序会保留已有的 `sakana` 命令。`~/.sakana` 中的数据和 `SAKANA_*` 环境变量可继续使用。
+
 ### 安装预编译版本（macOS、Linux）
 
 在 Apple Silicon 或 Intel Mac，以及 ARM64 或 x86_64 Linux 上，可以直接安装[最新发布版](https://github.com/akasakariko/oh-my-sakana/releases/latest)，无需安装 Rust。
@@ -26,12 +28,12 @@ OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-sakana --version
+oms --version
 ```
 
-[安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `sakana` 安装到 `~/.local/bin`。重新运行第一条命令即可更新。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
+[安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。重新运行第一条命令即可更新。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
 
-上面的 `export` 只对当前终端生效。要让新终端也能找到 `sakana`，请将安装目录加入 shell 启动文件中的 `PATH`。
+上面的 `export` 只对当前终端生效。要让新终端也能找到 `oms`，请将安装目录加入 shell 启动文件中的 `PATH`。
 
 ### 从源码安装（main 分支）
 
@@ -41,7 +43,7 @@ sakana --version
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-Cargo 默认将可执行文件安装到 `~/.cargo/bin`。如果电脑上装有多个版本，可以用 `command -v sakana` 检查实际路径，或直接运行 `~/.cargo/bin/sakana`。
+Cargo 默认将可执行文件安装到 `~/.cargo/bin`。如果电脑上装有多个版本，可以用 `command -v oms` 检查实际路径，或直接运行 `~/.cargo/bin/oms`。
 
 源码安装的版本不会自动更新。需要更新时，重新运行上面的安装命令即可。仓库已包含预编译的 Wasm 组件。
 
@@ -54,43 +56,43 @@ Cargo 默认将可执行文件安装到 `~/.cargo/bin`。如果电脑上装有�
 通过官方 [Sign in with ChatGPT](https://developers.openai.com/siwc) 使用订阅额度，无需 OpenAI API Key。在运行 CLI 的机器上完成浏览器授权。
 
 ```sh
-sakana login chatgpt
+oms login chatgpt
 export SAKANA_PROVIDER=chatgpt
-sakana doctor
-sakana
+oms doctor
+oms
 ```
 
 ChatGPT 模式会忽略网关地址和 API Key。如果之前设置了网关专用的 `SAKANA_MODEL`，请先取消该变量以使用账号可用的首个模型。运行 `unset SAKANA_PROVIDER` 即可切回原来的配置。
 
 ### Responses API 网关
 
-下面的示例使用内置的服务商配置。假设本地网关在 8000 端口提供兼容 OpenAI Responses API 的服务，请在启动 `sakana` 的终端中设置环境变量，将 `your-model-id` 换成网关支持的模型 ID。如果网关要求 Bearer 令牌，还需设置 `SAKANA_API_KEY`。
+下面的示例使用内置的服务商配置。假设本地网关在 8000 端口提供兼容 OpenAI Responses API 的服务，请在启动 `oms` 的终端中设置环境变量，将 `your-model-id` 换成网关支持的模型 ID。如果网关要求 Bearer 令牌，还需设置 `SAKANA_API_KEY`。
 
 ```sh
 export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
 export SAKANA_MODEL=your-model-id
-sakana doctor
+oms doctor
 ```
 
-`sakana doctor` 只检查本地配置，不会向模型发送请求。如果使用自定义的 `$SAKANA_HOME/providers.json`（默认路径为 `~/.sakana/providers.json`），CLI 会选择其中的第一个服务商，并按其 `env_keys` 读取环境变量。
+`oms doctor` 只检查本地配置，不会向模型发送请求。如果使用自定义的 `$SAKANA_HOME/providers.json`（默认路径为 `~/.sakana/providers.json`），CLI 会选择其中的第一个服务商，并按其 `env_keys` 读取环境变量。
 
-使用 API Key 时，CLI 从环境变量读取密钥，忽略桌面应用保存的密钥。使用默认的 Sakana API 时，必须设置 `SAKANA_API_KEY`。`sakana exec` 和 `sakana resume` 也使用相同的配置。详见[服务商配置](cli/README.md#auth--environment)。
+使用 API Key 时，CLI 从环境变量读取密钥，忽略桌面应用保存的密钥。使用默认的 Sakana API 时，必须设置 `SAKANA_API_KEY`。`oms exec` 和 `oms resume` 也使用相同的配置。详见[服务商配置](cli/README.md#auth--environment)。
 
 ## 使用
 
 在项目目录中，根据需要选择一条命令运行。
 
 ```sh
-sakana                            # 启动交互式会话
-sakana resume --last              # 恢复最近一次会话
-sakana exec "介绍一下这个项目"    # 执行一次任务后退出
+oms                            # 启动交互式会话
+oms resume --last              # 恢复最近一次会话
+oms exec "介绍一下这个项目"    # 执行一次任务后退出
 ```
 
 在交互式会话中输入 `/help`，即可查看命令和快捷键。
 
 ## 文档
 
-- 用户指南（[英文](docs/USER_GUIDE.md#2-interactive-cli-sakana-tui) / [日文](docs/USER_GUIDE_JA.md#2-対話型-clisakana-tui)）介绍安装、交互操作、脚本调用、权限和配置。
+- 用户指南（[英文](docs/USER_GUIDE.md#2-interactive-cli-oms-tui) / [日文](docs/USER_GUIDE_JA.md#2-対話型-clioms-tui)）介绍安装、交互操作、脚本调用、权限和配置。
 - [CLI 参考](cli/README.md)列出了命令、快捷键和非交互模式参数。
 - [核心库文档](core/README.md)介绍 Rust API、构建与测试方法以及 TypeScript 绑定。
 
@@ -115,4 +117,4 @@ OMS 是基于 Sakana AI 的 [Sakana Code](https://github.com/SakanaAI/SakanaCode
 Copyright 2026 Sakana AI K.K. 本仓库的第一方代码采用 [Apache License 2.0](LICENSE)。第三方代码和资源保留各自的许可证。
 
 仓库中复制的 Wasmtime WIT 文件沿用[上游许可证](core/third_party/wasmtime-wasi-http-46.0.1_wit/LICENSE)。
-运行 `sakana show-license` 可查看当前构建包含的许可声明。只有在构建时嵌入了第三方许可证文本，才会提供 `sakana show-third-party-licenses` 命令。
+运行 `oms show-license` 可查看当前构建包含的许可声明。只有在构建时嵌入了第三方许可证文本，才会提供 `oms show-third-party-licenses` 命令。

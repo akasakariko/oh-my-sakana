@@ -7,7 +7,7 @@ fn a_saved_account_key_never_configures_the_cli() {
     let saved = r#"{"version":1,"credentials":{"system/api_key":"desktop-only"}}"#;
     std::fs::write(&vault, saved).unwrap();
 
-    let mut doctor = Command::new(env!("CARGO_BIN_EXE_sakana"));
+    let mut doctor = Command::new(env!("CARGO_BIN_EXE_oms"));
     doctor
         .arg("doctor")
         .current_dir(home.path())
@@ -32,7 +32,7 @@ fn a_saved_account_key_never_configures_the_cli() {
 #[test]
 fn chatgpt_requires_its_own_login_and_ignores_gateway_settings() {
     let home = tempfile::tempdir().unwrap();
-    let mut doctor = Command::new(env!("CARGO_BIN_EXE_sakana"));
+    let mut doctor = Command::new(env!("CARGO_BIN_EXE_oms"));
     doctor
         .arg("doctor")
         .current_dir(home.path())
@@ -43,7 +43,7 @@ fn chatgpt_requires_its_own_login_and_ignores_gateway_settings() {
         .env("SAKANA_API_KEY", "gateway-key");
     let missing = doctor.output().unwrap();
     assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("sakana login chatgpt"));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("oms login chatgpt"));
     let out = String::from_utf8_lossy(&missing.stdout);
     assert!(out.contains("https://api.openai.com/v1"));
     assert!(!out.contains("gateway"));

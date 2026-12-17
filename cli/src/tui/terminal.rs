@@ -192,7 +192,7 @@ static KEYBOARD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// `CSI ? 1049 l` (`DECRST 1049`) combines leaving the alternate screen with
 /// restoring the saved cursor (`DECRC`). Emitting it while already on the
 /// main buffer causes `tmux` and `xterm` to jump the cursor back to wherever
-/// the last `EnterAlternateScreen` (e.g. the `sakana resume` picker) saved it.
+/// the last `EnterAlternateScreen` (e.g. the `oms resume` picker) saved it.
 static ALT_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn enter_alt_screen(stdout: &mut impl Write) -> io::Result<()> {

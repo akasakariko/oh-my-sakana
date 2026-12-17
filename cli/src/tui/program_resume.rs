@@ -122,11 +122,8 @@ mod tests {
     /// plus the token, which never appears.
     #[test]
     fn a_command_is_carried_in_base64_and_signed() {
-        let argv = argv_pair(&args(&["sakana", "resume", "0199-ab", "-C", "/my repo"])).unwrap();
-        assert_eq!(
-            argv,
-            "argv=c2FrYW5h,cmVzdW1l,MDE5OS1hYg==,LUM=,L215IHJlcG8="
-        );
+        let argv = argv_pair(&args(&["oms", "resume", "0199-ab", "-C", "/my repo"])).unwrap();
+        assert_eq!(argv, "argv=b21z,cmVzdW1l,MDE5OS1hYg==,LUM=,L215IHJlcG8=");
 
         let sequence = report("secret-token", 7, 100, Some(&argv));
         let body = format!("pid=7:time=100:{argv}");
@@ -140,10 +137,10 @@ mod tests {
     fn an_uncarriable_command_is_withdrawn() {
         assert_eq!(argv_pair(&args(&[])), None);
         assert_eq!(argv_pair(&args(&["", "resume"])), None);
-        assert_eq!(argv_pair(&args(&["sakana", "-C", "/a\nb"])), None);
-        assert_eq!(argv_pair(&vec!["sakana".to_string(); MAX_ARGV + 1]), None);
+        assert_eq!(argv_pair(&args(&["oms", "-C", "/a\nb"])), None);
+        assert_eq!(argv_pair(&vec!["oms".to_string(); MAX_ARGV + 1]), None);
 
-        let long = argv_pair(&args(&["sakana", "-C", &"d".repeat(MAX_SEQUENCE)])).unwrap();
+        let long = argv_pair(&args(&["oms", "-C", &"d".repeat(MAX_SEQUENCE)])).unwrap();
         let sequence = report("t", 7, 100, Some(&long));
         assert!(sequence.starts_with("\x1b]7577;pid=7:time=100:clear=1:mac="));
     }

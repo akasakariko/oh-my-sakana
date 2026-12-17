@@ -367,7 +367,7 @@ fn status_lines(info: &StatusInfo, width: usize) -> Vec<Line<'static>> {
 
     let mut out = Vec::new();
     // The session by the name a person gave it; an unnamed one says so and
-    // keeps its short id, quietly, for `sakana resume <id>`.
+    // keeps its short id, quietly, for `oms resume <id>`.
     out.extend(match &info.name {
         Some(name) => row("Session", name.clone(), value),
         None => row(

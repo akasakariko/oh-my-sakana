@@ -65,7 +65,7 @@ pub enum Block {
 /// Ids are `<epoch millis>-<random>`, so every session started in the same
 /// stretch of days shares its leading digits — a leading-8 abbreviation names
 /// nothing. The random suffix is the distinguishing half, and it is what
-/// `sakana resume <id>` accepts back.
+/// `oms resume <id>` accepts back.
 pub(in crate::tui) fn short_id(id: &str) -> String {
     match id.rsplit_once('-') {
         Some((_, suffix)) if !suffix.is_empty() => suffix.to_string(),

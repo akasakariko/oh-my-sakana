@@ -1538,7 +1538,7 @@ mod tests {
         app.show_resumed_session("1786500123456-a7c3f10e".to_string());
         assert_eq!(
             app.exit_notes(),
-            vec!["Resume this session with:\n  sakana resume a7c3f10e"]
+            vec!["Resume this session with:\n  oms resume a7c3f10e"]
         );
 
         app.store
@@ -1547,7 +1547,7 @@ mod tests {
         app.store.rename(&app.session_id, "bugfix").unwrap();
         assert_eq!(
             app.exit_notes(),
-            vec!["Resume this session with:\n  sakana resume bugfix"]
+            vec!["Resume this session with:\n  oms resume bugfix"]
         );
 
         app.store
@@ -1555,7 +1555,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.exit_notes(),
-            vec!["Resume this session with:\n  sakana resume \"the flaky wasm hunt\""]
+            vec!["Resume this session with:\n  oms resume \"the flaky wasm hunt\""]
         );
     }
 }

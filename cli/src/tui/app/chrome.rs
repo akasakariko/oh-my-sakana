@@ -292,7 +292,7 @@ fn update_notice(status: &Status, short: bool) -> Line<'static> {
             )];
             if !short {
                 spans.push(Span::styled(
-                    format!(" {dot} sakana update"),
+                    format!(" {dot} oms update"),
                     Style::default().fg(theme::dim()),
                 ));
             }
