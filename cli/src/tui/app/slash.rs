@@ -254,7 +254,7 @@ fn usage(app: &mut App, _args: &str) {
 
 /// `/clear`, with Codex semantics: the transcript drops to the banner, the
 /// context gate resets with the conversation, and `tui::run` is asked to
-/// hard-wipe the terminal and spawn a new chat.
+/// spawn a new chat without touching the shell buffer.
 fn clear(app: &mut App, _args: &str) {
     app.reset_transcript();
     app.context_tokens = None;

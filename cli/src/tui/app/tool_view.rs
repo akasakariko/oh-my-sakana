@@ -1,10 +1,8 @@
 //! The Ctrl+O tool call view: the session's tool calls on the alternate
 //! screen, the selected one open with its whole input and result.
 //!
-//! Printed rows belong to the terminal's scrollback and cannot open in place,
-//! so the view takes a screen of its own. The session keeps running under it:
-//! the loop still folds core events, calls arrive here as they happen, and
-//! the transcript rows they commit print once the view closes (`runtime`).
+//! The session keeps running while this view replaces chat in the same
+//! screen. Closing it returns to the previous scroll position.
 //!
 //! The list ([`super::tool`]) is read from the transcript and the running turn
 //! on every frame, so a resumed session lists what the live one did. The view

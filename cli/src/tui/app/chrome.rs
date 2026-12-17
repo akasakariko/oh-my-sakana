@@ -1,8 +1,6 @@
 //! Frame layout and painting: transcript area, palette, composer, status.
 //!
-//! Painting is Buffer-based at the core so BOTH surfaces share it: the
-//! alt-screen path renders through a ratatui `Frame`, and the inline surface
-//! renders the same widgets into a bare `Buffer` it then diffs itself.
+//! The composer, palette and activity stay pinned under the scrollable chat.
 
 use std::ops::Range;
 use std::path::Path;
@@ -50,20 +48,15 @@ impl App {
         rows.into_iter().skip(start).take(limit).collect()
     }
 
-    /// Rows the inline tail occupies at `width`: live region + palette +
-    /// composer + status, or live region + modal while one is open. The inline surface sizes its repaint window from
-    /// this BEFORE building the buffer.
-    ///
-    /// The composer shows up to `COMPOSER_MAX_ROWS` wrapped rows, fewer when
-    /// the terminal is only `height` rows tall: a tail taller than the screen
-    /// loses its top rows, and the composer's with them.
+    pub(super) const ACTIVITY_ROWS: u16 = 3;
+
+    /// The footer reserves three rows for activity, then the composer
+    /// and status or an open modal. Keep a transcript row above the palette.
     pub(in crate::tui) fn tail_height(&self, width: u16, height: u16) -> u16 {
-        let live = self.live_lines_capped(width, Self::LIVE_TEXT_ROWS).len() as u16;
+        let live = Self::ACTIVITY_ROWS;
         if let Some(modal) = &self.modal {
             return live + modal.lines(width, height.saturating_sub(live)).len() as u16;
         }
-        // Keep at least one input row. Do not let the command list push
-        // the last line of the transcript into immutable scrollback.
         let base = (live + self.composer_height(width))
             .min(height)
             .max(live + 4);
@@ -72,7 +65,7 @@ impl App {
         base + matches.min(room) as u16
     }
 
-    /// Paint the inline tail (live region, palette, composer, status)
+    /// Paint the pinned footer (activity, palette, composer, status)
     /// into `buf`, which must be sized `width x tail_height(width, height)`.
     /// The composer takes the rows the other parts leave. Returns the
     /// composer's cursor position within the buffer, when visible.
@@ -80,7 +73,7 @@ impl App {
         let area = buf.area;
         self.last_width = area.width;
 
-        let live = self.live_lines_capped(area.width, Self::LIVE_TEXT_ROWS);
+        let live = self.activity_lines(area.width);
         // The modal stands in for the palette, the composer and the status
         // line; with no composer on screen there is no cursor to place.
         if let Some(modal) = &self.modal {
@@ -333,7 +326,7 @@ mod tests {
 
     /// `tail_height` and `render_tail_into` agree: painting into a buffer of
     /// exactly that height lands the status line on the BOTTOM row. Drift
-    /// here silently clips the status line on the inline surface.
+    /// here silently clips the status line.
     #[tokio::test]
     async fn tail_height_matches_tail_layout() {
         let mut app = mk();
@@ -533,9 +526,9 @@ mod tests {
     #[tokio::test]
     async fn the_live_region_is_reserved_across_turn_boundaries() {
         let mut app = mk();
-        let idle_lines = app.live_lines_capped(80, usize::MAX);
+        let idle_lines = app.activity_lines(80);
         app.op = Operation::Turn(TurnState::new("t".into()));
-        let busy_lines = app.live_lines_capped(80, usize::MAX);
+        let busy_lines = app.activity_lines(80);
         assert_eq!(
             idle_lines.len(),
             busy_lines.len(),
@@ -550,7 +543,7 @@ mod tests {
         assert!(flat(busy_lines.last().unwrap()).contains("esc interrupt"));
 
         app.op = Operation::Compact(CompactState::new("c".into()));
-        let folding = app.live_lines_capped(80, usize::MAX);
+        let folding = app.activity_lines(80);
         assert_eq!(folding.len(), idle_lines.len());
         assert!(flat(folding.last().unwrap()).contains("Compacting the context"));
     }

@@ -284,18 +284,25 @@ fn render_block_tail(
     match block {
         Block::Assistant(text) => {
             // The margin covers blank source lines rendering to no row.
-            let tail = markdown::tail_source(text, max_rows * 2 + 8);
+            let tail = markdown::tail_source(text, max_rows.saturating_mul(2).saturating_add(8));
             if tail.len() == text.len() {
                 render_block(block, opens_reply, width, recent, cwd)
             } else {
                 // The trimmed tail starts mid-reply, so it opens nothing.
-                render_block(
+                let rows = render_block(
                     &Block::Assistant(tail.into_owned()),
                     false,
                     width,
                     recent,
                     cwd,
-                )
+                );
+                // Soft line breaks can collapse into a single paragraph. A
+                // short result must not make older history unreachable.
+                if rows.len() < max_rows {
+                    render_block(block, opens_reply, width, recent, cwd)
+                } else {
+                    rows
+                }
             }
         }
         _ => render_block(block, opens_reply, width, recent, cwd),
@@ -377,28 +384,16 @@ fn path_tail(path: &str, parts: usize) -> &str {
         .map_or(path, |(at, _)| &path[at + 1..])
 }
 
-/// One transactional batch of pending transcript lines, plus the cursor
-/// that acknowledges their delivery. Only [`Transcript::unflushed_lines`]
-/// mints a [`FlushCursor`], so a caller cannot acknowledge blocks that were
-/// never handed to it — the type carries the protocol the old
-/// `(Vec<Line>, usize)` pair left to convention.
+/// A batch of newly settled rows and the watermark to record once they
+/// are in the viewport cache (independent of terminal writes).
 pub(in crate::tui) struct FlushBatch {
     pub(in crate::tui) lines: Vec<Line<'static>>,
     pub(in crate::tui) cursor: FlushCursor,
 }
 
-/// Opaque watermark target; redeem with [`App::mark_flushed`] AFTER the
-/// batch was successfully written.
 pub(in crate::tui) struct FlushCursor(usize);
 
-/// The committed transcript: blocks and the inline surface's flush
-/// watermark.
-///
-/// Blocks are append-only and immutable once committed — the ONLY mutators
-/// are [`Transcript::commit`] and [`Transcript::reset`]. That single funnel
-/// is what makes the watermark ("everything before N belongs to the
-/// terminal") trivially correct, instead of an invariant held together by
-/// convention.
+/// Source blocks can always be rendered again at a different width.
 pub(super) struct Transcript {
     blocks: Vec<Block>,
     /// Tool calls started so far: the next one's number.
@@ -407,9 +402,7 @@ pub(super) struct Transcript {
     /// when it ends, so this is what places a prompt among the calls in the
     /// order they started (the Ctrl+O view's order).
     started_before: Vec<usize>,
-    /// Inline surface only: blocks already emitted into the terminal's real
-    /// scrollback. Those are the terminal's rows now — never repainted. The
-    /// alt-screen surface ignores this.
+    /// The first block not yet delivered to the viewport cache.
     flushed: usize,
 }
 
@@ -452,10 +445,6 @@ impl Transcript {
     }
 
     /// Back to just the banner (`/clear`).
-    ///
-    /// `/clear` pairs this with a hard terminal wipe (Codex semantics):
-    /// resetting the watermark re-flushes the banner, which the next draw
-    /// paints as the fresh header at the top of the emptied screen.
     pub(super) fn reset(&mut self) {
         self.blocks.clear();
         self.blocks.push(Block::Banner);
@@ -481,9 +470,8 @@ impl Transcript {
     }
 
     /// Where the reads a running turn may still add to start: the trailing
-    /// successful `read_file` blocks not yet flushed. A flushed row is the
-    /// terminal's, so these wait in the live region and a turn's run of reads
-    /// is one row whatever frames were drawn between its calls.
+    /// successful `read_file` blocks not yet flushed. These wait in the live
+    /// region so a run of reads stays together across multiple frames.
     fn open_reads_from(&self) -> usize {
         let open = self.reads_ending_at(self.blocks.len());
         (self.blocks.len() - open).max(self.flushed)
@@ -531,16 +519,8 @@ impl Transcript {
         lines
     }
 
-    /// Paint-ready lines for the blocks not yet emitted into the terminal's
-    /// real scrollback, plus the watermark target for
-    /// [`Transcript::mark_flushed`]. Inspection does NOT advance the
-    /// watermark — delivery is transactional, and a failed write must not
-    /// mark blocks flushed.
-    ///
-    /// Each block renders exactly ONCE at the width in effect when it
-    /// flushes — a render-once path has nothing to cache. A flushed row is
-    /// the terminal's, so while a turn runs (`in_turn`) the reads it may
-    /// still add to stay behind for the live region to paint.
+    /// While a turn runs, keep the reads it may still add to in the
+    /// live region. The rest can be wrapped once and cached.
     fn unflushed_lines(
         &self,
         width: u16,
@@ -559,21 +539,12 @@ impl Transcript {
         }
     }
 
-    /// Advance the flush watermark — call ONLY after the batch's lines were
-    /// successfully written.
     fn mark_flushed(&mut self, cursor: FlushCursor) {
         self.flushed = self.flushed.max(cursor.0.min(self.blocks.len()));
     }
 
-    /// The LAST `max` paint-ready lines of the FLUSHED transcript at
-    /// `width`.
-    ///
-    /// A width change clears the terminal and replays these, so the
-    /// transcript re-wraps to the new width. Only flushed blocks qualify:
-    /// unflushed ones are withheld so the pending flush still emits them,
-    /// once, on the stable pass of the same frame. Blocks render from the
-    /// tail BACKWARDS and stop as soon as enough lines exist — cost is
-    /// bounded by `max`, not the session.
+    /// Refill the viewport cache from the back on resize or when scrolling
+    /// past its retained window. Pending rows are appended separately.
     fn recent_committed_lines(
         &self,
         width: u16,
@@ -624,7 +595,6 @@ impl App {
             .unflushed_lines(width, &self.recent_sessions, &self.cwd, in_turn)
     }
 
-    /// See [`Transcript::mark_flushed`] — the write succeeded.
     pub(in crate::tui) fn mark_flushed(&mut self, cursor: FlushCursor) {
         self.transcript.mark_flushed(cursor);
     }
@@ -646,21 +616,9 @@ impl App {
             .recent_committed_lines(width, max, &self.recent_sessions, &self.cwd)
     }
 
-    /// Rows of streamed text the INLINE surface shows while a reply streams.
-    ///
-    /// Bounding the live window keeps the repaint cost per token O(window)
-    /// instead of O(reply) and keeps the tail from claiming the whole screen
-    /// mid-stream; the full reply lands in the transcript on finalize.
-    pub(in crate::tui) const LIVE_TEXT_ROWS: usize = 12;
-
-    /// The live turn's paint: in-flight tool cards, the streamed text
-    /// windowed to its last `text_rows` lines (a dim marker carries the
-    /// hidden count), and the reserved two-line region (fish + words).
-    pub(in crate::tui) fn live_lines_capped(
-        &self,
-        width: u16,
-        text_rows: usize,
-    ) -> Vec<Line<'static>> {
+    /// In-flight calls, pending steering and streamed text are scrollable
+    /// along with the committed transcript, not pinned above the input.
+    pub(in crate::tui) fn live_lines(&self, width: u16) -> Vec<Line<'static>> {
         let mut out = Vec::new();
 
         // The in-flight reply streams under the committed blocks, so it reads
@@ -711,22 +669,14 @@ impl App {
                 // clip long lines at the right edge until finalize re-renders
                 // them, which reads as text being cut mid-stream.
                 let wrap_w = (width as usize).saturating_sub(2).max(1);
-                let rows: Vec<String> = live
+                let rows = live
                     .split('\n')
-                    .flat_map(|l| markdown::wrap_plain(&ui::printable(l), wrap_w))
-                    .collect();
-                let skip = rows.len().saturating_sub(text_rows.max(1));
-                if skip > 0 {
-                    out.push(Line::from(Span::styled(
-                        format!("  … +{skip} lines streaming"),
-                        Style::default().fg(theme::dim()),
-                    )));
-                }
+                    .flat_map(|l| markdown::wrap_plain(&ui::printable(l), wrap_w));
                 let opens_reply = self.transcript.opens_reply(self.transcript.blocks.len());
-                for (i, l) in rows.iter().enumerate().skip(skip) {
+                for (i, l) in rows.enumerate() {
                     out.push(Line::from(vec![
                         reply_gutter(opens_reply && i == 0),
-                        Span::styled(l.clone(), Style::default().fg(theme::ink())),
+                        Span::styled(l, Style::default().fg(theme::ink())),
                     ]));
                 }
             }
@@ -748,10 +698,13 @@ impl App {
                 ),
             ]));
         }
-        // The live region is ALWAYS two lines above the composer: the
-        // fish's open water on top (coat and pace follow the operation), and
-        // the words line under it — empty at rest. Reserved in every mode, so
-        // a turn starting or ending never adds, removes, or shifts a line.
+        out
+    }
+
+    pub(super) fn activity_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let mut out = Vec::with_capacity(usize::from(Self::ACTIVITY_ROWS));
+        // Reserve the hint, fish and working line in every mode, so scrolling
+        // or starting a turn never moves the composer.
         let elapsed = self
             .op
             .started()
@@ -762,7 +715,7 @@ impl App {
             Operation::Turn(_) => theme::brand(),
             Operation::Idle(_) => theme::brand_soft(),
         };
-        out.push(Line::raw(""));
+        out.push(self.scrollback.hint(width));
         out.push(fish::line_in(&self.swim, width, coat));
         out.push(match &self.op {
             Operation::Compact(_) => {
@@ -987,7 +940,7 @@ mod tests {
             },
         ));
         let text: String = app
-            .live_lines_capped(80, usize::MAX)
+            .live_lines(80)
             .iter()
             .map(|l| {
                 l.spans
@@ -1209,7 +1162,7 @@ mod tests {
         let mut app = mk();
         app.op = Operation::Turn(TurnState::new("t".into()));
         app.op.turn_mut().unwrap().stream.live = "y".repeat(100);
-        let text = flat(&app.live_lines_capped(42, usize::MAX));
+        let text = flat(&app.live_lines(42));
         assert_eq!(
             text.join("").matches('y').count(),
             100,
@@ -1223,7 +1176,7 @@ mod tests {
             .all(|l| l.chars().count() <= 42));
     }
 
-    // ── flush watermark (inline surface) ──
+    // ── viewport cache watermark ──
 
     /// A streamed reply commits one block per paragraph; only the first one
     /// carries the reply marker, exactly as the replayed single block does.
@@ -1255,8 +1208,7 @@ mod tests {
         assert_eq!(replies.count(), 2);
     }
 
-    /// Each block flushes exactly once; `/clear` re-flushes the banner so the
-    /// fresh session is delimited in the terminal's scrollback.
+    /// Each block flushes exactly once, including the new banner on /clear.
     #[tokio::test]
     async fn unflushed_lines_drain_once_and_reset_on_clear() {
         let mut app = mk();
@@ -1451,18 +1403,18 @@ mod tests {
 
         read_file(&mut app, "c1", &a);
         assert!(app.take_unflushed_lines(80).is_empty());
-        let live = flat(&app.live_lines_capped(80, usize::MAX));
+        let live = flat(&app.live_lines(80));
         assert!(live[1].starts_with("● Read  a.rs  2 lines"), "{live:#?}");
 
         read_file(&mut app, "c2", &b);
         assert!(app.take_unflushed_lines(80).is_empty());
-        let live = flat(&app.live_lines_capped(80, usize::MAX));
+        let live = flat(&app.live_lines(80));
         assert_eq!(live[1], "● Read  2 files (a.rs, b.rs)  4 lines");
 
         // Anything else ends the run, and the row flushes ahead of it.
         app.commit(Block::Raw("note".into()));
         let flushed = flat(&app.take_unflushed_lines(80));
         assert_eq!(flushed[1], "● Read  2 files (a.rs, b.rs)  4 lines");
-        assert!(!flat(&app.live_lines_capped(80, usize::MAX)).contains(&flushed[1]));
+        assert!(!flat(&app.live_lines(80)).contains(&flushed[1]));
     }
 }

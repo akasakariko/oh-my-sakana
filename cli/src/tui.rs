@@ -1,7 +1,5 @@
-//! Interactive terminal UI. The chat renders INLINE in the main terminal
-//! buffer (see [`render`]): finalized output becomes real scrollback, and
-//! only a small live tail repaints. This layer owns client setup, the
-//! input thread, model discovery and the event loop.
+//! Interactive terminal UI. The chat and its views share the alternate screen.
+//! The shell buffer is never used as a transcript.
 
 mod app;
 mod banner;

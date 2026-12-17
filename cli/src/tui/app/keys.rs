@@ -4,7 +4,9 @@
 //! [`Composer`](super::composer::Composer), and slash lines run through the
 //! `slash` module.
 
-use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 use sakanacode_core::session::client::UserInputOptions;
 use sakanacode_core::transcript::new_session_id;
 
@@ -85,6 +87,25 @@ impl App {
             // The modal and the tool view own the input while open.
             CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
+            CtEvent::Mouse(mouse) => {
+                let up = match mouse.kind {
+                    MouseEventKind::ScrollUp => true,
+                    MouseEventKind::ScrollDown => false,
+                    _ => return,
+                };
+                if self.tool_view.is_some() {
+                    let key = if up {
+                        KeyCode::PageUp
+                    } else {
+                        KeyCode::PageDown
+                    };
+                    self.on_tool_view_key(KeyEvent::new(key, KeyModifiers::NONE));
+                } else if self.modal.is_some() {
+                    self.on_modal_key(if up { KeyCode::Up } else { KeyCode::Down }, false);
+                } else {
+                    self.scrollback.scroll(if up { 3 } else { -3 });
+                }
+            }
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
             _ => {}
         }
@@ -135,6 +156,20 @@ impl App {
             self.exit_armed = false;
             return;
         }
+
+        // Keep plain Home/End available for editing a draft.
+        match key.code {
+            KeyCode::PageUp => self.scrollback.page(true),
+            KeyCode::PageDown => self.scrollback.page(false),
+            KeyCode::Home if ctrl || self.composer.is_empty() => self.scrollback.first(),
+            KeyCode::End if ctrl || self.composer.is_empty() => self.scrollback.follow(),
+            _ => return self.on_composer_key(key, clear_armed),
+        }
+        self.exit_armed = false;
+    }
+
+    fn on_composer_key(&mut self, key: KeyEvent, clear_armed: bool) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
         // Editing chords first; what is left below is the app's own keys.
         if let Some(edit) = Edit::from_key(&key) {
@@ -274,6 +309,7 @@ impl App {
         if text.is_empty() {
             return;
         }
+        self.scrollback.follow();
         // Built-ins run locally; middleware commands go to the session marked
         // as commands so middleware can handle them instead of treating them
         // as ordinary prompts.
@@ -1128,8 +1164,7 @@ mod tests {
     }
 
     /// /clear drops the transcript to the banner, resets the context gate,
-    /// and raises the flag `tui::run` consumes to wipe the terminal and
-    /// spawn the new chat (Codex semantics).
+    /// and requests a new chat without touching the shell's scrollback.
     #[tokio::test]
     async fn slash_clear_resets_and_requests_a_new_chat() {
         let mut app = mk();
@@ -1690,9 +1725,7 @@ mod tests {
     }
 
     /// A replay opens with exactly one banner and nothing of the session it
-    /// replaced — the view IS the resumed conversation. (Mid-session the
-    /// terminal is wiped first, by `render`, so this banner is the only one
-    /// on screen.)
+    /// replaced. This also holds when switching sessions in place.
     #[tokio::test]
     async fn a_replay_opens_with_one_banner_and_nothing_older() {
         let cwd = workspace_with_sessions("banner");

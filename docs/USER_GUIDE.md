@@ -152,6 +152,11 @@ oms resume --last --fork   # Continue in a copy of a session (by name, ID, or --
 
 Sessions created in a project directory are stored in the shared session store (`~/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
 
+Interactive sessions use the terminal’s alternate screen. The prompt and status
+stay at the bottom. Scroll up to read earlier messages without being pulled
+back as new text arrives. Press `Ctrl+End` to follow the latest output again.
+Quitting restores the shell without clearing its scrollback.
+
 ### Slash Commands
 
 Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Tab` to complete, `Enter` to run):
@@ -256,7 +261,9 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor backward / forward by word |
-| `Ctrl+A` / `Ctrl+E` (or `Home` / `End`) | Jump to start / end of line |
+| Mouse wheel / `Page Up` / `Page Down` | Scroll through the conversation |
+| `Ctrl+Home` / `Ctrl+End` | Jump to the first / latest message (also `Home` / `End` with an empty prompt) |
+| `Ctrl+A` / `Ctrl+E` (or `Home` / `End` while editing) | Jump to the start / end of the line |
 | `Ctrl+W` / `Alt+Backspace` | Delete word before cursor |
 | `Ctrl+U` / `Ctrl+K` | Delete to start / end of line |
 | `Esc` | Interrupt a running turn, close an open modal panel, or press twice to clear the composer draft |

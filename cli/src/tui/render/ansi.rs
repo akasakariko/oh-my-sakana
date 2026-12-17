@@ -1,10 +1,5 @@
-//! Painted cells to ANSI: the escape-sequence encoder for the inline surface.
-//!
-//! The alt-screen surface hands styled cells to ratatui's backend; the inline
-//! surface owns its bytes, so the same conversion lives here. Rows come out
-//! as styled runs with trailing blanks dropped and a reset at the end — the
-//! diff in [`screen`](super::screen) compares these strings, so the encoding
-//! doubles as the change detector and must stay deterministic.
+//! Encode styled rows, preserving safe OSC 8 links. The fullscreen diff
+//! compares these bytes, so the encoding must be deterministic.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -26,8 +21,7 @@ const CLOSE_LINK: &str = "\x1b]8;;\x1b\\";
 /// KNOWN LIMIT: the row accounting trusts `unicode-width`. Glyphs where
 /// terminals disagree with it (emoji + VS16, East-Asian-ambiguous in "wide"
 /// configs) can render wider than counted; a row that then overflows the
-/// terminal width autowraps and desyncs the tail by one physical row until
-/// the next full repaint. pi-tui and Codex share this limit.
+/// terminal width can wrap into the next physical row. pi-tui and Codex share this limit.
 pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> String {
     let area = buf.area;
     // Rightmost cell that actually shows something: a glyph, a background,
@@ -88,9 +82,7 @@ pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> Strin
 ///
 /// The clip is a LAST-RESORT safety net, not the wrapping strategy:
 /// producers pre-wrap to the width (markdown, user prompts, notices, the
-/// streamed window), because a clipped row in immutable scrollback is
-/// content lost forever — the clip only guarantees a stray over-wide line
-/// can never desync the row accounting.
+/// streamed window), so a stray over-wide line cannot desync row accounting.
 pub(super) fn line_to_ansi(line: &Line<'static>, width: u16) -> String {
     let area = Rect::new(0, 0, width.max(1), 1);
     let mut buf = Buffer::empty(area);

@@ -105,6 +105,13 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
             let Ok(ev) = event::read() else {
                 break;
             };
+            // Mouse capture also produces pointer motion on some terminals.
+            // Never schedule a full redraw just because the pointer moved.
+            if matches!(&ev, CtEvent::Mouse(m) if !matches!(m.kind,
+                event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown))
+            {
+                continue;
+            }
             // Keys right behind a paste are the rest of it, arriving late.
             let continues = pasted_at.is_some_and(|at| at.elapsed() < PASTE_TAIL);
             let mut has_enter = false;
