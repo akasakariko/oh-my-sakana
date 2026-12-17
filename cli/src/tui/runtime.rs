@@ -225,7 +225,8 @@ impl Runtime {
                     Ok(models) => {
                         self.models_rx = None;
                         let warning = self.app.signed_in(models);
-                        self.respawn_with(self.client()?).await;
+                        self.convo.rebind_agent(self.agent_state()?).await?;
+                        self.app.rebind(self.convo.submitter());
                         self.app.note("· Signed in to ChatGPT".into());
                         if let Some(message) = warning {
                             self.app.note(format!("· {message}"));
@@ -250,15 +251,18 @@ impl Runtime {
     }
 
     async fn finish_planning(&mut self, fresh: bool) -> Result<()> {
-        let agent = spawn::agent_state(
+        self.convo.finish_planning(self.agent_state()?, fresh).await
+    }
+
+    fn agent_state(&self) -> Result<sakanacode_core::agent::AgentState> {
+        Ok(spawn::agent_state(
             self.client()?,
             &self.cwd,
             self.app.mode(),
             self.allow_network,
             self.engine.builder.clone(),
             Arc::clone(&self.store),
-        );
-        self.convo.finish_planning(agent, fresh).await
+        ))
     }
 
     /// The app already reset the transcript. The next frame replaces the

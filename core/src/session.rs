@@ -359,6 +359,7 @@ impl Session {
             .agent_state
             .middleware_host()
             .restore_state(&self.id);
+        *session.queue.lock().unwrap() = std::mem::take(&mut *self.queue.lock().unwrap());
         *session.accepted.lock().unwrap() = self.accepted.lock().unwrap().clone();
         session
     }

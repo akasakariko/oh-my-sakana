@@ -204,8 +204,8 @@ async fn access_token() -> Result<String> {
         registration.save(&label)?;
         bail!("ChatGPT session expired, {LOGIN_REQUIRED}");
     }
-    let request = http()?.post(TOKEN_URL);
     finish_refresh(guard, async move {
+        let request = http()?.post(TOKEN_URL);
         registration.tokens = refresh(request, &registration.client_id, &tokens, now).await?;
         registration.save(&label)?;
         Ok(registration.tokens.context(LOGIN_REQUIRED)?.access_token)
@@ -220,9 +220,15 @@ async fn finish_refresh<F>(guard: File, exchange: F) -> Result<String>
 where
     F: std::future::Future<Output = Result<String>> + Send + 'static,
 {
-    tokio::spawn(async move {
+    // Normal runtime shutdown joins blocking work but drops async tasks.
+    // Drive this bounded exchange on its own I/O driver so quitting the
+    // caller cannot tear down the connection before the save.
+    tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        exchange.await
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(exchange)
     })
     .await?
 }
@@ -263,27 +269,36 @@ mod tests {
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[tokio::test]
-    async fn cancelling_the_waiter_keeps_the_refresh_locked_until_saved() {
+    #[test]
+    fn cancelling_the_waiter_keeps_the_refresh_locked_until_saved() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let file = tempfile::NamedTempFile::new().unwrap();
         let guard = file.reopen().unwrap();
         guard.lock().unwrap();
         let (respond, response) = tokio::sync::oneshot::channel();
         let (save, saved) = tokio::sync::oneshot::channel();
-        {
+        let (started, consumed) = tokio::sync::oneshot::channel();
+        runtime.block_on(async {
             let waiter = finish_refresh(guard, async move {
+                started.send(()).unwrap();
                 save.send(response.await?).unwrap();
                 Ok(String::new())
             });
             tokio::pin!(waiter);
             assert!(futures::poll!(&mut waiter).is_pending());
-        }
+            consumed.await.unwrap();
+        });
         assert!(matches!(
             file.as_file().try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
         respond.send("replacement").unwrap();
-        assert_eq!(saved.await.unwrap(), "replacement");
+        // The caller has cancelled and the CLI exits without polling again.
+        drop(runtime);
+        assert_eq!(saved.blocking_recv().unwrap(), "replacement");
         file.as_file().try_lock().unwrap();
     }
 

@@ -196,6 +196,29 @@ impl Conversation {
         Ok(Self::launch(session, engine, rx_event))
     }
 
+    /// Switch an idle conversation to a new agent in the same workspace.
+    /// The frontend must hold off submissions until the switch completes.
+    /// Plan mode has its own checked handoff in [`Self::finish_planning`].
+    pub async fn rebind_agent(&mut self, agent_state: AgentState) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context as _};
+
+        let current = self.session.upgrade().context("the session has ended")?;
+        ensure!(
+            !current.agent_state.planning && !agent_state.planning,
+            "cannot switch agents in plan mode"
+        );
+        ensure!(
+            current.agent_state.cwd() == agent_state.cwd(),
+            "the project changed"
+        );
+        let (agent, engine, rx_event) = Self::prepare_agent(agent_state)?;
+        // Keep the locked writer alive while the old engine drains. Only
+        // then take its final history and pending input into the new engine.
+        self.shutdown().await;
+        *self = Self::launch(current.rebind_agent(agent), engine, rx_event);
+        Ok(())
+    }
+
     /// Replace the idle planner only after its investigation is recoverable.
     /// The same-session path transfers the live history and locked writer
     /// without ever reopening the transcript or releasing the lock.
@@ -226,13 +249,7 @@ impl Conversation {
         // transcript appends before taking the checkpoint.
         current.wait_task().await;
         current.verify_plan_transcript()?;
-        let (events, rx_event) = mpsc::unbounded_channel();
-        let agent = Arc::new(
-            agent_state
-                .with_event_sender(events)
-                .refresh_middleware_host(),
-        );
-        let engine = agent.engine_builder().build()?;
+        let (agent, engine, rx_event) = Self::prepare_agent(agent_state)?;
         let session = if fresh {
             let new = Session::new(transcript::new_session_id(), agent);
             new.transcript
@@ -246,6 +263,19 @@ impl Conversation {
         self.shutdown().await;
         *self = Self::launch(session, engine, rx_event);
         Ok(())
+    }
+
+    fn prepare_agent(
+        agent_state: AgentState,
+    ) -> anyhow::Result<(Arc<AgentState>, EngineImpl, UnboundedReceiver<Event>)> {
+        let (events, rx_event) = mpsc::unbounded_channel();
+        let agent = Arc::new(
+            agent_state
+                .with_event_sender(events)
+                .refresh_middleware_host(),
+        );
+        let engine = agent.engine_builder().build()?;
+        Ok((agent, engine, rx_event))
     }
 
     fn launch(session: Session, engine: EngineImpl, rx_event: UnboundedReceiver<Event>) -> Self {
@@ -318,7 +348,7 @@ impl Drop for Conversation {
 }
 
 #[cfg(test)]
-mod plan_handoff_tests {
+mod handoff_tests {
     use super::*;
     use crate::client::mock::completion_response;
     use crate::client::LlmClient;
@@ -364,6 +394,28 @@ mod plan_handoff_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn switching_agents_keeps_the_writer_and_pending_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = || execution(LlmClient::new_null(), tmp.path());
+        let mut convo = Conversation::spawn_unchecked(agent());
+        let original = convo.session.upgrade().unwrap();
+        let writer = Arc::downgrade(&original.transcript);
+        let input = UserInputPayload::new("queued").with_client_message_id("m1");
+        assert!(original.accept_input(&input));
+        original.enqueue_submission(Submission::new("pending", input.clone()));
+        drop(original);
+
+        convo.rebind_agent(agent()).await.unwrap();
+        let session = convo.session.upgrade().unwrap();
+        assert!(Weak::ptr_eq(&writer, &Arc::downgrade(&session.transcript)));
+        assert!(!session.accept_input(&input));
+        let next = session
+            .intake(Submission::new("new", UserInputPayload::new("next")))
+            .unwrap();
+        assert!(matches!(next.op, Op::UserInput(queued) if queued == input));
     }
 
     #[tokio::test]
