@@ -1,4 +1,4 @@
-//! `sakana doctor` — the effective configuration and auth state, as a
+//! `oms doctor` — the effective configuration and auth state, as a
 //! preflight check.
 
 use std::path::Path;
@@ -40,7 +40,7 @@ pub async fn run(
     };
     let in_git = cwd.ancestors().any(|p| p.join(".git").exists());
 
-    println!("sakana doctor");
+    println!("oms doctor");
     println!("  version    {}", crate::update::VERSION);
     println!("  install    {}", crate::update::describe());
     println!("  cwd        {}", cwd.display());

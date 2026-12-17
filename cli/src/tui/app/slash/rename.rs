@@ -26,7 +26,7 @@ pub(super) fn run(app: &mut App, args: &str) {
 }
 
 /// Name the session in the shared index so `/resume` and
-/// `sakana resume <name>` can find this conversation by it. The note reads
+/// `oms resume <name>` can find this conversation by it. The note reads
 /// the row back, so a session the index never got says so instead of passing
 /// for renamed.
 fn rename(app: &App, name: &str) -> String {

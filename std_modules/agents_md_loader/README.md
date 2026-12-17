@@ -23,7 +23,7 @@ Build through the manifest-driven CLI from the repository root:
 
 ```sh
 cargo install cargo-component
-sakana module build std_modules/agents_md_loader/manifest.toml
+oms module build std_modules/agents_md_loader/manifest.toml
 ```
 
 This produces `agents_md_loader.wasm` next to `manifest.toml`.

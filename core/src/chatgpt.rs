@@ -20,7 +20,7 @@ pub use login::BrowserLogin;
 
 pub(crate) const RESOURCE: &str = "https://api.openai.com/v1";
 const TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
-const LOGIN_REQUIRED: &str = "sign in with `sakana login chatgpt`";
+const LOGIN_REQUIRED: &str = "sign in with `oms login chatgpt`";
 const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 const REFRESH_LIFETIME: i64 = 30 * 24 * 60 * 60;
 

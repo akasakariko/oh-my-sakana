@@ -4,14 +4,14 @@
 //! disturbs a live session — it applies on restart.
 //!
 //! ```text
-//! $SAKANA_HOME/cli/versions/<version>/sakana
+//! $SAKANA_HOME/cli/versions/<version>/oms
 //! $SAKANA_HOME/cli/current -> versions/<version>
-//! ~/.local/bin/sakana  -> $SAKANA_HOME/cli/current/sakana
+//! ~/.local/bin/oms  -> $SAKANA_HOME/cli/current/oms
 //! ```
 //!
 //! The CLI release publishes, under the bucket's `cli/` root, a `feeds/<channel>`
 //! file (the latest version, as plain text) and
-//! `v1/<platform>/<version>/sakana.tar.gz`, signed with the GUI updater's
+//! `v1/<platform>/<version>/oms.tar.gz`, signed with the GUI updater's
 //! key. Source builds never update themselves.
 
 use std::fs;
@@ -35,10 +35,11 @@ pub const VERSION: &str = match option_env!("SAKANA_RELEASE_VERSION") {
 /// Only stamped release builds update; a source build never replaces itself.
 const RELEASE: bool = option_env!("SAKANA_RELEASE_VERSION").is_some();
 
-const BIN: &str = "sakana";
+const BIN: &str = env!("CARGO_BIN_NAME");
 const CHANNEL: &str = crate::build_constants::UPDATER_CHANNEL;
 const BASE_URL: &str = "https://dl.code.sakana.ai/cli";
-const INSTALL_HINT: &str = "curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh";
+const INSTALL_HINT: &str =
+    "curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh";
 /// What `install` adds to a shell profile when `~/.local/bin` is not on PATH.
 const PATH_LINE: &str = r#"export PATH="$HOME/.local/bin:$PATH""#;
 const FISH_PATH_LINE: &str = "fish_add_path --global $HOME/.local/bin";
@@ -86,7 +87,7 @@ pub enum Status {
     Failed,
 }
 
-/// `sakana update`: install the channel's latest release now.
+/// `oms update`: install the channel's latest release now.
 pub async fn update() -> Result<()> {
     let root = managed_root()?;
     let client = http()?;
@@ -108,13 +109,13 @@ pub async fn update() -> Result<()> {
     Ok(())
 }
 
-/// `sakana install`: adopt this binary as the managed install, link it
+/// `oms install`: adopt this binary as the managed install, link it
 /// onto the PATH, and make sure new shells find it — the step install.sh ends
 /// with, and the repair for a broken layout.
 pub fn install() -> Result<()> {
     ensure!(
         RELEASE,
-        "sakana {VERSION} is a source build; only release builds install. Get one with:\n  {INSTALL_HINT}"
+        "oms {VERSION} is a source build; only release builds install. Get one with:\n  {INSTALL_HINT}"
     );
     let home = std::env::home_dir().context("no home directory")?;
     let bin_dir = home.join(".local").join("bin");
@@ -124,7 +125,7 @@ pub fn install() -> Result<()> {
         &root()?,
         &bin_dir,
     )?;
-    println!("installed sakana {VERSION} at {}", link.display());
+    println!("installed oms {VERSION} at {}", link.display());
     let on_path = std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir == bin_dir));
     if !on_path {
@@ -162,7 +163,7 @@ pub fn install() -> Result<()> {
         }
         println!("  {PATH_LINE}");
     }
-    println!("next: sakana doctor");
+    println!("next: oms doctor");
     Ok(())
 }
 
@@ -190,7 +191,7 @@ fn shell_profile(
         "bash" => (home.join(".bashrc"), PATH_LINE),
         "fish" => {
             let config = config_home.map_or_else(|| home.join(".config"), Path::to_path_buf);
-            (config.join("fish/conf.d/sakana.fish"), FISH_PATH_LINE)
+            (config.join("fish/conf.d/oms.fish"), FISH_PATH_LINE)
         }
         _ => return None,
     })
@@ -220,7 +221,7 @@ fn append_once(file: &Path, line: &str) -> Result<()> {
         .create(true)
         .append(true)
         .open(file)?;
-    write!(out, "{lead}# Added by sakana install\n{line}\n")?;
+    write!(out, "{lead}# Added by oms install\n{line}\n")?;
     Ok(())
 }
 
@@ -257,7 +258,7 @@ pub fn describe() -> String {
                 _ => format!("managed · {auto}"),
             }
         }
-        _ => format!("unmanaged ({}) — `sakana install` adopts it", exe.display()),
+        _ => format!("unmanaged ({}) — `oms install` adopts it", exe.display()),
     }
 }
 
@@ -309,7 +310,7 @@ async fn check(root: &Path, managed: bool, running: &Version) -> Option<Status> 
         // The TUI sends stderr to its log file, so the reason lands there.
         Some(latest) => install_release(&client, root, latest, false)
             .await
-            .inspect_err(|e| eprintln!("sakana: auto-update to {latest} failed: {e:#}"))
+            .inspect_err(|e| eprintln!("oms: auto-update to {latest} failed: {e:#}"))
             .is_err(),
         None => false,
     };
@@ -336,7 +337,7 @@ fn root() -> Result<PathBuf> {
 fn managed_root() -> Result<PathBuf> {
     ensure!(
         RELEASE,
-        "sakana {VERSION} is a source build and does not update itself; \
+        "oms {VERSION} is a source build and does not update itself; \
          rebuild the checkout, or install a release:\n  {INSTALL_HINT}"
     );
     let root = root()?;
@@ -371,7 +372,7 @@ fn platform() -> Result<String> {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
         "linux" => "linux",
-        other => bail!("no sakana releases for {other}"),
+        other => bail!("no oms releases for {other}"),
     };
     Ok(format!("{os}-{}", std::env::consts::ARCH))
 }
@@ -420,7 +421,7 @@ enum Outcome {
     Installed,
     /// `current` already runs this version or a newer one.
     UpToDate,
-    /// Another sakana holds the update lock (only when not waiting).
+    /// Another oms holds the update lock (only when not waiting).
     Busy,
 }
 
@@ -533,7 +534,7 @@ async fn smoke_test(bin: &Path, version: &Version) -> Result<()> {
     Ok(())
 }
 
-/// The update lock, so concurrent sakanas never install at once. `None`
+/// The update lock, so concurrent oms processes never install at once. `None`
 /// when another process holds it and `wait` is false.
 fn lock(root: &Path, wait: bool) -> Result<Option<fs::File>> {
     fs::create_dir_all(root)?;
@@ -671,14 +672,14 @@ mod tests {
             None,
             sk,
             data,
-            Some("timestamp:0\tfile:sakana.tar.gz"),
+            Some("timestamp:0\tfile:oms.tar.gz"),
             Some("signature from tauri secret key"),
         )
         .unwrap();
         BASE64.encode(signature.to_string())
     }
 
-    /// A release tarball whose `sakana` answers `--version` with `printed`.
+    /// A release tarball whose `oms` answers `--version` with `printed`.
     fn release(printed: &str) -> Vec<u8> {
         let script = format!("#!/bin/sh\necho '{BIN} {printed}'\n");
         let mut header = tar::Header::new_gnu();
@@ -757,7 +758,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            format!("{err:#}").contains("expected \"sakana 1.2.0\""),
+            format!("{err:#}").contains("expected \"oms 1.2.0\""),
             "{err:#}"
         );
         assert_eq!(current_version(root.path()), None);
@@ -870,13 +871,13 @@ mod tests {
         assert_eq!(profile("/usr/local/bin/bash"), Some(home.join(bash)));
         assert_eq!(
             shell_profile("/opt/homebrew/bin/fish", home, None, None),
-            Some((home.join(".config/fish/conf.d/sakana.fish"), FISH_PATH_LINE))
+            Some((home.join(".config/fish/conf.d/oms.fish"), FISH_PATH_LINE))
         );
         assert_eq!(
             shell_profile("fish", home, None, Some(Path::new("/cfg")))
                 .unwrap()
                 .0,
-            Path::new("/cfg/fish/conf.d/sakana.fish")
+            Path::new("/cfg/fish/conf.d/oms.fish")
         );
         assert_eq!(profile("/bin/tcsh"), None);
         assert_eq!(profile(""), None);
@@ -907,15 +908,15 @@ mod tests {
         append_once(&rc, PATH_LINE).unwrap();
         assert_eq!(
             fs::read_to_string(&rc).unwrap(),
-            format!("alias ll='ls -l'\n\n# Added by sakana install\n{PATH_LINE}\n")
+            format!("alias ll='ls -l'\n\n# Added by oms install\n{PATH_LINE}\n")
         );
 
         // A new file gets no leading blank line; fish's conf.d may not exist yet.
-        let fish = home.path().join(".config/fish/conf.d/sakana.fish");
+        let fish = home.path().join(".config/fish/conf.d/oms.fish");
         append_once(&fish, FISH_PATH_LINE).unwrap();
         assert_eq!(
             fs::read_to_string(&fish).unwrap(),
-            format!("# Added by sakana install\n{FISH_PATH_LINE}\n")
+            format!("# Added by oms install\n{FISH_PATH_LINE}\n")
         );
     }
 

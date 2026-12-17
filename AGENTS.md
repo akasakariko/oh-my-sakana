@@ -2,7 +2,7 @@
 
 - `core/` — Frontend-agnostic agent library used by the CLI and the
   closed-source Sakana Code app.
-- `cli/` — `sakana` TUI/headless frontend over `core`; no agent logic.
+- `cli/` — `oms` TUI/headless frontend over `core`; no agent logic.
 - `sdk/` — Rust and Go plugin SDKs. `sdk/rust` compiles for Wasm targets only;
   do not add implementations for other targets.
 - `protocol/` — v0 JSON Schema contracts for plugins/relay; WIT is in

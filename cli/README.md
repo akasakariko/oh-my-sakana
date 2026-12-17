@@ -1,33 +1,33 @@
-# sakana
+# oms
 
 The terminal frontend for [sakanacode-core](../core/README.md). The core
 library runs in-process and owns the agent logic.
 
-See the **[CLI user guide](../docs/USER_GUIDE.md#2-interactive-cli-sakana-tui)**
+See the **[CLI user guide](../docs/USER_GUIDE.md#2-interactive-cli-oms-tui)**
 for a walkthrough or [Support](../SUPPORT.md) for help and bug reports.
 
 ```bash
-sakana                        # launch the interactive terminal UI (TUI)
-sakana resume                 # pick a past session in this workspace to reopen
-sakana resume --last          # reopen the most recently active session
-sakana resume "flaky hunt"    # reopen a session by its /rename name or short ID
-sakana resume --last --fork   # continue in a copy of a session, leaving the original as it is
-sakana exec "fix the tests"   # run one prompt headlessly and exit
-echo "prompt" | sakana -p     # pipe a prompt in from stdin
-sakana exec … --json          # emit machine-readable JSONL event stream
-sakana exec … -o out.md       # write the final assistant message to a file
-sakana login chatgpt          # authorize ChatGPT plan usage in a browser
-sakana doctor                 # report effective config, auth, and sandbox state
-sakana update                 # install the latest release (release builds)
-sakana module list            # list middleware modules + load status
-sakana module check <path>    # validate one module (middleware or engine)
-sakana module new @me/guard --kind middleware --language go --hooks tool.before_execute
-sakana module build guard/manifest.toml
+oms                        # launch the interactive terminal UI (TUI)
+oms resume                 # pick a past session in this workspace to reopen
+oms resume --last          # reopen the most recently active session
+oms resume "flaky hunt"    # reopen a session by its /rename name or short ID
+oms resume --last --fork   # continue in a copy of a session, leaving the original as it is
+oms exec "fix the tests"   # run one prompt headlessly and exit
+echo "prompt" | oms -p     # pipe a prompt in from stdin
+oms exec … --json          # emit machine-readable JSONL event stream
+oms exec … -o out.md       # write the final assistant message to a file
+oms login chatgpt          # authorize ChatGPT plan usage in a browser
+oms doctor                 # report effective config, auth, and sandbox state
+oms update                 # install the latest release (release builds)
+oms module list            # list middleware modules + load status
+oms module check <path>    # validate one module (middleware or engine)
+oms module new @me/guard --kind middleware --language go --hooks tool.before_execute
+oms module build guard/manifest.toml
 ```
 
-## Interactive TUI (`sakana` & `sakana resume`)
+## Interactive TUI (`oms` & `oms resume`)
 
-Running `sakana` (or `sakana resume`) opens the interactive terminal UI in the
+Running `oms` (or `oms resume`) opens the interactive terminal UI in the
 current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 
 ### Slash commands
@@ -73,9 +73,9 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Ctrl+C` | Stop a running turn, clear non-empty input, or press twice on empty input to quit |
 | `Ctrl+D` | Stop a running turn, or quit when the composer is empty |
 
-## Headless & scripting (`sakana exec` / `-p`)
+## Headless & scripting (`oms exec` / `-p`)
 
-Use `sakana exec [PROMPT]` or `-p` / `--prompt [PROMPT]` for non-interactive
+Use `oms exec [PROMPT]` or `-p` / `--prompt [PROMPT]` for non-interactive
 automation and shell pipelines. Omit `PROMPT` (or pass `-`) to read the prompt
 from `stdin`:
 
@@ -86,14 +86,14 @@ access to sensitive credentials and with restricted network access.
 
 ```sh
 # Direct prompt
-sakana exec "run cargo test and summarize any failures"
+oms exec "run cargo test and summarize any failures"
 
 # Stdin pipeline
-echo "review the current git diff for bugs" | sakana -p
-cat prompt.txt | sakana exec -
+echo "review the current git diff for bugs" | oms -p
+cat prompt.txt | oms exec -
 
 # Machine-readable JSONL event stream on stdout + save final message
-sakana exec "generate release notes" --json -o RELEASE_NOTES.md
+oms exec "generate release notes" --json -o RELEASE_NOTES.md
 ```
 
 ### Global & headless flags
@@ -115,7 +115,7 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
 
 ### ChatGPT subscription
 
-Run `sakana login chatgpt` and approve plan usage in your browser. Then set
+Run `oms login chatgpt` and approve plan usage in your browser. Then set
 `export SAKANA_PROVIDER=chatgpt` for the TUI, `exec` and `resume`. Login alone
 leaves the existing provider selected. Use `unset SAKANA_PROVIDER` to return
 to it. ChatGPT mode ignores gateway settings and uses OpenAI's public
@@ -124,7 +124,7 @@ set `SAKANA_MODEL` to an available slug.
 
 Set `SAKANA_CHATGPT_ACCOUNT` before login and when running the CLI to select
 a separate account or workspace. The default label is `default`. Use
-letters, digits, underscores or hyphens. Run `sakana doctor` to check the
+letters, digits, underscores or hyphens. Run `oms doctor` to check the
 selected label and local session without calling OpenAI.
 
 The CLI stores credentials in the OS keychain on keychain builds or in
@@ -151,7 +151,7 @@ session expires. Set per-app limits or disconnect the app in
   `[runtime.client] web_search = false` in `$SAKANA_HOME/config.toml`.
   `doctor` reports the effective setting.
 - Configuration reference: see [Configuration Reference (`config.toml`)](../docs/USER_GUIDE.md#4-configuration-reference-configtoml) for supported keys, types, precedence, and working examples.
-- `sakana doctor` checks local settings without contacting the provider.
+- `oms doctor` checks local settings without contacting the provider.
   It exits non-zero if neither a custom endpoint nor a key is configured,
   or if the selected engine fails to load.
 
@@ -164,8 +164,8 @@ To install or update **Oh My Sakana**, use this fork's Git URL. See
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-Cargo builds don't update themselves. `sakana update` and automatic release
-updates apply to upstream release installations, not this fork's source build.
+Cargo builds don't update themselves. Rerun the installation command above
+to update `oms` from source.
 
 ## Build
 

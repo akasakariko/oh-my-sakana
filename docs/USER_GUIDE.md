@@ -2,7 +2,7 @@
 
 [English](USER_GUIDE.md) | [日本語](USER_GUIDE_JA.md)
 
-Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`sakana`)** for macOS and Linux. Both surfaces share the same Rust core (`sakanacode-core`), session store, skills, and WebAssembly plugin runtime.
+Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`oms`)** for macOS and Linux. Both surfaces share the same Rust core (`sakanacode-core`), session store, skills, and WebAssembly plugin runtime.
 
 ---
 
@@ -17,13 +17,13 @@ Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop A
    - [File Tree & Built-In Tools](#file-tree--built-in-tools)
    - [Settings, Quota Usage & Updates](#settings-quota-usage--updates)
    - [Desktop Keyboard Shortcuts](#desktop-keyboard-shortcuts)
-2. [Interactive CLI (`sakana` TUI)](#2-interactive-cli-sakana-tui)
+2. [Interactive CLI (`oms` TUI)](#2-interactive-cli-oms-tui)
    - [Installation & Authentication](#installation--authentication)
    - [Starting & Resuming Sessions](#starting--resuming-sessions)
    - [Slash Commands](#slash-commands)
    - [CLI Keyboard Shortcuts](#cli-keyboard-shortcuts)
    - [Permission Modes & Sandboxing](#permission-modes--sandboxing)
-3. [Headless & Scripting (`sakana exec` / `-p`)](#3-headless--scripting-sakana-exec---p)
+3. [Headless & Scripting (`oms exec` / `-p`)](#3-headless--scripting-oms-exec---p)
    - [One-Shot Execution & Stdin Piping](#one-shot-execution--stdin-piping)
    - [JSON Event Streams & Output Files](#json-event-streams--output-files)
    - [CLI Flags Reference](#cli-flags-reference)
@@ -45,7 +45,7 @@ Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop A
 3. Sign in with your Sakana AI account:
    - Open **Settings → Account** (`⌘,` / `Ctrl+,`) and click **Sign in** to authenticate in your browser, or
    - Paste an API key directly into the **API Key** field on the Account page.
-   - On signed macOS builds, your credential is stored in the macOS Keychain (`sakanacode`) and shared automatically with the `sakana` CLI.
+   - On signed macOS builds, your credential is stored in the macOS Keychain (`sakanacode`) for the desktop app. The `oms` CLI uses its own provider settings.
 
 ### Projects vs. Ad-Hoc Chats
 
@@ -115,7 +115,7 @@ Open **Settings** with `⌘,` (`Ctrl+,` on Windows / Linux; press `Esc` or click
 
 ---
 
-## 2. Interactive CLI (`sakana` TUI)
+## 2. Interactive CLI (`oms` TUI)
 
 ### Installation & Authentication
 
@@ -133,7 +133,7 @@ model ID. Supply a key only if that server requires one.
 ```sh
 export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
 export SAKANA_MODEL=your-model-id
-sakana doctor            # Check local settings without sending a model request
+oms doctor            # Check local settings without sending a model request
 ```
 
 With a custom endpoint and no key, requests omit the `Authorization` header.
@@ -142,12 +142,12 @@ These settings also apply to headless runs and resumed sessions.
 ### Starting & Resuming Sessions
 
 ```sh
-sakana                        # Launch interactive TUI in the current directory
-sakana -C /path/to/repo       # Launch interactive TUI in a specific workspace
-sakana resume                 # Open interactive picker of past sessions in this workspace
-sakana resume --last          # Reopen the most recently active session immediately
-sakana resume "auth refactor" # Reopen a session by its /rename title or short session ID
-sakana resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
+oms                        # Launch interactive TUI in the current directory
+oms -C /path/to/repo       # Launch interactive TUI in a specific workspace
+oms resume                 # Open interactive picker of past sessions in this workspace
+oms resume --last          # Reopen the most recently active session immediately
+oms resume "auth refactor" # Reopen a session by its /rename title or short session ID
+oms resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
 ```
 
 Sessions created in a project directory are stored in the shared session store (`~/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
@@ -177,12 +177,12 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 
 ### Project instructions (OMS)
 
-Start `sakana` in the directory you want to document (or use `sakana -C <dir>`),
+Start `oms` in the directory you want to document (or use `oms -C <dir>`),
 then enter `/init` with no arguments. If `AGENTS.md` already exists there, the
 CLI skips the model call and leaves it alone.
 
 Like [Codex's `/init`](https://developers.openai.com/codex/cli/slash-commands/),
-this starts a normal model turn, not a fixed template or a `sakana init` shell
+this starts a normal model turn, not a fixed template or an `oms init` shell
 command. The model inspects the project and writes a guide covering its layout,
 build and test commands, and contribution conventions. Normal tool permissions
 apply. In read-only mode the model is asked to show a draft instead.
@@ -202,11 +202,11 @@ In this fork's interactive CLI, try a goal with a concrete acceptance check:
 /goal clear
 ```
 
-`/goal` (or `/goal status`) shows the objective, status, latest report and run usage. The goal is saved with the session. After reopening with `sakana resume`, inspect it and use `/goal resume` to continue. Clear unfinished work before replacing it. Clearing the goal does not erase chat history.
+`/goal` (or `/goal status`) shows the objective, status, latest report and run usage. The goal is saved with the session. After reopening with `oms resume`, inspect it and use `/goal resume` to continue. Clear unfinished work before replacing it. Clearing the goal does not erase chat history.
 
 The `@oms/goal` middleware asks the model to call `update_goal` with evidence. A new progress report starts another turn. Completion, a blocker, an interruption (Esc or Ctrl+C), or missing, invalid or repeated progress stops the loop. The model reports verification; the CLI does not independently judge success. Use `/goal pause` for the next model boundary, or interrupt to stop the current request. Existing tool permissions and host continuation limits still apply.
 
-Each start or explicit resume allows up to 8 goal turns or 32 model calls. For an optional soft token limit, start with e.g. `/goal --tokens 20000 Fix the parser tests`. The limit uses provider-reported input plus output tokens and is checked **between turns**, so one turn can exceed it. Resuming starts a fresh allowance. This command requires a tool-calling model; it is not a background job or a headless `sakana exec` command.
+Each start or explicit resume allows up to 8 goal turns or 32 model calls. For an optional soft token limit, start with e.g. `/goal --tokens 20000 Fix the parser tests`. The limit uses provider-reported input plus output tokens and is checked **between turns**, so one turn can exceed it. Resuming starts a fresh allowance. This command requires a tool-calling model; it is not a background job or a headless `oms exec` command.
 
 ### Learning from a session (OMS)
 
@@ -277,13 +277,13 @@ Bubblewrap (`/usr/bin/bwrap`) is required to provide the workspace-write protect
 
 If bubblewrap is unavailable or cannot run, Sakana Code falls back to Landlock and seccomp with reduced sandbox protection. In this mode, sensitive workspace paths such as `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` may be modified by shell commands. A warning is displayed in the TUI at startup.
 
-Run `sakana doctor` to check the active sandbox configuration.
+Run `oms doctor` to check the active sandbox configuration.
 
 ---
 
-## 3. Headless & Scripting (`sakana exec` / `-p`)
+## 3. Headless & Scripting (`oms exec` / `-p`)
 
-Use `sakana exec` or the `-p` / `--prompt` shorthand to run one turn non-interactively in scripts, CI pipelines, or shell pipelines.
+Use `oms exec` or the `-p` / `--prompt` shorthand to run one turn non-interactively in scripts, CI pipelines, or shell pipelines.
 
 Headless runs load repository instructions without a trust prompt. Only run them on code you trust. For untrusted code, use an isolated CI runner without access to sensitive credentials and with restricted network access. `--deny-network` limits shell commands, not Sakana Code’s own model connection.
 
@@ -291,12 +291,12 @@ Headless runs load repository instructions without a trust prompt. Only run them
 
 ```sh
 # Pass the prompt as an argument
-sakana exec "run cargo test and fix any failing unit tests"
-sakana -p "summarize the architecture of core/src/engine"
+oms exec "run cargo test and fix any failing unit tests"
+oms -p "summarize the architecture of core/src/engine"
 
 # Pipe input from stdin (omit the prompt argument or pass '-')
-echo "review the current git diff for bugs" | sakana -p
-cat prompt.txt | sakana exec -
+echo "review the current git diff for bugs" | oms -p
+cat prompt.txt | oms exec -
 ```
 
 In headless mode, progress and tool activity stream to `stderr` (when `stderr` is a terminal) and the final assistant response is printed to `stdout`.
@@ -305,16 +305,16 @@ In headless mode, progress and tool activity stream to `stderr` (when `stderr` i
 
 - **Structured JSONL stream (`--json`):** Emits one JSON event per line to `stdout` covering session startup, tool invocations, streaming deltas, token usage, and turn completion:
   ```sh
-  sakana exec "list all public structs in core/src/lib.rs" --json
+  oms exec "list all public structs in core/src/lib.rs" --json
   ```
 - **Save final response (`-o` / `--output-last-message <PATH>`):** Writes only the final assistant message text to `<PATH>`:
   ```sh
-  sakana exec "draft release notes for the last 5 commits" -o RELEASE_NOTES.md
+  oms exec "draft release notes for the last 5 commits" -o RELEASE_NOTES.md
   ```
 
 ### CLI Flags Reference
 
-All global flags can be used with interactive `sakana`, `sakana resume`, or headless `sakana exec` / `-p`:
+All global flags can be used with interactive `oms`, `oms resume`, or headless `oms exec` / `-p`:
 
 | Flag | Description |
 | --- | --- |
@@ -343,7 +343,7 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | `SAKANA_HOME` | Base directory for config, sessions, and skills (default: `~/.sakana`) |
 | `SAKANA_THEME` | Force CLI theme palette (`dark` or `light`) |
 | `SAKANA_DISABLE_AUTOUPDATE` | Set to `1` to disable background CLI self-updates |
-| `SAKANA_NO_MODIFY_PATH` | Set to `1` to prevent `sakana install` from editing shell RC files |
+| `SAKANA_NO_MODIFY_PATH` | Set to `1` to prevent `oms install` from editing shell RC files |
 
 #### Files & Directories (`$SAKANA_HOME`, default `~/.sakana`)
 

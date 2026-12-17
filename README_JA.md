@@ -10,7 +10,7 @@
   <a href="#インストール">インストール</a> · <a href="#ドキュメント">ドキュメント</a> · <a href="core/README.md">コアライブラリ</a> · <a href="cli/README.md">CLI</a>
 </p>
 
-Oh My Sakana は、ターミナルで使える拡張可能なコーディングエージェントです。プロジェクトのディレクトリで `sakana` を起動して対話したり、スクリプトからタスクを実行したりできます。
+Oh My Sakana は、ターミナルで使える拡張可能なコーディングエージェントです。プロジェクトのディレクトリで `oms` を起動して対話したり、スクリプトからタスクを実行したりできます。
 
 OMS は Rust 製のコアライブラリ `sakanacode-core` を使用しています。現在は実験段階のため、コマンドや設定が変わることがあります。
 
@@ -20,6 +20,8 @@ OMS は Rust 製のコアライブラリ `sakanacode-core` を使用していま
 
 ## インストール
 
+これまで `sakana` で OMS を起動していた場合は、スクリプト内のコマンドを `oms` に変更してください。インストーラーは既存の `sakana` コマンドを変更しません。`~/.sakana` のデータと `SAKANA_*` の環境変数は引き続き使えます。
+
 ### ビルド済みバイナリを使う（macOS・Linux）
 
 Apple シリコン搭載 Mac、Intel 搭載 Mac、ARM64 または x86_64 の Linux では、Rust をインストールせずに[最新のリリース](https://github.com/akasakariko/oh-my-sakana/releases/latest)を利用できます。
@@ -27,12 +29,12 @@ Apple シリコン搭載 Mac、Intel 搭載 Mac、ARM64 または x86_64 の Lin
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-sakana --version
+oms --version
 ```
 
-[インストールスクリプト](install.sh)は、OS と CPU に合ったアーカイブをダウンロードし、SHA-256 チェックサムを検証してから `sakana` を `~/.local/bin` にインストールします。更新するには、1 行目のコマンドをもう一度実行してください。インストール先を変更する場合は、事前に環境変数 `OMS_INSTALL_DIR` を設定してください。
+[インストールスクリプト](install.sh)は、OS と CPU に合ったアーカイブをダウンロードし、SHA-256 チェックサムを検証してから `oms` を `~/.local/bin` にインストールします。更新するには、1 行目のコマンドをもう一度実行してください。インストール先を変更する場合は、事前に環境変数 `OMS_INSTALL_DIR` を設定してください。
 
-上記の `export` は現在のシェルでのみ有効です。新しいターミナルでも `sakana` を使えるようにするには、シェルの起動ファイルでインストール先を `PATH` に追加してください。
+上記の `export` は現在のシェルでのみ有効です。新しいターミナルでも `oms` を使えるようにするには、シェルの起動ファイルでインストール先を `PATH` に追加してください。
 
 ### ソースからビルドする（main ブランチ）
 
@@ -42,7 +44,7 @@ Git、最新の安定版 Rust（Cargo を含む）、C/C++ のビルドツール
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-Cargo の既定のインストール先は `~/.cargo/bin` です。複数の `sakana` がインストールされている場合は、`command -v sakana` で実行されるファイルのパスを確認できます。必要に応じて `~/.cargo/bin/sakana` を直接実行してください。
+Cargo の既定のインストール先は `~/.cargo/bin` です。複数の `oms` がインストールされている場合は、`command -v oms` で実行されるファイルのパスを確認できます。必要に応じて `~/.cargo/bin/oms` を直接実行してください。
 
 ソースからビルドした場合は自動更新されません。更新するには、上記の Cargo コマンドを再実行してください。ビルド済みの Wasm コンポーネントはリポジトリに含まれています。
 
@@ -55,10 +57,10 @@ Cargo の既定のインストール先は `~/.cargo/bin` です。複数の `sa
 公式の [Sign in with ChatGPT](https://developers.openai.com/siwc) を使うと、OpenAI API キーなしでプランの利用枠を使えます。CLI を実行している端末のブラウザーで認証してください。
 
 ```sh
-sakana login chatgpt
+oms login chatgpt
 export SAKANA_PROVIDER=chatgpt
-sakana doctor
-sakana
+oms doctor
+oms
 ```
 
 ChatGPT モードではゲートウェイの URL と API キーは使いません。ゲートウェイ用の `SAKANA_MODEL` を解除すると、アカウントで利用可能な最初のモデルが選択されます。`unset SAKANA_PROVIDER` で元の設定に戻せます。
@@ -70,28 +72,28 @@ ChatGPT モードではゲートウェイの URL と API キーは使いませ�
 ```sh
 export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
 export SAKANA_MODEL=your-model-id
-sakana doctor
+oms doctor
 ```
 
-`sakana doctor` はローカルの設定を確認するだけで、モデルにリクエストを送りません。`$SAKANA_HOME/providers.json`（既定では `~/.sakana/providers.json`）を使う場合、CLI は先頭のプロバイダーを選び、その `env_keys` に従って環境変数を読み取ります。
+`oms doctor` はローカルの設定を確認するだけで、モデルにリクエストを送りません。`$SAKANA_HOME/providers.json`（既定では `~/.sakana/providers.json`）を使う場合、CLI は先頭のプロバイダーを選び、その `env_keys` に従って環境変数を読み取ります。
 
-API キーを使う場合、CLI は環境変数からキーを取得します。デスクトップアプリに保存したキーは使用しません。既定の Sakana API を使う場合は `SAKANA_API_KEY` を設定してください。`sakana exec` と `sakana resume` にも同じ設定が適用されます。詳しくは[プロバイダーの設定](cli/README.md#auth--environment)をご覧ください。
+API キーを使う場合、CLI は環境変数からキーを取得します。デスクトップアプリに保存したキーは使用しません。既定の Sakana API を使う場合は `SAKANA_API_KEY` を設定してください。`oms exec` と `oms resume` にも同じ設定が適用されます。詳しくは[プロバイダーの設定](cli/README.md#auth--environment)をご覧ください。
 
 ## 使い方
 
 プロジェクトのディレクトリで、目的に応じて次のいずれかを実行してください。
 
 ```sh
-sakana                                     # 対話セッションを開始
-sakana resume --last                       # 直近のセッションを再開
-sakana exec "このプロジェクトを説明して"   # タスクを一度実行して終了
+oms                                     # 対話セッションを開始
+oms resume --last                       # 直近のセッションを再開
+oms exec "このプロジェクトを説明して"   # タスクを一度実行して終了
 ```
 
 対話中に `/help` と入力すると、コマンドとキーボードショートカットを確認できます。
 
 ## ドキュメント
 
-- ユーザーガイド（[日本語](docs/USER_GUIDE_JA.md#2-対話型-clisakana-tui)・[英語](docs/USER_GUIDE.md#2-interactive-cli-sakana-tui)）では、初期設定、対話操作、スクリプトからの実行、権限、設定方法を解説しています。
+- ユーザーガイド（[日本語](docs/USER_GUIDE_JA.md#2-対話型-clioms-tui)・[英語](docs/USER_GUIDE.md#2-interactive-cli-oms-tui)）では、初期設定、対話操作、スクリプトからの実行、権限、設定方法を解説しています。
 - [CLI リファレンス](cli/README.md)には、コマンド、ショートカット、非対話モードのオプションをまとめています。
 - [コアライブラリ](core/README.md)では、Rust API、ビルドとテストの手順、TypeScript バインディングについて説明しています。
 
@@ -116,4 +118,4 @@ OMS は、Sakana AI の [Sakana Code](https://github.com/SakanaAI/SakanaCode) �
 Copyright 2026 Sakana AI K.K. 本リポジトリの独自コードには [Apache License 2.0](LICENSE) が適用されます。サードパーティのコードや素材にはそれぞれのライセンスが適用されます。
 
 リポジトリに収録された Wasmtime の WIT ファイルには[配布元のライセンス](core/third_party/wasmtime-wasi-http-46.0.1_wit/LICENSE)が適用されます。
-`sakana show-license` を実行すると、使用中のビルドに含まれるライセンス表記を確認できます。`sakana show-third-party-licenses` は、サードパーティのライセンス全文を埋め込んだビルドでのみ利用できます。
+`oms show-license` を実行すると、使用中のビルドに含まれるライセンス表記を確認できます。`oms show-third-party-licenses` は、サードパーティのライセンス全文を埋め込んだビルドでのみ利用できます。

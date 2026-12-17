@@ -463,9 +463,7 @@ impl App {
         let mut notes = Vec::new();
         if let Some(id) = self.resumable_session() {
             let handle = resume_handle(&self.store, id);
-            notes.push(format!(
-                "Resume this session with:\n  sakana resume {handle}"
-            ));
+            notes.push(format!("Resume this session with:\n  oms resume {handle}"));
         }
         if let Some(crate::update::Status::Installed(version)) = &self.update {
             notes.push(format!(
@@ -478,7 +476,7 @@ impl App {
     // ───────────────────────── render ─────────────────────────
 }
 
-/// The handle `sakana resume <handle>` takes on the command line: the name
+/// The handle `oms resume <handle>` takes on the command line: the name
 /// chosen with `/rename` (quoted when whitespace or quotes would split it in
 /// the shell), or the distinguishing half of the session id.
 fn resume_handle(store: &SessionStore, id: &str) -> String {

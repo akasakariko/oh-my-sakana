@@ -519,7 +519,7 @@ pub(super) async fn run(
             let sessions = crate::sessions::list_sessions(&store, &cwd);
             if sessions.is_empty() {
                 eprintln!(
-                    "sakana: no past sessions in {} — starting a new one",
+                    "oms: no past sessions in {} — starting a new one",
                     cwd.display()
                 );
                 super::Resume::Fresh

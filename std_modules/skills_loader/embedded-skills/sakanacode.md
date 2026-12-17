@@ -8,24 +8,24 @@ user-invocable: false
 
 # Sakana Code
 
-Sakana Code is a customizable AI coding and knowledge agent developed by Sakana AI, available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`sakana`)** for macOS and Linux. Both surfaces share the same Rust core (`sakanacode-core`).
+Sakana Code is a customizable AI coding and knowledge agent developed by Sakana AI, available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`oms`)** for macOS and Linux. Both surfaces share the same Rust core (`sakanacode-core`).
 
 (When running in the Desktop GUI, also read `builtin:sakanacode_gui` for GUI-specific navigation, localization, and shortcuts.)
 
 ## Key facts
 
-- **Platforms:** The Desktop app runs on macOS (universal binary). The terminal CLI (`sakana`) runs on macOS and Linux.
+- **Platforms:** The Desktop app runs on macOS (universal binary). The terminal CLI (`oms`) runs on macOS and Linux.
 - **CLI model access:** Set `SAKANA_BASE_URL` to a Responses API endpoint and `SAKANA_MODEL` to a model ID. Supply `SAKANA_API_KEY` through the environment if the endpoint needs a bearer token. The default endpoint requires a key. The CLI ignores saved account keys.
 - **Desktop sign-in:** Use **Settings → Account → Sign in** or the API Key field in the GUI.
 - **UI language:** English and Japanese (follows OS language by default; configurable in **Settings → General → Language**).
 - **Models & Effort:** Defaults to Sakana AI's `Fugu Max` model optimized for agentic coding and tool use, with selectable reasoning effort (`high`, `xhigh`).
 
-## Interactive CLI (`sakana` TUI)
+## Interactive CLI (`oms` TUI)
 
-- `sakana` — Launch interactive TUI in the current directory (`-C <dir>` to specify workspace).
-- `sakana resume` — Open interactive picker to reopen a past session (`sakana resume --last` for most recent, or `sakana resume "<name or id>"`).
-- `sakana doctor` — Inspect provider configuration and sandbox support without contacting the model.
-- `sakana update` — Update to the latest CLI release.
+- `oms` — Launch interactive TUI in the current directory (`-C <dir>` to specify workspace).
+- `oms resume` — Open interactive picker to reopen a past session (`oms resume --last` for most recent, or `oms resume "<name or id>"`).
+- `oms doctor` — Inspect provider configuration and sandbox support without contacting the model.
+- `oms update` — Only available for managed releases. For a source build, rerun the Cargo install command.
 
 ### CLI Slash Commands
 
@@ -60,10 +60,10 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 - `Ctrl+C`: Interrupt running turn, clear non-empty input, or press twice on empty input to quit.
 - `Ctrl+D`: Interrupt running turn, or quit immediately when composer is empty.
 
-## Headless & Scripting (`sakana exec` / `-p`)
+## Headless & Scripting (`oms exec` / `-p`)
 
-- `sakana exec "<prompt>"` or `sakana -p "<prompt>"`: Run one turn non-interactively and print the final response to `stdout`.
-- `echo "review the current git diff" | sakana -p` (or `cat prompt.txt | sakana exec -`): Read the prompt from `stdin` when `PROMPT` is omitted or `-`.
+- `oms exec "<prompt>"` or `oms -p "<prompt>"`: Run one turn non-interactively and print the final response to `stdout`.
+- `echo "review the current git diff" | oms -p` (or `cat prompt.txt | oms exec -`): Read the prompt from `stdin` when `PROMPT` is omitted or `-`.
 - `--json`: Emit machine-readable JSONL event stream on `stdout`.
 - `-o, --output-last-message <PATH>`: Save the final assistant message to `<PATH>`.
 - `--permission-mode <read-only|workspace-write|full-access>` (or `--yolo` for `full-access`).

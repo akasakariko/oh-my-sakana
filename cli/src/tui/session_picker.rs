@@ -3,7 +3,7 @@
 //! Codex's `/resume` shape, in sakanacode's terms — the chat UI steps aside and the
 //! selector owns the screen, because choosing which conversation to reopen is
 //! its own task, not a dropdown over a conversation you are still reading.
-//! Reached two ways: `sakana resume` opens it before any session starts,
+//! Reached two ways: `oms resume` opens it before any session starts,
 //! and `/resume` opens it mid-session. The caller uses [`Picked`] to
 //! decide which session to reopen.
 //!
@@ -89,7 +89,7 @@ enum Hit {
 /// it means "never mind".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Context {
-    /// `sakana resume`, before any session exists.
+    /// `oms resume`, before any session exists.
     Launch,
     /// `/resume`, with a session already running.
     InSession,
@@ -801,7 +801,7 @@ fn short_age(now_ms: u64, then_ms: u64) -> String {
 }
 
 /// A session id shortened to its distinguishing half — the random suffix, not
-/// the shared millis prefix — which is also what `sakana resume <id>` takes
+/// the shared millis prefix — which is also what `oms resume <id>` takes
 /// back. Mirrors the chat's own `/status` abbreviation.
 fn short_session_id(id: &str) -> String {
     match id.rsplit_once('-') {

@@ -1,4 +1,4 @@
-//! sakana entrypoint — a THIN surface over sakanacode-core; this crate owns no
+//! oms entrypoint — a THIN surface over sakanacode-core; this crate owns no
 //! agent logic. Current surface:
 //!   (none)             → interactive terminal UI (chat).
 //!   resume [ID]        → reopen a past session; no id opens the picker.
@@ -265,7 +265,7 @@ fn resolve_resume(
         let session = sessions::resolve_session(store, cwd, needle).ok_or_else(|| {
             anyhow::anyhow!(
                 "no session in {} matches {needle:?} \
-                 (an ambiguous prefix counts as no match; `sakana resume` lists them)",
+                 (an ambiguous prefix counts as no match; `oms resume` lists them)",
                 cwd.display()
             )
         })?;
@@ -290,7 +290,7 @@ fn resumable(session: sessions::SessionSummary) -> Result<String> {
         !session.transcript.damaged,
         "session {} has a damaged transcript: a line of \
          .sakana/sessions/{}.jsonl will not parse, so resuming it would start \
-         over with an empty context. Run `sakana resume` to pick another.",
+         over with an empty context. Run `oms resume` to pick another.",
         session.label(),
         session.transcript.id
     );
@@ -335,7 +335,7 @@ fn resolve_model(
         let accepted = offered.contains(effort);
         if !accepted {
             let fallback = offered.first().map_or("none", String::as_str);
-            eprintln!("sakana: {model} doesn't take reasoning effort {effort}; using {fallback}");
+            eprintln!("oms: {model} doesn't take reasoning effort {effort}; using {fallback}");
         }
         accepted
     });

@@ -1,4 +1,4 @@
-//! The command-line surface for sakana, parsed with `clap`. A THIN argument
+//! The command-line surface for oms, parsed with `clap`. A THIN argument
 //! layer: it decides which subcommand runs and with what settings; it owns no
 //! agent logic.
 //!
@@ -29,15 +29,15 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// `sakana` — a terminal coding agent over sakanacode-core.
+/// `oms` — a terminal coding agent over sakanacode-core.
 #[derive(Debug, Parser)]
 #[command(
-    name = "sakana",
-    bin_name = "sakana",
+    name = env!("CARGO_BIN_NAME"),
+    bin_name = env!("CARGO_BIN_NAME"),
     version = crate::update::VERSION,
     about = "Sakana Code — a coding agent in your terminal.",
     disable_help_subcommand = true,
-    after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana doctor                check provider config and sandbox\n  sakana update                install the latest release\n\nPROVIDER:\n  SAKANA_PROVIDER  Set to chatgpt after running sakana login chatgpt\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
+    after_help = "EXAMPLES:\n  oms                       launch the terminal UI\n  oms resume                pick a past session to reopen\n  oms resume --last         reopen the most recent session\n  oms resume \"flaky hunt\"    reopen a session by its /rename name\n  oms resume --last --fork  continue in a copy of the last session\n  oms exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | oms -p    pipe a prompt in\n  oms exec … --json          machine-readable event stream\n  oms --engine <manifest>   run on a wasm engine module\n  oms module list            middleware modules + load status\n  oms module check <path>    validate one module (middleware or engine)\n  oms module new @me/guard --kind middleware --language rust --hooks model.before_call\n  oms module build --all     rebuild configured plugin artifacts\n  oms doctor                check provider config and sandbox\n  oms update                install the latest release\n\nPROVIDER:\n  SAKANA_PROVIDER  Set to chatgpt after running oms login chatgpt\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
 )]
 pub struct Cli {
     /// Override the model for this run (over SAKANA_MODEL).
@@ -89,7 +89,7 @@ pub struct Cli {
     pub yolo: bool,
 
     /// Run one prompt headlessly and exit (shorthand for `exec`). With no
-    /// value, the prompt is read from stdin: `echo "…" | sakana -p`.
+    /// value, the prompt is read from stdin: `echo "…" | oms -p`.
     /// (Cannot be combined with a subcommand — checked in `parse_args`,
     /// since clap's `conflicts_with` cannot name the subcommand slot.)
     #[arg(
@@ -163,12 +163,12 @@ pub enum Command {
     /// turns that off); either way the new version runs from the next launch.
     Update,
     /// Adopt this release binary as the self-updating install under
-    /// `$SAKANA_HOME/cli` and link it as `~/.local/bin/sakana`. install.sh
+    /// `$SAKANA_HOME/cli` and link it as `~/.local/bin/oms`. install.sh
     /// runs it; run it again to repair the install.
     Install,
     /// Print the complete license texts and required notices for this build.
     /// The output goes to stdout and can be saved with
-    /// `sakana show-license > licenses.txt`. It works offline.
+    /// `oms show-license > licenses.txt`. It works offline.
     ShowLicense,
     /// Page the third-party license texts this binary embeds with `less`.
     ///
@@ -179,7 +179,7 @@ pub enum Command {
     ShowThirdPartyLicenses,
 }
 
-/// `sakana module …`: the module inspection commands.
+/// `oms module …`: the module inspection commands.
 #[derive(Debug, Subcommand)]
 pub enum ModuleCmd {
     /// List configured modules with their live load status.
@@ -327,13 +327,13 @@ mod tests {
     use clap::error::ErrorKind;
 
     fn parse(args: &[&str]) -> Cli {
-        let mut full = vec!["sakana"];
+        let mut full = vec!["oms"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full).expect("expected successful parse")
     }
 
     fn try_parse(args: &[&str]) -> Result<Cli, clap::Error> {
-        let mut full = vec!["sakana"];
+        let mut full = vec!["oms"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full)
     }
@@ -736,9 +736,11 @@ mod tests {
 
     #[test]
     fn version_and_help() {
+        let version = try_parse(&["--version"]).unwrap_err();
+        assert_eq!(version.kind(), ErrorKind::DisplayVersion);
         assert_eq!(
-            try_parse(&["--version"]).unwrap_err().kind(),
-            ErrorKind::DisplayVersion
+            version.to_string().trim(),
+            format!("oms {}", crate::update::VERSION)
         );
         assert_eq!(
             try_parse(&["-V"]).unwrap_err().kind(),
@@ -746,9 +748,11 @@ mod tests {
         );
         let err = try_parse(&["-v"]).unwrap_err();
         assert_ne!(err.kind(), ErrorKind::DisplayVersion);
-        assert_eq!(
-            try_parse(&["--help"]).unwrap_err().kind(),
-            ErrorKind::DisplayHelp
-        );
+        let help = try_parse(&["--help"]).unwrap_err();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        let text = help.to_string();
+        assert!(text.contains("Usage: oms "));
+        assert!(text.contains("oms resume --last"));
+        assert!(!text.contains("sakana "));
     }
 }

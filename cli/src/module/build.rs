@@ -325,7 +325,7 @@ fn build_one(module: &BuildModule, repo_root: &Path, check: bool) -> Result<()> 
     if check {
         let expected = fs::read(&module.output_path).with_context(|| {
             format!(
-                "artifact is missing: {}; run `sakana module build {}`",
+                "artifact is missing: {}; run `oms module build {}`",
                 module.output_path.display(),
                 module.manifest_path.display()
             )
@@ -334,7 +334,7 @@ fn build_one(module: &BuildModule, repo_root: &Path, check: bool) -> Result<()> 
             fs::read(&built).with_context(|| format!("read built artifact {}", built.display()))?;
         ensure!(
             expected == actual,
-            "artifact is stale: {}; run `sakana module build {}`",
+            "artifact is stale: {}; run `oms module build {}`",
             module.output_path.display(),
             module.manifest_path.display()
         );

@@ -24,7 +24,7 @@ pub fn init() {
         let _ = dispatch.apply();
     }
     log::info!(
-        "sakana {VERSION} on {} {}",
+        "oms {VERSION} on {} {}",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -60,7 +60,7 @@ fn keep_panics(path: PathBuf) {
         let saved = record_panic(&path, panic);
         default_hook(panic);
         if saved.is_ok() {
-            eprintln!("sakana: crash details saved to {}", path.display());
+            eprintln!("oms: crash details saved to {}", path.display());
         }
     }));
 }
@@ -74,7 +74,7 @@ fn record_panic(path: &Path, panic: &dyn Display) -> std::io::Result<()> {
         .open(path)?;
     writeln!(
         file,
-        "[{}][panic][ERROR] sakana {VERSION}: {panic}\n{}",
+        "[{}][panic][ERROR] oms {VERSION}: {panic}\n{}",
         now(),
         std::backtrace::Backtrace::force_capture()
     )
@@ -119,7 +119,7 @@ mod tests {
         let mut lines = log.lines();
         assert_eq!(lines.next(), Some("earlier line"));
         let panic = lines.next().unwrap();
-        assert!(panic.contains("[panic][ERROR] sakana "), "{panic}");
+        assert!(panic.contains("[panic][ERROR] oms "), "{panic}");
         assert!(panic.ends_with(": index out of bounds"), "{panic}");
         assert!(
             log.contains("a_panic_is_appended_with_its_backtrace"),

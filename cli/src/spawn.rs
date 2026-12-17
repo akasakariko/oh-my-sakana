@@ -111,7 +111,7 @@ pub fn resolve_engine(engine: Option<&str>, cwd: &Path) -> Result<EngineChoice> 
             let error = report.error.map_or_else(String::new, |e| format!("{e}"));
             anyhow::bail!(
                 "engine module {name} failed to load: {error} — validate with \
-                 `sakana module check {}`",
+                 `oms module check {}`",
                 manifest.display()
             )
         }
@@ -329,7 +329,7 @@ fn with_trust(
 fn prompt_trust(cwd: &Path, signature: &str) -> Result<()> {
     if !io::stdin().is_terminal() {
         anyhow::bail!(
-            "repository prompts in {} are not trusted; run `sakana` in that directory to review them",
+            "repository prompts in {} are not trusted; run `oms` in that directory to review them",
             cwd.display()
         );
     }
