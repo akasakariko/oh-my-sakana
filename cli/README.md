@@ -131,8 +131,10 @@ oms exec "generate release notes" --json -o RELEASE_NOTES.md
 
 With no provider configured, open `oms` and type `/login` to use ChatGPT in
 this session. OMS uses a saved ChatGPT login if available or opens your
-browser for approval. Press Esc to cancel. After sign-in, `/effort` lists
-the levels offered by the selected model.
+browser for approval. If you already have a draft, press Ctrl+L to sign in
+without clearing or submitting it. Press Esc to cancel. Use `/login renew`
+to request browser approval again instead of reusing a saved sign-in.
+After sign-in, `/effort` lists the levels offered by the selected model.
 
 To sign in from the shell, run `oms login chatgpt` and approve plan usage.
 For future runs, set `export SAKANA_PROVIDER=chatgpt` for the TUI, `exec` and

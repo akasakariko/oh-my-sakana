@@ -46,7 +46,7 @@ use modal::Modal;
 pub use transcript::Block;
 
 pub(super) const LOGIN_HINT: &str =
-    "· Use /login to sign in with ChatGPT, or restart with SAKANA_BASE_URL or SAKANA_API_KEY set.";
+    "· Use /login or Ctrl+L to sign in with ChatGPT, or restart with SAKANA_BASE_URL or SAKANA_API_KEY set.";
 
 /// An in-flight tool call: recorded on `ToolCallBegin`, committed to a `Tool`
 /// block on the matching `ToolCallEnd`.
@@ -78,7 +78,7 @@ pub enum Request {
     /// Suspend the TUI and open `$VISUAL` / `$EDITOR` on this draft.
     Edit(String),
     /// Authorize ChatGPT and rebind the current session.
-    Login,
+    Login { renew: bool },
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }
@@ -212,6 +212,7 @@ impl App {
             effort,
             web_search,
             pending_login,
+            ..
         } = client;
         let recent_sessions = session_picker::recent(&store, &cwd, &session_id);
         Self {
@@ -272,7 +273,7 @@ impl App {
             });
         let warning;
         (self.model, self.effort, self.model_named, warning) =
-            crate::configured_model(overrides, &models);
+            crate::configured_model(overrides, &models, true);
         self.known_models = Some(models);
         self.model_due = None;
         warning
@@ -373,6 +374,7 @@ impl App {
             effort: self.effort.clone(),
             web_search: self.web_search,
             pending_login: self.pending_login.clone(),
+            startup_warning: None,
         }
     }
 
@@ -615,6 +617,7 @@ pub(crate) mod test_support {
                 effort: None,
                 web_search: true,
                 pending_login: None,
+                startup_warning: None,
             },
             Arc::new(SessionStore::in_memory()),
         )

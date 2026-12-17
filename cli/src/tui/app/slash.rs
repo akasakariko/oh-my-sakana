@@ -263,12 +263,14 @@ fn help(app: &mut App, _args: &str) {
 }
 
 fn login(app: &mut App, args: &str) {
-    if !args.is_empty() && args != "chatgpt" {
-        app.note("Usage: /login [chatgpt]".into());
+    if !matches!(args, "" | "chatgpt" | "renew") {
+        app.note("Usage: /login [chatgpt|renew]".into());
     } else if !app.signed_out() && !sakanacode_core::providers::active().is_chatgpt() {
         app.note("· This session uses an API endpoint. Start OMS with SAKANA_PROVIDER=chatgpt to switch.".into());
     } else {
-        app.request = Some(Request::Login);
+        app.request = Some(Request::Login {
+            renew: args == "renew",
+        });
     }
 }
 

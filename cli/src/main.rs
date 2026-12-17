@@ -217,6 +217,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         effort: None,
         web_search,
         pending_login: Some(flags.clone()),
+        startup_warning: None,
     };
     let listed = if provider.is_chatgpt()
         && matches!(
@@ -234,8 +235,8 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         }
         model_catalog::model_ids()
     };
-    let (model, effort, model_named, warning) = configured_model(flags, &listed);
-    if let Some(warning) = warning {
+    let (model, effort, model_named, warning) = configured_model(flags, &listed, interactive);
+    if let Some(warning) = warning.as_ref().filter(|_| !interactive) {
         eprintln!("oms: {warning}");
     }
     Ok(spawn::ClientSettings {
@@ -244,6 +245,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         effort,
         web_search,
         pending_login: None,
+        startup_warning: warning.filter(|_| interactive),
     })
 }
 
@@ -258,20 +260,63 @@ fn needs_chatgpt_login(error: &anyhow::Error) -> bool {
 fn configured_model(
     flags: prefs::ModelPrefs,
     listed: &[String],
+    interactive: bool,
 ) -> (String, Option<String>, bool, Option<String>) {
-    let mut saved = prefs::load();
-    if providers::active().is_chatgpt() && !listed.is_empty() {
-        saved.model = saved.model.filter(|m| listed.contains(m));
-    }
-    resolve_model(
-        [flags.model, std::env::var("SAKANA_MODEL").ok(), saved.model],
+    let saved = prefs::load();
+    let mut sources = [flags.model, std::env::var("SAKANA_MODEL").ok(), saved.model];
+    let (sources, unavailable) = if providers::active().is_chatgpt() && !listed.is_empty() {
+        if interactive {
+            chatgpt_model_sources(sources, listed)
+        } else {
+            // Preserve an explicit headless choice; never silently route an
+            // unattended request to a different model.
+            sources[2] = sources[2].take().filter(|m| listed.contains(m));
+            (sources, None)
+        }
+    } else {
+        (sources, None)
+    };
+    let (model, effort, named, effort_warning) = resolve_model(
+        sources,
         [
             flags.reasoning_effort,
             std::env::var("SAKANA_REASONING_EFFORT").ok(),
             saved.reasoning_effort,
         ],
         listed,
-    )
+    );
+    let warning = if let Some(unavailable) = unavailable {
+        let mut warning = format!(
+            "{unavailable} is not available for this ChatGPT account. Using {model}; run /model to choose another"
+        );
+        if let Some(effort_warning) = effort_warning {
+            warning.push_str(&format!(". {effort_warning}"));
+        }
+        Some(warning)
+    } else {
+        effort_warning
+    };
+    (model, effort, named, warning)
+}
+
+/// Honor the precedence of available choices without sending an unavailable
+/// slug to an account-bound provider. Stale saved picks fall back silently.
+fn chatgpt_model_sources(
+    mut sources: [Option<String>; 3],
+    listed: &[String],
+) -> ([Option<String>; 3], Option<String>) {
+    let unavailable = sources[..2]
+        .iter()
+        .flatten()
+        .find(|model| !model.trim().is_empty())
+        .filter(|model| !listed.contains(model))
+        .cloned();
+    for source in &mut sources {
+        if source.as_ref().is_some_and(|model| !listed.contains(model)) {
+            *source = None;
+        }
+    }
+    (sources, unavailable)
 }
 
 /// The shared session index, opened only for a run that lists or records
@@ -394,7 +439,33 @@ fn resolve_model(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_model, unnamed_model, DEFAULT_MODEL};
+    use super::{chatgpt_model_sources, resolve_model, unnamed_model, DEFAULT_MODEL};
+
+    #[test]
+    fn chatgpt_falls_back_from_unlisted_configured_models() {
+        let available = vec!["first".to_owned(), "alternate".to_owned()];
+        let select = |sources| {
+            let (sources, unavailable) = chatgpt_model_sources(sources, &available);
+            let (model, _, named, _) = resolve_model(sources, [None, None, None], &available);
+            (model, named, unavailable)
+        };
+        assert_eq!(
+            select([some("retired"), some("alternate"), None]),
+            ("alternate".into(), true, some("retired"))
+        );
+        assert_eq!(
+            select([None, some("retired"), some("alternate")]),
+            ("alternate".into(), false, some("retired"))
+        );
+        assert_eq!(
+            select([None, None, some("retired")]),
+            ("first".into(), false, None)
+        );
+        assert_eq!(
+            select([some("alternate"), some("retired"), None]),
+            ("alternate".into(), true, None)
+        );
+    }
 
     #[test]
     fn rejected_chatgpt_sessions_can_sign_in_again_but_outages_do_not_prompt() {

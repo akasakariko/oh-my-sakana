@@ -216,8 +216,10 @@ impl Runtime {
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
             Request::Edit(seed) => self.edit(&seed)?,
-            Request::Login => {
-                let result = super::login::run(&mut self.guard, &mut self.term_rx).await;
+            Request::Login { renew } => {
+                // Leave the composer completely outside the login flow. In
+                // particular, signing in must not submit anything it holds.
+                let result = super::login::run(&mut self.guard, &mut self.term_rx, renew).await;
                 self.screen.reset();
                 match result {
                     Ok(models) => {
@@ -473,7 +475,7 @@ pub(super) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
     allow_network: bool,
-    settings: ClientSettings,
+    mut settings: ClientSettings,
     engine: Option<String>,
     resume: super::Resume,
     store: Arc<SessionStore>,
@@ -566,6 +568,7 @@ pub(super) async fn run(
     let guard = TerminalGuard::new()?;
     let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
 
+    let startup_warning = settings.startup_warning.take();
     let mut app = App::new(
         convo.submitter(),
         cwd.clone(),
@@ -579,6 +582,9 @@ pub(super) async fn run(
     // committed first would be wiped.
     if matches!(resume, super::Resume::Session(_)) {
         app.show_resumed_session(session_id);
+    }
+    if let Some(warning) = startup_warning {
+        app.note(format!("· {warning}"));
     }
     // Once, under the banner, and for workspace-write whatever the mode:
     // Shift+Tab reaches it from any other, and the notice is not said again.

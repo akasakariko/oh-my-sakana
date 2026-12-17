@@ -198,6 +198,10 @@ impl App {
             // suspend-and-edit flow as `/edit`, seeded with what is in the
             // composer.
             KeyCode::Char('g') if ctrl => self.request_edit(),
+            // Login runs outside the composer; never turn a draft into a command.
+            KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL && self.signed_out() => {
+                self.run_slash("login", "");
+            }
             // Not Ctrl+Alt: Windows reports AltGr, which types text, that way.
             KeyCode::Char('o') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_tool_view()
@@ -1216,7 +1220,7 @@ mod tests {
 
         app.composer.set("/login".into());
         app.submit();
-        assert_eq!(app.take_request(), Some(Request::Login));
+        assert_eq!(app.take_request(), Some(Request::Login { renew: false }));
         assert!(!app.should_quit);
 
         app.composer.set("/logout".into());
@@ -1225,6 +1229,41 @@ mod tests {
             matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("Unknown command"))
         );
         assert!(!app.should_quit && app.take_request().is_none());
+    }
+
+    #[tokio::test]
+    async fn login_shortcut_leaves_the_draft_and_its_undo_history_intact() {
+        let mut app = mk();
+        app.pending_login = Some(Default::default());
+        typ(&mut app, "draft");
+        let long_paste = "many lines\n".repeat(40);
+        app.on_term_event(CtEvent::Paste(long_paste.clone()));
+        app.composer.paste_image(vec![1, 2, 3]);
+        app.on_term_event(k(KeyCode::Home));
+
+        let displayed = app.composer.text.clone();
+        let cursor = app.composer.cursor;
+        let expanded = app.composer.expanded();
+        assert!(expanded.contains(&long_paste));
+
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(
+            app.take_request().is_none(),
+            "a prompt does not start sign-in"
+        );
+        app.on_term_event(ctrl('l'));
+        assert_eq!(app.take_request(), Some(Request::Login { renew: false }));
+        assert!(!app.op.is_active(), "login does not send a turn");
+        assert_eq!(app.composer.text, displayed);
+        assert_eq!(app.composer.cursor, cursor);
+        assert_eq!(app.composer.expanded(), expanded);
+        assert_eq!(app.composer.images().collect::<Vec<_>>(), [&[1, 2, 3][..]]);
+        assert!(
+            app.composer.undo(),
+            "the attachment insertion remains undoable"
+        );
+        assert!(app.composer.images().next().is_none());
+        assert_eq!(app.composer.expanded(), format!("draft{long_paste}"));
     }
 
     /// /exit quits; an unknown command hints instead of submitting.

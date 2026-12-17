@@ -177,7 +177,7 @@ impl App {
             let hint = if self.exit_armed {
                 "ctrl+c again to quit"
             } else if self.signed_out() {
-                "/login to sign in with ChatGPT"
+                "/login or ctrl+l to sign in with ChatGPT"
             } else {
                 [
                     "Ask Sakana Code  ·  enter send  ·  ctrl+c quit",

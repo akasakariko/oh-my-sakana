@@ -42,6 +42,8 @@ cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch mai
 ```
 
 With no provider configured, open `oms` and type `/login` to sign in with ChatGPT.
+If you have a draft, press Ctrl+L to sign in without clearing or submitting it.
+Use `/login renew` to open the browser even when a saved sign-in is available.
 For future runs and headless use, see the [sign-in instructions](../cli/README.md#auth--environment).
 For API key providers, the CLI reads the key from the environment. Set
 `SAKANA_API_KEY` for the default Sakana API. For a local Responses API server, use its base URL and
