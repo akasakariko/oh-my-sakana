@@ -79,6 +79,9 @@ fn control_key(key: KeyEvent) -> KeyEvent {
 
 impl App {
     pub fn on_term_event(&mut self, ev: CtEvent) {
+        if !matches!(ev, CtEvent::Mouse(_)) {
+            self.selection.cancel();
+        }
         match ev {
             // Only act on key PRESS: Kitty-protocol terminals also deliver
             // Release/Repeat, which would double-fire every keystroke.
@@ -91,8 +94,24 @@ impl App {
                 let up = match mouse.kind {
                     MouseEventKind::ScrollUp => true,
                     MouseEventKind::ScrollDown => false,
-                    _ => return,
+                    _ => {
+                        if self.modal.is_none() && self.tool_view.is_none() {
+                            if let Some(text) = self.selection.mouse(mouse) {
+                                self.selection.report(match clipboard::copy_text(&text) {
+                                    Ok(clipboard::Delivery::Local) => "Copied ",
+                                    Ok(clipboard::Delivery::Terminal) => {
+                                        "Sent to terminal clipboard (OSC 52) "
+                                    }
+                                    Err(_) => "Clipboard unavailable ",
+                                });
+                            }
+                        } else {
+                            self.selection.cancel();
+                        }
+                        return;
+                    }
                 };
+                self.selection.cancel();
                 if self.tool_view.is_some() {
                     let key = if up {
                         KeyCode::PageUp

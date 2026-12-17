@@ -83,7 +83,11 @@ pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> Strin
 /// The clip is a LAST-RESORT safety net, not the wrapping strategy:
 /// producers pre-wrap to the width (markdown, user prompts, notices, the
 /// streamed window), so a stray over-wide line cannot desync row accounting.
-pub(super) fn line_to_ansi(line: &Line<'static>, width: u16) -> String {
+pub(super) fn line_to_ansi(
+    line: &Line<'static>,
+    width: u16,
+    selected: Option<std::ops::Range<usize>>,
+) -> String {
     let area = Rect::new(0, 0, width.max(1), 1);
     let mut buf = Buffer::empty(area);
     let mut links = Vec::new();
@@ -99,6 +103,13 @@ pub(super) fn line_to_ansi(line: &Line<'static>, width: u16) -> String {
         })
         .collect();
     Paragraph::new(Line { spans, ..*line }).render(area, &mut buf);
+    if let Some(cols) = selected {
+        for x in cols {
+            if let Some(cell) = buf.cell_mut((x as u16, 0)) {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+        }
+    }
     row_to_ansi(&buf, 0, &links)
 }
 
@@ -191,7 +202,7 @@ mod tests {
                 .fg(Color::Rgb(1, 2, 3))
                 .add_modifier(Modifier::BOLD),
         )]);
-        let s = line_to_ansi(&line, 10);
+        let s = line_to_ansi(&line, 10, None);
         assert!(
             s.contains("\x1b[0;1;38;2;1;2;3m"),
             "bold + truecolor: {s:?}"
@@ -202,11 +213,11 @@ mod tests {
     /// Trailing unstyled blanks are dropped; a styled background survives.
     #[test]
     fn trailing_blanks_drop_but_backgrounds_survive() {
-        let plain = line_to_ansi(&Line::raw("ab"), 10);
+        let plain = line_to_ansi(&Line::raw("ab"), 10, None);
         assert!(!plain.contains("ab   "), "no trailing spaces: {plain:?}");
 
         let styled = Line::from(vec![Span::styled("x ", Style::default().bg(Color::Blue))]);
-        let s = line_to_ansi(&styled, 10);
+        let s = line_to_ansi(&styled, 10, None);
         assert!(s.contains("x "), "background-painted blank kept: {s:?}");
     }
 
@@ -218,7 +229,7 @@ mod tests {
             "[file](file:///tmp/file) [control](https://example.com/\u{1b}\\) [space](https://example.com/a b)",
             80,
         );
-        let raw = line_to_ansi(&lines[0], 80);
+        let raw = line_to_ansi(&lines[0], 80, None);
         assert!(!raw.contains("\x1b]8;;"), "{raw:?}");
         for label in ["file", "control", "space"] {
             assert!(raw.contains(label), "{raw:?}");

@@ -18,6 +18,7 @@ mod picker;
 mod plan;
 mod replay;
 mod scrollback;
+mod selection;
 mod slash;
 mod stream;
 mod tool;
@@ -86,6 +87,7 @@ pub struct App {
     // ── committed transcript ──
     transcript: transcript::Transcript,
     scrollback: scrollback::Scrollback,
+    selection: selection::Selection,
 
     // ── live (current operation) ──
     /// What the session is doing right now (see [`op::Operation`]).
@@ -227,6 +229,7 @@ impl App {
             cwd,
             transcript: transcript::Transcript::new(),
             scrollback: Default::default(),
+            selection: selection::Selection::new(selection::CopyOnSelect::load()),
             op: op::Operation::Idle(None),
             anim_frame: 0,
             swim: fish::Swim::default(),
@@ -324,6 +327,8 @@ impl App {
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
         self.scrollback = Default::default();
+        self.selection.cancel();
+        self.selection.rows.clear();
         self.last_reply = None;
     }
 

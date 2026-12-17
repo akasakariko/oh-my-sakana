@@ -13,6 +13,7 @@ mod notice;
 pub mod program_resume;
 mod progress;
 mod render;
+mod row;
 mod runtime;
 mod session_picker;
 mod status;

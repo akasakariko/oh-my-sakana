@@ -1,21 +1,15 @@
 //! `/copy` — copy the last assistant response to the system clipboard.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
-
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
-
+use super::super::clipboard::{copy_text, Delivery};
 use super::super::App;
 use crate::headless::without_pragmas;
-use crate::tui::terminal::emit;
 
 /// Copy the latest reply to the clipboard, as the model wrote it.
 pub(super) fn run(app: &mut App, _args: &str) {
-    run_with(app, copy_to_clipboard);
+    run_with(app, copy_text);
 }
 
-fn run_with(app: &mut App, copy: impl FnOnce(&str) -> Result<(), String>) {
+fn run_with(app: &mut App, copy: impl FnOnce(&str) -> Result<Delivery, String>) {
     let reply = app.last_reply.as_deref().map(without_pragmas);
     let reply = trim_blank(reply.as_deref().unwrap_or_default());
     if reply.is_empty() {
@@ -23,12 +17,9 @@ fn run_with(app: &mut App, copy: impl FnOnce(&str) -> Result<(), String>) {
         return;
     }
     match copy(reply) {
-        Ok(()) => app.transient_note = Some("✓ Copied last response to clipboard"),
-        // Stays in the transcript: the reason is worth reading back, and
-        // the terminal does not say whether it took the OSC 52.
-        Err(err) => app.note(format!(
-            "· Sent to the terminal as OSC 52; no clipboard tool worked: {err}"
-        )),
+        Ok(Delivery::Local) => app.transient_note = Some("✓ Copied last response to clipboard"),
+        Ok(Delivery::Terminal) => app.transient_note = Some("Sent to terminal clipboard (OSC 52)"),
+        Err(err) => app.note(format!("· Clipboard unavailable: {err}")),
     }
 }
 
@@ -38,55 +29,6 @@ fn trim_blank(text: &str) -> &str {
     let text = text.trim_end();
     let indent = text.len() - text.trim_start().len();
     &text[text[..indent].rfind('\n').map_or(0, |at| at + 1)..]
-}
-
-/// Hand `text` to the platform's clipboard program; `Err` when none took it.
-/// It also goes out as OSC 52, the one route to the clipboard of a terminal
-/// reached over SSH.
-fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    emit(&format!("\x1b]52;c;{}\x1b\\", BASE64.encode(text)));
-
-    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("pbcopy", &[])]
-    } else if cfg!(target_os = "windows") {
-        &[("clip", &[])]
-    } else {
-        &[
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ]
-    };
-
-    let mut failures = Vec::new();
-    for (program, args) in candidates {
-        match pipe_to_command(program, args, text) {
-            Ok(()) => return Ok(()),
-            Err(err) => failures.push(err),
-        }
-    }
-    Err(failures.join("; "))
-}
-
-fn pipe_to_command(program: &str, args: &[&str], text: &str) -> Result<(), String> {
-    // No pipe on stdout or stderr: xclip and wl-copy leave a process behind
-    // that holds the clipboard, and it would keep a pipe open for as long.
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
-    let written = match child.stdin.take() {
-        Some(mut stdin) => stdin.write_all(text.as_bytes()),
-        None => Ok(()),
-    };
-    let status = child.wait().map_err(|e| format!("{program}: {e}"))?;
-    if !status.success() {
-        return Err(format!("{program} exited with {status}"));
-    }
-    written.map_err(|e| format!("{program}: {e}"))
 }
 
 #[cfg(test)]
@@ -117,7 +59,7 @@ mod tests {
         let mut copied = None;
         run_with(app, |text| {
             copied = Some(text.to_owned());
-            Ok(())
+            Ok(Delivery::Local)
         });
         copied
     }
@@ -254,7 +196,7 @@ mod tests {
         run_with(&mut app, |_| Err("xsel exited with exit status: 1".into()));
         assert_eq!(
             last_note(&app),
-            "· Sent to the terminal as OSC 52; no clipboard tool worked: xsel exited with exit status: 1"
+            "· Clipboard unavailable: xsel exited with exit status: 1"
         );
     }
 }
