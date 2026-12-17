@@ -31,7 +31,14 @@ export PATH="$HOME/.local/bin:$PATH"
 oms --version
 ```
 
-[安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。重新运行第一条命令即可更新。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
+[安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
+
+```sh
+oms update --check  # 仅查看已安装版本和最新稳定版
+oms update          # 有新版本时才更新
+```
+
+更新时会先校验压缩包的 SHA-256，再原子替换你运行的那个 `oms`，自定义目录也适用。如果安装的是 v0.2.2 或更早版本，请在支持此功能的版本发布后重新运行一次安装脚本。
 
 上面的 `export` 只对当前终端生效。要让新终端也能找到 `oms`，请将安装目录加入 shell 启动文件中的 `PATH`。
 

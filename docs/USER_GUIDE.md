@@ -31,7 +31,11 @@ Oh My Sakana (OMS) is a terminal coding agent for macOS and Linux. Interactive `
 
 ### Installation & Authentication
 
-Install this fork on macOS or Linux (see [prerequisites](../README.md#install)):
+For [prebuilt OMS on macOS or Linux](../README.md#install), use
+`oms update --check` to compare versions and `oms update` to install a
+newer stable release. Updates are manual.
+
+To install or update from source:
 
 ```sh
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
@@ -287,8 +291,6 @@ All global flags can be used with interactive `oms`, `oms resume`, or headless `
 | `SAKANA_REASONING_EFFORT` | Default reasoning effort (`high`, `xhigh`) |
 | `SAKANA_HOME` | Base directory for config, sessions, and skills (default: `~/.sakana`) |
 | `SAKANA_THEME` | Force CLI theme palette (`dark` or `light`) |
-| `SAKANA_DISABLE_AUTOUPDATE` | Set to `1` to disable background CLI self-updates |
-| `SAKANA_NO_MODIFY_PATH` | Set to `1` to prevent `oms install` from editing shell RC files |
 
 #### Files & Directories (`$SAKANA_HOME`, default `~/.sakana`)
 

@@ -18,7 +18,8 @@ oms exec … --json          # emit machine-readable JSONL event stream
 oms exec … -o out.md       # write the final assistant message to a file
 oms login chatgpt          # authorize ChatGPT plan usage in a browser
 oms doctor                 # report effective config, auth, and sandbox state
-oms update                 # install the latest release (release builds)
+oms update --check         # compare versions without installing
+oms update                 # update a prebuilt binary from OMS GitHub Releases
 oms module list            # list middleware modules + load status
 oms module check <path>    # validate one module (middleware or engine)
 oms module new @me/guard --kind middleware --language go --hooks tool.before_execute
@@ -169,15 +170,25 @@ session expires. Set per-app limits or disconnect the app in
 
 ## Updates
 
-To install or update **Oh My Sakana**, use this fork's Git URL. See
-[Install](../README.md#install) for prerequisites and PATH notes.
+For a [prebuilt installation](../README.md#install), run `oms update --check`
+to compare versions without downloading the archive. Run `oms update` to
+install a newer stable release. OMS verifies the archive checksum and
+replaces only the running `oms` binary. Restart open sessions to switch.
+
+Stable releases use plain `vMAJOR.MINOR.PATCH` tags. For a fix, increment the
+patch number (for example, `v0.2.3` to `v0.2.4`). New tags with a suffix such
+as `-rc.1`, `-oms.1` or `+build.1` are published as previews. Download previews
+from their release assets, not the stable installer. The updater still recognizes
+the two historical stable tags `v0.2.1-oms.1` and `v0.2.1-oms.2`.
+
+For Cargo installations, rerun the original build command, for example:
 
 ```sh
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-Cargo builds don't update themselves. Rerun the installation command above
-to update `oms` from source.
+On source builds, both update commands print a rebuild hint without
+contacting GitHub or replacing the binary.
 
 ## Build
 

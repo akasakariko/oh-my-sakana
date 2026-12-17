@@ -185,8 +185,6 @@ pub struct App {
     /// The model the discovered list gave this session, until it is idle and
     /// moves to it.
     model_due: Option<String>,
-    /// The latest self-update report, shown at the status line's right end.
-    update: Option<crate::update::Status>,
     /// Where `/rename` writes and `/status` reads the session's name.
     store: Arc<SessionStore>,
 }
@@ -247,7 +245,6 @@ impl App {
             tool_view: None,
             known_models: None,
             model_due: None,
-            update: None,
             store,
         }
     }
@@ -287,11 +284,6 @@ impl App {
         let offered = model_catalog::reasoning_efforts(&model);
         let effort = self.effort.take().filter(|e| offered.contains(e));
         self.switch_model(model, effort.or_else(|| offered.first().cloned()));
-    }
-
-    /// Take the background updater's latest report.
-    pub fn set_update(&mut self, status: crate::update::Status) {
-        self.update = Some(status);
     }
 
     /// The live permission mode (read by `tui::run` on a restart).
@@ -477,17 +469,12 @@ impl App {
         }
     }
 
-    /// Resume and update hints to print after restoring the terminal.
+    /// Resume hints to print after restoring the terminal.
     pub fn exit_notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
         if let Some(id) = self.resumable_session() {
             let handle = resume_handle(&self.store, id);
             notes.push(format!("Resume this session with:\n  oms resume {handle}"));
-        }
-        if let Some(crate::update::Status::Installed(version)) = &self.update {
-            notes.push(format!(
-                "Sakana Code {version} is installed and runs from the next launch"
-            ));
         }
         notes
     }

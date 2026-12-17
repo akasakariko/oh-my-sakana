@@ -8,6 +8,16 @@ on:
       - .github/workflows/release.yml
       - cli/install.sh
       - cli/install_test.sh
+      - cli/package_release.sh
+      - cli/release_metadata.sh
+      - cli/release_metadata_test.sh
+      - cli/update_e2e.py
+      - cli/build.rs
+      - cli/Cargo.toml
+      - cli/Cargo.lock
+      - cli/src/cli.rs
+      - cli/src/main.rs
+      - cli/src/update.rs
       - .github/workflows/install_script.yml
   pull_request:
     paths: *paths
@@ -28,8 +38,27 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
-
       - name: Test the install script
         env:
           SHELLS: ${{ matrix.shells }}
         run: cli/install_test.sh $SHELLS
+      - name: Check release tag validation
+        run: sh cli/release_metadata_test.sh
+
+  upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exercise installer and release-marked update
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/existing-target"
+          mkdir -p "$CARGO_TARGET_DIR/release"
+          echo "existing build" > "$CARGO_TARGET_DIR/release/oms"
+          python3 cli/update_e2e.py
+          grep -Fxq "existing build" "$CARGO_TARGET_DIR/release/oms"

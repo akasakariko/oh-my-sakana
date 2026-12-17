@@ -157,7 +157,7 @@ pub fn success() -> Color {
 pub fn error() -> Color {
     palette().error
 }
-/// Warning accent — the read-only mode, a failed auto-update.
+/// Warning accent — the read-only mode.
 pub fn warn() -> Color {
     palette().warn
 }
@@ -181,7 +181,6 @@ pub mod glyph {
     /// A settled tool call; its color says how it ended (a failure also
     /// says so in words, so it reads without color).
     pub const CALL_DONE: &str = "●";
-    pub const OK: &str = "✓";
     /// Something is weaker than asked for, and still runs.
     pub const WARN: &str = "▲";
     pub const FAIL: &str = "✗";
@@ -289,7 +288,7 @@ mod tests {
 
     #[test]
     fn marks_differ() {
-        assert_ne!(glyph::OK, glyph::FAIL);
+        assert_ne!(glyph::CALL_DONE, glyph::FAIL);
         assert_ne!(glyph::REPLY, glyph::CALL);
         assert_ne!(glyph::CALL_DONE, glyph::CALL);
     }
