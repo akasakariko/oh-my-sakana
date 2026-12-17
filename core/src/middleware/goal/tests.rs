@@ -317,11 +317,12 @@ async fn failed_goal_turn_pauses_and_keeps_usage_from_earlier_model_calls() {
                 .iter()
                 .any(|e| matches!(e, EventMsg::Error { .. }))
             {
-                match event.msg {
-                    EventMsg::AgentMessage { text, .. } => status = text,
-                    EventMsg::TurnComplete => break (status, failed_turn_events),
-                    EventMsg::Error { message, .. } => panic!("goal status failed: {message}"),
-                    _ => {}
+                if let EventMsg::AgentMessage { text, .. } = event.msg {
+                    status = text;
+                } else if matches!(event.msg, EventMsg::TurnComplete) {
+                    break (status, failed_turn_events);
+                } else if let EventMsg::Error { message, .. } = event.msg {
+                    panic!("goal status failed: {message}");
                 }
             }
         }
