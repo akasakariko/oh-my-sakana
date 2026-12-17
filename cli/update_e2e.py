@@ -56,7 +56,9 @@ def main():
 
 def exercise(work, web, port, stem, asset, requests):
     url = f"http://127.0.0.1:{port}"
-    target = Path(os.environ.get("CARGO_TARGET_DIR", work / "target")).resolve()
+    # Share dependencies between the two builds, never the caller's output
+    # directory: the second oms points at a short-lived loopback server.
+    target = work / "target"
     debug = os.environ.get("OMS_UPDATE_E2E_DEBUG") == "1"
     profile = "debug" if debug else "release"
     flags = ["--config", 'profile.dev.package."*".opt-level=0'] if debug else ["--release"]

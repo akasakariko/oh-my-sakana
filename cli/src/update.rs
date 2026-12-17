@@ -151,14 +151,11 @@ fn latest_version(bytes: &[u8]) -> Result<Version> {
         .strip_prefix('v')
         .context("expected a v-prefixed release tag")?;
     let version = Version::parse(version).context("invalid OMS release tag")?;
-    // Defend against an incorrectly published preview without excluding
-    // the historical stable OMS distribution suffix.
-    let pre = version.pre.as_str();
+    // Only these two historical releases used a distribution suffix.
+    // Future stable tags must advance the plain major.minor.patch version.
     ensure!(
-        pre.is_empty()
-            || pre.strip_prefix("oms.").is_some_and(|number| {
-                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-            }),
+        (version.pre.is_empty() && version.build.is_empty())
+            || matches!(release.tag_name.as_str(), "v0.2.1-oms.1" | "v0.2.1-oms.2"),
         "release tag is not a stable OMS version: {version}"
     );
     Ok(version)
@@ -312,7 +309,7 @@ mod tests {
 
     #[test]
     fn only_stable_github_releases_with_valid_tags() {
-        for tag in ["v0.2.1-oms.2", "v1.10.0"] {
+        for tag in ["v0.2.1-oms.1", "v0.2.1-oms.2", "v1.10.0"] {
             assert_eq!(
                 latest_version(&metadata(tag)).unwrap().to_string(),
                 &tag[1..]
@@ -324,6 +321,9 @@ mod tests {
             "v1.2.3/other",
             "v2.0.0-rc.1",
             "v2.0.0-beta.1",
+            "v0.2.1-oms.3",
+            "v2.0.0-oms.1",
+            "v2.0.0+build.1",
             "v2.0.0-oms.preview",
             "v2.0.0-oms.2.1",
         ] {
@@ -447,7 +447,7 @@ mod tests {
         let archive = tarball(BIN, "1.10.0");
         simulate(
             &exe,
-            "1.9.0",
+            "0.2.1-oms.2",
             false,
             vec![
                 ("/latest".into(), metadata("v1.10.0")),

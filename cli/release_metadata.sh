@@ -14,16 +14,12 @@ case "$tag" in
   *[!0-9A-Za-z.+-]*) echo "Invalid release tag" >&2; exit 1 ;;
 esac
 
-# Keep the historical stable -oms.N distribution suffix, but treat all
-# other SemVer prerelease suffixes as non-stable.
-precedence="$(printf '%s' "$tag" | cut -d + -f 1)"
-prerelease=false
-case "$precedence" in
-  *-*)
-    if ! printf '%s\n' "$precedence" | LC_ALL=C grep -Exq 'v[0-9]+\.[0-9]+\.[0-9]+-oms\.(0|[1-9][0-9]*)'; then
-      prerelease=true
-    fi
-    ;;
+# Only plain vMAJOR.MINOR.PATCH tags can become the latest stable release.
+# A suffix either lowers SemVer precedence (-oms.N included) or leaves
+# it unchanged (+build), so neither can deliver a stable patch.
+case "$tag" in
+  *-* | *+*) prerelease=true ;;
+  *) prerelease=false ;;
 esac
 
 sha=$(git rev-parse --verify HEAD^{commit})

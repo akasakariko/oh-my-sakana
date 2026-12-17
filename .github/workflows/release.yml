@@ -98,8 +98,13 @@ jobs:
           info="$(sh cli/release_metadata.sh "$VERSION")"
           printf '%s\n' "$info" | grep -Fxq 'exists=true'
           set --
-          if [ "$PRERELEASE" = true ]; then set -- --prerelease; fi
+          if [ "$PRERELEASE" = true ]; then
+            set -- --prerelease
+            notes='Preview: download the archive for your platform and its .sha256 file from the assets below. Verify the checksum before extracting `oms`. The installer and `oms update` only install stable releases.'
+          else
+            notes="Install: \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh\`"
+          fi
           gh release create "$VERSION" dist/*.tar.gz dist/*.tar.gz.sha256 "$@" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Oh My Sakana $VERSION" \
-            --notes "Install: \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh\`"
+            --notes "$notes"

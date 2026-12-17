@@ -175,6 +175,12 @@ to compare versions without downloading the archive. Run `oms update` to
 install a newer stable release. OMS verifies the archive checksum and
 replaces only the running `oms` binary. Restart open sessions to switch.
 
+Stable releases use plain `vMAJOR.MINOR.PATCH` tags. For a fix, increment the
+patch number (for example, `v0.2.3` to `v0.2.4`). New tags with a suffix such
+as `-rc.1`, `-oms.1` or `+build.1` are published as previews. Download previews
+from their release assets, not the stable installer. The updater still recognizes
+the two historical stable tags `v0.2.1-oms.1` and `v0.2.1-oms.2`.
+
 For Cargo installations, rerun the original build command, for example:
 
 ```sh
