@@ -1,20 +1,15 @@
 //! `@std/shell` — `bash`, run under the session's OS sandbox.
 
-use std::path::Path;
-mod shell_env;
-
 use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::Context;
 use path_clean::PathClean;
-use tokio::process::Command;
 
 use super::process_output::read_capped;
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
 use crate::constants::tool::CAPTURE_MAX_BYTES;
-use crate::policy::Policy;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
@@ -67,8 +62,9 @@ define_tool!(
         let started = std::time::Instant::now();
         // kill_on_drop: if cancel wins the select, the run future drops the child
         // and the OS process is killed instead of leaking past the interrupt.
-        let mut child = sandboxed_bash(&policy, &workdir, &args.command)
-            .await?
+        let mut child = sandbox::command(&policy, &workdir, "bash")?
+            .arg("-c")
+            .arg(&args.command)
             .current_dir(&workdir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -123,24 +119,6 @@ define_tool!(
         })
     }
 );
-
-/// `bash -c command` in `workdir` under the session's OS sandbox.
-async fn sandboxed_bash(policy: &Policy, workdir: &Path, command: &str) -> anyhow::Result<Command> {
-    let mut cmd = sandbox::command(policy, workdir, "bash")?;
-
-    // TODO: This is a very hacky way to check whether the code is running as a
-    //       macOS app. We need a proper mechanism for passing runtime information
-    //       so we can remove this hack.
-    let is_tauri = std::env::var_os("__CFBundleIdentifier").as_deref()
-        == Some(std::ffi::OsStr::new("ai.sakana.sakanacode"));
-    if is_tauri {
-        if let Some(env) = shell_env::get().await {
-            env.apply(&mut cmd);
-        }
-    }
-    cmd.arg("-c").arg(command);
-    Ok(cmd)
-}
 
 #[cfg(test)]
 mod tests {

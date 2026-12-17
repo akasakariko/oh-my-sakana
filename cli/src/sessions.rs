@@ -1,8 +1,7 @@
 //! The workspace's past sessions, as the picker needs to see them.
 //!
-//! Rows come from the core's session store, shared with the GUI, so names and
-//! sessions are seen on both sides. Each transcript is still read once: the
-//! picker searches what was said, and only a read tells whether it parses.
+//! Rows come from the core's session store. Each transcript is still read
+//! once: the picker searches what was said, and only a read tells whether it parses.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};

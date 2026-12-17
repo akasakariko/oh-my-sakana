@@ -185,30 +185,16 @@ mod tests {
     }
 
     #[test]
-    fn the_default_prompt_limits_titles_only_in_the_gui() {
+    fn the_default_prompt_is_shared_across_clients() {
         let prompt = default_prompt();
-        for ui_kind in ["gui", "GUI"] {
-            let rendered = render_prompt(&prompt, ui_kind).unwrap();
-            assert!(
-                rendered.contains("24 characters (12 characters if you use CJK characters)"),
-                "{ui_kind:?}: {rendered}"
-            );
+        let rendered = render_prompt(&prompt, "cli").unwrap();
+        for ui_kind in ["gui", "unknown", ""] {
+            assert_eq!(render_prompt(&prompt, ui_kind).unwrap(), rendered);
         }
-        for ui_kind in ["cli", "CLI", "unknown", ""] {
-            let rendered = render_prompt(&prompt, ui_kind).unwrap();
-            assert!(!rendered.contains("characters"), "{ui_kind:?}: {rendered}");
-        }
-    }
-
-    #[test]
-    fn the_default_prompt_keeps_the_pragma_for_both_clients() {
-        let prompt = default_prompt();
-        for ui_kind in ["cli", "gui"] {
-            let rendered = render_prompt(&prompt, ui_kind).unwrap();
-            assert!(rendered
-                .contains(r#"<!--pragma[@std/session-title] {"title":"a better title"}-->"#));
-            assert!(rendered.contains("no title yet"));
-        }
+        assert!(
+            rendered.contains(r#"<!--pragma[@std/session-title] {"title":"a better title"}-->"#)
+        );
+        assert!(rendered.contains("no title yet"));
     }
 
     #[test]

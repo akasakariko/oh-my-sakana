@@ -1,13 +1,10 @@
-//! Session spawning — the ONE place the CLI builds a [`Conversation`], the
-//! same in-process seam the Tauri GUI drives (`src-tauri/src/sakanacode_runtime.rs`).
+//! Session spawning — the one place the CLI builds a [`Conversation`].
 //! The permission mode comes from `--permission-mode` / `--yolo` (or Shift+Tab
 //! cycling in the TUI); the default is `workspace-write`.
 //!
-//! The engine (agent main loop) is imported the same way the GUI does it:
-//! `builtin`, or a wasm engine module named by its manifest. Unlike the GUI,
-//! which warns and falls back to the built-in engine, the CLI fails closed —
-//! a broken module errors before any session spawns. Resolution compiles the
-//! module, so every later respawn runs the bytes that were checked.
+//! The engine is `builtin` or a Wasm module named by its manifest. The CLI
+//! fails closed: a broken module errors before any session spawns. Resolution
+//! compiles the module, so every later respawn runs the bytes that were checked.
 
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Read, Write};
@@ -27,7 +24,7 @@ use sakanacode_core::session::OpenSessionError;
 use crate::cli::PermissionMode;
 
 /// The default API needs a key. Custom endpoints may handle authentication
-/// themselves. Never forward a stored desktop credential to a gateway.
+/// themselves. Never forward a stored account credential to a gateway.
 pub fn model_api_key(base_url: &str) -> Result<String> {
     let key = providers::active().api_key_from_env().unwrap_or_default();
     anyhow::ensure!(
@@ -67,8 +64,7 @@ impl ClientSettings {
     }
 }
 
-/// The GUI's wasm engine id prefix (`wasm:<manifest path>`), accepted here so
-/// an id copied from the GUI works verbatim as `--engine`.
+/// Optional prefix for `--engine wasm:<manifest path>`.
 const WASM_ENGINE_ID_PREFIX: &str = "wasm:";
 
 /// A resolved engine selection: the builder every (re)spawn binds — already
@@ -83,7 +79,7 @@ pub struct EngineChoice {
 /// Resolve `--engine` into a spawnable engine, failing closed.
 ///
 /// `None` or `builtin` is the built-in Rust engine. Anything else is a wasm
-/// engine manifest path — an optional GUI-style `wasm:` prefix is stripped,
+/// engine manifest path — an optional `wasm:` prefix is stripped,
 /// relative paths resolve against `cwd` — validated and compiled here.
 pub fn resolve_engine(engine: Option<&str>, cwd: &Path) -> Result<EngineChoice> {
     let raw = engine.map(str::trim).unwrap_or("builtin");
@@ -398,7 +394,7 @@ mod tests {
     }
 
     /// A wasm engine manifest resolves to a builder that builds — plain, with
-    /// the GUI's `wasm:` id prefix, or relative to the workspace (`-C`).
+    /// the `wasm:` id prefix, or relative to the workspace (`-C`).
     #[test]
     fn engine_manifest_resolves_to_wasm_builder() {
         let fixture = engine_fixture();

@@ -13,8 +13,7 @@
 //!   show-third-party-licenses → page the license texts the release build
 //!                        embedded (absent from other builds).
 //!   show-license       → print the license texts to stdout.
-//!   --engine <engine>  → agent loop: `builtin` or a wasm engine manifest,
-//!                        imported exactly like the GUI's engine selector.
+//!   --engine <engine>  → agent loop: `builtin` or a Wasm engine manifest.
 
 mod cli;
 mod doctor;

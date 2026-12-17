@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest an improvement or a new capability for Sakana Code.
+description: Suggest an improvement or a new capability for OMS.
 labels: ["enhancement"]
 body:
   - type: markdown
@@ -7,16 +7,15 @@ body:
       value: |
         We consider feature requests on a best-effort basis, in line with our current priorities. We cannot promise to implement a request.
 
-        **Do not include secrets or private data.** Report security vulnerabilities through [SECURITY.md](https://github.com/SakanaAI/sakanacode/blob/main/SECURITY.md).
+        **Do not include secrets or private data.** Report security vulnerabilities through [SECURITY.md](https://github.com/akasakariko/oh-my-sakana/blob/main/SECURITY.md).
 
   - type: dropdown
     id: surface
     attributes:
       label: Surface
-      description: Which part of Sakana Code does this concern?
+      description: Which part of OMS does this concern?
       options:
         - CLI
-        - Desktop app
         - Core / plugins
         - Multiple surfaces
     validations:

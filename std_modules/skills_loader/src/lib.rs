@@ -69,10 +69,6 @@ const EMBEDDED_SKILLS: &[(&str, &str)] = &[
         include_str!("../embedded-skills/sakanacode.md"),
     ),
     (
-        "sakanacode_gui",
-        include_str!("../embedded-skills/sakanacode_gui.md"),
-    ),
-    (
         "middleware_development",
         include_str!("../embedded-skills/middleware_development.md"),
     ),
@@ -670,7 +666,7 @@ mod tests {
             is_subagent: false,
             reasoning_effort: None,
             session_title: String::new(),
-            ui_kind: "gui".to_owned(),
+            ui_kind: "cli".to_owned(),
         }
     }
 
@@ -741,27 +737,26 @@ mod tests {
     }
 
     #[test]
-    fn embedded_skills_are_discovered_and_filtered_by_ui_kind() {
-        let (cwd, home) = scratch_roots("embedded");
-        let cwd_str = cwd.to_str().unwrap();
-        let home_str = home.to_str().unwrap();
-
-        let ids = |ui_kind: &str| {
-            let mut runtime = test_context(cwd_str, home_str);
-            runtime.ui_kind = ui_kind.to_owned();
-            discover_skills(cwd_str, home_str, &runtime)
-                .iter()
-                .map(|skill| skill.id.clone())
-                .collect::<Vec<_>>()
-        };
-
+    fn discovers_the_shared_builtin_guides() {
+        let skills = discover_skills("", "", &test_context("", ""));
+        let ids: Vec<_> = skills.iter().map(|skill| skill.id.as_str()).collect();
         assert_eq!(
-            ids("gui"),
-            vec!["builtin:sakanacode", "builtin:sakanacode_gui"]
+            ids,
+            ["builtin:middleware_development", "builtin:sakanacode"]
         );
-        assert_eq!(ids("cli"), vec!["builtin:sakanacode"]);
+    }
 
-        let _ = std::fs::remove_dir_all(cwd.parent().unwrap());
+    #[test]
+    fn a_skill_can_restrict_its_supported_ui_kinds() {
+        let skill = Frontmatter::read_from_md(
+            "---\nname: terminal\ndescription: Terminal commands.\n_sakana_supported_ui_kinds: [cli]\n---\n",
+        )
+        .unwrap()
+        .unwrap();
+        let mut context = test_context("", "");
+        assert!(skill.check_context(&context));
+        context.ui_kind = "other".to_owned();
+        assert!(!skill.check_context(&context));
     }
 
     #[test]
@@ -787,7 +782,10 @@ mod tests {
 
         assert_eq!(action["exit_code"], 0);
         assert!(
-            action["result"].as_str().unwrap().contains("# Sakana Code"),
+            action["result"]
+                .as_str()
+                .unwrap()
+                .contains("# Oh My Sakana"),
             "the embedded body is returned: {action}"
         );
 

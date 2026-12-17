@@ -77,7 +77,7 @@ oms doctor
 
 `oms doctor` はローカルの設定を確認するだけで、モデルにリクエストを送りません。`$SAKANA_HOME/providers.json`（既定では `~/.sakana/providers.json`）を使う場合、CLI は先頭のプロバイダーを選び、その `env_keys` に従って環境変数を読み取ります。
 
-API キーを使う場合、CLI は環境変数からキーを取得します。デスクトップアプリに保存したキーは使用しません。既定の Sakana API を使う場合は `SAKANA_API_KEY` を設定してください。`oms exec` と `oms resume` にも同じ設定が適用されます。詳しくは[プロバイダーの設定](cli/README.md#auth--environment)をご覧ください。
+API キーを使う場合、CLI は環境変数からキーを取得します。既定の Sakana API を使う場合は `SAKANA_API_KEY` を設定してください。`oms exec` と `oms resume` にも同じ設定が適用されます。詳しくは[プロバイダーの設定](cli/README.md#auth--environment)をご覧ください。
 
 ## 使い方
 
@@ -94,7 +94,7 @@ oms exec "このプロジェクトを説明して"   # タスクを一度実行�
 
 ## ドキュメント
 
-- ユーザーガイド（[日本語](docs/USER_GUIDE_JA.md#2-対話型-clioms-tui)・[英語](docs/USER_GUIDE.md#2-interactive-cli-oms-tui)）では、初期設定、対話操作、スクリプトからの実行、権限、設定方法を解説しています。
+- ユーザーガイド（[日本語](docs/USER_GUIDE_JA.md#1-対話型-clioms-tui)・[英語](docs/USER_GUIDE.md#1-interactive-cli-oms-tui)）では、初期設定、対話操作、スクリプトからの実行、権限、設定方法を解説しています。
 - [CLI リファレンス](cli/README.md)には、コマンド、ショートカット、非対話モードのオプションをまとめています。
 - [コアライブラリ](core/README.md)では、Rust API、ビルドとテストの手順、TypeScript バインディングについて説明しています。
 
@@ -102,15 +102,15 @@ oms exec "このプロジェクトを説明して"   # タスクを一度実行�
 
 問題を報告する際は、再現手順、期待した結果、実際の出力を記載してください。ログを共有する前に、認証情報や個人情報を削除してください。
 
+- [OMS のサポート](SUPPORT.md)
 - コントリビューションガイド（[日本語](CONTRIBUTING_JA.md)・[英語](CONTRIBUTING.md)）
 
 ## プロジェクトの由来
 
-OMS は、Sakana AI の [Sakana Code](https://github.com/SakanaAI/SakanaCode) から派生し、独立して開発・保守されているプロジェクトです。Sakana AI の[デスクトップアプリ](https://sakana.ai/code)、インストールスクリプト、crates.io のパッケージは OMS とは別に配布されています。
+OMS は、Sakana AI の [Sakana Code](https://github.com/SakanaAI/SakanaCode) から派生し、独立して開発・保守されているプロジェクトです。上流のインストールスクリプト、crates.io のパッケージは OMS とは別に配布されています。
 
 ### 派生元の関連資料
 
-- [Sakana Code のサポート](SUPPORT.md)
 - プライバシーポリシー（[日本語](PRIVACY_POLICY_JA.md)・[英語](PRIVACY_POLICY.md)）
 - セキュリティポリシー（[日本語](SECURITY_JA.md)・[英語](SECURITY.md)）
 

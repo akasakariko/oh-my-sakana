@@ -17,9 +17,8 @@ impl App {
     /// Rebuild the on-screen transcript and last reported context size of
     /// the session. Returns how many blocks the log made.
     ///
-    /// Shows everything that was said, the same history the desktop app shows:
-    /// compaction shrinks what the model keeps, not what the user can read back
-    /// (or open with Ctrl+O).
+    /// Compaction shrinks what the model keeps, not what the user can read
+    /// back or open with Ctrl+O.
     ///
     /// Best-effort like every transcript read: an unreadable log replays as
     /// nothing, and the session still opens.

@@ -4,7 +4,7 @@ use std::process::Command;
 fn a_saved_account_key_never_configures_the_cli() {
     let home = tempfile::tempdir().unwrap();
     let vault = home.path().join("credentials.json");
-    let saved = r#"{"version":1,"credentials":{"system/api_key":"desktop-only"}}"#;
+    let saved = r#"{"version":1,"credentials":{"system/api_key":"saved-only"}}"#;
     std::fs::write(&vault, saved).unwrap();
 
     let mut doctor = Command::new(env!("CARGO_BIN_EXE_oms"));

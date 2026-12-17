@@ -7,8 +7,7 @@ use sakanacode_core::model_catalog;
 
 use super::super::ui;
 
-/// Fallback models when discovery hasn't answered. Mirrors the GUI's fallback
-/// list (`src/lib/state.ts`).
+/// Fallback models when discovery hasn't answered.
 const FALLBACK_MODELS: &[&str] = &["fugu", "fugu-ultra"];
 
 /// Which list the arrows currently drive.

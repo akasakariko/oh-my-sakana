@@ -99,42 +99,6 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    # Only tauri/src-tauri links against the GTK/WebKit stack; the other matrix
-    # dirs have no such dependency, so skip all of this for them.
-    - name: Compute apt cache epoch
-      if: matrix.dir == 'tauri/src-tauri'
-      id: apt-epoch
-      run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
-
-    # The .deb archives are cached because the ~56 MB of packages are all hard
-    # dependencies and the mirror throughput for them is not dependable. The
-    # date in the key lets the cache pick up Ubuntu package updates; the
-    # restore-key means a new day still starts from the previous one.
-    - name: Cache apt archives
-      if: matrix.dir == 'tauri/src-tauri'
-      uses: actions/cache@v6
-      with:
-        path: ${{ runner.temp }}/apt-archives
-        key: apt-tauri-${{ runner.os }}-${{ hashFiles('.github/apt-packages-tauri.txt') }}-${{ steps.apt-epoch.outputs.day }}
-        restore-keys: apt-tauri-${{ runner.os }}-${{ hashFiles('.github/apt-packages-tauri.txt') }}-
-
-    - name: Install Tauri system deps
-      if: matrix.dir == 'tauri/src-tauri'
-      env:
-        DEBIAN_FRONTEND: noninteractive
-        APT_ARCHIVES: ${{ runner.temp }}/apt-archives
-      run: |
-        mkdir -p "$APT_ARCHIVES/partial"
-        sudo apt-get update -o Acquire::Languages=none
-        # Word splitting on the package list is intentional.
-        sudo -E timeout 600 apt-get install -y --no-install-recommends \
-          -o Dir::Cache::archives="$APT_ARCHIVES" \
-          $(grep -vE '^[[:space:]]*(#|$)' .github/apt-packages-tauri.txt)
-        # Drop superseded .deb files so the cache does not grow without bound.
-        sudo apt-get autoclean -y -o Dir::Cache::archives="$APT_ARCHIVES"
-        # apt writes the .deb files back as root; the cache save step runs as
-        # the runner user and needs to read them.
-        sudo chown -R "$(id -u):$(id -g)" "$APT_ARCHIVES"
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
       with:
@@ -172,12 +136,12 @@ jobs:
         rm -f core/bindings/*.ts
         cargo test --manifest-path core/Cargo.toml export_bindings
         if ! git diff --exit-code --stat -- core/bindings; then
-          echo "::error::core/bindings is stale. Run 'pnpm --dir tauri gen:bindings' and commit the result."
+          echo "::error::core/bindings is stale. Run 'cargo test --manifest-path core/Cargo.toml export_bindings' and commit the result."
           exit 1
         fi
         if [ -n "$(git status --porcelain --untracked-files=all -- core/bindings)" ]; then
           git status --porcelain --untracked-files=all -- core/bindings
-          echo "::error::core/bindings has untracked files. Run 'pnpm --dir tauri gen:bindings' and commit the result."
+          echo "::error::core/bindings has untracked files. Run 'cargo test --manifest-path core/Cargo.toml export_bindings' and commit the result."
           exit 1
         fi
 
@@ -209,42 +173,6 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    # Only tauri/src-tauri links against the GTK/WebKit stack; the other matrix
-    # dirs have no such dependency, so skip all of this for them.
-    - name: Compute apt cache epoch
-      if: matrix.dir == 'tauri/src-tauri'
-      id: apt-epoch
-      run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
-
-    # The .deb archives are cached because the ~56 MB of packages are all hard
-    # dependencies and the mirror throughput for them is not dependable. The
-    # date in the key lets the cache pick up Ubuntu package updates; the
-    # restore-key means a new day still starts from the previous one.
-    - name: Cache apt archives
-      if: matrix.dir == 'tauri/src-tauri'
-      uses: actions/cache@v6
-      with:
-        path: ${{ runner.temp }}/apt-archives
-        key: apt-tauri-${{ runner.os }}-${{ hashFiles('.github/apt-packages-tauri.txt') }}-${{ steps.apt-epoch.outputs.day }}
-        restore-keys: apt-tauri-${{ runner.os }}-${{ hashFiles('.github/apt-packages-tauri.txt') }}-
-
-    - name: Install Tauri system deps
-      if: matrix.dir == 'tauri/src-tauri'
-      env:
-        DEBIAN_FRONTEND: noninteractive
-        APT_ARCHIVES: ${{ runner.temp }}/apt-archives
-      run: |
-        mkdir -p "$APT_ARCHIVES/partial"
-        sudo apt-get update -o Acquire::Languages=none
-        # Word splitting on the package list is intentional.
-        sudo -E timeout 600 apt-get install -y --no-install-recommends \
-          -o Dir::Cache::archives="$APT_ARCHIVES" \
-          $(grep -vE '^[[:space:]]*(#|$)' .github/apt-packages-tauri.txt)
-        # Drop superseded .deb files so the cache does not grow without bound.
-        sudo apt-get autoclean -y -o Dir::Cache::archives="$APT_ARCHIVES"
-        # apt writes the .deb files back as root; the cache save step runs as
-        # the runner user and needs to read them.
-        sudo chown -R "$(id -u):$(id -g)" "$APT_ARCHIVES"
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
       with:

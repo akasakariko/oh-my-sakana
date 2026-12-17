@@ -16,7 +16,6 @@ pub mod llm_api {
     /// Default model ID for the CLI client.
     ///
     /// Used when `SAKANA_MODEL` is not set.
-    /// the GUI defaults to the first entry of the model list as a default.
     pub const DEFAULT_MODEL: &str = "fugu-max";
 
     /// Fallback model list when no cached or live list is available.
@@ -266,60 +265,6 @@ pub mod envkey {
     /// The override may lower the model's limit but cannot raise it; zero and
     /// invalid values are ignored.
     pub const AUTO_COMPACT_TOKEN_LIMIT: &str = "SAKANA_AUTO_COMPACT_TOKEN_LIMIT";
-}
-
-/// Login-shell variables copied to `bash` tool commands.
-pub(crate) mod shell_env {
-    /// Import these toolchain variables, but not arbitrary profile exports.
-    ///
-    /// This setting is used only when a GUI app is launched via a launcher,
-    /// i.e. without inheriting the variables from the login shell.
-    /// Variables that directly preload code, such as `LD_PRELOAD` and
-    /// `DYLD_INSERT_LIBRARIES`, are intentionally excluded.
-    pub const IMPORT_VARS: &[&str] = &[
-        // Executable and dynamic-library lookup.
-        "PATH",
-        "LD_LIBRARY_PATH",
-        "LD_RUN_PATH",
-        "DYLD_LIBRARY_PATH",
-        "DYLD_FALLBACK_LIBRARY_PATH",
-        "DYLD_FRAMEWORK_PATH",
-        "DYLD_FALLBACK_FRAMEWORK_PATH",
-        // Native compilers and build tools.
-        "CC",
-        "CXX",
-        "LIBRARY_PATH",
-        "CPATH",
-        "C_INCLUDE_PATH",
-        "CPLUS_INCLUDE_PATH",
-        "OBJC_INCLUDE_PATH",
-        "PKG_CONFIG_PATH",
-        "PKG_CONFIG_LIBDIR",
-        "PKG_CONFIG_SYSROOT_DIR",
-        "CMAKE_PREFIX_PATH",
-        "SDKROOT",
-        "DEVELOPER_DIR",
-        // Common language toolchains and version managers.
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "GOPATH",
-        "GOBIN",
-        "GOROOT",
-        "JAVA_HOME",
-        "JDK_HOME",
-        "ANDROID_HOME",
-        "ANDROID_SDK_ROOT",
-        "PYENV_ROOT",
-        "PYENV_VERSION",
-        "NVM_DIR",
-        "NVM_BIN",
-        "VOLTA_HOME",
-        "PNPM_HOME",
-        "BUN_INSTALL",
-        "VIRTUAL_ENV",
-        "CONDA_PREFIX",
-        "CONDA_DEFAULT_ENV",
-    ];
 }
 
 /// Limits applied by the host to middleware modules.

@@ -1,24 +1,21 @@
 # Project layout
 
-- `core/` — Frontend-agnostic agent library used by the CLI and the
-  closed-source Sakana Code app.
+- `core/` — Frontend-agnostic agent library used by the `oms` CLI.
 - `cli/` — `oms` TUI/headless frontend over `core`; no agent logic.
 - `sdk/` — Rust and Go plugin SDKs. `sdk/rust` compiles for Wasm targets only;
   do not add implementations for other targets.
 - `protocol/` — v0 JSON Schema contracts for plugins/relay; WIT is in
   `core/wit/`.
-- `std_modules/` — Built-in plugins shipped with Sakana Code; follows Sakana
-  AI's roadmap.
+- `std_modules/` — Built-in plugins shipped with OMS.
 - `test_modules/` — Test-only fixtures; a module that is both belongs in
   `std_modules/`.
 - `docs/` — Documents.
 
 # Background
 
-This is Sakana AI's OSS Sakana Code project. `core` is used to build the
-closed-source GUI product, so keep it frontend-agnostic and preserve public 
-APIs and wire formats. Don't depend on closed-source-only code; everything 
-needed to build/test `core` and `cli` must be here.
+Oh My Sakana (OMS) is an independent fork of Sakana Code. Keep `core`
+frontend-agnostic and preserve its public APIs and wire formats. Everything
+needed to build and test `core` and `cli` must be available in this repository.
 
 # Build and test
 

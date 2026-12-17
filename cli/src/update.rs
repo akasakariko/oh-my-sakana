@@ -11,8 +11,8 @@
 //!
 //! The CLI release publishes, under the bucket's `cli/` root, a `feeds/<channel>`
 //! file (the latest version, as plain text) and
-//! `v1/<platform>/<version>/oms.tar.gz`, signed with the GUI updater's
-//! key. Source builds never update themselves.
+//! a signed `v1/<platform>/<version>/oms.tar.gz` archive. Source builds
+//! never update themselves.
 
 use std::fs;
 use std::io::{self, Write};
@@ -46,19 +46,16 @@ const FISH_PATH_LINE: &str = "fish_add_path --global $HOME/.local/bin";
 
 /// The minisign keys a release may be signed with.
 ///
-/// The first is the GUI updater's (`plugins.updater.pubkey` in
-/// tauri.conf.json): CI signs both surfaces' releases with it. The second is
-/// the standby key, kept apart from the first so releases can move to it if
-/// the first leaks. A build-time override lets a debug build trust a
+/// The standby key is kept apart from the primary key so releases can
+/// switch to it if the primary leaks. A build-time override lets a debug build trust a
 /// throwaway key for local testing; it is baked in, never read at runtime,
 /// and ignored by `--release` builds, so a stray variable in CI cannot change
 /// what a published binary trusts.
 const PUBKEYS: &[&str] = match option_env!("SAKANA_UPDATE_PUBKEY") {
     Some(key) if cfg!(debug_assertions) => &[key],
-    _ => &[GUI_PUBKEY, STANDBY_PUBKEY],
+    _ => &[PRIMARY_PUBKEY, STANDBY_PUBKEY],
 };
-const GUI_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM0RDhEOTUyMzFDQjhFMUEKUldRYWpzc3hVdG5ZeE4wRXM5TXJiaXZ5dXl2TFJ5akJYM2RacUw3dm5ubFhjaXJPQnhrNXlYaWoK";
-/// Same key as `updater::STANDBY_PUBKEY` in tauri/src-tauri/src/constants.rs.
+const PRIMARY_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM0RDhEOTUyMzFDQjhFMUEKUldRYWpzc3hVdG5ZeE4wRXM5TXJiaXZ5dXl2TFJ5akJYM2RacUw3dm5ubFhjaXJPQnhrNXlYaWoK";
 const STANDBY_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY3MzdDOTkxQkNFRDRERDYKUldUV1RlMjhrY2szOS9ncTNiSjkrT2EyVnNCOU9kczluVktBVmNqN3B5OXZreG5NM1Y4eHlob1MK";
 const _: () = assert!(
     !RELEASE || !STANDBY_PUBKEY.is_empty(),
@@ -367,7 +364,7 @@ fn current_version(root: &Path) -> Option<Version> {
     Version::parse(target.file_name()?.to_str()?).ok()
 }
 
-/// The release key for this machine, spelled as in the GUI feed.
+/// The release key for this machine, spelled as in the update feed.
 fn platform() -> Result<String> {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
@@ -475,10 +472,8 @@ async fn install_from(
     Ok(())
 }
 
-/// Check `data` against a Tauri-style signature made with any of `pubkeys`.
-///
-/// Keys and signature are all base64 over minisign's text format — what
-/// `tauri signer sign` writes and the GUI updater checks.
+/// Check `data` against a signature made with any of `pubkeys`.
+/// Keys and signature are base64 over minisign's text format.
 fn verify(data: &[u8], signature: &str, pubkeys: &[&str]) -> Result<()> {
     let text = |b64: &str| -> Result<String> { Ok(String::from_utf8(BASE64.decode(b64.trim())?)?) };
     let signature = minisign_verify::Signature::decode(&text(signature)?)?;
@@ -656,8 +651,7 @@ mod tests {
         Version::parse(text).unwrap()
     }
 
-    /// A throwaway signing key; the public half base64-wrapped like
-    /// tauri.conf.json's.
+    /// A throwaway signing key with the public half encoded like the release keys.
     fn key() -> (minisign::SecretKey, String) {
         let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
         (
@@ -666,14 +660,14 @@ mod tests {
         )
     }
 
-    /// Sign the way `tauri signer sign` does: base64 over minisign's text.
+    /// Sign with the release format: base64 over minisign's text.
     fn sign(data: &[u8], sk: &minisign::SecretKey) -> String {
         let signature = minisign::sign(
             None,
             sk,
             data,
             Some("timestamp:0\tfile:oms.tar.gz"),
-            Some("signature from tauri secret key"),
+            Some("test signature"),
         )
         .unwrap();
         BASE64.encode(signature.to_string())

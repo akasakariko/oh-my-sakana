@@ -615,8 +615,7 @@ mod tests {
         );
     }
 
-    /// Each probe stage reports its own structured code — the shapes the CLI
-    /// and GUI checks key their presentation on.
+    /// Each probe stage reports its own structured code for frontends to display.
     #[test]
     fn check_reports_the_failing_stage() {
         let dir_guard = tempfile::tempdir().unwrap();

@@ -43,8 +43,7 @@ pub struct ModelMetadata {
 
 impl ModelMetadata {
     /// One `/models` item. Metadata stays untyped so a malformed value only
-    /// drops that field: failing the listing would also fail the GUI's API key
-    /// check.
+    /// drops that field instead of failing the entire listing.
     pub(crate) fn from_json_value(value: serde_json::Value) -> serde_json::Result<Self> {
         #[derive(Deserialize)]
         struct Item {

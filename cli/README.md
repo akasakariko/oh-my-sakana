@@ -3,7 +3,7 @@
 The terminal frontend for [sakanacode-core](../core/README.md). The core
 library runs in-process and owns the agent logic.
 
-See the **[CLI user guide](../docs/USER_GUIDE.md#2-interactive-cli-oms-tui)**
+See the **[CLI user guide](../docs/USER_GUIDE.md#1-interactive-cli-oms-tui)**
 for a walkthrough or [Support](../SUPPORT.md) for help and bug reports.
 
 ```bash
@@ -151,7 +151,7 @@ session expires. Set per-app limits or disconnect the app in
 - Set `SAKANA_API_KEY` in the environment when the provider requires a bearer
   token. It is required for the default Sakana API. With a custom endpoint
   and no key, the CLI omits the `Authorization` header. Gateway requests
-  never use saved desktop keys or ChatGPT tokens.
+  never use saved account keys or ChatGPT tokens.
 - A custom `$SAKANA_HOME/providers.json` selects its first provider and its
   own `env_keys`. `SAKANA_HOME` defaults to `~/.sakana`.
 - `SAKANA_MODEL` and `SAKANA_REASONING_EFFORT` override the defaults.
@@ -161,7 +161,7 @@ session expires. Set per-app limits or disconnect the app in
   off for one run with `--no-web-search`, or persistently with
   `[runtime.client] web_search = false` in `$SAKANA_HOME/config.toml`.
   `doctor` reports the effective setting.
-- Configuration reference: see [Configuration Reference (`config.toml`)](../docs/USER_GUIDE.md#4-configuration-reference-configtoml) for supported keys, types, precedence, and working examples.
+- Configuration reference: see [Configuration Reference (`config.toml`)](../docs/USER_GUIDE.md#3-configuration-reference-configtoml) for supported keys, types, precedence, and working examples.
 - `oms doctor` checks local settings without contacting the provider.
   It exits non-zero if neither a custom endpoint nor a key is configured,
   or if the selected engine fails to load.

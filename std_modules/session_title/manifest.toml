@@ -26,9 +26,8 @@ hooks = ["model.before_call", "turn.end"]
 middleware_actions = ["model.system.replace", "session.title.set"]
 
 # MiniJinja template appended to the end of the system prompt. `ui_kind` is the
-# client kind ("cli", "gui", or unknown), just like in base_system_prompt. Edit it from
-# the settings screen. An empty prompt turns title suggestions off. Keep the
-# pragma spelling intact, or the model will not know how to return a title.
+# client kind, just like in base_system_prompt. An empty prompt turns title
+# suggestions off. Keep the pragma spelling intact so the model can return a title.
 [parameters]
 prompt = """
 The user's app lists this conversation under a short title. The current title is the one in your most recent title comment; if there is none, the session has no title yet.
@@ -39,7 +38,7 @@ If the title does not describe what this conversation has become, end your reply
 
 If no earlier assistant reply contains a session-title comment, you MUST create the first title. Append exactly one title comment to your final answer. Creating the first title is required.
 
-The comment is invisible to the user, so never mention it or the title in your reply. Write the title in the user's own language{% if (ui_kind | lower) == "gui" %}24 characters (12 characters if you use CJK characters){% endif %}, naming the subject rather than describing the request. Once a title exists, leave it alone when it still fits — most later replies should carry no comment at all.
+The comment is invisible to the user, so never mention it or the title in your reply. Write the title in the user's own language, naming the subject rather than describing the request. Once a title exists, leave it alone when it still fits — most later replies should carry no comment at all.
 """
 
 [limits]

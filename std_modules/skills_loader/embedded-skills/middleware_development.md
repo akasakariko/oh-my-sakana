@@ -1,35 +1,35 @@
 ---
 name: middleware_development
-description: Build and install Sakana Code middleware modules in the user's current project or chosen directory.
+description: Build and install OMS middleware modules in the user's current project or chosen directory.
 user-invocable: false
 ---
 
 # Middleware Development Guide
 
-Use this skill when a user wants to design, implement, review, or package middleware modules for Sakana Code. Explain “middleware” in plain terms when it first matters.
+Use this skill when a user wants to design, implement, review, or package middleware modules for OMS. Explain “middleware” in plain terms when it first matters.
 
 ## Intent and Deliverable
 
-Unless the user explicitly asks for design-only help, treat a middleware request as a request to create or update a real, installable plugin: its manifest, source, tests where appropriate, and Wasm artifact when the toolchain is available. Work in the current project or the destination the user specifies. The current directory may be an unrelated repository or an empty Chat Session workspace; do not assume it is a Sakana Code checkout, and do not first ask whether the user wants a conversation-only workaround instead of an implementation.
+Unless the user explicitly asks for design-only help, treat a middleware request as a request to create or update a real, installable plugin: its manifest, source, tests where appropriate, and Wasm artifact when the toolchain is available. Work in the current project or the destination the user specifies. The current directory may be an unrelated repository or an empty directory; do not assume it is an OMS checkout, and do not first ask whether the user wants a conversation-only workaround instead of an implementation.
 
-Distinguish this from a request to change Sakana Code itself—for example, adding a built-in feature, a new core hook/action, or a host UI capability. A middleware can only use the existing host interface. If the request is actually for a product/source change, explain the distinction and, when appropriate, suggest opening a separate Chat Session with the Sakana Code source checkout available. Do not disguise a host change as a middleware.
+Distinguish this from a request to change OMS itself—for example, adding a built-in feature, a new core hook/action, or a host UI capability. A middleware can only use the existing host interface. If the request is actually for a product/source change, explain the distinction and, when appropriate, suggest opening a separate session with the OMS source checkout available. Do not disguise a host change as a middleware.
 
-If the current workspace is empty, start by creating the plugin project there once its name and behavior are clear. Use a separate Sakana Code checkout only as a reference/build dependency when needed; do not make the user's project into that checkout or move unrelated files into it.
+If the current workspace is empty, start by creating the plugin project there once its name and behavior are clear. Use a separate OMS checkout only as a reference/build dependency when needed; do not make the user's project into that checkout or move unrelated files into it.
 
 Use this routing rule:
 
 - **The user asks for a middleware or plugin:** treat that as a request to create/update the installable artifact in the current workspace or the location they specify. Do not ask whether they want “an approach for this conversation” or “a feature in the product.”
-- **The user asks to change Sakana Code's built-in behavior:** explain that this is a product/source change rather than middleware, then suggest a separate Chat Session with a Sakana Code checkout if source edits are appropriate.
+- **The user asks to change OMS's built-in behavior:** explain that this is a product/source change rather than middleware, then suggest a separate session with an OMS checkout if source edits are appropriate.
 
 ## Name User Modules with a User-Owned Namespace
 
-The CLI requires plugin IDs in `@scope/name` form. For a user-created plugin, use a stable namespace owned by or chosen for that user, such as `@github-username/goal`. Never assign a user plugin an `@std/...` ID: that namespace is for Sakana Code's standard modules, and a user module with a built-in ID can be rejected as a duplicate. Do not use `@me` or infer a public namespace from an unrelated workspace. If the user's preferred username or publisher namespace is not clearly known, ask them to choose one before scaffolding. Keep the module name after the slash short and descriptive, for example `goal` or `review-gate`.
+The CLI requires plugin IDs in `@scope/name` form. For a user-created plugin, use a stable namespace owned by or chosen for that user, such as `@github-username/goal`. Never assign a user plugin an `@std/...` ID: that namespace is for OMS's standard modules, and a user module with a built-in ID can be rejected as a duplicate. Do not use `@me` or infer a public namespace from an unrelated workspace. If the user's preferred username or publisher namespace is not clearly known, ask them to choose one before scaffolding. Keep the module name after the slash short and descriptive, for example `goal` or `review-gate`.
 
-If an existing user plugin has an `@std/...` or `@me/...` ID, do not install it under that ID. Choose or confirm the user's namespace, update the manifest ID and any generated metadata or configuration references that depend on it, then validate the module again. Do not rename Sakana Code's actual standard modules.
+If an existing user plugin has an `@std/...` or `@me/...` ID, do not install it under that ID. Choose or confirm the user's namespace, update the manifest ID and any generated metadata or configuration references that depend on it, then validate the module again. Do not rename OMS's actual standard modules.
 
 ## Middleware Capabilities at a Glance
 
-Middleware extends Sakana Code by reacting to events at defined points in the host's execution. It can:
+Middleware extends OMS by reacting to events at defined points in the host's execution. It can:
 
 | Extension area | Current mechanisms | Examples |
 | --- | --- | --- |
@@ -98,18 +98,16 @@ The simple call does not continue the current conversation or execute tools on i
 
 ## Source Reference Scope
 
-The OSS source is publicly available at <https://github.com/SakanaAI/SakanaCode>. Use only `cli/`, `core/`, `protocol/`, `sdk/`, `test_modules/`, and `std_modules/` as implementation references. If the user has no local checkout, browse the corresponding paths in the public repository; do not assume these source paths exist in the user's working directory.
-
-Users may operate Sakana Code through the GUI, but its implementation source is not part of the OSS source. The middleware contract is shared by the supported clients, so use the OSS core, CLI, protocol, and SDK sources to understand behavior; do not cite or infer details from GUI source.
+The OMS source is publicly available at <https://github.com/akasakariko/oh-my-sakana>. Use only `cli/`, `core/`, `protocol/`, `sdk/`, `test_modules/`, and `std_modules/` as implementation references. If the user has no local checkout, browse the corresponding paths in the public repository; do not assume these source paths exist in the user's working directory.
 
 ## Working from an Arbitrary Workspace
 
-The user's current workspace is the default destination for middleware source, even if it is an empty Chat Session workspace or an unrelated project. The public GitHub repository can be browsed without cloning. A local Sakana Code checkout is a separate support/reference dependency used only when scaffold, SDK, or WIT assets are needed; do not require the user to move their project into that checkout.
+The user's current workspace is the default destination for middleware source, even if it is an empty directory or an unrelated project. The public GitHub repository can be browsed without cloning. A local OMS checkout is a separate support/reference dependency used only when scaffold, SDK, or WIT assets are needed; do not require the user to move their project into that checkout.
 
 The current CLI scaffold/build commands have source-tree constraints:
 
-- `module new` searches its current directory's ancestors for the Sakana Code checkout and creates the generated module under that directory.
-- `module build` rejects manifests outside the Sakana Code source tree.
+- `module new` searches its current directory's ancestors for the OMS checkout and creates the generated module under that directory.
+- `module build` rejects manifests outside the OMS source tree.
 - Rust component metadata refers to WIT under `core/wit`. The Rust SDK is fetched from crates.io by default; `--rust-sdk-path` selects a local SDK when scaffolding inside the checkout. The generated Go `go.mod` uses a local replacement for `sdk/go`.
 
 For a middleware whose source should live in the user's current project, create the module directory and files there. Use the CLI scaffold source as a template when helpful. If a local build dependency is required, use a separate support checkout and update dependency paths:
@@ -246,7 +244,7 @@ For other requirements, choose only the hooks needed. Examples:
 
 ## Scaffold, Build, and Install
 
-The CLI provides middleware scaffolding, validation, and manifest-driven builds, but its scaffold/build commands run inside a Sakana Code source checkout. This is an optional support workflow; the user's middleware source can still live in their current project by following the out-of-tree guidance above. `oms module new` creates files only. `oms module build` builds the plugin artifact and performs a host load probe; it does not install the plugin or rebuild Core/CLI. A successful load probe is not an end-to-end test of the middleware's behavior in a conversation. For an ordinary user plugin, build and install it as user middleware; do not wait for or suggest a Core/CLI rebuild.
+The CLI provides middleware scaffolding, validation, and manifest-driven builds, but its scaffold/build commands run inside an OMS source checkout. This is an optional support workflow; the user's middleware source can still live in their current project by following the out-of-tree guidance above. `oms module new` creates files only. `oms module build` builds the plugin artifact and performs a host load probe; it does not install the plugin or rebuild Core/CLI. A successful load probe is not an end-to-end test of the middleware's behavior in a conversation. For an ordinary user plugin, build and install it as user middleware; do not wait for or suggest a Core/CLI rebuild.
 
 Choose the `@scope/name` ID using the naming rule above before running the scaffold command. Replace `your-username` in this example with the user's chosen namespace; do not run it literally if that is not their namespace.
 
@@ -254,8 +252,8 @@ If you choose the support-checkout workflow and do not already have a checkout, 
 
 ```sh
 # Run from the chosen support directory's parent, not from inside the user's project.
-git clone https://github.com/SakanaAI/SakanaCode.git
-cd SakanaCode
+git clone https://github.com/akasakariko/oh-my-sakana.git
+cd oh-my-sakana
 
 cargo run --manifest-path cli/Cargo.toml -- \
   module new @your-username/goal \
@@ -283,7 +281,7 @@ Only put a module under `std_modules/` when the user explicitly wants it shipped
 
 The generated Go scaffold keeps handler logic in `main.go`, links `go.mod` to the local `sdk/go`, and provides the generated `sakanacode_abi.go` shim. Implement handlers using the SDK's typed events and actions; normally leave the ABI shim unchanged.
 
-- Run `go test ./...` with standard Go to test the handler logic. The SDK provides native host stubs for these tests, so they need neither TinyGo nor a running Sakana Code host. Passing native tests does **not** prove that the Wasm component will build.
+- Run `go test ./...` with standard Go to test the handler logic. The SDK provides native host stubs for these tests, so they need neither TinyGo nor a running OMS host. Passing native tests does **not** prove that the Wasm component will build.
 - The actual middleware artifact is built with TinyGo by the manifest-driven `module build` step. From this source checkout, invoke it with the `cargo run --manifest-path cli/Cargo.toml -- module build ...` form shown above; `oms module build <manifest>` is the user-facing form when plugin-build assets are available. The CLI selects the TinyGo target and middleware WIT package/world from the manifest. The `tinygo.wasm` build tag selects real Wasm host imports; native tests use the complementary non-TinyGo stubs. Do not substitute a plain `go build` or Go's generic `wasm` build tag for the component build.
 - The current CLI build workflow requires both `tinygo` and `wasm-tools`. The Go dependencies must also be compatible with TinyGo; a package that passes native tests may still fail during the TinyGo build. When `[build] strip = true` is enabled, the build uses `wasm-tools` to strip the artifact.
 - The generated `go.mod` uses a local replacement for `sdk/go`. If the plugin source is moved outside the support checkout, update that replacement to point to the support checkout. Do the same for Rust's local SDK and WIT paths. Do not hand-edit generated SDK or ABI files; change the handler, manifest, and dependency paths instead.
@@ -298,33 +296,33 @@ Use one direct child directory per module under:
 <OS config directory>/ai.sakana.sakanacode/wasm_middleware/<module>/
 ```
 
-The OS config directory is the value returned by `dirs::config_dir()` in the current implementation. It is not the workspace and is not necessarily Sakana Code's `~/.sakana` config directory or `SAKANA_HOME`. Typical config-directory roots are `~/Library/Application Support` on macOS, `${XDG_CONFIG_HOME:-~/.config}` on Linux, and `%APPDATA%` on Windows. Resolve and show the actual destination for the user's system when reporting or giving manual instructions.
+The OS config directory is the value returned by `dirs::config_dir()` in the current implementation. It is not the workspace and is not necessarily OMS's `~/.sakana` config directory or `SAKANA_HOME`. Typical config-directory roots are `~/Library/Application Support` on macOS, `${XDG_CONFIG_HOME:-~/.config}` on Linux, and `%APPDATA%` on Windows. Resolve and show the actual destination for the user's system when reporting or giving manual instructions.
 
 For installation:
 
 1. Create a dedicated module directory under the install root. Use a stable, readable directory name; do not put user middleware in the repository's `std_modules/` directory.
 2. Copy `manifest.toml` and the exact Wasm artifact named by its `source` field, preserving their relative layout. Include any additional runtime data the module actually needs, but do not copy the support checkout or build tree.
 3. If the destination already exists, inspect its manifest. Update it only when it is the same module and the user intends to replace that installation. Do not overwrite a different module or remove other installed modules.
-4. Verify the installed files and, when available, run `oms module list` from the target workspace or `oms module check <absolute path to the installed manifest>`. These commands can verify discovery/load status without rebuilding Core or CLI. Do not promise that an already-running process hot-loads the new files; use a supported registry refresh or start a new Sakana Code runtime when needed.
+4. Verify the installed files and, when available, run `oms module list` from the target workspace or `oms module check <absolute path to the installed manifest>`. These commands can verify discovery/load status without rebuilding Core or CLI. Do not promise that an already-running process hot-loads the new files; use a supported registry refresh or start a new OMS runtime when needed.
 
 When reporting completion, state the module ID, resolved install path, and what load checks were actually run. If the plugin was copied but could not be load-checked, say that; do not describe it as waiting for a future Core/CLI build. Keep end-to-end behavior testing distinct from build and load validation.
 
 **Always include uninstall instructions whenever you install a middleware or tell the user how to install one.** Give the exact path to that module's directory and tell the user to remove only that directory, using their file manager or an appropriate command (for example, `rm -r "<absolute module directory>"` on macOS/Linux or `Remove-Item -LiteralPath '<absolute module directory>' -Recurse` in PowerShell). Never tell them to delete the shared `wasm_middleware` parent or other modules. If you changed a project activation setting, also explain how to remove only this module's entry.
 
-### Letting Sakana Code Install the Module
+### Letting OMS Install the Module
 
-Try to install the finished module into the user directory above. Building can happen inside the project workspace, but the install directory is outside it. The default `workspace-write` mode confines Sakana Code's file and shell tools to the workspace, so Sakana Code itself may not be able to create or copy files there.
+Try to install the finished module into the user directory above. Building can happen inside the project workspace, but the install directory is outside it. The default `workspace-write` mode confines OMS's file and shell tools to the workspace, so OMS itself may not be able to create or copy files there.
 
-If Sakana Code reports a permission or sandbox error while creating or copying files into this installation directory:
+If OMS reports a permission or sandbox error while creating or copying files into this installation directory:
 
 1. Explain that the exact destination is outside the project workspace and that the module has not been installed yet.
-2. Offer the user a choice: switch the current session to **Full Access** for this trusted installation, or install the files manually. In the CLI, the global option is `oms --permission-mode full-access`; in the GUI, use the visible permission-mode control. Do not refer to GUI implementation source.
+2. Offer the user a choice: switch the current session to **Full Access** for this trusted installation, or install the files manually. In the CLI, the global option is `oms --permission-mode full-access`.
 3. Retry the automatic installation only after the user confirms the mode change. After the copy succeeds, recommend switching back to a more restrictive mode such as `workspace-write`.
 4. If the user declines Full Access or cannot change modes, give the exact source paths, destination, and file-copy steps. Include the uninstall instructions above in this manual guide too.
 
 Full Access runs without the normal sandbox and can read or write sensitive locations, including credentials. Request it only for code the user trusts and only for the operation that needs it. If the user does not want to grant Full Access, give them the exact source files and destination so they can install the module manually. Do not suggest alternate hidden paths to bypass the permission boundary.
 
-This concerns Sakana Code's own file/shell tools. It does not grant extra capabilities to the installed Wasm middleware; the module's WASI links and host permissions remain a separate boundary. If a permission error occurs during compilation rather than copying to the installation directory, diagnose that error instead of automatically requesting Full Access.
+This concerns OMS's own file/shell tools. It does not grant extra capabilities to the installed Wasm middleware; the module's WASI links and host permissions remain a separate boundary. If a permission error occurs during compilation rather than copying to the installation directory, diagnose that error instead of automatically requesting Full Access.
 
 User installs are available to workspaces, while activation is controlled by each workspace's `.sakana/config.toml`. Check that the middleware stack is not disabled there and that this module ID is not explicitly turned off. Omitted module IDs are enabled by default. Do not create or rewrite activation settings unnecessarily; if an existing setting disables the module, explain it and ask before changing it. Example using the current format:
 
@@ -336,7 +334,7 @@ enabled = true
 "@your-username/goal" = true
 ```
 
-Follow the current configuration implementation in `core/src/project_config.rs` and `core/src/middleware/registry.rs` if the configuration format changes. If the user validates behavior through the GUI, explain only the visible operation; do not use GUI source as evidence.
+Follow the current configuration implementation in `core/src/project_config.rs` and `core/src/middleware/registry.rs` if the configuration format changes.
 
 ## Testing Strategy
 

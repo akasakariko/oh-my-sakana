@@ -57,7 +57,7 @@ pub struct Cli {
     pub no_web_search: bool,
 
     /// Engine that drives the agent loop: `builtin` (the default) or the path
-    /// to a wasm engine module's manifest TOML (a GUI-style `wasm:` prefix is
+    /// to a wasm engine module's manifest TOML (an optional `wasm:` prefix is
     /// accepted). A broken engine fails the run; it never falls back.
     #[arg(long, value_name = "ENGINE", global = true)]
     pub engine: Option<String>,

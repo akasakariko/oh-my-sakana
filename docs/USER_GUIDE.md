@@ -1,34 +1,25 @@
-# Sakana Code User Guide
+# Oh My Sakana User Guide
 
 [English](USER_GUIDE.md) | [日本語](USER_GUIDE_JA.md)
 
-Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`oms`)** for macOS and Linux. Both surfaces share the same Rust core (`sakanacode-core`), session store, skills, and WebAssembly plugin runtime.
+Oh My Sakana (OMS) is a terminal coding agent for macOS and Linux. Interactive `oms` sessions and headless `oms exec` runs use the same Rust core (`sakanacode-core`), skills, and WebAssembly plugins.
 
 ---
 
 ## Contents
 
-1. [Desktop App (GUI)](#1-desktop-app-gui)
-   - [Installation & Sign-In](#installation--sign-in)
-   - [Projects vs. Ad-Hoc Chats](#projects-vs-ad-hoc-chats)
-   - [Composer, Attachments & Prompt History](#composer-attachments--prompt-history)
-   - [Steering & Queuing Prompts](#steering--queuing-prompts)
-   - [Models, Reasoning Effort & Permission Modes](#models-reasoning-effort--permission-modes)
-   - [File Tree & Built-In Tools](#file-tree--built-in-tools)
-   - [Settings, Quota Usage & Updates](#settings-quota-usage--updates)
-   - [Desktop Keyboard Shortcuts](#desktop-keyboard-shortcuts)
-2. [Interactive CLI (`oms` TUI)](#2-interactive-cli-oms-tui)
+1. [Interactive CLI (`oms` TUI)](#1-interactive-cli-oms-tui)
    - [Installation & Authentication](#installation--authentication)
    - [Starting & Resuming Sessions](#starting--resuming-sessions)
    - [Slash Commands](#slash-commands)
    - [CLI Keyboard Shortcuts](#cli-keyboard-shortcuts)
    - [Permission Modes & Sandboxing](#permission-modes--sandboxing)
-3. [Headless & Scripting (`oms exec` / `-p`)](#3-headless--scripting-oms-exec---p)
+2. [Headless & Scripting (`oms exec` / `-p`)](#2-headless--scripting-oms-exec---p)
    - [One-Shot Execution & Stdin Piping](#one-shot-execution--stdin-piping)
    - [JSON Event Streams & Output Files](#json-event-streams--output-files)
    - [CLI Flags Reference](#cli-flags-reference)
    - [Environment Variables & Storage Paths](#environment-variables--storage-paths)
-4. [Configuration Reference (`config.toml`)](#4-configuration-reference-configtoml)
+3. [Configuration Reference (`config.toml`)](#3-configuration-reference-configtoml)
    - [Precedence Order](#precedence-order)
    - [Configuration Scopes & Paths](#configuration-scopes--paths)
    - [Supported Keys & Sections](#supported-keys--sections)
@@ -36,86 +27,7 @@ Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop A
 
 ---
 
-## 1. Desktop App (GUI)
-
-### Installation & Sign-In
-
-1. From the newest nightly on the [Releases](https://github.com/SakanaAI/sakanacode/releases) page, download `sakanacode-macos-universal.zip` (universal build for Apple Silicon and Intel), unzip it, and move **`Sakana Code.app`** to `/Applications`.
-2. Open **Sakana Code**.
-3. Sign in with your Sakana AI account:
-   - Open **Settings → Account** (`⌘,` / `Ctrl+,`) and click **Sign in** to authenticate in your browser, or
-   - Paste an API key directly into the **API Key** field on the Account page.
-   - On signed macOS builds, your credential is stored in the macOS Keychain (`sakanacode`) for the desktop app. The `oms` CLI uses its own provider settings.
-
-### Projects vs. Ad-Hoc Chats
-
-The left sidebar organizes conversations into two areas:
-
-- **Projects (`⌘O` / `Ctrl+O` or `+` next to Projects):** Bound to a local directory on disk (such as a Git repository). The agent operates with that directory as its working directory, loads project-specific instructions (`AGENTS.md`) and skills (`<project>/.sakana/skills/` and `<project>/.agents/skills/`), and displays the workspace file tree on the right.
-- **Chats (`⌘N` / `Ctrl+N`):** Standalone conversations that run in an isolated scratch workspace without requiring you to pick a project folder first.
-
-From any session row's context menu (`⋯`), you can **Rename** or **Delete** the session. In the conversation transcript, you can also **Branch** from an earlier message to explore an alternative approach without losing the original thread.
-
-### Composer, Attachments & Prompt History
-
-- **Sending & Newlines:** By default, `Enter` sends the message and `Shift+Enter` inserts a newline. You can swap this behavior under **Settings → General → Enter key behavior**.
-- **File & Image Attachments:** Click the attachment button (`+`) in the composer, drag and drop files onto the window, or paste images directly from your clipboard (`⌘V` / `Ctrl+V`).
-- **Prompt History:** Press `↑` / `↓` (at the top/bottom edge of the draft) or `Ctrl+P` / `Ctrl+N` in the composer to cycle through previously submitted prompts.
-
-### Steering & Queuing Prompts
-
-You can type and submit follow-up messages while the agent is still running a turn:
-
-- **Steer (interrupt & redirect):** Injects your new instruction at the next boundary so the agent adjusts course immediately.
-- **Queue (run after current turn):** Holds your message in the queue and starts it automatically as soon as the current turn completes.
-
-### Models, Reasoning Effort & Permission Modes
-
-The bottom composer toolbar provides per-session controls:
-
-- **Model & Reasoning Effort:** Pick the active model (such as `Fugu Max`) and adjust its reasoning effort (`High`, `Extra High`).
-- **Permission Mode:** Controls what the agent's file and shell tools are allowed to do:
-  - **Read Only:** Can inspect files inside the workspace; cannot modify files. Shell commands can still reach the network.
-  - **Workspace Write (Default):** Can read and edit files inside the active project directory (excluding `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana`) and run sandboxed shell commands, which can reach the network.
-  - **Full Access:** Unrestricted file, shell, and network access across the machine.
-
-### File Tree & Built-In Tools
-
-- **File Tree Panel:** When working inside a Project, toggle the right-hand file tree panel from the top bar to browse workspace files and open them in tabs beside the chat. Clicking a relative file path in an assistant reply opens that file directly in the side panel.
-
-### Settings, Quota Usage & Updates
-
-Open **Settings** with `⌘,` (`Ctrl+,` on Windows / Linux; press `Esc` or click the back button in the top bar to return to your chat):
-
-- **General (`一般`):** Theme (`System`, `Light`, `Dark`), UI Language (`English`, `日本語`), Default Engine, Enter key behavior, and **Prevent sleep while running**.
-- **Tools (`ツール`):** Configure built-in tools and external integrations.
-- **Packages (`パッケージ`):** Inspect the built-in and user-provided Wasm middleware and UI plugins, and enable or disable UI plugins.
-- **Update (`更新`):** Check for updates, view release notes, restart to apply a downloaded update, and view bundled open-source licenses.
-- **Account (`アカウント`):** Manage sign-in, API keys, and view your current **plan usage / quota** and reset timers.
-- **Contact us (`お問い合わせ`):** Send bug reports or feedback with optional diagnostic metadata and recent application logs attached.
-
-### Desktop Keyboard Shortcuts
-
-| Shortcut (macOS) | Shortcut (Windows / Linux) | Context | Action |
-| --- | --- | --- | --- |
-| `⌘N` | `Ctrl+N` | Global | Start a new chat |
-| `⌘O` | `Ctrl+O` | Global | Open / add a project folder |
-| `⌘⌥P` | `Ctrl+Alt+P` | Global | Pin or unpin the active chat |
-| `⌘K` | `Ctrl+K` | Global | Search across sessions |
-| `⌘,` | `Ctrl+,` | Global | Open Settings |
-| `⌃⌘S` | `Ctrl+S` | Global | Toggle left sidebar |
-| `⌘[` / `⌘]` | `Ctrl+[` / `Ctrl+]` | Global | Navigate back / forward in session history |
-| `⇧⌘[` / `⇧⌘]` | `Ctrl+Shift+[` / `Ctrl+Shift+]` | Global | Select previous / next session in sidebar |
-| `Esc` | `Esc` | Dialog / Settings | Close open dialog or Settings screen |
-| `Esc` or `Ctrl+[` | `Esc` | Composer | Move focus from composer to transcript pane |
-| `↑` / `↓` or `Ctrl+P` / `Ctrl+N` | `↑` / `↓` or `Ctrl+P` / `Ctrl+N` | Composer | Recall previous / next prompt from history |
-| `j` / `k` | `j` / `k` | Transcript pane | Scroll down / up |
-| `p` / `n` | `p` / `n` | Transcript pane | Jump to previous / next user message |
-| `G` | `G` | Transcript pane | Jump to the bottom of the conversation |
-
----
-
-## 2. Interactive CLI (`oms` TUI)
+## 1. Interactive CLI (`oms` TUI)
 
 ### Installation & Authentication
 
@@ -125,9 +37,9 @@ Install this fork on macOS or Linux (see [prerequisites](../README.md#install)):
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-The CLI takes its model key from the provider environment and ignores saved
-desktop credentials. For the default Sakana API, set `SAKANA_API_KEY` in your
-shell or launcher. For a local Responses API server, use its base URL and
+For ChatGPT, follow the [sign-in instructions](../cli/README.md#auth--environment).
+For API key providers, the CLI reads the key from the environment. Set
+`SAKANA_API_KEY` for the default Sakana API. For a local Responses API server, use its base URL and
 model ID. Supply a key only if that server requires one.
 
 ```sh
@@ -150,7 +62,7 @@ oms resume "auth refactor" # Reopen a session by its /rename title or short sess
 oms resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
 ```
 
-Sessions created in a project directory are stored in the shared session store (`~/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
+Session transcripts are stored in `~/.sakana/sessions/` by default. Run `oms resume` in the same project to reopen a session.
 
 Interactive sessions use the terminal’s alternate screen. The prompt and status
 stay at the bottom. Scroll up to read earlier messages without being pulled
@@ -178,7 +90,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/resume` | Open the session picker to switch to a past session in this workspace |
 | `/fork` | Copy the current session into a new one and continue there; the original stays in `/resume` |
 | `/rename <name>` | Give the current session a memorable name for `/resume` (empty clears the name) |
-| `/exit` (alias: `/quit`) | Quit Sakana Code |
+| `/exit` (alias: `/quit`) | Quit OMS |
 
 ### Project instructions (OMS)
 
@@ -280,19 +192,19 @@ In the TUI, press `Shift+Tab` while idle to switch between `workspace-write` and
 
 On macOS, shell sandboxing uses `/usr/bin/sandbox-exec`. On Linux 6.2+, Landlock and seccomp are always enforced.
 
-Bubblewrap (`/usr/bin/bwrap`) is required to provide the workspace-write protections. Sakana Code does not bundle bubblewrap, so users must install it separately.
+Bubblewrap (`/usr/bin/bwrap`) is required to provide the workspace-write protections. OMS does not bundle bubblewrap, so users must install it separately.
 
-If bubblewrap is unavailable or cannot run, Sakana Code falls back to Landlock and seccomp with reduced sandbox protection. In this mode, sensitive workspace paths such as `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` may be modified by shell commands. A warning is displayed in the TUI at startup.
+If bubblewrap is unavailable or cannot run, OMS falls back to Landlock and seccomp with reduced sandbox protection. In this mode, sensitive workspace paths such as `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` may be modified by shell commands. A warning is displayed in the TUI at startup.
 
 Run `oms doctor` to check the active sandbox configuration.
 
 ---
 
-## 3. Headless & Scripting (`oms exec` / `-p`)
+## 2. Headless & Scripting (`oms exec` / `-p`)
 
 Use `oms exec` or the `-p` / `--prompt` shorthand to run one turn non-interactively in scripts, CI pipelines, or shell pipelines.
 
-Headless runs load repository instructions without a trust prompt. Only run them on code you trust. For untrusted code, use an isolated CI runner without access to sensitive credentials and with restricted network access. `--deny-network` limits shell commands, not Sakana Code’s own model connection.
+Headless runs load repository instructions without a trust prompt. Only run them on code you trust. For untrusted code, use an isolated CI runner without access to sensitive credentials and with restricted network access. `--deny-network` limits shell commands, not OMS’s own model connection.
 
 ### One-Shot Execution & Stdin Piping
 
@@ -357,23 +269,22 @@ All global flags can be used with interactive `oms`, `oms resume`, or headless `
 | Path | Purpose |
 | --- | --- |
 | `~/.sakana/config.toml` | User configuration (default model, `[runtime.client] web_search`, registered Wasm tool manifests) |
-| `~/.sakana/credentials.json` | File store for desktop or plugin credentials (`0600`). The CLI ignores stored model keys. |
+| `~/.sakana/credentials.json` | ChatGPT and plugin credentials on builds without the OS keychain (`0600` on Unix). |
 | `~/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
 | `~/.sakana/skills/<name>/SKILL.md` | User-level skills loaded across all workspaces |
 | `~/.agents/skills/<name>/SKILL.md` | User-level skills shared with other agents |
 | `<project>/.sakana/skills/<name>/SKILL.md` | Project-level skills (override user skills of the same name) |
 | `<project>/.agents/skills/<name>/SKILL.md` | Project-level skills shared through the repository |
 | `<project>/AGENTS.md` | Project instructions automatically loaded into the agent's context |
-| `~/.sakana/custom.css` | Optional custom CSS overrides for the Desktop GUI |
 | `~/.sakana/application-log.txt` | Application and runtime diagnostic logs |
 
 For skills with the same name, project skills take priority over user skills; within each scope, `.agents/skills` takes priority over `.sakana/skills`.
 
 ---
 
-## 4. Configuration Reference (`config.toml`)
+## 3. Configuration Reference (`config.toml`)
 
-Sakana Code supports declarative, hand-authored TOML configuration files at both the user level and project level. API keys and credentials are never stored in `config.toml`.
+OMS supports declarative, hand-authored TOML configuration files at both the user level and project level. API keys and credentials are never stored in `config.toml`.
 
 ### Precedence Order
 

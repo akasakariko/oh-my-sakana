@@ -30,7 +30,7 @@ pub fn init() {
     );
 }
 
-/// Lines shaped like the GUI's application log: `[date][time][target][LEVEL]`.
+/// Application log format: `[date][time][target][LEVEL]`.
 fn dispatch(path: &Path) -> std::io::Result<fern::Dispatch> {
     Ok(fern::Dispatch::new()
         .level(log::LevelFilter::Info)
@@ -45,7 +45,7 @@ fn dispatch(path: &Path) -> std::io::Result<fern::Dispatch> {
         .chain(fern::log_file(path)?))
 }
 
-/// UTC, as the GUI's log is.
+/// Timestamp in UTC.
 fn now() -> String {
     jiff::Timestamp::now()
         .strftime("%Y-%m-%d][%H:%M:%S")

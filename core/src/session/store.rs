@@ -310,8 +310,8 @@ impl SessionStore {
     }
 }
 
-/// One spelling per directory, so `-C .`, a symlinked path and the path a GUI
-/// project was added with meet on the same rows.
+/// One spelling per directory, so `-C .`, a symlink and the absolute path
+/// all find the same rows.
 fn project_key(project: &Path) -> String {
     let absolute = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
     absolute
