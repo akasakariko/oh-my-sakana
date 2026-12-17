@@ -8,6 +8,7 @@
 //! compaction trigger only runs at turn boundaries — a tool-heavy turn grows
 //! the context well past the point where the check last looked.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Once, RwLock};
 
@@ -18,10 +19,15 @@ use crate::constants::agent::{AUTO_COMPACT_WINDOW_PERCENT, FALLBACK_AUTO_COMPACT
 use crate::constants::path::MODELS_CACHE_FILE;
 use crate::providers;
 
-static MODELS: LazyLock<RwLock<Vec<ModelMetadata>>> = LazyLock::new(|| {
-    let cached =
-        cache_path().map_or_default(|path| CacheFile::read(&path).take(&providers::active().id));
-    RwLock::new(cached)
+static MODELS: LazyLock<RwLock<BTreeMap<String, Vec<ModelMetadata>>>> = LazyLock::new(|| {
+    let cache = cache_path().map_or_default(|path| CacheFile::read(&path));
+    RwLock::new(
+        cache
+            .providers
+            .into_iter()
+            .map(|entry| (entry.id, entry.models))
+            .collect(),
+    )
 });
 
 /// One model from `/models`, including local overrides, stored in `models.json`.
@@ -79,44 +85,74 @@ const fn limit_for_window(context_window: u64) -> u64 {
 /// Fetch the active provider's models, then store and cache them. Returns the
 /// ids in listing order.
 pub async fn refresh(api_key: &str) -> Result<Vec<String>, LlmError> {
-    let fetched = providers::active().list_models(api_key).await?;
+    store_fetch(providers::active(), api_key).await
+}
+
+/// Discover using only this provider's credentials.
+pub async fn refresh_provider(provider: &providers::Provider) -> Result<Vec<String>, LlmError> {
+    store_fetch(provider, &provider.api_key_from_env().unwrap_or_default()).await
+}
+
+pub(crate) async fn store_fetch(
+    provider: &providers::Provider,
+    key: &str,
+) -> Result<Vec<String>, LlmError> {
+    let fetched = provider.list_models(key).await?;
+    if provider.is_chatgpt() && fetched.is_empty() {
+        return Err(LlmError::Other(
+            "no models available for this ChatGPT account".into(),
+        ));
+    }
     let ids = fetched.iter().map(|m| m.id.clone()).collect();
-    update(fetched);
+    update_provider(provider, fetched);
     Ok(ids)
 }
 
-/// Replace the active provider's models with a fetched list. The write lock
-/// spans the cache update, so two refreshes can't interleave it.
+#[cfg(test)]
 pub(crate) fn update(fetched: Vec<ModelMetadata>) {
-    let mut models = MODELS.write().unwrap();
-    if let Some(path) = cache_path() {
-        save(&path, &providers::active().id, &fetched);
-    }
-    *models = fetched;
+    update_provider(providers::active(), fetched);
 }
 
-/// The active provider's model ids, cached or fetched, in listing order.
+fn update_provider(provider: &providers::Provider, fetched: Vec<ModelMetadata>) {
+    let mut models = MODELS.write().unwrap();
+    let key = provider.cache_key();
+    if let Some(path) = cache_path() {
+        save(&path, &key, &fetched);
+    }
+    models.insert(key.into_owned(), fetched);
+}
+
 pub fn model_ids() -> Vec<String> {
+    model_ids_for(providers::active())
+}
+
+pub fn model_ids_for(provider: &providers::Provider) -> Vec<String> {
     MODELS
         .read()
         .unwrap()
-        .iter()
+        .get(provider.cache_key().as_ref())
+        .into_iter()
+        .flatten()
         .map(|m| m.id.clone())
         .collect()
 }
 
-/// The efforts the active provider offers for this model.
-pub fn reasoning_efforts(model_id: &str) -> Vec<String> {
-    providers::active().efforts_for(model_id).into_owned()
+/// Picker choices in provider declaration order, including cached catalogs.
+pub fn choices() -> Vec<String> {
+    providers::configured()
+        .iter()
+        .flat_map(|p| model_ids_for(p).into_iter().map(|id| p.reference(&id)))
+        .collect()
+}
+
+pub fn reasoning_efforts(reference: &str) -> Vec<String> {
+    providers::selection(reference).map_or_default(|(p, id)| p.efforts_for(id).into_owned())
 }
 
 /// The provider's default when offered, otherwise the first supported level.
 pub fn default_reasoning_effort(model_id: &str) -> Option<String> {
-    let provider = providers::active();
-    if provider.is_chatgpt() {
-        return crate::chatgpt::default_effort(model_id);
-    }
-    provider.efforts_for(model_id).first().cloned()
+    let (provider, slug) = providers::selection(model_id).ok()?;
+    provider.default_effort_for(slug)
 }
 
 /// Whether a picker should list `model_id`: anything its provider doesn't mark
@@ -145,11 +181,13 @@ pub fn is_preferred(model_id: &str) -> bool {
 
 /// `model_id`'s entry, read under the lock; only what `f` returns escapes.
 fn read_model<T>(model_id: &str, f: impl FnOnce(&ModelMetadata) -> Option<T>) -> Option<T> {
+    let (provider, slug) = providers::selection(model_id).ok()?;
     MODELS
         .read()
         .unwrap()
+        .get(provider.cache_key().as_ref())?
         .iter()
-        .find(|m| m.id == model_id)
+        .find(|m| m.id == slug)
         .and_then(f)
 }
 

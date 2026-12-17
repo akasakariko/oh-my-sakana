@@ -124,7 +124,7 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         name: "model",
         aliases: &[],
-        desc: "Switch the model and reasoning effort",
+        desc: "Pick a model and effort, or use /model provider/model",
         needs_idle: true,
         run: model::run,
     },
@@ -221,10 +221,19 @@ impl App {
             self.note(format!("· Unknown command /{name} — try /help"));
             return;
         };
+        if let Some(message) = &self.provider_blocked {
+            if !matches!(
+                cmd.name,
+                "login" | "model" | "resume" | "help" | "status" | "exit"
+            ) {
+                self.note(format!("· {message}"));
+                return;
+            }
+        }
         if self.signed_out()
             && matches!(
                 cmd.name,
-                "usage" | "model" | "effort" | "plan" | "init" | "learn" | "compact"
+                "usage" | "effort" | "plan" | "init" | "learn" | "compact"
             )
         {
             self.note(super::LOGIN_HINT.into());
@@ -265,8 +274,8 @@ fn help(app: &mut App, _args: &str) {
 fn login(app: &mut App, args: &str) {
     if !matches!(args, "" | "chatgpt" | "renew") {
         app.note("Usage: /login [chatgpt|renew]".into());
-    } else if !app.signed_out() && !sakanacode_core::providers::active().is_chatgpt() {
-        app.note("· This session uses an API endpoint. Start OMS with SAKANA_PROVIDER=chatgpt to switch.".into());
+    } else if !app.can_start_login() {
+        app.note(super::LOGIN_NEEDS_FRESH.into());
     } else {
         app.request = Some(Request::Login {
             renew: args == "renew",
