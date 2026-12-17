@@ -48,9 +48,11 @@ jobs:
             }
           }
       - name: Require live MXC and test its permission boundaries
-        run: cargo test --locked --manifest-path core/Cargo.toml --lib sandbox::windows:: -- --nocapture
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml --lib sandbox::windows:: -- --nocapture
       - name: Test the PowerShell tool under restricted and explicit Full Access modes
-        run: cargo test --locked --manifest-path core/Cargo.toml --lib builtins::powershell:: -- --nocapture
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml --lib builtins::powershell:: -- --nocapture
       - name: Check oms doctor using the same live backend
         env:
           SAKANA_BASE_URL: http://127.0.0.1:1/v1
