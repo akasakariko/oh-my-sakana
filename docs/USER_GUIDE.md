@@ -380,3 +380,52 @@ enabled = true
 "@std/read-before-write" = true
 "@std/output-limit" = false
 ```
+
+### Read-only code mode (opt-in)
+
+In `~/.sakana/config.toml` (or `$SAKANA_HOME/config.toml`), add this to
+the global tool settings, then start a new session. Remove the entry or set
+it to `false` to disable it. Project config cannot enable it.
+
+```toml
+[runtime.tool_activation.modules]
+"@std/codemode" = true
+```
+
+This adds a model tool named `code`, not a slash command. Try asking OMS:
+“Use code to count TODOs in the Rust files immediately under src/; show
+only the counts.” The tool takes a JSON object with one `code` string, an
+async JavaScript function body. For example:
+
+```js
+const paths = (await tools.ls({path: "src"})).filter(p => p.endsWith(".rs"));
+return await Promise.all(paths.slice(0, 31).map(async name => ({
+    name,
+    lines: (await tools.grep({path: "src/" + name, pattern: "TODO"})).length
+})));
+```
+
+As in [Pi's codemode](https://github.com/earendil-works/pi/blob/01ff087bc6b839e10ddb984d2d59cb1ded8a0245/packages/coding-agent/docs/codemode.md),
+a fresh QuickJS guest can loop, filter and use `Promise.allSettled` to handle
+individual errors. Only `text(value)` and the final return value go back to
+the model on success. No state carries over between calls.
+
+- `await tools.read({path})` (alias `read_file`) returns UTF-8 text.
+  `tools.grep({path, pattern})` filters that text for a literal substring.
+  `tools.ls({path: "."})` lists immediate names, with `/` on directories.
+  Use `tools.ls({path, prefix})` to narrow wide listings by a literal name prefix.
+  Listings must fit in 16 KiB. If a result filter changes the JSON into other
+  text, the listing rejects rather than exposing the unfiltered names.
+- Only relative project paths are allowed. Hidden entries, links and parent
+  traversal are excluded, even with full access. The filesystem module,
+  `read_file`, session policy, tool gates and result filters still apply.
+  If a filter marks a file result as truncated, `read`, `read_file` and
+  `grep` reject it rather than let the script treat partial data as complete.
+  An intermediate read does not authorize overwriting
+  the file. Code mode is unavailable in `/plan`.
+- This subset does not expose shell, edits, networking, other tools, external
+  modules or a Node runtime. It does not replace regular tools or subagents.
+- Per invocation: 16 KiB source and 16 KiB final output (marked if truncated);
+  5 seconds of execution, 16 MiB JS heap in 32 MiB WebAssembly memory; up to
+  32 requests (4 concurrent), 128 KiB per file and 1,024 directory entries.
+  Narrow large queries or use the ordinary paged `read_file` tool.

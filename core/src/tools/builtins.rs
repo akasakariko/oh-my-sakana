@@ -18,6 +18,7 @@
 //! runtime-installable tools are the wasm tool-module path (`tools::wasm`),
 //! not this one.
 
+mod code;
 mod cont;
 mod fs;
 pub(super) mod planning;
@@ -57,6 +58,7 @@ pub(crate) const BUILTIN_MODULES: &[&dyn BuiltinModule] = &[
     &fs::FsModule,
     &sub_agent::SubAgentModule,
     &cont::ContinueModule,
+    &code::CodeModule,
 ];
 
 /// Register every builtin module into `r`, enabled or not, each under its id.

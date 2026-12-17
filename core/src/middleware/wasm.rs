@@ -37,6 +37,34 @@ use crate::wasm_runtime::{
     wasm_module_log, ManifestError, WasiResources, WasmManifest, WasmManifestHeader,
 };
 
+/// Stage the module's working state until it completes successfully. In
+/// particular, dropping a suspended invocation must leave the saved entry
+/// intact: StateLease can persist the surrounding snapshot while unwinding.
+async fn invoke_with_state<T, E, Run, Fut>(
+    state: &mut MiddlewareState,
+    module_id: &str,
+    run: Run,
+) -> Result<T, E>
+where
+    Run: FnOnce(Arc<Mutex<Value>>) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let working = Arc::new(Mutex::new(
+        state.get(module_id).cloned().unwrap_or(Value::Null),
+    ));
+    let result = run(Arc::clone(&working)).await?;
+    let updated = working
+        .lock()
+        .expect("middleware module state poisoned")
+        .clone();
+    if updated == Value::Null {
+        state.remove(module_id);
+    } else {
+        state.insert(module_id.to_owned(), updated);
+    }
+    Ok(result)
+}
+
 fn middleware_home_dir() -> Option<PathBuf> {
     if cfg!(test) {
         None
@@ -304,25 +332,19 @@ impl Impl {
 
         let event_json = serde_json::to_string(&envelope)
             .expect("MiddlewareEventEnvelope must always be serializable");
-        let module_state = Arc::new(Mutex::new(state.remove(module_id).unwrap_or(Value::Null)));
-
-        let result = self
-            .invoke_impl(
-                &turn_context.client,
-                &turn_context.roots,
-                &event_json,
-                Arc::clone(&module_state),
-            )
-            .await;
-        let updated_state = module_state
-            .lock()
-            .expect("middleware module state poisoned")
-            .clone();
-        if updated_state != Value::Null {
-            state.insert(module_id.to_owned(), updated_state);
-        }
-
-        let actions = match result.and_then(|raw| parse_response(&raw, manifest.name())) {
+        let result = invoke_with_state(state, module_id, |working| async {
+            let raw = self
+                .invoke_impl(
+                    &turn_context.client,
+                    &turn_context.roots,
+                    &event_json,
+                    working,
+                )
+                .await?;
+            parse_response(&raw, module_id)
+        })
+        .await;
+        let actions = match result {
             Ok(actions) => actions,
             Err(error) => {
                 log::warn!("middleware {} invocation failed: {error}", manifest.name());
@@ -632,6 +654,44 @@ impl Embedded {
 mod tests {
     use super::*;
     use crate::wasm_runtime::ManifestLoadError;
+
+    #[tokio::test]
+    async fn abandoned_invocation_does_not_change_committed_state() {
+        let mut state = MiddlewareState::from([("test".to_owned(), Value::from(7))]);
+        {
+            let mut suspended = Box::pin(invoke_with_state(
+                &mut state,
+                "test",
+                |working| async move {
+                    *working.lock().unwrap() = Value::from(99);
+                    std::future::pending::<Result<(), ()>>().await
+                },
+            ));
+            assert!(futures::poll!(&mut suspended).is_pending());
+        }
+        assert_eq!(state["test"], Value::from(7));
+        let failed = invoke_with_state(&mut state, "test", |working| async move {
+            *working.lock().unwrap() = Value::from(8);
+            Err::<(), ()>(())
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(state["test"], Value::from(7));
+        invoke_with_state(&mut state, "test", |working| async move {
+            *working.lock().unwrap() = Value::from(8);
+            Ok::<(), ()>(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(state["test"], Value::from(8));
+        invoke_with_state(&mut state, "test", |working| async move {
+            *working.lock().unwrap() = Value::Null;
+            Ok::<(), ()>(())
+        })
+        .await
+        .unwrap();
+        assert!(!state.contains_key("test"));
+    }
 
     const VALID: &str = r#"
 name = "@example/context-injector"

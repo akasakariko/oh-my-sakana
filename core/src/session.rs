@@ -15,7 +15,6 @@ pub use trusted_repos::trust_signature;
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
-use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -134,6 +133,56 @@ impl TokenCounter {
             cached_input_tokens: self.total_cached_input_tokens(),
             total_tokens: input_tokens + output_tokens,
         }
+    }
+}
+
+/// Correlate batched reads with the outer call's middleware turn without
+/// putting intermediate file contents in the session history or UI.
+pub(crate) struct ToolTurn {
+    pub(crate) id: String,
+    pub(crate) call_id: String,
+    pub(crate) is_subagent: bool,
+    transcript: Arc<Transcript>,
+}
+
+impl ToolTurn {
+    fn new(session: &Session, id: &str, call_id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            call_id: call_id.to_owned(),
+            is_subagent: session.is_subagent,
+            transcript: Arc::clone(&session.transcript),
+        }
+    }
+
+    pub(crate) fn audit(&self, call_id: &str, audit: MiddlewarePointAudit) {
+        self.transcript.append(&Record::middleware(
+            &self.id,
+            Some(call_id.to_owned()),
+            audit,
+        ));
+    }
+}
+
+pub(crate) fn tool_context<'a>(
+    agent: &'a AgentState,
+    session_id: &'a str,
+    turn_id: &'a str,
+    is_subagent: bool,
+) -> MiddlewareTurnContext<'a> {
+    MiddlewareTurnContext {
+        client: Cow::Owned(agent.client().clone().with_session_id(session_id)),
+        roots: Cow::Borrowed(agent.middleware_host().roots()),
+        session_id,
+        turn_id,
+        cwd: agent.cwd(),
+        is_subagent,
+        ui_kind: agent.ui_kind(),
+        compaction_count: agent.middleware_host().compaction_count(),
+        session_title: agent
+            .session_store()
+            .and_then(|store| store.get(session_id).ok().flatten())
+            .map_or_default(|row| row.label().to_owned()),
     }
 }
 
@@ -994,10 +1043,6 @@ impl Session {
         self.agent_state.client().clone().with_session_id(&self.id)
     }
 
-    pub(crate) fn cwd(&self) -> &Path {
-        self.agent_state.cwd()
-    }
-
     /// Spawn a task using the cancellation token installed by the event loop.
     ///
     /// `id` is an identifier of the task (typically a submission id from the
@@ -1033,21 +1078,7 @@ impl Session {
     // BELOW ARE UTILITY FUNCTION FOR ENGINE IMPLEMENTATION
 
     fn middleware_turn_context<'a>(&'a self, id: &'a str) -> MiddlewareTurnContext<'a> {
-        MiddlewareTurnContext {
-            client: Cow::Owned(self.client()),
-            roots: Cow::Owned(self.agent_state().middleware_host().roots().to_owned()),
-            session_id: self.id(),
-            turn_id: id,
-            cwd: self.cwd(),
-            is_subagent: self.is_subagent,
-            ui_kind: self.agent_state.ui_kind(),
-            compaction_count: self.agent_state().middleware_host().compaction_count(),
-            session_title: self
-                .agent_state
-                .session_store()
-                .and_then(|store| store.get(self.id()).ok().flatten())
-                .map_or_default(|row| row.label().to_owned()),
-        }
+        tool_context(&self.agent_state, self.id(), id, self.is_subagent)
     }
 
     /// The capabilities a call's tool declared at registration — what the
@@ -1413,11 +1444,12 @@ impl Session {
         } else {
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
-                .dispatch_tool(
+                .dispatch_in_turn(
                     &call.function.name,
                     &call.function.arguments,
                     cancel,
                     &self.id,
+                    Some(ToolTurn::new(self, id, &call.id)),
                 )
                 .await
             {
@@ -1436,7 +1468,7 @@ impl Session {
             // The host's own edits run inside the pass: after the handlers
             // that may change the result and before those that cannot, so the
             // latter see the result committed to session history.
-            let after_audit = self
+            let after = self
                 .middleware_host()
                 .reduce_tool_after(
                     &self.middleware_turn_context(id),
@@ -1445,6 +1477,7 @@ impl Session {
                     &mut media,
                     success,
                     &used,
+                    crate::middleware::runtime::ToolResultTarget::Model,
                     Vec::from_iter(dropped.then_some(ToolResultEdit::ATTACHMENT_DROPPED)),
                     |output| {
                         let mut edits = Vec::new();
@@ -1456,7 +1489,7 @@ impl Session {
                     },
                 )
                 .await;
-            if let Some(audit) = after_audit {
+            if let Some(audit) = after.audit {
                 self.record_middleware(id, Some(call.id.clone()), audit);
             }
             (output, exit_code, media)
