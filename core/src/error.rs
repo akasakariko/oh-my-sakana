@@ -10,7 +10,7 @@ use serde::Serialize;
 
 /// A tool stopped in response to cancellation, not an execution failure.
 #[derive(Debug)]
-pub(crate) struct ToolCancelled(pub(crate) &'static str);
+pub struct ToolCancelled(pub &'static str);
 
 impl std::fmt::Display for ToolCancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

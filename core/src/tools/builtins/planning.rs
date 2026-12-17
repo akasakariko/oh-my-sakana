@@ -84,9 +84,7 @@ fn search(
             continue;
         };
         for entry in children {
-            if cancel.is_cancelled() {
-                anyhow::bail!(ToolCancelled("search cancelled"));
-            }
+            ensure!(!cancel.is_cancelled(), ToolCancelled("search cancelled"));
             entries += 1;
             if entries > 10_000 || bytes_left == 0 || output.len() >= 16_384 {
                 partial = true;
