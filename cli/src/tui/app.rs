@@ -264,16 +264,22 @@ impl App {
     }
 
     pub fn signed_in(&mut self, models: Vec<String>) -> Option<String> {
+        // A /model pick may only exist in this session if saving it failed.
+        // Revalidate it on renewal without treating it as a startup flag.
+        let keep_live = !self.signed_out() && models.contains(&self.model);
         let overrides = self
             .pending_login
             .take()
             .unwrap_or_else(|| crate::prefs::ModelPrefs {
-                model: self.model_named.then(|| self.model.clone()),
+                model: Some(self.model.clone()),
                 reasoning_effort: self.effort.clone(),
             });
-        let warning;
-        (self.model, self.effort, self.model_named, warning) =
+        let (named, warning);
+        (self.model, self.effort, named, warning) =
             crate::configured_model(overrides, &models, true);
+        if !keep_live {
+            self.model_named = named;
+        }
         self.known_models = Some(models);
         self.model_due = None;
         warning

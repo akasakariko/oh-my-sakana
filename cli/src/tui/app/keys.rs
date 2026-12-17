@@ -1392,6 +1392,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
+    #[tokio::test]
+    async fn signing_in_again_keeps_a_model_that_could_not_be_saved() {
+        let _env = env_guard();
+        let (mut app, ws) = mk_ws();
+        std::env::set_var("SAKANA_HOME", ws.path());
+        crate::prefs::save("fugu", None).unwrap();
+        std::fs::create_dir(ws.path().join("state.json.tmp")).unwrap();
+        app.apply_model_pick("fugu-ultra".into(), Some("high".into()));
+        assert_eq!(crate::prefs::load().model.as_deref(), Some("fugu"));
+
+        app.signed_in(vec!["fugu".into(), "fugu-ultra".into()]);
+        assert_eq!(app.model, "fugu-ultra");
+        assert_eq!(app.effort.as_deref(), Some("high"));
+        assert!(!app.model_named);
+    }
+
     /// A live list without a named model points the user at `/model`.
     #[tokio::test]
     async fn live_list_without_a_named_model_notes_it() {

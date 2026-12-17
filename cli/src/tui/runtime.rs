@@ -233,6 +233,11 @@ impl Runtime {
                     }
                     Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
                 }
+                // An Enter from the login screen must not submit the draft.
+                // Let the reader finish its current key burst before draining.
+                self.input.pause();
+                while self.term_rx.try_recv().is_ok() {}
+                self.input.resume();
             }
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
