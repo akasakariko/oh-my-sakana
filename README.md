@@ -23,14 +23,20 @@ so commands and configuration may change.
 
 If you used `sakana` to launch OMS, switch your scripts to `oms`. The installer leaves any existing `sakana` command alone. Your `~/.sakana` data and `SAKANA_*` settings still work.
 
-### Install a prebuilt binary (macOS and Linux)
+### Install a prebuilt binary (macOS, Linux, and Windows)
 
-Install the [latest release](https://github.com/akasakariko/oh-my-sakana/releases/latest) on Apple Silicon or Intel Macs and on ARM64 or x86_64 Linux. No Rust toolchain is required.
+Install the [latest release](https://github.com/akasakariko/oh-my-sakana/releases/latest) on Apple Silicon or Intel Macs, on ARM64 or x86_64 Linux, and on x86_64 Windows. No Rust toolchain is required.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 oms --version
+```
+
+On Windows, run in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 ```
 
 The [installer](install.sh) downloads the archive for your platform, verifies

@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths: &paths
       - install.sh
+      - install.ps1
       - .github/workflows/release.yml
       - cli/install.sh
       - cli/install_test.sh
@@ -62,3 +63,14 @@ jobs:
           echo "existing build" > "$CARGO_TARGET_DIR/release/oms"
           python3 cli/update_e2e.py
           grep -Fxq "existing build" "$CARGO_TARGET_DIR/release/oms"
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+      - name: Parse the PowerShell installer
+        shell: pwsh
+        run: |
+          $null = [scriptblock]::Create((Get-Content -Raw install.ps1))
+          Write-Host 'install.ps1 parses'
