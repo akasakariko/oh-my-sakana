@@ -389,18 +389,28 @@ impl Policy {
         if !self.check_read(path) {
             return Err(deny());
         }
-        // Judge the real target against real roots and home (macOS `/var -> /private/var`).
+        let check = self.resolved_read_check();
+        let real = resolve_symlinks(path)
+            .filter(|real| check(real))
+            .ok_or_else(deny)?;
+        open_nofollow(&real).with_context(|| format!("open {}", path.display()))
+    }
+
+    /// Check the actual path a reader will open against the policy's own
+    /// canonical roots and home. Call after the lexical check and use a
+    /// no-follow open on the very same path. A broker can reuse one snapshot
+    /// of the resolved roots across a directory listing.
+    pub(crate) fn resolved_read_check(&self) -> impl Fn(&Path) -> bool + '_ {
         let roots: Vec<PathBuf> = self
             .workspaces
             .iter()
             .filter_map(|root| resolve_symlinks(root))
             .collect();
         let home = dirs::home_dir().map(|home| resolve_symlinks(&home).unwrap_or(home));
-        let real = resolve_symlinks(path)
-            .filter(|real| !self.workspace_reads_only || within_roots(real, &roots))
-            .filter(|real| self.read_mode.check_under_home(real, &roots, home))
-            .ok_or_else(deny)?;
-        open_nofollow(&real).with_context(|| format!("open {}", path.display()))
+        move |real| {
+            (!self.workspace_reads_only || within_roots(real, &roots))
+                && self.read_mode.check_under_home(real, &roots, home.clone())
+        }
     }
 
     /// Whether this policy restricts nothing, so no sandbox is needed.

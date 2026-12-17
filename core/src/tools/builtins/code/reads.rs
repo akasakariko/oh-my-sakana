@@ -15,6 +15,7 @@ use crate::tools::tooldefs::ToolArgs;
 use crate::tools::ToolCapability;
 
 const MAX_READ: usize = 128 * 1024;
+const MAX_LIST: usize = 16 * 1024;
 const READ: &[ToolCapability] = &[ToolCapability::FsRead];
 
 #[derive(Clone, Copy, Deserialize)]
@@ -30,6 +31,7 @@ pub(super) struct Request {
     id: u32,
     kind: Kind,
     path: String,
+    prefix: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -79,9 +81,14 @@ impl Request {
         } else {
             rel.as_path()
         };
+        let prefix = self.prefix.as_deref().unwrap_or_default();
+        ensure!(prefix.len() <= 255, "listing prefix exceeds 255 bytes");
         let (name, input) = match self.kind {
             Kind::Read => ("read_file", json!({"path": path})),
-            Kind::Ls => ("search_repo", json!({"directory": path, "query": ""})),
+            Kind::Ls => (
+                "search_repo",
+                json!({"directory": path, "query": "", "prefix": prefix}),
+            ),
         };
         let agent = &args.agent_state;
         ensure!(agent.native_read_allowed(name), "project reads disabled");
@@ -115,8 +122,9 @@ impl Request {
         let cwd = args.cwd.clone();
         let policy = args.policy.clone();
         let kind = self.kind;
+        let prefix = prefix.to_owned();
         let mut value =
-            tokio::task::spawn_blocking(move || read(&cwd, &rel, &policy, kind)).await??;
+            tokio::task::spawn_blocking(move || read(&cwd, &rel, &policy, kind, &prefix)).await??;
         let audit = host
             .reduce_tool_after(
                 &context,
@@ -137,15 +145,35 @@ impl Request {
             value.len() <= MAX_READ,
             "intermediate result exceeds 128 KiB"
         );
+        if matches!(kind, Kind::Ls) {
+            // The middleware contract accepts text rewrites, but the guest's
+            // listings are typed. Do not return warning text as a successful
+            // result or fall back to unfiltered names.
+            value = validated_listing(value)?;
+        }
         Ok(value)
     }
 }
 
-fn read(cwd: &Path, rel: &Path, policy: &Policy, kind: Kind) -> Result<String> {
+fn validated_listing(value: String) -> Result<String> {
+    ensure!(
+        value.len() <= MAX_LIST,
+        "listing exceeds 16 KiB; narrow by directory or prefix"
+    );
+    serde_json::from_str::<Vec<String>>(&value)
+        .context("listing was modified by a result filter; narrow by directory or prefix")?;
+    Ok(value)
+}
+
+fn read(cwd: &Path, rel: &Path, policy: &Policy, kind: Kind, prefix: &str) -> Result<String> {
     let root = resolve_symlinks(cwd).context("project directory unavailable")?;
     let floor = Policy::planning(&root);
-    let allowed =
-        |path: &Path| policy.check_read(&cwd.join(path)) && floor.check_read(&root.join(path));
+    let actual_allowed = policy.resolved_read_check();
+    let actual_floor = floor.resolved_read_check();
+    let allowed = |path: &Path| {
+        let actual = root.join(path);
+        policy.check_read(&cwd.join(path)) && actual_allowed(&actual) && actual_floor(&actual)
+    };
     ensure!(allowed(rel), "read denied by policy");
     // Walk from the resolved project root with no-follow descriptors. No
     // component below that root, even a link to another local file, is followed.
@@ -166,7 +194,7 @@ fn read(cwd: &Path, rel: &Path, policy: &Policy, kind: Kind) -> Result<String> {
                 let Ok(name) = entry.file_name().into_string() else {
                     continue;
                 };
-                if !visible(&name) || !allowed(&rel.join(&name)) {
+                if !name.starts_with(prefix) || !visible(&name) || !allowed(&rel.join(&name)) {
                     continue;
                 }
                 let ty = entry.file_type()?;
@@ -177,7 +205,50 @@ fn read(cwd: &Path, rel: &Path, policy: &Policy, kind: Kind) -> Result<String> {
                 }
             }
             names.sort_unstable();
-            Ok(serde_json::to_string(&names)?)
+            let encoded = serde_json::to_string(&names)?;
+            ensure!(
+                encoded.len() <= MAX_LIST,
+                "listing exceeds 16 KiB; narrow by directory or prefix"
+            );
+            Ok(encoded)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_filter_notices_are_not_successful_directory_results() {
+        assert!(validated_listing(r#"["file.txt"]"#.to_owned()).is_ok());
+        let error = validated_listing("Warning: tool output truncated".to_owned()).unwrap_err();
+        assert!(error.to_string().contains("modified by a result filter"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_project_root_must_pass_the_active_read_policy() {
+        use crate::policy::{ReadMode, WriteMode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = tmp.path().join("workspace");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let cwd = allowed.join("project");
+        std::os::unix::fs::symlink(&other, &cwd).unwrap();
+        let policy = Policy::new(ReadMode::Workspace, WriteMode::Denied, [allowed.clone()]);
+
+        assert_eq!(
+            read(&allowed, Path::new(""), &policy, Kind::Ls, "").unwrap(),
+            "[]"
+        );
+        // Empty, synthetic directories. Assert the policy error before any
+        // directory enumeration or file open.
+        for (rel, kind) in [("", Kind::Ls), ("sample.txt", Kind::Read)] {
+            let error = read(&cwd, Path::new(rel), &policy, kind, "").unwrap_err();
+            assert!(error.to_string().contains("read denied by policy"));
         }
     }
 }

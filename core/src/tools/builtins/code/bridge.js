@@ -5,39 +5,60 @@ const bridge = (() => {
     const pending = new Map();
     let count = 0;
     let result;
+    // Six JSON bytes per UTF-16 code unit is the worst case. This cap
+    // includes separators and stays below the host's 128 KiB envelope cap.
+    const outputUnits = 16384;
     let output = "";
-    function request(kind, path) {
+    let truncated = false;
+    function request(kind, path, prefix) {
         if (typeof path !== "string") throw new TypeError("Expected a project-relative path");
         if (++count > 32) throw new Error("code call limit exceeded");
         const id = count;
         return new Promise((resolve, reject) => {
             pending.set(id, {resolve, reject});
-            queue.push({kind, path, id});
+            queue.push({kind, path, id, prefix});
         });
     }
     const read = ({path}) => request("read", path);
     const tools = Object.freeze({
         read,
         read_file: read,
-        ls: async ({path = "."} = {}) => JSON.parse(await request("ls", path)),
+        ls: async ({path = ".", prefix = ""} = {}) => {
+            if (typeof prefix !== "string") throw new TypeError("Expected a literal prefix");
+            return JSON.parse(await request("ls", path, prefix));
+        },
         grep: async ({path, pattern}) => {
             if (typeof pattern !== "string") throw new TypeError("Expected a literal string");
             return (await read({path})).split(/\r?\n/).filter(line => line.includes(pattern));
         },
     });
+    function clip(str, budget) {
+        let end = Math.min(str.length, budget);
+        if (end < str.length && str.charCodeAt(end - 1) >= 0xd800 &&
+            str.charCodeAt(end - 1) <= 0xdbff) end--;
+        return str.slice(0, end).toWellFormed();
+    }
     function text(value) {
-        if (output.length > 16384) return;
-        const str = typeof value === "string" ? value : JSON.stringify(value);
-        output += (output ? "\n" : "") + String(str).slice(0, 16386);
+        if (truncated) return;
+        const str = typeof value === "string" ? value : String(JSON.stringify(value));
+        const separator = output ? "\n" : "";
+        const budget = outputUnits - output.length - separator.length;
+        if (budget < 0) {
+            truncated = true;
+            return;
+        }
+        const clipped = clip(str, budget);
+        truncated = clipped.length < str.length;
+        output += separator + clipped;
     }
     return Object.freeze({
         async start(fn) {
             try {
                 const value = await fn(tools, text);
                 if (value !== undefined) text(value);
-                result = {output};
+                result = {output, truncated};
             } catch (error) {
-                result = {error: String(error).slice(0, 1024)};
+                result = {error: clip(String(error), 1024)};
             }
         },
         poll() {

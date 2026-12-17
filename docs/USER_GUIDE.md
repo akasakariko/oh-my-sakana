@@ -413,6 +413,9 @@ the model on success. No state carries over between calls.
 - `await tools.read({path})` (alias `read_file`) returns UTF-8 text.
   `tools.grep({path, pattern})` filters that text for a literal substring.
   `tools.ls({path: "."})` lists immediate names, with `/` on directories.
+  Use `tools.ls({path, prefix})` to narrow wide listings by a literal name prefix.
+  Listings must fit in 16 KiB. If a result filter changes the JSON into other
+  text, the listing rejects rather than exposing the unfiltered names.
 - Only relative project paths are allowed. Hidden entries, links and parent
   traversal are excluded, even with full access. The filesystem module,
   `read_file`, session policy, tool gates and result filters still apply.

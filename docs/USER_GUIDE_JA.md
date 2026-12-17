@@ -360,6 +360,9 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
 - `await tools.read({path})`（別名 `read_file`）は UTF-8 テキスト、
   `tools.grep({path, pattern})` は指定した文字列を含む行、
   `tools.ls({path: "."})` は直下の名前（ディレクトリの末尾は `/`）を返します。
+  一覧は 16 KiB までです。対象が多いときは `tools.ls({path, prefix})` で名前の先頭を
+  指定できます。結果フィルターが JSON を別のテキストに変えた場合、元の名前を返さず
+  エラーにします。
 - 対象はプロジェクト内の相対パスのみです。フルアクセスでも隠しファイル、
   シンボリックリンク、親ディレクトリの指定は許可されません。ファイルモジュール、
   `read_file`、セッション権限、ツールの実行制御と結果フィルターが適用されます。

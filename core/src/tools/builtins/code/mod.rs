@@ -34,7 +34,7 @@ impl BuiltinModule for CodeModule {
         let spec = serde_json::from_value(json!({
             "type": "function",
             "name": "code",
-            "description": "Batch project reads and aggregate locally. Use an async JavaScript function body. await tools.read({path}) (alias read_file) gives UTF-8 text; await tools.ls({path: '.'}) gives immediate names; await tools.grep({path, pattern}) gives lines containing a literal string. Use Promise.all for independent reads. Only text(value) and return go back to you. Example: return (await Promise.all(['a','b'].map(async path => (await tools.read({path})).length))). Project-relative non-hidden paths only, no links, shell, writes, network, modules or other tools. Max 32 requests, 128 KiB/file, 5 seconds, 16 KiB output.",
+            "description": "Batch project reads and aggregate locally. Use an async JavaScript function body. await tools.read({path}) (alias read_file) gives UTF-8 text; await tools.ls({path: '.', prefix: ''}) gives immediate names by optional prefix; await tools.grep({path, pattern}) gives lines containing a literal string. Use Promise.all for independent reads. Only text(value) and return go back to you. Example: return (await Promise.all(['a','b'].map(async path => (await tools.read({path})).length))). Project-relative non-hidden paths only, no links, shell, writes, network, modules or other tools. Max 32 requests, 128 KiB/file, 5 seconds, 16 KiB output.",
             "parameters": {
                 "type": "object",
                 "properties": {"code": {"type": "string", "description": "JavaScript function body, up to 16 KiB."}},
@@ -57,14 +57,18 @@ static SLOTS: Semaphore = Semaphore::const_new(4);
 #[serde(untagged, deny_unknown_fields)]
 enum Step {
     Calls { calls: Vec<reads::Request> },
-    Done { output: String },
+    Done { output: String, truncated: bool },
     Failed { error: String },
 }
 
-fn bounded(mut value: String, max: usize) -> String {
+fn bounded(value: String, max: usize) -> String {
+    bound_output(value, max, false)
+}
+
+fn bound_output(mut value: String, max: usize, already_truncated: bool) -> String {
     const NOTICE: &str = "\n[truncated]";
-    if value.len() > max {
-        value.truncate(value.floor_char_boundary(max - NOTICE.len()));
+    if already_truncated || value.len() > max {
+        value.truncate(value.floor_char_boundary(value.len().min(max - NOTICE.len())));
         value.push_str(NOTICE);
     }
     value
@@ -102,8 +106,8 @@ async fn code(mut args: ToolArgs) -> Result<ToolOutput> {
                 vm.drain_jobs()?;
                 let message = vm.eval("bridge.poll()")?;
                 match serde_json::from_str::<Step>(&message).context("invalid code response")? {
-                    Step::Done { output } => {
-                        return Ok(ToolOutput::text(bounded(output, LIMIT))
+                    Step::Done { output, truncated } => {
+                        return Ok(ToolOutput::text(bound_output(output, LIMIT, truncated))
                             .with_used((count != 0).then_some(ToolCapability::FsRead)))
                     }
                     Step::Failed { error } => bail!("code: {}", bounded(error, 1024)),

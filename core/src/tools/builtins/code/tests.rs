@@ -271,3 +271,66 @@ async fn intermediate_reads_do_not_grant_overwrite_or_enter_history() {
     assert!(result.contains("read-before-write"), "{result}");
     assert_eq!(fs::read_to_string(path).unwrap(), "original contents");
 }
+
+#[tokio::test]
+async fn escaped_output_budget_is_cumulative() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = run(
+        agent(tmp.path()),
+        r#"text("\0".repeat(16000)); return "\0".repeat(16000);"#,
+    )
+    .await
+    .unwrap();
+    assert!(output.starts_with("\0\0"));
+    assert!(output.len() <= LIMIT && output.ends_with("[truncated]"));
+}
+
+#[tokio::test]
+async fn output_and_diagnostics_preserve_valid_unicode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = run(
+        agent(tmp.path()),
+        r#"return "a".repeat(16383) + String.fromCodePoint(128512)"#,
+    )
+    .await
+    .unwrap();
+    assert!(output.starts_with("aaa") && output.ends_with("[truncated]"));
+    let output = run(agent(tmp.path()), r#"return String.fromCharCode(0xd800)"#)
+        .await
+        .unwrap();
+    assert_eq!(output, "\u{fffd}");
+    let error = run(
+        agent(tmp.path()),
+        r#"throw "a".repeat(1023) + String.fromCodePoint(128512)"#,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().starts_with("code: aaa"), "{error:#}");
+}
+
+#[tokio::test]
+async fn wide_listings_can_be_narrowed_by_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..100 {
+        fs::write(
+            tmp.path().join(format!("item-{i:02}-{}", "x".repeat(180))),
+            "",
+        )
+        .unwrap();
+    }
+    let output = run(
+        agent(tmp.path()),
+        r#"
+        const matched = await tools.ls({prefix:"item-9"});
+        let message;
+        try { await tools.ls(); } catch (e) { message = e.message; }
+        return [matched.length, matched.every(name => name.startsWith("item-9")), message];
+    "#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        r#"[10,true,"listing exceeds 16 KiB; narrow by directory or prefix"]"#
+    );
+}
