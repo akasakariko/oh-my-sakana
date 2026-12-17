@@ -200,6 +200,9 @@ After a complete proposal, use ↑/↓ and Enter to choose:
 Use Page Up/Page Down to review a long proposal. Type `/plan` to reopen the
 choices or `/plan cancel` to leave without running anything. Implementation
 restores the permissions you started with, including read-only restrictions.
+If OMS cannot verify the saved discussion, neither implementation choice
+starts. The live plan stays available to review with `/plan` or copy with
+`/copy`; retry requires a new approval.
 Plan mode is interactive only: resuming a saved chat does not resume this
 mode or automatically implement a proposal.
 

@@ -207,15 +207,15 @@ impl Runtime {
                 self.app.start_planning(task);
             }
             Request::Implement { plan, fresh } => {
-                if fresh {
-                    self.clear()?;
+                if let Err(error) = self.finish_planning(fresh).await {
+                    self.app.implementation_blocked(plan, &error);
                 } else {
-                    let client = self.client()?;
-                    self.convo.shutdown().await;
-                    self.convo = self.respawn(client, self.convo.session_id().to_owned())?;
+                    if fresh {
+                        self.app.set_session_id(self.convo.session_id().to_string());
+                    }
                     self.app.rebind(self.convo.submitter());
+                    self.app.implement_plan(plan, fresh);
                 }
-                self.app.implement_plan(plan, fresh);
             }
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
@@ -229,6 +229,18 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    async fn finish_planning(&mut self, fresh: bool) -> Result<()> {
+        let agent = spawn::agent_state(
+            self.client()?,
+            &self.cwd,
+            self.app.mode(),
+            self.allow_network,
+            self.engine.builder.clone(),
+            Arc::clone(&self.store),
+        );
+        self.convo.finish_planning(agent, fresh).await
     }
 
     /// The app already reset the transcript. The next frame replaces the

@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
+use cap_fs_ext::MetadataExt;
 use serde::{Deserialize, Serialize};
 
 use crate::client::message::Message;
@@ -266,13 +267,20 @@ impl Record {
 /// The open handle holds an exclusive lock on the file until it is dropped,
 /// so two processes never append to one session.
 pub struct Transcript {
-    /// Open append handle, or `None` if the file could not be created or is
-    /// locked by another handle — in which case appends are silently dropped
-    /// (the session still runs in memory).
-    file: Mutex<Option<File>>,
+    writer: Mutex<Writer>,
     path: PathBuf,
     /// Another handle holds the lock: this one never writes.
     in_use: bool,
+}
+
+struct Writer {
+    /// Open append handle, or `None` if the file could not be created or is
+    /// locked by another handle — in which case appends are silently dropped
+    /// (the session still runs in memory).
+    file: Option<File>,
+    /// Expected append-only length. None if a lock or any write failed, so
+    /// a later caller cannot mistake an older saved prefix for the live chat.
+    complete_len: Option<u64>,
 }
 
 impl Transcript {
@@ -280,8 +288,12 @@ impl Transcript {
     pub fn open(cwd: &Path, session_id: &str) -> Self {
         let path = session_file_path(cwd, session_id);
         let mut in_use = false;
+        let mut complete_len = None;
         let file = init_file(&path).and_then(|file| match file.try_lock() {
-            Ok(()) => Some(file),
+            Ok(()) => {
+                complete_len = file.metadata().ok().map(|meta| meta.len());
+                Some(file)
+            }
             Err(std::fs::TryLockError::WouldBlock) => {
                 in_use = true;
                 None
@@ -293,7 +305,7 @@ impl Transcript {
             }
         });
         Self {
-            file: Mutex::new(file),
+            writer: Mutex::new(Writer { file, complete_len }),
             path,
             in_use,
         }
@@ -313,32 +325,96 @@ impl Transcript {
             Ok(line) => line,
             Err(e) => {
                 eprintln!("sakanacode: transcript encode failed: {e}");
+                self.writer.lock().unwrap().complete_len = None;
                 return false;
             }
         };
         line.push('\n');
 
-        self.file.lock().unwrap().as_mut().is_some_and(|file| {
-            match file.write_all(line.as_bytes()) {
-                Ok(()) => true,
-                Err(e) => {
+        let mut writer = self.writer.lock().unwrap();
+        let written = writer.file.as_mut().is_some_and(|file| {
+            file.write_all(line.as_bytes())
+                .inspect_err(|e| {
                     eprintln!("sakanacode: transcript write {}: {e}", self.path.display());
-                    false
-                }
-            }
-        })
+                })
+                .is_ok()
+        });
+        writer.complete_len = if written {
+            writer
+                .complete_len
+                .and_then(|len| len.checked_add(line.len() as u64))
+        } else {
+            None
+        };
+        written
     }
 
     /// Force appended records to disk, so a power loss costs at most what was
     /// written after the last sync. Best-effort, like `append`.
     pub fn sync(&self) -> bool {
-        self.file.lock().unwrap().as_ref().is_some_and(|file| {
-            file.sync_data()
-                .inspect_err(|e| {
-                    eprintln!("sakanacode: transcript sync {}: {e}", self.path.display());
-                })
-                .is_ok()
-        })
+        self.writer
+            .lock()
+            .unwrap()
+            .file
+            .as_ref()
+            .is_some_and(|file| {
+                file.sync_data()
+                    .inspect_err(|e| {
+                        eprintln!("sakanacode: transcript sync {}: {e}", self.path.display());
+                    })
+                    .is_ok()
+            })
+    }
+
+    /// Strict recovery check for plan approval, not ordinary best-effort logging.
+    /// Read through the named file while holding the writer's exclusive lock,
+    /// and reject a path that now resolves to a different file or stale prefix.
+    pub(crate) fn verified_records(&self) -> Result<Vec<Record>> {
+        use std::io::Read as _;
+
+        let guard = self.writer.lock().unwrap();
+        let len = guard
+            .complete_len
+            .context("the session transcript is incomplete or could not be locked")?;
+        let writer = guard.file.as_ref().context("no transcript writer")?;
+        writer
+            .sync_data()
+            .context("could not sync the planning transcript")?;
+        let path = crate::pathutils::resolve_symlinks(&self.path)
+            .context("could not locate the live transcript")?;
+        let mut reader = crate::pathutils::open_nofollow(&path)
+            .context("could not reopen the transcript for reading")?;
+        // cap-std provides device/file IDs on Windows as well as Unix.
+        let opened = cap_std::fs::File::from_std(writer.try_clone()?).metadata()?;
+        let named = cap_std::fs::File::from_std(reader.try_clone()?).metadata()?;
+        ensure!(
+            opened.dev() == named.dev() && opened.ino() == named.ino(),
+            "the transcript path no longer points to the live session"
+        );
+        ensure!(named.len() == len, "the transcript length changed");
+        let mut text = String::new();
+        reader
+            .read_to_string(&mut text)
+            .context("could not read the planning transcript")?;
+        ensure!(
+            text.len() as u64 == len,
+            "the transcript length changed while reading"
+        );
+        drop(guard);
+        parse_records(&text)
+            .map_err(|_| anyhow::anyhow!("the transcript contains a damaged record"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_write_failure(&self) -> File {
+        // Preserve the valid prefix and its lock, but make write_all fail
+        // without relying on mount permissions, privileges or disk capacity.
+        self.writer
+            .lock()
+            .unwrap()
+            .file
+            .replace(File::open(&self.path).unwrap())
+            .unwrap()
     }
 
     /// Path of the on-disk transcript (whether or not it opened successfully).
@@ -518,6 +594,10 @@ pub fn one_line(text: &str) -> String {
 pub fn read_records(path: &Path) -> Result<Vec<Record>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("read transcript {}", path.display()))?;
+    parse_records(&text)
+}
+
+fn parse_records(text: &str) -> Result<Vec<Record>> {
     let mut records = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let record: Record =

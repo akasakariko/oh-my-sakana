@@ -79,13 +79,19 @@ fn search(
     let mut bytes_left = 16 * 1024 * 1024u64;
     let mut partial = false;
     'walk: while let Some((rel, dir)) = pending.pop() {
-        for entry in dir.entries()?.flatten() {
+        let Some(children) = note_io(dir.entries(), &mut partial) else {
+            continue;
+        };
+        for entry in children {
             ensure!(!cancel.is_cancelled(), "search cancelled");
             entries += 1;
             if entries > 10_000 || bytes_left == 0 || output.len() >= 16_384 {
                 partial = true;
                 break 'walk;
             }
+            let Some(entry) = note_io(entry, &mut partial) else {
+                continue;
+            };
             let name = entry.file_name();
             if name.to_string_lossy().starts_with('.') {
                 continue;
@@ -95,14 +101,15 @@ fn search(
             if !policy.check_read(&full) {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else {
+            let Some(kind) = note_io(entry.file_type(), &mut partial) else {
                 continue;
             };
             if kind.is_dir() {
                 if name != "node_modules" && name != "target" {
                     if pending.len() >= 128 {
                         partial = true;
-                    } else if let Ok(child) = dir.open_dir_nofollow(&name) {
+                    } else if let Some(child) = note_io(dir.open_dir_nofollow(&name), &mut partial)
+                    {
                         pending.push((path, child));
                     }
                 }
@@ -118,15 +125,19 @@ fn search(
             if query.is_empty() {
                 continue;
             }
-            let Ok(file) = policy.open_confined_read(&full) else {
+            let Some(file) = note_io(policy.open_confined_read(&full), &mut partial) else {
                 continue;
             };
             let limit = bytes_left.min(512 * 1024);
             let mut bytes = Vec::new();
-            file.take(limit).read_to_end(&mut bytes)?;
+            let read = file.take(limit).read_to_end(&mut bytes);
             bytes_left -= bytes.len() as u64;
-            partial |= bytes.len() as u64 == limit;
-            let Ok(text) = std::str::from_utf8(&bytes) else {
+            if note_io(read, &mut partial).is_none() {
+                continue;
+            }
+            let capped = bytes.len() as u64 == limit;
+            partial |= capped;
+            let Some(text) = text_prefix(&bytes, capped) else {
                 continue;
             };
             for (index, line) in text.lines().enumerate() {
@@ -148,6 +159,22 @@ fn search(
         output.push_str("No matches.");
     }
     Ok(output)
+}
+
+/// Ignore an inaccessible entry, not the fact that this walk was incomplete.
+fn note_io<T, E>(result: Result<T, E>, partial: &mut bool) -> Option<T> {
+    result.inspect_err(|_| *partial = true).ok()
+}
+
+fn text_prefix(bytes: &[u8], capped: bool) -> Option<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        // A byte cap may split the last codepoint in a valid text file.
+        Err(err) if capped && err.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -213,6 +240,60 @@ mod tests {
         }
         token.cancel();
         assert!(invoke("search_repo", r#"{"query":""}"#).await.is_err());
+    }
+
+    #[test]
+    fn capped_utf8_search_keeps_earlier_matches_but_ignores_invalid_utf8() {
+        let project = tempfile::tempdir().unwrap();
+        let mut bytes = b"needle\n".to_vec();
+        bytes.resize(512 * 1024 - 1, b'x');
+        bytes.extend_from_slice("é\n".as_bytes());
+        std::fs::write(project.path().join("capped.txt"), &bytes).unwrap();
+        std::fs::write(project.path().join("invalid.txt"), b"needle\n\xff").unwrap();
+        std::fs::write(project.path().join("incomplete.txt"), b"needle\n\xc3").unwrap();
+        let result = search(
+            project.path(),
+            Path::new("."),
+            "needle",
+            &Policy::planning(project.path()),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(result.contains("capped.txt:1: needle"), "{result}");
+        assert!(
+            !result.contains("invalid.txt") && !result.contains("incomplete.txt"),
+            "{result}"
+        );
+        assert!(result.contains("[Partial results"), "{result}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inaccessible_subtree_keeps_other_matches_and_marks_results_partial() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = tempfile::tempdir().unwrap();
+        let inaccessible = project.path().join("private");
+        std::fs::create_dir_all(&inaccessible).unwrap();
+        std::fs::write(inaccessible.join("missing.txt"), "needle").unwrap();
+        std::fs::write(project.path().join("visible.txt"), "needle").unwrap();
+        let restore_perms = std::fs::metadata(&inaccessible).unwrap().permissions();
+        std::fs::set_permissions(&inaccessible, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let can_read = std::fs::read_dir(&inaccessible).is_ok();
+        let result = search(
+            project.path(),
+            Path::new("."),
+            "needle",
+            &Policy::planning(project.path()),
+            &CancellationToken::new(),
+        );
+        std::fs::set_permissions(&inaccessible, restore_perms).unwrap();
+        let result = result.unwrap();
+        assert!(result.contains("visible.txt:1: needle"), "{result}");
+        if !can_read {
+            assert!(!result.contains("missing.txt"), "{result}");
+            assert!(result.contains("[Partial results"), "{result}");
+        }
     }
 
     #[test]

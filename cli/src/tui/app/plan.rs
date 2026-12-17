@@ -137,6 +137,15 @@ impl App {
         });
     }
 
+    /// Approval failed before changing the conversation. Retain the plan,
+    /// but require another explicit choice. Never claim it was saved.
+    pub(in crate::tui) fn implementation_blocked(&mut self, plan: String, error: &anyhow::Error) {
+        if let Some(planning) = &mut self.planning {
+            planning.proposal = Some(plan);
+        }
+        self.note(format!("· Implementation did not start: {error:#}. Still in Plan mode. Review with /plan or save the proposal with /copy."));
+    }
+
     /// Submit to the restored agent, bypassing command parsing and prompt
     /// history. A fresh session gets only the reviewed plan, not prior turns.
     pub(in crate::tui) fn implement_plan(&mut self, plan: String, fresh: bool) {
@@ -272,6 +281,49 @@ mod tests {
         app.choose_plan(Decision::Here);
         assert!(app.modal.is_none());
         assert_eq!(app.take_request(), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_handoff_keeps_the_plan_and_requires_a_new_choice() {
+        for fresh in [false, true] {
+            let mut app = mk();
+            app.start_planning("investigate".into());
+            answer(
+                &mut app,
+                "<proposed_plan>reviewed</proposed_plan>",
+                EventMsg::TurnComplete,
+            );
+            let select = if fresh { KeyCode::Up } else { KeyCode::Down };
+            app.on_term_event(k(select));
+            app.on_term_event(k(KeyCode::Enter));
+            let Some(Request::Implement { plan, .. }) = app.take_request() else {
+                panic!("expected explicit approval")
+            };
+            app.implementation_blocked(plan, &anyhow::anyhow!("could not restore the transcript"));
+
+            assert!(app.planning.is_some() && !app.is_busy());
+            assert!(app.take_request().is_none());
+            assert!(
+                matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("Still in Plan mode") && !t.contains("available via /resume"))
+            );
+            app.run_slash("plan", "");
+            assert!(app.modal.is_some());
+            app.on_term_event(k(KeyCode::Enter));
+            assert!(
+                app.take_request().is_none(),
+                "retry still requires explicit selection"
+            );
+            app.run_slash("plan", "");
+            app.on_term_event(k(select));
+            app.on_term_event(k(KeyCode::Enter));
+            assert_eq!(
+                app.take_request(),
+                Some(Request::Implement {
+                    plan: "reviewed".into(),
+                    fresh
+                })
+            );
+        }
     }
 
     #[tokio::test]
