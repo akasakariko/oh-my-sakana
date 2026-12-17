@@ -892,11 +892,15 @@ pub async fn invoke_wasm_tool(
     let cancel = tool_args.cancel().clone();
     let policy = tool_args.policy().clone();
     let mut task = tokio::task::spawn_blocking(move || {
+        // A call may be cancelled while it waits for a blocking worker.
+        if cancel.is_cancelled() {
+            bail!(ToolCancelled("cancelled"));
+        }
         module.invoke_with_preopens(&tool_name, &args_json, &preopens, Some(policy))
     });
     tokio::select! {
-        _ = cancel.cancelled() => {
-            // A blocking task cannot be aborted, and the store's epoch
+        _ = tool_args.cancel().cancelled() => {
+            // A running blocking task cannot be aborted, and the store's epoch
             // deadline cannot be tripped from another thread without aging
             // every other store on the shared engine. So cancellation waits
             // the component out (bounded by its own deadline): reporting
@@ -2209,25 +2213,29 @@ tools = ["get_weather"]
     /// Invoke the `increment` tool on `file`, mounting `dir` writable — the
     /// full path a real call takes, `invoke_wasm_tool` and its preopens
     /// included, so the module actually touches the filesystem.
-    async fn call_increment(tool: &Arc<WasmTool>, dir: &Path, file: &Path) -> ToolOutput {
+    async fn call_increment(
+        tool: &Arc<WasmTool>,
+        dir: &Path,
+        file: &Path,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<ToolOutput> {
         let (_spec, tool_impl) = tool
             .registrations()
             .into_iter()
             .find(|(spec, _)| spec.name() == "increment")
             .expect("increment tool registered");
         let args = serde_json::json!({ "path": file }).to_string();
-        let cancel = CancellationToken::new();
         let policy = Policy::workspace_write([dir.to_path_buf()]);
         let tool_args = ToolArgs::new(
             &args,
             dir,
             &policy,
-            &cancel,
+            cancel,
             AgentState::test_default(LlmClient::new_null()),
             "test-session",
         )
         .unwrap();
-        tool_impl.invoke(tool_args).await.unwrap()
+        tool_impl.invoke(tool_args).await
     }
 
     /// A disk-installed module reads and writes a workspace file through the
@@ -2239,13 +2247,68 @@ tools = ["get_weather"]
         let file = dir.path().join("counter.txt");
         let module = increment_module();
 
-        let first = call_increment(&module, dir.path(), &file).await;
+        let cancel = CancellationToken::new();
+        let call = || call_increment(&module, dir.path(), &file, &cancel);
+
+        let first = call().await.unwrap();
         assert_eq!(first.exit_code, None, "{}", first.output);
         assert_eq!(first.output, "0");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "0");
 
-        assert_eq!(call_increment(&module, dir.path(), &file).await.output, "1");
-        assert_eq!(call_increment(&module, dir.path(), &file).await.output, "2");
+        assert_eq!(call().await.unwrap().output, "1");
+        assert_eq!(call().await.unwrap().output, "2");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "2");
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_increment_does_not_create_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("counter.txt");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = call_increment(&increment_module(), dir.path(), &file, &cancel)
+            .await
+            .unwrap_err();
+        assert!(err.is::<ToolCancelled>(), "{err:#}");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn increment_cancelled_while_queued_does_not_change_the_file() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("counter.txt");
+            std::fs::write(&file, "41").unwrap();
+            let module = increment_module();
+            let cancel = CancellationToken::new();
+
+            // Occupy both workers and poll once to enqueue the real WASM call.
+            // A second slot lets WASI filesystem I/O finish even if the guard regresses.
+            let blockers = [(); 2].map(|()| {
+                let (release, gate) = tokio::sync::oneshot::channel::<()>();
+                (
+                    release,
+                    tokio::task::spawn_blocking(move || gate.blocking_recv()),
+                )
+            });
+            let call = call_increment(&module, dir.path(), &file, &cancel);
+            tokio::pin!(call);
+            assert!(futures::poll!(&mut call).is_pending());
+            cancel.cancel();
+            for (release, blocker) in blockers {
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+            }
+
+            let err = call.await.unwrap_err();
+            assert!(err.is::<ToolCancelled>(), "{err:#}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "41");
+        });
     }
 }
