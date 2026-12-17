@@ -196,7 +196,17 @@ credentials. A namespaced model such as `vendor/atlas` is written
 `SAKANA_PROVIDER` selects another default. `--model` overrides
 `SAKANA_MODEL` and the saved picker choice. A catalog failure does not
 remove other providers; use an explicit model if a gateway lacks `/models`.
-Only Responses-compatible gateways and the existing ChatGPT transport are supported.
+With a single legacy provider and no cached catalog, slash-containing names stay literal; use a bare slug to select an unprefixed model. With a catalog, an exact suffix wins, then an exact literal model ID.
+New sessions record their provider/account, endpoint identity and wire model.
+Opening one with `/resume` or `oms resume` restores that destination even
+after a global picker change. If it is unavailable, restore the configuration
+or use an explicit `oms --model provider/model resume SESSION` to authorize
+a different destination. An old transcript without provider information is
+readable; choose a model explicitly before sending it. On a provider/model
+switch, visible history and function calls/results carry over; private
+reasoning and opaque provider output items do not.
+
+Built-in [DeepSeek, OpenCode Go and Command Code GOAT](../docs/PROVIDER_PRESETS.md) presets use those services' official Responses routes. Models available only through other protocols are not offered by these presets.
 
 ## Updates
 

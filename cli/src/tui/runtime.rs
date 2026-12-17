@@ -300,14 +300,37 @@ impl Runtime {
             }
             // Opened before the current one closes, so a session held by
             // another process leaves this one untouched.
-            Resumption::Switch(id) => match self.respawn(self.client()?, id.clone()) {
-                Ok(convo) => {
-                    std::mem::replace(&mut self.convo, convo).shutdown().await;
-                    self.app.rebind(self.convo.submitter());
-                    self.app.show_resumed_session(id);
+            Resumption::Switch(id) => {
+                let opened = async {
+                    let mut settings =
+                        self.app
+                            .client_settings()
+                            .for_session(&self.store, &id, false)?;
+                    let unknown = ClientSettings::needs_destination(&self.store, &id)?;
+                    let client = if unknown {
+                        LlmClient::new_null()
+                    } else {
+                        prepare_client(&mut settings).await?
+                    };
+                    let convo = self.respawn(client, id.clone())?;
+                    Ok::<_, anyhow::Error>((settings, convo, unknown))
                 }
-                Err(in_use) => self.app.note(format!("· {in_use}")),
-            },
+                .await;
+                match opened {
+                    Ok((settings, convo, unknown)) => {
+                        std::mem::replace(&mut self.convo, convo).shutdown().await;
+                        self.quota_rx = None;
+                        self.app.restore_settings(settings);
+                        self.app.rebind(self.convo.submitter());
+                        self.app.show_resumed_session(id);
+                        if unknown {
+                            self.app.provider_blocked = Some(LEGACY_DESTINATION.into());
+                            self.app.note(format!("· {LEGACY_DESTINATION}"));
+                        }
+                    }
+                    Err(error) => self.app.note(format!("· Could not resume: {error:#}")),
+                }
+            }
             Resumption::Stay => {}
             Resumption::Quit => self.app.should_quit = true,
         }
@@ -336,6 +359,9 @@ impl Runtime {
 
     /// The client for the next conversation, from the app's current settings.
     fn client(&self) -> Result<LlmClient> {
+        if self.app.provider_blocked.is_some() {
+            return Ok(LlmClient::new_null());
+        }
         super::client(&self.app.client_settings())
     }
 
@@ -452,6 +478,39 @@ impl Runtime {
     }
 }
 
+/// Resolve account-specific catalog defaults only *after* deciding which
+/// session/provider is being opened. A failing default must not touch another
+/// provider's credentials or prevent resuming a working session.
+const LEGACY_DESTINATION: &str = "This legacy conversation has no recorded provider. Use /model provider/model to choose where its history may be sent.";
+
+async fn prepare_client(settings: &mut ClientSettings) -> Result<LlmClient> {
+    let (provider, slug) = sakanacode_core::providers::selection(&settings.model)?;
+    if provider.is_chatgpt() {
+        sakanacode_core::chatgpt::check()?;
+        let ids = sakanacode_core::model_catalog::refresh_provider(provider).await?;
+        if !settings.model_named {
+            let id = ids
+                .iter()
+                .find(|id| id.as_str() == slug)
+                .or_else(|| ids.first())
+                .ok_or_else(|| anyhow::anyhow!("no models available for this ChatGPT account"))?;
+            settings.model = provider.reference(id);
+        } else {
+            anyhow::ensure!(
+                ids.iter().any(|id| id == slug),
+                "ChatGPT account does not offer {slug}"
+            );
+        }
+        let offered = sakanacode_core::model_catalog::reasoning_efforts(&settings.model);
+        settings.effort = settings
+            .effort
+            .take()
+            .filter(|e| offered.contains(e))
+            .or_else(|| offered.first().cloned());
+    }
+    super::client(settings)
+}
+
 /// The session event loop. Chat, tool details and the in-session picker
 /// share one alternate screen, including while a response is streaming.
 pub(super) async fn run(
@@ -463,8 +522,6 @@ pub(super) async fn run(
     resume: super::Resume,
     store: Arc<SessionStore>,
 ) -> Result<()> {
-    // Report missing provider configuration before querying the terminal.
-    let client = super::client(&settings)?;
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     let middleware_notes = super::middleware_notes(&cwd);
@@ -506,6 +563,30 @@ pub(super) async fn run(
             }
         }
         other => other,
+    };
+
+    let unknown = match &resume {
+        super::Resume::Session(id) | super::Resume::Fork(id) if !settings.resume_override => {
+            ClientSettings::needs_destination(&store, id)?
+        }
+        _ => false,
+    };
+    let mut settings = match &resume {
+        super::Resume::Session(id) | super::Resume::Fork(id) => {
+            settings.for_session(&store, id, settings.resume_override)?
+        }
+        _ => settings,
+    };
+    let (client, provider_error) = if unknown {
+        (LlmClient::new_null(), Some(LEGACY_DESTINATION.into()))
+    } else {
+        match prepare_client(&mut settings).await {
+        Ok(client) => (client, None),
+        Err(error) if matches!(&resume, super::Resume::Fresh) => {
+            (LlmClient::new_null(), Some(format!("Provider unavailable: {error:#}. Use /model to choose another provider, or configure the account and retry.")))
+        }
+        Err(error) => anyhow::bail!("cannot resume with the saved destination: {error:#}. Restore its credentials or explicitly use --model provider/model."),
+    }
     };
 
     // Past the client and engine checks, so a launch that ends there leaves
@@ -553,7 +634,8 @@ pub(super) async fn run(
     let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
 
     let (selected, _) = sakanacode_core::providers::selection(&settings.model)?;
-    let prefetched = selected.is_chatgpt().then_some(selected.id.as_str());
+    let prefetched =
+        (selected.is_chatgpt() && provider_error.is_none()).then_some(selected.id.as_str());
     let mut app = App::new(
         convo.submitter(),
         cwd.clone(),
@@ -581,6 +663,10 @@ pub(super) async fn run(
         app.note(note.clone());
     }
 
+    if let Some(message) = provider_error {
+        app.note(format!("· {message}"));
+        app.provider_blocked = Some(message);
+    }
     app.seed_catalog();
     let mut rt = Runtime {
         app,

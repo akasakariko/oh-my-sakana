@@ -13,7 +13,7 @@ use super::{App, Block};
 /// spawn, like the policy), which would kill the running turn.
 pub(super) fn run(app: &mut App, args: &str) {
     if !args.is_empty() {
-        match sakanacode_core::providers::selection(args) {
+        match sakanacode_core::providers::resolve_input(args) {
             Ok((provider, slug)) => {
                 let model = provider.reference(slug);
                 let offered = model_catalog::reasoning_efforts(&model);
@@ -84,10 +84,10 @@ impl App {
 
     /// Apply a `/model` or `/effort` pick and save it.
     pub(in crate::tui::app) fn apply_model_pick(&mut self, model: String, effort: Option<String>) {
-        if model == self.model && effort == self.effort {
+        if model == self.model && effort == self.effort && self.provider_blocked.is_none() {
             return;
         }
-        if sakanacode_core::providers::configured().len() > 1 {
+        if sakanacode_core::providers::configured().len() > 1 || self.provider_blocked.is_some() {
             let mut next = self.client_settings();
             next.model.clone_from(&model);
             if let Err(err) = next.client() {
@@ -95,6 +95,7 @@ impl App {
                 return;
             }
         }
+        self.provider_blocked = None;
         self.model_named = true;
         self.switch_model(model, effort);
         // Also the default for future runs; a save failure degrades to

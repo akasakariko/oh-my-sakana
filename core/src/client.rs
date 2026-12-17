@@ -194,6 +194,17 @@ impl LlmClient {
         }
     }
 
+    /// Persisted provider/account identity (absent for unscoped clients).
+    pub fn provider_key(&self) -> Option<&str> {
+        match self {
+            Self::Http(imp) => imp.provider_key(),
+            Self::Retryable(imp) => imp.provider_key(),
+            Self::Null => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
     /// The model's reasoning effort.
     pub fn reasoning_effort(&self) -> Option<&str> {
         match self {
@@ -237,14 +248,14 @@ impl LlmClient {
     pub fn from_env() -> Result<Self, anyhow::Error> {
         crate::providers::check()?;
         let model = std::env::var("SAKANA_MODEL").ok();
-        let provider = model
+        let named = model
             .as_deref()
-            .map(crate::providers::selection)
-            .transpose()?
-            .map_or_else(crate::providers::active, |(p, _)| p);
+            .map(crate::providers::resolve_input)
+            .transpose()?;
+        let provider = named.map_or_else(crate::providers::active, |(p, _)| p);
         let default;
-        let slug = if let Some(name) = &model {
-            crate::providers::selection(name)?.1
+        let slug = if let Some((_, slug)) = named {
+            slug
         } else if provider.is_chatgpt() {
             default = crate::model_catalog::model_ids_for(provider)
                 .into_iter()
@@ -252,13 +263,20 @@ impl LlmClient {
                 .context("set SAKANA_MODEL to a ChatGPT model slug")?;
             &default
         } else {
-            DEFAULT_MODEL
+            provider.preset_default_model().unwrap_or(DEFAULT_MODEL)
         };
         let http = if provider.is_chatgpt() {
             crate::chatgpt::check()?;
             HttpClient::chatgpt(slug)
         } else {
             let base_url = provider.resolved_base_url();
+            if let Some(name) = provider.required_api_key_env() {
+                anyhow::ensure!(
+                    provider.api_key_from_env().is_some(),
+                    "set {name} to use {}",
+                    provider.id
+                );
+            }
             let api_key = provider
                 .api_key_from_env()
                 .or_else(|| {

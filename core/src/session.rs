@@ -397,10 +397,11 @@ impl Session {
             return;
         }
         let client = self.agent_state.client();
-        if let Err(e) = store.opened(
+        if let Err(e) = store.opened_with_provider(
             &self.id,
             self.agent_state.cwd(),
             self.agent_state.ui_kind(),
+            client.provider_key(),
             client.model_id(),
             client.reasoning_effort(),
         ) {
@@ -2118,6 +2119,7 @@ mod tests {
                 tool_call_id: None,
                 exit_code: None,
                 response_items: Vec::new(),
+                response_origin: None,
                 response_id: None,
                 author: None,
                 is_cmd: false,
@@ -2913,6 +2915,7 @@ mod tests {
             }]),
             tool_call_id: None,
             response_items: Vec::new(),
+            response_origin: None,
             response_id: None,
             author: None,
             is_cmd: false,

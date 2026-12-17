@@ -110,18 +110,22 @@ async fn run_inner(
         label: engine_label,
     } = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     let model = client.model.clone();
+    let named_or_cached = client.model_named
+        || !sakanacode_core::model_catalog::model_ids_for(providers::selection(&model)?.0)
+            .is_empty();
     let (provider, _) = providers::selection(&model)?;
     let client = client
         .client()?
         .with_metadata([("client", "Sakana Code (headless)")])
-        .with_client_name(&format!(
-            "sakana-code-cli-headless/{}",
-            crate::update::VERSION
-        ))
+        .with_client_name(&format!("oh-my-sakana/{}", crate::update::VERSION))
         .with_retry();
     // Only for the model catalog; no picker reads the answer.
     if !provider.is_chatgpt() {
-        let _ = sakanacode_core::model_catalog::refresh_provider(provider).await;
+        if named_or_cached {
+            tokio::spawn(sakanacode_core::model_catalog::refresh_provider(provider));
+        } else {
+            let _ = sakanacode_core::model_catalog::refresh_provider(provider).await;
+        }
     }
     // Bind the permission mode as the session policy at spawn, as in the TUI.
     let mut convo = spawn::spawn(

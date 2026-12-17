@@ -106,7 +106,7 @@ oms doctor
 ```
 
 `oms doctor` checks local settings without sending a model request.
-If you use `$SAKANA_HOME/providers.json` (default `~/.sakana/providers.json`), the first entry is the default. [Configure multiple providers](cli/README.md#multiple-providers) and switch with `/model provider/model` or `--model provider/model`.
+If you use `$SAKANA_HOME/providers.json` (default `~/.sakana/providers.json`), the first entry is the default. [Configure multiple providers](cli/README.md#multiple-providers), including [DeepSeek, OpenCode Go and Command Code GOAT](docs/PROVIDER_PRESETS.md), and switch with `/model provider/model` or `--model provider/model`.
 
 For API key providers, the CLI reads keys from environment variables.
 Without a custom endpoint, set `SAKANA_API_KEY` for the default Sakana API. The same settings apply to `oms exec` and

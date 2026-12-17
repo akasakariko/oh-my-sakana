@@ -87,11 +87,12 @@ async fn run(args: Cli) -> Result<()> {
     // A qualified flag may pick a different provider from the default. Do
     // not authenticate to the default to resolve a model belonging elsewhere.
     let env_model = std::env::var("SAKANA_MODEL").ok();
-    let explicit = args
-        .model
-        .as_deref()
-        .or(env_model.as_deref())
-        .filter(|m| !m.trim().is_empty());
+    let explicit = [args.model.as_deref(), env_model.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|m| !m.trim().is_empty())
+        .map(providers::resolve_input)
+        .transpose()?;
     // An explicitly selected provider overrides a saved choice on another.
     if std::env::var_os("SAKANA_PROVIDER").is_some()
         && saved.model.as_deref().is_some_and(|model| {
@@ -108,17 +109,19 @@ async fn run(args: Cli) -> Result<()> {
     {
         saved = Default::default();
     }
-    let selected = explicit
-        .or(saved.model.as_deref())
-        .map(providers::selection)
-        .transpose()?
-        .map_or_else(providers::active, |(p, _)| p);
+    let selected = if let Some((provider, _)) = explicit {
+        provider
+    } else {
+        saved
+            .model
+            .as_deref()
+            .map(providers::selection)
+            .transpose()?
+            .map_or_else(providers::active, |(provider, _)| provider)
+    };
     let mut listed = model_catalog::model_ids_for(selected);
     if selected.is_chatgpt()
-        && matches!(
-            &args.command,
-            None | Some(Command::Exec { .. } | Command::Resume { .. })
-        )
+        && (args.prompt.is_some() || matches!(&args.command, Some(Command::Exec { .. })))
     {
         listed = model_catalog::refresh_provider(selected).await?;
         anyhow::ensure!(
@@ -129,26 +132,23 @@ async fn run(args: Cli) -> Result<()> {
             providers::selection(m).is_ok_and(|(_, slug)| listed.iter().any(|m| m == slug))
         });
     }
-    let scoped = |id: String| -> Result<String> {
-        let (p, slug) = providers::selection(&id)?;
-        Ok(p.reference(slug))
-    };
     let listed = listed
         .into_iter()
         .map(|id| selected.reference(&id))
         .collect::<Vec<_>>();
+    let listed = if listed.is_empty() {
+        selected
+            .preset_default_model()
+            .map(|slug| vec![selected.reference(slug)])
+            .unwrap_or(listed)
+    } else {
+        listed
+    };
     let (model, effort, model_named) = resolve_model(
         [
-            args.model
-                .clone()
-                .filter(|v| !v.trim().is_empty())
-                .map(scoped)
-                .transpose()?,
-            env_model
-                .filter(|v| !v.trim().is_empty())
-                .map(scoped)
-                .transpose()?,
-            saved.model.map(scoped).transpose()?,
+            explicit.map(|(p, slug)| p.reference(slug)),
+            None,
+            saved.model,
         ],
         [
             args.effort.clone().filter(|e| !e.is_empty()),
@@ -160,6 +160,7 @@ async fn run(args: Cli) -> Result<()> {
     let (provider, slug) = providers::selection(&model)?;
     let client = spawn::ClientSettings {
         model: provider.reference(slug),
+        resume_override: args.model.as_deref().is_some_and(|m| !m.trim().is_empty()),
         model_named,
         effort,
         web_search,

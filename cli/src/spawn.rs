@@ -28,6 +28,9 @@ use crate::cli::PermissionMode;
 pub fn model_api_key(provider: &providers::Provider) -> Result<String> {
     let base_url = provider.resolved_base_url();
     let key = provider.api_key_from_env().unwrap_or_default();
+    if let Some(name) = provider.required_api_key_env() {
+        anyhow::ensure!(!key.is_empty(), "set {name} to use {}", provider.id);
+    }
     anyhow::ensure!(
         !key.is_empty()
             || base_url.trim_end_matches('/')
@@ -44,12 +47,51 @@ pub struct ClientSettings {
     /// Whether the flag or the environment named the model; one that neither
     /// named follows the model list.
     pub model_named: bool,
+    /// Only an explicit launch flag may override an indexed session destination.
+    pub resume_override: bool,
     /// `None` only when the model offers none.
     pub effort: Option<String>,
     pub web_search: bool,
 }
 
 impl ClientSettings {
+    /// Unknown old destinations may be read, but never implicitly receive a
+    /// transcript via a guessed provider on the next prompt.
+    pub fn needs_destination(store: &SessionStore, id: &str) -> Result<bool> {
+        Ok(store.get(id)?.is_none_or(|row| row.provider.is_none()))
+    }
+
+    pub fn for_session(
+        &self,
+        store: &SessionStore,
+        id: &str,
+        override_saved: bool,
+    ) -> Result<Self> {
+        let mut restored = self.clone();
+        if override_saved {
+            return Ok(restored);
+        }
+        if let Some(row) = store.get(id)? {
+            let provider = if let Some(key) = &row.provider {
+                providers::configured().iter().find(|p| p.session_key() == *key)
+                    .with_context(|| format!("session {id} uses unavailable provider {key}; restore its configuration or explicitly run oms --model provider/model resume {id}"))?
+            } else {
+                // No endpoint was recorded by older versions. Don't invent one;
+                // retain the legacy default and the session's literal wire slug.
+                providers::active()
+            };
+            if !row.model.is_empty() {
+                restored.model = provider.reference(&row.model);
+                restored.model_named = true;
+                let offered = provider.efforts_for(&row.model);
+                restored.effort = Some(row.reasoning_effort)
+                    .filter(|e| offered.contains(e))
+                    .or_else(|| offered.first().cloned());
+            }
+        }
+        Ok(restored)
+    }
+
     pub fn client(&self) -> Result<LlmClient> {
         let (provider, slug) = providers::selection(&self.model)?;
         let http = if provider.is_chatgpt() {

@@ -1,0 +1,232 @@
+"""Exercise actual pinned provider destinations without remote calls or credentials.
+
+Linux/macOS: python3 cli/tests/provider_presets.py /path/to/oms
+Requires Python and openssl. The loopback fixture only speaks canned HTTPS for
+the three known hosts. It does not forward connections or modify the system CA.
+"""
+import errno
+import fcntl
+import http.server
+import json
+import os
+from pathlib import Path
+import pty
+import secrets
+import select
+import signal
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+
+# host: config ID, key variable, catalog path, inference path, canned catalog
+SERVICES = {
+    "api.deepseek.com": ("deepseek", "DEEPSEEK_API_KEY", "/models", "/responses",
+        [{"id": "deepseek-flash"}, {"id": "deepseek-v4-pro"}]),
+    "opencode.ai": ("opencode-go", "OPENCODE_API_KEY", "/inference/go/v1/models",
+        "/inference/go/openai/v1/responses",
+        [{"id": "kimi-k3", "type": "chat", "limit": {"context": 64000},
+          "capabilities": {"tools": {"supported": True}}},
+         {"id": "not-a-chat-model", "type": "embedding"}]),
+    "api.commandcode.ai": ("commandcode-goat", "CMD_API_KEY", "/provider/v1/models",
+        "/provider/v1/responses",
+        [{"id": "deepseek/deepseek-v4-flash", "supported_endpoints": ["/responses"]},
+         {"id": "messages-only", "supported_endpoints": ["/messages"]}]),
+}
+
+
+class QuietHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
+class Loopback(QuietHandler):
+    def do_CONNECT(self):
+        if self.path not in {host + ":443" for host in SERVICES}:
+            return self.send_error(403)
+        self.send_response_only(200, "Connection Established")
+        self.end_headers()
+        with self.server.tls.wrap_socket(self.connection, server_side=True) as sock:
+            ModelAPI(sock, self.client_address, self.server)
+
+
+class ModelAPI(QuietHandler):
+    def fixture(self, want):
+        host = self.headers.get("Host", "").removesuffix(":443")
+        service = SERVICES.get(host)
+        if not service or self.path != service[want]:
+            self.send_error(404)
+            return None
+        expected = None if service[0] == "commandcode-goat" and want == 2 else "Bearer " + self.server.keys[host]
+        if self.headers.get("Authorization") != expected:
+            self.send_error(401)
+            return None
+        return service
+
+    def body(self, data, mime):
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if service := self.fixture(2):
+            self.body(json.dumps({"data": service[4]}).encode(), "application/json")
+
+    def do_POST(self):
+        service = self.fixture(3)
+        if not service:
+            return
+        id_ = service[0]
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        sid = self.headers.get("x-session-id")
+        go_sid = self.headers.get("x-opencode-session")
+        self.server.posts.append((id_, payload, sid, go_sid, self.headers.get("User-Agent", "")))
+        # Exercise an entire local-tool round trip before the first final response.
+        if (id_ == "deepseek" and payload["model"] == "deepseek-flash"
+                and not any(i.get("call_id") == "call_fixture" for i in payload["input"])):
+            items = [
+                {"type": "reasoning", "id": "rs_fixture", "summary": [], "content":
+                 [{"type": "reasoning_text", "text": "fixture-only"}]},
+                {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture",
+                 "name": "read_file", "arguments": '{"path":"note.txt"}'},
+            ]
+            events = [{"type": "response.output_item.done", "output_index": n, "item": i}
+                      for n, i in enumerate(items)]
+        else:
+            text = "answer-" + id_ if payload.get("tools") else '{"kind":"none"}'
+            events = [{"type": "response.output_text.delta", "delta": text},
+                      {"type": "response.output_item.done", "output_index": 0, "item":
+                       {"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": text}]}}]
+        events.append({"type": "response.completed", "response": {"usage":
+                      {"input_tokens": 30, "output_tokens": 7, "total_tokens": 37}}})
+        wire = "".join("event: " + e["type"] + "\ndata: " + json.dumps(e) + "\n\n" for e in events)
+        self.body(wire.encode(), "text/event-stream")
+
+
+def ephemeral_tls(root):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=root, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=Temporary OMS test CA", "-keyout", "ca.key", "-out", "ca.pem")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=OMS test",
+            "-keyout", "leaf.key", "-out", "leaf.csr")
+    (root / "leaf.ext").write_text("basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n"
+                                   "subjectAltName=" + ",".join("DNS:" + h for h in SERVICES))
+    openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "1", "-extfile", "leaf.ext", "-out", "leaf.pem")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(root / "leaf.pem", root / "leaf.key")
+    return context
+
+
+def exercise(binary, root, fixture):
+    cfg = root / "config"
+    work = root / "project"
+    cfg.mkdir()
+    work.mkdir()
+    (work / "note.txt").write_text("fixture-result")
+    (cfg / "providers.json").write_text(json.dumps(
+        {"providers": [{"builtin": s[0]} for s in SERVICES.values()]}))
+    env = {"PATH": os.defpath, "HOME": str(root), "SAKANA_HOME": str(cfg),
+           "TERM": "xterm-256color", "SAKANA_THEME": "dark",
+           "SSL_CERT_FILE": str(root / "ca.pem"),
+           "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}",
+           **{s[1]: fixture.keys[h] for h, s in SERVICES.items()}}
+    pid, master = pty.fork()
+    if not pid:
+        os.chdir(work)
+        os.execve(binary, [binary, "--model", "deepseek/deepseek-flash"], env)
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 132, 0, 0))
+    screen = bytearray()
+    def wait(predicate, label):
+        deadline = time.monotonic() + 65
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            if select.select([master], [], [], .08)[0]:
+                try:
+                    screen.extend(os.read(master, 65536))
+                except OSError as e:
+                    if e.errno != errno.EIO:
+                        raise
+                    break
+        # Don't print request bodies or process environment on failure.
+        raise AssertionError(f"Timed out: {label}; received inference from {[p[0] for p in fixture.posts]}")
+    def enter(line):
+        os.write(master, b"\x1b[200~" + line.encode() + b"\x1b[201~")
+        time.sleep(.3)
+        os.write(master, b"\r")
+    def switch(model):
+        enter("/model " + model)
+        path = cfg / "state.json"
+        wait(lambda: path.is_file() and json.loads(path.read_text()).get("provider") == "builtin/" + model.split("/")[0],
+             "switch to " + model)
+        time.sleep(.3)
+    try:
+        wait(lambda: b"Ask Sakana Code" in screen, "first paint")
+        enter("first fixture turn")
+        wait(lambda: b"answer-deepseek" in screen, "DeepSeek tool round trip")
+        switch("opencode-go/kimi-k3")
+        enter("second fixture turn")
+        wait(lambda: b"answer-opencode-go" in screen, "OpenCode Go")
+        enter("/learn fixture rule")
+        wait(lambda: b"No new reusable lesson found" in screen, "OpenCode Go auxiliary request")
+        switch("commandcode-goat/deepseek/deepseek-v4-flash")
+        enter("third fixture turn")
+        wait(lambda: b"answer-commandcode-goat" in screen, "Command Code GOAT")
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        os.close(master)
+    posts = fixture.posts
+    assert [p[1]["model"] for p in posts] == [
+        "deepseek-flash", "deepseek-flash", "kimi-k3", "kimi-k3", "deepseek/deepseek-v4-flash"]
+    assert len({p[2] for p in posts}) == 1 and posts[0][2], "session ID changed"
+    assert all((p[3] == p[2] and "oh-my-sakana" in p[4]) if p[0] == "opencode-go"
+               else p[3] is None for p in posts)
+    assert all(t["type"] != "web_search" for p in posts for t in p[1].get("tools", []))
+    inputs = posts[1][1]["input"]
+    assert any(i.get("type") == "reasoning" and i["id"] == "rs_fixture" for i in inputs)
+    assert any(i.get("type") == "function_call_output" and i["call_id"] == "call_fixture"
+               and "fixture-result" in i["output"] for i in inputs)
+    assert all("first fixture turn" in json.dumps(p[1]["input"]) for p in posts if p[1].get("tools"))
+    def headless(model):
+        return subprocess.run([binary, "--model", model, "-p", "fixture"], timeout=65,
+                              env=env, cwd=work, capture_output=True)
+    count = len(posts)
+    rejected = headless("commandcode-goat/messages-only")
+    assert rejected.returncode != 0 and len(posts) == count, "Messages-only model reached inference"
+    assert headless("deepseek/deepseek-v4-pro").returncode == 0
+    assert any(t["type"] == "web_search" for t in posts[-1][1]["tools"])
+    for path in cfg.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            assert all(key.encode() not in data for key in fixture.keys.values())
+    assert all(key.encode() not in screen for key in fixture.keys.values())
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as fixture:
+            fixture.keys = {host: secrets.token_hex(12) for host in SERVICES}
+            fixture.posts = []
+            fixture.tls = ephemeral_tls(root)
+            threading.Thread(target=fixture.serve_forever, daemon=True).start()
+            try:
+                exercise(os.path.abspath(sys.argv[1]), root, fixture)
+            finally:
+                fixture.shutdown()
+    print("PASS: named provider TUI switching, exact HTTPS paths, isolated keys, tool replay, "
+          "session affinity, capabilities and unsupported-model rejection")

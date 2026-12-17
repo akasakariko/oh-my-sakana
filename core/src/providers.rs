@@ -1,5 +1,8 @@
 //! Immutable provider registry. A selection binds endpoint and credentials together.
 
+mod presets;
+pub(crate) use presets::Preset;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -136,6 +139,8 @@ impl Default for Quota {
 /// One `providers.json` entry.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct Provider {
+    #[serde(skip)]
+    pub(crate) preset: Option<Preset>,
     pub id: String,
     pub base_url: String,
     /// The efforts this provider's models accept.
@@ -161,6 +166,7 @@ impl Provider {
     fn chatgpt() -> Self {
         Self {
             id: "chatgpt".into(),
+            preset: None,
             base_url: crate::chatgpt::RESOURCE.to_owned(),
             reasoning_efforts: Vec::new(),
             model_override: BTreeMap::new(),
@@ -178,9 +184,33 @@ impl Provider {
                 "chatgpt-{}",
                 crate::chatgpt::account().unwrap_or_default()
             ))
+        } else if let Some(preset) = self.preset {
+            Cow::Borrowed(preset.cache_key())
         } else {
             Cow::Borrowed(&self.id)
         }
+    }
+
+    /// Bind saved conversations and opaque output to the actual destination,
+    /// not just a reusable alias. Never persist a URL that might contain a key.
+    pub fn session_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let url = self.resolved_base_url();
+        format!(
+            "{}@{:x}",
+            self.cache_key(),
+            Sha256::digest(url.trim_end_matches('/').as_bytes())
+        )
+    }
+
+    /// A safe initial wire slug for explicitly enabled built-ins.
+    pub fn preset_default_model(&self) -> Option<&'static str> {
+        self.preset.map(Preset::default_model)
+    }
+
+    /// Dedicated API key required by this built-in; custom endpoints may be keyless.
+    pub fn required_api_key_env(&self) -> Option<&'static str> {
+        self.preset.map(Preset::key_env)
     }
 
     /// Qualified picker/persistence reference in multi-provider setups.
@@ -251,12 +281,21 @@ impl Provider {
             self.resolved_base_url().trim_end_matches('/'),
             rel_path
         );
+        let url = if rel_path == "models" {
+            self.preset
+                .and_then(Preset::models_url_override)
+                .unwrap_or(&url)
+        } else {
+            &url
+        };
         let mut request = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("default HTTP client")
-            .get(&url);
-        if !api_key.trim().is_empty() {
+            .get(url);
+        let public_catalog =
+            rel_path == "models" && self.preset.is_some_and(Preset::public_catalog);
+        if !public_catalog && !api_key.trim().is_empty() {
             request = request.bearer_auth(api_key);
         }
         request
@@ -295,6 +334,9 @@ impl Provider {
 
         let mut models: Vec<ModelMetadata> = Vec::with_capacity(parsed.data.len());
         for mut value in parsed.data {
+            if self.preset.is_some_and(|p| !p.normalize_model(&mut value)) {
+                continue;
+            }
             let updates = value
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -391,11 +433,13 @@ pub fn bundled() -> &'static Provider {
 
 static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
     let implicit = || {
-        if std::env::var("SAKANA_PROVIDER").as_deref() == Ok("chatgpt") {
-            vec![Provider::chatgpt()]
-        } else {
-            vec![bundled().clone()]
-        }
+        let selected = std::env::var("SAKANA_PROVIDER").ok();
+        vec![match selected.as_deref() {
+            Some("chatgpt") => Provider::chatgpt(),
+            id => id
+                .and_then(Preset::named)
+                .map_or_else(|| bundled().clone(), Preset::provider),
+        }]
     };
     let mut providers = match file_path() {
         Some(path) => match std::fs::read_to_string(&path) {
@@ -454,6 +498,32 @@ pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
     Ok((active(), reference))
 }
 
+/// Resolve human input before converting it into an unambiguous internal
+/// reference. Older configurations sent the entire model string on the wire.
+pub fn resolve_input(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
+    let (provider, slug) = selection(reference)?;
+    let text = reference.trim();
+    if slug != text {
+        let catalog = crate::model_catalog::model_ids_for(provider);
+        let known =
+            |id: &str| catalog.iter().any(|s| s == id) || provider.model_override.contains_key(id);
+        // As in Pi: an exact suffix wins, then an exact literal ID. Without
+        // catalog evidence preserve the single-provider legacy interpretation.
+        // A repeated provider prefix explicitly qualifies that literal slug.
+        if !known(slug)
+            && (known(text)
+                || configured().len() == 1
+                    && provider.preset.is_none()
+                    && !provider.is_chatgpt()
+                    && catalog.is_empty()
+                    && !slug.starts_with(&format!("{}/", provider.id)))
+        {
+            return Ok((provider, text));
+        }
+    }
+    Ok((provider, slug))
+}
+
 /// The API-key variables of every provider in the user's file and the bundled
 /// one, so what the shell tools hide does not depend on the active provider.
 pub(crate) fn api_key_envs() -> &'static [String] {
@@ -463,6 +533,7 @@ pub(crate) fn api_key_envs() -> &'static [String] {
             .into_iter()
             .flatten()
             .flat_map(api_key_envs_in)
+            .chain(Preset::ALL.into_iter().map(|p| p.key_env().to_owned()))
             .collect()
     });
     &NAMES
@@ -528,14 +599,22 @@ fn parse_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
     anyhow::ensure!(!entries.is_empty(), "it lists no providers");
     let mut providers = Vec::<Provider>::with_capacity(entries.len());
     for entry in entries {
-        let provider: Provider =
-            if entry.get("builtin").is_some() {
-                anyhow::ensure!(entry == serde_json::json!({"builtin": "chatgpt"}),
-                "the built-in ChatGPT transport does not accept endpoint or credential overrides");
+        let provider: Provider = if let Some(builtin) = entry.get("builtin") {
+            let name = builtin.as_str().context("builtin must name a provider")?;
+            anyhow::ensure!(
+                entry.as_object().is_some_and(|o| o.len() == 1),
+                "built-in providers do not accept endpoint or credential overrides"
+            );
+            if name == "chatgpt" {
                 Provider::chatgpt()
             } else {
-                serde_json::from_value(entry)?
-            };
+                Preset::named(name)
+                    .with_context(|| format!("unknown built-in provider {name}"))?
+                    .provider()
+            }
+        } else {
+            serde_json::from_value(entry)?
+        };
         anyhow::ensure!(
             !provider.id.trim().is_empty()
                 && !provider.id.contains('/')

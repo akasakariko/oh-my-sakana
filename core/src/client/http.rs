@@ -44,9 +44,11 @@ pub struct Client {
     http: reqwest::Client,
     base_url: String,
     auth: Auth,
+    preset: Option<crate::providers::Preset>,
     model: String,
     /// Qualified catalog reference; never sent as the API model slug.
     catalog_ref: Option<String>,
+    provider_key: Option<String>,
     /// `reasoning.effort` for every request; `None` omits the field and leaves
     /// the effort to the provider's default.
     reasoning_effort: Option<String>,
@@ -91,8 +93,10 @@ impl Client {
                 .expect("default reqwest client must build"),
             base_url: base_url.trim_end_matches('/').to_owned(),
             auth,
+            preset: None,
             model,
             catalog_ref: None,
+            provider_key: None,
             reasoning_effort: None,
             enable_web_search: true,
             metadata: BTreeMap::new(),
@@ -121,8 +125,11 @@ impl Client {
     }
 
     /// Whether the `web_search` tool rides each request.
-    pub const fn web_search(&self) -> bool {
+    pub fn web_search(&self) -> bool {
         self.enable_web_search
+            && self
+                .preset
+                .is_none_or(|p| p.supports_web_search(&self.model))
     }
 
     /// The reasoning effort in force, if any (set via
@@ -143,8 +150,23 @@ impl Client {
     }
 
     pub fn with_provider(mut self, provider: &crate::providers::Provider) -> Self {
+        self.preset = provider.preset;
+        if let Some(preset) = self.preset {
+            self.client_name =
+                HeaderValue::from_static(concat!("oh-my-sakana/", env!("CARGO_PKG_VERSION")));
+            // Embedded clients may not have a parent conversation. Each bound
+            // client gets its own stable fallback; sessions override it on every turn.
+            if preset.session_header().is_some() && self.session_id.is_none() {
+                self.session_id = Some(crate::transcript::new_session_id());
+            }
+        }
         self.catalog_ref = Some(format!("{}/{}", provider.id, self.model));
+        self.provider_key = Some(provider.session_key());
         self
+    }
+
+    pub fn provider_key(&self) -> Option<&str> {
+        self.provider_key.as_deref()
     }
 
     pub fn catalog_ref(&self) -> Option<&str> {
@@ -188,11 +210,41 @@ impl Client {
         self
     }
 
+    fn with_session_headers(
+        &self,
+        mut request: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        if let Some(session_id) = &self.session_id {
+            if let Some(name) = self
+                .preset
+                .and_then(crate::providers::Preset::session_header)
+            {
+                request = request.header(name, session_id);
+            }
+            request = request.header("x-session-affinity", session_id);
+            request = request.header("x-session-id", session_id);
+        }
+        request
+    }
+
+    fn response_origin(&self) -> Option<String> {
+        self.provider_key
+            .as_ref()
+            .map(|p| format!("{p}/{}", self.model))
+    }
+
     /// Build request payload JSON.
     fn build_request_payload(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
+        let origin = self.response_origin();
         let input: Vec<Value> = messages
             .iter()
-            .flat_map(Message::to_response_items)
+            .flat_map(|m| {
+                if origin.is_some() && origin != m.response_origin && !m.response_items.is_empty() {
+                    m.portable_items()
+                } else {
+                    m.to_response_items()
+                }
+            })
             .collect();
         let mut body = serde_json::json!({
             "model": self.model,
@@ -221,7 +273,7 @@ impl Client {
         } else if !self.metadata.is_empty() {
             body["metadata"] = serde_json::json!(self.metadata);
         }
-        if self.enable_web_search {
+        if self.web_search() {
             tools.push(serde_json::json!({"type": "web_search"}));
         }
 
@@ -249,6 +301,13 @@ impl Client {
         let tools = tools.to_vec();
         let messages = messages.to_vec();
         Box::pin(async move {
+            if let (Some(preset), Auth::ApiKey(key)) = (self.preset, &self.auth) {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(Reply::cancelled_empty()),
+                    result = preset.validate_model(&self.model, key) => result?,
+                }
+            }
             let body = self.build_request_payload(&messages, &tools);
             let mut request = self
                 .http
@@ -260,10 +319,7 @@ impl Client {
                 Auth::ApiKey(key) if !key.trim().is_empty() => request.bearer_auth(key),
                 Auth::ApiKey(_) => request,
             };
-            if let Some(session_id) = &self.session_id {
-                request = request.header("x-session-affinity", session_id);
-                request = request.header("x-session-id", session_id);
-            }
+            let request = self.with_session_headers(request);
             let resp = match check_timeout_and_cancel(
                 || request.send(),
                 &cancel,
@@ -341,7 +397,7 @@ impl Client {
                     "stream ended before the response completed".to_owned(),
                 ));
             }
-            Ok(acc.into_reply())
+            Ok(acc.into_reply().with_origin(self.response_origin()))
         })
     }
 }
@@ -382,6 +438,34 @@ mod tests {
     use super::*;
     use crate::client::NullHandler;
     use crate::retry::MaybeRetryable;
+
+    #[test]
+    fn opaque_items_stay_with_origin_but_visible_text_and_tool_pairs_travel() {
+        let provider = |id: &str| {
+            serde_json::from_value::<crate::providers::Provider>(serde_json::json!({
+                "id": id, "base_url":format!("https://{id}.invalid"), "reasoning_efforts":[]
+            }))
+            .unwrap()
+        };
+        let a = Client::new("https://a.invalid", "", "same").with_provider(&provider("a"));
+        let b = Client::new("https://b.invalid", "", "same").with_provider(&provider("b"));
+        let mut reply = Message::assistant("checking").with_tool_calls([super::super::protocol::ToolCall {
+            id: "call-123".into(), kind:"function".into(),
+            function: super::super::protocol::FunctionCall { name:"read".into(), arguments:"{}".into() },
+        }]).with_response_items([serde_json::json!({"type":"reasoning","encrypted_content":"only-source"}),
+        serde_json::json!({"type":"function_call","id":"opaque-tool-id","call_id":"call-123","name":"read","arguments":"{}"})]);
+        reply.response_origin = a.response_origin();
+        let messages = [reply, Message::tool_result("call-123", "done")];
+        let payload =
+            |client: &Client| client.build_request_payload(&messages, &[])["input"].to_string();
+        assert!(payload(&a).contains("only-source"));
+        for other in [b, a.with_model("different")] {
+            let history = payload(&other);
+            assert!(!history.contains("only-source") && !history.contains("opaque-tool-id"));
+            assert!(history.contains("checking") && history.contains("done"));
+            assert_eq!(history.matches("call-123").count(), 2);
+        }
+    }
 
     #[test]
     fn chatgpt_uses_stateless_streaming_and_namespaced_functions_only_on_opt_in() {

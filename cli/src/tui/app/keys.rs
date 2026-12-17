@@ -339,6 +339,10 @@ impl App {
     }
 
     fn submit_draft(&mut self, text: String, is_cmd: bool) {
+        if let Some(message) = &self.provider_blocked {
+            self.note(format!("· {message}"));
+            return;
+        }
         let kept = clipboard::keep_images(&self.cwd, &self.session_id, self.composer.images());
         let attachments = match kept {
             Ok(images) => images,

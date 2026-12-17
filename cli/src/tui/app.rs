@@ -103,6 +103,8 @@ pub struct App {
     /// Whether the flag or the environment named the model (see
     /// [`ClientSettings::model_named`]).
     model_named: bool,
+    /// Fresh unconfigured sessions can still choose a provider without sending inference.
+    pub(super) provider_blocked: Option<String>,
     /// Reasoning effort sent with every request; `None` only when the model
     /// offers none. Changed with `/model`.
     effort: Option<String>,
@@ -204,12 +206,14 @@ impl App {
             model_named,
             effort,
             web_search,
+            ..
         } = client;
         let recent_sessions = session_picker::recent(&store, &cwd, &session_id);
         Self {
             submitter,
             model,
             model_named,
+            provider_blocked: None,
             effort,
             web_search,
             session_id,
@@ -289,7 +293,11 @@ impl App {
 
     /// Move an idle session to the model the discovered list gave it.
     fn follow_model_list(&mut self) {
-        if self.is_busy() || self.planning.is_some() || self.request.is_some() {
+        if self.provider_blocked.is_some()
+            || self.is_busy()
+            || self.planning.is_some()
+            || self.request.is_some()
+        {
             return;
         }
         let Some(model) = self.model_due.take().filter(|m| *m != self.model) else {
@@ -357,12 +365,21 @@ impl App {
         ClientSettings {
             model: self.model.clone(),
             model_named: self.model_named,
+            resume_override: false,
             effort: self.effort.clone(),
             web_search: self.web_search,
         }
     }
 
     /// Point the app at the submitter of a freshly respawned session.
+    pub fn restore_settings(&mut self, settings: ClientSettings) {
+        self.model = settings.model;
+        self.effort = settings.effort;
+        self.model_named = settings.model_named;
+        self.model_due = None;
+        self.provider_blocked = None;
+    }
+
     pub fn rebind(&mut self, submitter: Submitter) {
         self.learning = Default::default();
         self.planning = None;
@@ -598,6 +615,7 @@ pub(crate) mod test_support {
             ClientSettings {
                 model: "fugu".to_string(),
                 model_named: false,
+                resume_override: false,
                 effort: None,
                 web_search: true,
             },

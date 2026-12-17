@@ -53,6 +53,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.record()
+        if self.path == "/models" and getattr(self.server, "discovery_barrier", None):
+            self.server.discovery_barrier.wait(timeout=60)
         if self.path == "/models":
             data = {"data": [{"id": "vendor/shared", "context_window": self.server.window}]}
         elif self.path == "/usage":
@@ -63,10 +65,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.record(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        if getattr(self.server, "discovery_barrier", None):
+            self.server.discovery_barrier.set()
         if self.path != "/responses":
             return self.send_error(404)
         text = "answer-from-" + self.server.label
         events = [
+            {"type":"response.output_item.done","output_index":0,"item":{
+             "type":"reasoning","id":"opaque-" + self.server.label,"encrypted_content":"fixture-only"}},
+            {"type":"response.output_item.done","output_index":1,"item":{
+             "type":"message","role":"assistant","id":"message-" + self.server.label,
+             "content":[{"type":"output_text","text":text}]}},
             {"type": "response.output_text.delta", "delta": text},
             {"type": "response.completed", "response": {"usage":
              {"input_tokens": 30, "output_tokens": 5, "total_tokens": 35}}},
@@ -92,15 +101,23 @@ def exercise(binary, a, b, root):
         assert proc.returncode == 0, "headless command failed"
         return proc.stdout + proc.stderr
 
+    env["SAKANA_MODEL"] = "retired/atlas"
+    assert b"b/vendor/shared" in headless(["--model", "b/vendor/shared", "doctor"])
+    b.discovery_barrier = threading.Event()
     output = headless(["--model", "b/vendor/shared", "-p", "headless-marker"])
+    b.discovery_barrier = None
+    del env["SAKANA_MODEL"]
     assert b"answer-from-b" in output and not a.events
-    assert b.events[-1][3]["model"] == "vendor/shared"
+    assert next(e for e in reversed(b.events) if e[0] == "/responses")[3]["model"] == "vendor/shared"
     b.events.clear()
+    headless(["--model", "a/vendor/shared", "-p", "unique-session-A"])
+    old_id = next(e[2] for e in a.events if e[0] == "/responses")
+    a.events.clear()
 
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(work)
-        os.execve(binary, [binary, "--model", "a/vendor/shared"], env)
+        os.execve(binary, [binary], env)
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
     screen = bytearray()
     def wait(predicate, what):
@@ -126,17 +143,23 @@ def exercise(binary, a, b, root):
         time.sleep(0.3)  # a paste burst and a following Enter are separate input
         os.write(master, b"\r")
 
+    def saved_model():
+        states = list(config.glob("state*.json"))
+        return [json.loads(p.read_text()).get("provider") for p in states]
     try:
         wait(lambda: b"Ask Sakana Code" in screen and any(e[0] == "/models" for e in a.events)
              and any(e[0] == "/models" for e in b.events), "TUI and independent discovery")
+        wait(lambda: b"Provider unavailable" in screen, "recoverable fresh ChatGPT login error")
         enter("/model")
         wait(lambda: b"b/vendor/shared" in screen, "provider-qualified picker")
         os.write(master, b"\x1b")
         time.sleep(0.22)
+        enter("/model a/vendor/shared")
+        wait(lambda: "a" in saved_model(), "switch away from unconfigured default")
         enter("first-turn-marker")
         wait(lambda: b"answer-from-a" in screen, "first TUI answer")
         enter("/model b/vendor/shared")
-        wait(lambda: (config / "state.json").exists() or list(config.glob("state-chatgpt*.json")),
+        wait(lambda: "b" in saved_model(),
              "persisted switch")
         time.sleep(0.2)
         enter("/usage")
@@ -152,6 +175,9 @@ def exercise(binary, a, b, root):
         assert first[3]["reasoning"]["effort"] == a.effort
         assert second[3]["reasoning"]["effort"] == b.effort
         assert "first-turn-marker" in json.dumps(second[3]["input"])
+        assert "answer-from-a" in json.dumps(second[3]["input"])
+        assert "opaque-a" not in json.dumps(second[3]["input"])
+        assert "fixture-only" not in json.dumps(second[3]["input"])
         assert not any(e[0] == "/usage" for e in a.events)
         assert all(e[1] for e in a.events + b.events), "saw missing/wrong provider authorization"
         cache = json.loads((config / "models.json").read_text())
@@ -160,6 +186,21 @@ def exercise(binary, a, b, root):
         assert b"answer-from-b" in headless(["-p", "use-saved-selection"])
         log = (config / "cli-log.txt").read_text()
         assert "context_window: 16000" in log and "context_window: 64000" in log
+        # The global default is B; the old independent session belongs to A.
+        enter("/resume")
+        wait(lambda: b"Find" in screen, "in-session resume selector")
+        os.write(master, b"unique-session-A")
+        time.sleep(0.45)
+        os.write(master, b"\r")
+        wait(lambda: b"Resumed" in screen or b"resumed" in screen, "old session replay")
+        time.sleep(0.2)
+        enter("old-A-follow-up")
+        wait(lambda: any(e[0] == "/responses" and e[2] == old_id for e in a.events), "old A routing")
+        follow = next(e[3] for e in a.events if e[0] == "/responses" and e[2] == old_id)
+        assert "unique-session-A" in json.dumps(follow["input"])
+        assert "opaque-a" in json.dumps(follow["input"]), "same-model replay lost reasoning"
+        assert "second-turn-marker" not in json.dumps(follow["input"])
+        assert not any(e[2] == old_id for e in b.events)
         for key in (a.key.encode(), b.key.encode()):
             assert key not in screen and key not in output
             for path in config.rglob("*"):
@@ -173,10 +214,90 @@ def exercise(binary, a, b, root):
         os.waitpid(pid, 0)
         os.close(master)
 
+    def resume_turn(args, expected, marker):
+        # Check the CLI launch path independently of the live /resume picker.
+        pid, master = pty.fork()
+        if pid == 0:
+            os.chdir(work)
+            os.execve(binary, [binary, *args], env)
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
+        history = bytearray()
+        try:
+            sent = False
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                if any(e[0] == "/responses" and e[2] == old_id and
+                       marker in json.dumps(e[3]["input"]) for e in expected.events):
+                    return
+                if select.select([master], [], [], 0.08)[0]:
+                    history.extend(os.read(master, 65536))
+                if not sent and b"Resumed" in history:
+                    os.write(master, b"\x1b[200~" + marker.encode() + b"\x1b[201~")
+                    time.sleep(0.3)
+                    os.write(master, b"\r")
+                    sent = True
+            raise AssertionError("named resume did not reach the expected provider")
+        finally:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+            os.close(master)
+
+    resume_turn(["resume", old_id], a, "confirmed-resumed-at-a")
+    # A changed URL behind the same alias cannot silently receive the transcript.
+    repointed = dict(a.config(), base_url=b.config()["base_url"])
+    (config / "providers.json").write_text(json.dumps({"providers": [repointed, b.config()]}))
+    denied = subprocess.run([binary, "resume", old_id], cwd=work, env=env,
+                            capture_output=True, timeout=30)
+    assert denied.returncode and b"unavailable provider" in denied.stderr
+    assert not any(e[2] == old_id for e in b.events)
+
+    scoped_rows = {"providers": [b.config()]}
+    (config / "providers.json").write_text(json.dumps(scoped_rows))
+    denied = subprocess.run([binary, "resume", old_id], cwd=work, env=env,
+                            capture_output=True, timeout=30)
+    assert denied.returncode and b"unavailable provider" in denied.stderr
+    assert not any(e[2] == old_id for e in b.events)
+    resume_turn(["--model", "b/vendor/shared", "resume", old_id], b, "explicit-new-destination")
+
+
+def legacy_slug(binary, server, root):
+    """Cold legacy config, then a catalog with both slug interpretations."""
+    config = root / "legacy"
+    config.mkdir()
+    provider = server.config()
+    provider["id"] = "openrouter"
+    (config / "providers.json").write_text(json.dumps({"providers": [provider]}))
+    env = {"PATH": os.defpath, "HOME": str(root), "SAKANA_HOME": str(config),
+           "B_KEY": server.key, "SAKANA_MODEL": "openrouter/free"}
+    def run(*args):
+        proc = subprocess.run([binary, *args], cwd=root / "project", env=env,
+                              capture_output=True, timeout=120)
+        assert proc.returncode == 0, "legacy provider command failed"
+        return proc.stdout.decode()
+    def cache(ids):
+        data = {"providers": [{"id":"openrouter","models":[{"id":i} for i in ids]}]}
+        (config / "models.json").write_text(json.dumps(data))
+
+    run("-p", "legacy-cold-wire")
+    assert next(e for e in reversed(server.events) if e[0] == "/responses")[3]["model"] == "openrouter/free"
+    cache(["openrouter/free"])
+    # The internal reference contains the provider and the complete literal ID.
+    assert "openrouter/openrouter/free" in run("doctor")
+    cache(["openrouter/free", "free"])
+    # Exact qualified suffix wins the collision, like Pi. Both IDs are usable.
+    assert "  model      free" in run("doctor")
+    run("--model", "openrouter/openrouter/free", "-p", "qualified-literal")
+    assert next(e for e in reversed(server.events) if e[0] == "/responses")[3]["model"] == "openrouter/free"
+
 
 if __name__ == "__main__":
     with Endpoint("a", 16000, "low") as first, Endpoint("b", 64000, "high") as second:
         with tempfile.TemporaryDirectory() as tmp:
-            exercise(os.path.abspath(sys.argv[1]), first, second, pathlib.Path(tmp))
+            binary = os.path.abspath(sys.argv[1])
+            exercise(binary, first, second, pathlib.Path(tmp))
+            legacy_slug(binary, second, pathlib.Path(tmp))
     print("PASS: same-session provider switch, picker, qualified headless and saved selection, "
           "independent auth, history, effort, quota, and catalog windows")

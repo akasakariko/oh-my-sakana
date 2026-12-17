@@ -214,6 +214,12 @@ impl App {
             self.note(format!("· Unknown command /{name} — try /help"));
             return;
         };
+        if let Some(message) = &self.provider_blocked {
+            if !matches!(cmd.name, "model" | "resume" | "help" | "status" | "exit") {
+                self.note(format!("· {message}"));
+                return;
+            }
+        }
         if cmd.needs_idle && self.is_busy() {
             self.note(BUSY.to_string());
             return;

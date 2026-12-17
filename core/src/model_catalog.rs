@@ -93,7 +93,10 @@ pub async fn refresh_provider(provider: &providers::Provider) -> Result<Vec<Stri
     store_fetch(provider, &provider.api_key_from_env().unwrap_or_default()).await
 }
 
-async fn store_fetch(provider: &providers::Provider, key: &str) -> Result<Vec<String>, LlmError> {
+pub(crate) async fn store_fetch(
+    provider: &providers::Provider,
+    key: &str,
+) -> Result<Vec<String>, LlmError> {
     let fetched = provider.list_models(key).await?;
     let ids = fetched.iter().map(|m| m.id.clone()).collect();
     update_provider(provider, fetched);
@@ -138,9 +141,7 @@ pub fn choices() -> Vec<String> {
 }
 
 pub fn reasoning_efforts(reference: &str) -> Vec<String> {
-    providers::selection(reference)
-        .map(|(p, id)| p.efforts_for(id).into_owned())
-        .unwrap_or_default()
+    providers::selection(reference).map_or_default(|(p, id)| p.efforts_for(id).into_owned())
 }
 
 /// Whether a picker should list `model_id`: anything its provider doesn't mark

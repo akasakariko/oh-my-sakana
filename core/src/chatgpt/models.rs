@@ -22,13 +22,12 @@ pub fn display_name(slug: &str) -> Option<String> {
     OPTIONS.read().unwrap().get(slug).map(|o| o.label.clone())
 }
 
-pub(crate) fn reasoning_efforts(slug: &str) -> Vec<String> {
+pub fn reasoning_efforts(slug: &str) -> Vec<String> {
     OPTIONS
         .read()
         .unwrap()
         .get(slug)
-        .map(|o| o.efforts.clone())
-        .unwrap_or_default()
+        .map_or_default(|o| o.efforts.clone())
 }
 
 #[derive(Deserialize)]

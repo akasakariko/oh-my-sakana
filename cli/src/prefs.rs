@@ -50,6 +50,11 @@ pub fn load() -> ModelPrefs {
             return ModelPrefs::default();
         };
         prefs.model = prefs.model.map(|slug| p.reference(&slug));
+    } else {
+        // Old state always stored a raw slug under the default provider.
+        prefs.model = prefs
+            .model
+            .map(|slug| sakanacode_core::providers::active().reference(&slug));
     }
     prefs
 }
