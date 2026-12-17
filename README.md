@@ -149,3 +149,5 @@ The copied Wasmtime WIT files retain their
 Run `oms show-license` to print the notices included in your build.
 `oms show-third-party-licenses` is available only in builds that embed
 third-party license texts.
+
+Pull requests are reviewed by CodeRabbit.
