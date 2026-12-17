@@ -34,9 +34,17 @@ oms --version
 ```
 
 The [installer](install.sh) downloads the archive for your platform, verifies
-its SHA-256 checksum and installs `oms` in `~/.local/bin`. Rerun the first
-command to update. To choose another directory, export `OMS_INSTALL_DIR`
-before running the installer.
+its SHA-256 checksum and installs `oms` in `~/.local/bin`. To choose another
+directory, export `OMS_INSTALL_DIR` before running the installer.
+
+```sh
+oms update --check  # show the installed and latest stable versions
+oms update          # install the latest stable release if newer
+```
+
+Updates verify the archive's SHA-256 checksum and atomically replace the
+`oms` you ran, even in a custom directory. If you installed v0.2.2 or earlier,
+rerun the installer once after a release with this updater is available.
 
 The `export` above applies to the current shell. To make `oms` available
 in new terminals, add the installation directory to `PATH` in your shell

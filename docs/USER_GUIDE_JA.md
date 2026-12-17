@@ -31,7 +31,9 @@ Oh My Sakana（OMS）は macOS と Linux で動作するターミナル向けコ
 
 ### インストールと認証
 
-macOS または Linux で OMS 版をインストールします（[必要な環境](../README.md#install)）：
+[macOS・Linux 向けのビルド済みバイナリ](../README_JA.md#インストール)では、`oms update --check` でバージョンを比較し、`oms update` で新しい安定版に更新できます。自動更新は行いません。
+
+ソースからインストールまたは更新する場合は、次のコマンドを実行します。
 
 ```sh
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
@@ -234,8 +236,6 @@ cat prompt.txt | oms exec -
 | `SAKANA_REASONING_EFFORT` | デフォルトの推論エフォート（`high`, `xhigh`） |
 | `SAKANA_HOME` | 設定、セッション、スキルの基底ディレクトリ（デフォルト: `~/.sakana`） |
 | `SAKANA_THEME` | CLI の配色パレットを強制（`dark` または `light`） |
-| `SAKANA_DISABLE_AUTOUPDATE` | `1` に設定すると CLI のバックグラウンド自動アップデートを無効化 |
-| `SAKANA_NO_MODIFY_PATH` | `1` に設定すると `oms install` によるシェル設定ファイルの変更を防止 |
 
 #### ファイル・ディレクトリ構成（`$SAKANA_HOME`、デフォルト `~/.sakana`）
 

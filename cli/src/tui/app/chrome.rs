@@ -15,7 +15,6 @@ use super::super::{theme, ui};
 use super::modes::mode_status;
 use super::slash;
 use super::App;
-use crate::update::Status;
 
 /// Composer text rows on screen at once; a longer prompt scrolls.
 const COMPOSER_MAX_ROWS: usize = 10;
@@ -103,7 +102,7 @@ impl App {
     }
 
     /// The always-on status line under the composer: model · cwd (branch) ·
-    /// permission mode, and the update notice at the right end.
+    /// permission mode.
     ///
     /// Too narrow for all of it, the key hint goes first, then the cwd
     /// shortens and drops out; the model and the mode always stay.
@@ -157,25 +156,7 @@ impl App {
         if let Some(hint) = hint {
             left.push(Span::styled(hint, dim));
         }
-        let left = Line::from(left);
-        let used = left.width() as u16;
-        Paragraph::new(left).render(area, buf);
-        // The left side always wins: the notice shortens, then drops out.
-        if let Some(status) = &self.update {
-            for short in [false, true] {
-                let notice = update_notice(status, short);
-                let width = notice.width() as u16;
-                if used + 2 + width < area.width {
-                    let at = Rect {
-                        x: area.right() - width - 1,
-                        width,
-                        ..area
-                    };
-                    Paragraph::new(notice).render(at, buf);
-                    break;
-                }
-            }
-        }
+        Paragraph::new(Line::from(left)).render(area, buf);
     }
 
     /// Paint the composer between its two rules; returns where the hardware
@@ -261,50 +242,6 @@ impl App {
         let col = 2 + unicode_width::UnicodeWidthStr::width(before) as u16;
         let (x, y) = (area.x + col, area.y + (cursor_row - top) as u16);
         (x < area.x + area.width && y < area.y + area.height).then_some(Position::new(x, y))
-    }
-}
-
-/// The status line's update notice, in full or in the short form a narrow
-/// terminal still fits.
-fn update_notice(status: &Status, short: bool) -> Line<'static> {
-    let muted = Style::default().fg(theme::muted());
-    let dot = theme::glyph::DOT;
-    match status {
-        Status::Installed(version) => Line::from(vec![
-            Span::styled(
-                format!("{} ", theme::glyph::OK),
-                Style::default().fg(theme::success()),
-            ),
-            Span::styled(
-                if short {
-                    "restart to update".to_string()
-                } else {
-                    format!("updated to {version} {dot} restart to apply")
-                },
-                muted,
-            ),
-        ]),
-        Status::Available(version) => Line::from(Span::styled(
-            if short {
-                "update available".to_string()
-            } else {
-                format!("{version} available")
-            },
-            muted,
-        )),
-        Status::Failed => {
-            let mut spans = vec![Span::styled(
-                format!("{} auto-update failed", theme::glyph::FAIL),
-                Style::default().fg(theme::warn()),
-            )];
-            if !short {
-                spans.push(Span::styled(
-                    format!(" {dot} oms update"),
-                    Style::default().fg(theme::dim()),
-                ));
-            }
-            Line::from(spans)
-        }
     }
 }
 
@@ -494,44 +431,6 @@ mod tests {
                 "{width}: {status:?}"
             );
         }
-    }
-
-    /// The update notice hugs the status line's right end, shortens as the
-    /// terminal narrows, and drops out before it would crowd the left side.
-    #[tokio::test]
-    async fn the_update_notice_gives_way_to_the_status_line() {
-        use crate::update::Status;
-        use unicode_width::UnicodeWidthStr;
-
-        let mut app = mk();
-        app.set_update(Status::Installed("0.2.0-nightly.7.1".into()));
-        let status_row = |app: &mut super::App, width: u16| -> String {
-            let h = app.tail_height(width, u16::MAX);
-            let mut buf =
-                ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, h));
-            app.render_tail_into(&mut buf);
-            (0..width)
-                .map(|x| buf.cell((x, h - 1)).unwrap().symbol().to_string())
-                .collect()
-        };
-
-        let wide = status_row(&mut app, 200);
-        assert!(
-            wide.trim_end()
-                .ends_with("✓ updated to 0.2.0-nightly.7.1 · restart to apply"),
-            "{wide:?}"
-        );
-        let end = wide.find("shift+tab change mode").unwrap() + "shift+tab change mode".len();
-        let left = wide[..end].width() as u16;
-
-        let short = super::update_notice(&Status::Installed(String::new()), true).width() as u16;
-        let snug = status_row(&mut app, left + 2 + short + 1);
-        assert!(snug.trim_end().ends_with("✓ restart to update"), "{snug:?}");
-        assert!(snug.contains("shift+tab"));
-
-        let cramped = status_row(&mut app, left + 2 + short);
-        assert!(!cramped.contains('✓'), "{cramped:?}");
-        assert!(cramped.contains("shift+tab"));
     }
 
     /// The live region is two RESERVED lines: going busy fills the words

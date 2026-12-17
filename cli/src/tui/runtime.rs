@@ -37,9 +37,6 @@ struct Runtime {
     term_rx: mpsc::UnboundedReceiver<CtEvent>,
     /// Model discovery's one answer; `None` once it has arrived or failed.
     models_rx: Option<oneshot::Receiver<Vec<String>>>,
-    /// Background self-update reports (see [`crate::update::spawn_background`]);
-    /// `None` once the update task has ended, or never started.
-    update_rx: Option<mpsc::Receiver<crate::update::Status>>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     tick: tokio::time::Interval,
@@ -55,6 +52,9 @@ struct Runtime {
     engine: spawn::EngineChoice,
     /// The session index every (re)spawn registers in and the selector lists.
     store: Arc<SessionStore>,
+    /// Capture before an update replaces the running inode (Linux then
+    /// appends " (deleted)" to the result of current_exe).
+    program: Option<std::path::PathBuf>,
     /// The session whose resume command the terminal holds (OSC 7577), and
     /// the mode that command restores.
     advertised: Option<(String, PermissionMode)>,
@@ -141,11 +141,6 @@ impl Runtime {
                     let saved = crate::prefs::load().model;
                     self.app.set_known_models(models, saved.as_deref());
                 }
-            },
-            maybe_update = async { self.update_rx.as_mut().expect("guarded").recv().await },
-                if self.update_rx.is_some() => match maybe_update {
-                Some(status) => self.app.set_update(status),
-                None => self.update_rx = None,
             },
             quota = async { self.quota_rx.as_mut().expect("guarded").await },
                 if self.quota_rx.is_some() =>
@@ -408,7 +403,7 @@ impl Runtime {
     /// absolute: the terminal runs it from wherever it restarts, with
     /// whatever `PATH` it has then.
     fn resume_command(&self, session_id: &str, mode: PermissionMode) -> Option<Vec<String>> {
-        let program = std::path::absolute(crate::update::relaunch_program()?).ok()?;
+        let program = self.program.clone()?;
         let cwd = std::path::absolute(&self.cwd).ok()?;
         let engine = match self.engine.label.as_str() {
             "builtin" => None,
@@ -589,10 +584,10 @@ pub(super) async fn run(
         input,
         term_rx,
         models_rx: Some(super::spawn_model_discovery()),
-        update_rx: Some(crate::update::spawn_background()),
         quota_rx: None,
         tick: tokio::time::interval(Duration::from_millis(90)),
         resize_hold: None,
+        program: std::env::current_exe().ok(),
         advertised: None,
         continued_rx: Some(program_resume::continued()),
         cwd,

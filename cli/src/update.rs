@@ -1,506 +1,264 @@
-//! Self-update for release builds, the Claude Code way: versions install side
-//! by side, and an atomic flip of one symlink picks what the NEXT launch runs.
-//! A running process keeps executing its own file, so an update never
-//! disturbs a live session — it applies on restart.
-//!
-//! ```text
-//! $SAKANA_HOME/cli/versions/<version>/oms
-//! $SAKANA_HOME/cli/current -> versions/<version>
-//! ~/.local/bin/oms  -> $SAKANA_HOME/cli/current/oms
-//! ```
-//!
-//! The CLI release publishes, under the bucket's `cli/` root, a `feeds/<channel>`
-//! file (the latest version, as plain text) and
-//! a signed `v1/<platform>/<version>/oms.tar.gz` archive. Source builds
-//! never update themselves.
+//! Manual updates for the standalone binary installed by the root install.sh.
+//! Only the release workflow stamps a version. Neither a runtime environment
+//! variable nor an old Sakana installation selects the source or destination.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use semver::Version;
-use tokio::sync::mpsc;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-/// The running version: the stamp CI bakes into release builds, else the
-/// crate version.
-pub const VERSION: &str = match option_env!("SAKANA_RELEASE_VERSION") {
+use crate::build_constants::RELEASE_VERSION;
+pub const VERSION: &str = match RELEASE_VERSION {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
 
-/// Only stamped release builds update; a source build never replaces itself.
-const RELEASE: bool = option_env!("SAKANA_RELEASE_VERSION").is_some();
-
 const BIN: &str = env!("CARGO_BIN_NAME");
-const CHANNEL: &str = crate::build_constants::UPDATER_CHANNEL;
-const BASE_URL: &str = "https://dl.code.sakana.ai/cli";
-const INSTALL_HINT: &str =
+const LATEST: &str = "https://api.github.com/repos/akasakariko/oh-my-sakana/releases/latest";
+const DOWNLOAD: &str = "https://github.com/akasakariko/oh-my-sakana/releases/download";
+pub const INSTALL_HINT: &str =
     "curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh";
-/// What `install` adds to a shell profile when `~/.local/bin` is not on PATH.
-const PATH_LINE: &str = r#"export PATH="$HOME/.local/bin:$PATH""#;
-const FISH_PATH_LINE: &str = "fish_add_path --global $HOME/.local/bin";
-
-/// The minisign keys a release may be signed with.
-///
-/// The standby key is kept apart from the primary key so releases can
-/// switch to it if the primary leaks. A build-time override lets a debug build trust a
-/// throwaway key for local testing; it is baked in, never read at runtime,
-/// and ignored by `--release` builds, so a stray variable in CI cannot change
-/// what a published binary trusts.
-const PUBKEYS: &[&str] = match option_env!("SAKANA_UPDATE_PUBKEY") {
-    Some(key) if cfg!(debug_assertions) => &[key],
-    _ => &[PRIMARY_PUBKEY, STANDBY_PUBKEY],
-};
-const PRIMARY_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM0RDhEOTUyMzFDQjhFMUEKUldRYWpzc3hVdG5ZeE4wRXM5TXJiaXZ5dXl2TFJ5akJYM2RacUw3dm5ubFhjaXJPQnhrNXlYaWoK";
-const STANDBY_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY3MzdDOTkxQkNFRDRERDYKUldUV1RlMjhrY2szOS9ncTNiSjkrT2EyVnNCOU9kczluVktBVmNqN3B5OXZreG5NM1Y4eHlob1MK";
-const _: () = assert!(
-    !RELEASE || !STANDBY_PUBKEY.is_empty(),
-    "a release must trust the standby key: set STANDBY_PUBKEY"
-);
-
-/// Versions kept on disk: the current one plus one to roll back to.
-const KEEP: usize = 2;
-
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// First background check, clear of the TUI's startup work.
-const FIRST_CHECK: Duration = Duration::from_secs(5);
-/// Later checks while the TUI stays open.
-const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
+const MAX_ARCHIVE: usize = 128 * 1024 * 1024;
+const MAX_BINARY: u64 = 256 * 1024 * 1024;
 
-/// What the TUI's status line says about updates.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Status {
-    /// A newer version is installed; the next launch runs it.
-    Installed(String),
-    /// A newer release exists, but this binary is not the managed install.
-    Available(String),
-    /// A newer release exists and installing it failed.
-    Failed,
+pub fn describe() -> &'static str {
+    if RELEASE_VERSION.is_some() {
+        "OMS GitHub Release (manual updates: oms update)"
+    } else {
+        "Cargo/source build (rebuild from source to update)"
+    }
 }
 
-/// `oms update`: install the channel's latest release now.
-pub async fn update() -> Result<()> {
-    let root = managed_root()?;
-    let client = http()?;
-    let latest = latest(&client)
-        .await
-        .context("could not check for updates")?;
-    if current_version(&root).is_some_and(|current| current >= latest) {
-        println!("Sakana Code {latest} is up to date");
+pub async fn update(check: bool) -> Result<()> {
+    let Some(version) = RELEASE_VERSION else {
+        println!("OMS {VERSION} is a Cargo/source build. Rebuild your checkout or rerun:\n  \
+                  cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode");
         return Ok(());
-    }
-    eprintln!("Downloading Sakana Code {latest}…");
-    match install_release(&client, &root, &latest, true).await? {
-        Outcome::Installed => println!(
-            "Updated Sakana Code to {latest} — sessions already open keep {VERSION} until they restart"
-        ),
-        // A sibling process installed it while this one waited for the lock.
-        Outcome::UpToDate | Outcome::Busy => println!("Sakana Code {latest} is up to date"),
-    }
-    Ok(())
-}
-
-/// `oms install`: adopt this binary as the managed install, link it
-/// onto the PATH, and make sure new shells find it — the step install.sh ends
-/// with, and the repair for a broken layout.
-pub fn install() -> Result<()> {
-    ensure!(
-        RELEASE,
-        "oms {VERSION} is a source build; only release builds install. Get one with:\n  {INSTALL_HINT}"
-    );
-    let home = std::env::home_dir().context("no home directory")?;
-    let bin_dir = home.join(".local").join("bin");
-    let link = adopt(
-        &std::env::current_exe()?,
-        &Version::parse(VERSION)?,
-        &root()?,
-        &bin_dir,
-    )?;
-    println!("installed oms {VERSION} at {}", link.display());
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir == bin_dir));
-    if !on_path {
-        // The shell that ran the installer keeps its PATH; only new ones read
-        // the profile, so the line to run now is printed either way.
-        // An empty or relative dir would put the profile under the cwd.
-        let dir = |var: &str| {
-            std::env::var_os(var)
-                .map(PathBuf::from)
-                .filter(|dir| dir.is_absolute())
-        };
-        let profile = match std::env::var_os("SAKANA_NO_MODIFY_PATH") {
-            Some(_) => None,
-            None => shell_profile(
-                &std::env::var("SHELL").unwrap_or_default(),
-                &home,
-                dir("ZDOTDIR").as_deref(),
-                dir("XDG_CONFIG_HOME").as_deref(),
-            ),
-        };
-        match profile.map(|(file, line)| (append_once(&file, line), file)) {
-            Some((Ok(()), file)) => println!(
-                "{} is on PATH in new terminals (set in {}); for this one, run:",
-                bin_dir.display(),
-                file.display()
-            ),
-            Some((Err(e), file)) => println!(
-                "could not update {} ({e:#}); add this to your shell profile:",
-                file.display()
-            ),
-            None => println!(
-                "{} is not on your PATH; add this to your shell profile:",
-                bin_dir.display()
-            ),
-        }
-        println!("  {PATH_LINE}");
-    }
-    println!("next: oms doctor");
-    Ok(())
-}
-
-/// The profile new `shell` sessions read, and the line that puts
-/// `~/.local/bin` on their PATH; `None` for a shell this does not know.
-/// `zdotdir` and `config_home` are `$ZDOTDIR` and `$XDG_CONFIG_HOME`.
-fn shell_profile(
-    shell: &str,
-    home: &Path,
-    zdotdir: Option<&Path>,
-    config_home: Option<&Path>,
-) -> Option<(PathBuf, &'static str)> {
-    Some(match Path::new(shell).file_name()?.to_str()? {
-        "zsh" => (zdotdir.unwrap_or(home).join(".zshrc"), PATH_LINE),
-        // macOS terminals open login shells, which read only the first of
-        // these that exists; a new .bash_profile would hide the user's .profile.
-        "bash" if cfg!(target_os = "macos") => {
-            let file = [".bash_profile", ".bash_login", ".profile"]
-                .map(|name| home.join(name))
-                .into_iter()
-                .find(|file| file.exists())
-                .unwrap_or_else(|| home.join(".bash_profile"));
-            (file, PATH_LINE)
-        }
-        "bash" => (home.join(".bashrc"), PATH_LINE),
-        "fish" => {
-            let config = config_home.map_or_else(|| home.join(".config"), Path::to_path_buf);
-            (config.join("fish/conf.d/oms.fish"), FISH_PATH_LINE)
-        }
-        _ => return None,
-    })
-}
-
-/// Append `line` to `file` unless a line of it already says the same,
-/// creating the file and its directory if missing.
-fn append_once(file: &Path, line: &str) -> Result<()> {
-    let existing = match fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
     };
-    if existing.lines().any(|l| l.trim() == line) {
-        return Ok(());
-    }
-    if let Some(dir) = file.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    // A blank line between the user's own lines and ours.
-    let lead = match existing.is_empty() {
-        true => "",
-        false if existing.ends_with('\n') => "\n",
-        false => "\n\n",
-    };
-    let mut out = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)?;
-    write!(out, "{lead}# Added by oms install\n{line}\n")?;
-    Ok(())
-}
-
-/// What a later launch of this install runs: the managed install's `current`
-/// link, since updates prune the `versions/<version>` this process runs from,
-/// else this binary's own path.
-pub fn relaunch_program() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    match root() {
-        Ok(root) if is_managed(&exe, &root) => Some(root.join("current").join(BIN)),
-        _ => Some(exe),
-    }
-}
-
-/// How this binary updates, as one `doctor` line.
-pub fn describe() -> String {
-    if !RELEASE {
-        return "source build — no self-update".to_string();
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return "unknown — cannot locate this binary".to_string();
-    };
-    match root() {
-        Ok(root) if is_managed(&exe, &root) => {
-            let auto = if auto_update_disabled() {
-                "auto-update off"
-            } else {
-                "auto-update on"
-            };
-            match current_version(&root) {
-                Some(next) if next.to_string() != VERSION => {
-                    format!("managed · {auto} · {next} installed, restart to apply")
-                }
-                _ => format!("managed · {auto}"),
-            }
-        }
-        _ => format!("unmanaged ({}) — `oms install` adopts it", exe.display()),
-    }
-}
-
-/// Keep a release build current while the TUI runs: check shortly after
-/// launch, then every few hours, and report each change. The channel closes
-/// at once for source builds and under `SAKANA_DISABLE_AUTOUPDATE`.
-pub fn spawn_background() -> mpsc::Receiver<Status> {
-    let (tx, rx) = mpsc::channel(1);
-    let (true, Ok(running), Ok(root), Ok(exe)) = (
-        RELEASE && !auto_update_disabled(),
-        Version::parse(VERSION),
-        root(),
-        std::env::current_exe(),
-    ) else {
-        return rx;
-    };
-    let managed = is_managed(&exe, &root);
-    tokio::spawn(async move {
-        let mut wait = FIRST_CHECK;
-        let mut reported = None;
-        loop {
-            tokio::time::sleep(wait).await;
-            wait = RECHECK;
-            let Some(status) = check(&root, managed, &running).await else {
-                continue;
-            };
-            if reported.as_ref() != Some(&status) {
-                if tx.send(status.clone()).await.is_err() {
-                    return;
-                }
-                reported = Some(status);
-            }
-        }
-    });
-    rx
-}
-
-/// One background pass. Not reaching the feed is silent — offline is not a
-/// failure — but an install that was attempted and failed is reported.
-async fn check(root: &Path, managed: bool, running: &Version) -> Option<Status> {
-    let client = http().ok()?;
-    let latest = latest(&client).await.ok();
-    if !managed {
-        return latest
-            .filter(|latest| latest > running)
-            .map(|latest| Status::Available(latest.to_string()));
-    }
-    let failed = match &latest {
-        // The TUI sends stderr to its log file, so the reason lands there.
-        Some(latest) => install_release(&client, root, latest, false)
-            .await
-            .inspect_err(|e| eprintln!("oms: auto-update to {latest} failed: {e:#}"))
-            .is_err(),
-        None => false,
-    };
-    // `current` says what the next launch runs, whoever installed it.
-    match current_version(root) {
-        Some(next) if next > *running => Some(Status::Installed(next.to_string())),
-        _ if failed => Some(Status::Failed),
-        _ => None,
-    }
-}
-
-fn auto_update_disabled() -> bool {
-    std::env::var_os("SAKANA_DISABLE_AUTOUPDATE").is_some_and(|v| !v.is_empty() && v != "0")
-}
-
-/// `$SAKANA_HOME/cli`: the installed versions and the `current` link.
-fn root() -> Result<PathBuf> {
-    Ok(sakanacode_core::project_config::global_config_dir()
-        .context("no home directory")?
-        .join("cli"))
-}
-
-/// The managed root, or why this binary cannot update itself.
-fn managed_root() -> Result<PathBuf> {
-    ensure!(
-        RELEASE,
-        "oms {VERSION} is a source build and does not update itself; \
-         rebuild the checkout, or install a release:\n  {INSTALL_HINT}"
-    );
-    let root = root()?;
-    let exe = std::env::current_exe()?;
-    ensure!(
-        is_managed(&exe, &root),
-        "{} is not the managed install under {}; run `{} install` to adopt it",
-        exe.display(),
-        root.display(),
-        exe.display()
-    );
-    Ok(root)
-}
-
-/// Whether `exe` is a version installed under `root`. Links resolve first:
-/// on macOS `current_exe` is the path the shell launched — the PATH link.
-fn is_managed(exe: &Path, root: &Path) -> bool {
-    match (exe.canonicalize(), root.join("versions").canonicalize()) {
-        (Ok(exe), Ok(versions)) => exe.parent().and_then(Path::parent) == Some(versions.as_path()),
-        _ => false,
-    }
-}
-
-/// The version `current` points at: what the next launch runs.
-fn current_version(root: &Path) -> Option<Version> {
-    let target = fs::read_link(root.join("current")).ok()?;
-    Version::parse(target.file_name()?.to_str()?).ok()
-}
-
-/// The release key for this machine, spelled as in the update feed.
-fn platform() -> Result<String> {
-    let os = match std::env::consts::OS {
-        "macos" => "darwin",
-        "linux" => "linux",
-        other => bail!("no oms releases for {other}"),
-    };
-    Ok(format!("{os}-{}", std::env::consts::ARCH))
-}
-
-/// The release host. Overridable for testing against a local feed; the
-/// signature check still pins releases to the embedded key.
-fn base_url() -> String {
-    std::env::var("SAKANA_UPDATE_BASE_URL")
-        .map(|url| url.trim_end_matches('/').to_string())
-        .unwrap_or_else(|_| BASE_URL.to_string())
-}
-
-fn http() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    let installed = Version::parse(version).context("invalid OMS release version")?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
         .user_agent(format!("{BIN}/{VERSION}"))
         .connect_timeout(CHECK_TIMEOUT)
-        .build()?)
+        .build()?;
+    update_from(
+        &client,
+        LATEST,
+        DOWNLOAD,
+        &std::env::current_exe()?,
+        &installed,
+        check,
+    )
+    .await
+}
+
+async fn update_from(
+    client: &reqwest::Client,
+    metadata_url: &str,
+    download_root: &str,
+    executable: &Path,
+    installed: &Version,
+    check: bool,
+) -> Result<()> {
+    // Capture the current inode before any network requests. Defer reporting
+    // lock/path errors until we know the install actually needs to change.
+    let target = (!check).then(|| lock_binary(executable));
+    let bytes = fetch(client, metadata_url, CHECK_TIMEOUT, 1024 * 1024)
+        .await
+        .context("could not check the latest OMS GitHub Release")?;
+    let latest = latest_version(&bytes)?;
+    println!("Installed: OMS {installed}\nLatest:    OMS {latest}");
+    if !latest.cmp_precedence(installed).is_gt() {
+        println!("OMS is up to date.");
+        return Ok(());
+    }
+    let Some(target) = target else {
+        println!("Run `oms update` to install {latest}.");
+        return Ok(());
+    };
+
+    let (exe, installed_file) = target?;
+    let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+    // Pin both downloads to the same tag, even if another release is published.
+    let url = format!("{download_root}/v{latest}/{name}");
+    eprintln!("Downloading {name}…");
+    let checksum = fetch(client, &format!("{url}.sha256"), CHECK_TIMEOUT, 1024).await?;
+    let archive = fetch(client, &url, DOWNLOAD_TIMEOUT, MAX_ARCHIVE).await?;
+    install(&exe, &installed_file, &latest, &name, &checksum, &archive)
+        .await
+        .with_context(|| format!("could not update {}", exe.display()))?;
+    println!(
+        "Updated {} to OMS {latest}. Restart open sessions to use it.",
+        exe.display()
+    );
+    Ok(())
 }
 
 async fn fetch(
     client: &reqwest::Client,
     url: &str,
     timeout: Duration,
-) -> Result<reqwest::Response> {
-    client
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut response = client
         .get(url)
         .timeout(timeout)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .with_context(|| format!("GET {url}"))
+        .with_context(|| format!("GET {url}"))?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "GET {url}: {}",
+        response.status()
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "response too large: {url}"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
-/// The newest release on the channel. Parsing it as semver also keeps the
-/// name safe as a URL segment and a directory name.
-async fn latest(client: &reqwest::Client) -> Result<Version> {
-    let url = format!("{}/feeds/{CHANNEL}", base_url());
-    let text = fetch(client, &url, CHECK_TIMEOUT).await?.text().await?;
-    Version::parse(text.trim())
-        .with_context(|| format!("{url} names no version: {:?}", text.trim()))
+fn latest_version(bytes: &[u8]) -> Result<Version> {
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+        draft: bool,
+        prerelease: bool,
+    }
+
+    // GitHub's latest endpoint excludes drafts and prereleases. Honor its
+    // designation: earlier stable OMS tags included a suffix like -oms.2.
+    let release: Release =
+        serde_json::from_slice(bytes).context("invalid GitHub release metadata")?;
+    ensure!(
+        !release.draft && !release.prerelease,
+        "expected a stable OMS release"
+    );
+    let version = release
+        .tag_name
+        .strip_prefix('v')
+        .context("expected a v-prefixed release tag")?;
+    Version::parse(version).context("invalid OMS release tag")
 }
 
-/// How an install attempt ended.
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
-    Installed,
-    /// `current` already runs this version or a newer one.
-    UpToDate,
-    /// Another oms holds the update lock (only when not waiting).
-    Busy,
-}
-
-/// Download `version` and make it current, under the update lock.
-async fn install_release(
-    client: &reqwest::Client,
-    root: &Path,
-    version: &Version,
-    wait: bool,
-) -> Result<Outcome> {
-    let Some(_lock) = lock(root, wait)? else {
-        return Ok(Outcome::Busy);
+fn asset(os: &str, arch: &str) -> Result<String> {
+    let system = match os {
+        "macos" => "darwin",
+        "linux" => "linux",
+        _ => bail!("no OMS release for {os}"),
     };
-    // Re-read under the lock: a sibling process may have just installed it.
-    if current_version(root).is_some_and(|current| current >= *version) {
-        return Ok(Outcome::UpToDate);
-    }
-    let url = format!("{}/v1/{}/{version}/{BIN}.tar.gz", base_url(), platform()?);
-    let signature = fetch(client, &format!("{url}.sig"), CHECK_TIMEOUT)
-        .await?
-        .text()
-        .await?;
-    let tarball = fetch(client, &url, DOWNLOAD_TIMEOUT).await?.bytes().await?;
-    install_from(root, version, &tarball, &signature, PUBKEYS).await?;
-    Ok(Outcome::Installed)
+    ensure!(
+        matches!(arch, "aarch64" | "x86_64"),
+        "no OMS release for {arch}"
+    );
+    Ok(format!("oms-{system}-{arch}.tar.gz"))
 }
 
-/// Verify a downloaded release, stage and smoke-test it, then flip `current`
-/// to it. The caller holds the update lock.
-async fn install_from(
-    root: &Path,
+fn lock_binary(executable: &Path) -> Result<(PathBuf, fs::File)> {
+    // Resolve the executable rather than trusting PATH or OMS_INSTALL_DIR,
+    // which may have changed since the installer ran.
+    let exe = executable.canonicalize()?;
+    ensure!(
+        exe.file_name().is_some_and(|name| name == BIN),
+        "expected the installed binary to be named {BIN}, not {}",
+        exe.display()
+    );
+    // Lock the *old* file, not a persistent sidecar in the install directory.
+    let file = fs::File::open(&exe)?;
+    file.try_lock()
+        .context("cannot lock oms; another update may be in progress")?;
+    Ok((exe, file))
+}
+
+async fn install(
+    exe: &Path,
+    installed_file: &fs::File,
     version: &Version,
-    tarball: &[u8],
-    signature: &str,
-    pubkeys: &[&str],
+    name: &str,
+    checksum: &[u8],
+    archive: &[u8],
 ) -> Result<()> {
-    verify(tarball, signature, pubkeys)?;
-    let versions = root.join("versions");
-    let staging = versions.join(format!(".staging-{}", std::process::id()));
-    let staged = stage(&staging, version, tarball).await;
-    if staged.is_err() {
-        let _ = fs::remove_dir_all(&staging);
+    let mut fields = std::str::from_utf8(checksum)?.split_ascii_whitespace();
+    let expected = fields.next().context("missing SHA-256 checksum")?;
+    ensure!(
+        fields.next() == Some(name) && fields.next().is_none(),
+        "expected a SHA-256 checksum for {name}"
+    );
+    ensure!(
+        expected.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(archive))),
+        "SHA-256 mismatch for {name}"
+    );
+
+    let parent = exe.parent().context("no install directory")?;
+    let dir = tempfile::Builder::new()
+        .prefix(".oms-update-")
+        .tempdir_in(parent)?;
+    let staged = dir.path().join(BIN);
+    extract(archive, &staged).context("invalid OMS release archive")?;
+    smoke_test(&staged, version).await?;
+
+    // A parallel installer may have replaced the path while we downloaded.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let old = installed_file.metadata()?;
+        let current = fs::symlink_metadata(exe)?;
+        ensure!(
+            (old.dev(), old.ino()) == (current.dev(), current.ino()),
+            "oms changed during the update; run `oms update` again"
+        );
     }
-    staged?;
-    let dest = versions.join(version.to_string());
-    // Only an interrupted run leaves one: staged and tested, never current.
-    let _ = fs::remove_dir_all(&dest);
-    fs::rename(&staging, &dest)?;
-    point_current(root, version)?;
-    prune(root);
+
+    // On the same filesystem this is atomic. Do not remove the old file first.
+    fs::rename(staged, exe).context("replace the installed oms binary")
+}
+
+/// Copy a single regular file to a path we choose. Never unpack archive
+/// paths, links or permission bits into the user's installation directory.
+fn extract(archive: &[u8], staged: &Path) -> Result<()> {
+    let decoder = flate2::read::GzDecoder::new(archive);
+    let mut tar = tar::Archive::new(decoder.take(MAX_BINARY + 1024 * 1024));
+    let mut files = tar.entries()?.raw(true);
+    let mut entry = files.next().context("missing oms binary")??;
+    ensure!(
+        entry.header().entry_type().is_file() && entry.path_bytes().as_ref() == BIN.as_bytes(),
+        "expected a regular file named {BIN}"
+    );
+    let size = entry.size();
+    ensure!((1..=MAX_BINARY).contains(&size), "invalid OMS binary size");
+    let mut file = fs::File::create_new(staged)?;
+    ensure!(
+        io::copy(&mut entry, &mut file)? == size,
+        "incomplete OMS binary"
+    );
+    ensure!(files.next().is_none(), "unexpected extra archive entry");
+    // Finish the gzip stream so a broken footer also fails before replacement.
+    let mut stream = tar.into_inner();
+    io::copy(&mut stream, &mut io::sink())?;
+    ensure!(stream.limit() > 0, "oversized OMS release archive");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    file.sync_all()?;
     Ok(())
 }
 
-/// Check `data` against a signature made with any of `pubkeys`.
-/// Keys and signature are base64 over minisign's text format.
-fn verify(data: &[u8], signature: &str, pubkeys: &[&str]) -> Result<()> {
-    let text = |b64: &str| -> Result<String> { Ok(String::from_utf8(BASE64.decode(b64.trim())?)?) };
-    let signature = minisign_verify::Signature::decode(&text(signature)?)?;
-    for pubkey in pubkeys {
-        let key = minisign_verify::PublicKey::decode(&text(pubkey)?)?;
-        if key.verify(data, &signature, true).is_ok() {
-            return Ok(());
-        }
-    }
-    bail!("the release signature does not match")
-}
-
-/// Unpack the release into `staging` and smoke-test its binary.
-async fn stage(staging: &Path, version: &Version, tarball: &[u8]) -> Result<()> {
-    let _ = fs::remove_dir_all(staging);
-    fs::create_dir_all(staging)?;
-    tar::Archive::new(flate2::read::GzDecoder::new(tarball))
-        .unpack(staging)
-        .context("unpack the release")?;
-    let bin = staging.join(BIN);
-    ensure!(bin.is_file(), "the release carries no {BIN}");
-    smoke_test(&bin, version).await
-}
-
-/// Run the staged binary's `--version`: it must start on this machine AND be
-/// the version the feed promised. The feed is unsigned, so this is what stops
-/// a tampered pointer from passing an older signed build off as newer.
+/// Check that the candidate starts and reports the version from the tag.
 async fn smoke_test(bin: &Path, version: &Version) -> Result<()> {
     let expected = format!("{BIN} {version}");
     let mut busy_retries = 5;
@@ -529,398 +287,218 @@ async fn smoke_test(bin: &Path, version: &Version) -> Result<()> {
     Ok(())
 }
 
-/// The update lock, so concurrent oms processes never install at once. `None`
-/// when another process holds it and `wait` is false.
-fn lock(root: &Path, wait: bool) -> Result<Option<fs::File>> {
-    fs::create_dir_all(root)?;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(root.join("update.lock"))?;
-    if wait {
-        file.lock()?;
-    } else if let Err(e) = file.try_lock() {
-        return match e {
-            fs::TryLockError::WouldBlock => Ok(None),
-            fs::TryLockError::Error(e) => Err(e.into()),
-        };
-    }
-    Ok(Some(file))
-}
-
-/// Make `exe` the current version under `root` and link it from `bin_dir`;
-/// returns the link.
-fn adopt(exe: &Path, version: &Version, root: &Path, bin_dir: &Path) -> Result<PathBuf> {
-    // The launcher's target resolves from `bin_dir`, so a relative
-    // `$SAKANA_HOME` must not reach it.
-    let root = &std::path::absolute(root)?;
-    let link = bin_dir.join(BIN);
-    // Replace only a link: a real file there is an install this tool does not own.
-    if fs::symlink_metadata(&link).is_ok_and(|meta| !meta.file_type().is_symlink()) {
-        bail!(
-            "{} exists and is not a link; move it aside and run install again",
-            link.display()
-        );
-    }
-    let _lock = lock(root, true)?;
-    let versions = root.join("versions");
-    let dest = versions.join(version.to_string());
-    // Re-running install from the managed copy itself must not copy it onto itself.
-    if exe.canonicalize()? != dest.join(BIN).canonicalize().unwrap_or_default() {
-        let staging = versions.join(format!(".staging-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&staging);
-        fs::create_dir_all(&staging)?;
-        fs::copy(exe, staging.join(BIN))?;
-        let _ = fs::remove_dir_all(&dest);
-        fs::rename(&staging, &dest)?;
-    }
-    point_current(root, version)?;
-    fs::create_dir_all(bin_dir)?;
-    replace_link(&root.join("current").join(BIN), &link)?;
-    prune(root);
-    Ok(link)
-}
-
-/// Point `current` at `versions/<version>`.
-fn point_current(root: &Path, version: &Version) -> Result<()> {
-    replace_link(
-        &Path::new("versions").join(version.to_string()),
-        &root.join("current"),
-    )
-}
-
-/// Make `link` a symlink to `target` atomically: a fresh link renamed over
-/// the old one, so a launch never meets a missing or half-made link.
-fn replace_link(target: &Path, link: &Path) -> Result<()> {
-    let name = link.file_name().context("link has no file name")?;
-    let tmp = link.with_file_name(format!(
-        ".{}-{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp);
-    symlink(target, &tmp)?;
-    fs::rename(&tmp, link)?;
-    Ok(())
-}
-
-#[cfg(unix)]
-use std::os::unix::fs::symlink;
-
-#[cfg(not(unix))]
-fn symlink(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "self-update needs Unix symlinks",
-    ))
-}
-
-/// Drop all but the newest [`KEEP`] versions (never the current one) and any
-/// staging a crashed run left. Unix keeps a deleted binary alive for the
-/// processes running it, so this never breaks a live session.
-fn prune(root: &Path) {
-    let current = current_version(root);
-    let Ok(entries) = fs::read_dir(root.join("versions")) else {
-        return;
-    };
-    let mut installed = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if let Ok(version) = Version::parse(&name) {
-            installed.push((version, entry.path()));
-        } else if name.starts_with(".staging-") {
-            // Staging happens only under the lock this caller holds.
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
-    installed.sort_by(|a, b| b.0.cmp(&a.0));
-    for (version, path) in installed.into_iter().skip(KEEP) {
-        if current.as_ref() != Some(&version) {
-            let _ = fs::remove_dir_all(path);
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    fn v(text: &str) -> Version {
-        Version::parse(text).unwrap()
+    fn metadata(tag: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "tag_name": tag, "draft": false, "prerelease": false,
+        }))
+        .unwrap()
     }
 
-    /// A throwaway signing key with the public half encoded like the release keys.
-    fn key() -> (minisign::SecretKey, String) {
-        let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-        (
-            pair.sk,
-            BASE64.encode(pair.pk.to_box().unwrap().to_string()),
-        )
+    #[test]
+    fn only_stable_github_releases_with_valid_tags() {
+        for tag in ["v0.2.1-oms.2", "v1.10.0"] {
+            assert_eq!(
+                latest_version(&metadata(tag)).unwrap().to_string(),
+                &tag[1..]
+            );
+        }
+        for tag in ["vnightly", "2.0.0", "v1.2.3/other"] {
+            assert!(latest_version(&metadata(tag)).is_err());
+        }
+        for flag in ["draft", "prerelease"] {
+            let mut release: serde_json::Value =
+                serde_json::from_slice(&metadata("v1.0.0")).unwrap();
+            release[flag] = true.into();
+            assert!(latest_version(&serde_json::to_vec(&release).unwrap()).is_err());
+        }
     }
 
-    /// Sign with the release format: base64 over minisign's text.
-    fn sign(data: &[u8], sk: &minisign::SecretKey) -> String {
-        let signature = minisign::sign(
-            None,
-            sk,
-            data,
-            Some("timestamp:0\tfile:oms.tar.gz"),
-            Some("test signature"),
-        )
-        .unwrap();
-        BASE64.encode(signature.to_string())
+    #[test]
+    fn platform_names_match_release_workflow() {
+        for (os, name) in [("macos", "darwin"), ("linux", "linux")] {
+            for arch in ["x86_64", "aarch64"] {
+                assert_eq!(
+                    asset(os, arch).unwrap(),
+                    format!("oms-{name}-{arch}.tar.gz")
+                );
+            }
+        }
+        assert!(asset("windows", "x86_64").is_err());
+        assert!(asset("linux", "arm").is_err());
     }
 
-    /// A release tarball whose `oms` answers `--version` with `printed`.
-    fn release(printed: &str) -> Vec<u8> {
-        let script = format!("#!/bin/sh\necho '{BIN} {printed}'\n");
+    fn tarball(name: &str, version: &str) -> Vec<u8> {
+        let body = format!("#!/bin/sh\ntest \"$1\" = --version || exit 1\necho 'oms {version}'\n");
         let mut header = tar::Header::new_gnu();
-        header.set_size(script.len() as u64);
+        header.set_size(body.len() as u64);
         header.set_mode(0o755);
         header.set_cksum();
         let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        let mut builder = tar::Builder::new(gz);
-        builder
-            .append_data(&mut header, BIN, script.as_bytes())
+        let mut tar = tar::Builder::new(gz);
+        tar.append_data(&mut header, name, body.as_bytes()).unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn digest(name: &str, archive: &[u8]) -> Vec<u8> {
+        format!("{:x}  {name}\n", Sha256::digest(archive)).into_bytes()
+    }
+
+    // Use loopback only for these tests. The production client requires HTTPS
+    // and never reads an override from the environment.
+    async fn simulate(
+        exe: &Path,
+        installed: &str,
+        check: bool,
+        responses: Vec<(String, Vec<u8>)>,
+    ) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let root = format!("http://{}", listener.local_addr()?);
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let server = async {
+            for (path, body) in responses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                reader.write_all(header.as_bytes()).await.unwrap();
+                reader.write_all(&body).await.unwrap();
+            }
+            drop(listener);
+        };
+        let installed = Version::parse(installed)?;
+        let latest = format!("{root}/latest");
+        let (_, result) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                server,
+                update_from(&client, &latest, &root, exe, &installed, check)
+            )
+        })
+        .await?;
+        result
+    }
+
+    #[tokio::test]
+    async fn checks_and_noops_never_fetch_assets_or_require_a_writable_binary() {
+        for (installed, check) in [
+            ("1.9.0", true),
+            ("1.10.0", false),
+            ("2.0.0", false),
+            ("1.10.0+local", false),
+        ] {
+            simulate(
+                Path::new("not-installed"),
+                installed,
+                check,
+                vec![("/latest".into(), metadata("v1.10.0"))],
+            )
+            .await
             .unwrap();
-        builder.into_inner().unwrap().finish().unwrap()
-    }
-
-    #[test]
-    fn verify_takes_only_the_keys_own_signature() {
-        let (sk, pk) = key();
-        let data = b"release bytes";
-        let signature = sign(data, &sk);
-        verify(data, &signature, &[&pk]).unwrap();
-        assert!(verify(b"tampered bytes", &signature, &[&pk]).is_err());
-        let (_, other) = key();
-        assert!(verify(data, &signature, &[&other]).is_err());
-    }
-
-    #[test]
-    fn verify_takes_a_signature_from_either_trusted_key() {
-        let (main_sk, main_pk) = key();
-        let (standby_sk, standby_pk) = key();
-        let trusted = [main_pk.as_str(), standby_pk.as_str()];
-        let data = b"release bytes";
-        verify(data, &sign(data, &main_sk), &trusted).unwrap();
-        verify(data, &sign(data, &standby_sk), &trusted).unwrap();
-        assert!(verify(b"tampered bytes", &sign(data, &standby_sk), &trusted).is_err());
-        let (untrusted_sk, _) = key();
-        assert!(verify(data, &sign(data, &untrusted_sk), &trusted).is_err());
+        }
     }
 
     #[tokio::test]
-    async fn install_makes_a_verified_release_current() {
-        let root = tempfile::tempdir().unwrap();
-        let (sk, pk) = key();
-        let tarball = release("1.2.0");
-        install_from(
-            root.path(),
-            &v("1.2.0"),
-            &tarball,
-            &sign(&tarball, &sk),
-            &[&pk],
+    async fn updates_only_the_selected_oms_in_a_custom_directory() -> Result<()> {
+        let dir = tempfile::Builder::new()
+            .prefix("custom bin ")
+            .tempdir()
+            .unwrap();
+        let exe = dir.path().join(BIN);
+        let other = dir.path().join("sakana");
+        fs::write(&exe, "old")?;
+        fs::write(&other, "upstream")?;
+        let old = fs::File::open(&exe)?;
+        let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+        let archive = tarball(BIN, "1.10.0");
+        simulate(
+            &exe,
+            "1.9.0",
+            false,
+            vec![
+                ("/latest".into(), metadata("v1.10.0")),
+                (format!("/v1.10.0/{name}.sha256"), digest(&name, &archive)),
+                (format!("/v1.10.0/{name}"), archive),
+            ],
         )
-        .await
-        .unwrap();
-        assert_eq!(current_version(root.path()), Some(v("1.2.0")));
-        assert!(root.path().join("current").join(BIN).is_file());
-        let left: Vec<_> = fs::read_dir(root.path().join("versions"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(left, ["1.2.0"], "no staging left behind");
+        .await?;
+        assert_eq!(io::read_to_string(old)?, "old");
+        assert_eq!(fs::read_to_string(other)?, "upstream");
+        assert_eq!(fs::metadata(&exe)?.permissions().mode() & 0o777, 0o755);
+        smoke_test(&exe, &Version::new(1, 10, 0)).await?;
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
     }
 
-    /// A signed binary that is not the version the feed named is a downgrade
-    /// in disguise (or a broken build): nothing changes.
     #[tokio::test]
-    async fn a_binary_that_disagrees_with_the_feed_is_refused() {
-        let root = tempfile::tempdir().unwrap();
-        let (sk, pk) = key();
-        let tarball = release("1.0.0");
-        let err = install_from(
-            root.path(),
-            &v("1.2.0"),
-            &tarball,
-            &sign(&tarball, &sk),
-            &[&pk],
+    async fn bad_downloads_leave_the_installed_binary_and_no_staging_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join(BIN);
+        fs::write(&exe, "original")?;
+        let (_, held) = lock_binary(&exe)?;
+        let good = tarball(BIN, "2.0.0");
+        let name = "oms-linux-x86_64.tar.gz";
+        let wrong_name = tarball("sakana", "2.0.0");
+        let wrong_version = tarball(BIN, "1.0.0");
+        for (archive, sum) in [
+            (good.as_slice(), Vec::new()),
+            (&good, digest("wrong.tar.gz", &good)),
+            (&good, digest(name, b"tampered")),
+            (b"invalid", digest(name, b"invalid")),
+            (&wrong_name, digest(name, &wrong_name)),
+            (&wrong_version, digest(name, &wrong_version)),
+        ] {
+            assert!(
+                install(&exe, &held, &Version::new(2, 0, 0), name, &sum, archive)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&exe)?, "original");
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn competing_installs_cannot_clobber_a_newer_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join(BIN);
+        fs::write(&exe, "original")?;
+        let (_, held) = lock_binary(&exe)?;
+        assert!(lock_binary(&exe).is_err());
+        let newer = dir.path().join("newer");
+        fs::write(&newer, "newer")?;
+        fs::rename(newer, &exe)?;
+        let archive = tarball(BIN, "2.0.0");
+        let name = "oms-linux-x86_64.tar.gz";
+        let err = install(
+            &exe,
+            &held,
+            &Version::new(2, 0, 0),
+            name,
+            &digest(name, &archive),
+            &archive,
         )
         .await
         .unwrap_err();
-        assert!(
-            format!("{err:#}").contains("expected \"oms 1.2.0\""),
-            "{err:#}"
-        );
-        assert_eq!(current_version(root.path()), None);
-        assert_eq!(
-            fs::read_dir(root.path().join("versions")).unwrap().count(),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn an_unsigned_release_never_reaches_disk() {
-        let root = tempfile::tempdir().unwrap();
-        let (sk, pk) = key();
-        let tarball = release("1.2.0");
-        let signature = sign(b"something else", &sk);
-        assert!(
-            install_from(root.path(), &v("1.2.0"), &tarball, &signature, &[&pk])
-                .await
-                .is_err()
-        );
-        assert!(!root.path().join("versions").exists());
-    }
-
-    #[test]
-    fn prune_keeps_the_newest_two_and_the_current_one() {
-        let root = tempfile::tempdir().unwrap();
-        let versions = root.path().join("versions");
-        for name in ["1.0.0", "1.1.0", "1.2.0", "1.3.0", ".staging-9"] {
-            fs::create_dir_all(versions.join(name)).unwrap();
-        }
-        // A manual rollback: current is the oldest.
-        point_current(root.path(), &v("1.0.0")).unwrap();
-        prune(root.path());
-        let mut left: Vec<_> = fs::read_dir(&versions)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        left.sort();
-        assert_eq!(left, ["1.0.0", "1.2.0", "1.3.0"]);
-    }
-
-    #[test]
-    fn managed_means_installed_under_versions_even_through_links() {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path().join("cli");
-        let exe = tempfile::tempdir().unwrap();
-        let exe = exe.path().join(BIN);
-        fs::write(&exe, "").unwrap();
-        let link = adopt(&exe, &v("1.0.0"), &root, &home.path().join("bin")).unwrap();
-        assert!(is_managed(&link, &root));
-        assert!(is_managed(&root.join("versions/1.0.0").join(BIN), &root));
-        assert!(!is_managed(&exe, &root));
-    }
-
-    #[test]
-    fn adopt_installs_links_and_respects_foreign_files() {
-        let home = tempfile::tempdir().unwrap();
-        let (root, bin_dir) = (home.path().join("cli"), home.path().join("bin"));
-        let exe = home.path().join("download").join(BIN);
-        fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        fs::write(&exe, "v1").unwrap();
-
-        let link = adopt(&exe, &v("1.0.0"), &root, &bin_dir).unwrap();
-        assert_eq!(current_version(&root), Some(v("1.0.0")));
-        assert_eq!(fs::read_to_string(&link).unwrap(), "v1");
-
-        // Re-running from the managed copy is a no-op repair, not a self-copy.
-        adopt(&link, &v("1.0.0"), &root, &bin_dir).unwrap();
-        assert_eq!(fs::read_to_string(&link).unwrap(), "v1");
-
-        fs::remove_file(&link).unwrap();
-        fs::write(&link, "someone else's").unwrap();
-        assert!(adopt(&exe, &v("1.0.0"), &root, &bin_dir).is_err());
-        assert_eq!(fs::read_to_string(&link).unwrap(), "someone else's");
-    }
-
-    /// A relative `$SAKANA_HOME` still yields a launcher that runs: the link
-    /// target must not resolve against `bin_dir`.
-    #[test]
-    fn a_relative_home_still_links_a_working_launcher() {
-        // `SAKANA_HOME=.sakana`: a home under the cwd, spelled relative to it.
-        let cwd_home = tempfile::tempdir_in(".").unwrap();
-        let root = Path::new(".")
-            .join(cwd_home.path().file_name().unwrap())
-            .join("cli");
-        let elsewhere = tempfile::tempdir().unwrap();
-        let exe = elsewhere.path().join(BIN);
-        fs::write(&exe, "v1").unwrap();
-
-        let link = adopt(&exe, &v("1.0.0"), &root, &elsewhere.path().join("bin")).unwrap();
-        assert_eq!(fs::read_to_string(&link).unwrap(), "v1");
-    }
-
-    #[test]
-    fn the_profile_follows_the_shell() {
-        let home = Path::new("/home/me");
-        let profile = |shell: &str| shell_profile(shell, home, None, None).map(|(file, _)| file);
-        assert_eq!(profile("/bin/zsh"), Some(home.join(".zshrc")));
-        assert_eq!(
-            shell_profile("/bin/zsh", home, Some(Path::new("/cfg/zsh")), None)
-                .unwrap()
-                .0,
-            Path::new("/cfg/zsh/.zshrc")
-        );
-        let bash = if cfg!(target_os = "macos") {
-            ".bash_profile"
-        } else {
-            ".bashrc"
-        };
-        assert_eq!(profile("/usr/local/bin/bash"), Some(home.join(bash)));
-        assert_eq!(
-            shell_profile("/opt/homebrew/bin/fish", home, None, None),
-            Some((home.join(".config/fish/conf.d/oms.fish"), FISH_PATH_LINE))
-        );
-        assert_eq!(
-            shell_profile("fish", home, None, Some(Path::new("/cfg")))
-                .unwrap()
-                .0,
-            Path::new("/cfg/fish/conf.d/oms.fish")
-        );
-        assert_eq!(profile("/bin/tcsh"), None);
-        assert_eq!(profile(""), None);
-    }
-
-    /// Bash login shells read only the first of .bash_profile, .bash_login,
-    /// and .profile, so install adds to the one there instead of hiding it.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn bash_keeps_the_login_file_it_reads() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path();
-        let bash = || shell_profile("/bin/bash", home, None, None).unwrap().0;
-        assert_eq!(bash(), home.join(".bash_profile"));
-        fs::write(home.join(".profile"), "").unwrap();
-        assert_eq!(bash(), home.join(".profile"));
-        fs::write(home.join(".bash_login"), "").unwrap();
-        assert_eq!(bash(), home.join(".bash_login"));
-    }
-
-    /// A rerun of install (or a repair) never stacks a second PATH line.
-    #[test]
-    fn the_path_line_is_added_once() {
-        let home = tempfile::tempdir().unwrap();
-        let rc = home.path().join(".zshrc");
-        fs::write(&rc, "alias ll='ls -l'").unwrap();
-        append_once(&rc, PATH_LINE).unwrap();
-        append_once(&rc, PATH_LINE).unwrap();
-        assert_eq!(
-            fs::read_to_string(&rc).unwrap(),
-            format!("alias ll='ls -l'\n\n# Added by oms install\n{PATH_LINE}\n")
-        );
-
-        // A new file gets no leading blank line; fish's conf.d may not exist yet.
-        let fish = home.path().join(".config/fish/conf.d/oms.fish");
-        append_once(&fish, FISH_PATH_LINE).unwrap();
-        assert_eq!(
-            fs::read_to_string(&fish).unwrap(),
-            format!("# Added by oms install\n{FISH_PATH_LINE}\n")
-        );
-    }
-
-    #[test]
-    fn the_lock_admits_one_installer() {
-        let root = tempfile::tempdir().unwrap();
-        let held = lock(root.path(), false).unwrap();
-        assert!(held.is_some());
-        assert!(lock(root.path(), false).unwrap().is_none());
-        drop(held);
-        assert!(lock(root.path(), false).unwrap().is_some());
+        assert!(err.to_string().contains("changed during"));
+        assert_eq!(fs::read_to_string(&exe)?, "newer");
+        Ok(())
     }
 }

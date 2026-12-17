@@ -8,8 +8,7 @@
 //!   module new|build   → scaffold / build Wasm plugins.
 //!   login chatgpt      → authorize ChatGPT plan usage in the browser.
 //!   doctor             → report the effective config + auth state.
-//!   update / install   → self-update a release build / adopt one as the
-//!                        self-updating install.
+//!   update [--check]  → check or install an OMS release.
 //!   show-third-party-licenses → page the license texts the release build
 //!                        embedded (absent from other builds).
 //!   show-license       → print the license texts to stdout.
@@ -52,10 +51,20 @@ fn main() -> Result<()> {
     tui::program_resume::take_token();
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
-    logger::init();
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
+        .build()?;
+    // Neither installation command needs a model provider, credentials or a log.
+    match args.command {
+        Some(Command::Update { check }) => return runtime.block_on(update::update(check)),
+        Some(Command::Install) => {
+            println!("Install OMS with:\n  {}", update::INSTALL_HINT);
+            return Ok(());
+        }
+        _ => {}
+    }
+    logger::init();
+    runtime
         .block_on(run(args))
         .inspect_err(|error| log::error!("{error:#}"))
 }
@@ -196,8 +205,7 @@ async fn run(args: Cli) -> Result<()> {
             }
             doctor::run(&cwd, mode, allow_network, &client, engine.as_deref()).await
         }
-        Some(Command::Update) => update::update().await,
-        Some(Command::Install) => update::install(),
+        Some(Command::Update { .. } | Command::Install) => unreachable!("handled in main"),
         Some(Command::ShowLicense) => licenses::print().map_err(Into::into),
         #[cfg(has_third_party_licenses)]
         Some(Command::ShowThirdPartyLicenses) => licenses::show(),

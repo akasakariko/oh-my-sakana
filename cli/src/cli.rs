@@ -11,9 +11,7 @@
 //!   - `module new|build`            → scaffold / build wasm plugins.
 //!   - `login chatgpt`               → authorize ChatGPT plan usage.
 //!   - `doctor`                      → report effective config + auth state.
-//!   - `update`                      → install the latest release now.
-//!   - `install`                     → adopt this release binary as the
-//!     self-updating install.
+//!   - `update [--check]`            → check or install an OMS release.
 //!   - `show-license`                → print the license texts to stdout.
 //!   - `show-third-party-licenses`   → page the license texts the build
 //!     embedded (release builds only).
@@ -35,9 +33,9 @@ use clap::{Parser, Subcommand, ValueEnum};
     name = env!("CARGO_BIN_NAME"),
     bin_name = env!("CARGO_BIN_NAME"),
     version = crate::update::VERSION,
-    about = "Sakana Code — a coding agent in your terminal.",
+    about = "Oh My Sakana — a coding agent in your terminal.",
     disable_help_subcommand = true,
-    after_help = "EXAMPLES:\n  oms                       launch the terminal UI\n  oms resume                pick a past session to reopen\n  oms resume --last         reopen the most recent session\n  oms resume \"flaky hunt\"    reopen a session by its /rename name\n  oms resume --last --fork  continue in a copy of the last session\n  oms exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | oms -p    pipe a prompt in\n  oms exec … --json          machine-readable event stream\n  oms --engine <manifest>   run on a wasm engine module\n  oms module list            middleware modules + load status\n  oms module check <path>    validate one module (middleware or engine)\n  oms module new @me/guard --kind middleware --language rust --hooks model.before_call\n  oms module build --all     rebuild configured plugin artifacts\n  oms doctor                check provider config and sandbox\n  oms update                install the latest release\n\nPROVIDER:\n  SAKANA_PROVIDER  Set to chatgpt after running oms login chatgpt\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
+    after_help = "EXAMPLES:\n  oms                       launch the terminal UI\n  oms resume                pick a past session to reopen\n  oms resume --last         reopen the most recent session\n  oms resume \"flaky hunt\"    reopen a session by its /rename name\n  oms resume --last --fork  continue in a copy of the last session\n  oms exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | oms -p    pipe a prompt in\n  oms exec … --json          machine-readable event stream\n  oms --engine <manifest>   run on a wasm engine module\n  oms module list            middleware modules + load status\n  oms module check <path>    validate one module (middleware or engine)\n  oms module new @me/guard --kind middleware --language rust --hooks model.before_call\n  oms module build --all     rebuild configured plugin artifacts\n  oms doctor                check provider config and sandbox\n  oms update --check        check for a newer OMS release\n  oms update                install the latest OMS release\n\nPROVIDER:\n  SAKANA_PROVIDER  Set to chatgpt after running oms login chatgpt\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
 )]
 pub struct Cli {
     /// Override the model for this run (over SAKANA_MODEL).
@@ -158,13 +156,14 @@ pub enum Command {
     },
     /// Check the model endpoint, authentication, and workspace.
     Doctor,
-    /// Install the latest release now. Release builds also update in the
-    /// background while the terminal UI runs (`SAKANA_DISABLE_AUTOUPDATE=1`
-    /// turns that off); either way the new version runs from the next launch.
-    Update,
-    /// Adopt this release binary as the self-updating install under
-    /// `$SAKANA_HOME/cli` and link it as `~/.local/bin/oms`. install.sh
-    /// runs it; run it again to repair the install.
+    /// Update this prebuilt OMS binary from the latest stable GitHub Release.
+    Update {
+        /// Show installed and latest versions without downloading or installing an archive.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Print the official install command instead of creating a legacy managed layout.
+    #[command(hide = true)]
     Install,
     /// Print the complete license texts and required notices for this build.
     /// The output goes to stdout and can be saved with

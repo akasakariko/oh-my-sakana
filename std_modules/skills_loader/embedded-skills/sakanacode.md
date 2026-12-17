@@ -20,7 +20,7 @@ Oh My Sakana (OMS) is a terminal coding agent for macOS and Linux. The `oms` CLI
 - `oms` — Launch interactive TUI in the current directory (`-C <dir>` to specify workspace).
 - `oms resume` — Open interactive picker to reopen a past session (`oms resume --last` for most recent, or `oms resume "<name or id>"`).
 - `oms doctor` — Inspect provider configuration and sandbox support without contacting the model.
-- `oms update` — Only available for managed releases. For a source build, rerun the Cargo install command.
+- `oms update` — Update an OMS GitHub Release in place. Use `oms update --check` to check without installing. For a source build, rerun the Cargo install command.
 
 ### CLI Slash Commands
 

@@ -25,6 +25,12 @@ path = "src/main.rs"
 # official Sakana releases.
 keychain = ["sakanacode-core/keychain"]
 
+[dev-dependencies]
+tokio = { version = "1", features = ["net"] }
+
+[build-dependencies]
+semver = "1"
+
 [dependencies]
 sakanacode-core = { path = "../core", version = "0.2.1" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "signal", "process"] }
@@ -42,7 +48,6 @@ semver = { version = "1", features = ["serde"] }
 jiff = "1"
 toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2"] }
-minisign-verify = "0.2"
 base64 = "0.22"
 sha2 = "0.10"
 flate2 = "1"
@@ -53,9 +58,6 @@ tempfile = "3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData"] }
-
-[dev-dependencies]
-minisign = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 terminal-colorsaurus = "1"
