@@ -1,5 +1,5 @@
 # CodeRabbit configuration for Oh My Sakana
-language: zh-CN
+language: en-US
 reviews:
   profile: chill
   request_changes_workflow: false
