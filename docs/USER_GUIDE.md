@@ -41,7 +41,8 @@ To install or update from source:
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-For ChatGPT, follow the [sign-in instructions](../cli/README.md#auth--environment).
+With no provider configured, open `oms` and type `/login` to sign in with ChatGPT.
+For future runs and headless use, see the [sign-in instructions](../cli/README.md#auth--environment).
 For API key providers, the CLI reads the key from the environment. Set
 `SAKANA_API_KEY` for the default Sakana API. For a local Responses API server, use its base URL and
 model ID. Supply a key only if that server requires one.
@@ -81,9 +82,10 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
+| `/login` | Sign in with ChatGPT for this session |
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
-| `/effort [level]` | Switch reasoning effort (`high`, `xhigh`) |
+| `/effort [level]` | Choose a reasoning effort supported by the current model |
 | `/plan [task]` | [Plan before coding](#plan-before-coding-oms) and decide when to implement |
 | `/init` | [Create a project guide](#project-instructions-oms) if the workspace has no `AGENTS.md` |
 | `/goal [objective]` | Set or inspect a persistent session goal; see [Session goals](#session-goals-oms) |
@@ -270,7 +272,7 @@ All global flags can be used with interactive `oms`, `oms resume`, or headless `
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (reads stdin when `PROMPT` is omitted or `-`) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Set the working directory for the session |
 | `--model <NAME>` | Override the model for this run (overrides `SAKANA_MODEL`) |
-| `--effort <NAME>` | Override reasoning effort: `high` or `xhigh` (overrides `SAKANA_REASONING_EFFORT`) |
+| `--effort <NAME>` | Override `SAKANA_REASONING_EFFORT` for this run |
 | `--permission-mode <MODE>` | Sandbox mode: `read-only`, `workspace-write`, or `full-access` |
 | `--yolo` | Shorthand for `--permission-mode full-access` (no sandbox) |
 | `--deny-network` | Block network access inside sandboxed shell commands (in `read-only` and `workspace-write`) |
@@ -288,7 +290,7 @@ All global flags can be used with interactive `oms`, `oms resume`, or headless `
 | `SAKANA_API_KEY` | Bearer token for model requests, required for the default API |
 | `SAKANA_BASE_URL` | API base URL override (default: `https://api.sakana.ai/v1`) |
 | `SAKANA_MODEL` | Default model identifier |
-| `SAKANA_REASONING_EFFORT` | Default reasoning effort (`high`, `xhigh`) |
+| `SAKANA_REASONING_EFFORT` | Default reasoning effort for the selected model |
 | `SAKANA_HOME` | Base directory for config, sessions, and skills (default: `~/.sakana`) |
 | `SAKANA_THEME` | Force CLI theme palette (`dark` or `light`) |
 

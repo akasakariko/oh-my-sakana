@@ -10,11 +10,52 @@ use crate::client::LlmError;
 use crate::constants::llm_api::LIST_MODELS_TIMEOUT;
 use crate::model_catalog::ModelMetadata;
 
-static NAMES: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(RwLock::default);
+struct ModelDetails {
+    name: String,
+    efforts: Vec<String>,
+    default_effort: Option<String>,
+}
+
+static DETAILS: LazyLock<RwLock<HashMap<String, ModelDetails>>> = LazyLock::new(RwLock::default);
 
 /// A label from the latest account catalog. Requests always use the slug.
 pub fn display_name(slug: &str) -> Option<String> {
-    NAMES.read().unwrap().get(slug).cloned()
+    DETAILS.read().unwrap().get(slug).map(|m| m.name.clone())
+}
+
+pub fn reasoning_efforts(slug: &str) -> Vec<String> {
+    DETAILS
+        .read()
+        .unwrap()
+        .get(slug)
+        .map_or_default(|m| m.efforts.clone())
+}
+
+pub fn default_effort(slug: &str) -> Option<String> {
+    DETAILS.read().unwrap().get(slug).and_then(|model| {
+        model
+            .default_effort
+            .as_ref()
+            .filter(|e| model.efforts.contains(e))
+            .or_else(|| model.efforts.first())
+            .cloned()
+    })
+}
+
+fn efforts(item: &serde_json::Value) -> Vec<String> {
+    let mut levels = Vec::new();
+    if let Some(supported) = item["supported_reasoning_levels"].as_array() {
+        for entry in supported {
+            let Some(level) = entry["effort"].as_str().or_else(|| entry.as_str()) else {
+                continue;
+            };
+            let level = level.trim();
+            if !level.is_empty() && !levels.iter().any(|l| l == level) {
+                levels.push(level.to_owned());
+            }
+        }
+    }
+    levels
 }
 
 #[derive(Deserialize)]
@@ -25,7 +66,7 @@ struct Catalog {
 impl Catalog {
     fn visible(self) -> Vec<ModelMetadata> {
         let mut models = Vec::new();
-        let mut names = HashMap::new();
+        let mut details = HashMap::new();
         for item in self.models {
             if item["visibility"] != "list" {
                 continue;
@@ -33,12 +74,16 @@ impl Catalog {
             let Some(slug) = item["slug"].as_str().map(str::trim) else {
                 continue;
             };
-            if slug.is_empty() || names.contains_key(slug) {
+            if slug.is_empty() || details.contains_key(slug) {
                 continue;
             }
-            names.insert(
+            details.insert(
                 slug.to_owned(),
-                item["display_name"].as_str().unwrap_or(slug).to_owned(),
+                ModelDetails {
+                    name: item["display_name"].as_str().unwrap_or(slug).to_owned(),
+                    efforts: efforts(&item),
+                    default_effort: item["default_reasoning_level"].as_str().map(str::to_owned),
+                },
             );
             models.push(ModelMetadata {
                 id: slug.to_owned(),
@@ -48,7 +93,7 @@ impl Catalog {
                 disabled: false,
             });
         }
-        *NAMES.write().unwrap() = names;
+        *DETAILS.write().unwrap() = details;
         models
     }
 }
@@ -82,7 +127,9 @@ mod tests {
     #[test]
     fn catalog_preserves_visible_order_and_uses_slugs_for_requests() {
         let catalog: Catalog = serde_json::from_value(serde_json::json!({"models": [
-            {"slug":"z", "visibility":"list", "display_name":"Model Z", "context_window":12000},
+            {"slug":"z", "visibility":"list", "display_name":"Model Z", "context_window":12000,
+             "default_reasoning_level":"medium", "supported_reasoning_levels":[
+                 {"effort":"low"}, {"effort":"medium"}, {"effort":"high"}, "high", {}, ""]},
             {"slug":"hidden", "visibility":"hide"},
             {"slug":"a", "visibility":"list"}
         ]}))
@@ -94,5 +141,8 @@ mod tests {
         );
         assert_eq!(models[0].context_window, Some(12000));
         assert_eq!(display_name("z").as_deref(), Some("Model Z"));
+        assert_eq!(reasoning_efforts("z"), ["low", "medium", "high"]);
+        assert_eq!(default_effort("z").as_deref(), Some("medium"));
+        assert!(reasoning_efforts("a").is_empty());
     }
 }

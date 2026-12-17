@@ -46,6 +46,8 @@ pub struct ClientSettings {
     /// `None` only when the model offers none.
     pub effort: Option<String>,
     pub web_search: bool,
+    /// Model flags to resolve once a signed-out TUI has a provider.
+    pub pending_login: Option<crate::prefs::ModelPrefs>,
 }
 
 impl ClientSettings {

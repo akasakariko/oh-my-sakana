@@ -45,6 +45,9 @@ use composer::Composer;
 use modal::Modal;
 pub use transcript::Block;
 
+pub(super) const LOGIN_HINT: &str =
+    "· Use /login to sign in with ChatGPT, or restart with SAKANA_BASE_URL or SAKANA_API_KEY set.";
+
 /// An in-flight tool call: recorded on `ToolCallBegin`, committed to a `Tool`
 /// block on the matching `ToolCallEnd`.
 struct LiveTool {
@@ -74,6 +77,8 @@ pub enum Request {
     Fork,
     /// Suspend the TUI and open `$VISUAL` / `$EDITOR` on this draft.
     Edit(String),
+    /// Authorize ChatGPT and rebind the current session.
+    Login,
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }
@@ -98,6 +103,8 @@ pub struct App {
     swim: fish::Swim,
     /// Last rendered width; sizes the fish's at-rest roam on the next tick.
     last_width: u16,
+    /// Present until the user selects a provider with /login.
+    pending_login: Option<crate::prefs::ModelPrefs>,
     /// Active model label for the banner and status line.
     model: String,
     /// Whether the flag or the environment named the model (see
@@ -204,10 +211,12 @@ impl App {
             model_named,
             effort,
             web_search,
+            pending_login,
         } = client;
         let recent_sessions = session_picker::recent(&store, &cwd, &session_id);
         Self {
             submitter,
+            pending_login,
             model,
             model_named,
             effort,
@@ -249,6 +258,24 @@ impl App {
         }
     }
 
+    pub fn signed_out(&self) -> bool {
+        self.pending_login.is_some()
+    }
+
+    pub fn signed_in(&mut self, models: Vec<String>) {
+        let overrides = self
+            .pending_login
+            .take()
+            .unwrap_or_else(|| crate::prefs::ModelPrefs {
+                model: self.model_named.then(|| self.model.clone()),
+                reasoning_effort: self.effort.clone(),
+            });
+        (self.model, self.effort, self.model_named) = crate::configured_model(overrides, &models);
+        self.known_models = Some(models);
+        self.model_due = None;
+        self.note(format!("· Signed in to ChatGPT · {}", self.model));
+    }
+
     /// Hand over the discovered model list; an already-open picker keeps the
     /// list it opened with. A session whose model nobody named moves to what
     /// `saved` (the saved `/model` pick) and the list give, once idle; a named
@@ -283,7 +310,8 @@ impl App {
         }
         let offered = model_catalog::reasoning_efforts(&model);
         let effort = self.effort.take().filter(|e| offered.contains(e));
-        self.switch_model(model, effort.or_else(|| offered.first().cloned()));
+        let effort = effort.or_else(|| model_catalog::default_reasoning_effort(&model));
+        self.switch_model(model, effort);
     }
 
     /// The live permission mode (read by `tui::run` on a restart).
@@ -341,6 +369,7 @@ impl App {
             model_named: self.model_named,
             effort: self.effort.clone(),
             web_search: self.web_search,
+            pending_login: self.pending_login.clone(),
         }
     }
 
@@ -582,6 +611,7 @@ pub(crate) mod test_support {
                 model_named: false,
                 effort: None,
                 web_search: true,
+                pending_login: None,
             },
             Arc::new(SessionStore::in_memory()),
         )

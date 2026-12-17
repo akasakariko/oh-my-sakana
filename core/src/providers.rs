@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -180,6 +180,9 @@ impl Provider {
 
     /// The efforts `model_id` accepts: its own list, else the provider's.
     pub fn efforts_for(&self, model_id: &str) -> Cow<'_, [String]> {
+        if self.is_chatgpt() {
+            return Cow::Owned(crate::chatgpt::reasoning_efforts(model_id));
+        }
         self.model_override
             .get(model_id)
             .and_then(|d| d.get("reasoning_efforts"))
@@ -363,8 +366,28 @@ pub fn bundled() -> &'static Provider {
     &BUNDLED
 }
 
-/// The active provider, read once per process.
+static CHATGPT: OnceLock<Provider> = OnceLock::new();
+
+/// Select ChatGPT for this process after an explicit interactive sign-in.
+/// Fetch the account's catalog before switching so a failure leaves the
+/// previous provider and its cache untouched.
+pub async fn activate_chatgpt() -> anyhow::Result<Vec<String>> {
+    let models = crate::chatgpt::list_models().await?;
+    anyhow::ensure!(
+        !models.is_empty(),
+        "no models available for this ChatGPT account"
+    );
+    CHATGPT.get_or_init(Provider::chatgpt);
+    let ids = models.iter().map(|m| m.id.clone()).collect();
+    crate::model_catalog::update(models);
+    Ok(ids)
+}
+
+/// The configured provider, unless the user signed in during this process.
 pub fn active() -> &'static Provider {
+    if let Some(provider) = CHATGPT.get() {
+        return provider;
+    }
     static CUSTOM: LazyLock<Option<Provider>> = LazyLock::new(|| {
         if std::env::var("SAKANA_PROVIDER").as_deref() == Ok("chatgpt") {
             Some(Provider::chatgpt())

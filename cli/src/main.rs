@@ -83,42 +83,7 @@ async fn run(args: Cli) -> Result<()> {
             .and_then(|path| load_runtime_section::<ClientConfig>(&path, "client").ok()?)
             .and_then(|config| config.web_search)
             .unwrap_or(true);
-    let mut saved = prefs::load();
-    let mut listed = model_catalog::model_ids();
-    let chatgpt = providers::active().is_chatgpt();
-    if chatgpt
-        && matches!(
-            &args.command,
-            None | Some(Command::Exec { .. } | Command::Resume { .. })
-        )
-    {
-        // Both exec and the TUI need an account-specific default before the first turn.
-        listed = model_catalog::refresh("").await?;
-        anyhow::ensure!(
-            !listed.is_empty(),
-            "no models available for this ChatGPT account"
-        );
-        saved.model = saved.model.filter(|m| listed.contains(m));
-    }
-    let (model, effort, model_named) = resolve_model(
-        [
-            args.model.clone(),
-            std::env::var("SAKANA_MODEL").ok(),
-            saved.model,
-        ],
-        [
-            args.effort.clone().filter(|e| !e.is_empty()),
-            std::env::var("SAKANA_REASONING_EFFORT").ok(),
-            saved.reasoning_effort.filter(|e| !e.trim().is_empty()),
-        ],
-        &listed,
-    );
-    let client = spawn::ClientSettings {
-        model,
-        model_named,
-        effort,
-        web_search,
-    };
+    let client = client_settings(&args, web_search).await?;
 
     // `-C/--cwd`: the workspace subcommands report on (and, later, the
     // directory the agent's tools run in). Defaults to the process cwd.
@@ -237,6 +202,65 @@ async fn run(args: Cli) -> Result<()> {
     }
 }
 
+async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSettings> {
+    let interactive =
+        args.prompt.is_none() && matches!(args.command, None | Some(Command::Resume { .. }));
+    let provider = providers::active();
+    let flags = prefs::ModelPrefs {
+        model: args.model.clone(),
+        reasoning_effort: args.effort.clone(),
+    };
+    // Keep explicit flags until /login can resolve them against the account's catalog.
+    let signed_out = || spawn::ClientSettings {
+        model: "Signed out".into(),
+        model_named: false,
+        effort: None,
+        web_search,
+        pending_login: Some(flags.clone()),
+    };
+    let listed = if provider.is_chatgpt()
+        && matches!(
+            args.command,
+            None | Some(Command::Exec { .. } | Command::Resume { .. })
+        ) {
+        match providers::activate_chatgpt().await {
+            Ok(models) => models,
+            Err(_) if interactive && chatgpt::check().is_err() => return Ok(signed_out()),
+            Err(error) => return Err(error),
+        }
+    } else {
+        if interactive && spawn::model_api_key(&provider.resolved_base_url()).is_err() {
+            return Ok(signed_out());
+        }
+        model_catalog::model_ids()
+    };
+    let (model, effort, model_named) = configured_model(flags, &listed);
+    Ok(spawn::ClientSettings {
+        model,
+        model_named,
+        effort,
+        web_search,
+        pending_login: None,
+    })
+}
+
+/// Resolve startup and in-session sign-in against the same provider-specific preferences.
+fn configured_model(flags: prefs::ModelPrefs, listed: &[String]) -> (String, Option<String>, bool) {
+    let mut saved = prefs::load();
+    if providers::active().is_chatgpt() && !listed.is_empty() {
+        saved.model = saved.model.filter(|m| listed.contains(m));
+    }
+    resolve_model(
+        [flags.model, std::env::var("SAKANA_MODEL").ok(), saved.model],
+        [
+            flags.reasoning_effort,
+            std::env::var("SAKANA_REASONING_EFFORT").ok(),
+            saved.reasoning_effort,
+        ],
+        listed,
+    )
+}
+
 /// The shared session index, opened only for a run that lists or records
 /// sessions. A store that will not open must not stop the run, but a name or
 /// listing kept only in memory should not pass for saved, so the fallback is
@@ -321,7 +345,7 @@ pub(crate) fn unnamed_model(saved: Option<&str>, listed: &[String]) -> String {
 /// named the model. Each comes from the first of the flag, the environment
 /// and the saved `/model` pick to name one. No model falls back to
 /// [`unnamed_model`] over `listed`, the cached model list; no effort to the
-/// model's first offered level.
+/// model's default level.
 fn resolve_model(
     model: [Option<String>; 3],
     effort: [Option<String>; 3],
@@ -335,19 +359,20 @@ fn resolve_model(
         .or(saved)
         .unwrap_or_else(|| unnamed_model(None, listed));
     let offered = model_catalog::reasoning_efforts(&model);
+    let default = model_catalog::default_reasoning_effort(&model);
     let effort = effort.into_iter().flatten().find(|e| !e.trim().is_empty());
     // An effort the model doesn't accept would fail every request, as a saved
-    // pick can after switching providers; drop it for the model's first level.
+    // pick can after switching providers; drop it for the model's default.
     let effort = effort.filter(|effort| {
         let accepted = offered.contains(effort);
         if !accepted {
-            let fallback = offered.first().map_or("none", String::as_str);
+            let fallback = default.as_deref().unwrap_or("none");
             eprintln!("oms: {model} doesn't take reasoning effort {effort}; using {fallback}");
         }
         accepted
     });
     // Always explicit: `None` only for a model that offers no efforts.
-    let effort = effort.or_else(|| offered.first().cloned());
+    let effort = effort.or(default);
     (model, effort, model_named)
 }
 

@@ -16,7 +16,7 @@ const STATE_FILE_NAME: &str = "state.json";
 pub struct ModelPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Absent means the model's first level.
+    /// Absent means the model's default level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
 }

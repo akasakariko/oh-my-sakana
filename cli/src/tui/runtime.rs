@@ -216,6 +216,21 @@ impl Runtime {
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
             Request::Edit(seed) => self.edit(&seed)?,
+            Request::Login => {
+                let result = super::login::run(&mut self.guard, &mut self.term_rx).await;
+                self.screen.reset();
+                match result {
+                    Ok(Some(models)) => {
+                        self.models_rx = None;
+                        self.app.signed_in(models);
+                        self.respawn_with(self.client()?).await;
+                    }
+                    Ok(None) => self.app.note("· Sign-in cancelled".into()),
+                    Err(error) => self.app.note(format!(
+                        "· ChatGPT sign-in failed: {error}. Retry with /login"
+                    )),
+                }
+            }
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
@@ -460,7 +475,6 @@ pub(super) async fn run(
     resume: super::Resume,
     store: Arc<SessionStore>,
 ) -> Result<()> {
-    // Report missing provider configuration before querying the terminal.
     let client = super::client(&settings)?;
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
@@ -576,6 +590,13 @@ pub(super) async fn run(
         app.note(note.clone());
     }
 
+    let models_rx = if app.signed_out() {
+        app.note(super::app::LOGIN_HINT.into());
+        None
+    } else {
+        Some(super::spawn_model_discovery())
+    };
+
     let mut rt = Runtime {
         app,
         convo,
@@ -583,7 +604,7 @@ pub(super) async fn run(
         guard,
         input,
         term_rx,
-        models_rx: Some(super::spawn_model_discovery()),
+        models_rx,
         quota_rx: None,
         tick: tokio::time::interval(Duration::from_millis(90)),
         resize_hold: None,

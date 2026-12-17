@@ -7,6 +7,7 @@ mod editor;
 mod edits;
 mod fish;
 mod input;
+mod login;
 mod markdown;
 mod notice;
 // `main` takes the terminal's token through this before any thread starts.
@@ -36,6 +37,9 @@ use crate::spawn::ClientSettings;
 
 /// The client a TUI session runs on.
 fn client(settings: &ClientSettings) -> Result<LlmClient> {
+    if settings.pending_login.is_some() {
+        return Ok(LlmClient::new_null());
+    }
     Ok(settings
         .client()?
         .with_metadata([("client", "Sakana Code")])

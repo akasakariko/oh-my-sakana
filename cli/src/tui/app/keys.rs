@@ -339,6 +339,10 @@ impl App {
     }
 
     fn submit_draft(&mut self, text: String, is_cmd: bool) {
+        if self.signed_out() {
+            self.note(super::LOGIN_HINT.into());
+            return;
+        }
         let kept = clipboard::keep_images(&self.cwd, &self.session_id, self.composer.images());
         let attachments = match kept {
             Ok(images) => images,
@@ -1199,16 +1203,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_commands_are_unknown_and_leave_the_session_open() {
+    async fn signed_out_sessions_keep_drafts_and_can_request_chatgpt_login() {
         let mut app = mk();
-        for command in ["/login", "/logout"] {
-            app.composer.set(command.to_owned());
-            app.submit();
-            assert!(
-                matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("Unknown command"))
-            );
-            assert!(!app.should_quit && app.take_request().is_none());
-        }
+        app.pending_login = Some(Default::default());
+        app.composer.set("hello".into());
+        app.submit();
+        assert_eq!(app.composer.text, "hello");
+        assert!(!app.op.is_active());
+        assert!(
+            matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("/login"))
+        );
+
+        app.composer.set("/login".into());
+        app.submit();
+        assert_eq!(app.take_request(), Some(Request::Login));
+        assert!(!app.should_quit);
+
+        app.composer.set("/logout".into());
+        app.submit();
+        assert!(
+            matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("Unknown command"))
+        );
+        assert!(!app.should_quit && app.take_request().is_none());
     }
 
     /// /exit quits; an unknown command hints instead of submitting.
