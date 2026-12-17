@@ -100,8 +100,7 @@ pub struct MiddlewareConfigurationSchema {
 
 /// Trait for hard-coded middleware implementation.
 ///
-/// This needs to keep dyn-compatibility for allowing dynamic extension from
-/// the client crates (tauri/ cli).
+/// Keep this trait dyn-compatible so clients can provide their own middleware.
 pub trait Middleware: Send + Sync {
     fn id(&self) -> &str;
     fn handles(&self, point: &str) -> bool;

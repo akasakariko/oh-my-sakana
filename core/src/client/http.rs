@@ -58,7 +58,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Build from explicit settings (e.g. supplied by a desktop app's UI).
+    /// Build from explicit settings supplied by the frontend.
     pub fn new<B: Into<String>, A: Into<String>, M: Into<String>>(
         base_url: B,
         api_key: A,

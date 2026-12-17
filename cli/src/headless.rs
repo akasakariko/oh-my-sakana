@@ -120,8 +120,7 @@ async fn run_inner(
         .with_retry();
     // Only for the model catalog; no picker reads the answer.
     drop(crate::tui::spawn_model_discovery());
-    // The permission mode binds as the session policy at spawn — the same
-    // seam the TUI and the GUI use.
+    // Bind the permission mode as the session policy at spawn, as in the TUI.
     let mut convo = spawn::spawn(
         client,
         &cwd,

@@ -1,9 +1,9 @@
-//! Wire protocol between the core and any frontend (CLI, Tauri webview).
+//! Wire protocol between the core and any frontend.
 //!
 //! Duplex, modeled on codex: the frontend submits `Op`s and receives a stream
 //! of `Event`s. Each `Event` carries the `id` of the submission that caused it.
-//! Enums are internally tagged (`{"type": "...", ...}`) and snake_cased so the
-//! webview can `switch (ev.type)`. TypeScript frontend bindings are generated
+//! Enums are internally tagged (`{"type": "...", ...}`) and snake_cased so a
+//! client can `switch (ev.type)`. TypeScript frontend bindings are generated
 //! from these Rust types via ts-rs. JSON shared with Wasm plugins is specified
 //! independently by the language-neutral schemas in `protocol/`.
 

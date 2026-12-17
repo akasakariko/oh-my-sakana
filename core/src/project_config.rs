@@ -212,7 +212,7 @@ impl ComponentParametersConfig {
 }
 
 /// `[runtime.context]` in the user config: context-budget overrides shared by
-/// every surface (GUI and CLI read the same file).
+/// all frontends.
 ///
 /// ```toml
 /// [runtime.context]

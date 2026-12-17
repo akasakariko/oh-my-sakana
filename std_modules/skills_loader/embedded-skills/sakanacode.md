@@ -1,24 +1,19 @@
 ---
 name: sakanacode
-description: User guide and reference for Sakana Code (Desktop app, interactive CLI, headless execution, slash commands, shortcuts, permissions, skills, and plugins). Use this when a user asks what Sakana Code is or how to use its CLI or features.
+description: Guide to the Oh My Sakana (OMS) CLI, including interactive and headless usage, commands, shortcuts, permissions, skills, and plugins. Use this when a user asks how to use OMS.
 description_localized:
-  ja: Sakana Codeのユーザーガイドおよびリファレンス（デスクトップアプリ、インタラクティブCLI、ヘッドレス実行、スラッシュコマンド、ショートカット、権限、スキル、プラグイン）。ユーザーがSakana Codeとは何か、またはそのCLIや機能の使い方を尋ねた際に使用する。
+  ja: Oh My Sakana（OMS）の CLI ガイド。対話操作、ヘッドレス実行、コマンド、ショートカット、権限、スキル、プラグインについて質問されたときに使用する。
 user-invocable: false
 ---
 
-# Sakana Code
+# Oh My Sakana
 
-Sakana Code is a customizable AI coding and knowledge agent developed by Sakana AI, available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`oms`)** for macOS and Linux. Both surfaces share the same Rust core (`sakanacode-core`).
+Oh My Sakana (OMS) is a terminal coding agent for macOS and Linux. The `oms` CLI uses the `sakanacode-core` Rust library for interactive and headless sessions.
 
-(When running in the Desktop GUI, also read `builtin:sakanacode_gui` for GUI-specific navigation, localization, and shortcuts.)
+## Model access
 
-## Key facts
-
-- **Platforms:** The Desktop app runs on macOS (universal binary). The terminal CLI (`oms`) runs on macOS and Linux.
-- **CLI model access:** Set `SAKANA_BASE_URL` to a Responses API endpoint and `SAKANA_MODEL` to a model ID. Supply `SAKANA_API_KEY` through the environment if the endpoint needs a bearer token. The default endpoint requires a key. The CLI ignores saved account keys.
-- **Desktop sign-in:** Use **Settings → Account → Sign in** or the API Key field in the GUI.
-- **UI language:** English and Japanese (follows OS language by default; configurable in **Settings → General → Language**).
-- **Models & Effort:** Defaults to Sakana AI's `Fugu Max` model optimized for agentic coding and tool use, with selectable reasoning effort (`high`, `xhigh`).
+- **API keys and gateways:** Set `SAKANA_BASE_URL` to a Responses API endpoint and `SAKANA_MODEL` to a model ID. Supply `SAKANA_API_KEY` through the environment if the endpoint needs a bearer token. The default Sakana API requires a key.
+- **ChatGPT:** Run `oms login chatgpt` and set `SAKANA_PROVIDER=chatgpt` to use an eligible account. Unset `SAKANA_PROVIDER` to return to the gateway.
 
 ## Interactive CLI (`oms` TUI)
 
@@ -42,7 +37,7 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 | `/clear` | Clear the screen and start a fresh chat session |
 | `/resume` | Reopen a past session in this workspace |
 | `/rename <name>` | Name the current session so `/resume` can find it |
-| `/exit` (or `/quit`) | Quit Sakana Code |
+| `/exit` (or `/quit`) | Quit OMS |
 
 ### CLI Keyboard Shortcuts
 
@@ -81,12 +76,11 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 | Project skills | `<project>/.sakana/skills/<name>/SKILL.md` |
 | Shared project skills | `<project>/.agents/skills/<name>/SKILL.md` |
 | Project instructions | `<project>/AGENTS.md` |
-| Custom GUI CSS | `~/.sakana/custom.css` |
 | Application log | `~/.sakana/application-log.txt` |
 
 ### Configuration Reference (`config.toml`)
 
-Sakana Code accepts hand-authored TOML configuration at the global level (`~/.sakana/config.toml` or `$SAKANA_HOME/config.toml`) and the project level (`<workspace>/.sakana/config.toml`). Keep secrets out of `config.toml`. The CLI reads model keys from the provider environment. Desktop and plugin credentials can use the OS Keychain or `~/.sakana/credentials.json`.
+OMS accepts hand-authored TOML configuration at the global level (`~/.sakana/config.toml` or `$SAKANA_HOME/config.toml`) and the project level (`<workspace>/.sakana/config.toml`). Keep secrets out of `config.toml`. API key providers use environment variables. Do not share the contents of `~/.sakana/credentials.json`.
 
 **Precedence:**
 For settings available from multiple sources: explicit CLI flags > environment variables > the applicable config file > built-in defaults. Project configuration controls middleware activation only; it does not override global settings.
@@ -134,11 +128,10 @@ enabled = true
 "@std/output-limit" = false
 ```
 
-## Extending Sakana Code
+## Extending OMS
 
 - **Middleware** (`middleware.wasm_module`): Runs at hooks (`model.before_call`, `tool.before_execute`, etc.) to inspect/modify prompts, inject tools, or gate tool execution.
 - **Tools** (`tool.wasm_module`): Add portable Wasm tools callable by the model.
 - **Engine** (`engine.wasm_module`): Customizes the agent turn loop.
-- **UI plugins** (`ui.plugin`): Render sandboxed HTML/JS in designated Desktop UI slots.
 - **Skills**: Markdown files under `skills/<name>/SKILL.md` in either `.sakana` or `.agents`, in your home or project directory. Project skills override user skills with the same name; within each scope, `.agents` wins.
-- **Reporting issues**: In the Desktop app, open **Settings → Contact us** to send feedback with optional diagnostics and logs attached.
+- **Reporting issues**: For non-sensitive bugs, use <https://github.com/akasakariko/oh-my-sakana/issues>. Remove credentials and private data from reports.

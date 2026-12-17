@@ -76,7 +76,7 @@ oms doctor
 
 `oms doctor` 只检查本地配置，不会向模型发送请求。如果使用自定义的 `$SAKANA_HOME/providers.json`（默认路径为 `~/.sakana/providers.json`），CLI 会选择其中的第一个服务商，并按其 `env_keys` 读取环境变量。
 
-使用 API Key 时，CLI 从环境变量读取密钥，忽略桌面应用保存的密钥。使用默认的 Sakana API 时，必须设置 `SAKANA_API_KEY`。`oms exec` 和 `oms resume` 也使用相同的配置。详见[服务商配置](cli/README.md#auth--environment)。
+使用 API Key 时，CLI 从环境变量读取密钥。使用默认的 Sakana API 时，必须设置 `SAKANA_API_KEY`。`oms exec` 和 `oms resume` 也使用相同的配置。详见[服务商配置](cli/README.md#auth--environment)。
 
 ## 使用
 
@@ -93,7 +93,7 @@ oms exec "介绍一下这个项目"    # 执行一次任务后退出
 
 ## 文档
 
-- 用户指南（[英文](docs/USER_GUIDE.md#2-interactive-cli-oms-tui) / [日文](docs/USER_GUIDE_JA.md#2-対話型-clioms-tui)）介绍安装、交互操作、脚本调用、权限和配置。
+- 用户指南（[英文](docs/USER_GUIDE.md#1-interactive-cli-oms-tui) / [日文](docs/USER_GUIDE_JA.md#1-対話型-clioms-tui)）介绍安装、交互操作、脚本调用、权限和配置。
 - [CLI 参考](cli/README.md)列出了命令、快捷键和非交互模式参数。
 - [核心库文档](core/README.md)介绍 Rust API、构建与测试方法以及 TypeScript 绑定。
 
@@ -101,15 +101,15 @@ oms exec "介绍一下这个项目"    # 执行一次任务后退出
 
 描述问题时，请提供复现步骤、预期结果和实际输出。分享日志前，请删除密钥和私人信息。
 
+- [OMS 支持说明](SUPPORT.md)
 - 贡献指南（[英文](CONTRIBUTING.md) / [日文](CONTRIBUTING_JA.md)）
 
 ## 项目来源
 
-OMS 是基于 Sakana AI 的 [Sakana Code](https://github.com/SakanaAI/SakanaCode) 独立维护的项目。上游的[桌面应用](https://sakana.ai/code)、安装脚本和 crates.io 软件包与 OMS 分开发布。
+OMS 是基于 Sakana AI 的 [Sakana Code](https://github.com/SakanaAI/SakanaCode) 独立维护的项目。上游的安装脚本和 crates.io 软件包与 OMS 分开发布。
 
 ### 上游资料
 
-- [Sakana Code 支持说明](SUPPORT.md)
 - 隐私政策（[英文](PRIVACY_POLICY.md) / [日文](PRIVACY_POLICY_JA.md)）
 - 安全政策（[英文](SECURITY.md) / [日文](SECURITY_JA.md)）
 

@@ -34,7 +34,7 @@ comment itself.
 ## Prompt parameter
 
 The instruction appended at `model.before_call` is a MiniJinja template in the
-manifest's `prompt` parameter, so it can be edited on the settings screen:
+manifest's `prompt` parameter:
 
 ```toml
 [parameters]

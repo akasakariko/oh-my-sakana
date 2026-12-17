@@ -46,7 +46,7 @@ pub struct MediaMeta {
 }
 
 /// A tool image that passed [`validate`]: a canonical data URL safe to hand to
-/// the model and the GUI, plus its auditable [`MediaMeta`].
+/// the model and the frontend, plus its auditable [`MediaMeta`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutputImage {
     pub data_url: String,

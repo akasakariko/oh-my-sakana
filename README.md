@@ -95,9 +95,8 @@ oms doctor
 If you use `$SAKANA_HOME/providers.json` (default `~/.sakana/providers.json`), the CLI selects the first provider
 and uses its `env_keys`.
 
-For API key providers, the CLI reads keys from environment variables. Saved
-desktop keys are ignored. Without a custom endpoint, set `SAKANA_API_KEY`
-for the default Sakana API. The same settings apply to `oms exec` and
+For API key providers, the CLI reads keys from environment variables.
+Without a custom endpoint, set `SAKANA_API_KEY` for the default Sakana API. The same settings apply to `oms exec` and
 `oms resume`. See [provider configuration](cli/README.md#auth--environment).
 
 ## Usage
@@ -115,7 +114,7 @@ Enter `/help` in an interactive session to see commands and shortcuts.
 
 ## Documentation
 
-- **[User Guide (English)](docs/USER_GUIDE.md#2-interactive-cli-oms-tui) / [ユーザーガイド (日本語)](docs/USER_GUIDE_JA.md#2-対話型-clioms-tui):** Setup, interactive CLI, headless scripting, permissions, and configuration.
+- **[User Guide (English)](docs/USER_GUIDE.md#1-interactive-cli-oms-tui) / [ユーザーガイド (日本語)](docs/USER_GUIDE_JA.md#1-対話型-clioms-tui):** Setup, interactive CLI, headless scripting, permissions, and configuration.
 - **[CLI Reference](cli/README.md):** Commands, slash commands, keybindings, and headless flags.
 - **[Core library](core/README.md):** Rust API, build and test instructions, and TypeScript bindings.
 
@@ -124,17 +123,17 @@ Enter `/help` in an interactive session to see commands and shortcuts.
 When describing a problem, include steps to reproduce it, the expected result
 and the actual output. Remove credentials and private data from logs.
 
+- [OMS support](SUPPORT.md)
 - **Contributing Guide:** [English](CONTRIBUTING.md) | [日本語](CONTRIBUTING_JA.md)
 
 ## Project origins
 
 OMS is an independent fork of [Sakana Code](https://github.com/SakanaAI/SakanaCode)
-by Sakana AI. The [desktop app](https://sakana.ai/code), upstream installer
-and crates.io packages are distributed separately from OMS.
+by Sakana AI. The upstream installer and crates.io packages are
+distributed separately from OMS.
 
 ### Upstream resources
 
-- [Sakana Code support](SUPPORT.md)
 - **Privacy Policy:** [English](PRIVACY_POLICY.md) | [日本語](PRIVACY_POLICY_JA.md)
 - **Security Policy:** [English](SECURITY.md) | [日本語](SECURITY_JA.md)
 
