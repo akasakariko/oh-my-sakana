@@ -57,6 +57,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # A Windows checkout writes the embedded_wasm symlinks as plain text
+      # files, which core/build.rs then fails to parse as TOML. Copy the
+      # checked-in components in, as the Windows CI job does.
+      - name: Copy embedded std modules (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+          Get-ChildItem std_modules -Directory | Where-Object {
+            Test-Path "$($_.FullName)/manifest.toml"
+          } | ForEach-Object {
+            $name = $_.Name
+            Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+            Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+            Copy-Item "std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+            Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+          }
       - name: Build
         env:
           OMS_RELEASE_TAG: ${{ steps.release.outputs.tag }}

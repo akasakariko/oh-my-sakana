@@ -23,15 +23,34 @@ try {
     Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
     $target = Join-Path $installDir 'oms.exe'
+    # Share the updater's sidecar lock so install.ps1 and `oms update`
+    # cannot replace oms.exe at the same time.
+    $lockPath = Join-Path $installDir 'oms.exe.lock'
     try {
-        Copy-Item (Join-Path $tmp 'oms.exe') $target -Force
+        $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
     } catch {
-        # A running oms.exe cannot be overwritten; rename it aside first.
-        $old = "$target.old"
-        if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
-        Rename-Item $target $old
-        Copy-Item (Join-Path $tmp 'oms.exe') $target -Force
-        Remove-Item $old -Force -ErrorAction SilentlyContinue
+        throw "oms: another install or update is in progress ($lockPath is locked)"
+    }
+    try {
+        try {
+            Copy-Item (Join-Path $tmp 'oms.exe') $target -Force
+        } catch {
+            # A running oms.exe cannot be overwritten; rename it aside first.
+            $old = "$target.old"
+            if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+            Rename-Item $target $old
+            try {
+                Copy-Item (Join-Path $tmp 'oms.exe') $target -Force
+            } catch {
+                # Never leave the install directory without an oms.exe.
+                Remove-Item $target -Force -ErrorAction SilentlyContinue
+                Rename-Item $old $target
+                throw
+            }
+            Remove-Item $old -Force -ErrorAction SilentlyContinue
+        }
+    } finally {
+        $lock.Dispose()
     }
     Write-Host "oms: installed to $target"
     if (($env:PATH -split ';') -notcontains $installDir) {
