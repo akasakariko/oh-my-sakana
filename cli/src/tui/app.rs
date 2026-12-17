@@ -249,6 +249,24 @@ impl App {
         }
     }
 
+    pub fn seed_catalog(&mut self) {
+        self.known_models = Some(model_catalog::choices());
+    }
+
+    pub fn catalog_arrived(&mut self, provider_id: &str) {
+        if let Ok((provider, _)) = sakanacode_core::providers::selection(&self.model) {
+            if provider.id == provider_id {
+                let offered = model_catalog::model_ids_for(provider)
+                    .into_iter()
+                    .map(|id| provider.reference(&id))
+                    .collect();
+                let current = self.model.clone();
+                self.set_known_models(offered, Some(&current));
+            }
+        }
+        self.seed_catalog();
+    }
+
     /// Hand over the discovered model list; an already-open picker keeps the
     /// list it opened with. A session whose model nobody named moves to what
     /// `saved` (the saved `/model` pick) and the list give, once idle; a named

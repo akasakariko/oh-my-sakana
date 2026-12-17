@@ -5,7 +5,7 @@ mod login;
 mod models;
 
 pub use models::display_name;
-pub(crate) use models::list_models;
+pub(crate) use models::{list_models, reasoning_efforts};
 
 use std::fs::File;
 use std::time::Duration;

@@ -45,6 +45,8 @@ pub struct Client {
     base_url: String,
     auth: Auth,
     model: String,
+    /// Qualified catalog reference; never sent as the API model slug.
+    catalog_ref: Option<String>,
     /// `reasoning.effort` for every request; `None` omits the field and leaves
     /// the effort to the provider's default.
     reasoning_effort: Option<String>,
@@ -77,10 +79,7 @@ impl Client {
     }
 
     fn build(base_url: String, auth: Auth, model: String) -> Self {
-        let mut builder = reqwest::Client::builder();
-        if matches!(auth, Auth::ChatGpt) {
-            builder = builder.redirect(reqwest::redirect::Policy::none());
-        }
+        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         Self {
             http: builder
                 .connect_timeout(CONNECT_TIMEOUT)
@@ -93,6 +92,7 @@ impl Client {
             base_url: base_url.trim_end_matches('/').to_owned(),
             auth,
             model,
+            catalog_ref: None,
             reasoning_effort: None,
             enable_web_search: true,
             metadata: BTreeMap::new(),
@@ -142,7 +142,23 @@ impl Client {
         Some(&self.model)
     }
 
+    pub fn with_provider(mut self, provider: &crate::providers::Provider) -> Self {
+        self.catalog_ref = Some(format!("{}/{}", provider.id, self.model));
+        self
+    }
+
+    pub fn catalog_ref(&self) -> Option<&str> {
+        self.catalog_ref.as_deref().or_else(|| self.model_id())
+    }
+
     pub fn with_model(mut self, model: &str) -> Self {
+        if let Some((id, _)) = self
+            .catalog_ref
+            .as_deref()
+            .and_then(|key| key.split_once('/'))
+        {
+            self.catalog_ref = Some(format!("{id}/{model}"));
+        }
         model.clone_into(&mut self.model);
         self
     }

@@ -183,6 +183,17 @@ impl LlmClient {
         }
     }
 
+    /// Key for provider-scoped metadata, separate from the on-wire model ID.
+    pub fn catalog_ref(&self) -> Option<&str> {
+        match self {
+            Self::Http(imp) => imp.catalog_ref(),
+            Self::Retryable(imp) => imp.catalog_ref(),
+            Self::Null => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
     /// The model's reasoning effort.
     pub fn reasoning_effort(&self) -> Option<&str> {
         match self {
@@ -224,23 +235,44 @@ impl LlmClient {
     /// SAKANA_API_KEY, SAKANA_MODEL, and SAKANA_REASONING_EFFORT. Falls back
     /// to the system key saved by a frontend. The CLI uses `new_http` instead.
     pub fn from_env() -> Result<Self, anyhow::Error> {
-        let provider = crate::providers::active();
-        if provider.is_chatgpt() {
-            crate::chatgpt::check()?;
-            let model = std::env::var("SAKANA_MODEL")
-                .ok()
-                .or_else(|| crate::model_catalog::model_ids().into_iter().next())
+        crate::providers::check()?;
+        let model = std::env::var("SAKANA_MODEL").ok();
+        let provider = model
+            .as_deref()
+            .map(crate::providers::selection)
+            .transpose()?
+            .map_or_else(crate::providers::active, |(p, _)| p);
+        let default;
+        let slug = if let Some(name) = &model {
+            crate::providers::selection(name)?.1
+        } else if provider.is_chatgpt() {
+            default = crate::model_catalog::model_ids_for(provider)
+                .into_iter()
+                .next()
                 .context("set SAKANA_MODEL to a ChatGPT model slug")?;
-            return Ok(Self::Http(HttpClient::chatgpt(&model)));
-        }
-        let base_url = provider.resolved_base_url();
-        let api_key = provider
-            .api_key_from_env()
-            .or_else(crate::credentials::load_api_key)
-            .context("no API key: set SAKANA_API_KEY")?;
-        let model = std::env::var("SAKANA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
+            &default
+        } else {
+            DEFAULT_MODEL
+        };
+        let http = if provider.is_chatgpt() {
+            crate::chatgpt::check()?;
+            HttpClient::chatgpt(slug)
+        } else {
+            let base_url = provider.resolved_base_url();
+            let api_key = provider
+                .api_key_from_env()
+                .or_else(|| {
+                    (base_url.trim_end_matches('/') == crate::providers::bundled().base_url)
+                        .then(crate::credentials::load_api_key)
+                        .flatten()
+                })
+                .context(
+                    "no API key: set the provider's configured API key environment variable",
+                )?;
+            HttpClient::new(base_url, api_key, slug)
+        };
         let effort = std::env::var("SAKANA_REASONING_EFFORT").unwrap_or_default();
-        Ok(Self::new_http(base_url, api_key, model).with_reasoning_effort(&effort))
+        Ok(Self::Http(http.with_provider(provider)).with_reasoning_effort(&effort))
     }
 
     pub fn with_retry_schedule(self, retry_schedule: StdSchedule) -> Self {

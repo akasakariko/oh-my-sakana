@@ -79,18 +79,29 @@ impl ModelPicker {
     ) -> Self {
         let models = match known_models {
             Some(known) if !known.is_empty() => {
-                let listed = listed_models(
+                let mut listed = listed_models(
                     known,
                     current_model,
                     model_catalog::is_preferred,
                     model_catalog::is_representative,
                 );
+                if sakanacode_core::providers::configured().len() > 1 {
+                    // Stable sort retains each provider's preferred-first order.
+                    listed.sort_by_key(|id| {
+                        sakanacode_core::providers::selection(id)
+                            .ok()
+                            .map(|(p, _)| &p.id)
+                    });
+                }
                 // Never an empty list: the selection indexes into it.
                 if listed.is_empty() {
                     known.to_vec()
                 } else {
                     listed
                 }
+            }
+            _ if sakanacode_core::providers::configured().len() > 1 => {
+                vec![current_model.to_owned()]
             }
             _ => {
                 let mut models: Vec<String> =
@@ -189,7 +200,11 @@ impl ModelPicker {
                 .models
                 .iter()
                 .map(|m| {
-                    let name = sakanacode_core::chatgpt::display_name(m).unwrap_or_default();
+                    let name = sakanacode_core::providers::selection(m)
+                        .ok()
+                        .filter(|(p, _)| p.is_chatgpt())
+                        .and_then(|(_, slug)| sakanacode_core::chatgpt::display_name(slug))
+                        .unwrap_or_default();
                     (m.clone(), name)
                 })
                 .collect(),

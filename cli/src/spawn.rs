@@ -25,8 +25,9 @@ use crate::cli::PermissionMode;
 
 /// The default API needs a key. Custom endpoints may handle authentication
 /// themselves. Never forward a stored account credential to a gateway.
-pub fn model_api_key(base_url: &str) -> Result<String> {
-    let key = providers::active().api_key_from_env().unwrap_or_default();
+pub fn model_api_key(provider: &providers::Provider) -> Result<String> {
+    let base_url = provider.resolved_base_url();
+    let key = provider.api_key_from_env().unwrap_or_default();
     anyhow::ensure!(
         !key.is_empty()
             || base_url.trim_end_matches('/')
@@ -50,15 +51,18 @@ pub struct ClientSettings {
 
 impl ClientSettings {
     pub fn client(&self) -> Result<LlmClient> {
-        let provider = providers::active();
-        let client = if provider.is_chatgpt() {
-            LlmClient::Http(sakanacode_core::client::HttpClient::chatgpt(&self.model))
+        let (provider, slug) = providers::selection(&self.model)?;
+        let http = if provider.is_chatgpt() {
+            sakanacode_core::chatgpt::check()?;
+            sakanacode_core::client::HttpClient::chatgpt(slug)
         } else {
-            let base_url = provider.resolved_base_url();
-            let key = model_api_key(&base_url)?;
-            LlmClient::new_http(base_url, key, &self.model)
+            sakanacode_core::client::HttpClient::new(
+                provider.resolved_base_url(),
+                model_api_key(provider)?,
+                slug,
+            )
         };
-        Ok(client
+        Ok(LlmClient::Http(http.with_provider(provider))
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
             .with_web_search(self.web_search))
     }

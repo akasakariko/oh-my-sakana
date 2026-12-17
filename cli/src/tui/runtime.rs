@@ -36,7 +36,7 @@ struct Runtime {
     input: super::input::InputHandle,
     term_rx: mpsc::UnboundedReceiver<CtEvent>,
     /// Model discovery's one answer; `None` once it has arrived or failed.
-    models_rx: Option<oneshot::Receiver<Vec<String>>>,
+    models_rx: Option<mpsc::UnboundedReceiver<String>>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     tick: tokio::time::Interval,
@@ -133,13 +133,13 @@ impl Runtime {
                 Some(ev) => self.app.on_core_event(ev),
                 None => return Flow::Quit, // session gone
             },
-            models = async { self.models_rx.as_mut().expect("guarded").await },
+            changed = async { self.models_rx.as_mut().expect("guarded").recv().await },
                 if self.models_rx.is_some() =>
             {
-                self.models_rx = None;
-                if let Ok(models) = models {
-                    let saved = crate::prefs::load().model;
-                    self.app.set_known_models(models, saved.as_deref());
+                if let Some(changed) = changed {
+                    self.app.catalog_arrived(&changed);
+                } else {
+                    self.models_rx = None;
                 }
             },
             quota = async { self.quota_rx.as_mut().expect("guarded").await },
@@ -187,6 +187,7 @@ impl Runtime {
             // conversation, keeping the session id so the transcript context
             // carries over.
             Request::Restart => {
+                self.quota_rx = None;
                 self.respawn_with(self.client()?).await;
             }
             Request::StartPlan(task) => {
@@ -219,7 +220,9 @@ impl Runtime {
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
-                    self.quota_rx = Some(super::spawn_quota_query());
+                    let (provider, _) =
+                        sakanacode_core::providers::selection(&self.app.client_settings().model)?;
+                    self.quota_rx = Some(super::spawn_quota_query(provider));
                 }
             }
         }
@@ -549,6 +552,8 @@ pub(super) async fn run(
     let guard = TerminalGuard::new()?;
     let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
 
+    let (selected, _) = sakanacode_core::providers::selection(&settings.model)?;
+    let prefetched = selected.is_chatgpt().then_some(selected.id.as_str());
     let mut app = App::new(
         convo.submitter(),
         cwd.clone(),
@@ -576,6 +581,7 @@ pub(super) async fn run(
         app.note(note.clone());
     }
 
+    app.seed_catalog();
     let mut rt = Runtime {
         app,
         convo,
@@ -583,7 +589,7 @@ pub(super) async fn run(
         guard,
         input,
         term_rx,
-        models_rx: Some(super::spawn_model_discovery()),
+        models_rx: Some(super::spawn_model_discovery(prefetched)),
         quota_rx: None,
         tick: tokio::time::interval(Duration::from_millis(90)),
         resize_hold: None,

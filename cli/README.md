@@ -154,8 +154,8 @@ session expires. Set per-app limits or disconnect the app in
   token. It is required for the default Sakana API. With a custom endpoint
   and no key, the CLI omits the `Authorization` header. Gateway requests
   never use saved account keys or ChatGPT tokens.
-- A custom `$SAKANA_HOME/providers.json` selects its first provider and its
-  own `env_keys`. `SAKANA_HOME` defaults to `~/.sakana`.
+- A custom `$SAKANA_HOME/providers.json` can contain several providers (see below).
+  Each endpoint reads only its own `env_keys`. `SAKANA_HOME` defaults to `~/.sakana`.
 - `SAKANA_MODEL` and `SAKANA_REASONING_EFFORT` override the defaults.
 - Theme: the terminal UI asks the terminal for its background and paints a
   dark or a light palette to match; `SAKANA_THEME=dark` or `light` forces one.
@@ -167,6 +167,36 @@ session expires. Set per-app limits or disconnect the app in
 - `oms doctor` checks local settings without contacting the provider.
   It exits non-zero if neither a custom endpoint nor a key is configured,
   or if the selected engine fails to load.
+
+### Multiple providers
+
+Put the providers you want to use in `$SAKANA_HOME/providers.json`. Keep
+keys in the environment, not in this file. The built-in subscription entry
+is optional and requires `oms login chatgpt`. It cannot override OpenAI's
+endpoint or read a gateway key.
+
+```json
+{
+  "providers": [
+    {"id":"work", "base_url":"https://gateway.example/v1",
+     "env_keys":{"api_key":"WORK_API_KEY"}, "reasoning_efforts":["low","high"]},
+    {"id":"local", "base_url":"http://127.0.0.1:8000/v1", "reasoning_efforts":[]},
+    {"builtin":"chatgpt"}
+  ]
+}
+```
+
+`/model` groups discovered models by provider. Use `/model work/atlas` to
+switch without dropping the conversation; the next request (including its
+conversation history) goes to the selected endpoint. For one headless run,
+use `oms --model local/atlas -p "hello"`. The prefix is local to OMS: even
+if providers both offer `atlas`, each receives only `atlas`, with its own
+credentials. A namespaced model such as `vendor/atlas` is written
+`work/vendor/atlas`. Unqualified names use the first provider unless
+`SAKANA_PROVIDER` selects another default. `--model` overrides
+`SAKANA_MODEL` and the saved picker choice. A catalog failure does not
+remove other providers; use an explicit model if a gateway lacks `/models`.
+Only Responses-compatible gateways and the existing ChatGPT transport are supported.
 
 ## Updates
 

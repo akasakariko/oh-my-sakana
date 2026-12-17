@@ -947,7 +947,7 @@ impl Session {
 
     fn emit_context_usage(&self, id: &str) {
         let context_tokens = self.token_count.current_context_tokens();
-        let context_window = crate::model_catalog::context_window(self.client().model_id());
+        let context_window = crate::model_catalog::context_window(self.client().catalog_ref());
         let compact_limit = self.compact_limit();
         let last_output_tokens = self.token_count.last_output_tokens();
         let total_input_tokens = self.token_count.total_input_tokens();
@@ -978,7 +978,7 @@ impl Session {
     /// Context-token threshold that triggers auto-compaction. Read live: the
     /// model catalog can fill after the session opens.
     pub(crate) fn compact_limit(&self) -> u64 {
-        crate::model_catalog::auto_compact_limit(self.client().model_id(), self.compact_override)
+        crate::model_catalog::auto_compact_limit(self.client().catalog_ref(), self.compact_override)
     }
 
     /// Hard limit, in bytes, on one tool result for the active model: a
@@ -986,7 +986,7 @@ impl Session {
     /// fits in half of it when dense text runs 2 bytes per token. An
     /// uncataloged model gets the fallback window.
     fn tool_output_max_bytes(&self) -> usize {
-        let window = match crate::model_catalog::context_window(self.client().model_id()) {
+        let window = match crate::model_catalog::context_window(self.client().catalog_ref()) {
             0 => crate::constants::agent::FALLBACK_CONTEXT_WINDOW,
             window => window,
         };

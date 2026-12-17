@@ -162,6 +162,10 @@ jobs:
         args: --verbose
         directory: ${{ matrix.dir }}
 
+    - name: Exercise provider switching through the CLI and terminal
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/provider_switch.py cli/target/debug/oms
+
   lints:
     needs: std_modules
     strategy:

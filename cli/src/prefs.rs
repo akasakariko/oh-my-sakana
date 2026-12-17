@@ -16,6 +16,9 @@ const STATE_FILE_NAME: &str = "state.json";
 pub struct ModelPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Provider/account namespace for new picks. Older state had a bare model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// Absent means the model's first level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
@@ -27,7 +30,7 @@ fn state_file_path() -> Option<PathBuf> {
     if sakanacode_core::providers::active().is_chatgpt() {
         return Some(config.parent()?.join(format!(
             "state-{}.json",
-            sakanacode_core::providers::active().id
+            sakanacode_core::providers::active().cache_key()
         )));
     }
     Some(config.parent()?.join(STATE_FILE_NAME))
@@ -36,9 +39,19 @@ fn state_file_path() -> Option<PathBuf> {
 /// The saved defaults; a missing or malformed file reads as empty rather than
 /// failing startup.
 pub fn load() -> ModelPrefs {
-    state_file_path()
+    let mut prefs = state_file_path()
         .map(|path| load_from(&path))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(key) = &prefs.provider {
+        let Some(p) = sakanacode_core::providers::configured()
+            .iter()
+            .find(|p| p.cache_key().as_ref() == key)
+        else {
+            return ModelPrefs::default();
+        };
+        prefs.model = prefs.model.map(|slug| p.reference(&slug));
+    }
+    prefs
 }
 
 /// Persist a `/model` pick as the default for future runs.
@@ -57,8 +70,10 @@ fn load_from(path: &Path) -> ModelPrefs {
 /// Atomic write (temp file + rename): a crash mid-write must not leave an
 /// unparseable state file.
 fn save_to(path: &Path, model: &str, effort: Option<&str>) -> Result<()> {
+    let (p, slug) = sakanacode_core::providers::selection(model)?;
     let prefs = ModelPrefs {
-        model: Some(model.to_owned()),
+        provider: Some(p.cache_key().into_owned()),
+        model: Some(slug.to_owned()),
         reasoning_effort: effort.map(str::to_owned),
     };
     let json = serde_json::to_string_pretty(&prefs).context("serialize model default")?;

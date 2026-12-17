@@ -117,7 +117,7 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         name: "model",
         aliases: &[],
-        desc: "Switch the model and reasoning effort",
+        desc: "Pick a model and effort, or use /model provider/model",
         needs_idle: true,
         run: model::run,
     },

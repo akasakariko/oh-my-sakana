@@ -106,6 +106,10 @@ impl Retryable {
         self.inner.model_id()
     }
 
+    pub fn catalog_ref(&self) -> Option<&str> {
+        self.inner.catalog_ref()
+    }
+
     pub fn reasoning_effort(&self) -> Option<&str> {
         self.inner.reasoning_effort()
     }

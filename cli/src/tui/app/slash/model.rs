@@ -11,7 +11,23 @@ use super::{App, Block};
 ///
 /// Needs an idle session: applying a pick respawns it (the client binds at
 /// spawn, like the policy), which would kill the running turn.
-pub(super) fn run(app: &mut App, _args: &str) {
+pub(super) fn run(app: &mut App, args: &str) {
+    if !args.is_empty() {
+        match sakanacode_core::providers::selection(args) {
+            Ok((provider, slug)) => {
+                let model = provider.reference(slug);
+                let offered = model_catalog::reasoning_efforts(&model);
+                let effort = app
+                    .effort
+                    .clone()
+                    .filter(|e| offered.contains(e))
+                    .or_else(|| offered.first().cloned());
+                app.apply_model_pick(model, effort);
+            }
+            Err(err) => app.note(format!("· {err}")),
+        }
+        return;
+    }
     app.modal = Some(Modal::new(Panel::Model(ModelPicker::new(
         &app.model,
         app.effort.as_deref(),
@@ -71,6 +87,15 @@ impl App {
         if model == self.model && effort == self.effort {
             return;
         }
+        if sakanacode_core::providers::configured().len() > 1 {
+            let mut next = self.client_settings();
+            next.model.clone_from(&model);
+            if let Err(err) = next.client() {
+                self.note(format!("· Cannot select {model}: {err}"));
+                return;
+            }
+        }
+        self.model_named = true;
         self.switch_model(model, effort);
         // Also the default for future runs; a save failure degrades to
         // this-run-only.
