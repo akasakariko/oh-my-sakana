@@ -331,11 +331,15 @@ impl App {
                 self.note("· Remove the image before running a local command.".into());
                 return;
             }
-            // Never persist learning inputs or single-use approval IDs.
-            if name != "learn" {
+            // Never persist learning inputs or single-use approval IDs. When
+            // signed out, the composer is the only copy of a rejected /learn.
+            let learning = name == "learn";
+            if !learning {
                 self.remember(&text);
             }
-            self.composer.clear_submitted();
+            if !learning || !self.signed_out() {
+                self.composer.clear_submitted();
+            }
             self.run_slash(&name, &args);
             return;
         }
@@ -1208,7 +1212,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_out_sessions_keep_drafts_and_can_request_chatgpt_login() {
-        let mut app = mk();
+        let (mut app, _ws) = mk_ws();
         app.pending_login = Some(Default::default());
         app.composer.set("hello".into());
         app.submit();
@@ -1217,6 +1221,11 @@ mod tests {
         assert!(
             matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("/login"))
         );
+
+        app.composer.set("/learn remember this lesson".into());
+        app.submit();
+        assert_eq!(app.composer.text, "/learn remember this lesson");
+        assert!(app.history.prev("/learn").is_none());
 
         app.composer.set("/login".into());
         app.submit();

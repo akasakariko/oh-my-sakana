@@ -193,7 +193,7 @@ pub(crate) async fn authorize(
 
 async fn access_token() -> Result<String> {
     let label = account()?;
-    let _lock = lock().await?;
+    let guard = lock().await?;
     let mut registration = Registration::load(&label)?.context(LOGIN_REQUIRED)?;
     let tokens = registration.tokens.take().context(LOGIN_REQUIRED)?;
     let now = now();
@@ -204,16 +204,27 @@ async fn access_token() -> Result<String> {
         registration.save(&label)?;
         bail!("ChatGPT session expired, {LOGIN_REQUIRED}");
     }
-    let refreshed = refresh(
-        http()?.post(TOKEN_URL),
-        &registration.client_id,
-        &tokens,
-        now,
-    )
-    .await?;
-    registration.tokens = refreshed;
-    registration.save(&label)?;
-    Ok(registration.tokens.context(LOGIN_REQUIRED)?.access_token)
+    let request = http()?.post(TOKEN_URL);
+    finish_refresh(guard, async move {
+        registration.tokens = refresh(request, &registration.client_id, &tokens, now).await?;
+        registration.save(&label)?;
+        Ok(registration.tokens.context(LOGIN_REQUIRED)?.access_token)
+    })
+    .await
+}
+
+// A refresh can consume the single-use token before its response arrives.
+// Cancelling the caller may stop waiting, but the exchange must keep the
+// lock until the replacement is saved. Lock acquisition stays cancellable.
+async fn finish_refresh<F>(guard: File, exchange: F) -> Result<String>
+where
+    F: std::future::Future<Output = Result<String>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _guard = guard;
+        exchange.await
+    })
+    .await?
 }
 
 // None is a confirmed invalidation. A transient error must leave the vault alone.
@@ -251,6 +262,30 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn cancelling_the_waiter_keeps_the_refresh_locked_until_saved() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let guard = file.reopen().unwrap();
+        guard.lock().unwrap();
+        let (respond, response) = tokio::sync::oneshot::channel();
+        let (save, saved) = tokio::sync::oneshot::channel();
+        {
+            let waiter = finish_refresh(guard, async move {
+                save.send(response.await?).unwrap();
+                Ok(String::new())
+            });
+            tokio::pin!(waiter);
+            assert!(futures::poll!(&mut waiter).is_pending());
+        }
+        assert!(matches!(
+            file.as_file().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        respond.send("replacement").unwrap();
+        assert_eq!(saved.await.unwrap(), "replacement");
+        file.as_file().try_lock().unwrap();
+    }
 
     #[tokio::test]
     async fn refresh_rotates_the_pair_and_distinguishes_revocation_from_outages() {
