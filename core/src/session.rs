@@ -901,6 +901,21 @@ impl Session {
         self.emit_turn_complete(id);
     }
 
+    /// Settle an ordinary model or automatic compaction failure without
+    /// running cancellation hooks or proposing a continuation.
+    pub(crate) async fn finish_turn_failed<E>(&self, id: &str, error: &E)
+    where
+        E: CodedError + Sync,
+    {
+        self.middleware_host()
+            .settle_failed_goal(
+                &self.middleware_turn_context(id),
+                self.token_count.summary(),
+            )
+            .await;
+        self.emit_turn_failed(id, error);
+    }
+
     /// Emit the failure terminal for a turn.
     pub(crate) fn emit_turn_failed<E>(&self, id: &str, error: &E)
     where
@@ -1364,18 +1379,21 @@ impl Session {
                 session: self,
                 retry_count: 0,
             };
-            let reply = self
+            let reply = match self
                 .client()
                 .stream(&messages, &tool_specs, handler, cancel)
                 .await
-                .map_err(|e| {
+            {
+                Ok(reply) => reply,
+                Err(e) => {
                     if matches!(e, LlmError::ContextWindowExceeded(_)) {
                         self.token_count.mark_full(self.compact_limit());
                     }
-                    self.emit_turn_failed(id, &e);
+                    self.finish_turn_failed(id, &e).await;
                     log::error!("{e:#}");
-                    SessionError::LlmCall(e)
-                })?;
+                    return Err(SessionError::LlmCall(e));
+                }
+            };
             let mut reply_msg = reply.message().clone();
 
             if let Some(usage) = reply.usage() {

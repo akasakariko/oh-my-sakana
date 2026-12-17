@@ -19,7 +19,7 @@ use crate::agent::UiKind;
 #[cfg(test)]
 mod tests;
 
-const ID: &str = "@oms/goal";
+pub(super) const ID: &str = "@oms/goal";
 const UPDATE: &str = "update_goal";
 const CONTINUE: &str = "Continue the current goal. Check the evidence before declaring success.";
 const USAGE: &str = "Usage: /goal [--tokens N] <objective> | /goal [status|pause|resume|clear]";
@@ -173,10 +173,14 @@ impl Goal {
         self.note = reason.to_owned();
     }
 
-    fn finish(&mut self, total: Option<u64>, cancelled: bool) -> Vec<Action> {
+    fn account_usage(&mut self, total: Option<u64>) {
         if let (Some(baseline), Some(total)) = (self.baseline, total) {
             self.tokens = total.saturating_sub(baseline);
         }
+    }
+
+    fn finish(&mut self, total: Option<u64>, cancelled: bool) -> Vec<Action> {
+        self.account_usage(total);
         if cancelled && self.status.active() {
             self.record(Status::Paused, "Interrupted. Use /goal resume to continue.");
         }
@@ -401,6 +405,21 @@ fn control(goal: &mut Option<Goal>, args: &str) -> String {
     }
     goal.as_ref()
         .map_or_else(|| format!("No goal set. {USAGE}"), Goal::describe)
+}
+
+pub(super) fn settle_failure(state: &mut MiddlewareState, total_tokens: u64) {
+    let Some(mut goal) = state
+        .get(ID)
+        .and_then(|value| serde_json::from_value::<Goal>(value.clone()).ok())
+    else {
+        return;
+    };
+    goal.account_usage(Some(total_tokens));
+    if goal.status.active() {
+        goal.record(Status::Paused, "Turn failed. Use /goal resume to continue.");
+    }
+    goal.baseline = None;
+    state.insert(ID.to_owned(), json!(goal));
 }
 
 fn handle(event: Event, state: &mut MiddlewareState) -> Vec<Action> {
