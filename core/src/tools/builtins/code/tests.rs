@@ -1,0 +1,273 @@
+use std::fs;
+use std::path::Path;
+
+use tokio_util::sync::CancellationToken;
+
+use super::*;
+use crate::agent::AgentState;
+use crate::client::protocol::{FunctionCall, ToolCall};
+use crate::client::LlmClient;
+use crate::policy::Policy;
+use crate::project_config::{MiddlewareActivation, ToolActivation};
+use crate::session::Session;
+
+fn enabled() -> ToolActivation {
+    let mut activation = ToolActivation::default();
+    activation.set_module_enabled("@std/codemode".into(), true);
+    activation
+}
+
+fn agent(cwd: &Path) -> AgentState {
+    AgentState::new(LlmClient::new_null(), cwd)
+        .with_policy(Policy::full_access())
+        .with_middleware_activation_config(MiddlewareActivation {
+            enabled: false,
+            ..Default::default()
+        })
+        .with_tool_activation(&enabled())
+}
+
+async fn run(agent: AgentState, script: &str) -> Result<String> {
+    let args = json!({"code": script}).to_string();
+    Ok(Arc::new(agent)
+        .dispatch_tool("code", &args, &CancellationToken::new(), "test")
+        .await?
+        .output)
+}
+
+#[tokio::test]
+async fn default_off_and_never_a_planner_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    for profile in [
+        agent(tmp.path()).with_tool_activation(&ToolActivation::default()),
+        AgentState::planner(LlmClient::new_null(), tmp.path()).with_tool_activation(&enabled()),
+    ] {
+        assert!(!profile
+            .tool_specs()
+            .iter()
+            .any(|spec| spec.name() == "code"));
+        assert!(run(profile, "return 1")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unknown tool"));
+    }
+    let on = agent(tmp.path());
+    assert_eq!(
+        on.declared_tool_capabilities("code"),
+        [ToolCapability::FsRead]
+    );
+    assert_eq!(run(on, "return 1").await.unwrap(), "1");
+}
+
+#[tokio::test]
+async fn promise_batch_returns_only_the_aggregate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    for i in 0..4 {
+        fs::write(
+            root.join(format!("src/{i}.rs")),
+            format!("private {i}\nfn f{i}()\n"),
+        )
+        .unwrap();
+    }
+    let output = run(
+        agent(root),
+        r#"
+        const names = await tools.ls({path:"src"});
+        const files = await Promise.all(names.map(path => tools.read({path:"src/"+path})));
+        let count = 0;
+        for (const file of files) if(file.includes("fn ")) count++;
+        text({count});
+        return await tools.grep({path:"src/2.rs",pattern:"fn "});
+    "#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, "{\"count\":4}\n[\"fn f2()\"]");
+}
+
+#[tokio::test]
+async fn read_is_text_and_partial_failure_can_be_handled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let value = "引号\" \0\nitem\u{2028}line";
+    fs::write(tmp.path().join("local"), value).unwrap();
+    let output = run(agent(tmp.path()), r#"
+        const [ok, fail] = await Promise.allSettled(["local","missing"].map(path => tools.read_file({path})));
+        return [ok.value, fail.status];
+    "#).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+        json!([value, "rejected"])
+    );
+}
+
+#[tokio::test]
+async fn no_host_globals_or_shared_guest_state() {
+    let root = tempfile::tempdir().unwrap();
+    let output = run(
+        agent(root.path()),
+        r#"
+        globalThis.local = 1;
+        return [typeof process, typeof fetch, typeof require, typeof setTimeout, typeof tools.bash,
+            typeof tools.write_file, typeof tools.apply_patch, typeof tools.code];
+    "#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, json!(vec!["undefined"; 8]).to_string());
+    assert_eq!(
+        run(agent(root.path()), "return typeof local")
+            .await
+            .unwrap(),
+        "undefined"
+    );
+    assert!(run(agent(root.path()), "return await import('missing')")
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn session_policy_and_activation_still_apply() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("plain"), "not allowed").unwrap();
+    let mut off = enabled();
+    off.set_module_enabled("@std/fs".into(), false);
+    for profile in [
+        agent(root.path()).with_policy(Policy::strict()),
+        agent(root.path()).without_tool("read_file"),
+        agent(root.path()).with_tool_activation(&off),
+    ] {
+        let result = run(profile, r#"
+            const results = await Promise.allSettled([tools.ls(), tools.read({path:'plain'}), tools.grep({path:'plain', pattern:'not'})]);
+            return results.every(r => r.status === 'rejected');
+        "#).await.unwrap();
+        assert_eq!(result, "true");
+    }
+}
+
+#[tokio::test]
+async fn project_floor_even_under_full_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::write(tmp.path().join("sibling"), "outside").unwrap();
+    fs::write(cwd.join(".hidden"), "hidden").unwrap();
+    fs::write(cwd.join("oversize"), vec![b'a'; 128 * 1024 + 1]).unwrap();
+    fs::write(cwd.join("binary"), [0xff]).unwrap();
+    let output = run(
+        agent(&cwd),
+        r#"
+        const paths = ["../sibling", "/sibling", ".hidden", "oversize", "binary", "C:\\sibling"];
+        const results = await Promise.allSettled(paths.map(path => tools.read({path})));
+        return [results.every(r => r.status === "rejected"), await tools.ls()];
+    "#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, r#"[true,["binary","oversize"]]"#);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn skips_links_and_refuses_to_follow_them() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    fs::create_dir_all(&cwd).unwrap();
+    let sibling = tmp.path().join("sibling");
+    fs::write(&sibling, "outside").unwrap();
+    symlink(&sibling, cwd.join("leaf")).unwrap();
+    symlink(tmp.path(), cwd.join("directory")).unwrap();
+    let output = run(agent(&cwd), r#"
+        const results = await Promise.allSettled([tools.read({path:"leaf"}), tools.read({path:"directory/sibling"}), tools.ls({path:"directory"})]);
+        return [results.every(r => r.status === "rejected"), await tools.ls()];
+    "#).await.unwrap();
+    assert_eq!(output, "[true,[]]");
+}
+
+#[tokio::test]
+async fn bounded_inputs_outputs_and_failures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let output = run(agent(root), "return '魚'.repeat(20000)").await.unwrap();
+    assert!(output.len() <= LIMIT && output.ends_with("[truncated]"));
+    for script in [
+        "return await new Promise(()=>{})",
+        "throw new Error('oops')",
+        "return (",
+        "return new Uint8Array(64*1024*1024).length",
+        "return Promise.all(Array.from(Array(33), () => tools.ls()))",
+        &" ".repeat(LIMIT + 1),
+    ] {
+        assert!(run(agent(root), script).await.is_err());
+    }
+}
+
+#[test]
+fn interrupts_sync_and_async_loops_and_cancellation() {
+    let module = vm::compile().unwrap();
+    for script in ["while(true){}", "(async()=>{while(true) await 1;})();"] {
+        let result = vm::run(
+            module,
+            CancellationToken::new(),
+            Duration::from_millis(100),
+            |vm| {
+                vm.eval(script)?;
+                vm.drain_jobs()
+            },
+        );
+        assert!(result.is_err());
+    }
+    let token = CancellationToken::new();
+    let result = vm::run(module, token.clone(), TIMEOUT, |vm| {
+        token.cancel();
+        vm.eval("return 1")
+    });
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+}
+
+#[tokio::test]
+async fn intermediate_reads_do_not_grant_overwrite_or_enter_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("original");
+    fs::write(&path, "original contents").unwrap();
+    let profile = AgentState::new(LlmClient::new_null(), tmp.path())
+        .with_tool_activation(&enabled())
+        .with_policy(Policy::workspace_write([tmp.path().to_owned()]));
+    let session = Session::new("code-middleware", Arc::new(profile));
+    let token = CancellationToken::new();
+    let call = |name: &str, input: serde_json::Value| {
+        session.call_tool(
+            "turn",
+            ToolCall {
+                id: name.to_owned(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.to_owned(),
+                    arguments: input.to_string(),
+                },
+            },
+            &token,
+        )
+    };
+    let (result, _) = call(
+        "code",
+        json!({"code": "return (await tools.read({path:'original'})).length"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, "17");
+    assert!(!serde_json::to_string(&session.messages())
+        .unwrap()
+        .contains("original contents"));
+    let (result, _) = call(
+        "write_file",
+        json!({"path":"original","content":"replacement"}),
+    )
+    .await
+    .unwrap();
+    assert!(result.contains("read-before-write"), "{result}");
+    assert_eq!(fs::read_to_string(path).unwrap(), "original contents");
+}

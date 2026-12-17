@@ -23,6 +23,7 @@ pub struct ToolArgs {
     pub(crate) cancel: CancellationToken,
     pub(crate) agent_state: Arc<AgentState>,
     pub(crate) session_id: String,
+    pub(crate) turn: Option<crate::session::ToolTurn>,
 }
 
 impl ToolArgs {
@@ -43,6 +44,7 @@ impl ToolArgs {
             cancel: cancel.clone(),
             agent_state,
             session_id: session_id.to_owned(),
+            turn: None,
         })
     }
 

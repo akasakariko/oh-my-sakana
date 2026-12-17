@@ -154,6 +154,14 @@ pub struct MiddlewareTurnContext<'a> {
     pub session_title: String,
 }
 
+/// Intermediate outputs still pass through redactors, but are not reads
+/// the model has seen (e.g. for read-before-write tracking).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolResultTarget {
+    Model,
+    Intermediate,
+}
+
 /// Per-project middleware state. Compiled implementations live in the shared
 /// registry; this value owns only activation, roots, state, and the LLM client.
 pub struct MiddlewareHost {
@@ -521,6 +529,7 @@ impl MiddlewareHost {
         media: &mut Vec<ToolOutputImage>,
         success: bool,
         used: &[ToolCapability],
+        target: ToolResultTarget,
         prior_edits: Vec<&'static str>,
         host_edit: impl FnOnce(&mut String) -> Vec<&'static str> + Send,
     ) -> Option<MiddlewarePointAudit> {
@@ -528,7 +537,8 @@ impl MiddlewareHost {
             .handlers(POINT_TOOL_AFTER_EXECUTE)
             .into_iter()
             .partition(MiddlewareImpl::may_change_tool_result);
-        if changers.is_empty() && observers.is_empty() {
+        if changers.is_empty() && (observers.is_empty() || target == ToolResultTarget::Intermediate)
+        {
             host_edit(output);
             return None;
         }
@@ -553,6 +563,14 @@ impl MiddlewareHost {
             apply_tool_after_actions(imp.id(), actions, output, media, &mut edits, &mut audit);
         }
         edits.extend(host_edit(output).into_iter().map(ToolResultEdit::by_host));
+        if target == ToolResultTarget::Intermediate {
+            // Retain the fact of a rewrite, never the raw private result.
+            for action in &mut audit.applied {
+                action.before = None;
+                action.after = None;
+            }
+            return audit.into_nonempty();
+        }
         let payload = tool_after_payload(call, output, &edits, media, success, used);
         for imp in &observers {
             let actions = imp

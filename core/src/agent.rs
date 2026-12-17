@@ -643,6 +643,27 @@ impl AgentState {
         cancel: &CancellationToken,
         session_id: &str,
     ) -> anyhow::Result<ToolOutput> {
+        self.dispatch_in_turn(name, args, cancel, session_id, None)
+            .await
+    }
+
+    pub(crate) fn native_read_allowed(&self, name: &str) -> bool {
+        !self.planning
+            && !self.tool_activation.tool_disabled(name)
+            && self
+                .registry()
+                .get_impl("read_file", &self.tool_activation, &self.tool_services)
+                .is_some_and(|tool| matches!(&*tool, crate::tools::tooldefs::ToolImpl::AsyncFn(_)))
+    }
+
+    pub(crate) async fn dispatch_in_turn(
+        self: Arc<Self>,
+        name: &str,
+        args: &str,
+        cancel: &CancellationToken,
+        session_id: &str,
+        turn: Option<crate::session::ToolTurn>,
+    ) -> anyhow::Result<ToolOutput> {
         // Checked here, not only when listing specs: the model may still name
         // a tool that is off (from older history, or by guessing), and a
         // default-off module must stay uncallable.
@@ -655,7 +676,7 @@ impl AgentState {
         // A parse failure flows into the caller's error-tool-result
         // path (the model sees it and can correct the call) — an
         // unwrap here panicked the whole turn task with no terminal.
-        let args = ToolArgs::new(
+        let mut args = ToolArgs::new(
             args,
             &self.cwd,
             &self.policy,
@@ -664,6 +685,7 @@ impl AgentState {
             session_id,
         )
         .context("parse tool arguments")?;
+        args.turn = turn;
         tool.invoke(args).await
     }
 

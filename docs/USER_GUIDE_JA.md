@@ -327,3 +327,46 @@ enabled = true
 "@std/read-before-write" = true
 "@std/output-limit" = false
 ```
+
+### 読み取り専用のコードモード（既定は無効）
+
+`~/.sakana/config.toml`（または `$SAKANA_HOME/config.toml`）のユーザー設定に
+次の項目を追加し、新しいセッションを開始します。無効にするには項目を削除するか
+`false` に戻します。プロジェクトの設定からは有効化できません。
+
+```toml
+[runtime.tool_activation.modules]
+"@std/codemode" = true
+```
+
+スラッシュコマンドではなく、モデル用の `code` ツールが追加されます。
+「code で src 直下の Rust ファイルを調べ、TODO を含む行数だけを集計して」
+のように依頼できます。ツールは JSON の `code` 文字列として JavaScript の
+非同期関数の本体を受け取ります。
+
+```js
+const paths = (await tools.ls({path: "src"})).filter(p => p.endsWith(".rs"));
+return await Promise.all(paths.slice(0, 31).map(async name => ({
+    name,
+    lines: (await tools.grep({path: "src/" + name, pattern: "TODO"})).length
+})));
+```
+
+[Pi の codemode](https://github.com/earendil-works/pi/blob/01ff087bc6b839e10ddb984d2d59cb1ded8a0245/packages/coding-agent/docs/codemode.md)
+と同様、呼び出しごとに新しい QuickJS 環境を使います。ループ、絞り込み、
+`Promise.allSettled` による個別のエラー処理が可能です。成功時にモデルへ返すのは
+`text(value)` の出力と最後の戻り値だけです。呼び出し間で状態は共有しません。
+
+- `await tools.read({path})`（別名 `read_file`）は UTF-8 テキスト、
+  `tools.grep({path, pattern})` は指定した文字列を含む行、
+  `tools.ls({path: "."})` は直下の名前（ディレクトリの末尾は `/`）を返します。
+- 対象はプロジェクト内の相対パスのみです。フルアクセスでも隠しファイル、
+  シンボリックリンク、親ディレクトリの指定は許可されません。ファイルモジュール、
+  `read_file`、セッション権限、ツールの実行制御と結果フィルターが適用されます。
+  フィルターによって入力が短縮される場合があります。内部の読み取りはファイル全体の
+  上書きを許可する条件にはなりません。`/plan` では利用できません。
+- シェル、編集、ネットワーク、他のツール、外部モジュール、Node は利用できません。
+  通常のツールやサブエージェントを置き換えるものではありません。
+- 上限はソースと最終出力が各 16 KiB（出力の省略時は明示）、実行時間 5 秒、
+  JS ヒープ 16 MiB、WebAssembly メモリ 32 MiB、リクエスト 32 件（同時 4 件）、
+  ファイルあたり 128 KiB、ディレクトリあたり 1,024 項目です。
