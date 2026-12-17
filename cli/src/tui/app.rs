@@ -15,6 +15,7 @@ mod modal;
 mod modes;
 mod op;
 mod picker;
+mod plan;
 mod replay;
 mod scrollback;
 mod slash;
@@ -61,6 +62,10 @@ struct LiveTool {
 pub enum Request {
     /// Respawn the session on the same id, under the current mode and model.
     Restart,
+    /// Bind the read-only planner before submitting any inline task.
+    StartPlan(String),
+    /// Restore normal tool permissions and run the explicitly selected plan.
+    Implement { plan: String, fresh: bool },
     /// Start a new chat (`/clear`).
     Clear,
     /// Run the session selector, which takes the whole screen.
@@ -150,6 +155,8 @@ pub struct App {
 
     /// In-memory /learn review; never part of the conversation or its transcript on disk.
     learning: slash::learn::Learning,
+    /// Present only while bound to the read-only planner.
+    planning: Option<plan::Planning>,
 
     // ── lifecycle ──
     pub should_quit: bool,
@@ -229,6 +236,7 @@ impl App {
             composer: Composer::new(),
             composer_top: 0,
             learning: Default::default(),
+            planning: None,
             should_quit: false,
             exit_armed: false,
             clear_armed: false,
@@ -266,7 +274,7 @@ impl App {
 
     /// Move an idle session to the model the discovered list gave it.
     fn follow_model_list(&mut self) {
-        if self.is_busy() {
+        if self.is_busy() || self.planning.is_some() || self.request.is_some() {
             return;
         }
         let Some(model) = self.model_due.take().filter(|m| *m != self.model) else {
@@ -305,7 +313,18 @@ impl App {
     }
 
     /// Commit a block to the transcript (see [`transcript::Transcript::commit`]).
-    pub(super) fn commit(&mut self, block: Block) {
+    pub(super) fn commit(&mut self, mut block: Block) {
+        if self.planning.is_some() {
+            if let Block::Assistant(text) = &mut block {
+                let visible = plan::display(text);
+                if visible.is_empty() {
+                    return;
+                }
+                if visible.len() != text.len() {
+                    *text = visible.to_owned();
+                }
+            }
+        }
         self.transcript.commit(block);
     }
 
@@ -336,6 +355,7 @@ impl App {
     /// Point the app at the submitter of a freshly respawned session.
     pub fn rebind(&mut self, submitter: Submitter) {
         self.learning = Default::default();
+        self.planning = None;
         self.submitter = submitter;
         self.ext_cmds.clear();
         // The new session inherits no continuation from the old one.
@@ -358,6 +378,7 @@ impl App {
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
         self.learning = Default::default();
+        self.planning = None;
         self.session_id = id;
         self.ext_cmds.clear();
         self.has_turns = false;

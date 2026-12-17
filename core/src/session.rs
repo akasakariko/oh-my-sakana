@@ -1264,6 +1264,17 @@ impl Session {
             // so `model.after_response` does not see it either.
             reply
         } else {
+            // A request-scoped instruction, never written into the transcript:
+            // same-session approval must return to the normal agent prompt.
+            if agent_state.planning {
+                // The stock prompt explicitly instructs the model to edit.
+                messages.retain(|m| {
+                    m.role != "system"
+                        || m.content.as_deref()
+                            != Some(crate::constants::agent::DEFAULT_SYSTEM_PROMPT)
+                });
+                messages.insert(0, Message::system(include_str!("plan.md")));
+            }
             // The history keeps the user's images as files: load them now.
             for message in &mut messages {
                 crate::attachments::load_images(
@@ -1845,6 +1856,56 @@ mod tests {
     use crate::session::store::SessionStore;
     use crate::tools::registry::{root_registry, ModuleSpec};
     use crate::tools::tooldefs::{ToolImpl, ToolOutput};
+
+    #[tokio::test]
+    async fn planning_instructions_are_request_scoped_and_fresh_execution_drops_history() {
+        use crate::client::mock::{completion_response, request_has_message_containing};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("ok"))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let agent = Arc::new(AgentState::new(client.clone(), cwd.path()));
+        let planner = Arc::new(AgentState::planner(client, cwd.path()));
+        let cancel = CancellationToken::new();
+        let session = Session::new("discussion", Arc::clone(&agent));
+        session.record(Message::user("old investigation"));
+        drop(session);
+        let planning = Session::resume("discussion".into(), planner);
+        planning.call_llm("discuss", &cancel).await.unwrap();
+        drop(planning);
+
+        let here = Session::resume("discussion".into(), Arc::clone(&agent));
+        let fresh = Session::new("fresh", agent);
+        for session in [here, fresh] {
+            session.record(Message::user("implement accepted plan"));
+            session.call_llm("implement", &cancel).await.unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        for (i, req) in requests.iter().enumerate() {
+            assert_eq!(
+                request_has_message_containing(req, "system", "Plan mode is active"),
+                i == 0
+            );
+            assert_eq!(
+                request_has_message_containing(req, "user", "old investigation"),
+                i != 2
+            );
+            assert_eq!(
+                request_has_message_containing(req, "user", "implement accepted plan"),
+                i != 0
+            );
+            assert_eq!(
+                req.headers["x-session-id"],
+                if i == 2 { "fresh" } else { "discussion" }
+            );
+        }
+    }
 
     #[tokio::test]
     async fn session_affinity_survives_retries_turns_and_resume_without_crossing_sessions() {

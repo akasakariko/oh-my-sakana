@@ -9,6 +9,12 @@ impl App {
     /// intentionally OUT of the cycle — the unconfined mode must never be one
     /// keypress away (it is reachable only via `--yolo` / `--permission-mode`).
     pub(super) fn cycle_mode(&mut self) {
+        if self.planning.is_some() {
+            self.note(
+                "· Planning is read-only. Use /plan cancel to leave without executing.".into(),
+            );
+            return;
+        }
         let next = match self.mode {
             PermissionMode::WorkspaceWrite => PermissionMode::ReadOnly,
             PermissionMode::ReadOnly => PermissionMode::WorkspaceWrite,

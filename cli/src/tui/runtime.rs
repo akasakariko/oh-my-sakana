@@ -194,6 +194,29 @@ impl Runtime {
             Request::Restart => {
                 self.respawn_with(self.client()?).await;
             }
+            Request::StartPlan(task) => {
+                let planner =
+                    sakanacode_core::agent::AgentState::planner(self.client()?, &self.cwd)
+                        .with_ui_kind(&sakanacode_core::agent::UiKind::Cli)
+                        .with_session_store(Arc::clone(&self.store));
+                self.convo.shutdown().await;
+                // We already trust the current workspace. Never submit the
+                // task to a normal conversation if binding the planner fails.
+                self.convo = Conversation::resume_unchecked(self.convo.session_id(), planner)?;
+                self.app.rebind(self.convo.submitter());
+                self.app.start_planning(task);
+            }
+            Request::Implement { plan, fresh } => {
+                if fresh {
+                    self.clear()?;
+                } else {
+                    let client = self.client()?;
+                    self.convo.shutdown().await;
+                    self.convo = self.respawn(client, self.convo.session_id().to_owned())?;
+                    self.app.rebind(self.convo.submitter());
+                }
+                self.app.implement_plan(plan, fresh);
+            }
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,

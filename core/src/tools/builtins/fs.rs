@@ -97,7 +97,7 @@ define_tool!(
     },
     required = ["path"],
     spec_fn = read_file_spec,
-    async fn read_file(args, cwd, policy, _cancel) {
+    pub(super) async fn read_file(args, cwd, policy, _cancel) {
         let full = cwd.join(&args.path).clean();
         let file = tokio::fs::File::from_std(policy.open_confined_read(&full)?);
         let start = args.offset.unwrap_or(1).max(1);

@@ -187,6 +187,14 @@ static ROOT_REGISTRY: LazyLock<Mutex<ToolRegistry>> = LazyLock::new(|| {
     Mutex::new(reg)
 });
 
+/// Kept separate from the extensible registry: even an installed module
+/// publishing a replacement named `read_file` never participates in planning.
+pub(crate) fn planning_registry() -> MutexGuard<'static, ToolRegistry> {
+    static PLANNING: LazyLock<Mutex<ToolRegistry>> =
+        LazyLock::new(|| Mutex::new(super::builtins::planning::registry()));
+    PLANNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Lock the process-wide registry of every tool module.
 ///
 /// Hold the guard only briefly: never across an `.await`.

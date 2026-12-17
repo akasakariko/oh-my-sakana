@@ -78,7 +78,16 @@ impl App {
                     }
                 };
                 self.commit_searches(searches);
-                self.keep_reply(whole);
+                if matches_active && matches!(self.op, Operation::Turn(_)) {
+                    if let Some(planning) = self.planning.as_mut() {
+                        planning.capture(&whole);
+                    }
+                }
+                if let Some(plan) = self.planning.as_ref().and_then(|p| p.proposal.as_ref()) {
+                    self.last_reply = Some(plan.clone());
+                } else {
+                    self.keep_reply(whole);
+                }
                 if let Some(remainder) = remainder {
                     self.commit(Block::Assistant(remainder));
                 }
@@ -144,6 +153,9 @@ impl App {
                 tool,
                 args,
             } => {
+                if let Some(planning) = self.planning.as_mut() {
+                    planning.proposal = None;
+                }
                 if let Some(t) = self.op.turn_mut() {
                     t.on_tool_begin(LiveTool {
                         call_id,
@@ -294,6 +306,9 @@ impl App {
                 self.keep_reply(t.stream.whole(""));
                 if let Some(leftover) = t.stream.finalize(String::new()) {
                     self.commit(Block::Assistant(leftover));
+                }
+                if self.planning.is_some() {
+                    self.finish_plan(how);
                 }
                 if matches!(how, Finish::Aborted) {
                     self.commit(Block::Stopped("· Interrupted".to_string()));

@@ -51,6 +51,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/usage` | Show plan usage percentages and when limits reset |
 | `/model [name]` | Switch the model and reasoning effort |
 | `/effort [level]` | Switch the reasoning effort (`high`, `xhigh`) |
+| `/plan [task]` | [Review a plan](../docs/USER_GUIDE.md#plan-before-coding-oms), then implement here or in a fresh session |
 | `/init` | [Create an `AGENTS.md` guide](../docs/USER_GUIDE.md#project-instructions-oms) in this workspace if absent |
 | `/goal [objective]` | [Start or inspect a session goal](../docs/USER_GUIDE.md#session-goals-oms); use `pause`, `resume` or `clear` to manage it |
 | `/learn [instruction]` | [Propose a rule or skill](../docs/USER_GUIDE.md#learning-from-a-session-oms); review, revise, approve by ID or reject |

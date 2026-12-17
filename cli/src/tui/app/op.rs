@@ -146,6 +146,7 @@ fn running_label(tool: &str) -> String {
     match tool {
         "bash" | "powershell" => "Running command".to_string(),
         "read_file" => "Reading file".to_string(),
+        "search_repo" => "Searching project".to_string(),
         "write_file" => "Writing file".to_string(),
         "edit_file" | "apply_patch" => "Editing file".to_string(),
         "read_image" => "Reading image".to_string(),

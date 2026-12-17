@@ -111,13 +111,17 @@ impl App {
         let dim = Style::default().fg(theme::dim());
         let muted = Style::default().fg(theme::muted());
         let dotsep = Span::styled(format!(" {} ", theme::glyph::DOT), dim);
-        let (mode_text, mode_color) = mode_status(self.mode);
+        let (mode_text, mode_color) = if self.planning.is_some() {
+            ("Plan · read-only", theme::warn())
+        } else {
+            mode_status(self.mode)
+        };
         let mut left = vec![Span::styled(format!(" {}", self.model), muted)];
         if let Some(effort) = &self.effort {
             left.push(dotsep.clone());
             left.push(Span::styled(effort.clone(), muted));
         }
-        if !self.web_search {
+        if !self.web_search && self.planning.is_none() {
             left.push(dotsep.clone());
             left.push(Span::styled("no web search", muted));
         }
@@ -126,8 +130,18 @@ impl App {
         const HINTS: [&str; 2] = ["  shift+tab change mode", "  shift+tab"];
         let sep = dotsep.width();
         let fixed = left.iter().map(Span::width).sum::<usize>() + sep + ui::cols(mode_text);
+        if self.planning.is_some() && fixed > area.width as usize {
+            Paragraph::new(Span::styled(mode_text, Style::default().fg(mode_color)))
+                .render(area, buf);
+            return;
+        }
         let room = (area.width as usize).saturating_sub(fixed + sep);
-        let hint = HINTS
+        let hints = if self.planning.is_some() {
+            ["  /plan · /plan cancel", "  /plan"]
+        } else {
+            HINTS
+        };
+        let hint = hints
             .into_iter()
             .find(|hint| ui::cols(&self.cwd_label) + ui::cols(hint) <= room);
         if let Some(cwd) = ui::fit_label(&self.cwd_label, room) {

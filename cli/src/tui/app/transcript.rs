@@ -662,7 +662,12 @@ impl App {
                     width,
                 ));
             }
-            let live = markdown::visible_live(&turn.stream.live);
+            let live = if self.planning.is_some() {
+                super::plan::display(&turn.stream.live)
+            } else {
+                &turn.stream.live
+            };
+            let live = markdown::visible_live(live);
             if !live.trim().is_empty() {
                 out.push(Line::raw(""));
                 // WRAP the stream to the width — the buffer would otherwise

@@ -120,6 +120,7 @@ impl ReadMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     read_mode: ReadMode,
+    workspace_reads_only: bool,
     write_mode: WriteMode,
     workspaces: Vec<PathBuf>,
     /// Whether sandboxed `bash` may reach the network. Off by default in
@@ -144,6 +145,7 @@ impl Policy {
             read_mode,
             write_mode,
             workspaces,
+            workspace_reads_only: false,
             allow_network: false,
         }
     }
@@ -160,6 +162,15 @@ impl Policy {
         I: IntoIterator<Item = PathBuf>,
     {
         Self::new(ReadMode::WorkspaceAndConfinedHome, WriteMode::Denied, roots)
+    }
+
+    /// A plan only needs the project, never the toolchain caches in home.
+    /// Keep the secret floor even when the workspace itself includes home.
+    pub(crate) fn planning(cwd: &Path) -> Self {
+        Self {
+            workspace_reads_only: true,
+            ..Self::read_only([cwd.to_owned()])
+        }
     }
 
     /// Build a workspace-write policy confined to workspace roots.
@@ -180,6 +191,7 @@ impl Policy {
             read_mode: ReadMode::Denied,
             write_mode: WriteMode::Denied,
             workspaces: Vec::new(),
+            workspace_reads_only: false,
             allow_network: false,
         }
     }
@@ -190,6 +202,7 @@ impl Policy {
             read_mode: ReadMode::Full,
             write_mode: WriteMode::Full,
             workspaces: Vec::new(),
+            workspace_reads_only: false,
             allow_network: true,
         }
     }
@@ -197,6 +210,7 @@ impl Policy {
     /// May the tools read `path`? `path` must be absolute and normalized.
     pub fn check_read(&self, path: &Path) -> bool {
         self.read_mode.check(path, &self.workspaces)
+            && (!self.workspace_reads_only || within_roots(path, &self.workspaces))
     }
 
     /// May the tools write `path`? `path` must be absolute and normalized.
@@ -383,6 +397,7 @@ impl Policy {
             .collect();
         let home = dirs::home_dir().map(|home| resolve_symlinks(&home).unwrap_or(home));
         let real = resolve_symlinks(path)
+            .filter(|real| !self.workspace_reads_only || within_roots(real, &roots))
             .filter(|real| self.read_mode.check_under_home(real, &roots, home))
             .ok_or_else(deny)?;
         open_nofollow(&real).with_context(|| format!("open {}", path.display()))
