@@ -1,0 +1,185 @@
+"""Clean-home OMS login through a local HTTPS stand-in. No real account or browser."""
+import base64
+import errno
+import fcntl
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+from provider_presets import QuietHandler, ephemeral_tls
+
+AUTH = "auth.openai.com"
+API = "api.openai.com"
+DRAFT = "draft-kept-during-login"
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+class Proxy(QuietHandler):
+    def do_CONNECT(self):
+        if self.path not in {AUTH + ":443", API + ":443"}:
+            return self.send_error(403)
+        self.send_response_only(200, "Connection Established")
+        self.end_headers()
+        with self.server.tls.wrap_socket(self.connection, server_side=True) as sock:
+            OpenAI(sock, self.client_address, self.server)
+
+
+class OpenAI(QuietHandler):
+    def reply(self, body, mime="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        host = self.headers.get("Host", "").removesuffix(":443")
+        if (host, self.path) == (AUTH, "/.well-known/jwks.json"):
+            return self.reply({"keys": [self.server.jwk]})
+        if (host, self.path) == (API, "/v1/models") and self.authorized():
+            return self.reply({"models": [{
+                "slug": "fixture-model", "visibility": "list",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": ["low", "medium", "high"],
+            }]})
+        self.send_error(404)
+
+    def authorized(self):
+        return self.headers.get("Authorization") == "Bearer fixture-access"
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        host = self.headers.get("Host", "").removesuffix(":443")
+        if (host, self.path) == (AUTH, "/api/accounts/oauth/token"):
+            form = urllib.parse.parse_qs(body.decode())
+            if (form["code"] != ["fixture-grant"]
+                    or form["client_id"] != ["fixture-registered"]
+                    or b64(hashlib.sha256(form["code_verifier"][0].encode()).digest()) != self.server.challenge):
+                return self.send_error(400)
+            claims = {"iss": "https://" + AUTH, "aud": "fixture-registered",
+                      "exp": int(time.time()) + 120, "sub": "fixture-subject",
+                      "nonce": self.server.nonce}
+            header = {"alg": "RS256", "kid": "fixture"}
+            signing = ".".join(b64(json.dumps(obj).encode()) for obj in (header, claims))
+            sig = subprocess.check_output(
+                ["openssl", "dgst", "-sha256", "-sign", self.server.signing_key],
+                input=signing.encode(),
+            )
+            return self.reply({"token_type": "Bearer", "expires_in": 3600,
+                               "access_token": "fixture-access", "refresh_token": "fixture-refresh",
+                               "scope": "chatgpt.tokens.use.direct", "id_token": signing + "." + b64(sig)})
+        if (host, self.path) == (API, "/v1/responses") and self.authorized():
+            self.server.posts.append(json.loads(body))
+            events = [{"type": "response.output_text.delta", "delta": "mock-answer"},
+                      {"type": "response.completed", "response": {"usage": {"input_tokens": 1}}}]
+            return self.reply("".join("data: " + json.dumps(e) + "\n\n" for e in events).encode(),
+                              "text/event-stream")
+        self.send_error(404)
+
+
+def exercise(binary, root, fixture):
+    work = root / "work"
+    work.mkdir()
+    capture = root / "authorize"
+    # Intercept browser launch, keep its redirect and nonce out of test output.
+    opener = root / "xdg-open"
+    opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$OMS_TEST_BROWSER"\n')
+    opener.chmod(0o700)
+    env = {"PATH": str(root) + ":" + os.defpath, "HOME": str(root),
+           "SAKANA_HOME": str(root / "cfg"), "SAKANA_THEME": "dark", "TERM": "xterm-256color",
+           "OMS_TEST_BROWSER": str(capture), "SSL_CERT_FILE": str(root / "ca.pem"),
+           "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}"}
+    pid, master = pty.fork()
+    if not pid:
+        os.chdir(work)
+        os.execve(binary, [binary], env)
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 135, 0, 0))
+    screen = bytearray()
+
+    def wait(predicate, label):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            if select.select([master], [], [], .08)[0]:
+                try:
+                    screen.extend(os.read(master, 65536))
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+        raise AssertionError("Timed out waiting for " + label)
+
+    try:
+        wait(lambda: b"Use /login" in screen, "signed-out prompt")
+        os.write(master, b"\x1b[200~" + DRAFT.encode() + b"\x1b[201~")
+        wait(lambda: DRAFT.encode() in screen, "draft before login")
+        os.write(master, b"\x0c")
+        wait(lambda: capture.is_file() and capture.stat().st_size > 0, "browser attempt")
+        first_url = capture.read_text()
+        os.write(master, b"\x1b")
+        wait(lambda: b"Sign-in cancelled" in screen, "cancellation")
+        assert not fixture.posts
+        os.write(master, b"\x0c")
+        wait(lambda: capture.read_text().endswith("\n") and capture.read_text() != first_url,
+             "second browser attempt")
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(capture.read_text()).query)
+        fixture.challenge, fixture.nonce = params["code_challenge"][0], params["nonce"][0]
+        callback = params["redirect_uri"][0] + "?" + urllib.parse.urlencode({
+            "state": params["state"][0], "code": "fixture-grant", "client_id": "fixture-registered",
+        })
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(callback, timeout=5) as r:
+            assert r.status == 200
+        wait(lambda: b"Signed in to ChatGPT" in screen, "browser approval")
+        assert not fixture.posts, "login submitted the pending draft"
+        os.write(master, b"\r")
+        wait(lambda: b"mock-answer" in screen, "manually submitted draft")
+        assert len(fixture.posts) == 1
+        assert DRAFT in json.dumps(fixture.posts[0]["input"])
+        assert fixture.posts[0]["model"] == "fixture-model"
+        assert fixture.posts[0]["reasoning"]["effort"] == "medium"
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        os.close(master)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as fixture:
+            fixture.tls = ephemeral_tls(root, [AUTH, API])
+            fixture.signing_key = root / "leaf.key"
+            modulus = subprocess.check_output(
+                ["openssl", "rsa", "-in", fixture.signing_key, "-modulus", "-noout"],
+                text=True).strip().split("=")[1]
+            fixture.jwk = {"kty": "RSA", "alg": "RS256", "kid": "fixture",
+                           "n": b64(bytes.fromhex(modulus)), "e": "AQAB"}
+            fixture.posts = []
+            threading.Thread(target=fixture.serve_forever, daemon=True).start()
+            try:
+                exercise(os.path.abspath(sys.argv[1]), root, fixture)
+            finally:
+                fixture.shutdown()
+    print("PASS: clean-home launch, login cancellation, mock browser approval, draft and effort")

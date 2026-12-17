@@ -108,6 +108,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: status,
     },
     SlashCmd {
+        name: "login",
+        aliases: &[],
+        desc: "Sign in with ChatGPT for this session",
+        needs_idle: true,
+        run: login,
+    },
+    SlashCmd {
         name: "usage",
         aliases: &[],
         desc: "Show plan usage and when the limits reset",
@@ -215,10 +222,22 @@ impl App {
             return;
         };
         if let Some(message) = &self.provider_blocked {
-            if !matches!(cmd.name, "model" | "resume" | "help" | "status" | "exit") {
+            if !matches!(
+                cmd.name,
+                "login" | "model" | "resume" | "help" | "status" | "exit"
+            ) {
                 self.note(format!("· {message}"));
                 return;
             }
+        }
+        if self.signed_out()
+            && matches!(
+                cmd.name,
+                "usage" | "effort" | "plan" | "init" | "learn" | "compact"
+            )
+        {
+            self.note(super::LOGIN_HINT.into());
+            return;
         }
         if cmd.needs_idle && self.is_busy() {
             self.note(BUSY.to_string());
@@ -252,6 +271,22 @@ fn help(app: &mut App, _args: &str) {
     app.modal = Some(Modal::new(Panel::Help(app.ext_cmds.clone())));
 }
 
+fn login(app: &mut App, args: &str) {
+    if !matches!(args, "" | "chatgpt" | "renew") {
+        app.note("Usage: /login [chatgpt|renew]".into());
+    } else if !app.signed_out()
+        && (app.provider_blocked.is_some()
+            || !sakanacode_core::providers::selection(&app.model)
+                .is_ok_and(|(provider, _)| provider.is_chatgpt()))
+    {
+        app.note("· Sign in with ChatGPT in a fresh OMS session, then use /model to explicitly change this session's provider.".into());
+    } else {
+        app.request = Some(Request::Login {
+            renew: args == "renew",
+        });
+    }
+}
+
 fn status(app: &mut App, _args: &str) {
     app.modal = Some(Modal::new(Panel::Status(StatusInfo {
         model: app.model.clone(),
@@ -282,7 +317,6 @@ fn usage(app: &mut App, _args: &str) {
 /// spawn a new chat without touching the shell buffer.
 fn clear(app: &mut App, _args: &str) {
     app.reset_transcript();
-    app.context_tokens = None;
     app.request = Some(Request::Clear);
 }
 
@@ -509,8 +543,8 @@ mod tests {
         assert_eq!(
             gated,
             [
-                "model", "effort", "plan", "init", "learn", "compact", "copy", "edit", "clear",
-                "resume", "fork"
+                "login", "model", "effort", "plan", "init", "learn", "compact", "copy", "edit",
+                "clear", "resume", "fork"
             ]
         );
 

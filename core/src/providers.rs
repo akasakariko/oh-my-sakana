@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -241,6 +241,14 @@ impl Provider {
     /// Whether requests use the dedicated ChatGPT subscription transport.
     pub fn is_chatgpt(&self) -> bool {
         self.login == Login::ChatGpt
+    }
+
+    pub(crate) fn default_effort_for(&self, model_id: &str) -> Option<String> {
+        if self.is_chatgpt() {
+            crate::chatgpt::default_effort(model_id)
+        } else {
+            self.efforts_for(model_id).first().cloned()
+        }
     }
 
     /// The efforts `model_id` accepts: its own list, else the provider's.
@@ -481,9 +489,40 @@ static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
     Ok(providers)
 });
 
-/// Enabled providers in file order. Call check before opening a client.
+// Explicit TUI sign-in can add ChatGPT without changing the global default or
+// invalidating the provider references already held by other sessions.
+static SIGNED_IN_PROVIDERS: OnceLock<Vec<Provider>> = OnceLock::new();
+
+/// Use the signed-in account's catalog; never activate a custom alias or change
+/// the registry on a login, refresh or catalog failure.
+pub async fn activate_chatgpt() -> anyhow::Result<Vec<String>> {
+    check()?;
+    let existing = configured().iter().find(|p| p.is_chatgpt());
+    let builtin = Provider::chatgpt();
+    let provider = existing.unwrap_or(&builtin);
+    anyhow::ensure!(
+        existing.is_some()
+            || !configured()
+                .iter()
+                .any(|p| { p.id == provider.id || p.cache_key() == provider.cache_key() }),
+        "reserved ChatGPT provider ID"
+    );
+    let ids = crate::model_catalog::refresh_provider(provider).await?;
+    if existing.is_none() {
+        SIGNED_IN_PROVIDERS.get_or_init(|| {
+            let mut providers = configured().to_vec();
+            providers.push(builtin);
+            providers
+        });
+    }
+    Ok(ids)
+}
+
+/// Enabled providers in file order, then any added by interactive sign-in.
 pub fn configured() -> &'static [Provider] {
-    REGISTRY.as_deref().unwrap_or_default()
+    SIGNED_IN_PROVIDERS
+        .get()
+        .map_or_else(|| REGISTRY.as_deref().unwrap_or_default(), Vec::as_slice)
 }
 
 /// Default for an unqualified model, not mutable process-wide session state.

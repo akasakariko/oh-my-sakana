@@ -23,7 +23,7 @@ pub(in crate::tui) use fence::tail_source;
 #[cfg(test)]
 pub(in crate::tui) use stream::stream_commit_boundary;
 pub(in crate::tui) use stream::{visible_live, BoundaryScanner};
-pub(in crate::tui) use wrap::{wrap_plain, wrap_words};
+pub(in crate::tui) use wrap::{preserved_rows, word_rows, wrap_plain, wrap_words};
 
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -46,8 +46,14 @@ fn line_width(line: &Line<'_>) -> usize {
 
 /// Render Markdown `src` into styled, hard-wrapped `Line`s at `width`
 /// columns. Blocks are separated by a single blank line.
-pub fn render_markdown(src: &str, width: usize) -> Vec<Line<'static>> {
-    block::render(src, width)
+pub(super) use block::render as render_rows;
+
+#[cfg(test)]
+pub(super) fn render_markdown(src: &str, width: usize) -> Vec<Line<'static>> {
+    render_rows(src, width)
+        .into_iter()
+        .map(|r| r.line)
+        .collect()
 }
 
 // ────────────────────────────────────────────────────────────────────────────

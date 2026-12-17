@@ -7,12 +7,14 @@ mod editor;
 mod edits;
 mod fish;
 mod input;
+mod login;
 mod markdown;
 mod notice;
 // `main` takes the terminal's token through this before any thread starts.
 pub mod program_resume;
 mod progress;
 mod render;
+mod row;
 mod runtime;
 mod session_picker;
 mod status;

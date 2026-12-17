@@ -5,7 +5,7 @@ mod login;
 mod models;
 
 pub use models::display_name;
-pub(crate) use models::{list_models, reasoning_efforts};
+pub(crate) use models::{default_effort, list_models, reasoning_efforts};
 
 use std::fs::File;
 use std::time::Duration;
@@ -47,17 +47,27 @@ fn http() -> Result<Client> {
 // Re-read under an OS lock. A refresh token can only be used once, including
 // when discovery, inference, and another CLI process race to renew it.
 async fn lock() -> Result<File> {
-    tokio::task::spawn_blocking(|| {
+    let file = tokio::task::spawn_blocking(|| -> Result<File> {
         let dir = crate::project_config::global_config_dir().context("no Sakana home directory")?;
         std::fs::create_dir_all(&dir)?;
-        let file = File::options()
+        Ok(File::options()
             .create(true)
+            .read(true) // Windows cannot lock an append-only handle.
             .append(true)
-            .open(dir.join("chatgpt.lock"))?;
-        file.lock()?;
-        Ok(file)
+            .open(dir.join("chatgpt.lock"))?)
     })
-    .await?
+    .await??;
+    // Dropping a pending login must also stop waiting for the lock. A blocking
+    // file.lock() would keep a worker alive until the other process releases it.
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -183,7 +193,7 @@ pub(crate) async fn authorize(
 
 async fn access_token() -> Result<String> {
     let label = account()?;
-    let _lock = lock().await?;
+    let guard = lock().await?;
     let mut registration = Registration::load(&label)?.context(LOGIN_REQUIRED)?;
     let tokens = registration.tokens.take().context(LOGIN_REQUIRED)?;
     let now = now();
@@ -194,16 +204,37 @@ async fn access_token() -> Result<String> {
         registration.save(&label)?;
         bail!("ChatGPT session expired, {LOGIN_REQUIRED}");
     }
-    let refreshed = refresh(
-        http()?.post(TOKEN_URL),
-        &registration.client_id,
-        &tokens,
-        now,
-    )
-    .await?;
-    registration.tokens = refreshed;
-    registration.save(&label)?;
-    Ok(registration.tokens.context(LOGIN_REQUIRED)?.access_token)
+    finish_refresh(guard, async move {
+        let request = http()?.post(TOKEN_URL);
+        registration.tokens = refresh(request, &registration.client_id, &tokens, now).await?;
+        registration.save(&label)?;
+        Ok(registration.tokens.context(LOGIN_REQUIRED)?.access_token)
+    })
+    .await
+}
+
+// A refresh can consume the single-use token before its response arrives.
+// Cancelling the caller may stop waiting, but the exchange must keep the
+// lock until the replacement is saved. Lock acquisition stays cancellable.
+async fn finish_refresh<F>(guard: File, exchange: F) -> Result<String>
+where
+    F: std::future::Future<Output = Result<String>> + Send + 'static,
+{
+    // Normal runtime shutdown joins blocking work but drops async tasks.
+    // Drive this bounded exchange on its own I/O driver so quitting the
+    // caller cannot tear down the connection before the save.
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(exchange);
+        // A blocking DNS lookup can outlive the HTTP timeout. Once the
+        // exchange and save have finished it must not hold up the caller.
+        runtime.shutdown_background();
+        result
+    })
+    .await?
 }
 
 // None is a confirmed invalidation. A transient error must leave the vault alone.
@@ -241,6 +272,63 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn cancelling_the_waiter_keeps_the_refresh_locked_until_saved() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let guard = file.reopen().unwrap();
+        guard.lock().unwrap();
+        let (respond, response) = tokio::sync::oneshot::channel();
+        let (save, saved) = tokio::sync::oneshot::channel();
+        let (started, consumed) = tokio::sync::oneshot::channel();
+        runtime.block_on(async {
+            let waiter = finish_refresh(guard, async move {
+                started.send(()).unwrap();
+                save.send(response.await?).unwrap();
+                Ok(String::new())
+            });
+            tokio::pin!(waiter);
+            assert!(futures::poll!(&mut waiter).is_pending());
+            consumed.await.unwrap();
+        });
+        assert!(matches!(
+            file.as_file().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        respond.send("replacement").unwrap();
+        // The caller has cancelled and the CLI exits without polling again.
+        drop(runtime);
+        assert_eq!(saved.blocking_recv().unwrap(), "replacement");
+        file.as_file().try_lock().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_timeout_does_not_wait_for_a_blocking_resolver() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let guard = file.reopen().unwrap();
+        guard.lock().unwrap();
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let exchange = finish_refresh(guard, async move {
+            let (started, resolving) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.blocking_recv();
+            });
+            resolving.await?;
+            bail!("request timed out")
+        });
+        let result = tokio::time::timeout(Duration::from_secs(3), exchange).await;
+        drop(release);
+        assert_eq!(
+            result.unwrap().unwrap_err().to_string(),
+            "request timed out"
+        );
+        file.as_file().try_lock().unwrap();
+    }
 
     #[tokio::test]
     async fn refresh_rotates_the_pair_and_distinguishes_revocation_from_outages() {

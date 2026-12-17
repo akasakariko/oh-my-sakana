@@ -153,11 +153,16 @@ impl ModelPicker {
             Step::Model => {
                 // The picked model's efforts, keeping the selection if offered.
                 let selected = self.efforts[self.effort_idx].take();
-                self.efforts = effort_rows(&self.models[self.model_idx]);
+                let model = &self.models[self.model_idx];
+                self.efforts = effort_rows(model);
                 self.effort_idx = self
                     .efforts
                     .iter()
                     .position(|e| *e == selected)
+                    .or_else(|| {
+                        let default = model_catalog::default_reasoning_effort(model);
+                        self.efforts.iter().position(|e| *e == default)
+                    })
                     .unwrap_or(0);
                 self.step = Step::Effort;
                 None

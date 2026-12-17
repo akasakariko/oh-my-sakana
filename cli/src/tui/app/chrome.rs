@@ -115,8 +115,13 @@ impl App {
         } else {
             mode_status(self.mode)
         };
-        let mut left = vec![Span::styled(format!(" {}", self.model), muted)];
-        if let Some(effort) = &self.effort {
+        let model = if self.signed_out() {
+            "Signed out"
+        } else {
+            &self.model
+        };
+        let mut left = vec![Span::styled(format!(" {model}"), muted)];
+        if let Some(effort) = self.effort.as_ref().filter(|_| !self.signed_out()) {
             left.push(dotsep.clone());
             left.push(Span::styled(effort.clone(), muted));
         }
@@ -176,6 +181,8 @@ impl App {
             // The longest hint that fits beside the caret.
             let hint = if self.exit_armed {
                 "ctrl+c again to quit"
+            } else if self.signed_out() {
+                "/login (ctrl+l) or /model"
             } else {
                 [
                     "Ask Sakana Code  ·  enter send  ·  ctrl+c quit",

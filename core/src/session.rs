@@ -227,6 +227,10 @@ impl Session {
     {
         let id = id.into();
         let transcript = Arc::new(Transcript::open(agent_state.cwd(), &id));
+        Self::start_fresh(id, transcript, agent_state)
+    }
+
+    fn start_fresh(id: String, transcript: Arc<Transcript>, agent_state: Arc<AgentState>) -> Self {
         let system_prompts = agent_state.system_prompts().to_vec();
         let context_tokens = approx_history_tokens(&system_prompts);
         let session = Self {
@@ -251,13 +255,27 @@ impl Session {
         session
     }
 
-    /// Resume from the transcript: rebuild the live history (folding at the latest
-    /// compaction) and reopen the log in append mode without re-writing the system
-    /// prompt. Missing/empty/unreadable transcript falls back to a fresh session.
-    pub(crate) fn resume(id: String, agent_state: Arc<AgentState>) -> Self {
-        let cwd = agent_state.cwd();
-        let path = transcript::session_file_path(cwd, &id);
-        let (history, queued, accepted) = match transcript::read_records(&path) {
+    /// Acquire the writer before reading so history, queued input and accepted
+    /// IDs all reflect the previous owner's final writes. Keep it through the
+    /// fresh-session fallback as well.
+    pub(crate) fn resume(
+        id: String,
+        agent_state: Arc<AgentState>,
+    ) -> Result<Self, OpenSessionError> {
+        let transcript =
+            Arc::new(
+                Transcript::try_open(agent_state.cwd(), &id).map_err(|err| match err {
+                    std::fs::TryLockError::WouldBlock => OpenSessionError::SessionInUse {
+                        session_id: id.clone(),
+                    },
+                    std::fs::TryLockError::Error(e) => OpenSessionError::TranscriptUnavailable {
+                        session_id: id.clone(),
+                        reason: e.to_string(),
+                    },
+                })?,
+            );
+        let path = transcript.path();
+        let (history, queued, accepted) = match transcript::read_records(path) {
             Ok(records) => restore(records),
             // No file yet: a new session.
             Err(_) if !path.exists() => (Vec::new(), Vec::new(), VecDeque::new()),
@@ -272,10 +290,8 @@ impl Session {
         };
         if history.is_empty() {
             // Nothing to resume: start fresh (this writes the system prompt).
-            return Self::new(id, agent_state);
+            return Ok(Self::start_fresh(id, transcript, agent_state));
         }
-        // Append-only reopen; the system prompt already lives in the log.
-        let transcript = Arc::new(Transcript::open(cwd, &id));
         let session = Self::from_parts(id, transcript, history, agent_state);
         session
             .agent_state
@@ -288,7 +304,7 @@ impl Session {
             .map(|(index, input)| Submission::new(format!("resumed-{index}"), input))
             .collect();
         *session.accepted.lock().unwrap() = accepted;
-        session
+        Ok(session)
     }
 
     /// Shared constructor. Seeds `context_tokens` from the history so the trigger
@@ -360,6 +376,7 @@ impl Session {
             .agent_state
             .middleware_host()
             .restore_state(&self.id);
+        *session.queue.lock().unwrap() = std::mem::take(&mut *self.queue.lock().unwrap());
         *session.accepted.lock().unwrap() = self.accepted.lock().unwrap().clone();
         session
     }
@@ -1994,11 +2011,11 @@ mod tests {
         let session = Session::new("discussion", Arc::clone(&agent));
         session.record(Message::user("old investigation"));
         drop(session);
-        let planning = Session::resume("discussion".into(), planner);
+        let planning = Session::resume("discussion".into(), planner).unwrap();
         planning.call_llm("discuss", &cancel).await.unwrap();
         drop(planning);
 
-        let here = Session::resume("discussion".into(), Arc::clone(&agent));
+        let here = Session::resume("discussion".into(), Arc::clone(&agent)).unwrap();
         let fresh = Session::new("fresh", agent);
         for session in [here, fresh] {
             session.record(Message::user("implement accepted plan"));
@@ -2054,7 +2071,7 @@ mod tests {
             session.record(session.call_llm(turn, &cancel).await.unwrap());
         }
         drop(session);
-        let resumed = Session::resume("affinity-first".to_owned(), Arc::clone(&state));
+        let resumed = Session::resume("affinity-first".to_owned(), Arc::clone(&state)).unwrap();
         assert!(!resumed.transcript.in_use());
         resumed.call_llm("turn-3", &cancel).await.unwrap();
         // Middleware LLM calls must inherit the same routing identity too.
@@ -2146,7 +2163,7 @@ mod tests {
         .unwrap();
         drop(session);
 
-        let resumed = Session::resume(session_id.to_owned(), agent_state);
+        let resumed = Session::resume(session_id.to_owned(), agent_state).unwrap();
 
         assert_eq!(
             resumed
@@ -3480,7 +3497,7 @@ mod tests {
         assert_eq!(row.turns, 0);
         first.shutdown().await;
 
-        let session = Session::resume(id.clone(), Arc::new(state()));
+        let session = Session::resume(id.clone(), Arc::new(state())).unwrap();
         session.record(Message::user("fix the flaky test"));
         session.record(Message::assistant("found it"));
         let row = store.get(&id).unwrap().unwrap();
@@ -3539,7 +3556,10 @@ mod tests {
         assert_eq!(user_attachments(&session), kept);
         drop(session);
 
-        assert_eq!(user_attachments(&Session::resume(id, state())), kept);
+        assert_eq!(
+            user_attachments(&Session::resume(id, state()).unwrap()),
+            kept
+        );
     }
 
     /// A session held by one conversation can't be resumed by another until
@@ -4285,7 +4305,7 @@ mod tests {
     fn resume_session(cwd: &Path, id: &str) -> Session {
         let (agent_state, _events) =
             AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd);
-        Session::resume(id.to_owned(), agent_state)
+        Session::resume(id.to_owned(), agent_state).unwrap()
     }
 
     fn system_record_count(cwd: &Path, id: &str) -> usize {

@@ -21,7 +21,7 @@ pub(super) fn run(app: &mut App, args: &str) {
                     .effort
                     .clone()
                     .filter(|e| offered.contains(e))
-                    .or_else(|| offered.first().cloned());
+                    .or_else(|| model_catalog::default_reasoning_effort(&model));
                 app.apply_model_pick(model, effort);
             }
             Err(err) => app.note(format!("· {err}")),
@@ -96,6 +96,7 @@ impl App {
             }
         }
         self.provider_blocked = None;
+        self.pending_login = None;
         self.model_named = true;
         self.switch_model(model, effort);
         // Also the default for future runs; a save failure degrades to

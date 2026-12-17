@@ -98,6 +98,11 @@ pub(crate) async fn store_fetch(
     key: &str,
 ) -> Result<Vec<String>, LlmError> {
     let fetched = provider.list_models(key).await?;
+    if provider.is_chatgpt() && fetched.is_empty() {
+        return Err(LlmError::Other(
+            "no models available for this ChatGPT account".into(),
+        ));
+    }
     let ids = fetched.iter().map(|m| m.id.clone()).collect();
     update_provider(provider, fetched);
     Ok(ids)
@@ -142,6 +147,12 @@ pub fn choices() -> Vec<String> {
 
 pub fn reasoning_efforts(reference: &str) -> Vec<String> {
     providers::selection(reference).map_or_default(|(p, id)| p.efforts_for(id).into_owned())
+}
+
+/// The provider's default when offered, otherwise the first supported level.
+pub fn default_reasoning_effort(model_id: &str) -> Option<String> {
+    let (provider, slug) = providers::selection(model_id).ok()?;
+    provider.default_effort_for(slug)
 }
 
 /// Whether a picker should list `model_id`: anything its provider doesn't mark

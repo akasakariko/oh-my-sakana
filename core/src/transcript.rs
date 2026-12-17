@@ -10,7 +10,7 @@
 //! is append-only — compaction (§4) appends a record (raw messages stay), it
 //! never rewrites earlier lines. Resume folds at the latest compaction.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -283,32 +283,54 @@ struct Writer {
     complete_len: Option<u64>,
 }
 
-impl Transcript {
-    /// Open (creating) the JSONL file for `session_id` under `cwd/.sakana/sessions/`.
-    pub fn open(cwd: &Path, session_id: &str) -> Self {
-        let path = session_file_path(cwd, session_id);
-        let mut in_use = false;
-        let mut complete_len = None;
-        let file = init_file(&path).and_then(|file| match file.try_lock() {
-            Ok(()) => {
-                complete_len = file.metadata().ok().map(|meta| meta.len());
-                Some(file)
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                in_use = true;
-                None
-            }
-            // No lock to be had (an odd filesystem): write unlocked, as before.
-            Err(std::fs::TryLockError::Error(e)) => {
-                eprintln!("sakanacode: transcript lock {}: {e}", path.display());
-                Some(file)
-            }
-        });
-        Self {
-            writer: Mutex::new(Writer { file, complete_len }),
-            path,
-            in_use,
+// On Unix a forked child can briefly retain the open file description.
+// Release the lock when the last transcript owner goes away, even before
+// the child closes its inherited descriptor on exec.
+#[cfg(unix)]
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
         }
+    }
+}
+
+impl Transcript {
+    /// Open (creating) a writer, degrading a fresh session to memory on failure.
+    pub fn open(cwd: &Path, session_id: &str) -> Self {
+        match Self::try_open(cwd, session_id) {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                let path = session_file_path(cwd, session_id);
+                if let TryLockError::Error(e) = &error {
+                    eprintln!("sakanacode: transcript open {}: {e}", path.display());
+                }
+                Self {
+                    writer: Mutex::new(Writer {
+                        file: None,
+                        complete_len: None,
+                    }),
+                    path,
+                    in_use: matches!(error, TryLockError::WouldBlock),
+                }
+            }
+        }
+    }
+
+    /// Resume must own the writer before it reads history, unlike a fresh
+    /// in-memory session. Never return an unlocked disk writer.
+    pub(crate) fn try_open(cwd: &Path, session_id: &str) -> Result<Self, TryLockError> {
+        let path = session_file_path(cwd, session_id);
+        let file = open_writer(&path)?;
+        let complete_len = file.metadata().ok().map(|meta| meta.len());
+        Ok(Self {
+            writer: Mutex::new(Writer {
+                file: Some(file),
+                complete_len,
+            }),
+            path,
+            in_use: false,
+        })
     }
 
     /// Whether another handle, in this or another process, holds the session.
@@ -795,21 +817,36 @@ pub fn read_messages(path: &Path) -> Result<Vec<Message>> {
         .collect())
 }
 
-/// Open the file in append mode, creating parent dirs. `None` on any IO error,
-/// after logging — the session then runs without a transcript rather than failing.
-fn init_file(path: &Path) -> Option<File> {
+/// Create the append-only file and acquire sole writer ownership before exposing it.
+fn open_writer(path: &Path) -> Result<File, TryLockError> {
     if let Some(dir) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            eprintln!("sakanacode: transcript dir {}: {e}", dir.display());
-            return None;
-        }
+        std::fs::create_dir_all(dir).map_err(TryLockError::Error)?;
     }
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => Some(file),
-        Err(e) => {
-            eprintln!("sakanacode: transcript open {}: {e}", path.display());
-            None
-        }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        // Exclude other writers atomically at open, but allow readers on other
+        // handles (resume, history, verified_records). LockFileEx on the data
+        // itself would also deny those reads, even inside this process.
+        options.share_mode(FILE_SHARE_READ).open(path).map_err(|e| {
+            if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+                TryLockError::WouldBlock
+            } else {
+                TryLockError::Error(e)
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        // Use the same transcript lock as previous Unix clients.
+        let file = options.open(path).map_err(TryLockError::Error)?;
+        file.try_lock()?;
+        Ok(file)
     }
 }
 
@@ -1070,6 +1107,12 @@ mod tests {
         assert!(!second.append(&Record::message(Message::user("from the second"))));
         assert!(first.append(&Record::message(Message::user("from the first"))));
 
+        // A forked child can still hold a copy of the descriptor before exec.
+        #[cfg(unix)]
+        let _inherited = {
+            let writer = first.writer.lock().unwrap();
+            writer.file.as_ref().unwrap().try_clone().unwrap()
+        };
         drop(first);
         drop(second);
         assert!(!Transcript::open(cwd.path(), "held").in_use());

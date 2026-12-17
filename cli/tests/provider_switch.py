@@ -147,7 +147,7 @@ def exercise(binary, a, b, root):
         states = list(config.glob("state*.json"))
         return [json.loads(p.read_text()).get("provider") for p in states]
     try:
-        wait(lambda: b"Ask Sakana Code" in screen and any(e[0] == "/models" for e in a.events)
+        wait(lambda: b"/login (ctrl+l) or /model" in screen and any(e[0] == "/models" for e in a.events)
              and any(e[0] == "/models" for e in b.events), "TUI and independent discovery")
         wait(lambda: b"Provider unavailable" in screen, "recoverable fresh ChatGPT login error")
         enter("/model")
@@ -158,6 +158,8 @@ def exercise(binary, a, b, root):
         wait(lambda: "a" in saved_model(), "switch away from unconfigured default")
         enter("first-turn-marker")
         wait(lambda: b"answer-from-a" in screen, "first TUI answer")
+        enter("/login")
+        wait(lambda: b"explicitly change this session" in screen, "provider-bound login guard")
         enter("/model b/vendor/shared")
         wait(lambda: "b" in saved_model(),
              "persisted switch")

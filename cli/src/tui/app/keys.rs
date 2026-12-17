@@ -79,6 +79,9 @@ fn control_key(key: KeyEvent) -> KeyEvent {
 
 impl App {
     pub fn on_term_event(&mut self, ev: CtEvent) {
+        if !matches!(ev, CtEvent::Mouse(_)) {
+            self.selection.cancel();
+        }
         match ev {
             // Only act on key PRESS: Kitty-protocol terminals also deliver
             // Release/Repeat, which would double-fire every keystroke.
@@ -91,8 +94,24 @@ impl App {
                 let up = match mouse.kind {
                     MouseEventKind::ScrollUp => true,
                     MouseEventKind::ScrollDown => false,
-                    _ => return,
+                    _ => {
+                        if self.modal.is_none() && self.tool_view.is_none() {
+                            if let Some(text) = self.selection.mouse(mouse) {
+                                self.selection.report(match clipboard::copy_text(&text) {
+                                    Ok(clipboard::Delivery::Local) => "Copied ",
+                                    Ok(clipboard::Delivery::Terminal) => {
+                                        "Sent to terminal clipboard (OSC 52) "
+                                    }
+                                    Err(_) => "Clipboard unavailable ",
+                                });
+                            }
+                        } else {
+                            self.selection.cancel();
+                        }
+                        return;
+                    }
                 };
+                self.selection.cancel();
                 if self.tool_view.is_some() {
                     let key = if up {
                         KeyCode::PageUp
@@ -198,6 +217,10 @@ impl App {
             // suspend-and-edit flow as `/edit`, seeded with what is in the
             // composer.
             KeyCode::Char('g') if ctrl => self.request_edit(),
+            // Login runs outside the composer; never turn a draft into a command.
+            KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL && self.signed_out() => {
+                self.run_slash("login", "");
+            }
             // Not Ctrl+Alt: Windows reports AltGr, which types text, that way.
             KeyCode::Char('o') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_tool_view()
@@ -327,11 +350,15 @@ impl App {
                 self.note("· Remove the image before running a local command.".into());
                 return;
             }
-            // Never persist learning inputs or single-use approval IDs.
-            if name != "learn" {
+            // Never persist learning inputs or single-use approval IDs. When
+            // signed out, the composer is the only copy of a rejected /learn.
+            let learning = name == "learn";
+            if !learning {
                 self.remember(&text);
             }
-            self.composer.clear_submitted();
+            if !learning || !self.signed_out() {
+                self.composer.clear_submitted();
+            }
             self.run_slash(&name, &args);
             return;
         }
@@ -341,6 +368,10 @@ impl App {
     fn submit_draft(&mut self, text: String, is_cmd: bool) {
         if let Some(message) = &self.provider_blocked {
             self.note(format!("· {message}"));
+            return;
+        }
+        if self.signed_out() {
+            self.note(super::LOGIN_HINT.into());
             return;
         }
         let kept = clipboard::keep_images(&self.cwd, &self.session_id, self.composer.images());
@@ -1203,16 +1234,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_commands_are_unknown_and_leave_the_session_open() {
+    async fn signed_out_sessions_keep_drafts_and_can_request_chatgpt_login() {
+        let (mut app, _ws) = mk_ws();
+        app.pending_login = Some(Default::default());
+        app.composer.set("hello".into());
+        app.submit();
+        assert_eq!(app.composer.text, "hello");
+        assert!(!app.op.is_active());
+        assert!(
+            matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("/login"))
+        );
+
+        app.composer.set("/learn remember this lesson".into());
+        app.submit();
+        assert_eq!(app.composer.text, "/learn remember this lesson");
+        assert!(app.history.prev("/learn").is_none());
+
+        app.composer.set("/login".into());
+        app.submit();
+        assert_eq!(app.take_request(), Some(Request::Login { renew: false }));
+        assert!(!app.should_quit);
+
+        app.composer.set("/logout".into());
+        app.submit();
+        assert!(
+            matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("Unknown command"))
+        );
+        assert!(!app.should_quit && app.take_request().is_none());
+    }
+
+    #[tokio::test]
+    async fn login_shortcut_leaves_the_draft_and_its_undo_history_intact() {
         let mut app = mk();
-        for command in ["/login", "/logout"] {
-            app.composer.set(command.to_owned());
-            app.submit();
-            assert!(
-                matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("Unknown command"))
-            );
-            assert!(!app.should_quit && app.take_request().is_none());
-        }
+        app.pending_login = Some(Default::default());
+        typ(&mut app, "draft");
+        let long_paste = "many lines\n".repeat(40);
+        app.on_term_event(CtEvent::Paste(long_paste.clone()));
+        app.composer.paste_image(vec![1, 2, 3]);
+        app.on_term_event(k(KeyCode::Home));
+
+        let displayed = app.composer.text.clone();
+        let cursor = app.composer.cursor;
+        let expanded = app.composer.expanded();
+        assert!(expanded.contains(&long_paste));
+
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(
+            app.take_request().is_none(),
+            "a prompt does not start sign-in"
+        );
+        app.on_term_event(ctrl('l'));
+        assert_eq!(app.take_request(), Some(Request::Login { renew: false }));
+        assert!(!app.op.is_active(), "login does not send a turn");
+        assert_eq!(app.composer.text, displayed);
+        assert_eq!(app.composer.cursor, cursor);
+        assert_eq!(app.composer.expanded(), expanded);
+        assert_eq!(app.composer.images().collect::<Vec<_>>(), [&[1, 2, 3][..]]);
+        assert!(
+            app.composer.undo(),
+            "the attachment insertion remains undoable"
+        );
+        assert!(app.composer.images().next().is_none());
+        assert_eq!(app.composer.expanded(), format!("draft{long_paste}"));
     }
 
     /// /exit quits; an unknown command hints instead of submitting.
@@ -1330,6 +1413,28 @@ mod tests {
         assert_eq!(saved.model.as_deref(), Some("fugu-ultra"));
         assert_eq!(saved.reasoning_effort.as_deref(), Some(second));
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_keeps_a_model_that_could_not_be_saved() {
+        let _env = env_guard();
+        let (mut app, ws) = mk_ws();
+        std::env::set_var("SAKANA_HOME", ws.path());
+        crate::prefs::save("fugu", None).unwrap();
+        std::fs::create_dir(ws.path().join("state.json.tmp")).unwrap();
+        app.apply_model_pick("fugu-ultra".into(), Some("high".into()));
+        assert_eq!(crate::prefs::load().model.as_deref(), Some("fugu"));
+
+        let was_named = app.model_named;
+        let (settings, warning) = app.signed_in_settings(
+            sakanacode_core::providers::bundled(),
+            &["fugu".into(), "fugu-ultra".into()],
+        );
+        assert!(warning.is_none());
+        app.restore_settings(settings);
+        assert_eq!(app.model, "fugu-ultra");
+        assert_eq!(app.effort.as_deref(), Some("high"));
+        assert_eq!(app.model_named, was_named);
     }
 
     /// A live list without a named model points the user at `/model`.

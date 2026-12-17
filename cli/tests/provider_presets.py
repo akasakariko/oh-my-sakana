@@ -110,7 +110,7 @@ class ModelAPI(QuietHandler):
         self.body(wire.encode(), "text/event-stream")
 
 
-def ephemeral_tls(root):
+def ephemeral_tls(root, hosts=SERVICES):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=root, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -119,7 +119,7 @@ def ephemeral_tls(root):
     openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=OMS test",
             "-keyout", "leaf.key", "-out", "leaf.csr")
     (root / "leaf.ext").write_text("basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n"
-                                   "subjectAltName=" + ",".join("DNS:" + h for h in SERVICES))
+                                   "subjectAltName=" + ",".join("DNS:" + h for h in hosts))
     openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-CAcreateserial", "-days", "1", "-extfile", "leaf.ext", "-out", "leaf.pem")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

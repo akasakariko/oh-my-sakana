@@ -39,7 +39,9 @@ fn draw_frame_at(
     }
     let footer = app.tail_height(width, height);
     let chat = height.saturating_sub(footer);
-    let mut rows = app.chat_rows(width, chat, |line| line_to_ansi(line, width));
+    let mut rows = app.chat_rows(width, chat, |line, selected| {
+        line_to_ansi(line, width, selected)
+    });
     rows.resize_with(usize::from(chat), String::new);
     let mut buf = Buffer::empty(Rect::new(0, 0, width, footer));
     // A very short terminal may not even fit the footer. Keep its bottom
@@ -303,7 +305,7 @@ mod tests {
         frame(&mut app, &mut screen, &mut term);
 
         let all = app
-            .chat_rows(W as u16, 200, |line| line.to_string())
+            .chat_rows(W as u16, 200, |line, _| line.to_string())
             .join("\n");
         for i in 0..12 {
             assert_eq!(

@@ -52,6 +52,10 @@ pub struct ClientSettings {
     /// `None` only when the model offers none.
     pub effort: Option<String>,
     pub web_search: bool,
+    /// Model flags to resolve once a signed-out TUI has a provider.
+    pub pending_login: Option<crate::prefs::ModelPrefs>,
+    /// A configuration warning painted after startup/session replay.
+    pub startup_warning: Option<String>,
 }
 
 impl ClientSettings {
@@ -83,10 +87,14 @@ impl ClientSettings {
             if !row.model.is_empty() {
                 restored.model = provider.reference(&row.model);
                 restored.model_named = true;
+                restored.pending_login = None;
+                restored.startup_warning = None;
                 let offered = provider.efforts_for(&row.model);
                 restored.effort = Some(row.reasoning_effort)
                     .filter(|e| offered.contains(e))
-                    .or_else(|| offered.first().cloned());
+                    .or_else(|| {
+                        sakanacode_core::model_catalog::default_reasoning_effort(&restored.model)
+                    });
             }
         }
         Ok(restored)
