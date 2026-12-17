@@ -344,6 +344,25 @@ impl MiddlewareHost {
         (audit.into_nonempty(), continuation, pending_title)
     }
 
+    /// Account for a failed turn in the native Goal without invoking
+    /// plugin hooks or accepting actions.
+    pub(crate) async fn settle_failed_goal(
+        &self,
+        turn: &MiddlewareTurnContext<'_>,
+        usage: TokenUsageSummary,
+    ) {
+        if !self.enabled
+            || turn.is_subagent
+            || !matches!(turn.ui_kind, UiKind::Cli)
+            || self.activation.get(super::goal::ID) == Some(&false)
+        {
+            return;
+        }
+        let _guard = self.invoke_lock.lock().await;
+        let mut state = StateLease::take(&self.state, self.state_file(turn));
+        super::goal::settle_failure(&mut state, usage.total_tokens);
+    }
+
     /// Notify middleware that a turn was cancelled.
     pub(crate) async fn notify_turn_cancelled(
         &self,

@@ -87,7 +87,6 @@ pub async fn run_turn(
     session.begin_turn(id, input.text()).await;
     session.record(Message::user_from_input(input));
 
-    let mut is_err: bool = false;
     // Off once compaction can't get under the limit, so steps aren't all re-summarized.
     let mut compaction_helps = true;
 
@@ -105,19 +104,18 @@ pub async fn run_turn(
             match run_compaction(session, id, CompactionReason::Tokens, cancel).await {
                 Ok(_) => compaction_helps = !session.over_compact_limit(),
                 Err(e) => {
-                    if !cancel.is_cancelled() {
-                        session.emit_turn_failed(id, &e);
-                        is_err = true;
+                    if cancel.is_cancelled() {
+                        break;
                     }
-                    break;
+                    session.finish_turn_failed(id, &e).await;
+                    return;
                 }
             }
         }
 
-        // error is logged automatically, but ignored.
+        // A model failure has already settled the turn.
         let Ok(reply) = session.call_llm(id, cancel).await else {
-            is_err = true;
-            break;
+            return;
         };
 
         let calls = reply.tool_calls.clone().unwrap_or_default();
@@ -149,10 +147,6 @@ pub async fn run_turn(
         // cancel will be checked at the beginning of the next iteration, so no need to check here.
     }
 
-    // The failing operation already emitted TokenUsage + Error.
-    if is_err {
-        return;
-    }
     // Exactly one terminal event per turn.
     if cancel.is_cancelled() {
         session.finish_turn_aborted(id).await;
@@ -374,6 +368,39 @@ mod tests {
         assert!(unexpected_terminals.is_empty(), "{unexpected_terminals:?}");
 
         drop(std::fs::remove_dir_all(&cwd));
+    }
+
+    #[tokio::test]
+    async fn success_and_cancellation_emit_one_usage_and_one_terminal() {
+        let cwd = tempfile::tempdir().unwrap();
+        for terminal in [EventMsg::TurnComplete, EventMsg::TurnAborted] {
+            let (agent_state, mut events) =
+                AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
+            let session = Session::new("terminal-test".to_owned(), agent_state);
+            let cancel = CancellationToken::new();
+            if terminal == EventMsg::TurnAborted {
+                cancel.cancel();
+            }
+
+            run_turn(&session, "turn", &UserInputPayload::new("hello"), &cancel).await;
+
+            let outcomes = std::iter::from_fn(|| events.try_recv().ok())
+                .map(|event| event.msg)
+                .filter(|msg| {
+                    matches!(
+                        msg,
+                        EventMsg::TokenUsage { .. }
+                            | EventMsg::Error { .. }
+                            | EventMsg::TurnComplete
+                            | EventMsg::TurnAborted
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(outcomes.as_slice(), [EventMsg::TokenUsage { .. }, end] if *end == terminal),
+                "{outcomes:?}"
+            );
+        }
     }
 
     fn temp_cwd(tag: &str) -> std::path::PathBuf {

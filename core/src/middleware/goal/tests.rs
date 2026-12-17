@@ -177,10 +177,14 @@ async fn settled(chat: &mut Conversation) -> String {
 }
 
 fn response(status: &str, summary: &str) -> ResponseTemplate {
+    tool_response(UPDATE, json!({"status":status, "summary":summary}))
+}
+
+fn tool_response(name: &str, arguments: serde_json::Value) -> ResponseTemplate {
     let item = json!({
         "type":"response.output_item.done", "output_index":0,
-        "item": { "type":"function_call", "call_id":"call", "name":UPDATE,
-                  "arguments":json!({"status":status, "summary":summary}).to_string() }
+        "item": { "type":"function_call", "call_id":"call", "name":name,
+                  "arguments":arguments.to_string() }
     });
     let end = json!({"type":"response.completed","response":{"usage":{
         "input_tokens":12,"output_tokens":4,"total_tokens":16
@@ -253,4 +257,97 @@ async fn real_conversation_continues_blocks_persists_resumes_and_completes() {
                     |s| s.contains("Active session goal (user request): Check the fixture")
                 )));
     }
+}
+
+#[tokio::test]
+async fn failed_goal_turn_pauses_and_keeps_usage_from_earlier_model_calls() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(tool_response("nonexistent_fixture_tool", json!({})))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile = AgentState::new(
+        LlmClient::new_http(server.uri(), "test", "model"),
+        dir.path(),
+    )
+    .with_ui_kind(&UiKind::Cli);
+    let mut chat = Conversation::spawn(profile).unwrap();
+    send(&chat, "/goal --tokens 20 Check the fixture");
+
+    let (status, failed_turn_events) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut failed_turn = None;
+        let mut failed_turn_events = Vec::new();
+        let mut status = String::new();
+        loop {
+            let event = chat.next_event().await.expect("session must be live");
+            if let EventMsg::AutoContinuation { submission_id, .. } = event.msg {
+                assert!(
+                    failed_turn.replace(submission_id).is_none(),
+                    "unexpected goal retry"
+                );
+                continue;
+            }
+            if failed_turn.as_ref() == Some(&event.id) {
+                if matches!(
+                    event.msg,
+                    EventMsg::TokenUsage { .. }
+                        | EventMsg::Error { .. }
+                        | EventMsg::TurnAborted
+                        | EventMsg::TurnComplete
+                ) {
+                    if matches!(event.msg, EventMsg::Error { .. }) {
+                        assert!(!failed_turn_events
+                            .iter()
+                            .any(|e| matches!(e, EventMsg::Error { .. })));
+                        send(&chat, "/goal status");
+                    }
+                    failed_turn_events.push(event.msg);
+                }
+            } else if failed_turn_events
+                .iter()
+                .any(|e| matches!(e, EventMsg::Error { .. }))
+            {
+                match event.msg {
+                    EventMsg::AgentMessage { text, .. } => status = text,
+                    EventMsg::TurnComplete => break (status, failed_turn_events),
+                    EventMsg::Error { message, .. } => panic!("goal status failed: {message}"),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("goal failure and status must settle");
+
+    assert!(
+        matches!(
+            failed_turn_events.as_slice(),
+            [
+                EventMsg::TokenUsage {
+                    total_input_tokens: 12,
+                    total_output_tokens: 4,
+                    ..
+                },
+                EventMsg::Error { .. }
+            ]
+        ),
+        "{failed_turn_events:?}"
+    );
+    assert!(
+        status.contains("Goal paused: Check the fixture"),
+        "{status}"
+    );
+    assert!(status.contains("16/20 tokens"), "{status}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    chat.shutdown().await;
 }
