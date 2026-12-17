@@ -49,6 +49,9 @@ pub struct ClientSettings {
     pub model_named: bool,
     /// Only an explicit launch flag may override an indexed session destination.
     pub resume_override: bool,
+    /// An explicit launch flag beats the effort recorded by a resumed session.
+    /// Environment and saved defaults for new chats do not.
+    pub resume_effort_override: Option<String>,
     /// `None` only when the model offers none.
     pub effort: Option<String>,
     pub web_search: bool,
@@ -89,15 +92,40 @@ impl ClientSettings {
                 restored.model_named = true;
                 restored.pending_login = None;
                 restored.startup_warning = None;
-                let offered = provider.efforts_for(&row.model);
-                restored.effort = Some(row.reasoning_effort)
-                    .filter(|e| offered.contains(e))
-                    .or_else(|| {
-                        sakanacode_core::model_catalog::default_reasoning_effort(&restored.model)
-                    });
+                restored.effort = restored.resume_effort_override.take().or_else(|| {
+                    (!row.reasoning_effort.trim().is_empty()).then_some(row.reasoning_effort)
+                });
+                // ChatGPT effort levels are only authoritative after the
+                // account's live catalog has loaded, not from cached model IDs.
+                if !provider.is_chatgpt() {
+                    restored.validate_effort();
+                }
             }
         }
         Ok(restored)
+    }
+
+    /// Apply the selected model's supported efforts, once its catalog is ready.
+    pub fn validate_effort(&mut self) {
+        use sakanacode_core::model_catalog;
+
+        let default = model_catalog::default_reasoning_effort(&self.model);
+        if let Some(requested) = self.effort.take() {
+            if model_catalog::reasoning_efforts(&self.model).contains(&requested) {
+                self.effort = Some(requested);
+                return;
+            }
+            let message = format!(
+                "{} doesn't take reasoning effort {requested}; using its default",
+                self.model
+            );
+            if let Some(warning) = self.startup_warning.as_mut() {
+                warning.push_str(&format!(". {message}"));
+            } else {
+                self.startup_warning = Some(message);
+            }
+        }
+        self.effort = default;
     }
 
     pub fn client(&self) -> Result<LlmClient> {

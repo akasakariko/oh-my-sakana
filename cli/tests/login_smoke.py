@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 
 from provider_presets import QuietHandler, ephemeral_tls
+from provider_switch import Endpoint
 
 AUTH = "auth.openai.com"
 API = "api.openai.com"
@@ -58,7 +59,7 @@ class OpenAI(QuietHandler):
             return self.reply({"models": [{
                 "slug": "fixture-model", "visibility": "list",
                 "default_reasoning_level": "medium",
-                "supported_reasoning_levels": ["low", "medium", "high"],
+                "supported_reasoning_levels": self.server.efforts,
             }]})
         self.send_error(404)
 
@@ -87,6 +88,7 @@ class OpenAI(QuietHandler):
                                "access_token": "fixture-access", "refresh_token": "fixture-refresh",
                                "scope": "chatgpt.tokens.use.direct", "id_token": signing + "." + b64(sig)})
         if (host, self.path) == (API, "/v1/responses") and self.authorized():
+            self.server.session_ids.append(self.headers.get("x-session-id"))
             self.server.posts.append(json.loads(body))
             events = [{"type": "response.output_text.delta", "delta": "mock-answer"},
                       {"type": "response.completed", "response": {"usage": {"input_tokens": 1}}}]
@@ -95,7 +97,8 @@ class OpenAI(QuietHandler):
         self.send_error(404)
 
 
-def exercise(binary, root, fixture):
+def exercise(binary, root, fixture, gateway=None):
+    root.mkdir()
     work = root / "work"
     work.mkdir()
     capture = root / "authorize"
@@ -105,16 +108,23 @@ def exercise(binary, root, fixture):
     opener.chmod(0o700)
     env = {"PATH": str(root) + ":" + os.defpath, "HOME": str(root),
            "SAKANA_HOME": str(root / "cfg"), "SAKANA_THEME": "dark", "TERM": "xterm-256color",
-           "OMS_TEST_BROWSER": str(capture), "SSL_CERT_FILE": str(root / "ca.pem"),
+           "OMS_TEST_BROWSER": str(capture), "SSL_CERT_FILE": str(root.parent / "ca.pem"),
            "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}"}
-    pid, master = pty.fork()
-    if not pid:
-        os.chdir(work)
-        os.execve(binary, [binary], env)
-    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 135, 0, 0))
-    screen = bytearray()
+    if gateway:
+        config = root / "cfg"
+        config.mkdir()
+        (config / "providers.json").write_text(json.dumps({"providers": [gateway.config()]}))
+        env["LOCAL_KEY"] = gateway.key
 
-    def wait(predicate, label):
+    def launch(args, child_env):
+        pid, master = pty.fork()
+        if not pid:
+            os.chdir(work)
+            os.execve(binary, [binary, *args], child_env)
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 135, 0, 0))
+        return pid, master
+
+    def await_screen(master, screen, predicate, label):
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if predicate():
@@ -128,16 +138,44 @@ def exercise(binary, root, fixture):
                     break
         raise AssertionError("Timed out waiting for " + label)
 
+    def enter(master, text):
+        os.write(master, b"\x1b[200~" + text.encode() + b"\x1b[201~")
+        time.sleep(.25)
+        os.write(master, b"\r")
+
+    def stop(pid, master):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        os.close(master)
+
+    pid, master = launch([], env)
+    screen = bytearray()
+
+    def wait(predicate, label):
+        await_screen(master, screen, predicate, label)
+
     try:
-        wait(lambda: b"Use /login" in screen, "signed-out prompt")
-        os.write(master, b"\x1b[200~" + DRAFT.encode() + b"\x1b[201~")
-        wait(lambda: DRAFT.encode() in screen, "draft before login")
-        os.write(master, b"\x0c")
+        if gateway:
+            wait(lambda: b"Ask Sakana Code" in screen, "fresh configured API-provider prompt")
+            wait(lambda: any(event[0] == "/models" and event[1] for event in gateway.events),
+                 "authenticated API-provider catalog")
+            enter(master, "/login")
+        else:
+            wait(lambda: b"Use /login" in screen, "signed-out prompt")
+            os.write(master, b"\x1b[200~" + DRAFT.encode() + b"\x1b[201~")
+            wait(lambda: DRAFT.encode() in screen, "draft before login")
+            os.write(master, b"\x0c")
         wait(lambda: capture.is_file() and capture.stat().st_size > 0, "browser attempt")
         first_url = capture.read_text()
         os.write(master, b"\x1b")
         wait(lambda: b"Sign-in cancelled" in screen, "cancellation")
         assert not fixture.posts
+        if gateway:
+            os.write(master, b"\x1b[200~" + DRAFT.encode() + b"\x1b[201~")
+            wait(lambda: DRAFT.encode() in screen, "unsent API-session draft")
         os.write(master, b"\x0c")
         wait(lambda: capture.read_text().endswith("\n") and capture.read_text() != first_url,
              "second browser attempt")
@@ -156,13 +194,43 @@ def exercise(binary, root, fixture):
         assert DRAFT in json.dumps(fixture.posts[0]["input"])
         assert fixture.posts[0]["model"] == "fixture-model"
         assert fixture.posts[0]["reasoning"]["effort"] == "medium"
+        if gateway:
+            assert not any(event[0] == "/responses" for event in gateway.events)
+            return
+        enter(master, "/effort high")
+        wait(lambda: b"effort high" in screen, "effort change")
+        enter(master, "before-resume")
+        wait(lambda: len(fixture.posts) == 2, "high reasoning request")
+        assert fixture.posts[-1]["reasoning"]["effort"] == "high"
+        original_id = fixture.session_ids[-1]
+        assert original_id
     finally:
+        stop(pid, master)
+
+    def resume(expected, flags=(), warning=False):
+        # Every new process has an initially empty in-memory effort catalog.
+        # A cached models.json has IDs, not the supported effort levels.
+        rid, terminal = launch([*flags, "resume", "--last"], dict(env, SAKANA_PROVIDER="chatgpt"))
+        output = bytearray()
+        count = len(fixture.posts)
         try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        os.waitpid(pid, 0)
-        os.close(master)
+            await_screen(terminal, output, lambda: b"Resumed" in output, "replayed session")
+            if warning:
+                await_screen(terminal, output, lambda: b"using its default" in output, "effort warning")
+            enter(terminal, "after-resume")
+            await_screen(terminal, output, lambda: len(fixture.posts) > count, "resumed inference")
+            actual = fixture.posts[-1]["reasoning"]["effort"]
+            assert actual == expected, f"resumed effort: expected {expected}, got {actual}"
+            assert fixture.session_ids[-1] == original_id
+            assert "before-resume" in json.dumps(fixture.posts[-1]["input"])
+        finally:
+            stop(rid, terminal)
+
+    resume("high")
+    fixture.efforts = ["low", "medium"]
+    resume("medium", warning=True)
+    resume("low", ["--effort", "low"])
+    resume("medium", ["--model", "fixture-model", "--effort", "retired"], warning=True)
 
 
 if __name__ == "__main__":
@@ -177,9 +245,16 @@ if __name__ == "__main__":
             fixture.jwk = {"kty": "RSA", "alg": "RS256", "kid": "fixture",
                            "n": b64(bytes.fromhex(modulus)), "e": "AQAB"}
             fixture.posts = []
+            fixture.session_ids = []
+            fixture.efforts = ["low", "medium", "high"]
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             try:
-                exercise(os.path.abspath(sys.argv[1]), root, fixture)
+                binary = os.path.abspath(sys.argv[1])
+                exercise(binary, root / "signed-out", fixture)
+                fixture.posts.clear()
+                fixture.session_ids.clear()
+                with Endpoint("local", 16000, "low") as gateway:
+                    exercise(binary, root / "api-default", fixture, gateway)
             finally:
                 fixture.shutdown()
-    print("PASS: clean-home launch, login cancellation, mock browser approval, draft and effort")
+    print("PASS: signed-out and API-default login, draft safety, and cold-catalog effort resume")

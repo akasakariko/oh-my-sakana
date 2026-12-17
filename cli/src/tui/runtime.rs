@@ -231,9 +231,20 @@ impl Runtime {
     }
 
     async fn login(&mut self, renew: bool) {
+        // The index may be missing a recorded turn. Trust the core's live
+        // conversation before changing a destination without an explicit /model.
+        let keeps_destination = self.app.login_keeps_destination();
+        if !keeps_destination && !self.convo.is_pristine() {
+            self.app.note(super::app::LOGIN_NEEDS_FRESH.into());
+            return;
+        }
         // The composer stays outside the browser flow; no draft can reach the agent.
         let result = async {
             let models = super::login::run(&mut self.guard, &mut self.term_rx, renew).await?;
+            anyhow::ensure!(
+                keeps_destination || self.convo.is_pristine(),
+                "ChatGPT sign-in saved. Use /model to explicitly change this session's provider"
+            );
             let provider = sakanacode_core::providers::configured()
                 .iter()
                 .find(|p| p.is_chatgpt())
@@ -360,12 +371,16 @@ impl Runtime {
                 }
                 .await;
                 match opened {
-                    Ok((settings, convo, unknown)) => {
+                    Ok((mut settings, convo, unknown)) => {
                         std::mem::replace(&mut self.convo, convo).shutdown().await;
                         self.quota_rx = None;
+                        let warning = settings.startup_warning.take();
                         self.app.restore_settings(settings);
                         self.app.rebind(self.convo.submitter());
                         self.app.show_resumed_session(id);
+                        if let Some(warning) = warning {
+                            self.app.note(format!("· {warning}"));
+                        }
                         if unknown {
                             self.app.provider_blocked = Some(LEGACY_DESTINATION.into());
                             self.app.note(format!("· {LEGACY_DESTINATION}"));
@@ -547,26 +562,7 @@ async fn prepare_client(settings: &mut ClientSettings, fresh: bool) -> Result<Ll
             }
             settings.model = provider.reference(id);
         }
-        let offered = model_catalog::reasoning_efforts(&settings.model);
-        if let Some(effort) = settings.effort.take() {
-            if offered.contains(&effort) {
-                settings.effort = Some(effort);
-            } else if fresh {
-                let message = format!(
-                    "{} doesn't take reasoning effort {effort}; using its default",
-                    settings.model
-                );
-                if let Some(warning) = settings.startup_warning.as_mut() {
-                    warning.push_str(&format!(". {message}"));
-                } else {
-                    settings.startup_warning = Some(message);
-                }
-            }
-        }
-        settings.effort = settings
-            .effort
-            .take()
-            .or_else(|| model_catalog::default_reasoning_effort(&settings.model));
+        settings.validate_effort();
     }
     let client = super::client(settings)?;
     settings.pending_login = None;

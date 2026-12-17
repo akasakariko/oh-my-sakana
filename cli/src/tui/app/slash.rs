@@ -274,12 +274,8 @@ fn help(app: &mut App, _args: &str) {
 fn login(app: &mut App, args: &str) {
     if !matches!(args, "" | "chatgpt" | "renew") {
         app.note("Usage: /login [chatgpt|renew]".into());
-    } else if !app.signed_out()
-        && (app.provider_blocked.is_some()
-            || !sakanacode_core::providers::selection(&app.model)
-                .is_ok_and(|(provider, _)| provider.is_chatgpt()))
-    {
-        app.note("· Sign in with ChatGPT in a fresh OMS session, then use /model to explicitly change this session's provider.".into());
+    } else if !app.can_start_login() {
+        app.note(super::LOGIN_NEEDS_FRESH.into());
     } else {
         app.request = Some(Request::Login {
             renew: args == "renew",

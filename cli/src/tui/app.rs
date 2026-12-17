@@ -48,6 +48,8 @@ pub use transcript::Block;
 
 pub(super) const LOGIN_HINT: &str =
     "· Use /login or Ctrl+L to sign in with ChatGPT, or restart with SAKANA_BASE_URL or SAKANA_API_KEY set.";
+pub(super) const LOGIN_NEEDS_FRESH: &str =
+    "· Sign in with ChatGPT in a fresh OMS session, then use /model to explicitly change this session's provider.";
 
 /// An in-flight tool call: recorded on `ToolCallBegin`, committed to a `Tool`
 /// block on the matching `ToolCallEnd`.
@@ -287,6 +289,16 @@ impl App {
         self.pending_login.is_some()
     }
 
+    pub(super) fn login_keeps_destination(&self) -> bool {
+        self.provider_blocked.is_none()
+            && sakanacode_core::providers::selection(&self.model)
+                .is_ok_and(|(provider, _)| provider.is_chatgpt())
+    }
+
+    pub(super) fn can_start_login(&self) -> bool {
+        !self.has_turns || self.login_keeps_destination()
+    }
+
     pub fn signed_in_settings(
         &self,
         provider: &sakanacode_core::providers::Provider,
@@ -297,11 +309,16 @@ impl App {
         let flags = self
             .pending_login
             .clone()
-            .unwrap_or_else(|| crate::prefs::ModelPrefs {
-                model: Some(self.model.clone()),
-                reasoning_effort: self.effort.clone(),
-                ..Default::default()
-            });
+            .or_else(|| {
+                sakanacode_core::providers::selection(&self.model)
+                    .is_ok_and(|(current, _)| current.id == provider.id)
+                    .then(|| crate::prefs::ModelPrefs {
+                        model: Some(self.model.clone()),
+                        reasoning_effort: self.effort.clone(),
+                        ..Default::default()
+                    })
+            })
+            .unwrap_or_default();
         let (model, effort, named, warning) =
             crate::configured_chatgpt_model(provider, flags, &models);
         let mut settings = self.client_settings();
@@ -413,6 +430,7 @@ impl App {
             model: self.model.clone(),
             model_named: self.model_named,
             resume_override: false,
+            resume_effort_override: None,
             effort: self.effort.clone(),
             web_search: self.web_search,
             pending_login: self.pending_login.clone(),
@@ -666,6 +684,7 @@ pub(crate) mod test_support {
                 model: "fugu".to_string(),
                 model_named: false,
                 resume_override: false,
+                resume_effort_override: None,
                 effort: None,
                 web_search: true,
                 pending_login: None,

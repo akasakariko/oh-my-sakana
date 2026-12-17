@@ -149,6 +149,9 @@ this session. OMS uses a saved ChatGPT login if available or opens your
 browser for approval. If you already have a draft, press Ctrl+L to sign in
 without clearing or submitting it. Press Esc to cancel. Use `/login renew`
 to request browser approval again instead of reusing a saved sign-in.
+A fresh session on an API endpoint can also sign in with `/login` or Ctrl+L.
+If an API conversation already has messages, use a fresh session to sign in,
+then explicitly select ChatGPT with `/model` in the original conversation.
 After sign-in, `/effort` lists the levels offered by the selected model.
 
 To sign in from the shell, run `oms login chatgpt` and approve plan usage.
@@ -222,7 +225,10 @@ remove other providers; use an explicit model if a gateway lacks `/models`.
 With a single legacy provider and no cached catalog, slash-containing names stay literal; use a bare slug to select an unprefixed model. With a catalog, an exact suffix wins, then an exact literal model ID.
 New sessions record their provider/account, endpoint identity and wire model.
 Opening one with `/resume` or `oms resume` restores that destination even
-after a global picker change. A hashed binding (not the API key) identifies
+after a global picker change. The conversation's saved reasoning effort
+also comes back when the model still offers it. An explicit `--effort`
+overrides it; an unavailable level falls back to the model's current default.
+A hashed binding (not the API key) identifies
 API-key accounts; use a randomly generated token if your gateway needs one.
 Even a legitimate key rotation needs explicit rebind because OMS cannot tell
 whether the new key belongs to the same account. If the destination changes,

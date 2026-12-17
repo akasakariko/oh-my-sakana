@@ -256,6 +256,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         model,
         model_named,
         resume_override: args.model.as_deref().is_some_and(|m| !m.trim().is_empty()),
+        resume_effort_override: args.effort.clone().filter(|e| !e.trim().is_empty()),
         effort,
         web_search,
         pending_login: awaiting_auth.then(|| prefs::ModelPrefs {
