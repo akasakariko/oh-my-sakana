@@ -419,9 +419,9 @@ the model on success. No state carries over between calls.
 - Only relative project paths are allowed. Hidden entries, links and parent
   traversal are excluded, even with full access. The filesystem module,
   `read_file`, session policy, tool gates and result filters still apply.
-  Filters can shorten input before the script sees it. If a filter marks a
-  file result as truncated, `grep` rejects it instead of reporting partial
-  matches as complete. An intermediate read does not authorize overwriting
+  If a filter marks a file result as truncated, `read`, `read_file` and
+  `grep` reject it rather than let the script treat partial data as complete.
+  An intermediate read does not authorize overwriting
   the file. Code mode is unavailable in `/plan`.
 - This subset does not expose shell, edits, networking, other tools, external
   modules or a Node runtime. It does not replace regular tools or subagents.

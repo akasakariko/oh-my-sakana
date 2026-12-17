@@ -89,7 +89,7 @@ async fn promise_batch_returns_only_the_aggregate() {
 }
 
 #[tokio::test]
-async fn grep_rejects_a_file_result_truncated_by_middleware() {
+async fn file_queries_reject_results_truncated_by_middleware() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::write(
@@ -104,22 +104,34 @@ async fn grep_rejects_a_file_result_truncated_by_middleware() {
     )
     .unwrap();
     let script = r#"
-        const [short, noMatch, large] = await Promise.allSettled([
+        const [short, noMatch, large, read, alias] = await Promise.allSettled([
             tools.grep({path:"short", pattern:"TODO"}),
             tools.grep({path:"short", pattern:"missing"}),
             tools.grep({path:"large", pattern:"TODO"}),
+            tools.read({path:"large"}),
+            tools.read_file({path:"large"}),
         ]);
+        const hasTodo = ({value, reason}) => reason?.message ?? value.includes("TODO");
         return [
             short.value,
             noMatch.value,
             large.status,
             large.reason?.message ?? large.value,
+            hasTodo(read),
+            hasTodo(alias),
         ];
     "#;
     let full = run(agent(root), script).await.unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&full).unwrap(),
-        json!([["TODO: short"], [], "fulfilled", ["TODO: in the middle"]])
+        json!([
+            ["TODO: short"],
+            [],
+            "fulfilled",
+            ["TODO: in the middle"],
+            true,
+            true
+        ])
     );
     let filtered = run(
         agent(root).with_middleware_activation_config(MiddlewareActivation::default()),
@@ -133,7 +145,9 @@ async fn grep_rejects_a_file_result_truncated_by_middleware() {
             ["TODO: short"],
             [],
             "rejected",
-            "cannot grep a truncated file result"
+            "cannot grep a truncated file result",
+            "cannot read a truncated file result",
+            "cannot read a truncated file result"
         ])
     );
 }
@@ -150,6 +164,69 @@ async fn read_is_text_and_partial_failure_can_be_handled() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&output).unwrap(),
         json!([value, "rejected"])
+    );
+}
+
+#[tokio::test]
+async fn grep_with_empty_pattern_counts_only_actual_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (path, contents) in [
+        ("empty", ""),
+        ("blank", "\n"),
+        ("lf", "one\n\n"),
+        ("crlf", "one\r\ntwo\r\n"),
+        ("no-newline", "one\ntwo"),
+    ] {
+        fs::write(tmp.path().join(path), contents).unwrap();
+    }
+    let output = run(
+        agent(tmp.path()),
+        r#"
+        return await Promise.all(
+            ["empty", "blank", "lf", "crlf", "no-newline"].map(
+                path => tools.grep({path, pattern: ""})
+            )
+        );
+        "#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+        json!([[], [""], ["one", ""], ["one", "two"], ["one", "two"]])
+    );
+}
+
+#[tokio::test]
+async fn read_argument_and_budget_errors_are_individual_rejections() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("plain"), "test").unwrap();
+    let output = run(
+        agent(tmp.path()),
+        r#"
+        const good = {path: "plain"};
+        const args = await Promise.allSettled(
+            [good, {path: null}, null, good].map(input => tools.read_file(input))
+        );
+        const limit = await Promise.allSettled(
+            Array.from({length: 31}, () => tools.read(good))
+        );
+        return [
+            args.map(entry => entry.status),
+            limit.filter(entry => entry.status === "fulfilled").length,
+            limit.at(-1).reason?.message,
+        ];
+        "#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+        json!([
+            ["fulfilled", "rejected", "rejected", "fulfilled"],
+            30,
+            "code call limit exceeded"
+        ])
     );
 }
 

@@ -19,7 +19,11 @@ const bridge = (() => {
             queue.push({kind, path, id, prefix});
         });
     }
-    const read = ({path}) => request("read", path).then(({value}) => value);
+    const read = async ({path}) => {
+        const {value, truncated} = await request("read", path);
+        if (truncated) throw new Error("cannot read a truncated file result");
+        return value;
+    };
     const tools = Object.freeze({
         read,
         read_file: read,
@@ -31,7 +35,10 @@ const bridge = (() => {
             if (typeof pattern !== "string") throw new TypeError("Expected a literal string");
             const {value, truncated} = await request("read", path);
             if (truncated) throw new Error("cannot grep a truncated file result");
-            return value.split(/\r?\n/).filter(line => line.includes(pattern));
+            const lines = value.split(/\r?\n/);
+            // A terminal newline ends the last line, but does not add another.
+            if (lines.at(-1) === "") lines.pop();
+            return lines.filter(line => line.includes(pattern));
         },
     });
     function clip(str, budget) {
