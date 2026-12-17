@@ -64,9 +64,10 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | --- | --- |
 | `/help` | List the commands and keyboard shortcuts |
 | `/status` | Show the session, model, reasoning effort, workspace, permissions, network, and web search state |
+| `/login` | Sign in with ChatGPT for this session or renew your ChatGPT login |
 | `/usage` | Show plan usage percentages and when limits reset |
 | `/model [name]` | Switch the model and reasoning effort |
-| `/effort [level]` | Switch the reasoning effort (`high`, `xhigh`) |
+| `/effort [level]` | Choose a reasoning effort supported by the current model |
 | `/plan [task]` | [Review a plan](../docs/USER_GUIDE.md#plan-before-coding-oms), then implement here or in a fresh session |
 | `/init` | [Create an `AGENTS.md` guide](../docs/USER_GUIDE.md#project-instructions-oms) in this workspace if absent |
 | `/goal [objective]` | [Start or inspect a session goal](../docs/USER_GUIDE.md#session-goals-oms); use `pause`, `resume` or `clear` to manage it |
@@ -131,7 +132,7 @@ oms exec "generate release notes" --json -o RELEASE_NOTES.md
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (shorthand for `exec`) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Working directory for the session |
 | `--model <NAME>` | Override the model for this run (over `SAKANA_MODEL`) |
-| `--effort <NAME>` | Override reasoning effort (`high`, `xhigh`; over `SAKANA_REASONING_EFFORT`) |
+| `--effort <NAME>` | Override `SAKANA_REASONING_EFFORT` for this run |
 | `--permission-mode <MODE>` | Sandbox mode: `read-only`, `workspace-write` (default), or `full-access` |
 | `--yolo` | Shorthand for `--permission-mode full-access` |
 | `--deny-network` | Block network access in sandboxed shell commands |
@@ -143,10 +144,17 @@ oms exec "generate release notes" --json -o RELEASE_NOTES.md
 
 ### ChatGPT subscription
 
-Run `oms login chatgpt` and approve plan usage in your browser. Then set
-`export SAKANA_PROVIDER=chatgpt` for the TUI, `exec` and `resume`. Login alone
-leaves the existing provider selected. Use `unset SAKANA_PROVIDER` to return
-to it. ChatGPT mode ignores gateway settings and uses OpenAI's public
+With no provider configured, open `oms` and type `/login` to use ChatGPT in
+this session. OMS uses a saved ChatGPT login if available or opens your
+browser for approval. If you already have a draft, press Ctrl+L to sign in
+without clearing or submitting it. Press Esc to cancel. Use `/login renew`
+to request browser approval again instead of reusing a saved sign-in.
+After sign-in, `/effort` lists the levels offered by the selected model.
+
+To sign in from the shell, run `oms login chatgpt` and approve plan usage.
+For future runs, set `export SAKANA_PROVIDER=chatgpt` for the TUI, `exec` and
+`resume`. Use `unset SAKANA_PROVIDER` to return to your previous provider.
+ChatGPT mode ignores gateway settings and uses OpenAI's public
 `/v1/models` and `/v1/responses` endpoints. Use `/model` to choose a model or
 set `SAKANA_MODEL` to an available slug.
 

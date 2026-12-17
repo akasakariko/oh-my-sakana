@@ -108,6 +108,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: status,
     },
     SlashCmd {
+        name: "login",
+        aliases: &[],
+        desc: "Sign in with ChatGPT for this session",
+        needs_idle: true,
+        run: login,
+    },
+    SlashCmd {
         name: "usage",
         aliases: &[],
         desc: "Show plan usage and when the limits reset",
@@ -214,6 +221,15 @@ impl App {
             self.note(format!("· Unknown command /{name} — try /help"));
             return;
         };
+        if self.signed_out()
+            && matches!(
+                cmd.name,
+                "usage" | "model" | "effort" | "plan" | "init" | "learn" | "compact"
+            )
+        {
+            self.note(super::LOGIN_HINT.into());
+            return;
+        }
         if cmd.needs_idle && self.is_busy() {
             self.note(BUSY.to_string());
             return;
@@ -246,6 +262,18 @@ fn help(app: &mut App, _args: &str) {
     app.modal = Some(Modal::new(Panel::Help(app.ext_cmds.clone())));
 }
 
+fn login(app: &mut App, args: &str) {
+    if !matches!(args, "" | "chatgpt" | "renew") {
+        app.note("Usage: /login [chatgpt|renew]".into());
+    } else if !app.signed_out() && !sakanacode_core::providers::active().is_chatgpt() {
+        app.note("· This session uses an API endpoint. Start OMS with SAKANA_PROVIDER=chatgpt to switch.".into());
+    } else {
+        app.request = Some(Request::Login {
+            renew: args == "renew",
+        });
+    }
+}
+
 fn status(app: &mut App, _args: &str) {
     app.modal = Some(Modal::new(Panel::Status(StatusInfo {
         model: app.model.clone(),
@@ -276,7 +304,6 @@ fn usage(app: &mut App, _args: &str) {
 /// spawn a new chat without touching the shell buffer.
 fn clear(app: &mut App, _args: &str) {
     app.reset_transcript();
-    app.context_tokens = None;
     app.request = Some(Request::Clear);
 }
 
@@ -503,8 +530,8 @@ mod tests {
         assert_eq!(
             gated,
             [
-                "model", "effort", "plan", "init", "learn", "compact", "copy", "edit", "clear",
-                "resume", "fork"
+                "login", "model", "effort", "plan", "init", "learn", "compact", "copy", "edit",
+                "clear", "resume", "fork"
             ]
         );
 

@@ -152,7 +152,6 @@ impl App {
         self.scrollback.follow();
         if fresh {
             self.reset_transcript();
-            self.context_tokens = None;
             self.note(
                 "· Starting fresh. The planning session is still available via /resume.".into(),
             );

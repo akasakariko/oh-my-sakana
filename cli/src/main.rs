@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use sakanacode_core::client::DEFAULT_MODEL;
+use sakanacode_core::client::{LlmError, DEFAULT_MODEL};
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{chatgpt, model_catalog, providers};
@@ -83,42 +83,7 @@ async fn run(args: Cli) -> Result<()> {
             .and_then(|path| load_runtime_section::<ClientConfig>(&path, "client").ok()?)
             .and_then(|config| config.web_search)
             .unwrap_or(true);
-    let mut saved = prefs::load();
-    let mut listed = model_catalog::model_ids();
-    let chatgpt = providers::active().is_chatgpt();
-    if chatgpt
-        && matches!(
-            &args.command,
-            None | Some(Command::Exec { .. } | Command::Resume { .. })
-        )
-    {
-        // Both exec and the TUI need an account-specific default before the first turn.
-        listed = model_catalog::refresh("").await?;
-        anyhow::ensure!(
-            !listed.is_empty(),
-            "no models available for this ChatGPT account"
-        );
-        saved.model = saved.model.filter(|m| listed.contains(m));
-    }
-    let (model, effort, model_named) = resolve_model(
-        [
-            args.model.clone(),
-            std::env::var("SAKANA_MODEL").ok(),
-            saved.model,
-        ],
-        [
-            args.effort.clone().filter(|e| !e.is_empty()),
-            std::env::var("SAKANA_REASONING_EFFORT").ok(),
-            saved.reasoning_effort.filter(|e| !e.trim().is_empty()),
-        ],
-        &listed,
-    );
-    let client = spawn::ClientSettings {
-        model,
-        model_named,
-        effort,
-        web_search,
-    };
+    let client = client_settings(&args, web_search).await?;
 
     // `-C/--cwd`: the workspace subcommands report on (and, later, the
     // directory the agent's tools run in). Defaults to the process cwd.
@@ -237,6 +202,123 @@ async fn run(args: Cli) -> Result<()> {
     }
 }
 
+async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSettings> {
+    let interactive =
+        args.prompt.is_none() && matches!(args.command, None | Some(Command::Resume { .. }));
+    let provider = providers::active();
+    let flags = prefs::ModelPrefs {
+        model: args.model.clone(),
+        reasoning_effort: args.effort.clone(),
+    };
+    // Keep explicit flags until /login can resolve them against the account's catalog.
+    let signed_out = || spawn::ClientSettings {
+        model: "Signed out".into(),
+        model_named: false,
+        effort: None,
+        web_search,
+        pending_login: Some(flags.clone()),
+        startup_warning: None,
+    };
+    let listed = if provider.is_chatgpt()
+        && matches!(
+            args.command,
+            None | Some(Command::Exec { .. } | Command::Resume { .. })
+        ) {
+        match providers::activate_chatgpt().await {
+            Ok(models) => models,
+            Err(error) if interactive && needs_chatgpt_login(&error) => return Ok(signed_out()),
+            Err(error) => return Err(error),
+        }
+    } else {
+        if interactive && spawn::model_api_key(&provider.resolved_base_url()).is_err() {
+            return Ok(signed_out());
+        }
+        model_catalog::model_ids()
+    };
+    let (model, effort, model_named, warning) = configured_model(flags, &listed, interactive);
+    if let Some(warning) = warning.as_ref().filter(|_| !interactive) {
+        eprintln!("oms: {warning}");
+    }
+    Ok(spawn::ClientSettings {
+        model,
+        model_named,
+        effort,
+        web_search,
+        pending_login: None,
+        startup_warning: warning.filter(|_| interactive),
+    })
+}
+
+fn needs_chatgpt_login(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<LlmError>() {
+        Some(LlmError::Http { status, .. }) => matches!(status, 401 | 403),
+        _ => chatgpt::check().is_err(),
+    }
+}
+
+/// Resolve startup and in-session sign-in against the same provider-specific preferences.
+fn configured_model(
+    flags: prefs::ModelPrefs,
+    listed: &[String],
+    interactive: bool,
+) -> (String, Option<String>, bool, Option<String>) {
+    let saved = prefs::load();
+    let mut sources = [flags.model, std::env::var("SAKANA_MODEL").ok(), saved.model];
+    let (sources, unavailable) = if providers::active().is_chatgpt() && !listed.is_empty() {
+        if interactive {
+            chatgpt_model_sources(sources, listed)
+        } else {
+            // Preserve an explicit headless choice; never silently route an
+            // unattended request to a different model.
+            sources[2] = sources[2].take().filter(|m| listed.contains(m));
+            (sources, None)
+        }
+    } else {
+        (sources, None)
+    };
+    let (model, effort, named, effort_warning) = resolve_model(
+        sources,
+        [
+            flags.reasoning_effort,
+            std::env::var("SAKANA_REASONING_EFFORT").ok(),
+            saved.reasoning_effort,
+        ],
+        listed,
+    );
+    let warning = if let Some(unavailable) = unavailable {
+        let mut warning = format!(
+            "{unavailable} is not available for this ChatGPT account. Using {model}; run /model to choose another"
+        );
+        if let Some(effort_warning) = effort_warning {
+            warning.push_str(&format!(". {effort_warning}"));
+        }
+        Some(warning)
+    } else {
+        effort_warning
+    };
+    (model, effort, named, warning)
+}
+
+/// Honor the precedence of available choices without sending an unavailable
+/// slug to an account-bound provider. Stale saved picks fall back silently.
+fn chatgpt_model_sources(
+    mut sources: [Option<String>; 3],
+    listed: &[String],
+) -> ([Option<String>; 3], Option<String>) {
+    let unavailable = sources[..2]
+        .iter()
+        .flatten()
+        .find(|model| !model.trim().is_empty())
+        .filter(|model| !listed.contains(model))
+        .cloned();
+    for source in &mut sources {
+        if source.as_ref().is_some_and(|model| !listed.contains(model)) {
+            *source = None;
+        }
+    }
+    (sources, unavailable)
+}
+
 /// The shared session index, opened only for a run that lists or records
 /// sessions. A store that will not open must not stop the run, but a name or
 /// listing kept only in memory should not pass for saved, so the fallback is
@@ -321,12 +403,12 @@ pub(crate) fn unnamed_model(saved: Option<&str>, listed: &[String]) -> String {
 /// named the model. Each comes from the first of the flag, the environment
 /// and the saved `/model` pick to name one. No model falls back to
 /// [`unnamed_model`] over `listed`, the cached model list; no effort to the
-/// model's first offered level.
+/// model's default level.
 fn resolve_model(
     model: [Option<String>; 3],
     effort: [Option<String>; 3],
     listed: &[String],
-) -> (String, Option<String>, bool) {
+) -> (String, Option<String>, bool, Option<String>) {
     let [flag, env, saved] = model.map(|m| m.filter(|m| !m.trim().is_empty()));
     let named = flag.or(env);
     let model_named = named.is_some();
@@ -335,25 +417,65 @@ fn resolve_model(
         .or(saved)
         .unwrap_or_else(|| unnamed_model(None, listed));
     let offered = model_catalog::reasoning_efforts(&model);
+    let default = model_catalog::default_reasoning_effort(&model);
     let effort = effort.into_iter().flatten().find(|e| !e.trim().is_empty());
     // An effort the model doesn't accept would fail every request, as a saved
-    // pick can after switching providers; drop it for the model's first level.
+    // pick can after switching providers; drop it for the model's default.
+    let mut warning = None;
     let effort = effort.filter(|effort| {
         let accepted = offered.contains(effort);
         if !accepted {
-            let fallback = offered.first().map_or("none", String::as_str);
-            eprintln!("oms: {model} doesn't take reasoning effort {effort}; using {fallback}");
+            let fallback = default.as_deref().unwrap_or("none");
+            warning = Some(format!(
+                "{model} doesn't take reasoning effort {effort}, using {fallback}"
+            ));
         }
         accepted
     });
     // Always explicit: `None` only for a model that offers no efforts.
-    let effort = effort.or_else(|| offered.first().cloned());
-    (model, effort, model_named)
+    let effort = effort.or(default);
+    (model, effort, model_named, warning)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_model, unnamed_model, DEFAULT_MODEL};
+    use super::{chatgpt_model_sources, resolve_model, unnamed_model, DEFAULT_MODEL};
+
+    #[test]
+    fn chatgpt_falls_back_from_unlisted_configured_models() {
+        let available = vec!["first".to_owned(), "alternate".to_owned()];
+        let select = |sources| {
+            let (sources, unavailable) = chatgpt_model_sources(sources, &available);
+            let (model, _, named, _) = resolve_model(sources, [None, None, None], &available);
+            (model, named, unavailable)
+        };
+        assert_eq!(
+            select([some("retired"), some("alternate"), None]),
+            ("alternate".into(), true, some("retired"))
+        );
+        assert_eq!(
+            select([None, some("retired"), some("alternate")]),
+            ("alternate".into(), false, some("retired"))
+        );
+        assert_eq!(
+            select([None, None, some("retired")]),
+            ("first".into(), false, None)
+        );
+        assert_eq!(
+            select([some("alternate"), some("retired"), None]),
+            ("alternate".into(), true, None)
+        );
+    }
+
+    #[test]
+    fn rejected_chatgpt_sessions_can_sign_in_again_but_outages_do_not_prompt() {
+        let rejected = |status| {
+            let error = super::LlmError::from_http_status(status, String::new(), None);
+            super::needs_chatgpt_login(&error.into())
+        };
+        assert!(rejected(401));
+        assert!(!rejected(503));
+    }
 
     fn some(s: &str) -> Option<String> {
         Some(s.to_string())

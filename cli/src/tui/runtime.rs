@@ -216,6 +216,30 @@ impl Runtime {
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
             Request::Edit(seed) => self.edit(&seed)?,
+            Request::Login { renew } => {
+                // Leave the composer completely outside the login flow. In
+                // particular, signing in must not submit anything it holds.
+                let result = super::login::run(&mut self.guard, &mut self.term_rx, renew).await;
+                self.screen.reset();
+                match result {
+                    Ok(models) => {
+                        self.models_rx = None;
+                        let warning = self.app.signed_in(models);
+                        self.convo.rebind_agent(self.agent_state()?).await?;
+                        self.app.rebind(self.convo.submitter());
+                        self.app.note("· Signed in to ChatGPT".into());
+                        if let Some(message) = warning {
+                            self.app.note(format!("· {message}"));
+                        }
+                    }
+                    Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
+                }
+                // An Enter from the login screen must not submit the draft.
+                // Let the reader finish its current key burst before draining.
+                self.input.pause();
+                while self.term_rx.try_recv().is_ok() {}
+                self.input.resume();
+            }
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
@@ -227,15 +251,18 @@ impl Runtime {
     }
 
     async fn finish_planning(&mut self, fresh: bool) -> Result<()> {
-        let agent = spawn::agent_state(
+        self.convo.finish_planning(self.agent_state()?, fresh).await
+    }
+
+    fn agent_state(&self) -> Result<sakanacode_core::agent::AgentState> {
+        Ok(spawn::agent_state(
             self.client()?,
             &self.cwd,
             self.app.mode(),
             self.allow_network,
             self.engine.builder.clone(),
             Arc::clone(&self.store),
-        );
-        self.convo.finish_planning(agent, fresh).await
+        ))
     }
 
     /// The app already reset the transcript. The next frame replaces the
@@ -373,10 +400,12 @@ impl Runtime {
             Ok(convo) => self.convo = convo,
             // Another process took the session in between: carry on in a new one.
             Err(in_use) => {
-                self.app
-                    .note(format!("· {in_use}; continuing in a new session"));
                 self.convo = self.spawn(client);
                 self.app.set_session_id(self.convo.session_id().to_string());
+                self.app.reset_transcript();
+                self.app.note(format!(
+                    "· {in_use}. Continuing in a new session without the previous context"
+                ));
             }
         }
         self.app.rebind(self.convo.submitter());
@@ -455,12 +484,11 @@ pub(super) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
     allow_network: bool,
-    settings: ClientSettings,
+    mut settings: ClientSettings,
     engine: Option<String>,
     resume: super::Resume,
     store: Arc<SessionStore>,
 ) -> Result<()> {
-    // Report missing provider configuration before querying the terminal.
     let client = super::client(&settings)?;
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
@@ -549,6 +577,7 @@ pub(super) async fn run(
     let guard = TerminalGuard::new()?;
     let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
 
+    let startup_warning = settings.startup_warning.take();
     let mut app = App::new(
         convo.submitter(),
         cwd.clone(),
@@ -563,6 +592,9 @@ pub(super) async fn run(
     if matches!(resume, super::Resume::Session(_)) {
         app.show_resumed_session(session_id);
     }
+    if let Some(warning) = startup_warning {
+        app.note(format!("· {warning}"));
+    }
     // Once, under the banner, and for workspace-write whatever the mode:
     // Shift+Tab reaches it from any other, and the notice is not said again.
     let policy = spawn::policy_for(PermissionMode::WorkspaceWrite, &cwd, allow_network);
@@ -576,6 +608,13 @@ pub(super) async fn run(
         app.note(note.clone());
     }
 
+    let models_rx = if app.signed_out() {
+        app.note(super::app::LOGIN_HINT.into());
+        None
+    } else {
+        Some(super::spawn_model_discovery())
+    };
+
     let mut rt = Runtime {
         app,
         convo,
@@ -583,7 +622,7 @@ pub(super) async fn run(
         guard,
         input,
         term_rx,
-        models_rx: Some(super::spawn_model_discovery()),
+        models_rx,
         quota_rx: None,
         tick: tokio::time::interval(Duration::from_millis(90)),
         resize_hold: None,

@@ -43,8 +43,7 @@ pub struct Cli {
     pub model: Option<String>,
 
     /// Override the reasoning effort for this run (over
-    /// SAKANA_REASONING_EFFORT): high or xhigh. Omit for the model's
-    /// first level (high).
+    /// SAKANA_REASONING_EFFORT). Use /effort to see the model's levels.
     #[arg(long, value_name = "NAME", global = true)]
     pub effort: Option<String>,
 

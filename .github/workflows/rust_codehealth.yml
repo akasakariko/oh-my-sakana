@@ -255,3 +255,5 @@ jobs:
     - name: Smoke test
       shell: pwsh
       run: ./cli/target/debug/oms.exe --version
+    - name: Test session writer ownership and replay
+      run: cargo test --locked --manifest-path cli/Cargo.toml --test session_owner

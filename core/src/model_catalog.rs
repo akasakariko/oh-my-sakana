@@ -105,9 +105,18 @@ pub fn model_ids() -> Vec<String> {
         .collect()
 }
 
-/// The efforts `model_id` accepts, from `providers.json`.
+/// The efforts the active provider offers for this model.
 pub fn reasoning_efforts(model_id: &str) -> Vec<String> {
-    providers::active().efforts_for(model_id).to_vec()
+    providers::active().efforts_for(model_id).into_owned()
+}
+
+/// The provider's default when offered, otherwise the first supported level.
+pub fn default_reasoning_effort(model_id: &str) -> Option<String> {
+    let provider = providers::active();
+    if provider.is_chatgpt() {
+        return crate::chatgpt::default_effort(model_id);
+    }
+    provider.efforts_for(model_id).first().cloned()
 }
 
 /// Whether a picker should list `model_id`: anything its provider doesn't mark
