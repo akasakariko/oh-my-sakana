@@ -31,7 +31,7 @@ use crate::constants::envkey::AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIM
 use crate::constants::envkey::AUTO_CONTINUATION_LIMIT as AUTO_CONTINUATION_LIMIT_ENV;
 use crate::constants::session_store::LIVE_TOOL_IMAGE_BUDGET;
 use crate::constants::tool::FAILURE_EXIT_CODE;
-use crate::error::{Coded, CodedError};
+use crate::error::{Coded, CodedError, ToolCancelled};
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::middleware::{
     MiddlewareHost, MiddlewareTurnContext, SessionContinuation, SessionTitleProposal,
@@ -1549,9 +1549,11 @@ fn failed_tool_dispatch(
     Vec<String>,
     bool,
 ) {
+    // A concurrent interrupt does not change what caused an independent error.
+    let exit_code = (!error.is::<ToolCancelled>()).then_some(FAILURE_EXIT_CODE);
     (
         format!("error: {error:#}"),
-        Some(FAILURE_EXIT_CODE),
+        exit_code,
         Vec::new(),
         Vec::new(),
         false,
@@ -2278,7 +2280,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_tool_dispatch_errors_report_a_failure_exit_code() {
+    async fn call_tool_dispatch_errors_still_fail_when_cancellation_was_requested() {
         let cwd = tempfile::tempdir().unwrap();
         let (agent_state, mut event_rx) =
             AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
@@ -2292,10 +2294,9 @@ mod tests {
             },
         };
 
-        let (output, exit_code) = session
-            .call_tool("turn-1", call, &CancellationToken::new())
-            .await
-            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (output, exit_code) = session.call_tool("turn-1", call, &cancel).await.unwrap();
 
         assert!(output.starts_with("error: unknown tool: unknown_tool"));
         assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
@@ -2313,6 +2314,55 @@ mod tests {
                 }
             ] if call_id == end_call_id
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn call_tool_running_shell_cancel_keeps_no_exit_code() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (agent_state, mut event_rx) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
+        let session = Session::new("s".to_owned(), agent_state);
+        let call = ToolCall {
+            id: "call_1".to_owned(),
+            kind: "function".to_owned(),
+            function: FunctionCall {
+                name: "bash".to_owned(),
+                arguments: r#"{"command":"printf ready > started; exec sleep 60"}"#.to_owned(),
+            },
+        };
+        let cancel = CancellationToken::new();
+        let started = cwd.path().join("started");
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(session.call_tool("turn-1", call, &cancel), async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                cancel.cancel();
+            })
+        })
+        .await
+        .expect("the running shell should stop when cancelled");
+        let (output, exit_code) = result.unwrap();
+
+        assert_eq!(output, "error: cancelled");
+        assert_eq!(exit_code, None);
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .map(|event| event.msg)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                EventMsg::ToolCallBegin { call_id, .. },
+                EventMsg::ToolCallEnd {
+                    call_id: end_call_id,
+                    exit_code: None,
+                    ..
+                }
+            ] if call_id == end_call_id
+        ));
+        assert_eq!(session.messages().last().unwrap().exit_code, None);
     }
 
     /// The host's note about an attachment it dropped is its own edit of the

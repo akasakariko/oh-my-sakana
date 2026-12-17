@@ -10,6 +10,7 @@ use super::process_output::read_capped;
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
 use crate::constants::tool::CAPTURE_MAX_BYTES;
+use crate::error::ToolCancelled;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
@@ -95,7 +96,7 @@ define_tool!(
             ))
         };
         let (stdout, stderr, status) = tokio::select! {
-            _ = cancel.cancelled() => anyhow::bail!("cancelled"),
+            _ = cancel.cancelled() => anyhow::bail!(ToolCancelled("cancelled")),
             res = tokio::time::timeout(timeout, run) => match res {
                 Ok(r) => r?,
                 // kill_on_drop reaps the child as the run future drops.

@@ -19,6 +19,7 @@ use crate::agent::{EventSender, MailType};
 use crate::client::message::Message;
 use crate::client::protocol::ToolSpec;
 use crate::constants::agent::{DEFAULT_SUB_TASK_POLL_INTERVAL, DEFAULT_SUB_TASK_WAIT_TIMEOUT};
+use crate::error::ToolCancelled;
 use crate::tools::registry::ModuleSpec;
 use crate::tools::tooldefs::{ToolArgs, ToolImpl, ToolOutput};
 use crate::tools::ToolCapability;
@@ -230,7 +231,7 @@ async fn wait_sub_tasks(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
         }
 
         tokio::select! {
-            () = cancel.cancelled() => anyhow::bail!("waiting for sub-tasks cancelled"),
+            () = cancel.cancelled() => anyhow::bail!(ToolCancelled("waiting for sub-tasks cancelled")),
             () = &mut wait_timeout => {
                 for subtask_id in &requested {
                     terminal.entry(subtask_id.clone()).or_insert("pending");
@@ -296,7 +297,7 @@ async fn run_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
 
     let session = agent::run_sub_agent(&sub_agent_state, &args.instruction, &cancel).await?;
     if cancel.is_cancelled() {
-        anyhow::bail!("sub-agent cancelled");
+        anyhow::bail!(ToolCancelled("sub-agent cancelled"));
     }
 
     let message = session

@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
+use crate::error::ToolCancelled;
 use crate::tools::registry::ModuleSpec;
 use crate::tools::tooldefs::{ToolArgs, ToolImpl, ToolOutput};
 use crate::tools::ToolCapability;
@@ -87,13 +88,13 @@ async fn code(mut args: ToolArgs) -> Result<ToolOutput> {
     args.cancel = token.clone();
     let _guard = token.clone().drop_guard();
     let permit = tokio::select! {
-        () = token.cancelled() => bail!("code cancelled"),
+        () = token.cancelled() => bail!(ToolCancelled("code cancelled")),
         slot = SLOTS.acquire() => slot?,
     };
     // Compile the bundled, immutable module only once. Do not charge that
     // first-use cost to the guest's per-invocation deadline.
     let module = tokio::select! {
-        () = token.cancelled() => bail!("code cancelled"),
+        () = token.cancelled() => bail!(ToolCancelled("code cancelled")),
         module = tokio::task::spawn_blocking(vm::compile) => module??,
     };
     let work = tokio::task::spawn_blocking(move || {
@@ -116,7 +117,7 @@ async fn code(mut args: ToolArgs) -> Result<ToolOutput> {
                         ensure!(count + calls.len() <= 32, "code call limit exceeded");
                         let replies = runtime.block_on(async {
                             tokio::select! {
-                                () = args.cancel.cancelled() => bail!("code cancelled"),
+                                () = args.cancel.cancelled() => bail!(ToolCancelled("code cancelled")),
                                 replies = stream::iter(calls.into_iter().enumerate())
                                     .map(|(i, call)| reads::invoke(&args, count + i, call))
                                     .buffered(4)
@@ -135,7 +136,7 @@ async fn code(mut args: ToolArgs) -> Result<ToolOutput> {
         })
     });
     tokio::select! {
-        () = token.cancelled() => bail!("code cancelled"),
+        () = token.cancelled() => bail!(ToolCancelled("code cancelled")),
         result = tokio::time::timeout(TIMEOUT, work) => result.context("code timed out")?,
     }?
 }
