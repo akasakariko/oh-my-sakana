@@ -139,8 +139,7 @@ fn latest_version(bytes: &[u8]) -> Result<Version> {
         prerelease: bool,
     }
 
-    // GitHub's latest endpoint excludes drafts and prereleases. Honor its
-    // designation: earlier stable OMS tags included a suffix like -oms.2.
+    // GitHub's latest endpoint excludes drafts and marked prereleases.
     let release: Release =
         serde_json::from_slice(bytes).context("invalid GitHub release metadata")?;
     ensure!(
@@ -151,7 +150,18 @@ fn latest_version(bytes: &[u8]) -> Result<Version> {
         .tag_name
         .strip_prefix('v')
         .context("expected a v-prefixed release tag")?;
-    Version::parse(version).context("invalid OMS release tag")
+    let version = Version::parse(version).context("invalid OMS release tag")?;
+    // Defend against an incorrectly published preview without excluding
+    // the historical stable OMS distribution suffix.
+    let pre = version.pre.as_str();
+    ensure!(
+        pre.is_empty()
+            || pre.strip_prefix("oms.").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            }),
+        "release tag is not a stable OMS version: {version}"
+    );
+    Ok(version)
 }
 
 fn asset(os: &str, arch: &str) -> Result<String> {
@@ -308,8 +318,16 @@ mod tests {
                 &tag[1..]
             );
         }
-        for tag in ["vnightly", "2.0.0", "v1.2.3/other"] {
-            assert!(latest_version(&metadata(tag)).is_err());
+        for tag in [
+            "vnightly",
+            "2.0.0",
+            "v1.2.3/other",
+            "v2.0.0-rc.1",
+            "v2.0.0-beta.1",
+            "v2.0.0-oms.preview",
+            "v2.0.0-oms.2.1",
+        ] {
+            assert!(latest_version(&metadata(tag)).is_err(), "{tag}");
         }
         for flag in ["draft", "prerelease"] {
             let mut release: serde_json::Value =

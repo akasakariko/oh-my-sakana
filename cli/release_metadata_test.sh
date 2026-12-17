@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+script="$(cd "$(dirname "$0")" && pwd)/release_metadata.sh"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+git init -q
+git -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m first
+first="$(git rev-parse HEAD)"
+git tag v1.0.0
+git -c user.name=Test -c user.email=test@example.invalid tag -a -m release v1.0.1-oms.2
+
+# Both lightweight and annotated stable tags at the selected commit pass.
+for tag in v1.0.0 v1.0.1-oms.2; do
+  result="$(sh "$script" "$tag" .)"
+  printf '%s\n' "$result" | grep -Fx 'exists=true'
+  printf '%s\n' "$result" | grep -Fx "sha=$first"
+  printf '%s\n' "$result" | grep -Fx 'prerelease=false'
+done
+
+# A new prerelease can be built, but must be published as a prerelease.
+result="$(sh "$script" v1.1.0-rc.1 .)"
+printf '%s\n' "$result" | grep -Fx 'exists=false'
+printf '%s\n' "$result" | grep -Fx 'prerelease=true'
+
+# Both tag kinds are still at the previous commit and must now be rejected.
+git -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m second
+for tag in v1.0.0 v1.0.1-oms.2; do
+  if sh "$script" "$tag" . > result 2>&1; then
+    echo "accepted a tag for the wrong commit: $tag" >&2
+    exit 1
+  fi
+  grep -F "Release tag $tag points to $first" result
+done
+
+if sh "$script" v1.0.0 "$work/missing" > result 2>&1; then
+  echo "treated an unreachable remote as an absent tag" >&2
+  exit 1
+fi
+grep -F 'Could not verify release tag' result

@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v0.2.1-oms.1)"
+        description: "Release version tag (e.g. v0.2.3)"
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -33,24 +33,22 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Check release tag
+        id: release
+        env:
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: sh cli/release_metadata.sh "$VERSION" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - name: Build
         env:
-          OMS_RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+          OMS_RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: cargo build --release --locked --manifest-path cli/Cargo.toml --target ${{ matrix.target }}
       - name: Package
-        run: |
-          mkdir -p dist
-          cp "cli/target/${{ matrix.target }}/release/oms" dist/oms
-          COPYFILE_DISABLE=1 tar --format=ustar -czf "dist/${{ matrix.asset }}.tar.gz" -C dist oms
-          cd dist
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${{ matrix.asset }}.tar.gz" > "${{ matrix.asset }}.tar.gz.sha256"
-          else
-            shasum -a 256 "${{ matrix.asset }}.tar.gz" > "${{ matrix.asset }}.tar.gz.sha256"
-          fi
+        run: sh cli/package_release.sh "cli/target/${{ matrix.target }}/release/oms" "${{ matrix.asset }}" dist
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -61,18 +59,47 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Publish release
+      - name: Verify or create the exact release tag
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version || github.ref_name }}
         run: |
-          gh release create "$VERSION" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
+          info="$(sh cli/release_metadata.sh "$VERSION")"
+          if printf '%s\n' "$info" | grep -Fxq 'exists=false'; then
+            if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+              echo "The triggering release tag no longer exists" >&2
+              exit 1
+            fi
+            # Create the missing tag at this exact commit. If it appeared
+            # concurrently, the API rejects creation rather than retagging it.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$VERSION" -f sha="$(git rev-parse HEAD)"
+          fi
+          info="$(sh cli/release_metadata.sh "$VERSION")"
+          printf '%s\n' "$info" | grep -Fxq 'exists=true'
+          printf '%s\n' "$info" >> "$GITHUB_OUTPUT"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.release.outputs.tag }}
+          PRERELEASE: ${{ steps.release.outputs.prerelease }}
+        run: |
+          info="$(sh cli/release_metadata.sh "$VERSION")"
+          printf '%s\n' "$info" | grep -Fxq 'exists=true'
+          set --
+          if [ "$PRERELEASE" = true ]; then set -- --prerelease; fi
+          gh release create "$VERSION" dist/*.tar.gz dist/*.tar.gz.sha256 "$@" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Oh My Sakana $VERSION" \
-            --notes "Install: \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh\`" \
-            --target "$GITHUB_SHA"
+            --notes "Install: \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh\`"
