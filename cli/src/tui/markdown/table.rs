@@ -10,6 +10,7 @@ use super::block::{dim, opens_block};
 use super::inline::{parse_inline, InlineSpan};
 use super::line_width;
 use super::wrap::{cw, wrap_inline, Indent};
+use crate::tui::row::Row;
 use crate::tui::theme::glyph;
 
 /// Narrowest a column may get before the grid gives way to labelled rows.
@@ -37,7 +38,7 @@ pub(super) fn starts(lines: &[&str]) -> bool {
 
 /// Render the table [`starts`] found at the front of `lines`; returns its
 /// lines and how many source lines it consumed.
-pub(super) fn render(lines: &[&str], width: usize) -> (Vec<Line<'static>>, usize) {
+pub(super) fn render(lines: &[&str], width: usize) -> (Vec<Row>, usize) {
     let header: Vec<Vec<InlineSpan>> = cells(lines[0])
         .iter()
         .map(|cell| {
@@ -74,6 +75,9 @@ pub(super) fn render(lines: &[&str], width: usize) -> (Vec<Line<'static>>, usize
         labelled(&header, &body, width)
     } else {
         grid(&header, &body, &aligns, &fit(&natural, room))
+            .into_iter()
+            .map(Row::from)
+            .collect()
     };
     (out, used)
 }
@@ -168,7 +172,12 @@ fn grid(
     let wrap_row = |row: &[Vec<InlineSpan>]| -> Vec<Vec<Line<'static>>> {
         row.iter()
             .zip(widths)
-            .map(|(cell, &w)| wrap_inline(cell, w, &Indent::default(), &Indent::default()))
+            .map(|(cell, &w)| {
+                wrap_inline(cell, w, &Indent::default(), &Indent::default())
+                    .into_iter()
+                    .map(|row| row.line)
+                    .collect()
+            })
             .collect()
     };
     let body: Vec<_> = body.iter().map(|row| wrap_row(row)).collect();
@@ -228,11 +237,7 @@ fn grid_rows(row: &[Vec<Line<'static>>], aligns: &[Align], widths: &[usize]) -> 
 
 /// Each body row as `Header: value` lines, rows parted by a blank line; a
 /// table with no body rows lists its column names.
-fn labelled(
-    header: &[Vec<InlineSpan>],
-    body: &[Vec<Vec<InlineSpan>>],
-    width: usize,
-) -> Vec<Line<'static>> {
+fn labelled(header: &[Vec<InlineSpan>], body: &[Vec<Vec<InlineSpan>>], width: usize) -> Vec<Row> {
     let cont = Indent {
         spans: vec![Span::raw("  ")],
         width: 2,
@@ -246,7 +251,7 @@ fn labelled(
     let mut out = Vec::new();
     for (i, row) in body.iter().enumerate() {
         if i > 0 {
-            out.push(Line::raw(""));
+            out.push(Line::raw("").into());
         }
         for (label, cell) in header.iter().zip(row) {
             let mut spans = label.clone();

@@ -36,9 +36,22 @@ stay at the bottom. Scroll up to read earlier messages without being pulled
 back as new text arrives. Press `Ctrl+End` to follow the latest output again.
 Quitting restores the shell without clearing its scrollback.
 
-The CLI captures the mouse wheel. To select text, use your terminal’s selection
-modifier while dragging, or run `/copy` to copy the last reply. Non-interactive
-commands such as `sakana -p` do not enter fullscreen.
+Drag over part of the transcript and release to copy it. A click alone does
+nothing. Visual line wraps and decorative gutters aren't copied. Use `/copy`
+for the entire last reply. Local clipboard tools confirm writes; over SSH (or
+without a local tool), OMS sends OSC 52, which your terminal must allow.
+
+Set the behavior in `$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`):
+
+```toml
+[runtime.tui]
+copy_on_select = "auto"  # auto | always | never
+```
+
+`auto` enables drag-to-copy except on `TERM=dumb`; `always` forces it there
+too. Use `never` to disable it. Mouse-wheel scrolling and your terminal's
+native selection modifier (often Shift while dragging) remain available.
+Non-interactive commands such as `oms -p` do not enter fullscreen.
 
 ### Slash commands
 

@@ -1,8 +1,10 @@
 //! Display-column-aware wrapping: styled inline spans and plain text.
 
+use crate::tui::row::{Join, Row};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::inline::{span_style, InlineSpan};
 
@@ -14,21 +16,14 @@ pub(super) fn cw(s: &str) -> usize {
 /// `max`, returning `(head, tail)`. Never splits a multibyte glyph. If the first
 /// glyph alone is wider than `max`, it is still taken to guarantee progress.
 fn split_at_cols(s: &str, max: usize) -> (String, String) {
-    let mut head = String::new();
-    let mut w = 0usize;
-    let mut chars = s.chars();
-    for ch in chars.by_ref() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if w + cw > max && !head.is_empty() {
-            let mut tail = String::with_capacity(s.len());
-            tail.push(ch);
-            tail.extend(chars);
-            return (head, tail);
+    let mut used = 0;
+    for (idx, cluster) in s.grapheme_indices(true) {
+        used += cw(cluster);
+        if used > max && idx != 0 {
+            return (s[..idx].to_owned(), s[idx..].to_owned());
         }
-        head.push(ch);
-        w += cw;
     }
-    (head, String::new())
+    (s.to_owned(), String::new())
 }
 
 /// A leading indent fragment carried onto wrapped lines (already styled).
@@ -46,7 +41,7 @@ pub(super) fn wrap_inline(
     width: usize,
     first: &Indent,
     cont: &Indent,
-) -> Vec<Line<'static>> {
+) -> Vec<Row> {
     // Tokenize into words carrying their span; collapse whitespace runs to one.
     struct Tok<'a> {
         text: String,
@@ -101,7 +96,8 @@ pub(super) fn wrap_inline(
         }
     }
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut lines = Vec::new();
+    let mut before = Join::Newline;
     let mut cur: Vec<Span<'static>> = Vec::new();
     let mut cur_w = 0usize;
     let mut started = false;
@@ -117,7 +113,11 @@ pub(super) fn wrap_inline(
             let indent = if started { &cont.spans } else { &first.spans };
             let mut row: Vec<Span<'static>> = indent.clone();
             row.append(&mut cur);
-            lines.push(Line::from(row));
+            lines.push(Row::new(
+                Line::from(row),
+                before,
+                if started { cont.width } else { 0 },
+            ));
             cur_w = 0;
             started = true;
         }};
@@ -126,6 +126,7 @@ pub(super) fn wrap_inline(
     for tok in &tokens {
         if tok.text == "\n" {
             push_line!();
+            before = Join::Newline;
             pending_space = None;
             continue;
         }
@@ -166,9 +167,15 @@ pub(super) fn wrap_inline(
                 owned = rest;
                 word = &owned;
                 push_line!();
+                before = Join::Tight;
                 pending_space = None;
             } else {
                 push_line!();
+                before = if pending_space.is_some() {
+                    Join::Space
+                } else {
+                    Join::Tight
+                };
                 pending_space = None;
             }
         }
@@ -177,7 +184,7 @@ pub(super) fn wrap_inline(
         push_line!();
     }
     if lines.is_empty() {
-        lines.push(Line::from(first.spans.clone()));
+        lines.push(Line::from(first.spans.clone()).into());
     }
     lines
 }
@@ -191,13 +198,13 @@ pub(in crate::tui) fn wrap_plain(s: &str, max: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let mut cur = String::new();
     let mut cw = 0usize;
-    for ch in s.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for cluster in s.graphemes(true) {
+        let w = cluster.width();
         if cw + w > max && !cur.is_empty() {
             rows.push(std::mem::take(&mut cur));
             cw = 0;
         }
-        cur.push(ch);
+        cur.push_str(cluster);
         cw += w;
     }
     rows.push(cur);
@@ -207,8 +214,16 @@ pub(in crate::tui) fn wrap_plain(s: &str, max: usize) -> Vec<String> {
 /// [`wrap_plain`] that breaks at spaces, so words and URLs stay whole; only
 /// a word wider than a row is hard-broken. Drops just the space at a break.
 pub(in crate::tui) fn wrap_words(s: &str, max: usize) -> Vec<String> {
+    word_rows(s, max)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
+}
+
+pub(in crate::tui) fn word_rows(s: &str, max: usize) -> Vec<(Join, String)> {
     let max = max.max(1);
     let mut rows = Vec::new();
+    let mut join = Join::Newline;
     let mut row = String::new();
     let mut row_w = 0;
     for (i, word) in s.split(' ').enumerate() {
@@ -223,13 +238,17 @@ pub(in crate::tui) fn wrap_words(s: &str, max: usize) -> Vec<String> {
             continue;
         }
         if !row.is_empty() {
-            rows.push(std::mem::take(&mut row));
+            rows.push((join, std::mem::take(&mut row)));
+            join = Join::Space;
         }
         let mut pieces = wrap_plain(word, max);
         row = pieces.pop().unwrap_or_default();
         row_w = cw(&row);
-        rows.extend(pieces);
+        for piece in pieces {
+            rows.push((join, piece));
+            join = Join::Tight;
+        }
     }
-    rows.push(row);
+    rows.push((join, row));
     rows
 }

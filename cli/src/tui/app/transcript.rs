@@ -12,6 +12,7 @@ use super::super::toolcard::{self, CardStatus, CardView, Detail};
 use super::super::{banner, edits, fish, markdown, theme, ui, working};
 use super::op::Operation;
 use super::App;
+use crate::tui::row::{Join, Row};
 
 /// A committed scrollback entry, stored by SOURCE (not painted text) so it can
 /// be re-rendered at any width. Variants grow as event kinds land.
@@ -84,15 +85,15 @@ fn render_block(
     width: u16,
     recent: &[(String, String)],
     cwd: &Path,
-) -> Vec<Line<'static>> {
-    let mut out = vec![Line::raw("")];
+) -> Vec<Row> {
+    let mut out = vec![Row::from(Line::raw(""))];
     match block {
         Block::Banner => {
-            out.extend(banner::render(
-                width as usize,
-                Some(crate::update::VERSION),
-                recent,
-            ));
+            out.extend(
+                banner::render(width as usize, Some(crate::update::VERSION), recent)
+                    .into_iter()
+                    .map(Row::from),
+            );
         }
         Block::User(text) => {
             // Every user line carries the brand gutter bar, so the user's
@@ -101,19 +102,26 @@ fn render_block(
             // content lost forever.
             let wrap_w = (width as usize).saturating_sub(2).max(1);
             for l in text.split('\n') {
-                for row in markdown::wrap_plain(&ui::printable(l), wrap_w) {
-                    out.push(Line::from(vec![
-                        Span::styled(
-                            format!("{} ", theme::glyph::GUTTER),
-                            Style::default().fg(theme::brand_soft()),
-                        ),
-                        Span::styled(
-                            row,
-                            Style::default()
-                                .fg(theme::ink())
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
+                for (i, row) in markdown::wrap_plain(&ui::printable(l), wrap_w)
+                    .into_iter()
+                    .enumerate()
+                {
+                    out.push(Row::new(
+                        Line::from(vec![
+                            Span::styled(
+                                format!("{} ", theme::glyph::GUTTER),
+                                Style::default().fg(theme::brand_soft()),
+                            ),
+                            Span::styled(
+                                row,
+                                Style::default()
+                                    .fg(theme::ink())
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ]),
+                        Join::wrapped(i),
+                        2,
+                    ));
                 }
             }
         }
@@ -121,16 +129,14 @@ fn render_block(
             // Markdown wraps to the width left of the 2-col gutter; the
             // reply marker takes the gutter of the first row.
             let w = (width as usize).saturating_sub(2).max(1);
-            let lines = markdown::render_markdown(text, w);
+            let lines = markdown::render_rows(text, w);
             if lines.is_empty() {
                 // A comment-only block (a reply's trailing pragma) paints no
                 // row, not even the separator.
                 return Vec::new();
             }
             for (i, line) in lines.into_iter().enumerate() {
-                let mut spans = vec![reply_gutter(opens_reply && i == 0)];
-                spans.extend(line.spans);
-                out.push(Line::from(spans));
+                out.push(line.gutter(reply_gutter(opens_reply && i == 0)));
             }
         }
         Block::Tool {
@@ -148,16 +154,21 @@ fn render_block(
             } else {
                 CardStatus::Ok
             };
-            out.extend(tool_card(
-                tool,
-                args,
-                Some(output),
-                status,
-                *duration,
-                width as usize,
-                Detail::Row,
-                cwd,
-            ));
+            out.extend(
+                tool_card(
+                    tool,
+                    args,
+                    Some(output),
+                    status,
+                    *duration,
+                    width as usize,
+                    Detail::Row,
+                    cwd,
+                )
+                .into_iter()
+                .enumerate()
+                .map(tool_transcript_row),
+            );
         }
         Block::WebSearch {
             action,
@@ -169,23 +180,34 @@ fn render_block(
             } else {
                 CardStatus::Ok
             };
-            out.extend(search_row(action.as_ref(), status, *duration, width));
+            out.extend(
+                search_row(action.as_ref(), status, *duration, width)
+                    .into_iter()
+                    .map(Row::from),
+            );
         }
         // Notices wrap too — error messages can be long, and clipped
         // columns in scrollback are unrecoverable.
         Block::Notice(notice) => out.extend(notice.render(width as usize)),
         Block::Raw(text) | Block::Stopped(text) => {
             for l in text.split('\n') {
-                for row in markdown::wrap_words(l, (width as usize).max(1)) {
-                    out.push(Line::from(Span::styled(
-                        row,
-                        Style::default().fg(theme::dim()),
-                    )));
+                for (join, row) in markdown::word_rows(l, (width as usize).max(1)) {
+                    out.push(Row::new(
+                        Line::from(Span::styled(row, Style::default().fg(theme::dim()))),
+                        join,
+                        0,
+                    ));
                 }
             }
         }
     }
     out
+}
+
+/// A folded tool header is one clipped row; each output row after it
+/// starts with the two display columns reserved for the vertical rail.
+fn tool_transcript_row((i, line): (usize, Line<'static>)) -> Row {
+    Row::new(line, Join::Newline, if i == 0 { 0 } else { 2 })
 }
 
 /// A provider web search as an activity row: the action's name and input.
@@ -280,7 +302,7 @@ fn render_block_tail(
     max_rows: usize,
     recent: &[(String, String)],
     cwd: &Path,
-) -> Vec<Line<'static>> {
+) -> Vec<Row> {
     match block {
         Block::Assistant(text) => {
             // The margin covers blank source lines rendering to no row.
@@ -327,7 +349,7 @@ fn is_ok_read_file(block: &Block) -> bool {
 /// read went through. The files go by name, so a directory they share does
 /// not push the names off the row. No duration: parallel reads overlap, so
 /// their times do not add up.
-fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'static>> {
+fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Row> {
     let mut paths: Vec<String> = Vec::new();
     let mut outputs: Vec<&str> = Vec::new();
     for block in blocks {
@@ -361,18 +383,23 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'stat
         }
     };
     let combined = outputs.join("\n");
-    let mut out = vec![Line::raw("")];
-    out.extend(toolcard::render(CardView {
-        tool: row_name("read_file"),
-        input: &input,
-        input_is_path: paths.len() == 1,
-        result: Some(&combined),
-        diff: None,
-        status: CardStatus::Ok,
-        duration: None,
-        width: width as usize,
-        detail: Detail::Row,
-    }));
+    let mut out = vec![Row::from(Line::raw(""))];
+    out.extend(
+        toolcard::render(CardView {
+            tool: row_name("read_file"),
+            input: &input,
+            input_is_path: paths.len() == 1,
+            result: Some(&combined),
+            diff: None,
+            status: CardStatus::Ok,
+            duration: None,
+            width: width as usize,
+            detail: Detail::Row,
+        })
+        .into_iter()
+        .enumerate()
+        .map(tool_transcript_row),
+    );
     out
 }
 
@@ -387,7 +414,7 @@ fn path_tail(path: &str, parts: usize) -> &str {
 /// A batch of newly settled rows and the watermark to record once they
 /// are in the viewport cache (independent of terminal writes).
 pub(in crate::tui) struct FlushBatch {
-    pub(in crate::tui) lines: Vec<Line<'static>>,
+    pub(in crate::tui) lines: Vec<Row>,
     pub(in crate::tui) cursor: FlushCursor,
 }
 
@@ -494,7 +521,7 @@ impl Transcript {
         width: u16,
         recent: &[(String, String)],
         cwd: &Path,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<Row> {
         let mut lines = Vec::new();
         let mut at = from;
         while at < to {
@@ -551,11 +578,11 @@ impl Transcript {
         max: usize,
         recent: &[(String, String)],
         cwd: &Path,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<Row> {
         if max == 0 {
             return Vec::new();
         }
-        let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
+        let mut chunks: Vec<Vec<Row>> = Vec::new();
         let mut count = 0;
         let mut end = self.flushed.min(self.blocks.len());
         while end > 0 {
@@ -579,7 +606,7 @@ impl Transcript {
             }
             end = start;
         }
-        let mut out: Vec<Line<'static>> = chunks.into_iter().rev().flatten().collect();
+        let mut out: Vec<Row> = chunks.into_iter().rev().flatten().collect();
         if out.len() > max {
             out.drain(..out.len() - max);
         }
@@ -601,24 +628,20 @@ impl App {
 
     /// Peek-and-mark in one step, for tests that only assert on content.
     #[cfg(test)]
-    pub(in crate::tui) fn take_unflushed_lines(&mut self, width: u16) -> Vec<Line<'static>> {
+    pub(in crate::tui) fn take_unflushed_lines(&mut self, width: u16) -> Vec<Row> {
         let batch = self.peek_unflushed(width);
         self.mark_flushed(batch.cursor);
         batch.lines
     }
 
-    pub(in crate::tui) fn recent_committed_lines(
-        &self,
-        width: u16,
-        max: usize,
-    ) -> Vec<Line<'static>> {
+    pub(in crate::tui) fn recent_committed_lines(&self, width: u16, max: usize) -> Vec<Row> {
         self.transcript
             .recent_committed_lines(width, max, &self.recent_sessions, &self.cwd)
     }
 
     /// In-flight calls, pending steering and streamed text are scrollable
     /// along with the committed transcript, not pinned above the input.
-    pub(in crate::tui) fn live_lines(&self, width: u16) -> Vec<Line<'static>> {
+    pub(in crate::tui) fn live_lines(&self, width: u16) -> Vec<Row> {
         let mut out = Vec::new();
 
         // The in-flight reply streams under the committed blocks, so it reads
@@ -634,20 +657,25 @@ impl App {
                 &self.cwd,
             ));
             for lt in &turn.tools {
-                out.push(Line::raw(""));
-                out.extend(tool_card(
-                    &lt.tool,
-                    &lt.args,
-                    None,
-                    CardStatus::Running(self.anim_frame),
-                    None,
-                    width as usize,
-                    Detail::Row,
-                    &self.cwd,
-                ));
+                out.push(Line::raw("").into());
+                out.extend(
+                    tool_card(
+                        &lt.tool,
+                        &lt.args,
+                        None,
+                        CardStatus::Running(self.anim_frame),
+                        None,
+                        width as usize,
+                        Detail::Row,
+                        &self.cwd,
+                    )
+                    .into_iter()
+                    .enumerate()
+                    .map(tool_transcript_row),
+                );
             }
             for search in turn.searches.live() {
-                out.push(Line::raw(""));
+                out.push(Line::raw("").into());
                 // One that ended is only waiting for its action: it reads
                 // as settled, not as still searching.
                 let status = match search.took {
@@ -655,12 +683,11 @@ impl App {
                     Some(_) => CardStatus::Ok,
                     None => CardStatus::Running(self.anim_frame),
                 };
-                out.extend(search_row(
-                    search.action.as_ref(),
-                    status,
-                    search.took,
-                    width,
-                ));
+                out.extend(
+                    search_row(search.action.as_ref(), status, search.took, width)
+                        .into_iter()
+                        .map(Row::from),
+                );
             }
             let live = if self.planning.is_some() {
                 super::plan::display(&turn.stream.live)
@@ -669,20 +696,27 @@ impl App {
             };
             let live = markdown::visible_live(live);
             if !live.trim().is_empty() {
-                out.push(Line::raw(""));
+                out.push(Line::raw("").into());
                 // WRAP the stream to the width — the buffer would otherwise
                 // clip long lines at the right edge until finalize re-renders
                 // them, which reads as text being cut mid-stream.
                 let wrap_w = (width as usize).saturating_sub(2).max(1);
-                let rows = live
-                    .split('\n')
-                    .flat_map(|l| markdown::wrap_plain(&ui::printable(l), wrap_w));
-                let opens_reply = self.transcript.opens_reply(self.transcript.blocks.len());
-                for (i, l) in rows.enumerate() {
-                    out.push(Line::from(vec![
-                        reply_gutter(opens_reply && i == 0),
-                        Span::styled(l, Style::default().fg(theme::ink())),
-                    ]));
+                let mut opens = self.transcript.opens_reply(self.transcript.blocks.len());
+                for source in live.split('\n') {
+                    for (i, piece) in markdown::wrap_plain(&ui::printable(source), wrap_w)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        out.push(
+                            Row::new(
+                                Line::from(Span::styled(piece, Style::default().fg(theme::ink()))),
+                                Join::wrapped(i),
+                                0,
+                            )
+                            .gutter(reply_gutter(opens)),
+                        );
+                        opens = false;
+                    }
                 }
             }
         }
@@ -691,17 +725,20 @@ impl App {
         // the live region.
         for (_, text) in &self.steering {
             let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            out.push(Line::raw(""));
-            out.push(Line::from(vec![
-                Span::styled(
-                    format!("{} ", theme::glyph::GUTTER),
-                    Style::default().fg(theme::dim()),
-                ),
-                Span::styled(
-                    toolcard::clip_text(&flat, (width as usize).saturating_sub(2)),
-                    Style::default().fg(theme::dim()),
-                ),
-            ]));
+            out.push(Line::raw("").into());
+            out.push(
+                Line::from(vec![
+                    Span::styled(
+                        format!("{} ", theme::glyph::GUTTER),
+                        Style::default().fg(theme::dim()),
+                    ),
+                    Span::styled(
+                        toolcard::clip_text(&flat, (width as usize).saturating_sub(2)),
+                        Style::default().fg(theme::dim()),
+                    ),
+                ])
+                .into(),
+            );
         }
         out
     }
@@ -720,7 +757,10 @@ impl App {
             Operation::Turn(_) => theme::brand(),
             Operation::Idle(_) => theme::brand_soft(),
         };
-        out.push(self.scrollback.hint(width));
+        out.push(self.selection.feedback().map_or_else(
+            || self.scrollback.hint(width),
+            |text| Line::styled(text, Style::default().fg(theme::dim())).right_aligned(),
+        ));
         out.push(fish::line_in(&self.swim, width, coat));
         out.push(match &self.op {
             Operation::Compact(_) => {
@@ -1103,10 +1143,16 @@ mod tests {
     // ── block cache ──
 
     /// Flatten rendered lines to plain text for comparison.
-    fn flat(lines: &[Line]) -> Vec<String> {
+    fn flat(lines: &[impl std::borrow::Borrow<Line<'static>>]) -> Vec<String> {
         lines
             .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .map(|l| {
+                l.borrow()
+                    .spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect()
+            })
             .collect()
     }
 

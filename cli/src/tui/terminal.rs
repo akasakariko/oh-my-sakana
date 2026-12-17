@@ -181,12 +181,16 @@ pub fn restore() {
 /// Write a report sequence (an OSC the terminal acts on, not text) straight
 /// to the terminal. Best-effort, and nothing when stdout is not one.
 pub fn emit(sequence: &str) {
+    let _ = try_emit(sequence);
+}
+
+pub(super) fn try_emit(sequence: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     if !stdout.is_terminal() {
-        return;
+        return Err(io::Error::other("stdout is not a terminal"));
     }
-    let _ = stdout.write_all(sequence.as_bytes());
-    let _ = stdout.flush();
+    stdout.write_all(sequence.as_bytes())?;
+    stdout.flush()
 }
 
 /// Restore the terminal BEFORE the default panic hook prints, so the backtrace

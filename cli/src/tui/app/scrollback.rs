@@ -2,18 +2,21 @@
 //! scrolling; older rows can always be recovered from the source blocks.
 
 use std::collections::VecDeque;
+use std::ops::Range;
+use std::rc::Rc;
 
 use ratatui::{style::Style, text::Line};
 
 use super::super::theme;
 use super::App;
+use crate::tui::row::Row;
 
 /// A cache size, not a limit on how far the user can go back.
 const WINDOW: usize = 3_000;
 
 #[derive(Default)]
 pub(super) struct Scrollback {
-    rows: VecDeque<Line<'static>>,
+    rows: VecDeque<Rc<Row>>,
     width: u16,
     older: bool,
     /// Rows below the viewport. Zero follows the live end.
@@ -58,12 +61,7 @@ impl Scrollback {
 impl App {
     /// Append settled blocks once, and project a single window over those
     /// rows and the still-changing stream. Only the viewport gets encoded.
-    pub(in crate::tui) fn chat_rows<T>(
-        &mut self,
-        width: u16,
-        height: u16,
-        encode: impl Fn(&Line<'static>) -> T,
-    ) -> Vec<T> {
+    fn viewport(&mut self, width: u16, height: u16) -> Vec<Rc<Row>> {
         let height = usize::from(height);
         let live = self.live_lines(width);
         let batch = self.peek_unflushed(width);
@@ -92,12 +90,12 @@ impl App {
             let limit = needed.saturating_add(WINDOW);
             let rows = self.recent_committed_lines(width, limit);
             self.scrollback.older = rows.len() == limit;
-            self.scrollback.rows = rows.into();
+            self.scrollback.rows = rows.into_iter().map(Rc::new).collect();
             self.scrollback.width = width;
         }
         self.mark_flushed(batch.cursor);
         let view = &mut self.scrollback;
-        view.rows.extend(batch.lines);
+        view.rows.extend(batch.lines.into_iter().map(Rc::new));
         // Keep a little runway above the viewport, and shed history again
         // when the reader jumps back to the live end.
         let excess = view
@@ -114,9 +112,33 @@ impl App {
         let top = total.saturating_sub(height + view.below);
         view.rows
             .range(top.min(view.rows.len())..)
-            .chain(live.iter().skip(top.saturating_sub(view.rows.len())))
+            .cloned()
+            .chain(
+                live.into_iter()
+                    .skip(top.saturating_sub(view.rows.len()))
+                    .map(Rc::new),
+            )
             .take(height)
-            .map(encode)
+            .collect()
+    }
+    pub(in crate::tui) fn chat_rows<T>(
+        &mut self,
+        width: u16,
+        height: u16,
+        encode: impl Fn(&Line<'static>, Option<Range<usize>>) -> T,
+    ) -> Vec<T> {
+        if self.selection.size != (width, height) {
+            self.selection.cancel();
+        }
+        if !self.selection.active() {
+            self.selection.rows = self.viewport(width, height);
+            self.selection.size = (width, height);
+        }
+        self.selection
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(y, row)| encode(&row.line, self.selection.selected(y).map(|(cols, _)| cols)))
             .collect()
     }
 }

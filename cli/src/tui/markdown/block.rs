@@ -9,11 +9,12 @@ use super::inline::{comment_only_lines, parse_inline};
 use super::line_width;
 use super::table;
 use super::wrap::{cw, wrap_inline, wrap_plain, Indent};
+use crate::tui::row::{Join, Row};
 use crate::tui::theme::{self, glyph};
 
 /// Render Markdown `src` into styled, hard-wrapped `Line`s at `width`
 /// columns. Blocks are separated by a single blank line.
-pub(super) fn render(src: &str, width: usize) -> Vec<Line<'static>> {
+pub(in crate::tui) fn render(src: &str, width: usize) -> Vec<Row> {
     let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
     BlockRenderer {
         lines: normalized.split('\n').collect(),
@@ -32,12 +33,12 @@ struct BlockRenderer<'a> {
     lines: Vec<&'a str>,
     i: usize,
     width: usize,
-    out: Vec<Line<'static>>,
+    out: Vec<Row>,
     prev_block: bool,
 }
 
 impl<'a> BlockRenderer<'a> {
-    fn run(mut self) -> Vec<Line<'static>> {
+    fn run(mut self) -> Vec<Row> {
         while self.i < self.lines.len() {
             let raw = self.lines[self.i];
             if raw.trim().is_empty() {
@@ -73,7 +74,7 @@ impl<'a> BlockRenderer<'a> {
     /// One blank line between blocks.
     fn sep(&mut self) {
         if self.prev_block {
-            self.out.push(Line::raw(""));
+            self.out.push(Line::raw("").into());
         }
     }
 
@@ -98,24 +99,32 @@ impl<'a> BlockRenderer<'a> {
             self.out.extend(render(&body, self.width));
         } else {
             if !lang.is_empty() {
-                self.out.push(Line::from(dim(lang)));
+                self.out.push(Line::from(dim(lang)).into());
             }
             let gutter_w = 2; // "│ "
             let code_max = self.width.saturating_sub(gutter_w).max(1);
             for line in body {
                 // Wrap long code lines: the chat only scrolls vertically.
-                for row in wrap_plain(line, code_max) {
-                    self.out.push(Line::from(vec![
-                        dim(format!("{} ", glyph::V)),
-                        Span::styled(row, Style::default().fg(theme::muted())),
-                    ]));
+                for (i, row) in wrap_plain(&crate::tui::ui::printable(line), code_max)
+                    .into_iter()
+                    .enumerate()
+                {
+                    self.out.push(
+                        Row::new(
+                            Line::from(Span::styled(row, Style::default().fg(theme::muted()))),
+                            Join::wrapped(i),
+                            0,
+                        )
+                        .gutter(dim(format!("{} ", glyph::V))),
+                    );
                 }
             }
         }
     }
 
     fn rule(&mut self) {
-        self.out.push(Line::from(dim(glyph::H.repeat(self.width))));
+        self.out
+            .push(Line::from(dim(glyph::H.repeat(self.width))).into());
         self.i += 1;
     }
 
@@ -129,6 +138,7 @@ impl<'a> BlockRenderer<'a> {
             }
             // Re-paint each span heading-colored + bold.
             let styled: Vec<Span<'static>> = hl
+                .line
                 .spans
                 .into_iter()
                 .map(|s| {
@@ -140,16 +150,20 @@ impl<'a> BlockRenderer<'a> {
                     )
                 })
                 .collect();
-            self.out.push(Line::from(styled));
+            self.out
+                .push(Row::new(Line::from(styled), hl.before, hl.prefix));
         }
         if level == 1 {
             let ulen = first_w.min(self.width).max(1);
-            self.out.push(Line::from(Span::styled(
-                glyph::H.repeat(ulen),
-                Style::default()
-                    .fg(theme::ink())
-                    .add_modifier(Modifier::UNDERLINED),
-            )));
+            self.out.push(
+                Line::from(Span::styled(
+                    glyph::H.repeat(ulen),
+                    Style::default()
+                        .fg(theme::ink())
+                        .add_modifier(Modifier::UNDERLINED),
+                ))
+                .into(),
+            );
         }
         self.i += 1;
     }
@@ -174,8 +188,8 @@ impl<'a> BlockRenderer<'a> {
             &Indent::default(),
         );
         for ql in wrapped {
-            let mut row = vec![dim(format!("{} ", glyph::V))];
-            for s in ql.spans {
+            let mut row = Vec::new();
+            for s in ql.line.spans {
                 row.push(Span::styled(
                     s.content.into_owned(),
                     Style::default()
@@ -183,7 +197,10 @@ impl<'a> BlockRenderer<'a> {
                         .add_modifier(s.style.add_modifier & Modifier::UNDERLINED),
                 ));
             }
-            self.out.push(Line::from(row));
+            self.out.push(
+                Row::new(Line::from(row), ql.before, ql.prefix)
+                    .gutter(dim(format!("{} ", glyph::V))),
+            );
         }
     }
 

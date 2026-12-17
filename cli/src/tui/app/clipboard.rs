@@ -1,8 +1,10 @@
-//! Screenshot pastes. Terminals such as Warp send an empty bracketed paste
+//! System clipboard transport and screenshot pastes. Terminals such as Warp send an empty bracketed paste
 //! when the macOS clipboard holds an image and has no text representation.
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use anyhow::Result;
 use sakanacode_core::{attachments, protocol::Attachment};
@@ -42,4 +44,76 @@ pub(super) fn keep_images<'a>(
         sources.push(file.into_temp_path());
     }
     attachments::keep(cwd, session_id, staged)
+}
+
+// OSC 52 is write-only. Successfully emitting it does not confirm receipt.
+pub(super) enum Delivery {
+    Local,
+    Terminal,
+}
+
+pub(super) fn copy_text(text: &str) -> Result<Delivery, String> {
+    let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some());
+    let local_error = if !remote {
+        match copy_local(text) {
+            Ok(()) => return Ok(Delivery::Local),
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
+    let sequence = format!("\x1b]52;c;{}\x1b\\", BASE64.encode(text));
+    crate::tui::terminal::try_emit(&sequence)
+        .map(|()| Delivery::Terminal)
+        .map_err(|err| match local_error {
+            Some(e) => format!("{e}; OSC 52: {err}"),
+            None => format!("OSC 52: {err}"),
+        })
+}
+
+fn copy_local(text: &str) -> Result<(), String> {
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(target_os = "windows") {
+        &[("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'; [Console]::InputEncoding = [Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())"])]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
+
+    let mut failures = Vec::new();
+    for (program, args) in candidates {
+        match pipe_to_command(program, args, text) {
+            Ok(()) => return Ok(()),
+            Err(err) => failures.push(err),
+        }
+    }
+    Err(failures.join("; "))
+}
+
+fn pipe_to_command(program: &str, args: &[&str], text: &str) -> Result<(), String> {
+    // No pipe on stdout or stderr: xclip and wl-copy leave a process behind
+    // that holds the clipboard, and it would keep a pipe open for as long.
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let written = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(text.as_bytes()),
+        None => Ok(()),
+    };
+    let status = child.wait().map_err(|e| format!("{program}: {e}"))?;
+    if !status.success() {
+        return Err(format!("{program} exited with {status}"));
+    }
+    written.map_err(|e| format!("{program}: {e}"))
 }

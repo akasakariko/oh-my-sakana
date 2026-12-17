@@ -10,6 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use sakanacode_core::sandbox::Warning;
 
+use super::row::Row;
 use super::theme::{self, glyph};
 use super::{banner, markdown, ui};
 
@@ -62,7 +63,7 @@ impl Notice {
 
     /// A filled badge, then the text over the detail. The badge is reversed,
     /// so it reads under `NO_COLOR` too.
-    pub fn render(&self, width: usize) -> Vec<Line<'static>> {
+    pub(super) fn render(&self, width: usize) -> Vec<Row> {
         let (mark, color) = self.level.mark();
         let badge = Span::styled(
             format!(" {mark} {} ", self.label),
@@ -78,26 +79,31 @@ impl Notice {
         } else {
             ui::MARGIN.len()
         };
-        let mut lines = vec![vec![Span::raw(ui::MARGIN), badge]];
-        let room = width.saturating_sub(indent);
-        let rows = [
+        let mut lines = vec![Row::from(Line::from(vec![Span::raw(ui::MARGIN), badge]))];
+        for (i, (text, color)) in [
             (self.text.as_str(), theme::ink()),
             (self.detail, theme::muted()),
         ]
         .into_iter()
-        .flat_map(|(text, color)| {
-            let style = Style::default().fg(color);
-            let rows = markdown::wrap_words(text, room).into_iter();
-            rows.map(move |row| Span::styled(row, style))
-        });
-        for (i, row) in rows.enumerate() {
-            if i == 0 && beside {
-                lines[0].extend([Span::raw(ui::MARGIN), row]);
-            } else {
-                lines.push(vec![Span::raw(" ".repeat(indent)), row]);
+        .enumerate()
+        {
+            for (j, (join, text)) in markdown::word_rows(text, width.saturating_sub(indent))
+                .into_iter()
+                .enumerate()
+            {
+                let words = Span::styled(text, Style::default().fg(color));
+                if beside && i == 0 && j == 0 {
+                    lines[0].line.spans.extend([Span::raw(ui::MARGIN), words]);
+                } else {
+                    lines.push(Row::new(
+                        Line::from(vec![Span::raw(" ".repeat(indent)), words]),
+                        join,
+                        indent,
+                    ));
+                }
             }
         }
-        lines.into_iter().map(Line::from).collect()
+        lines
     }
 }
 
@@ -111,7 +117,11 @@ mod tests {
 
     fn rows(width: usize, notice: &Notice) -> Vec<String> {
         let plain = |line: &Line| line.spans.iter().map(|s| s.content.as_ref()).collect();
-        notice.render(width).iter().map(plain).collect()
+        notice
+            .render(width)
+            .iter()
+            .map(|row| plain(&row.line))
+            .collect()
     }
 
     #[test]

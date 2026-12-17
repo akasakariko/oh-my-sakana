@@ -108,7 +108,10 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
             // Mouse capture also produces pointer motion on some terminals.
             // Never schedule a full redraw just because the pointer moved.
             if matches!(&ev, CtEvent::Mouse(m) if !matches!(m.kind,
-                event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown))
+                event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown
+                | event::MouseEventKind::Down(event::MouseButton::Left)
+                | event::MouseEventKind::Drag(event::MouseButton::Left)
+                | event::MouseEventKind::Up(event::MouseButton::Left)))
             {
                 continue;
             }

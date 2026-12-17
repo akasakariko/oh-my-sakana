@@ -405,6 +405,7 @@ mod tests {
     fn live_text(app: &App) -> String {
         app.live_lines(80)
             .into_iter()
+            .map(|row| row.line)
             .chain(app.activity_lines(80))
             .flat_map(|l| l.spans.into_iter().map(|s| s.content.into_owned()))
             .collect()
