@@ -47,17 +47,27 @@ fn http() -> Result<Client> {
 // Re-read under an OS lock. A refresh token can only be used once, including
 // when discovery, inference, and another CLI process race to renew it.
 async fn lock() -> Result<File> {
-    tokio::task::spawn_blocking(|| {
+    let file = tokio::task::spawn_blocking(|| -> Result<File> {
         let dir = crate::project_config::global_config_dir().context("no Sakana home directory")?;
         std::fs::create_dir_all(&dir)?;
-        let file = File::options()
+        Ok(File::options()
             .create(true)
+            .read(true) // Windows cannot lock an append-only handle.
             .append(true)
-            .open(dir.join("chatgpt.lock"))?;
-        file.lock()?;
-        Ok(file)
+            .open(dir.join("chatgpt.lock"))?)
     })
-    .await?
+    .await??;
+    // Dropping a pending login must also stop waiting for the lock. A blocking
+    // file.lock() would keep a worker alive until the other process releases it.
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]

@@ -262,7 +262,7 @@ impl App {
         self.pending_login.is_some()
     }
 
-    pub fn signed_in(&mut self, models: Vec<String>) {
+    pub fn signed_in(&mut self, models: Vec<String>) -> Option<String> {
         let overrides = self
             .pending_login
             .take()
@@ -270,10 +270,12 @@ impl App {
                 model: self.model_named.then(|| self.model.clone()),
                 reasoning_effort: self.effort.clone(),
             });
-        (self.model, self.effort, self.model_named) = crate::configured_model(overrides, &models);
+        let warning;
+        (self.model, self.effort, self.model_named, warning) =
+            crate::configured_model(overrides, &models);
         self.known_models = Some(models);
         self.model_due = None;
-        self.note(format!("· Signed in to ChatGPT · {}", self.model));
+        warning
     }
 
     /// Hand over the discovered model list; an already-open picker keeps the
@@ -351,6 +353,7 @@ impl App {
     /// Drop the transcript back to just the banner (`/clear`).
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
+        self.context_tokens = None;
         self.scrollback = Default::default();
         self.last_reply = None;
     }

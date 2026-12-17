@@ -302,7 +302,6 @@ fn usage(app: &mut App, _args: &str) {
 /// spawn a new chat without touching the shell buffer.
 fn clear(app: &mut App, _args: &str) {
     app.reset_transcript();
-    app.context_tokens = None;
     app.request = Some(Request::Clear);
 }
 

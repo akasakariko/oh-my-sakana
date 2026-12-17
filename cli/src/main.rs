@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use sakanacode_core::client::DEFAULT_MODEL;
+use sakanacode_core::client::{LlmError, DEFAULT_MODEL};
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{chatgpt, model_catalog, providers};
@@ -225,7 +225,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         ) {
         match providers::activate_chatgpt().await {
             Ok(models) => models,
-            Err(_) if interactive && chatgpt::check().is_err() => return Ok(signed_out()),
+            Err(error) if interactive && needs_chatgpt_login(&error) => return Ok(signed_out()),
             Err(error) => return Err(error),
         }
     } else {
@@ -234,7 +234,10 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         }
         model_catalog::model_ids()
     };
-    let (model, effort, model_named) = configured_model(flags, &listed);
+    let (model, effort, model_named, warning) = configured_model(flags, &listed);
+    if let Some(warning) = warning {
+        eprintln!("oms: {warning}");
+    }
     Ok(spawn::ClientSettings {
         model,
         model_named,
@@ -244,8 +247,18 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
     })
 }
 
+fn needs_chatgpt_login(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<LlmError>() {
+        Some(LlmError::Http { status, .. }) => matches!(status, 401 | 403),
+        _ => chatgpt::check().is_err(),
+    }
+}
+
 /// Resolve startup and in-session sign-in against the same provider-specific preferences.
-fn configured_model(flags: prefs::ModelPrefs, listed: &[String]) -> (String, Option<String>, bool) {
+fn configured_model(
+    flags: prefs::ModelPrefs,
+    listed: &[String],
+) -> (String, Option<String>, bool, Option<String>) {
     let mut saved = prefs::load();
     if providers::active().is_chatgpt() && !listed.is_empty() {
         saved.model = saved.model.filter(|m| listed.contains(m));
@@ -350,7 +363,7 @@ fn resolve_model(
     model: [Option<String>; 3],
     effort: [Option<String>; 3],
     listed: &[String],
-) -> (String, Option<String>, bool) {
+) -> (String, Option<String>, bool, Option<String>) {
     let [flag, env, saved] = model.map(|m| m.filter(|m| !m.trim().is_empty()));
     let named = flag.or(env);
     let model_named = named.is_some();
@@ -363,22 +376,35 @@ fn resolve_model(
     let effort = effort.into_iter().flatten().find(|e| !e.trim().is_empty());
     // An effort the model doesn't accept would fail every request, as a saved
     // pick can after switching providers; drop it for the model's default.
+    let mut warning = None;
     let effort = effort.filter(|effort| {
         let accepted = offered.contains(effort);
         if !accepted {
             let fallback = default.as_deref().unwrap_or("none");
-            eprintln!("oms: {model} doesn't take reasoning effort {effort}; using {fallback}");
+            warning = Some(format!(
+                "{model} doesn't take reasoning effort {effort}, using {fallback}"
+            ));
         }
         accepted
     });
     // Always explicit: `None` only for a model that offers no efforts.
     let effort = effort.or(default);
-    (model, effort, model_named)
+    (model, effort, model_named, warning)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{resolve_model, unnamed_model, DEFAULT_MODEL};
+
+    #[test]
+    fn rejected_chatgpt_sessions_can_sign_in_again_but_outages_do_not_prompt() {
+        let rejected = |status| {
+            let error = super::LlmError::from_http_status(status, String::new(), None);
+            super::needs_chatgpt_login(&error.into())
+        };
+        assert!(rejected(401));
+        assert!(!rejected(503));
+    }
 
     fn some(s: &str) -> Option<String> {
         Some(s.to_string())

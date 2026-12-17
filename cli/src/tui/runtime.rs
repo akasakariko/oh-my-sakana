@@ -220,15 +220,16 @@ impl Runtime {
                 let result = super::login::run(&mut self.guard, &mut self.term_rx).await;
                 self.screen.reset();
                 match result {
-                    Ok(Some(models)) => {
+                    Ok(models) => {
                         self.models_rx = None;
-                        self.app.signed_in(models);
+                        let warning = self.app.signed_in(models);
                         self.respawn_with(self.client()?).await;
+                        self.app.note("· Signed in to ChatGPT".into());
+                        if let Some(message) = warning {
+                            self.app.note(format!("· {message}"));
+                        }
                     }
-                    Ok(None) => self.app.note("· Sign-in cancelled".into()),
-                    Err(error) => self.app.note(format!(
-                        "· ChatGPT sign-in failed: {error}. Retry with /login"
-                    )),
+                    Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
                 }
             }
             // A second `/usage` while one is in flight is answered by the first.
@@ -388,10 +389,12 @@ impl Runtime {
             Ok(convo) => self.convo = convo,
             // Another process took the session in between: carry on in a new one.
             Err(in_use) => {
-                self.app
-                    .note(format!("· {in_use}; continuing in a new session"));
                 self.convo = self.spawn(client);
                 self.app.set_session_id(self.convo.session_id().to_string());
+                self.app.reset_transcript();
+                self.app.note(format!(
+                    "· {in_use}. Continuing in a new session without the previous context"
+                ));
             }
         }
         self.app.rebind(self.convo.submitter());

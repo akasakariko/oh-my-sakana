@@ -93,7 +93,10 @@ impl Catalog {
                 disabled: false,
             });
         }
-        *DETAILS.write().unwrap() = details;
+        // Activation rejects an empty list. Keep the last usable picker intact.
+        if !models.is_empty() {
+            *DETAILS.write().unwrap() = details;
+        }
         models
     }
 }
@@ -144,5 +147,9 @@ mod tests {
         assert_eq!(reasoning_efforts("z"), ["low", "medium", "high"]);
         assert_eq!(default_effort("z").as_deref(), Some("medium"));
         assert!(reasoning_efforts("a").is_empty());
+
+        // Rejecting an empty catalog on renewal must leave the active picker intact.
+        assert!(Catalog { models: vec![] }.visible().is_empty());
+        assert_eq!(default_effort("z").as_deref(), Some("medium"));
     }
 }
