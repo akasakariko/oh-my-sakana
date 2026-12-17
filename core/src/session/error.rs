@@ -35,6 +35,8 @@ pub enum OpenSessionError {
     /// The session is already open elsewhere: in another process, or in a
     /// conversation here that has not finished shutting down.
     SessionInUse { session_id: String },
+    /// Could not open or exclusively own the transcript for replay.
+    TranscriptUnavailable { session_id: String, reason: String },
     TrustRequired {
         session_id: String,
         /// Signature required.
@@ -54,6 +56,12 @@ impl std::fmt::Display for OpenSessionError {
                 "session {} is open in another sakanacode process",
                 session_id
             ),
+            Self::TranscriptUnavailable { session_id, reason } => {
+                write!(
+                    f,
+                    "cannot open transcript for session {session_id}: {reason}"
+                )
+            }
             Self::TrustRequired { session_id, .. } => write!(
                 f,
                 "session {session_id} requires the project's prompts to be trusted first"
@@ -68,15 +76,18 @@ impl CodedError for OpenSessionError {
     fn code(&self) -> Cow<'_, str> {
         match self {
             Self::SessionInUse { .. } => Cow::from("session.locked"),
+            Self::TranscriptUnavailable { .. } => Cow::from("session.transcript_unavailable"),
             Self::TrustRequired { .. } => Cow::from("session.not_trusted"),
         }
     }
     fn params(&self) -> Cow<'_, serde_json::Map<String, serde_json::Value>> {
         match self {
-            Self::SessionInUse { session_id } => Cow::Owned(serde_json::Map::from_iter([(
-                "session_id".to_owned(),
-                serde_json::json!(session_id),
-            )])),
+            Self::SessionInUse { session_id } | Self::TranscriptUnavailable { session_id, .. } => {
+                Cow::Owned(serde_json::Map::from_iter([(
+                    "session_id".to_owned(),
+                    serde_json::json!(session_id),
+                )]))
+            }
             Self::TrustRequired {
                 session_id,
                 signature,

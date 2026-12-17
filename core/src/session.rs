@@ -261,10 +261,18 @@ impl Session {
         id: String,
         agent_state: Arc<AgentState>,
     ) -> Result<Self, OpenSessionError> {
-        let transcript = Arc::new(Transcript::open(agent_state.cwd(), &id));
-        if transcript.in_use() {
-            return Err(OpenSessionError::SessionInUse { session_id: id });
-        }
+        let transcript =
+            Arc::new(
+                Transcript::try_open(agent_state.cwd(), &id).map_err(|err| match err {
+                    std::fs::TryLockError::WouldBlock => OpenSessionError::SessionInUse {
+                        session_id: id.clone(),
+                    },
+                    std::fs::TryLockError::Error(e) => OpenSessionError::TranscriptUnavailable {
+                        session_id: id.clone(),
+                        reason: e.to_string(),
+                    },
+                })?,
+            );
         let path = transcript.path();
         let (history, queued, accepted) = match transcript::read_records(path) {
             Ok(records) => restore(records),
