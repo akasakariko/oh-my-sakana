@@ -402,6 +402,34 @@ mod tests {
     }
 
     #[test]
+    fn grid_alignment_padding_does_not_add_a_trailing_newline() {
+        let mut s = with_markdown(
+            "| left | right |\n| --- | --- |\n| prefixABCDEFGHIJKL suffix<br>last | adjacent |",
+            26,
+        );
+        let start = s
+            .rows
+            .iter()
+            .position(|r| r.to_string().contains("adjacent"))
+            .unwrap();
+        let end = s
+            .rows
+            .iter()
+            .position(|r| r.to_string().contains("last"))
+            .unwrap();
+        assert!(end > start + 1);
+        let x = s.rows[start].prefix + s.rows[start].grid.as_ref().unwrap().cells[1].text.start;
+        s.mouse(event(Down(Left), x as u16, start as u16));
+        s.mouse(event(Drag(Left), x as u16 + 2, end as u16));
+        assert!(s.selected(end).is_none(), "do not highlight table padding");
+        assert_eq!(
+            s.mouse(event(Up(Left), x as u16 + 2, end as u16))
+                .as_deref(),
+            Some("adjacent")
+        );
+    }
+
+    #[test]
     fn tabs_restore_only_when_their_entire_expansion_is_selected() {
         let mut s = with_markdown("```make\n\t@echo hi\n```", 9);
         // The tab starts on the first code row and continues onto the second.

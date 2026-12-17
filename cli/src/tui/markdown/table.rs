@@ -10,7 +10,7 @@ use super::block::{dim, opens_block};
 use super::inline::{parse_inline, InlineSpan};
 use super::line_width;
 use super::wrap::{cw, wrap_inline, Indent};
-use crate::tui::row::{CellFragment, GridLine, Row};
+use crate::tui::row::{CellFragment, GridLine, Join, Row};
 use crate::tui::theme::glyph;
 
 /// Narrowest a column may get before the grid gives way to labelled rows.
@@ -216,7 +216,8 @@ fn grid_rows(row: &[Vec<Row>], aligns: &[Align], widths: &[usize]) -> Vec<Row> {
                 cells.push(CellFragment {
                     slot: col..col + widths[c].max(used),
                     text: at..at + used,
-                    before: line.map_or_default(|r| r.before),
+                    // A short cell gets visual padding, not logical lines.
+                    before: line.map_or(Join::Tight, |r| r.before),
                 });
                 col += widths[c].max(used);
                 if c + 1 == row.len() {
