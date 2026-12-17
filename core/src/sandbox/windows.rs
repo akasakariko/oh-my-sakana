@@ -615,14 +615,14 @@ mod tests {
     fn host_capability() {
         match probe() {
             Ok(tier) => {
-                eprintln!("MXC capability: supported ({tier}); live enforcement tests will run")
+                eprintln!("MXC capability: supported ({tier}); live enforcement tests will run");
             }
             Err(reason) => {
                 assert!(
                     std::env::var_os("OMS_REQUIRE_LIVE_MXC").is_none(),
                     "live MXC required but unavailable: {reason}"
                 );
-                eprintln!("MXC capability: unavailable ({reason}); live enforcement tests skipped")
+                eprintln!("MXC capability: unavailable ({reason}); live enforcement tests skipped");
             }
         }
     }

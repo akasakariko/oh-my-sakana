@@ -176,6 +176,21 @@ mod tests {
         .await
     }
 
+    fn assert_unavailable(error: &anyhow::Error, policy: &Policy) {
+        assert!(
+            std::env::var_os("OMS_REQUIRE_LIVE_MXC").is_none(),
+            "expected live MXC: {error:#}"
+        );
+        assert!(
+            matches!(sandbox::warning(policy), Some(sandbox::Warning::NoShell(_))),
+            "capable host failed to launch: {error:#}"
+        );
+        assert!(
+            error.to_string().contains("refusing to run unsandboxed"),
+            "{error:#}"
+        );
+    }
+
     /// Confined modes run in the sandbox where MXC is available, and
     /// refuse to run anywhere else.
     #[tokio::test]
@@ -185,7 +200,7 @@ mod tests {
             .prefix("sakanacode_ro_")
             .tempdir_in(dirs::home_dir().unwrap())
             .unwrap();
-        let args = serde_json::json!({ "command": "Set-Content probe.txt x; exit 3" }).to_string();
+        let args = serde_json::json!({ "command": "Write-Output 'live-read-only'; Set-Content probe.txt x; exit 3" }).to_string();
         let result = powershell(tool_args(
             &args,
             ws.path(),
@@ -198,14 +213,19 @@ mod tests {
         match result {
             Ok(output) => {
                 assert_eq!(output.exit_code, Some(3), "{}", output.output);
+                assert!(
+                    output
+                        .output
+                        .lines()
+                        .any(|line| line.trim() == "live-read-only"),
+                    "{}",
+                    output.output
+                );
                 assert!(!written, "a read-only command wrote the workspace");
             }
             Err(error) => {
                 assert!(!written);
-                assert!(
-                    error.to_string().contains("refusing to run unsandboxed"),
-                    "{error:#}"
-                );
+                assert_unavailable(&error, &Policy::read_only([ws.path().to_owned()]));
             }
         }
     }
@@ -219,7 +239,7 @@ mod tests {
             .tempdir_in(dirs::home_dir().unwrap())
             .unwrap();
         std::fs::write(ws.path().join("hello.ps1"), "'ps1 ran'").unwrap();
-        let args = serde_json::json!({ "command": ".\\hello.ps1" }).to_string();
+        let args = serde_json::json!({ "command": "$ErrorActionPreference='Stop'; Write-Output 'live-workspace-write'; .\\hello.ps1" }).to_string();
         let result = powershell(tool_args(
             &args,
             ws.path(),
@@ -230,10 +250,19 @@ mod tests {
         .await;
         match result {
             Ok(output) => {
+                assert!(
+                    output
+                        .output
+                        .lines()
+                        .any(|line| line.trim() == "live-workspace-write"),
+                    "{}",
+                    output.output
+                );
                 // Unsigned local scripts are allowed only when the effective host policy permits them.
                 let permits = sandbox::powershell_prefix()
                     .unwrap()
                     .contains("-ExecutionPolicy RemoteSigned ");
+                assert_eq!(output.exit_code == Some(0), permits, "{}", output.output);
                 assert_eq!(
                     output.output.lines().any(|line| line.trim() == "ps1 ran"),
                     permits,
@@ -242,10 +271,9 @@ mod tests {
                 );
             }
             // No MXC here: refused, as `confined_modes_run_sandboxed_or_fail_closed` checks.
-            Err(error) => assert!(
-                error.to_string().contains("refusing to run unsandboxed"),
-                "{error:#}"
-            ),
+            Err(error) => {
+                assert_unavailable(&error, &Policy::workspace_write([ws.path().to_owned()]))
+            }
         }
     }
 
@@ -264,7 +292,7 @@ mod tests {
     async fn workdir_resolves_relative_to_session() {
         let directory = tempfile::tempdir().unwrap();
         let child = directory.path().join("subdir");
-        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
         let args = serde_json::json!({ "command": "(Get-Location).Path", "workdir": "subdir" })
             .to_string();
         let output = powershell(tool_args(
