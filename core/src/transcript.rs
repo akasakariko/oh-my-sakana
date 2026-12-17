@@ -283,6 +283,18 @@ struct Writer {
     complete_len: Option<u64>,
 }
 
+// On Unix a forked child can briefly retain the open file description.
+// Release the lock when the last transcript owner goes away, even before
+// the child closes its inherited descriptor on exec.
+#[cfg(unix)]
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
+    }
+}
+
 impl Transcript {
     /// Open (creating) the JSONL file for `session_id` under `cwd/.sakana/sessions/`.
     pub fn open(cwd: &Path, session_id: &str) -> Self {
@@ -1070,6 +1082,12 @@ mod tests {
         assert!(!second.append(&Record::message(Message::user("from the second"))));
         assert!(first.append(&Record::message(Message::user("from the first"))));
 
+        // A forked child can still hold a copy of the descriptor before exec.
+        #[cfg(unix)]
+        let _inherited = {
+            let writer = first.writer.lock().unwrap();
+            writer.file.as_ref().unwrap().try_clone().unwrap()
+        };
         drop(first);
         drop(second);
         assert!(!Transcript::open(cwd.path(), "held").in_use());

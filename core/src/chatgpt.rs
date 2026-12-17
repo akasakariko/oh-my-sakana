@@ -225,10 +225,14 @@ where
     // caller cannot tear down the connection before the save.
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()?
-            .block_on(exchange)
+            .build()?;
+        let result = runtime.block_on(exchange);
+        // A blocking DNS lookup can outlive the HTTP timeout. Once the
+        // exchange and save have finished it must not hold up the caller.
+        runtime.shutdown_background();
+        result
     })
     .await?
 }
@@ -299,6 +303,30 @@ mod tests {
         // The caller has cancelled and the CLI exits without polling again.
         drop(runtime);
         assert_eq!(saved.blocking_recv().unwrap(), "replacement");
+        file.as_file().try_lock().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_timeout_does_not_wait_for_a_blocking_resolver() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let guard = file.reopen().unwrap();
+        guard.lock().unwrap();
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let exchange = finish_refresh(guard, async move {
+            let (started, resolving) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.blocking_recv();
+            });
+            resolving.await?;
+            bail!("request timed out")
+        });
+        let result = tokio::time::timeout(Duration::from_secs(3), exchange).await;
+        drop(release);
+        assert_eq!(
+            result.unwrap().unwrap_err().to_string(),
+            "request timed out"
+        );
         file.as_file().try_lock().unwrap();
     }
 

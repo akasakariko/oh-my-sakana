@@ -187,12 +187,7 @@ impl Conversation {
             .engine_builder()
             .build()
             .expect("Engine should be built without an error");
-        let session = Session::resume(session_id.to_owned(), agent);
-        if session.transcript.in_use() {
-            return Err(OpenSessionError::SessionInUse {
-                session_id: session_id.to_owned(),
-            });
-        }
+        let session = Session::resume(session_id.to_owned(), agent)?;
         Ok(Self::launch(session, engine, rx_event))
     }
 
