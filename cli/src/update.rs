@@ -21,8 +21,17 @@ pub const VERSION: &str = match RELEASE_VERSION {
 const BIN: &str = env!("CARGO_BIN_NAME");
 const LATEST: &str = "https://api.github.com/repos/akasakariko/oh-my-sakana/releases/latest";
 const DOWNLOAD: &str = "https://github.com/akasakariko/oh-my-sakana/releases/download";
+#[cfg(windows)]
+pub const INSTALL_HINT: &str =
+    "irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex";
+#[cfg(not(windows))]
 pub const INSTALL_HINT: &str =
     "curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh";
+/// File name of the installed executable on this platform.
+#[cfg(windows)]
+const EXE_NAME: &str = "oms.exe";
+#[cfg(not(windows))]
+const EXE_NAME: &str = BIN;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -162,16 +171,22 @@ fn latest_version(bytes: &[u8]) -> Result<Version> {
 }
 
 fn asset(os: &str, arch: &str) -> Result<String> {
-    let system = match os {
-        "macos" => "darwin",
-        "linux" => "linux",
+    match os {
+        "macos" | "linux" => {
+            ensure!(
+                matches!(arch, "aarch64" | "x86_64"),
+                "no OMS release for {arch}"
+            );
+            let system = if os == "macos" { "darwin" } else { "linux" };
+            Ok(format!("oms-{system}-{arch}.tar.gz"))
+        }
+        // Only an x86_64 Windows build is published for now.
+        "windows" => {
+            ensure!(arch == "x86_64", "no OMS release for windows {arch}");
+            Ok("oms-windows-x86_64.zip".to_string())
+        }
         _ => bail!("no OMS release for {os}"),
-    };
-    ensure!(
-        matches!(arch, "aarch64" | "x86_64"),
-        "no OMS release for {arch}"
-    );
-    Ok(format!("oms-{system}-{arch}.tar.gz"))
+    }
 }
 
 fn lock_binary(executable: &Path) -> Result<(PathBuf, fs::File)> {
@@ -179,11 +194,20 @@ fn lock_binary(executable: &Path) -> Result<(PathBuf, fs::File)> {
     // which may have changed since the installer ran.
     let exe = executable.canonicalize()?;
     ensure!(
-        exe.file_name().is_some_and(|name| name == BIN),
-        "expected the installed binary to be named {BIN}, not {}",
+        exe.file_name().is_some_and(|name| name == EXE_NAME),
+        "expected the installed binary to be named {EXE_NAME}, not {}",
         exe.display()
     );
     // Lock the *old* file, not a persistent sidecar in the install directory.
+    // Windows cannot lock a read-only handle the same way, and the running
+    // exe is renamed aside during replacement, so lock a sidecar there.
+    #[cfg(windows)]
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(exe.with_extension("exe.lock"))?;
+    #[cfg(not(windows))]
     let file = fs::File::open(&exe)?;
     file.try_lock()
         .context("cannot lock oms; another update may be in progress")?;
@@ -213,8 +237,8 @@ async fn install(
     let dir = tempfile::Builder::new()
         .prefix(".oms-update-")
         .tempdir_in(parent)?;
-    let staged = dir.path().join(BIN);
-    extract(archive, &staged).context("invalid OMS release archive")?;
+    let staged = dir.path().join(EXE_NAME);
+    extract(name, archive, &staged).context("invalid OMS release archive")?;
     smoke_test(&staged, version).await?;
 
     // A parallel installer may have replaced the path while we downloaded.
@@ -229,13 +253,43 @@ async fn install(
         );
     }
 
-    // On the same filesystem this is atomic. Do not remove the old file first.
+    replace_binary(&staged, exe)
+}
+
+/// Swap the staged binary into place. On Unix a same-filesystem rename is
+/// atomic. Windows cannot overwrite a running exe, so rename the old one
+/// aside first (allowed for a running image), move the new one in, then
+/// best-effort remove the old copy; a leftover `.old` is cleaned up by the
+/// next update.
+#[cfg(not(windows))]
+fn replace_binary(staged: &Path, exe: &Path) -> Result<()> {
     fs::rename(staged, exe).context("replace the installed oms binary")
+}
+
+#[cfg(windows)]
+fn replace_binary(staged: &Path, exe: &Path) -> Result<()> {
+    let old = exe.with_extension("exe.old");
+    let _ = fs::remove_file(&old);
+    fs::rename(exe, &old).context("move the running oms binary aside")?;
+    if let Err(error) = fs::rename(staged, exe) {
+        // Roll back so the user is not left without an oms at all.
+        let _ = fs::rename(&old, exe);
+        return Err(error).context("replace the installed oms binary");
+    }
+    let _ = fs::remove_file(&old);
+    Ok(())
 }
 
 /// Copy a single regular file to a path we choose. Never unpack archive
 /// paths, links or permission bits into the user's installation directory.
-fn extract(archive: &[u8], staged: &Path) -> Result<()> {
+fn extract(name: &str, archive: &[u8], staged: &Path) -> Result<()> {
+    if name.ends_with(".zip") {
+        return extract_zip(archive, staged);
+    }
+    extract_tar_gz(archive, staged)
+}
+
+fn extract_tar_gz(archive: &[u8], staged: &Path) -> Result<()> {
     let decoder = flate2::read::GzDecoder::new(archive);
     let mut tar = tar::Archive::new(decoder.take(MAX_BINARY + 1024 * 1024));
     let mut files = tar.entries()?.raw(true);
@@ -263,6 +317,109 @@ fn extract(archive: &[u8], staged: &Path) -> Result<()> {
     }
     file.sync_all()?;
     Ok(())
+}
+
+
+/// Minimal single-entry ZIP reader for the Windows release archive, so the
+/// updater needs no extra dependency. Only a stored or deflated regular
+/// file named `oms.exe` is accepted; sizes and CRC come from the central
+/// directory, archive paths are never used as filesystem paths.
+fn extract_zip(archive: &[u8], staged: &Path) -> Result<()> {
+    fn u16_at(bytes: &[u8], offset: usize) -> Result<u16> {
+        Ok(u16::from_le_bytes(
+            bytes
+                .get(offset..offset + 2)
+                .context("truncated zip archive")?
+                .try_into()?,
+        ))
+    }
+    fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            bytes
+                .get(offset..offset + 4)
+                .context("truncated zip archive")?
+                .try_into()?,
+        ))
+    }
+
+    // End of central directory record, allowing for a trailing comment.
+    let search_from = archive.len().saturating_sub(22 + u16::MAX as usize);
+    let eocd = (search_from..archive.len().saturating_sub(21))
+        .rev()
+        .find(|&i| &archive[i..i + 4] == b"PK\x05\x06")
+        .context("missing zip end of central directory")?;
+    ensure!(
+        eocd + 22 + u16_at(archive, eocd + 20)? as usize == archive.len(),
+        "trailing data after zip archive"
+    );
+    ensure!(
+        u16_at(archive, eocd + 10)? == 1,
+        "expected exactly one zip entry"
+    );
+    let cd = u32_at(archive, eocd + 16)? as usize;
+    ensure!(
+        archive.get(cd..cd + 4) == Some(b"PK\x01\x02"),
+        "invalid zip central directory"
+    );
+    let method = u16_at(archive, cd + 10)?;
+    let crc = u32_at(archive, cd + 16)?;
+    let compressed = u32_at(archive, cd + 20)? as usize;
+    let size = u32_at(archive, cd + 24)? as u64;
+    let name_len = u16_at(archive, cd + 28)? as usize;
+    ensure!(
+        archive.get(cd + 46..cd + 46 + name_len) == Some(b"oms.exe"),
+        "expected a regular file named oms.exe"
+    );
+    ensure!((1..=MAX_BINARY).contains(&size), "invalid OMS binary size");
+
+    let local = u32_at(archive, cd + 42)? as usize;
+    ensure!(
+        archive.get(local..local + 4) == Some(b"PK\x03\x04"),
+        "invalid zip local header"
+    );
+    let data_start = local + 30 + u16_at(archive, local + 26)? as usize
+        + u16_at(archive, local + 28)? as usize;
+    let data = archive
+        .get(data_start..data_start + compressed)
+        .context("truncated zip entry data")?;
+
+    let mut file = fs::File::create_new(staged)?;
+    let written = match method {
+        0 => io::copy(&mut io::Cursor::new(data), &mut file)?,
+        8 => io::copy(
+            &mut flate2::read::DeflateDecoder::new(data).take(MAX_BINARY + 1),
+            &mut file,
+        )?,
+        _ => bail!("unsupported zip compression method {method}"),
+    };
+    ensure!(written == size, "incomplete OMS binary");
+    file.sync_all()?;
+    drop(file);
+    ensure!(
+        crc32(&fs::read(staged)?) == crc,
+        "zip CRC mismatch for oms.exe"
+    );
+    Ok(())
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let mut value = i as u32;
+        for _ in 0..8 {
+            value = if value & 1 != 0 {
+                0xEDB8_8320 ^ (value >> 1)
+            } else {
+                value >> 1
+            };
+        }
+        *entry = value;
+    }
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc = table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
 }
 
 /// Check that the candidate starts and reports the version from the tag.
@@ -347,7 +504,8 @@ mod tests {
                 );
             }
         }
-        assert!(asset("windows", "x86_64").is_err());
+        assert_eq!(asset("windows", "x86_64").unwrap(), "oms-windows-x86_64.zip");
+        assert!(asset("windows", "aarch64").is_err());
         assert!(asset("linux", "arm").is_err());
     }
 
@@ -490,6 +648,75 @@ mod tests {
             assert_eq!(fs::read_to_string(&exe)?, "original");
             assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         }
+        Ok(())
+    }
+
+
+    fn stored_zip(name: &str, body: &[u8]) -> Vec<u8> {
+        let crc = crc32(body);
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // stored
+        zip.extend_from_slice(&0u16.to_le_bytes()); // time
+        zip.extend_from_slice(&0u16.to_le_bytes()); // date
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra
+        zip.extend_from_slice(name.as_bytes());
+        zip.extend_from_slice(body);
+        let cd = zip.len();
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // stored
+        zip.extend_from_slice(&0u16.to_le_bytes()); // time
+        zip.extend_from_slice(&0u16.to_le_bytes()); // date
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment
+        zip.extend_from_slice(&0u16.to_le_bytes()); // disk
+        zip.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        zip.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local offset
+        zip.extend_from_slice(name.as_bytes());
+        let cd_size = zip.len() - cd;
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&(cd_size as u32).to_le_bytes());
+        zip.extend_from_slice(&(cd as u32).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn extracts_single_oms_exe_from_zip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let staged = dir.path().join("oms.exe");
+        extract(
+            "oms-windows-x86_64.zip",
+            &stored_zip("oms.exe", b"fake exe"),
+            &staged,
+        )?;
+        assert_eq!(fs::read(&staged)?, b"fake exe");
+        let bad = dir.path().join("bad.exe");
+        assert!(extract(
+            "oms-windows-x86_64.zip",
+            &stored_zip("evil.exe", b"fake exe"),
+            &bad
+        )
+        .is_err());
+        assert!(extract("oms-windows-x86_64.zip", b"not a zip", &bad).is_err());
         Ok(())
     }
 

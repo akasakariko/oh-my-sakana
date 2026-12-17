@@ -21,14 +21,20 @@ OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，
 
 如果你之前用 `sakana` 启动 OMS，请将脚本中的命令改为 `oms`。安装程序会保留已有的 `sakana` 命令。`~/.sakana` 中的数据和 `SAKANA_*` 环境变量可继续使用。
 
-### 安装预编译版本（macOS、Linux）
+### 安装预编译版本（macOS、Linux、Windows）
 
-在 Apple Silicon 或 Intel Mac，以及 ARM64 或 x86_64 Linux 上，可以直接安装[最新发布版](https://github.com/akasakariko/oh-my-sakana/releases/latest)，无需安装 Rust。
+在 Apple Silicon 或 Intel Mac、ARM64 或 x86_64 Linux，以及 x86_64 Windows 上，可以直接安装[最新发布版](https://github.com/akasakariko/oh-my-sakana/releases/latest)，无需安装 Rust。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 oms --version
+```
+
+Windows 上在 PowerShell 中运行：
+
+```powershell
+irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 ```
 
 [安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。

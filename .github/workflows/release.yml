@@ -21,15 +21,28 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             asset: oms-darwin-aarch64
+            binary: oms
+            archive: tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
             asset: oms-darwin-x86_64
+            binary: oms
+            archive: tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: oms-linux-x86_64
+            binary: oms
+            archive: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: oms-linux-aarch64
+            binary: oms
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: oms-windows-x86_64
+            binary: oms.exe
+            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +52,7 @@ jobs:
         id: release
         env:
           VERSION: ${{ inputs.version || github.ref_name }}
+        shell: bash
         run: sh cli/release_metadata.sh "$VERSION" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -47,14 +61,25 @@ jobs:
         env:
           OMS_RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: cargo build --release --locked --manifest-path cli/Cargo.toml --target ${{ matrix.target }}
-      - name: Package
-        run: sh cli/package_release.sh "cli/target/${{ matrix.target }}/release/oms" "${{ matrix.asset }}" dist
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh cli/package_release.sh "cli/target/${{ matrix.target }}/release/${{ matrix.binary }}" "${{ matrix.asset }}" dist
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "cli/target/${{ matrix.target }}/release/oms.exe" dist/oms.exe
+          Compress-Archive -Path dist/oms.exe -DestinationPath "dist/${{ matrix.asset }}.zip" -Force
+          $hash = (Get-FileHash "dist/${{ matrix.asset }}.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Encoding ascii "dist/${{ matrix.asset }}.zip.sha256" "$hash  ${{ matrix.asset }}.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
           path: |
-            dist/${{ matrix.asset }}.tar.gz
-            dist/${{ matrix.asset }}.tar.gz.sha256
+            dist/${{ matrix.asset }}.${{ matrix.archive }}
+            dist/${{ matrix.asset }}.${{ matrix.archive }}.sha256
 
   release:
     needs: build
@@ -102,9 +127,10 @@ jobs:
             set -- --prerelease
             notes='Preview: download the archive for your platform and its .sha256 file from the assets below. Verify the checksum before extracting `oms`. The installer and `oms update` only install stable releases.'
           else
-            notes="Install: \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh\`"
+            notes="Install (macOS/Linux): \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh\`
+          Install (Windows): \`irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex\`"
           fi
-          gh release create "$VERSION" dist/*.tar.gz dist/*.tar.gz.sha256 "$@" \
+          gh release create "$VERSION" dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.zip dist/*.zip.sha256 "$@" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Oh My Sakana $VERSION" \
             --notes "$notes"

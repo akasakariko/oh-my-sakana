@@ -215,3 +215,39 @@ jobs:
         command: clippy
         args: --tests -- -D warnings
         directory: ${{ matrix.dir }}
+
+  windows:
+    needs: std_modules
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: cli
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Download std module components
+      uses: actions/download-artifact@v8
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    # Symlinks do not survive a Windows checkout; copy the components in.
+    - name: Copy embedded std modules
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+        Get-ChildItem "$env:RUNNER_TEMP/std-modules" -Directory | ForEach-Object {
+          $name = $_.Name
+          Copy-Item "$($_.FullName)/$name.wasm" "std_modules/$name/$name.wasm" -Force
+          Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+          Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+        }
+    - name: Build CLI
+      run: cargo build --locked --manifest-path cli/Cargo.toml
+    - name: Smoke test
+      shell: pwsh
+      run: ./cli/target/debug/oms.exe --version
