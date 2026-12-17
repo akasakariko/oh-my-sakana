@@ -260,6 +260,20 @@ def exercise(binary, a, b, root):
                             capture_output=True, timeout=30)
     assert denied.returncode and b"unavailable provider" in denied.stderr
     assert not any(e[2] == old_id for e in b.events)
+    # The same URL with another key is a different account until explicit rebind.
+    (config / "providers.json").write_text(json.dumps({"providers": [a.config(), b.config()]}))
+    a.key = env["A_KEY"] = secrets.token_hex(16)
+    prev = len(a.events)
+    denied = subprocess.run([binary, "resume", old_id], cwd=work, env=env,
+                            capture_output=True, timeout=30)
+    assert denied.returncode and b"unavailable provider or different credentials" in denied.stderr
+    assert b"--model provider/model resume" in denied.stderr
+    assert not any(e[0] == "/responses" for e in a.events[prev:])
+    resume_turn(["--model", "a/vendor/shared", "resume", old_id], a, "explicit-rebind")
+    rebound = next(e for e in a.events[prev:] if e[0] == "/responses")
+    assert rebound[1] and "unique-session-A" in json.dumps(rebound[3]["input"])
+    assert "opaque-a" not in json.dumps(rebound[3]["input"])
+    resume_turn(["resume", old_id], a, "resume-after-rebind")
     resume_turn(["--model", "b/vendor/shared", "resume", old_id], b, "explicit-new-destination")
 
 

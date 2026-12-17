@@ -199,9 +199,13 @@ remove other providers; use an explicit model if a gateway lacks `/models`.
 With a single legacy provider and no cached catalog, slash-containing names stay literal; use a bare slug to select an unprefixed model. With a catalog, an exact suffix wins, then an exact literal model ID.
 New sessions record their provider/account, endpoint identity and wire model.
 Opening one with `/resume` or `oms resume` restores that destination even
-after a global picker change. If it is unavailable, restore the configuration
-or use an explicit `oms --model provider/model resume SESSION` to authorize
-a different destination. An old transcript without provider information is
+after a global picker change. A hashed binding (not the API key) identifies
+API-key accounts; use a randomly generated token if your gateway needs one.
+Even a legitimate key rotation needs explicit rebind because OMS cannot tell
+whether the new key belongs to the same account. If the destination changes,
+restore the original endpoint/key or run
+`oms --model provider/model resume SESSION` to authorize the new destination.
+An old transcript without provider information is
 readable; choose a model explicitly before sending it. On a provider/model
 switch, visible history and function calls/results carry over; private
 reasoning and opaque provider output items do not.

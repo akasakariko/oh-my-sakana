@@ -74,7 +74,7 @@ impl ClientSettings {
         if let Some(row) = store.get(id)? {
             let provider = if let Some(key) = &row.provider {
                 providers::configured().iter().find(|p| p.session_key() == *key)
-                    .with_context(|| format!("session {id} uses unavailable provider {key}; restore its configuration or explicitly run oms --model provider/model resume {id}"))?
+                    .with_context(|| format!("session {id} uses an unavailable provider or different credentials; restore the original endpoint and key, or explicitly run oms --model provider/model resume {id} to rebind it"))?
             } else {
                 // No endpoint was recorded by older versions. Don't invent one;
                 // retain the legacy default and the session's literal wire slug.

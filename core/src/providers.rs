@@ -191,16 +191,32 @@ impl Provider {
         }
     }
 
-    /// Bind saved conversations and opaque output to the actual destination,
-    /// not just a reusable alias. Never persist a URL that might contain a key.
+    /// Binding used by the CLI to look up the currently configured destination.
     pub fn session_key(&self) -> String {
+        let key = (!self.is_chatgpt()).then(|| self.api_key_from_env().unwrap_or_default());
+        self.session_key_for(&self.resolved_base_url(), key.as_deref())
+    }
+
+    /// Bind saved conversations and opaque output to the actual transport.
+    /// Never persist the endpoint URL or API key. The versioned API binding
+    /// intentionally cannot match an old, endpoint-only binding, even without
+    /// a key: we don't know if the older client sent a bearer credential.
+    pub(crate) fn session_key_for(&self, url: &str, api_key: Option<&str>) -> String {
         use sha2::{Digest, Sha256};
-        let url = self.resolved_base_url();
-        format!(
-            "{}@{:x}",
-            self.cache_key(),
-            Sha256::digest(url.trim_end_matches('/').as_bytes())
-        )
+        let namespace = self.cache_key();
+        let endpoint = Sha256::digest(url.trim_end_matches('/').as_bytes());
+        let Some(key) = api_key else {
+            // ChatGPT already enforces the signed identity for a local account
+            // label, so changing/refreshing OAuth tokens does not break resume.
+            return format!("{namespace}@{endpoint:x}");
+        };
+        let mut h = Sha256::new();
+        h.update(b"oh-my-sakana/responses-account/v1\0");
+        h.update(namespace.as_bytes());
+        h.update([0]);
+        h.update(endpoint);
+        h.update(key.as_bytes());
+        format!("{namespace}@api-v1:{:x}", h.finalize())
     }
 
     /// A safe initial wire slug for explicitly enabled built-ins.

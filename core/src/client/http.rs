@@ -161,7 +161,11 @@ impl Client {
             }
         }
         self.catalog_ref = Some(format!("{}/{}", provider.id, self.model));
-        self.provider_key = Some(provider.session_key());
+        let api_key = match &self.auth {
+            Auth::ApiKey(key) => Some(key.as_str()),
+            Auth::ChatGpt => None,
+        };
+        self.provider_key = Some(provider.session_key_for(&self.base_url, api_key));
         self
     }
 
@@ -447,7 +451,11 @@ mod tests {
             }))
             .unwrap()
         };
-        let a = Client::new("https://a.invalid", "", "same").with_provider(&provider("a"));
+        let provider_a = provider("a");
+        let a = Client::new("https://a.invalid", "test-key-original", "same")
+            .with_provider(&provider_a);
+        let other_key =
+            Client::new("https://a.invalid", "test-key-changed", "same").with_provider(&provider_a);
         let b = Client::new("https://b.invalid", "", "same").with_provider(&provider("b"));
         let mut reply = Message::assistant("checking").with_tool_calls([super::super::protocol::ToolCall {
             id: "call-123".into(), kind:"function".into(),
@@ -459,7 +467,7 @@ mod tests {
         let payload =
             |client: &Client| client.build_request_payload(&messages, &[])["input"].to_string();
         assert!(payload(&a).contains("only-source"));
-        for other in [b, a.with_model("different")] {
+        for other in [b, other_key, a.with_model("different")] {
             let history = payload(&other);
             assert!(!history.contains("only-source") && !history.contains("opaque-tool-id"));
             assert!(history.contains("checking") && history.contains("done"));
