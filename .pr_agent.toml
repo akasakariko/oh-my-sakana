@@ -13,3 +13,6 @@ pr_actions = ["opened", "reopened", "ready_for_review"]
 [pr_reviewer]
 require_score_review = true
 require_tests_review = true
+
+[litellm]
+add_session_id_to_requests = true
