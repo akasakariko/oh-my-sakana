@@ -10,6 +10,7 @@ use cap_fs_ext::DirExt;
 use tokio_util::sync::CancellationToken;
 
 use super::{fs, BuiltinModule};
+use crate::error::ToolCancelled;
 use crate::pathutils::{open_parent_nofollow, resolve_symlinks};
 use crate::policy::Policy;
 use crate::tools::macros::define_tool;
@@ -83,7 +84,7 @@ fn search(
             continue;
         };
         for entry in children {
-            ensure!(!cancel.is_cancelled(), "search cancelled");
+            ensure!(!cancel.is_cancelled(), ToolCancelled("search cancelled"));
             entries += 1;
             if entries > 10_000 || bytes_left == 0 || output.len() >= 16_384 {
                 partial = true;

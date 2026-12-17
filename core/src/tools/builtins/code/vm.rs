@@ -11,6 +11,7 @@ use wasmtime::{
 };
 use wasmtime_wasi::{p1, WasiCtxBuilder};
 
+use crate::error::ToolCancelled;
 use crate::wasm_runtime::{run_wasm_with_deadline, shared_engine, store_limits};
 
 static MODULE: LazyLock<Result<Module, String>> = LazyLock::new(|| {
@@ -97,10 +98,11 @@ pub(super) fn run<T>(
 
 impl Vm<'_> {
     fn call<P: WasmParams, R: WasmResults>(&mut self, name: &str, args: P) -> Result<R> {
-        ensure!(
-            !self.store.data().interrupted(),
-            "code cancelled or timed out"
-        );
+        let state = self.store.data();
+        if state.cancel.is_cancelled() {
+            bail!(ToolCancelled("code cancelled"));
+        }
+        ensure!(Instant::now() < state.deadline, "code timed out");
         self.instance
             .get_typed_func::<P, R>(&mut *self.store, name)
             .map_err(|e| anyhow!("{name}: {e}"))?

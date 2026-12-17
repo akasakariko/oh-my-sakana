@@ -32,6 +32,7 @@ use crate::constants::tool::auth::MAX_CREDENTIAL_BYTES;
 use crate::constants::wasm_runtime::MAX_OUTPUT_BYTES as DEFAULT_MAX_OUTPUT_BYTES;
 use crate::constants::wasm_runtime::MEMORY_MB as DEFAULT_MEMORY_MB;
 use crate::constants::wasm_runtime::TIMEOUT_MS as DEFAULT_TIMEOUT_MS;
+use crate::error::ToolCancelled;
 use crate::pathutils::native_separators;
 use crate::policy::Policy;
 use crate::project_config::{
@@ -902,7 +903,7 @@ pub async fn invoke_wasm_tool(
             // "cancelled" while a writer may still land a file would hand the
             // session a result the disk then contradicts.
             let _ = (&mut task).await;
-            anyhow::bail!("cancelled")
+            anyhow::bail!(ToolCancelled("cancelled"))
         }
         joined = &mut task => joined.context("join wasm tool worker")?,
     }
