@@ -23,7 +23,7 @@ pub(in crate::tui) use fence::tail_source;
 #[cfg(test)]
 pub(in crate::tui) use stream::stream_commit_boundary;
 pub(in crate::tui) use stream::{visible_live, BoundaryScanner};
-pub(in crate::tui) use wrap::{word_rows, wrap_plain, wrap_words};
+pub(in crate::tui) use wrap::{preserved_rows, word_rows, wrap_plain, wrap_words};
 
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};

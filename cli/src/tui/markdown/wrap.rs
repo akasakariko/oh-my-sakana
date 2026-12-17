@@ -1,6 +1,6 @@
 //! Display-column-aware wrapping: styled inline spans and plain text.
 
-use crate::tui::row::{Join, Row};
+use crate::tui::row::{Join, Row, TabFragment};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -209,6 +209,42 @@ pub(in crate::tui) fn wrap_plain(s: &str, max: usize) -> Vec<String> {
     }
     rows.push(cur);
     rows
+}
+
+/// Wrap one logical plain-text line while retaining original tab boundaries.
+pub(in crate::tui) fn preserved_rows(
+    raw: &str,
+    max: usize,
+    style: Style,
+) -> impl Iterator<Item = Row> {
+    let mut tabs = Vec::new();
+    let expanded = crate::tui::ui::printable_with_tabs(raw, |tab| tabs.push(tab));
+    let mut tabs = tabs.into_iter().peekable();
+    let mut byte = 0;
+    wrap_plain(&expanded, max)
+        .into_iter()
+        .enumerate()
+        .map(move |(i, text)| {
+            let end = byte + text.len();
+            let mut fragments = Vec::new();
+            while let Some(tab) = tabs.peek().filter(|tab| tab.start < end) {
+                let start = byte.max(tab.start);
+                let cols_start = text[..start - byte].graphemes(true).map(cw).sum::<usize>();
+                fragments.push(TabFragment {
+                    cols: cols_start..cols_start + end.min(tab.end) - start,
+                    offset: start - tab.start,
+                    width: tab.len(),
+                });
+                if tab.end > end {
+                    break;
+                }
+                tabs.next();
+            }
+            byte = end;
+            let mut row = Row::new(Line::from(Span::styled(text, style)), Join::wrapped(i), 0);
+            row.tabs = fragments.into_boxed_slice();
+            row
+        })
 }
 
 /// [`wrap_plain`] that breaks at spaces, so words and URLs stay whole; only

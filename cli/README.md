@@ -37,8 +37,10 @@ back as new text arrives. Press `Ctrl+End` to follow the latest output again.
 Quitting restores the shell without clearing its scrollback.
 
 Drag over part of the transcript and release to copy it. A click alone does
-nothing. Visual line wraps and decorative gutters aren't copied. Use `/copy`
-for the entire last reply. Local clipboard tools confirm writes; over SSH (or
+nothing. Visual line wraps and decorative gutters aren't copied. A drag within
+one table cell copies the cell text without its padding or neighboring cells.
+Fully selected tabs in code stay tabs; selecting only some of the tab's
+display columns copies spaces. Use `/copy` for the entire last reply. Local clipboard tools confirm writes; over SSH (or
 without a local tool), OMS sends OSC 52, which your terminal must allow.
 
 Set the behavior in `$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`):

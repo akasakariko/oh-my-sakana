@@ -10,7 +10,10 @@ use serde::Deserialize;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::tui::{markdown, row::Row};
+use crate::tui::{
+    markdown,
+    row::{CellFragment, Row},
+};
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -47,12 +50,20 @@ impl CopyOnSelect {
 // (row, column) sorts in reading order, including backwards drags.
 type Point = (usize, usize);
 
+struct Gesture {
+    anchor: Point,
+    end: Point,
+    dragged: bool,
+    /// Keep a drag inside one logical grid cell independent of its neighbors.
+    cell: Option<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct Selection {
     mode: CopyOnSelect,
     pub(super) rows: Vec<Rc<Row>>,
     pub(super) size: (u16, u16),
-    gesture: Option<(Point, Point)>,
+    gesture: Option<Gesture>,
     feedback: Option<(Instant, &'static str)>,
 }
 
@@ -86,18 +97,31 @@ impl Selection {
                 self.gesture = (self.mode.enabled()
                     && pt.0 < self.rows.len()
                     && pt.1 < usize::from(self.size.0))
-                .then_some((pt, pt));
+                .then_some(Gesture {
+                    anchor: pt,
+                    end: pt,
+                    dragged: false,
+                    cell: None,
+                });
             }
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
                 let last = self.rows.len().checked_sub(1)?;
-                let (start, end) = self.gesture.as_mut()?;
-                *end = if pt.0 > last {
+                let prev = self.gesture.as_ref()?;
+                let anchor = prev.anchor;
+                let dragged = prev.dragged || matches!(event.kind, MouseEventKind::Drag(_));
+                let end = if pt.0 > last {
                     (last, usize::from(self.size.0))
                 } else {
                     pt
                 };
+                self.gesture = Some(Gesture {
+                    anchor,
+                    end,
+                    dragged,
+                    cell: self.grid_cell(anchor, end),
+                });
                 if matches!(event.kind, MouseEventKind::Up(_)) {
-                    let text = if *start == *end { None } else { self.text() };
+                    let text = self.text();
                     self.cancel();
                     return text;
                 }
@@ -107,9 +131,43 @@ impl Selection {
         None
     }
 
+    /// Endpoints in the same cell of the same logical table row select
+    /// within that cell. A drag across multiple cells keeps screen order.
+    fn grid_cell(&self, a: Point, b: Point) -> Option<usize> {
+        let (start, end) = (a.min(b), a.max(b));
+        let cell_at = |(y, x): Point| {
+            let row = &self.rows[y];
+            let x = x.checked_sub(row.prefix)?;
+            row.grid
+                .as_ref()?
+                .cells
+                .iter()
+                .position(|c| c.slot.contains(&x))
+        };
+        let col = cell_at(start)?;
+        if cell_at(end)? != col {
+            return None;
+        }
+        self.rows[start.0..=end.0]
+            .iter()
+            .skip(1)
+            .all(|row| row.grid.as_ref().is_some_and(|grid| grid.continued))
+            .then_some(col)
+    }
+
+    fn cell_fragment<'a>(&self, row: &'a Row) -> Option<&'a CellFragment> {
+        let col = self.gesture.as_ref()?.cell?;
+        row.grid.as_ref()?.cells.get(col)
+    }
+
     fn columns(&self, y: usize) -> Option<Range<usize>> {
-        let (a, b) = self.gesture?;
-        if a == b {
+        let &Gesture {
+            anchor: a,
+            end: b,
+            dragged,
+            ..
+        } = self.gesture.as_ref()?;
+        if a == b && !dragged {
             return None;
         }
         let (start, end) = (a.min(b), a.max(b));
@@ -123,8 +181,15 @@ impl Selection {
 
     /// The same whole-cell bounds drive both the highlight and the payload.
     pub(super) fn selected(&self, y: usize) -> Option<(Range<usize>, String)> {
-        let cols = self.columns(y)?;
+        let mut cols = self.columns(y)?;
         let row = self.rows.get(y)?;
+        if let Some(cell) = self.cell_fragment(row) {
+            cols.start = cols.start.max(row.prefix + cell.text.start);
+            cols.end = cols.end.min(row.prefix + cell.text.end);
+        }
+        if cols.is_empty() {
+            return None;
+        }
         let width = usize::from(self.size.0);
         let labels = || row.spans.iter().map(|s| markdown::split_link(s).0);
         let offset = match row.alignment {
@@ -161,18 +226,96 @@ impl Selection {
     }
 
     fn text(&self) -> Option<String> {
-        let (a, b) = self.gesture?;
+        let &Gesture {
+            anchor: a,
+            end: b,
+            dragged,
+            ..
+        } = self.gesture.as_ref()?;
+        if a == b && !dragged {
+            return None;
+        }
         let first = a.min(b).0;
+        let mut any_text = false;
         let mut result = String::new();
+        let mut tabs = TabRecovery::default();
         for y in first..=a.max(b).0 {
             if y != first {
-                result.push_str(self.rows[y].before.separator());
+                let row = &self.rows[y];
+                let join = self
+                    .cell_fragment(row)
+                    .map_or(row.before, |cell| cell.before);
+                result.push_str(join.separator());
             }
-            if let Some((_, text)) = self.selected(y) {
+            if let Some((cols, text)) = self.selected(y) {
+                let row = &self.rows[y];
+                for tab in &row.tabs {
+                    let start = row.prefix + tab.cols.start;
+                    let stop = row.prefix + tab.cols.end;
+                    let selected = cols.start.max(start)..cols.end.min(stop);
+                    if selected.is_empty() {
+                        continue;
+                    }
+                    let byte = result.len() + byte_at_column(&text, selected.start - cols.start);
+                    tabs.push(
+                        byte,
+                        selected.len(),
+                        tab.offset + selected.start - start,
+                        tab.width,
+                    );
+                }
+                any_text = true;
                 result.push_str(&text);
             }
         }
-        (!result.is_empty()).then_some(result)
+        tabs.restore(&mut result);
+        any_text.then_some(result)
+    }
+}
+
+/// Translate a display boundary into a byte index in selected plain text.
+fn byte_at_column(text: &str, mut col: usize) -> usize {
+    for (i, grapheme) in text.grapheme_indices(true) {
+        if col == 0 {
+            return i;
+        }
+        col = col.saturating_sub(grapheme.width());
+    }
+    text.len()
+}
+
+/// A tab can span visual rows. Reassemble it only when every painted space
+/// from that tab is present, with nothing inserted between the fragments.
+#[derive(Default)]
+struct TabRecovery {
+    pending: Option<Range<usize>>,
+    complete: Vec<Range<usize>>,
+}
+
+impl TabRecovery {
+    fn push(&mut self, byte: usize, len: usize, offset: usize, width: usize) {
+        let run = if offset == 0 {
+            Some(byte..byte + len)
+        } else {
+            self.pending
+                .take()
+                .filter(|r| r.end == byte && r.len() == offset)
+                .map(|r| r.start..byte + len)
+        };
+        self.pending = run.filter(|r| {
+            if r.len() == width {
+                self.complete.push(r.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn restore(self, text: &mut String) {
+        for span in self.complete.into_iter().rev() {
+            text.replace_range(span, "\t");
+        }
     }
 }
 
@@ -228,6 +371,68 @@ mod tests {
             s.mouse(event(Up(Left), 8, last)).as_deref(),
             Some("go to guide long👩‍💻filename")
         );
+    }
+
+    #[test]
+    fn grid_cell_selection_preserves_only_that_cells_breaks() {
+        let mut s = with_markdown(
+            "| left | right |\n| ---: | --- |\n| prefixABCDEFGHIJKL suffix<br>last | adjacent |",
+            26,
+        );
+        let start = s
+            .rows
+            .iter()
+            .position(|r| r.to_string().contains("prefix"))
+            .unwrap();
+        let end = s
+            .rows
+            .iter()
+            .position(|r| r.to_string().contains("last"))
+            .unwrap();
+        let x_start =
+            s.rows[start].prefix + s.rows[start].grid.as_ref().unwrap().cells[0].text.start;
+        let x_end = s.rows[end].prefix + s.rows[end].grid.as_ref().unwrap().cells[0].text.end - 1;
+        s.mouse(event(Down(Left), x_end as u16, end as u16));
+        s.mouse(event(Drag(Left), x_start as u16, start as u16));
+        assert_eq!(
+            s.mouse(event(Up(Left), x_start as u16, start as u16))
+                .as_deref(),
+            Some("prefixABCDEFGHIJKL suffix\nlast"),
+        );
+    }
+
+    #[test]
+    fn tabs_restore_only_when_their_entire_expansion_is_selected() {
+        let mut s = with_markdown("```make\n\t@echo hi\n```", 9);
+        // The tab starts on the first code row and continues onto the second.
+        assert!(s.rows[1].tabs[0].width > s.rows[1].tabs[0].cols.len());
+        let last = (s.rows.len() - 1) as u16;
+        s.mouse(event(Down(Left), 4, 1));
+        assert_eq!(
+            s.mouse(event(Up(Left), 8, last)).as_deref(),
+            Some("\t@echo hi")
+        );
+        s.mouse(event(Down(Left), 5, 1));
+        assert_eq!(
+            s.mouse(event(Up(Left), 8, last)).as_deref(),
+            Some("       @echo hi")
+        );
+
+        let mut s = with_markdown("```\n日\tword\tend\n```", 40);
+        s.mouse(event(Down(Left), 5, 0)); // trailing half of 日
+        assert_eq!(
+            s.mouse(event(Up(Left), 23, 0)).as_deref(),
+            Some("日\tword\tend")
+        );
+    }
+
+    #[test]
+    fn an_actual_same_cell_drag_can_copy_one_grapheme() {
+        let mut s = with_markdown("a日b", 20);
+        s.mouse(event(Down(Left), 4, 0)); // trailing half of 日
+        assert!(s.mouse(event(Drag(Left), 4, 0)).is_none());
+        assert_eq!(s.selected(0).unwrap().0, 3..5);
+        assert_eq!(s.mouse(event(Up(Left), 4, 0)).as_deref(), Some("日"));
     }
 
     #[test]

@@ -101,28 +101,18 @@ fn render_block(
             // rows become immutable scrollback, so a clipped long prompt is
             // content lost forever.
             let wrap_w = (width as usize).saturating_sub(2).max(1);
+            let style = Style::default()
+                .fg(theme::ink())
+                .add_modifier(Modifier::BOLD);
+            let gutter = Span::styled(
+                format!("{} ", theme::glyph::GUTTER),
+                Style::default().fg(theme::brand_soft()),
+            );
             for l in text.split('\n') {
-                for (i, row) in markdown::wrap_plain(&ui::printable(l), wrap_w)
-                    .into_iter()
-                    .enumerate()
-                {
-                    out.push(Row::new(
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{} ", theme::glyph::GUTTER),
-                                Style::default().fg(theme::brand_soft()),
-                            ),
-                            Span::styled(
-                                row,
-                                Style::default()
-                                    .fg(theme::ink())
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                        ]),
-                        Join::wrapped(i),
-                        2,
-                    ));
-                }
+                out.extend(
+                    markdown::preserved_rows(l, wrap_w, style)
+                        .map(|row| row.gutter(gutter.clone())),
+                );
             }
         }
         Block::Assistant(text) => {
@@ -703,18 +693,10 @@ impl App {
                 let wrap_w = (width as usize).saturating_sub(2).max(1);
                 let mut opens = self.transcript.opens_reply(self.transcript.blocks.len());
                 for source in live.split('\n') {
-                    for (i, piece) in markdown::wrap_plain(&ui::printable(source), wrap_w)
-                        .into_iter()
-                        .enumerate()
+                    for row in
+                        markdown::preserved_rows(source, wrap_w, Style::default().fg(theme::ink()))
                     {
-                        out.push(
-                            Row::new(
-                                Line::from(Span::styled(piece, Style::default().fg(theme::ink()))),
-                                Join::wrapped(i),
-                                0,
-                            )
-                            .gutter(reply_gutter(opens)),
-                        );
+                        out.push(row.gutter(reply_gutter(opens)));
                         opens = false;
                     }
                 }

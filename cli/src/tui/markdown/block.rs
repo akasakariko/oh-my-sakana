@@ -8,8 +8,8 @@ use super::fence::{is_closing_fence, is_markdown_lang, parse_fence};
 use super::inline::{comment_only_lines, parse_inline};
 use super::line_width;
 use super::table;
-use super::wrap::{cw, wrap_inline, wrap_plain, Indent};
-use crate::tui::row::{Join, Row};
+use super::wrap::{cw, preserved_rows, wrap_inline, Indent};
+use crate::tui::row::Row;
 use crate::tui::theme::{self, glyph};
 
 /// Render Markdown `src` into styled, hard-wrapped `Line`s at `width`
@@ -105,19 +105,11 @@ impl<'a> BlockRenderer<'a> {
             let code_max = self.width.saturating_sub(gutter_w).max(1);
             for line in body {
                 // Wrap long code lines: the chat only scrolls vertically.
-                for (i, row) in wrap_plain(&crate::tui::ui::printable(line), code_max)
-                    .into_iter()
-                    .enumerate()
-                {
-                    self.out.push(
-                        Row::new(
-                            Line::from(Span::styled(row, Style::default().fg(theme::muted()))),
-                            Join::wrapped(i),
-                            0,
-                        )
-                        .gutter(dim(format!("{} ", glyph::V))),
-                    );
-                }
+                let style = Style::default().fg(theme::muted());
+                self.out.extend(
+                    preserved_rows(line, code_max, style)
+                        .map(|row| row.gutter(dim(format!("{} ", glyph::V)))),
+                );
             }
         }
     }
