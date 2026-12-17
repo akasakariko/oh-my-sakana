@@ -39,6 +39,13 @@ On Windows, run in PowerShell:
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 ```
 
+Restricted PowerShell commands use [Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc)
+on compatible Windows hosts. Run `oms doctor` to check this device. Read Only
+blocks workspace writes; Workspace Write permits writes in the project, not to
+protected paths. `--deny-network` also applies inside the container. Without
+MXC, restricted commands are refused, never retried with Full Access. Local
+`.ps1` scripts are subject to the host's execution policy, capped at RemoteSigned.
+
 The [installer](install.sh) downloads the archive for your platform, verifies
 its SHA-256 checksum and installs `oms` in `~/.local/bin`. To choose another
 directory, export `OMS_INSTALL_DIR` before running the installer.
