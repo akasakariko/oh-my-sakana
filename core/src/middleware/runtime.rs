@@ -3,13 +3,14 @@
 //! Handlers run in registry priority order. Each validated action mutates the
 //! current model/tool environment before the next handler is invoked.
 
+use crate::session::SessionSidecars;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub use super::apply::SessionContinuation;
 use super::apply::{
@@ -99,16 +100,22 @@ fn write_state_file(path: &Path, state: &MiddlewareState) -> io::Result<()> {
 struct StateLease<'a> {
     slot: &'a Mutex<MiddlewareState>,
     state_file: Option<PathBuf>,
+    pinned: Option<&'a SessionSidecars>,
     original: MiddlewareState,
     value: MiddlewareState,
 }
 
 impl<'a> StateLease<'a> {
-    fn take(slot: &'a Mutex<MiddlewareState>, state_file: Option<PathBuf>) -> Self {
+    fn take(
+        slot: &'a Mutex<MiddlewareState>,
+        state_file: Option<PathBuf>,
+        pinned: Option<&'a SessionSidecars>,
+    ) -> Self {
         let value = std::mem::take(&mut *slot.lock().expect("middleware state poisoned"));
         Self {
             slot,
             state_file,
+            pinned,
             original: value.clone(),
             value,
         }
@@ -132,7 +139,11 @@ impl Drop for StateLease<'_> {
     fn drop(&mut self) {
         if self.value != self.original {
             if let Some(path) = &self.state_file {
-                if let Err(error) = write_state_file(path, &self.value) {
+                let result = match self.pinned {
+                    Some(files) => files.write_state(&self.value),
+                    None => write_state_file(path, &self.value),
+                };
+                if let Err(error) = result {
                     log::warn!("cannot save middleware state {}: {error}", path.display());
                 }
             }
@@ -175,6 +186,7 @@ pub struct MiddlewareHost {
     activation: BTreeMap<String, bool>,
     roots: Vec<PathBuf>,
     state: Mutex<MiddlewareState>,
+    pinned: OnceLock<SessionSidecars>,
     /// Scoped like `state`: sub-agents share both.
     compactions: AtomicU64,
     invoke_lock: tokio::sync::Mutex<()>,
@@ -208,6 +220,7 @@ impl MiddlewareHost {
             activation: config.module_activation_flags.clone(),
             roots,
             state: Mutex::new(BTreeMap::new()),
+            pinned: OnceLock::new(),
             compactions: AtomicU64::new(0),
             invoke_lock: tokio::sync::Mutex::new(()),
             cwd: cwd.to_owned(),
@@ -222,6 +235,7 @@ impl MiddlewareHost {
             activation: self.activation.clone(),
             roots: self.roots.clone(),
             state: Mutex::new(BTreeMap::new()),
+            pinned: OnceLock::new(),
             compactions: AtomicU64::new(0),
             invoke_lock: tokio::sync::Mutex::new(()),
             cwd: self.cwd.clone(),
@@ -269,7 +283,13 @@ impl MiddlewareHost {
 
     /// Restore one session's latest middleware state snapshot.
     pub(crate) fn restore_state(&self, session_id: &str) {
-        let state = read_state_file(&state_file_path(&self.cwd, session_id));
+        *self.state.lock().expect("middleware state poisoned") =
+            read_state_file(&state_file_path(&self.cwd, session_id));
+    }
+
+    /// Install the snapshot already validated under the session writer lease.
+    pub(crate) fn install_headless_state(&self, files: SessionSidecars, state: MiddlewareState) {
+        self.pinned.set(files).expect("new middleware host");
         *self.state.lock().expect("middleware state poisoned") = state;
     }
 
@@ -318,7 +338,7 @@ impl MiddlewareHost {
         );
         let mut audit = MiddlewarePointAudit::new(POINT_TURN_END);
         let _guard = self.invoke_lock.lock().await;
-        let mut state = StateLease::take(&self.state, self.state_file(turn));
+        let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         let mut pending = None;
         let mut pending_title = None;
         for imp in &handlers {
@@ -359,7 +379,7 @@ impl MiddlewareHost {
             return;
         }
         let _guard = self.invoke_lock.lock().await;
-        let mut state = StateLease::take(&self.state, self.state_file(turn));
+        let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         super::goal::settle_failure(&mut state, usage.total_tokens);
     }
 
@@ -400,7 +420,7 @@ impl MiddlewareHost {
         }
         let mut audit = MiddlewarePointAudit::new(point);
         let _guard = self.invoke_lock.lock().await;
-        let mut state = StateLease::take(&self.state, self.state_file(turn));
+        let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         for imp in &handlers {
             let actions = imp
                 .invoke_one(point, turn, payload.clone(), &mut state, &mut audit)
@@ -431,7 +451,7 @@ impl MiddlewareHost {
         }
         let mut audit = MiddlewarePointAudit::new(POINT_MODEL_BEFORE_CALL);
         let _guard = self.invoke_lock.lock().await;
-        let mut state = StateLease::take(&self.state, self.state_file(&turn));
+        let mut state = StateLease::take(&self.state, self.state_file(&turn), self.pinned.get());
         let mut short_circuit = None;
         for imp in &handlers {
             let payload = MiddlewareEventPayload::model_before_call(
@@ -473,7 +493,7 @@ impl MiddlewareHost {
         }
         let mut audit = MiddlewarePointAudit::new(POINT_MODEL_AFTER_RESPONSE);
         let _guard = self.invoke_lock.lock().await;
-        let mut state = StateLease::take(&self.state, self.state_file(turn));
+        let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         for imp in &handlers {
             let payload = MiddlewareEventPayload::model_after_response((&*reply).into());
             let actions = imp
@@ -505,7 +525,7 @@ impl MiddlewareHost {
         }
         let mut audit = MiddlewarePointAudit::new(POINT_TOOL_BEFORE_EXECUTE);
         let _guard = self.invoke_lock.lock().await;
-        let mut state = StateLease::take(&self.state, self.state_file(turn));
+        let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         let mut gate = GateOutcomes::default();
         let capabilities: Vec<super::types::ToolCapability> =
             declared.iter().copied().map(Into::into).collect();
@@ -577,7 +597,7 @@ impl MiddlewareHost {
             .collect();
         let mut audit = MiddlewarePointAudit::new(POINT_TOOL_AFTER_EXECUTE);
         let _guard = self.invoke_lock.lock().await;
-        let mut state = StateLease::take(&self.state, self.state_file(turn));
+        let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         for imp in &changers {
             let payload = tool_after_payload(call, output, &edits, media, success, used);
             let actions = imp
@@ -704,6 +724,7 @@ impl Clone for MiddlewareHost {
             activation: self.activation.clone(),
             roots: self.roots.clone(),
             state: Mutex::new(self.state_snapshot()),
+            pinned: self.pinned.clone(),
             compactions: AtomicU64::new(self.compaction_count()),
             invoke_lock: tokio::sync::Mutex::new(()),
             cwd: self.cwd.clone(),
@@ -962,19 +983,19 @@ mod tests {
         )]));
 
         {
-            let _lease = StateLease::take(&state, Some(path.clone()));
+            let _lease = StateLease::take(&state, Some(path.clone()), None);
         }
         assert!(!path.exists());
 
         {
-            let mut lease = StateLease::take(&state, Some(path.clone()));
+            let mut lease = StateLease::take(&state, Some(path.clone()), None);
             lease.get_mut(&module_id).unwrap()["count"] = serde_json::json!(2);
             lease.get_mut(&module_id).unwrap()["_private"] = serde_json::json!(true);
         }
         assert_eq!(read_state_file(&path), *state.lock().unwrap());
 
         {
-            let mut lease = StateLease::take(&state, Some(path.clone()));
+            let mut lease = StateLease::take(&state, Some(path.clone()), None);
             lease.remove(&module_id);
         }
         assert!(!path.exists());

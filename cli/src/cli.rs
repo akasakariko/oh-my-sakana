@@ -113,8 +113,22 @@ pub struct Cli {
     )]
     pub output_last_message: Option<PathBuf>,
 
+    #[command(flatten)]
+    pub resume_args: ExecResume,
+
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+/// Session selection for one non-interactive turn.
+#[derive(clap::Args, Debug, Default)]
+pub struct ExecResume {
+    /// Continue this workspace's indexed session by ID or name, or use --resume --last.
+    #[arg(long, value_name = "SESSION", num_args = 0..=1)]
+    pub resume: Option<Option<String>>,
+    /// With --resume, use the most recent session in this workspace.
+    #[arg(long, requires = "resume")]
+    pub last: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -124,6 +138,8 @@ pub enum Command {
     Exec {
         /// The prompt to run.
         prompt: Option<String>,
+        #[command(flatten)]
+        resume_args: ExecResume,
     },
     /// Reopen a past session of this workspace in the terminal UI.
     ///
@@ -267,6 +283,13 @@ impl Cli {
             )
             .exit();
         }
+        if args.resume_args.resume.is_some() && args.prompt.is_none() {
+            clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "use --resume with `oms -p` or after `oms exec`\n",
+            )
+            .exit();
+        }
         args
     }
 
@@ -405,7 +428,7 @@ mod tests {
     fn exec_and_prompt_shorthand() {
         let r = parse(&["exec", "fix it", "--json", "-o", "out.md"]);
         match &r.command {
-            Some(Command::Exec { prompt }) => assert_eq!(prompt.as_deref(), Some("fix it")),
+            Some(Command::Exec { prompt, .. }) => assert_eq!(prompt.as_deref(), Some("fix it")),
             other => panic!("expected Exec, got {other:?}"),
         }
         assert!(r.json);
@@ -415,7 +438,7 @@ mod tests {
         );
         assert!(matches!(
             parse(&["exec"]).command,
-            Some(Command::Exec { prompt: None })
+            Some(Command::Exec { prompt: None, .. })
         ));
         // The output flags ride the `-p` shorthand too.
         let r = parse(&["-p", "hello", "--json", "-o", "out.md"]);

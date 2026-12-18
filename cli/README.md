@@ -130,10 +130,15 @@ oms exec "run cargo test and summarize any failures"
 # Stdin pipeline
 echo "review the current git diff for bugs" | oms -p
 cat prompt.txt | oms exec -
+oms exec --resume "sample note" "Summarize the last turn"
+oms exec --resume --last --json "What remains?"
+printf "Continue" | oms -p --resume "$session_id"
 
 # Machine-readable JSONL event stream on stdout + save final message
 oms exec "generate release notes" --json -o RELEASE_NOTES.md
 ```
+
+Headless resume selects an indexed session from the current workspace (or `-C DIR`) by ID, unambiguous partial ID, or name. It uses the recorded provider, account, and model, not the defaults for a new chat. The JSONL `thread.started.thread_id` is the original ID. An unavailable, ambiguous, busy, damaged, or queued session fails without starting another one. Scripts can distinguish selection failures via `error.code` (`session.no_match`, `session.ambiguous`, `session.missing_transcript`, or `session.locked`). Use interactive resume to resolve pending input or change the destination.
 
 ### Global & headless flags
 

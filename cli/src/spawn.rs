@@ -73,6 +73,17 @@ pub struct ClientSettings {
     pub startup_warning: Option<String>,
 }
 
+/// Locate exactly the provider/account recorded for a transcript.
+pub fn recorded_provider(
+    row: &sakanacode_core::session::store::SessionRow,
+) -> Result<&'static providers::Provider> {
+    let key = row.provider.as_ref().context(
+        "no recorded provider for this session; choose a destination interactively first",
+    )?;
+    providers::configured().iter().find(|p| p.session_key() == *key)
+        .with_context(|| format!("session {} uses an unavailable provider or different credentials; restore the original endpoint and key, or explicitly run oms --model provider/model resume {} to rebind it", row.id, row.id))
+}
+
 impl ClientSettings {
     /// Unknown old destinations may be read, but never implicitly receive a
     /// transcript via a guessed provider on the next prompt.
@@ -91,9 +102,8 @@ impl ClientSettings {
             return Ok(restored);
         }
         if let Some(row) = store.get(id)? {
-            let provider = if let Some(key) = &row.provider {
-                providers::configured().iter().find(|p| p.session_key() == *key)
-                    .with_context(|| format!("session {id} uses an unavailable provider or different credentials; restore the original endpoint and key, or explicitly run oms --model provider/model resume {id} to rebind it"))?
+            let provider = if row.provider.is_some() {
+                recorded_provider(&row)?
             } else {
                 // No endpoint was recorded by older versions. Don't invent one;
                 // retain the legacy default and the session's literal wire slug.
@@ -141,6 +151,54 @@ impl ClientSettings {
             }
         }
         self.effort = default;
+    }
+
+    /// Validate the restored model and effort against its own provider.
+    pub async fn prepare_destination(&mut self, fresh: bool) -> Result<()> {
+        use sakanacode_core::{chatgpt, model_catalog, providers};
+
+        let (provider, slug) = providers::selection(&self.model)?;
+        if provider.is_chatgpt() {
+            chatgpt::check()?;
+            let ids = model_catalog::refresh_provider(provider).await?;
+            if !ids.iter().any(|id| id == slug) {
+                // Never change the saved model on resume, or a model explicitly
+                // chosen to rebind an existing session.
+                anyhow::ensure!(fresh, "ChatGPT account does not offer {slug}");
+                let id = ids.first().ok_or_else(|| {
+                    anyhow::anyhow!("no models available for this ChatGPT account")
+                })?;
+                if self.model_named {
+                    self.startup_warning = Some(format!("{slug} is not available for this ChatGPT account. Using {id}; run /model to choose another"));
+                }
+                self.model = provider.reference(id);
+            }
+            self.validate_effort();
+        } else if self.effort.is_some()
+            && provider.needs_effort_catalog(slug, self.effort.as_deref())
+        {
+            // Startup and in-session resume can target a different provider from
+            // the global preferences. Only load the restored destination's catalog.
+            model_api_key(provider)?;
+            let fetched = model_catalog::refresh_provider(provider).await.is_ok();
+            if fetched && !provider.needs_effort_catalog(slug, self.effort.as_deref()) {
+                self.validate_effort();
+            } else {
+                // Keep the saved selection on the session. While it is unverified
+                // the wire guard omits it; a later successful discovery can restore it.
+                let reason = if fetched {
+                    "catalog does not describe this model’s effort"
+                } else {
+                    "catalog unavailable"
+                };
+                self.startup_warning = Some(format!(
+                    "{} {reason}; using the provider default and retaining the requested effort",
+                    provider.id
+                ));
+            }
+        }
+
+        Ok(())
     }
 
     pub fn client(&self, frontend: &str) -> Result<LlmClient> {

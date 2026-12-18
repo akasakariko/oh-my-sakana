@@ -92,37 +92,105 @@ pub fn latest_session(store: &SessionStore, cwd: &Path) -> Option<SessionSummary
 /// conversation is worse than refusing. Damaged sessions resolve too, so the
 /// caller can say WHY it refused rather than claiming nothing matched.
 pub fn resolve_session(store: &SessionStore, cwd: &Path, needle: &str) -> Option<SessionSummary> {
-    let needle = needle.trim();
-    if needle.is_empty() {
-        return None;
-    }
-    let lower = needle.to_lowercase();
-    let sessions = list_sessions(store, cwd);
-    if let Some(exact) = sessions.iter().find(|s| s.transcript.id == needle) {
-        return Some(exact.clone());
-    }
-    if let Some(named) = unique_match(&sessions, |s| {
-        s.name.as_deref().is_some_and(|n| n.to_lowercase() == lower)
-    }) {
-        return Some(named);
-    }
-    unique_match(&sessions, |s| {
-        s.name
-            .as_deref()
-            .is_some_and(|n| n.to_lowercase().contains(&lower))
-    })
-    .or_else(|| unique_match(&sessions, |s| s.transcript.id.starts_with(needle)))
-    .or_else(|| unique_match(&sessions, |s| s.transcript.id.ends_with(needle)))
+    let rows = list_sessions(store, cwd);
+    let index = match_selector(
+        needle,
+        false,
+        rows.iter()
+            .map(|r| (r.transcript.id.as_str(), r.name.as_deref())),
+    )
+    .ok()
+    .flatten()?;
+    rows.into_iter().nth(index)
 }
 
-/// The one session satisfying `pred`, or `None` when none or several do.
-fn unique_match(
-    sessions: &[SessionSummary],
-    pred: impl Fn(&SessionSummary) -> bool,
-) -> Option<SessionSummary> {
-    let mut matches = sessions.iter().filter(|s| pred(s));
-    let first = matches.next()?;
-    matches.next().is_none().then(|| first.clone())
+#[derive(Debug)]
+pub enum SessionMatchError {
+    Missing,
+    Ambiguous,
+}
+
+impl std::fmt::Display for SessionMatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "no matching session",
+            Self::Ambiguous => "ambiguous session selector",
+        })
+    }
+}
+
+impl std::error::Error for SessionMatchError {}
+
+/// Unlike the picker, unattended resume may not adopt unindexed files from
+/// another workspace, or fall back to a different conversation.
+pub fn indexed_resume(
+    store: &SessionStore,
+    cwd: &Path,
+    needle: Option<&str>,
+    last: bool,
+) -> Result<SessionRow> {
+    let rows: Vec<_> = store
+        .list(Some(cwd))?
+        .into_iter()
+        .filter(|r| r.turns > 0)
+        .collect();
+    match (needle, last) {
+        (None, true) => rows.into_iter().next().ok_or_else(|| {
+            anyhow::Error::new(SessionMatchError::Missing)
+                .context(format!("no past sessions in {} to resume", cwd.display()))
+        }),
+        (Some(needle), false) => {
+            let i = match_selector(
+                needle,
+                true,
+                rows.iter().map(|r| (r.id.as_str(), r.name.as_deref())),
+            )?
+            .ok_or_else(|| {
+                anyhow::Error::new(SessionMatchError::Missing).context(format!(
+                    "no unique session in {} matches {needle:?}",
+                    cwd.display()
+                ))
+            })?;
+            Ok(rows.into_iter().nth(i).expect("matched row"))
+        }
+        _ => anyhow::bail!("use --resume SESSION or --resume --last"),
+    }
+}
+
+fn match_selector<'a>(
+    needle: &str,
+    strict: bool,
+    rows: impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone,
+) -> std::result::Result<Option<usize>, SessionMatchError> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    let lower = needle.to_lowercase();
+    // In a script an ambiguity at a higher priority must not turn into a
+    // unique match for a different session at a lower priority. The picker
+    // keeps its historical matching behavior.
+    for tier in 0..5 {
+        let mut found = rows
+            .clone()
+            .enumerate()
+            .filter(|(_, (id, name))| match tier {
+                0 => *id == needle,
+                1 => name.is_some_and(|n| n.to_lowercase() == lower),
+                2 => name.is_some_and(|n| n.to_lowercase().contains(&lower)),
+                3 => id.starts_with(needle),
+                _ => id.ends_with(needle),
+            });
+        if let Some((i, _)) = found.next() {
+            if found.next().is_none() {
+                return Ok(Some(i));
+            }
+            if strict {
+                return Err(SessionMatchError::Ambiguous);
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Copy session `source_id` of `cwd` into a new session and return its id.
