@@ -629,3 +629,52 @@ fn unmerged_ignore_rules_withhold_only_the_affected_untracked_subtree() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn stat_fast_path_still_detects_same_length_racy_and_mode_edits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir_all(root.join("nested/dir")).unwrap();
+    let kept = root.join("nested/dir/kept.txt");
+    let same_len = root.join("nested/dir/same_len.txt");
+    let mode_only = root.join("nested/dir/mode_only.sh");
+    fs::write(&kept, "unchanged\n").unwrap();
+    fs::write(&same_len, "aaaa\n").unwrap();
+    fs::write(&mode_only, "#!/bin/sh\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+
+    // Racy same-second, same-length edit right after writing the index.
+    fs::write(&same_len, "bbbb\n").unwrap();
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(
+        report.changes[0].label,
+        "unstaged  nested/dir/same_len.txt  +1 −1"
+    );
+
+    // Non-racy index timestamp: mode-only change and clean sibling stay exact.
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "second"]);
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    let idx = fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(".git/index"))
+        .unwrap();
+    idx.set_modified(future).unwrap();
+
+    let clean = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(clean.changes.is_empty() && !clean.partial);
+
+    fs::set_permissions(&mode_only, fs::Permissions::from_mode(0o755)).unwrap();
+    let chmod_report = oms_worktree::read(root, &|_| true).unwrap();
+    assert_eq!(chmod_report.changes.len(), 1);
+    assert_eq!(
+        chmod_report.changes[0].label,
+        "unstaged  nested/dir/mode_only.sh  · mode 100644 → 100755"
+    );
+}

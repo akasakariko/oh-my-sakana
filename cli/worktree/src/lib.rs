@@ -13,7 +13,7 @@ use gix_index::entry::Stage;
 use gix_object::Kind;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsStr,
     io,
     path::{Path, PathBuf},
@@ -43,10 +43,17 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct IndexEntry {
+    entry: Entry,
+    stat: gix_index::entry::Stat,
+}
+
 struct Scan<'a> {
     root: &'a Path,
     allowed: &'a dyn Fn(&Path) -> bool,
-    index: BTreeMap<String, Entry>,
+    index: BTreeMap<String, IndexEntry>,
+    index_mtime: Option<(i64, u32)>,
     // Nonzero index stages are alternative versions, not normal staged files.
     conflicts: BTreeMap<String, u8>,
     store: Store,
@@ -112,6 +119,7 @@ pub fn read_with_homes(
         root,
         allowed: &permitted,
         index: BTreeMap::new(),
+        index_mtime: None,
         conflicts: BTreeMap::new(),
         store: Store::new(git),
         report: Report::default(),
@@ -162,6 +170,7 @@ impl Scan<'_> {
         ok
     }
     fn load_index(&mut self) -> Result<()> {
+        self.index_mtime = fs::index_mtime(&self.store.dir);
         let bytes = match fs::bytes(&self.store.dir, Path::new("index"), 4 * 1024 * 1024) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -199,9 +208,12 @@ impl Scan<'_> {
                 ensure!(!self.conflicts.contains_key(name), "Mixed index stages");
                 self.index.insert(
                     name.into(),
-                    Entry {
-                        mode: e.mode.bits(),
-                        id: e.id,
+                    IndexEntry {
+                        entry: Entry {
+                            mode: e.mode.bits(),
+                            id: e.id,
+                        },
+                        stat: e.stat,
                     },
                 );
             } else {
@@ -223,19 +235,26 @@ impl Scan<'_> {
         }
     }
     fn staged(&mut self, head: &BTreeMap<String, Entry>) -> Result<()> {
-        let names: BTreeSet<_> = self
-            .index
-            .keys()
-            .chain(head.keys())
-            .chain(self.conflicts.keys())
-            .cloned()
-            .collect();
+        let mut names = Vec::new();
+        for (name, idx) in &self.index {
+            if head.get(name) != Some(&idx.entry) {
+                names.push(name.clone());
+            }
+        }
+        for name in head.keys() {
+            if !self.index.contains_key(name) {
+                names.push(name.clone());
+            }
+        }
+        names.extend(self.conflicts.keys().cloned());
+        names.sort();
+        names.dedup();
         for n in names {
             if !self.room() {
                 break;
             }
             let a = head.get(&n).copied();
-            let b = self.index.get(&n).copied();
+            let b = self.index.get(&n).map(|idx| idx.entry);
             let conflict = self.conflicts.get(&n);
             if (a == b && conflict.is_none()) || !(self.allowed)(&self.root.join(&n)) {
                 continue;
@@ -272,19 +291,62 @@ impl Scan<'_> {
         Ok(())
     }
     fn worktree(&mut self, dir: &Dir) -> Result<()> {
-        for (n, entry) in self.index.clone() {
+        let index = std::mem::take(&mut self.index);
+        let result = self.worktree_entries(dir, &index);
+        self.index = index;
+        result
+    }
+    fn worktree_entries(
+        &mut self,
+        dir: &Dir,
+        index: &BTreeMap<String, IndexEntry>,
+    ) -> Result<()> {
+        let mut dirs = fs::DirCache::new(dir);
+        for (n, idx_entry) in index {
             if !self.room() {
                 break;
             }
-            if !(self.allowed)(&self.root.join(&n)) {
-                continue;
-            }
+            let entry = idx_entry.entry;
             if !entry.regular() {
+                if !(self.allowed)(&self.root.join(n)) {
+                    continue;
+                }
                 self.partial = true;
                 continue;
             }
-            let path = Path::new(&n);
-            let working = match fs::read_file(dir, path, TEXT) {
+            let path = Path::new(n);
+            let parent = path.parent().unwrap_or_else(|| Path::new(""));
+            let Some(leaf) = path.file_name() else {
+                if !(self.allowed)(&self.root.join(n)) {
+                    continue;
+                }
+                self.partial = true;
+                continue;
+            };
+            let meta = dirs
+                .parent(parent)
+                .and_then(|parent_dir| parent_dir.symlink_metadata(leaf));
+            if let Ok(meta) = &meta {
+                if fs::stat_matches_index(
+                    meta,
+                    &idx_entry.stat,
+                    entry.mode,
+                    self.index_mtime,
+                    TEXT,
+                ) {
+                    continue;
+                }
+            }
+            if !(self.allowed)(&self.root.join(n)) {
+                continue;
+            }
+            let opened = match meta {
+                Ok(meta) => dirs
+                    .parent(parent)
+                    .and_then(|parent_dir| fs::read_file_with_meta(parent_dir, leaf, &meta, TEXT)),
+                Err(err) => Err(err),
+            };
+            let working = match opened {
                 Ok(b) => Some(b),
                 Err(e)
                     if matches!(
@@ -300,7 +362,7 @@ impl Scan<'_> {
                     self.partial = true;
                     self.report.changes.push(Change::summary(
                         "unreviewed",
-                        &n,
+                        n,
                         "working file unavailable; change not determined",
                     ));
                     continue;
@@ -316,7 +378,7 @@ impl Scan<'_> {
                     if let Some(detail) = &mode {
                         self.report
                             .changes
-                            .push(Change::summary("unstaged", &n, detail));
+                            .push(Change::summary("unstaged", n, detail));
                     }
                     continue;
                 }
@@ -327,7 +389,7 @@ impl Scan<'_> {
             let change = match self.blob(Some(entry)) {
                 Ok(a) => Change::compare(
                     "unstaged",
-                    &n,
+                    n,
                     &a,
                     working
                         .as_ref()
@@ -335,7 +397,7 @@ impl Scan<'_> {
                         .unwrap_or_default(),
                     detail.as_deref(),
                 ),
-                Err(_) => Change::summary("unstaged", &n, "bounded preview unavailable")
+                Err(_) => Change::summary("unstaged", n, "bounded preview unavailable")
                     .with_detail(detail.as_deref()),
             };
             self.report.changes.push(change);
@@ -393,12 +455,18 @@ impl Scan<'_> {
                 self.partial = true;
                 continue;
             }
+            let kind = entry.file_type()?;
             let path = base.join(s);
+            let name = index_path(&path)?;
+            if !kind.is_dir()
+                && (self.index.contains_key(&name) || self.conflicts.contains_key(&name))
+            {
+                continue;
+            }
             let full = self.root.join(&path);
             if !(self.allowed)(&full) {
                 continue;
             }
-            let kind = entry.file_type()?;
             if rules
                 .iter()
                 .rev()
@@ -408,7 +476,6 @@ impl Scan<'_> {
             {
                 continue;
             }
-            let name = index_path(&path)?;
             // A directory can replace an indexed file: the file disappeared,
             // but its new children are untracked. Never enter submodules.
             // A conflicted path has index entries but no stage-zero entry.
@@ -425,7 +492,7 @@ impl Scan<'_> {
             if self
                 .index
                 .get(&name)
-                .is_some_and(|e| !kind.is_dir() || e.mode == 0o160000)
+                .is_some_and(|e| !kind.is_dir() || e.entry.mode == 0o160000)
             {
                 continue;
             }

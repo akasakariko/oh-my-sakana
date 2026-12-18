@@ -6,7 +6,7 @@ use cap_std::fs::Dir;
 use gix_hash::ObjectId;
 use gix_object::Kind;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     io::{self, Read},
     path::Path,
 };
@@ -15,13 +15,86 @@ use crate::{fs, Entry, FILES};
 pub(crate) const HASH: gix_hash::Kind = gix_hash::Kind::Sha1;
 const OBJ: usize = 2 * 1024 * 1024;
 const PACKS: usize = 64 * 1024 * 1024;
+const DELTA_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const DELTA_CACHE_ENTRIES: usize = 256;
 type Pack = (
     gix_pack::index::File<Vec<u8>>,
     gix_pack::data::File<Vec<u8>>,
 );
+
+struct DeltaEntry {
+    kind: Kind,
+    compressed_size: usize,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+struct DeltaCache {
+    entries: HashMap<(u32, u64), DeltaEntry>,
+    order: VecDeque<(u32, u64)>,
+    bytes: usize,
+}
+
+impl DeltaCache {
+    fn put(&mut self, pack_id: u32, offset: u64, data: &[u8], kind: Kind, compressed_size: usize) {
+        if data.len() > DELTA_CACHE_BYTES / 2 {
+            return;
+        }
+        let key = (pack_id, offset);
+        if let Some(prev) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(prev.data.len());
+        }
+        while (self.bytes + data.len() > DELTA_CACHE_BYTES
+            || self.entries.len() >= DELTA_CACHE_ENTRIES)
+            && !self.order.is_empty()
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(evicted) = self.entries.remove(&oldest) {
+                    self.bytes = self.bytes.saturating_sub(evicted.data.len());
+                }
+            }
+        }
+        self.bytes += data.len();
+        self.entries.insert(
+            key,
+            DeltaEntry {
+                kind,
+                compressed_size,
+                data: data.to_vec(),
+            },
+        );
+        self.order.push_back(key);
+    }
+
+    fn get(&self, pack_id: u32, offset: u64, out: &mut Vec<u8>) -> Option<(Kind, usize)> {
+        let entry = self.entries.get(&(pack_id, offset))?;
+        out.clear();
+        out.extend_from_slice(&entry.data);
+        Some((entry.kind, entry.compressed_size))
+    }
+}
+
+struct PackCache<'a> {
+    pack_id: u32,
+    inner: &'a mut DeltaCache,
+}
+
+impl gix_pack::cache::DecodeEntry for PackCache<'_> {
+    fn put(&mut self, _pack_id: u32, offset: u64, data: &[u8], kind: Kind, compressed_size: usize) {
+        self.inner
+            .put(self.pack_id, offset, data, kind, compressed_size);
+    }
+
+    fn get(&mut self, _pack_id: u32, offset: u64, out: &mut Vec<u8>) -> Option<(Kind, usize)> {
+        self.inner.get(self.pack_id, offset, out)
+    }
+}
+
 pub(crate) struct Store {
     pub dir: Dir,
     packs: Option<Vec<Pack>>,
+    inflate: gix_zlib::Inflate,
+    delta_cache: DeltaCache,
     trees: usize,
     allowance: usize,
     deadline: std::time::Instant,
@@ -32,12 +105,14 @@ impl Store {
         Self {
             dir,
             packs: None,
+            inflate: gix_zlib::Inflate::default(),
+            delta_cache: DeltaCache::default(),
             trees: 0,
             allowance: 64 * 1024 * 1024,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(8),
         }
     }
-    fn packs(&mut self) -> Result<&[Pack]> {
+    fn ensure_packs(&mut self) -> Result<()> {
         if self.packs.is_none() {
             // Record the attempt even on error: never reread a large pack per path.
             self.packs = Some(vec![]);
@@ -73,7 +148,7 @@ impl Store {
             }
             self.packs = Some(packs);
         }
-        Ok(self.packs.as_deref().unwrap_or_default())
+        Ok(())
     }
 
     pub fn object(&mut self, id: ObjectId, want: Kind) -> Result<Vec<u8>> {
@@ -103,15 +178,21 @@ impl Store {
                 (k, buf.split_off(end + 1))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.ensure_packs()?;
                 let mut found = None;
-                for (idx, pack) in self.packs()? {
+                let packs = self.packs.as_deref().unwrap_or_default();
+                for (pack_idx, (idx, pack)) in packs.iter().enumerate() {
                     if let Some(i) = idx.lookup(id) {
                         let entry = pack.entry(idx.pack_offset_at_index(i))?;
                         let mut out = Vec::new();
+                        let mut cache = PackCache {
+                            pack_id: pack_idx as u32,
+                            inner: &mut self.delta_cache,
+                        };
                         let result = pack.decode_entry(
                             entry,
                             &mut out,
-                            &mut gix_zlib::Inflate::default(),
+                            &mut self.inflate,
                             &|id, _| {
                                 idx.lookup(id)
                                     .map(|j| {
@@ -121,7 +202,7 @@ impl Store {
                                     })
                                     .transpose()
                             },
-                            &mut gix_pack::cache::Never,
+                            &mut cache,
                         )?;
                         found = Some((result.kind, out));
                         break;
