@@ -43,11 +43,14 @@ impl App {
         if self.history_search.is_some() {
             return Vec::new();
         }
+        let limit = available.saturating_sub(self.composer_height(width)) as usize;
+        if self.mentions.height() != 0 {
+            return self.mentions.lines(limit);
+        }
         let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
         if rows.is_empty() {
             return rows;
         }
-        let limit = available.saturating_sub(self.composer_height(width)) as usize;
         let start = (self.palette_selected + 1)
             .min(rows.len())
             .saturating_sub(limit);
@@ -69,6 +72,8 @@ impl App {
         let room = height.saturating_sub(base + 1) as usize;
         let matches = if self.history_search.is_some() {
             0
+        } else if self.mentions.height() != 0 {
+            self.mentions.height()
         } else {
             slash::match_count(&self.composer.text, &self.ext_cmds)
         };
