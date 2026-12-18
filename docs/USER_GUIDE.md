@@ -526,8 +526,31 @@ The summary refuses exact totals for incomplete turns or missing usage.
 Synchronous and asynchronous child-agent requests are both excluded; only the
 parent tool span is timed. These are foreground measurements, not whole-account billing.
 
-There is no collector, exporter or network transmission of traces. Without
-`OMS_LOCAL_TRACE=1` no trace directory is created. Trace records exclude
+For OpenTelemetry-compatible tools, choose the local OTLP/JSON format instead:
+
+```sh
+OMS_LOCAL_TRACE=otlp oms exec "Read a.txt and b.txt and report their lengths."
+# One OTLP ExportTraceServiceRequest per line; read locally, e.g. with jq.
+jq -c '.resourceSpans[].scopeSpans[].spans[] | {name,startTimeUnixNano,endTimeUnixNano}' \
+  "${SAKANA_HOME:-$HOME/.sakana}"/traces/otlp/*.jsonl
+```
+
+This uses the same bounded writer and the same foreground observations as the
+compact format, but writes under `traces/otlp/` rather than `traces/`. A turn
+is one trace, with phase spans parented to its turn span. Each process gets a
+random `service.instance.id`; group sessions by that ID and the opaque
+`oms.session` attribute, not by file paths or transcript IDs. Nanosecond epoch
+timestamps are derived from a single clock reading at turn start plus monotonic
+offsets (microsecond resolution). `oms.seq` reports start order, not file order.
+Missing sequence numbers or a missing turn span indicate that the trace is
+incomplete. Provider-reported, representable counts appear as
+`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` on model spans;
+missing counts remain unknown. Use `OMS_LOCAL_TRACE=1` with the comparison
+script above if you want compact numeric totals.
+
+There is no collector, network exporter or automatic tracing via `OTEL_*`
+environment variables. Without
+`OMS_LOCAL_TRACE=1` or `OMS_LOCAL_TRACE=otlp` no trace directory is created. Trace records exclude
 message text, tool names/arguments/results, errors, paths, repository names,
 user/account IDs and credentials. This applies to these files, not to OMS's
 separate session transcripts or application logs. Keep your OMS home on a local

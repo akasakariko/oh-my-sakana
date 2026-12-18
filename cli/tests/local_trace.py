@@ -1,10 +1,12 @@
 """Real oms exec: compare the same two-file read with plain tools and Code Mode."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -54,6 +56,43 @@ class Provider(BaseHTTPRequestHandler):
             "data: " + json.dumps(e) + "\n\n" for e in events).encode())
 
 
+def check_otlp(home, calls, before_ns, after_ns):
+    # The compact reader must never pick up an OTLP envelope by accident.
+    assert not list((home / "traces").glob("*.jsonl"))
+    files = list((home / "traces/otlp").glob("*.jsonl"))
+    assert len(files) == 1, files
+    data = files[0].read_text()
+    assert "private" not in data
+    spans = []
+    scope_ids = set()
+    for line in data.splitlines():
+        envelope, = json.loads(line)["resourceSpans"]
+        attrs = {a["key"]: a["value"]["stringValue"] for a in envelope["resource"]["attributes"]}
+        assert attrs.keys() == {"service.name", "service.instance.id"}
+        assert attrs["service.name"] == "oh-my-sakana"
+        scope_ids.add(attrs["service.instance.id"])
+        scope, = envelope["scopeSpans"]
+        assert scope["scope"]["name"] == "oms.local_trace"
+        span, = scope["spans"]
+        assert re.fullmatch(r"[0-9a-f]{32}", span["traceId"]) and int(span["traceId"], 16)
+        assert re.fullmatch(r"[0-9a-f]{16}", span["spanId"]) and int(span["spanId"], 16)
+        assert before_ns <= int(span["startTimeUnixNano"]) <= int(span["endTimeUnixNano"]) <= after_ns
+        spans.append(span)
+    assert len(scope_ids) == 1 and len({s["traceId"] for s in spans}) == 1
+    assert len({s["spanId"] for s in spans}) == len(spans)
+    root, = [s for s in spans if s["name"] == "oms.turn"]
+    assert "parentSpanId" not in root and root["status"]["code"] == 1
+    assert all(s is root or s["parentSpanId"] == root["spanId"] for s in spans)
+    requests = [s for s in spans if s["name"] == "oms.model_request"]
+    assert len(requests) == len(calls) == 3
+    assert sum(s["name"] == "oms.tool" for s in spans) == 2
+    for s in requests:
+        attrs = {a["key"]: a["value"] for a in s["attributes"]}
+        assert s["kind"] == 3
+        assert attrs["gen_ai.usage.input_tokens"] == {"intValue": "12"}
+        assert attrs["gen_ai.usage.output_tokens"] == {"intValue": "3"}
+
+
 def check(binary, server, root, mode):
     home = root / mode
     home.mkdir()
@@ -71,16 +110,22 @@ def check(binary, server, root, mode):
     env = dict(PATH=os.defpath, HOME=str(home), SAKANA_HOME=str(home),
                SAKANA_BASE_URL=f"http://127.0.0.1:{server.server_port}", SAKANA_MODEL="local",
                SAKANA_API_KEY="private-synthetic-credential", NO_PROXY="127.0.0.1",
-               RAYON_NUM_THREADS="2", XDG_CACHE_HOME=str(root / "cache"))
+               RAYON_NUM_THREADS="2", XDG_CACHE_HOME=str(root / "cache"),
+               OTEL_RESOURCE_ATTRIBUTES="private.attribute=private-secret",
+               OTEL_EXPORTER_OTLP_ENDPOINT=f"http://127.0.0.1:{server.server_port}/unused")
     if mode != "off":
-        env["OMS_LOCAL_TRACE"] = "1"
+        env["OMS_LOCAL_TRACE"] = "otlp" if mode == "otlp" else "1"
     if mode == "compact":
         env["SAKANA_AUTO_COMPACT_TOKEN_LIMIT"] = "1"
     server.calls = []
     server.mode = mode
+    before_ns = time.time_ns()
     run = subprocess.run([binary, "--no-web-search", "exec", "--json", "private-prompt: read both files"],
                          env=env, cwd=work, text=True, capture_output=True, timeout=300)
     assert run.returncode == 0 and "private-answer" in run.stdout, (mode, run.stdout, run.stderr)
+    if mode == "otlp":
+        check_otlp(home, server.calls, before_ns, time.time_ns())
+        return
     if mode == "off":
         assert not (home / "traces").exists()
         return
@@ -120,7 +165,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            for mode in ("off", "plain", "code", "retry", "compact", "broken"):
+            for mode in ("off", "plain", "code", "retry", "compact", "broken", "otlp"):
                 check(str(Path(sys.argv[1]).resolve()), server, Path(tmp), mode)
         finally:
             server.shutdown()
