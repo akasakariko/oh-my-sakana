@@ -32,6 +32,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sakanacode_core::providers;
+use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -128,7 +129,7 @@ async fn run_inner(
         }
     }
     // Bind the permission mode as the session policy at spawn, as in the TUI.
-    let mut convo = spawn::spawn(
+    let agent = spawn::agent_state(
         client,
         &cwd,
         mode,
@@ -136,6 +137,7 @@ async fn run_inner(
         engine,
         Arc::clone(&opts.store),
     );
+    let mut convo = Conversation::spawn_unchecked(agent.with_token_limit_recovery());
     let mut log = EventLog::beside(convo.transcript_path());
     let mut out = tokio::io::stdout();
 
