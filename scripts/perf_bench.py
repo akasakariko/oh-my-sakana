@@ -17,6 +17,7 @@ the real TUI in a PTY against a local fixture provider; no network.
 """
 import argparse
 import json
+import math
 import os
 import platform
 import statistics
@@ -63,7 +64,7 @@ def measure(binary, args, env, samples):
     return {
         "samples": len(runs),
         "median_ms": round(statistics.median(times), 2),
-        "p95_ms": round(times[min(len(times) - 1, int(len(times) * 0.95))], 2),
+        "p95_ms": round(times[math.ceil(len(times) * 0.95) - 1], 2),
         "min_ms": round(times[0], 2),
         "peak_rss_mb": round(max(r["rss_mb"] for r in runs), 2),
         "returncodes": sorted({r["returncode"] for r in runs}),
