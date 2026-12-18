@@ -34,7 +34,7 @@ impl App {
     pub(super) fn replay_session(&mut self) -> usize {
         let path = sakanacode_core::transcript::session_file_path(&self.cwd, &self.session_id);
         self.context_tokens = None;
-        self.measured_context = None;
+        self.context_status = None;
         let Ok(events) = sakanacode_core::transcript::history_events(&path) else {
             return 0;
         };

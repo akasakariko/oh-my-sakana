@@ -109,7 +109,7 @@ impl App {
     /// spawn, so this asks for a respawn — the same dance as a mode change.
     pub(in crate::tui::app) fn switch_model(&mut self, model: String, effort: Option<String>) {
         if !picker::same_model(&self.model, &model) {
-            self.measured_context = None;
+            self.context_status = None;
         }
         self.model = model;
         self.effort = effort;
