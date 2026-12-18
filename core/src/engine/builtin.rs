@@ -608,6 +608,7 @@ mod tests {
         // tool_choice=none. Neither path may execute that call or lose the result.
         for rejected in [
             ResponseTemplate::new(422),
+            stream([json!({"type":"response.failed","response":{"error":{"code":"unsupported_parameter","message":"tool_choice not supported"}}})].iter()),
             sse(&[step("never-run", "NO")], 10),
         ] {
             let (reqs, events, _) = unattended_transport(
