@@ -1722,25 +1722,7 @@ impl Session {
             {
                 return Err(err);
             }
-            let reason = if handler.output_limit && !state.regenerated {
-                state.regenerated = true;
-                messages.push(Message::user(if handler.summary {
-                    "The summary exceeded the output limit. Give a shorter, complete summary."
-                } else {
-                    "Your last response exceeded the output limit. None of its tools ran. \
-                     Give a shorter complete answer or issue one smaller, complete tool call. \
-                     Do not repeat work already completed."
-                }));
-                "Output limit reached. Requesting a shorter response."
-            } else if matches!(err, LlmError::ContextWindowExceeded(_)) && state.try_clip(messages)
-            {
-                "Context limit reached. Retrying with shorter tool results."
-            } else if summary
-                && matches!(err, LlmError::ContextWindowExceeded(_))
-                && trim_oldest_exchange(messages, true)
-            {
-                "Context limit reached. Summarizing less history."
-            } else {
+            let Some(reason) = state.recover_step(&handler, &err, messages) else {
                 return Err(err);
             };
             crate::local_trace::Span::start(crate::local_trace::Kind::RetryRecovery)
@@ -2004,6 +1986,35 @@ impl TurnRecovery {
     /// The clipped results are no longer in the history.
     pub(crate) fn compacted(&mut self) {
         self.clips.clear();
+    }
+
+    fn recover_step(
+        &mut self,
+        handler: &EventEmitter<'_>,
+        err: &LlmError,
+        messages: &mut Vec<Message>,
+    ) -> Option<&'static str> {
+        let reason = if handler.output_limit && !self.regenerated {
+            self.regenerated = true;
+            messages.push(Message::user(if handler.summary {
+                "The summary exceeded the output limit. Give a shorter, complete summary."
+            } else {
+                "Your last response exceeded the output limit. None of its tools ran. \
+                     Give a shorter complete answer or issue one smaller, complete tool call. \
+                     Do not repeat work already completed."
+            }));
+            "Output limit reached. Requesting a shorter response."
+        } else if matches!(err, LlmError::ContextWindowExceeded(_)) && self.try_clip(messages) {
+            "Context limit reached. Retrying with shorter tool results."
+        } else if handler.summary
+            && matches!(err, LlmError::ContextWindowExceeded(_))
+            && trim_oldest_exchange(messages, true)
+        {
+            "Context limit reached. Summarizing less history."
+        } else {
+            return None;
+        };
+        Some(reason)
     }
 
     fn try_clip(&mut self, messages: &mut [Message]) -> bool {

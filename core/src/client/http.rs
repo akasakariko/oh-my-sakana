@@ -40,7 +40,7 @@ impl std::fmt::Debug for Auth {
 
 /// One successful request, held only across its tool batch. Never serialized or logged.
 #[derive(Clone)]
-pub(crate) struct PreparedPrefix {
+pub struct PreparedPrefix {
     origin: String,
     session: String,
     body: Value,
