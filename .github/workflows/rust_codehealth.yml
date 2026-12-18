@@ -169,6 +169,10 @@ jobs:
         python3 cli/tests/provider_presets.py cli/target/debug/oms
         python3 cli/tests/login_smoke.py cli/target/debug/oms
 
+    - name: Exercise headless limit recovery against a local Responses server
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/headless_limits.py cli/target/debug/oms
+
   lints:
     needs: std_modules
     strategy:
