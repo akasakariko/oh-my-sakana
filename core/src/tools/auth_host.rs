@@ -149,7 +149,7 @@ fn handle_redirect(mut stream: TcpStream) -> Option<String> {
 
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 2048];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+    while crate::sliceutils::find_subslice(&buf, b"\r\n\r\n").is_none() {
         if buf.len() > MAX_REDIRECT_REQUEST_BYTES {
             respond(&mut stream, "400 Bad Request", "bad request");
             return None;
