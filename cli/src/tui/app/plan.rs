@@ -744,6 +744,38 @@ mod checklist_tests {
     }
 
     #[tokio::test]
+    async fn explicit_updates_only_replace_the_current_turn_and_preserve_visibility() {
+        use sakanacode_core::protocol::{TaskStatus, TaskStep};
+
+        let mut app = mk();
+        app.implement_plan("1. Approved step".into(), false);
+        let id = turn_id(&app).unwrap();
+        let update = |label: &str| EventMsg::TaskChecklistUpdated {
+            steps: vec![TaskStep {
+                label: label.to_owned(),
+                status: TaskStatus::Completed,
+            }],
+        };
+        app.on_core_event(ev("another-turn", update("Old update")));
+        assert!(paint(&mut app, 40).1.contains("approved plan"));
+        app.on_term_event(ctrl('t'));
+        app.on_core_event(ev(&id, update("Finished step")));
+        assert!(!paint(&mut app, 40).1.contains("Tasks 1/1"));
+        app.on_term_event(ctrl('t'));
+        let text = paint(&mut app, 40).1;
+        assert!(
+            text.contains("Tasks 1/1")
+                && text.contains("agent update")
+                && text.contains("[x] Finished step")
+        );
+        app.on_core_event(ev(&id, EventMsg::TaskChecklistUpdated { steps: vec![] }));
+        assert!(!paint(&mut app, 40).1.contains("Tasks"));
+        app.on_core_event(ev(&id, EventMsg::TurnComplete));
+        app.on_core_event(ev(&id, update("Late update")));
+        assert!(!paint(&mut app, 40).1.contains("Late update"));
+    }
+
+    #[tokio::test]
     async fn checklist_gives_draft_and_pickers_priority() {
         let mut app = mk();
         app.implement_plan("1. First\n2. Second".into(), true);

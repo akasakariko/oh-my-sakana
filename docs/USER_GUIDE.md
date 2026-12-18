@@ -145,6 +145,15 @@ starts. The live plan stays available to review with `/plan` or copy with
 Plan mode is interactive only: resuming a saved chat does not resume this
 mode or automatically implement a proposal.
 
+**Task checklist.** Press **Ctrl+T** to hide or show the current turn’s
+checklist above the prompt. It can start from an approved list in `/plan` or
+from an explicit `update_tasks` report during an ordinary turn. A new report
+replaces the displayed list, not the approved instructions; a hidden list
+stays hidden. `[>]` marks the active step, `[x]` completed, `[!]` failed,
+`[-]` skipped, and `[ ]` pending. Only completed steps count towards the
+header. Progress is agent-reported, never inferred from command output. The
+next turn starts without the previous checklist.
+
 ### Project instructions (OMS)
 
 Start `oms` in the directory you want to document (or use `oms -C <dir>`),

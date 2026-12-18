@@ -134,6 +134,16 @@ impl App {
                 // /compact needs that signal; only a measured sample goes in the footer.
                 self.context_tokens = Some(context_tokens);
             }
+            EventMsg::TaskChecklistUpdated { steps } => {
+                // A late update must not replace the next turn's plan, and a
+                // planner cannot modify the checklist before user approval.
+                if matches_active
+                    && matches!(self.op, Operation::Turn(_))
+                    && self.planning.is_none()
+                {
+                    self.checklist.replace_live(steps);
+                }
+            }
             // Names are persisted in the shared index; the picker reads them when opened.
             EventMsg::TitleUpdated { .. } => {}
             EventMsg::TurnComplete if matches_active => self.finish(Finish::Complete),

@@ -234,6 +234,7 @@ mod tests {
             "apply_patch",
             "spawn_sub_agent",
             "continue",
+            "update_tasks",
             "plugin",
         ] {
             let err = invoke(name, "{}").await.unwrap_err();

@@ -255,12 +255,15 @@ impl AgentState {
             "sub-agent name must contain only ASCII letters, digits, or underscores"
         );
 
+        let mut tool_activation = self.tool_activation.clone();
+        // A child reports to its mailbox, not the foreground turn's checklist.
+        tool_activation.disable_tool("update_tasks");
         Ok(Self {
             agent_id: generate_random_agent_id(basename),
             client: self.client.clone(),
             system_prompts: Arc::clone(&self.system_prompts),
             planning: self.planning,
-            tool_activation: self.tool_activation.clone(),
+            tool_activation,
             tool_services: self.tool_services.clone(),
             cwd: self.cwd.clone(),
             policy: self.policy.clone(),
@@ -1009,6 +1012,7 @@ mod tests {
             .is_ok());
 
         let fork = state.fork_for_subagent("test").unwrap();
+        assert!(fork.tool_activation.tool_disabled("update_tasks"));
 
         assert_ne!(fork.agent_id(), state.agent_id());
         assert!(fork.take_mail().is_empty());

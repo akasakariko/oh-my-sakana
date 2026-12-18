@@ -28,6 +28,7 @@ mod process_output;
 #[cfg(not(target_os = "windows"))]
 mod shell;
 mod sub_agent;
+mod tasks;
 #[cfg(test)]
 mod testing;
 
@@ -58,6 +59,7 @@ pub(crate) const BUILTIN_MODULES: &[&dyn BuiltinModule] = &[
     &fs::FsModule,
     &sub_agent::SubAgentModule,
     &cont::ContinueModule,
+    &tasks::TasksModule,
     &code::CodeModule,
     &code::CodeEditModule,
 ];
@@ -105,6 +107,7 @@ mod tests {
             "wait_sub_tasks",
             "run_sub_agent",
             "continue",
+            "update_tasks",
         ] {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }

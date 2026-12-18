@@ -398,6 +398,7 @@ enabled = true
                     | EventMsg::ToolCallEnd { .. }
                     | EventMsg::QueueMessageState { .. }
                     | EventMsg::Compacted { .. }
+                    | EventMsg::TaskChecklistUpdated { .. }
                     | EventMsg::TitleUpdated { .. }
                     | EventMsg::TokenUsage { .. }
                     | EventMsg::StreamRetry { .. }
@@ -477,6 +478,7 @@ enabled = true
                 | EventMsg::ToolCallEnd { .. }
                 | EventMsg::QueueMessageState { .. }
                 | EventMsg::Compacted { .. }
+                | EventMsg::TaskChecklistUpdated { .. }
                 | EventMsg::TitleUpdated { .. }
                 | EventMsg::TokenUsage { .. }
                 | EventMsg::StreamRetry { .. }
@@ -727,6 +729,7 @@ enabled = true
                         | EventMsg::ToolCallBegin { .. }
                         | EventMsg::ToolCallEnd { .. }
                         | EventMsg::Compacted { .. }
+                        | EventMsg::TaskChecklistUpdated { .. }
                         | EventMsg::TitleUpdated { .. }
                         | EventMsg::TokenUsage { .. }
                         | EventMsg::StreamRetry { .. }
@@ -826,6 +829,7 @@ enabled = true
                 | EventMsg::ToolCallBegin { .. }
                 | EventMsg::ToolCallEnd { .. }
                 | EventMsg::Compacted { .. }
+                | EventMsg::TaskChecklistUpdated { .. }
                 | EventMsg::TitleUpdated { .. }
                 | EventMsg::TokenUsage { .. }
                 | EventMsg::StreamRetry { .. }
