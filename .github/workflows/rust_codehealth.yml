@@ -272,6 +272,8 @@ jobs:
       run: ./cli/target/debug/oms.exe --version
     - name: Test session writer ownership and replay
       run: cargo test --locked --manifest-path cli/Cargo.toml --test session_owner
+    - name: Test doctor with closed pipes and the platform shell
+      run: cargo test --locked --manifest-path cli/Cargo.toml --test doctor
     # On older Windows this is a refusal test, not a live containment pass.
     # Each unavailable fixture prints the reason alongside its executing test.
     - name: Identify MXC capability and run sandbox policy tests
