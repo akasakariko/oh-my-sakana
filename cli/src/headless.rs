@@ -116,9 +116,8 @@ async fn run_inner(
             .is_empty();
     let (provider, _) = providers::selection(&model)?;
     let client = client
-        .client()?
+        .client("oms-cli-headless")?
         .with_metadata([("client", "Sakana Code (headless)")])
-        .with_client_name(&format!("oh-my-sakana/{}", crate::update::VERSION))
         .with_retry();
     // Only for the model catalog; no picker reads the answer.
     if !provider.is_chatgpt() {

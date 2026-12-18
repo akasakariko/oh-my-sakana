@@ -179,6 +179,16 @@ impl Provider {
         }
     }
 
+    /// Product token for a frontend's versioned User-Agent. OpenCode Go
+    /// identifies the OMS harness, not its interactive or headless surface.
+    pub fn user_agent_product<'a>(&self, frontend: &'a str) -> &'a str {
+        if self.preset == Some(Preset::OpenCodeGo) {
+            "oh-my-sakana"
+        } else {
+            frontend
+        }
+    }
+
     /// Preserve the legacy account-specific cache and preferences.
     pub fn cache_key(&self) -> Cow<'_, str> {
         if self.is_chatgpt() {
