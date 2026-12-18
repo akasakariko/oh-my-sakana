@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
+  <a href="#快速上手">快速上手</a> · <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
 </p>
 
 Oh My Sakana 是一款可扩展的终端编程助手。你可以在项目目录里启动 `oms` 与它对话，也可以在脚本里调用它来执行任务。
@@ -16,6 +16,23 @@ OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，
 <p align="center">
   <img src="assets/cli.png" alt="在终端中让编程助手用 Three.js 创建可交互的三维鱼群" width="640" />
 </p>
+
+## 主要功能
+
+- **先规划，再动手。** 用 `/plan` 以只读方式分析任务。确认方案后，可以在当前会话或新会话中实施。
+- **按目标推进。** 用 `/goal` 指定可验证的目标，例如让某组测试通过。目标随会话保存，稍后可以继续。
+- **管理项目约定。** 用 `/init` 生成 `AGENTS.md`，用 `/learn` 提议新规则或技能，审核后再保存。
+- **按需选择运行方式。** 用 `/model` 切换服务商，在脚本中读取 JSONL 事件，或用 WebAssembly 模块扩展 OMS。
+
+## 快速上手
+
+[安装](#安装)后，在项目目录运行 `oms`。使用 ChatGPT 时，输入 `/login` 并在浏览器中完成登录。使用 API Key 时，请参阅[服务商配置](#服务商)。可以在交互界面试试这条命令。
+
+```text
+/plan 找到解析器的测试，设计一个覆盖空输入的回归测试。
+```
+
+查看方案后再决定是否实施。输入 `/plan cancel` 可以退出规划模式。
 
 ## 安装
 
@@ -37,6 +54,8 @@ Windows 上在 PowerShell 中运行：
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 ```
 
+> OMS 的 Windows 版目前只有在 Full Access 模式下才能执行 PowerShell 命令。只读和工作区写入模式会拒绝执行。
+
 [安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
 
 ```sh
@@ -44,7 +63,7 @@ oms update --check  # 仅查看已安装版本和最新稳定版
 oms update          # 有新版本时才更新
 ```
 
-更新时会先校验压缩包的 SHA-256，再原子替换你运行的那个 `oms`，自定义目录也适用。如果安装的是 v0.2.2 或更早版本，请在支持此功能的版本发布后重新运行一次安装脚本。
+更新时会先校验压缩包的 SHA-256，再原子替换你运行的那个 `oms`，自定义目录也适用。如果安装的是 v0.2.2 或更早版本，请重新运行一次安装脚本以获取更新功能。
 
 上面的 `export` 只对当前终端生效。要让新终端也能找到 `oms`，请将安装目录加入 shell 启动文件中的 `PATH`。
 
@@ -62,7 +81,22 @@ Cargo 默认将可执行文件安装到 `~/.cargo/bin`。如果电脑上装有�
 
 如果已克隆仓库，也可以在仓库根目录运行 `cargo install --path cli --locked`。详见[本地构建说明](cli/README.md#build)。
 
-## 配置
+## 服务商
+
+| 服务商 | 认证方式 |
+| --- | --- |
+| ChatGPT Plus / Pro | `/login` |
+| DeepSeek | `DEEPSEEK_API_KEY` |
+| OpenCode Go | `OPENCODE_API_KEY` |
+| Command Code GOAT | `CMD_API_KEY` |
+| Sakana API | `SAKANA_API_KEY` |
+| 自定义 Responses API | `SAKANA_BASE_URL` 和可选的 `SAKANA_API_KEY` |
+
+未使用自定义服务商配置文件时，先在终端设置相应的 API Key，再选择预设。以下示例使用 DeepSeek。
+
+```sh
+SAKANA_PROVIDER=deepseek oms --model deepseek-flash
+```
 
 ### ChatGPT Plus 或 Pro
 
@@ -103,6 +137,53 @@ oms exec "介绍一下这个项目"    # 执行一次任务后退出
 
 交互会话使用全屏界面。用滚轮或 `Page Up` / `Page Down` 回看对话，按 `Ctrl+End` 回到最新消息。 拖选回复中的一段文字，松开鼠标即可复制；`/copy` 仍可复制整条回复。
 在交互式会话中输入 `/help`，即可查看命令和快捷键。
+
+## 交互命令
+
+| 命令 | 用途 |
+| --- | --- |
+| `/login` | 登录 ChatGPT |
+| `/model` | 选择服务商和模型 |
+| `/effort` | 调整推理强度 |
+| `/plan [task]` | 修改前先规划 |
+| `/goal [objective]` | 设置或查看目标。用 `pause`、`resume`、`clear` 暂停、继续或清除 |
+| `/init` | 在缺少 `AGENTS.md` 时创建它 |
+| `/learn` | 审核拟保存的规则或技能 |
+| `/compact` | 压缩早期对话上下文 |
+| `/resume` | 恢复历史会话 |
+| `/fork` | 在当前会话的副本中继续 |
+| `/usage` | 查看可用的额度信息 |
+| `/help` | 查看命令和快捷键 |
+
+## 快捷键
+
+| 按键 | 用途 |
+| --- | --- |
+| `Shift+Tab` | 切换权限模式 |
+| `Ctrl+J` | 插入换行 |
+| `Ctrl+G` | 用外部编辑器修改草稿 |
+| `Ctrl+O` | 查看工具调用和输出 |
+| `Ctrl+L` | 保留草稿并登录 ChatGPT |
+| `Esc` | 中断当前任务 |
+
+## 脚本调用
+
+无需打开交互界面。下面的命令把 JSONL 事件流写入日志，将最终回复单独保存为 Markdown。
+
+```sh
+oms exec "说明项目的测试目录结构" --json -o summary.md > events.jsonl
+```
+
+## 扩展与 Code Mode
+
+运行 `oms module list` 查看中间件及其加载状态。要让模型用 JavaScript 批量执行只读项目查询，请在**用户配置**（`~/.sakana/config.toml` 或 `$SAKANA_HOME/config.toml`）中启用 [Code Mode](docs/USER_GUIDE.md#read-only-code-mode-opt-in)，然后新建会话。
+
+```toml
+[runtime.tool_activation.modules]
+"@std/codemode" = true
+```
+
+启用后，模型可以在 `/plan` 以外使用 `code` 工具。它没有对应的 `/code` 命令。
 
 ## 文档
 

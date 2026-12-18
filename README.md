@@ -7,7 +7,7 @@ English · [简体中文](README_ZH.md) · [日本語](README_JA.md)
 </p>
 
 <p align="center">
-  <a href="#install">install</a> · <a href="#documentation">docs</a> · <a href="core/README.md">core/</a> · <a href="cli/README.md">cli/</a>
+  <a href="#quick-start">Quick start</a> · <a href="#install">install</a> · <a href="#documentation">docs</a> · <a href="core/README.md">core/</a> · <a href="cli/README.md">cli/</a>
 </p>
 
 Oh My Sakana is an extensible coding agent for the terminal. Use the
@@ -16,8 +16,25 @@ The agent runs on the `sakanacode-core` Rust library. OMS is experimental,
 so commands and configuration may change.
 
 <p align="center">
-  <img src="assets/cli.png" alt="Sakana Code terminal with the prompt: Create a realistic, interactive 3D school of fish in Three.js." width="640" />
+  <img src="assets/cli.png" alt="Terminal prompt asking for an interactive 3D school of fish in Three.js." width="640" />
 </p>
+
+## Features
+
+- **Plan and implement.** Review a read-only plan with `/plan`, then implement it in the same session or a fresh one.
+- **Work toward a goal.** Give `/goal` a concrete check, such as passing a test suite. Reopen the session to resume a paused goal.
+- **Keep project instructions close.** Generate `AGENTS.md` with `/init` and review proposed rules and skills with `/learn` before saving them.
+- **Choose how to run.** Switch providers with `/model`, automate tasks with JSONL output, or extend OMS with WebAssembly modules.
+
+## Quick start
+
+After [installation](#install), run `oms` in your project. To use ChatGPT, enter `/login` and finish sign-in in your browser. For an API key, see [providers](#providers). Try this in the interactive prompt:
+
+```text
+/plan Find the parser tests and propose a regression test for empty input.
+```
+
+Review the plan before starting implementation. Use `/plan cancel` to leave without implementing it.
 
 ## Install
 
@@ -39,6 +56,8 @@ On Windows, run in PowerShell:
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 ```
 
+> On Windows, running PowerShell commands through OMS currently requires Full Access. Read Only and Workspace Write refuse them.
+
 The [installer](install.sh) downloads the archive for your platform, verifies
 its SHA-256 checksum and installs `oms` in `~/.local/bin`. To choose another
 directory, export `OMS_INSTALL_DIR` before running the installer.
@@ -50,7 +69,7 @@ oms update          # install the latest stable release if newer
 
 Updates verify the archive's SHA-256 checksum and atomically replace the
 `oms` you ran, even in a custom directory. If you installed v0.2.2 or earlier,
-rerun the installer once after a release with this updater is available.
+rerun the installer once to get the updater.
 
 The `export` above applies to the current shell. To make `oms` available
 in new terminals, add the installation directory to `PATH` in your shell
@@ -72,7 +91,22 @@ already checked in.
 From a local checkout, run `cargo install --path cli --locked` at the
 repository root. For more details see the [CLI guide](cli/README.md#build).
 
-## Configuration
+## Providers
+
+| Provider | Authentication |
+| --- | --- |
+| ChatGPT Plus / Pro | `/login` |
+| DeepSeek | `DEEPSEEK_API_KEY` |
+| OpenCode Go | `OPENCODE_API_KEY` |
+| Command Code GOAT | `CMD_API_KEY` |
+| Sakana API | `SAKANA_API_KEY` |
+| Custom Responses API | `SAKANA_BASE_URL` and optional `SAKANA_API_KEY` |
+
+With no custom providers file, set the API key in your shell and select a preset. For example, run
+
+```sh
+SAKANA_PROVIDER=deepseek oms --model deepseek-flash
+```
 
 ### ChatGPT Plus or Pro
 
@@ -124,6 +158,53 @@ oms exec "Explain this project"  # Run one task and exit
 
 Interactive sessions run fullscreen. Scroll with the mouse wheel or `Page Up` / `Page Down`, and press `Ctrl+End` to follow new messages. Drag over part of a reply and release to copy it; `/copy` still copies the whole last reply.
 Enter `/help` in an interactive session to see commands and shortcuts.
+
+## Interactive commands
+
+| Command | Action |
+| --- | --- |
+| `/login` | Sign in to ChatGPT |
+| `/model` | Select a provider and model |
+| `/effort` | Adjust reasoning effort |
+| `/plan [task]` | Plan before editing files |
+| `/goal [objective]` | Set or inspect a goal. Use `pause`, `resume` or `clear` to manage it |
+| `/init` | Create `AGENTS.md` if missing |
+| `/learn` | Review proposed rules or skills |
+| `/compact` | Summarize earlier context |
+| `/resume` | Reopen a session |
+| `/fork` | Continue in a copy of this session |
+| `/usage` | Check available usage limits |
+| `/help` | List commands and shortcuts |
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Shift+Tab` | Switch permission mode |
+| `Ctrl+J` | Insert a newline |
+| `Ctrl+G` | Edit the draft in an external editor |
+| `Ctrl+O` | Inspect tool calls and output |
+| `Ctrl+L` | Sign in to ChatGPT without losing the draft |
+| `Esc` | Interrupt the current turn |
+
+## Scripting
+
+Run a task without opening the TUI. Send JSONL events to a log and save the final reply separately.
+
+```sh
+oms exec "Explain the test layout" --json -o summary.md > events.jsonl
+```
+
+## Extensions and Code Mode
+
+Run `oms module list` to inspect middleware and its load status. To let the model batch read-only project queries in JavaScript, enable [Code Mode](docs/USER_GUIDE.md#read-only-code-mode-opt-in) in your **user** configuration (`~/.sakana/config.toml` or `$SAKANA_HOME/config.toml`) and start a new session.
+
+```toml
+[runtime.tool_activation.modules]
+"@std/codemode" = true
+```
+
+This enables the `code` tool outside `/plan`. There is no `/code` command.
 
 ## Documentation
 
