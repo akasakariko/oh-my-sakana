@@ -240,6 +240,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
         "Jump to the first row / follow live output",
     ),
     ("ctrl+o", "Show every tool call in full"),
+    ("ctrl+t", "Show or hide the approved plan checklist"),
     ("esc", "Stop the response; twice to clear what you typed"),
     ("ctrl+c", "Stop, clear, then quit"),
 ];

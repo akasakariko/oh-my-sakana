@@ -36,6 +36,14 @@ stay at the bottom. Scroll up to read earlier messages without being pulled
 back as new text arrives. Press `Ctrl+End` to follow the latest output again.
 Quitting restores the shell without clearing its scrollback.
 
+When you approve a plan containing top-level numbered steps or Markdown task
+items, OMS shows a compact checklist. Numbered steps start pending. Explicit
+markers mean pending `[ ]`, active `[>]`, completed `[x]`, failed `[!]`, or
+skipped `[-]`. Only `[x]` increases the completed count. The panel shows
+the plan as approved; finishing a command or a turn does not change its
+steps. Text-only proposals and plans with raw HTML still work without a
+panel.
+
 Drag over part of the transcript and release to copy it. A click alone does
 nothing. Visual line wraps and decorative gutters aren't copied. A drag within
 one table cell copies the cell text without its padding or neighboring cells.
@@ -96,6 +104,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
 | `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
+| `Ctrl+T` | Show or hide the accepted `/plan` checklist above the composer. Its count is a snapshot of the reviewed plan, not an estimate from tool activity. |
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor by word |

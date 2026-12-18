@@ -283,6 +283,13 @@ impl App {
             KeyCode::Char('o') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_tool_view()
             }
+            KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
+                if self.mentions.height() == 0
+                    && slash::match_count(&self.composer.text, &self.ext_cmds) == 0
+                {
+                    self.checklist.toggle();
+                }
+            }
             KeyCode::Char('s') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.on_ctrl_s(swap_armed)
             }
@@ -514,6 +521,7 @@ impl App {
         }
         // The core does not echo user input back, so commit it immediately,
         // then submit and remember the id its events will carry.
+        self.checklist = Default::default();
         self.commit(Block::User(text.clone()));
         let sub_id = self.submitter.user_input_with_options(text, options);
         // Optimistic; TurnStarted confirms and refreshes the state.
