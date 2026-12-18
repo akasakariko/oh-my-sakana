@@ -526,6 +526,27 @@ The summary refuses exact totals for incomplete turns or missing usage.
 Synchronous and asynchronous child-agent requests are both excluded; only the
 parent tool span is timed. These are foreground measurements, not whole-account billing.
 
+For a paired measurement, run the **same task** once per fresh `oms exec`
+process as above, with identical input files, model and reasoning settings.
+In each run check the actual answer: the private trace cannot prove they did
+equivalent work. Use the two compact JSONL files from these runs, in order:
+
+```sh
+python3 scripts/trace_summary.py --compare plain.jsonl code.jsonl
+```
+
+This prints plain and Code Mode totals and their signed difference (Code Mode
+minus plain) for model request attempts, input tokens, output tokens and
+top-level ordinary/Code Mode tool calls. Each side must contain one complete,
+successful turn. The plain turn must use an ordinary tool and no Code Mode;
+the other must actually use Code Mode successfully. Enabling the module
+alone does not count. Missing provider usage makes that particular total
+and its delta unknown. Retries and compaction requests count; operations
+inside a batch are not extra model requests. The command only reads the two
+files and never contacts a model. A pair is an observation, not a savings
+estimate: repeat matched runs to see variability. The numbers from the
+local mock-provider test are synthetic, not a token benchmark.
+
 For OpenTelemetry-compatible tools, choose the local OTLP/JSON format instead:
 
 ```sh

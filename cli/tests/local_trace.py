@@ -161,11 +161,60 @@ def check(binary, server, root, mode):
         assert sum(r["output_tokens"] for r in requests) == 3 * len(requests)
 
 
+def check_comparison(root):
+    # These are real OMS traces of a scripted local fixture, not live token savings.
+    script = Path(__file__).resolve().parents[2] / "scripts/trace_summary.py"
+    plain, = (root / "plain/traces").glob("*.jsonl")
+    code, = (root / "code/traces").glob("*.jsonl")
+
+    def run(left, right, error=None):
+        proc = subprocess.run([sys.executable, script, "--compare", left, right],
+                              capture_output=True, text=True, timeout=10)
+        if error is not None:
+            assert proc.returncode != 0 and error in proc.stderr, (proc.stdout, proc.stderr)
+            assert not proc.stdout, proc.stdout
+            return
+        assert proc.returncode == 0, proc.stderr
+        return {label: (a, b, d) for label, a, b, d in
+                (line.rsplit(None, 3) for line in proc.stdout.splitlines()[2:])}
+
+    assert run(plain, code) == {
+        "model requests": ("3", "2", "-1"), "input tokens": ("36", "24", "-12"),
+        "output tokens": ("9", "6", "-3"), "ordinary tool calls": ("2", "0", "-2"),
+        "Code Mode tool calls": ("0", "1", "+1"),
+    }
+    run(code, plain, "plain:")
+    run(plain, plain, "no successful top-level Code Mode call")
+
+    rows = [json.loads(line) for line in code.read_text().splitlines()]
+    variant = root / "variant.jsonl"
+
+    def write(records):
+        variant.write_text("".join(json.dumps(r) + "\n" for r in records))
+        return variant
+
+    # Insertion order is not span order. A missing input count isn't a zero,
+    # and doesn't prevent reporting output counts from that same request.
+    first_request = next(r for r in rows if r["kind"] == "model_request")
+    del first_request["input_tokens"]
+    metrics = run(plain, write(reversed(rows)))
+    assert metrics["input tokens"] == ("36", "unknown", "unknown"), metrics
+    assert metrics["output tokens"] == ("9", "6", "-3"), metrics
+    terminal = next(r for r in rows if r["kind"] == "turn")
+    run(plain, write(r for r in rows if r is not terminal), "complete, successful turn")
+    run(plain, write(r for r in rows if r is not first_request), "complete, successful turn")
+    run(plain, write([*rows, dict(terminal, seq=terminal["seq"] + 1)]), "one terminal")
+    run(plain, write([*rows, dict(terminal, turn=terminal["turn"] + 1)]), "one foreground turn")
+    terminal["outcome"] = "cancelled"
+    run(plain, write(rows), "complete, successful turn")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             for mode in ("off", "plain", "code", "retry", "compact", "broken", "otlp"):
                 check(str(Path(sys.argv[1]).resolve()), server, Path(tmp), mode)
+            check_comparison(Path(tmp))
         finally:
             server.shutdown()
