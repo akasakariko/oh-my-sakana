@@ -34,6 +34,7 @@ use anyhow::{Context, Result};
 use sakanacode_core::providers;
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
+use sakanacode_core::session::HeadlessResume;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -41,7 +42,23 @@ use crate::cli::PermissionMode;
 use crate::spawn::{self, ClientSettings};
 use event_log::EventLog;
 use schema::outcome_word;
-pub(crate) use schema::turn_failed;
+/// Structured preflight errors let scripts distinguish a missing selection
+/// from a busy writer without depending on English diagnostic text.
+pub fn startup_failure(error: &anyhow::Error) -> serde_json::Value {
+    use sakanacode_core::{session::OpenSessionError, CodedError as _};
+
+    let mut event = schema::turn_failed(&format!("{error:#}"));
+    if let Some(error) = error.downcast_ref::<OpenSessionError>() {
+        event["error"]["code"] = json!(error.code());
+    } else if let Some(selection) = error.downcast_ref::<crate::sessions::SessionMatchError>() {
+        use crate::sessions::SessionMatchError::{Ambiguous, Missing};
+        event["error"]["code"] = json!(match selection {
+            Missing => "session.no_match",
+            Ambiguous => "session.ambiguous",
+        });
+    }
+    event
+}
 
 /// Headless run options.
 pub struct Options {
@@ -52,7 +69,7 @@ pub struct Options {
     /// The session index the run registers in.
     pub store: Arc<SessionStore>,
     /// Exact workspace-scoped session selected before provider initialization.
-    pub resume: Option<String>,
+    pub resume: Option<HeadlessResume>,
 }
 
 /// Look up the session before reading fresh-chat preferences or fetching a catalog.
@@ -60,7 +77,7 @@ pub async fn saved_session(
     args: &crate::Cli,
     cwd: &Path,
     web_search: bool,
-) -> Result<Option<(String, Arc<SessionStore>, ClientSettings)>> {
+) -> Result<Option<(HeadlessResume, Arc<SessionStore>, ClientSettings)>> {
     let resume_args = match &args.command {
         Some(crate::Command::Exec { resume_args, .. }) => resume_args,
         _ => &args.resume_args,
@@ -93,8 +110,9 @@ pub async fn saved_session(
         pending_login: None,
         startup_warning: None,
     };
+    let saved = HeadlessResume::open(cwd, &row.id, &format!("{}/{}", provider.id, row.model))?;
     client.prepare_destination(false).await?;
-    Ok(Some((row.id, Arc::new(store), client)))
+    Ok(Some((saved, Arc::new(store), client)))
 }
 
 /// Run a single turn and exit. `Error` terminal → exit(1); `TurnAborted` →
@@ -111,7 +129,7 @@ pub async fn run(
     allow_network: bool,
     client: ClientSettings,
     engine: Option<String>,
-    opts: Options,
+    mut opts: Options,
 ) -> Result<()> {
     let prompt = match prompt {
         Some(p) if p != "-" => p,
@@ -161,11 +179,16 @@ pub async fn run(
         Arc::clone(&opts.store),
     );
     let agent = agent.with_token_limit_recovery();
-    let mut convo = match &opts.resume {
-        Some(id) => Conversation::resume_headless(id, agent)?,
-        None => Conversation::spawn_unchecked(agent),
+    let (mut convo, mut log) = if let Some(saved) = opts.resume.take() {
+        let sidecars = saved.sidecars();
+        let convo = Conversation::resume_headless(saved, agent)?;
+        let log = EventLog::from_file(convo.transcript_path(), sidecars.open_events().ok());
+        (convo, log)
+    } else {
+        let convo = Conversation::spawn_unchecked(agent);
+        let log = EventLog::beside(convo.transcript_path());
+        (convo, log)
     };
-    let mut log = EventLog::beside(convo.transcript_path());
     let mut out = tokio::io::stdout();
 
     // On stderr in either output mode: stdout stays the JSONL stream.

@@ -198,10 +198,12 @@ impl Conversation {
     /// # Errors
     /// Fails if the project is untrusted, the writer cannot be acquired, or
     /// the saved session cannot safely be resumed unchanged.
-    pub fn resume_headless(session_id: &str, agent_state: AgentState) -> anyhow::Result<Self> {
-        trusted_repos::ensure_trusted(agent_state.cwd(), session_id)?;
+    pub fn resume_headless(
+        saved: super::HeadlessResume,
+        agent_state: AgentState,
+    ) -> anyhow::Result<Self> {
         let (agent, engine, rx) = Self::prepare_agent(agent_state)?;
-        let session = Session::resume_headless(session_id, agent)?;
+        let session = saved.into_session(agent)?;
         Ok(Self::launch(session, engine, rx))
     }
 

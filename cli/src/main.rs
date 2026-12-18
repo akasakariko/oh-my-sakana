@@ -81,7 +81,7 @@ fn main() -> Result<()> {
         .inspect_err(|error| log::error!("{error:#}"))
     {
         Err(error) if json_exec => {
-            println!("{}", headless::turn_failed(&format!("{error:#}")));
+            println!("{}", headless::startup_failure(&error));
             std::process::exit(1);
         }
         result => result,

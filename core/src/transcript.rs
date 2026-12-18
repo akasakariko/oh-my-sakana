@@ -349,7 +349,15 @@ impl Transcript {
     /// Open an existing regular transcript without following links, taking
     /// the same exclusive writer lease as interactive clients. Read through
     /// that handle, not a second lookup which might see a replacement.
-    pub(crate) fn existing(cwd: &Path, id: &str) -> Result<(Self, String)> {
+    pub(crate) fn existing(
+        cwd: &Path,
+        id: &str,
+    ) -> Result<(
+        Self,
+        String,
+        crate::middleware::MiddlewareState,
+        cap_std::fs::Dir,
+    )> {
         use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
         use cap_std::fs::{Dir, OpenOptions as CapOptions};
         use std::io::{Read as _, Seek as _};
@@ -379,7 +387,9 @@ impl Transcript {
             if e.raw_os_error()
                 == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
             {
-                return anyhow::anyhow!("session {id} is busy");
+                return anyhow::Error::new(crate::session::OpenSessionError::SessionInUse {
+                    session_id: id.to_owned(),
+                });
             }
             anyhow::Error::from(e)
         })?;
@@ -391,11 +401,16 @@ impl Transcript {
         let mut file = file.into_std();
         #[cfg(not(windows))]
         file.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => anyhow::anyhow!("session {id} is busy"),
+            TryLockError::WouldBlock => {
+                anyhow::Error::new(crate::session::OpenSessionError::SessionInUse {
+                    session_id: id.to_owned(),
+                })
+            }
             TryLockError::Error(e) => e.into(),
         })?;
         // Replay must not read a linked snapshot or append events through a
         // sidecar which does not belong to this workspace.
+        let mut state = crate::middleware::MiddlewareState::new();
         for suffix in [
             "events.jsonl",
             "middleware-state.json",
@@ -405,14 +420,23 @@ impl Transcript {
             match dir.symlink_metadata(&sidecar) {
                 Ok(meta) => {
                     ensure!(meta.is_file(), "invalid session sidecar: {suffix}");
-                    let f = dir.open_with(
-                        sidecar,
-                        CapOptions::new().read(true).follow(FollowSymlinks::No),
-                    )?;
-                    ensure!(
-                        f.metadata()?.nlink() == 1,
-                        "linked session sidecar: {suffix}"
+                    let mut options = CapOptions::new();
+                    options.read(true).follow(FollowSymlinks::No);
+                    #[cfg(unix)]
+                    cap_std::fs::OpenOptionsExt::custom_flags(
+                        &mut options,
+                        libc::O_NONBLOCK | libc::O_NOCTTY,
                     );
+                    let f = dir.open_with(sidecar, &options)?;
+                    let metadata = f.metadata()?;
+                    ensure!(
+                        metadata.is_file() && metadata.nlink() == 1,
+                        "linked or invalid session sidecar: {suffix}"
+                    );
+                    if suffix == "middleware-state.json" {
+                        state =
+                            serde_json::from_reader(f).context("invalid middleware snapshot")?;
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -429,7 +453,7 @@ impl Transcript {
             path: session_file_path(cwd, id),
             in_use: false,
         };
-        Ok((transcript, text))
+        Ok((transcript, text, state, dir))
     }
 
     /// Whether another handle, in this or another process, holds the session.

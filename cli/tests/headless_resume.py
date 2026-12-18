@@ -22,6 +22,7 @@ class Fixture(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        self.server.gets += 1
         self.send_data("application/json", b'{"data":[{"id":"local"}]}')
 
     def do_POST(self):
@@ -64,6 +65,7 @@ def check(binary, root, server):
         if fail is not None:
             assert p.returncode and len(events) == 1 and not p.stderr, (p.returncode, events, p.stderr)
             assert events[0]["type"] == "turn.failed" and fail in events[0]["error"]["message"], events
+            return events[0]["error"].get("code")
         else:
             assert p.returncode == 0 and events[-1]["type"] == "turn.completed", (events, p.stderr)
             return events[0]
@@ -93,15 +95,48 @@ def check(binary, root, server):
     assert len([p for p in path.parent.glob("*.jsonl") if not p.name.endswith(".events.jsonl")]) == 1
     snapshot = path.read_bytes(), log.read_bytes()
 
-    run("exec", "--resume", "absent", "unused", fail="no unique session")
+    assert run("exec", "--resume", "absent", "unused", fail="no unique session") == "session.no_match"
     run("exec", "--resume", sid, "unused", cwd=other, fail="no unique session")
     run("exec", "--resume", sid, "unused", key="dummy-other", fail="different credentials")
     if os.name == "posix":
         import fcntl
         with path.open("ab") as writer:
             fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            run("exec", "--resume", sid, "unused", fail="busy")
+            assert run("exec", "--resume", sid, "unused", fail="open in another") == "session.locked"
+    # Higher-priority ambiguous names must not select this unique ID suffix.
+    suffix = sid[-8:]
+    with sqlite3.connect(home / "sessions.db") as db:
+        for number in (1, 2):
+            db.execute("insert into sessions(id,project,name,turns,created_at,updated_at) "
+                       "select ?,project,?,1,created_at,updated_at from sessions where id=?",
+                       [f"fixture-{number}", suffix, sid])
+    assert run("exec", "--resume", suffix, "unused", fail="ambiguous") == "session.ambiguous"
     assert (path.read_bytes(), log.read_bytes()) == snapshot
+    gets_before_failures = server.gets
+    state = path.with_suffix(".middleware-state.json")
+    invalid = b'{"fixture":'
+    state.write_bytes(invalid)
+    count = len(server.calls)
+    with sqlite3.connect(home / "sessions.db") as db:
+        before = db.execute("select * from sessions where id=?", [sid]).fetchone()
+        run("exec", "--resume", sid, "unused", fail="invalid middleware snapshot")
+        assert db.execute("select * from sessions where id=?", [sid]).fetchone() == before
+    assert server.gets == gets_before_failures
+    assert state.read_bytes() == invalid and (path.read_bytes(), log.read_bytes()) == snapshot
+    assert len(server.calls) == count
+    state.unlink()
+    # A complete JSON object without its LF would concatenate with the next
+    # append. Leave every byte and the indexed turn count unchanged.
+    unterminated = snapshot[0].removesuffix(b"\n")
+    assert unterminated != snapshot[0] and json.loads(unterminated.splitlines()[-1])
+    path.write_bytes(unterminated)
+    count = len(server.calls)
+    with sqlite3.connect(home / "sessions.db") as db:
+        before = db.execute("select * from sessions where id=?", [sid]).fetchone()
+        run("exec", "--resume", sid, "unused", fail="incomplete final record")
+        assert db.execute("select * from sessions where id=?", [sid]).fetchone() == before
+    assert server.gets == gets_before_failures
+    assert path.read_bytes() == unterminated and log.read_bytes() == snapshot[1] and len(server.calls) == count
     for extra, reason in [
         (b'{"type":"queue","ts":10,"pending":[{"text":"deferred fixture"}]}\n', "queued input"),
         (b'incomplete-record\n', "damaged transcript"),
@@ -118,6 +153,7 @@ def check(binary, root, server):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.calls = []
+        server.gets = 0
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             check(str(Path(sys.argv[1]).resolve()), Path(tmp), server)
