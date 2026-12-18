@@ -49,8 +49,6 @@ pub use transcript::Block;
 
 pub(super) const LOGIN_HINT: &str =
     "· Use /login or Ctrl+L to sign in with a subscription or API key.";
-pub(super) const LOGIN_NEEDS_FRESH: &str =
-    "· Sign in with ChatGPT in a fresh OMS session, then use /model to explicitly change this session's provider.";
 
 /// An in-flight tool call: recorded on `ToolCallBegin`, committed to a `Tool`
 /// block on the matching `ToolCallEnd`.
@@ -86,7 +84,7 @@ pub enum Request {
     Fork,
     /// Suspend the TUI and open `$VISUAL` / `$EDITOR` on this draft.
     Edit(String),
-    /// Authorize ChatGPT and rebind the current session.
+    /// Choose a subscription or API-key login.
     LoginPicker,
     Login {
         renew: bool,
@@ -306,10 +304,6 @@ impl App {
         self.provider_blocked.is_none()
             && sakanacode_core::providers::selection(&self.model)
                 .is_ok_and(|(provider, _)| provider.is_chatgpt())
-    }
-
-    pub(super) fn can_start_login(&self) -> bool {
-        !self.has_turns || self.login_keeps_destination()
     }
 
     pub fn signed_in_settings(

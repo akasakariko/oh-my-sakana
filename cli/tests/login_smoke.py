@@ -16,12 +16,13 @@ import sys
 import tempfile
 import termios
 import threading
+from types import SimpleNamespace
 import time
 import urllib.parse
 import urllib.request
 
-from login_picker import visible
-from provider_presets import QuietHandler, ephemeral_tls
+from login_picker import terminal, visible
+from provider_presets import ModelAPI, QuietHandler, ephemeral_tls
 from provider_switch import Endpoint
 
 AUTH = "auth.openai.com"
@@ -35,12 +36,15 @@ def b64(data):
 
 class Proxy(QuietHandler):
     def do_CONNECT(self):
-        if self.path not in {AUTH + ":443", API + ":443"}:
+        if self.path not in {AUTH + ":443", API + ":443", "opencode.ai:443"}:
             return self.send_error(403)
         self.send_response_only(200, "Connection Established")
         self.end_headers()
         with self.server.tls.wrap_socket(self.connection, server_side=True) as sock:
-            OpenAI(sock, self.client_address, self.server)
+            if self.path == "opencode.ai:443":
+                ModelAPI(sock, self.client_address, self.server.go)
+            else:
+                OpenAI(sock, self.client_address, self.server)
 
 
 class OpenAI(QuietHandler):
@@ -98,7 +102,7 @@ class OpenAI(QuietHandler):
         self.send_error(404)
 
 
-def exercise(binary, root, fixture, gateway=None):
+def setup(root, fixture):
     root.mkdir()
     work = root / "work"
     work.mkdir()
@@ -113,6 +117,22 @@ def exercise(binary, root, fixture, gateway=None):
            "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}"}
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
         env["XDG_CACHE_HOME"] = cache
+    return work, capture, env
+
+
+def callback(capture, fixture, denied=False):
+    params = urllib.parse.parse_qs(urllib.parse.urlsplit(capture.read_text()).query)
+    fixture.challenge, fixture.nonce = params["code_challenge"][0], params["nonce"][0]
+    result = {"error": "access_denied"} if denied else {
+        "code": "fixture-grant", "client_id": "fixture-registered",
+    }
+    url = params["redirect_uri"][0] + "?" + urllib.parse.urlencode({"state": params["state"][0], **result})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=5) as r:
+        assert r.status == 200
+
+
+def exercise(binary, root, fixture, gateway=None):
+    work, capture, env = setup(root, fixture)
     if gateway:
         config = root / "cfg"
         config.mkdir()
@@ -195,11 +215,7 @@ def exercise(binary, root, fixture, gateway=None):
             wait(lambda: capture.read_text().endswith("\n") and capture.read_text() != first_url,
                  "fresh authorization attempt")
             first_url = capture.read_text()
-            grant = urllib.parse.parse_qs(urllib.parse.urlsplit(first_url).query)
-            denied = grant["redirect_uri"][0] + "?" + urllib.parse.urlencode(
-                {"state": grant["state"][0], "error": "access_denied"})
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(denied, timeout=5) as r:
-                assert r.status == 200
+            callback(capture, fixture, denied=True)
             wait(lambda: visible(screen, "authorization denied or cancelled"), "failed sign-in")
             assert state.read_bytes() == before
             os.write(master, b"\x1b[200~" + DRAFT.encode() + b"\x1b[201~")
@@ -209,13 +225,7 @@ def exercise(binary, root, fixture, gateway=None):
         subscription()
         wait(lambda: capture.read_text().endswith("\n") and capture.read_text() != first_url,
              "second browser attempt")
-        params = urllib.parse.parse_qs(urllib.parse.urlsplit(capture.read_text()).query)
-        fixture.challenge, fixture.nonce = params["code_challenge"][0], params["nonce"][0]
-        callback = params["redirect_uri"][0] + "?" + urllib.parse.urlencode({
-            "state": params["state"][0], "code": "fixture-grant", "client_id": "fixture-registered",
-        })
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(callback, timeout=5) as r:
-            assert r.status == 200
+        callback(capture, fixture)
         wait(lambda: b"Signed in to ChatGPT" in screen, "browser approval")
         assert not fixture.posts, "login submitted the pending draft"
         # Leave the signed-in process alive; a fresh process must not depend
@@ -293,11 +303,119 @@ def exercise(binary, root, fixture, gateway=None):
     resume("medium", ["--model", "fixture-model", "--effort", "retired"], warning=True)
 
 
+def active_registration(binary, root, fixture):
+    work, capture, env = setup(root, fixture)
+    # The file backend persists API keys only in this isolated HOME's default
+    # credential directory, not an arbitrary SAKANA_HOME.
+    cfg = root / ".sakana"
+    env["SAKANA_HOME"] = str(cfg)
+    state = cfg / "state.json"
+    go = fixture.go
+
+    def browser_opened():
+        deadline = time.monotonic() + 15
+        while not capture.exists() or not capture.read_text().endswith("\n"):
+            assert time.monotonic() < deadline, "browser did not launch"
+            time.sleep(.05)
+
+    with terminal(binary, env, work) as (send, see, paste, submit, _):
+        see("Use /login")
+        submit("/login")
+        see("Sign in to OMS")
+        send(b"\x1b[B")
+        time.sleep(.1)
+        send(b"\r")
+        see("API key provider")
+        send(b"\x1b[B" * 2)
+        time.sleep(.1)
+        send(b"\r")
+        see("API key (hidden)")
+        paste(go.keys["opencode.ai"])
+        send(b"\r")
+        see("Use /model to select a model")
+        submit("/model opencode-go/kimi-k3")
+        see("Model")
+        submit("before registration")
+        see("answer-opencode-go")
+        see("state=done:app=")
+        before = state.read_bytes()
+        sid = go.posts[-1][3]
+        assert sid and len(go.posts) == 1
+
+        # Exercise both command paths and a cancelled/failed browser grant.
+        submit("/login")
+        see("Sign in to OMS")
+        send(b"\r")
+        see("Subscription provider")
+        send(b"\r")
+        browser_opened()
+        send(b"\x1b")
+        see("Sign-in cancelled")
+        for denied in (True, False):
+            count = len(go.posts)
+            capture.unlink(missing_ok=True)
+            submit("/login chatgpt")
+            browser_opened()
+            callback(capture, fixture, denied)
+            see("authorization denied or cancelled" if denied else "Current model unchanged")
+            assert state.read_bytes() == before and not fixture.posts and len(go.posts) == count
+            if denied:
+                submit("after declined login")
+                see("state=done:app=")
+                assert len(go.posts) == count + 1 and go.posts[-1][3] == sid
+
+        submit("/model")
+        see("chatgpt/fixture-model")
+        send(b"\x1b")
+        time.sleep(.2)
+        submit("still on Go")
+        see("answer-opencode-go")
+        see("state=done:app=")
+        assert len(go.posts) == 3 and not fixture.posts and go.posts[-1][3] == sid
+        same_provider = json.dumps(go.posts[-1][1]["input"])
+        assert "before registration" in same_provider and "only-for-go" in same_provider
+
+        with terminal(binary, env, work) as (key, ready, _, ask, _):
+            ready("kimi-k3")
+            ask("/model")
+            ready("chatgpt/fixture-model")
+            key(b"\x1b")
+            time.sleep(.2)
+            ask("fresh process on Go")
+            ready("answer-opencode-go")
+            assert go.posts[-1][3] != sid and not fixture.posts
+            assert state.read_bytes() == before
+
+        submit("/model chatgpt/fixture-model")
+        see("Model")
+        assert not fixture.posts
+        submit("explicitly switched")
+        see("mock-answer")
+        assert len(fixture.posts) == 1 and fixture.session_ids == [sid]
+        inputs = json.dumps(fixture.posts[0]["input"])
+        assert "still on Go" in inputs and "explicitly switched" in inputs
+        assert "opaque-go" not in inputs and "only-for-go" not in inputs
+        assert json.loads(state.read_text())["provider"] == "builtin/chatgpt"
+        see("state=done:app=")
+        capture.unlink()
+        submit("/login chatgpt")
+        see("Signed in to ChatGPT")
+        assert not capture.exists() and len(fixture.posts) == 1
+        submit("after saved ChatGPT login")
+        deadline = time.monotonic() + 15
+        while len(fixture.posts) == 1:
+            assert time.monotonic() < deadline, "no new request after reusing ChatGPT login"
+            time.sleep(.05)
+        assert fixture.session_ids == [sid, sid]
+        assert "explicitly switched" in json.dumps(fixture.posts[-1]["input"])
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as fixture:
-            fixture.tls = ephemeral_tls(root, [AUTH, API])
+            fixture.tls = ephemeral_tls(root, [AUTH, API, "opencode.ai"])
+            fixture.go = SimpleNamespace(keys={"opencode.ai": "go-fixture-key"}, posts=[])
             fixture.signing_key = root / "leaf.key"
             modulus = subprocess.check_output(
                 ["openssl", "rsa", "-in", fixture.signing_key, "-modulus", "-noout"],
@@ -315,6 +433,9 @@ if __name__ == "__main__":
                 fixture.session_ids.clear()
                 with Endpoint("local", 16000, "low") as gateway:
                     exercise(binary, root / "api-default", fixture, gateway)
+                fixture.posts.clear()
+                fixture.session_ids.clear()
+                active_registration(binary, root / "active-go", fixture)
             finally:
                 fixture.shutdown()
-    print("PASS: signed-out and API-default login, draft safety, and cold-catalog effort resume")
+    print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume and active Go registration")

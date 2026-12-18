@@ -127,7 +127,7 @@ oms
 ```
 
 ChatGPT mode ignores gateway URLs and API keys. Clear any gateway-specific
-`SAKANA_MODEL` to use the first available model. Signing in makes ChatGPT the default for new sessions.
+`SAKANA_MODEL` to use the first available model. Signing in from the shell makes ChatGPT the default for new sessions.
 Use `/model provider/model` to save another default, or `SAKANA_PROVIDER` for one run. See [authentication](cli/README.md#auth--environment) for
 account selection and usage limits.
 
