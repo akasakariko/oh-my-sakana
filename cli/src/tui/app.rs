@@ -12,6 +12,7 @@ mod composer;
 mod events;
 mod history_search;
 mod keys;
+mod mentions;
 mod modal;
 mod modes;
 mod op;
@@ -170,6 +171,7 @@ pub struct App {
     // ── input ──
     /// The composer buffer and cursor (see [`composer::Composer`]).
     composer: Composer,
+    mentions: mentions::Mentions,
     prompt_mouse: prompt_mouse::PromptMouse,
     /// First composer row on screen, once the text outgrows the visible rows.
     composer_top: usize,
@@ -271,6 +273,7 @@ impl App {
             swim: fish::Swim::default(),
             last_width: 80,
             composer: Composer::new(),
+            mentions: Default::default(),
             prompt_mouse: prompt_mouse::PromptMouse::default(),
             composer_top: 0,
             draft_stash: None,
@@ -573,6 +576,7 @@ impl App {
     /// an operation runs, the swimming fish.
     pub fn on_tick(&mut self) {
         slash::learn::poll(self);
+        self.sync_mentions();
         self.anim_frame = self.anim_frame.wrapping_add(1);
         self.swim
             .tick(self.op.is_active(), fish::roam_bound(self.last_width));

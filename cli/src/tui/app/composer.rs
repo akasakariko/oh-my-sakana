@@ -309,6 +309,14 @@ impl Composer {
         self.text.replace_range(range, with);
     }
 
+    /// Accept a completion as one undo step, moving following paste chips intact.
+    pub(super) fn complete(&mut self, range: Range<usize>, word: &str) {
+        self.snapshot();
+        self.cursor = range.start + word.len();
+        self.splice(range, word);
+        self.moved();
+    }
+
     pub fn insert(&mut self, s: &str) {
         let range = self.selected.take().unwrap_or(self.cursor..self.cursor);
         if !range.is_empty() || !self.coalescing {

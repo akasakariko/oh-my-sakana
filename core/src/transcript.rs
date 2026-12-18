@@ -426,40 +426,7 @@ impl Transcript {
             }
             TryLockError::Error(e) => e.into(),
         })?;
-        // Replay must not read a linked snapshot or append events through a
-        // sidecar which does not belong to this workspace.
-        let mut state = crate::middleware::MiddlewareState::new();
-        for suffix in [
-            "events.jsonl",
-            "middleware-state.json",
-            "middleware-state.json.tmp",
-        ] {
-            let sidecar = format!("{id}.{suffix}");
-            match dir.symlink_metadata(&sidecar) {
-                Ok(meta) => {
-                    ensure!(meta.is_file(), "invalid session sidecar: {suffix}");
-                    let mut options = CapOptions::new();
-                    options.read(true).follow(FollowSymlinks::No);
-                    #[cfg(unix)]
-                    cap_std::fs::OpenOptionsExt::custom_flags(
-                        &mut options,
-                        libc::O_NONBLOCK | libc::O_NOCTTY,
-                    );
-                    let f = dir.open_with(sidecar, &options)?;
-                    let metadata = f.metadata()?;
-                    ensure!(
-                        metadata.is_file() && metadata.nlink() == 1,
-                        "linked or invalid session sidecar: {suffix}"
-                    );
-                    if suffix == "middleware-state.json" {
-                        state =
-                            serde_json::from_reader(f).context("invalid middleware snapshot")?;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let state = read_existing_sidecars(&dir, id)?;
         file.rewind()?;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
@@ -609,6 +576,49 @@ impl Transcript {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Validate a resumed session's sidecars relative to its held directory.
+fn read_existing_sidecars(
+    dir: &cap_std::fs::Dir,
+    id: &str,
+) -> Result<crate::middleware::MiddlewareState> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+    use cap_std::fs::OpenOptions as CapOptions;
+    // Replay must not read a linked snapshot or append events through a
+    // sidecar which does not belong to this workspace.
+    let mut state = crate::middleware::MiddlewareState::new();
+    for suffix in [
+        "events.jsonl",
+        "middleware-state.json",
+        "middleware-state.json.tmp",
+    ] {
+        let sidecar = format!("{id}.{suffix}");
+        match dir.symlink_metadata(&sidecar) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "invalid session sidecar: {suffix}");
+                let mut options = CapOptions::new();
+                options.read(true).follow(FollowSymlinks::No);
+                #[cfg(unix)]
+                cap_std::fs::OpenOptionsExt::custom_flags(
+                    &mut options,
+                    libc::O_NONBLOCK | libc::O_NOCTTY,
+                );
+                let f = dir.open_with(sidecar, &options)?;
+                let metadata = f.metadata()?;
+                ensure!(
+                    metadata.is_file() && metadata.nlink() == 1,
+                    "linked or invalid session sidecar: {suffix}"
+                );
+                if suffix == "middleware-state.json" {
+                    state = serde_json::from_reader(f).context("invalid middleware snapshot")?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(state)
 }
 
 /// Where `cwd`'s transcripts live.
