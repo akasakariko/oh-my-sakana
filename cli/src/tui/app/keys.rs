@@ -136,7 +136,7 @@ impl App {
                 } else if self
                     .modal
                     .as_ref()
-                    .is_some_and(|m| !matches!(m.panel, Panel::Plan(_)))
+                    .is_some_and(|m| !matches!(m.panel, Panel::Plan(..)))
                 {
                     self.on_modal_key(if up { KeyCode::Up } else { KeyCode::Down }, false);
                 } else {
@@ -429,7 +429,7 @@ impl App {
     pub(super) fn send_prompt(&mut self, text: String, options: UserInputOptions) {
         self.learning = Default::default();
         if let Some(planning) = self.planning.as_mut() {
-            planning.proposal = None;
+            *planning = Default::default();
         }
         if self.is_busy() {
             // A running turn reads it before its next model call; otherwise
@@ -489,14 +489,16 @@ impl App {
         match (&mut modal.panel, code) {
             (_, KeyCode::Esc) => close = true,
             (_, KeyCode::Char('c')) if ctrl => close = true,
-            (Panel::Plan(choice), KeyCode::Up) => choice.move_by(-1),
-            (Panel::Plan(choice), KeyCode::Down) => choice.move_by(1),
-            (Panel::Plan(choice), KeyCode::Enter) => decision = Some(*choice),
-            (Panel::Plan(_), KeyCode::PageUp) => self.scrollback.page(true),
-            (Panel::Plan(_), KeyCode::PageDown) => self.scrollback.page(false),
-            (Panel::Plan(_), KeyCode::Home) => self.scrollback.first(),
-            (Panel::Plan(_), KeyCode::End) => self.scrollback.follow(),
-            (Panel::Plan(_), _) => {}
+            (Panel::Plan(choice, _), KeyCode::Up) => choice.move_by(-1),
+            (Panel::Plan(choice, _), KeyCode::Down) => choice.move_by(1),
+            (Panel::Plan(choice, plan), KeyCode::Enter) => {
+                decision = Some((*choice, std::mem::take(plan)))
+            }
+            (Panel::Plan(..), KeyCode::PageUp) => self.scrollback.page(true),
+            (Panel::Plan(..), KeyCode::PageDown) => self.scrollback.page(false),
+            (Panel::Plan(..), KeyCode::Home) => self.scrollback.first(),
+            (Panel::Plan(..), KeyCode::End) => self.scrollback.follow(),
+            (Panel::Plan(..), _) => {}
             (Panel::Model(picker), KeyCode::Up) => picker.move_sel(-1),
             (Panel::Model(picker), KeyCode::Down) => picker.move_sel(1),
             (Panel::Model(picker), KeyCode::Enter) => pick = picker.advance(),
@@ -511,8 +513,8 @@ impl App {
         if close || pick.is_some() || decision.is_some() {
             self.modal = None;
         }
-        if let Some(choice) = decision {
-            self.choose_plan(choice);
+        if let Some((choice, plan)) = decision {
+            self.choose_plan(choice, plan);
         }
         if let Some((model, effort)) = pick {
             self.apply_model_pick(model, effort);

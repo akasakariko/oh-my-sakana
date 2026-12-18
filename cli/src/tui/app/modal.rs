@@ -32,7 +32,7 @@ pub(super) enum Panel {
     /// `/model` and `/effort`: choose a model and effort.
     Model(ModelPicker),
     /// Keep the proposal visible above these choices.
-    Plan(super::plan::Decision),
+    Plan(super::plan::Decision, String),
 }
 
 /// How often an open `/usage` panel asks the provider again.
@@ -93,7 +93,7 @@ impl Modal {
             Panel::Status(_) => "Status".to_string(),
             Panel::Help(_) => "Help".to_string(),
             Panel::Model(picker) => picker.title(),
-            Panel::Plan(_) => "Implement this plan?".into(),
+            Panel::Plan(..) => "Implement this plan?".into(),
         }
     }
 
@@ -121,7 +121,7 @@ impl Modal {
             Panel::Status(info) => status_lines(info, width),
             Panel::Help(commands) => help_lines(width, commands),
             Panel::Model(picker) => picker.rows(),
-            Panel::Plan(decision) => decision.rows(),
+            Panel::Plan(decision, _) => decision.rows(),
         }
     }
 
@@ -135,7 +135,7 @@ impl Modal {
         // A list follows its selection instead of scrolling by hand.
         let choice = match &self.panel {
             Panel::Model(picker) => Some((picker.selected(), picker.enter_verb(), "cancel")),
-            Panel::Plan(decision) => Some((decision.index(), "select", "keep planning")),
+            Panel::Plan(decision, _) => Some((decision.index(), "select", "keep planning")),
             _ => None,
         };
         let (keys, top) = match choice {
