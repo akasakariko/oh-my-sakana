@@ -108,7 +108,7 @@ oms doctor
 oms
 ```
 
-ChatGPT 模式会忽略网关地址和 API Key。如果之前设置了网关专用的 `SAKANA_MODEL`，请先取消该变量以使用账号可用的首个模型。登录后，新终端也默认使用 ChatGPT。用 `/model 服务商/模型` 保存其他默认服务商，或用 `SAKANA_PROVIDER` 临时指定本次运行的服务商。
+ChatGPT 模式会忽略网关地址和 API Key。如果之前设置了网关专用的 `SAKANA_MODEL`，请先取消该变量以使用账号可用的首个模型。用上述命令登录后，新终端默认使用 ChatGPT。用 `/model 服务商/模型` 保存其他默认服务商，或用 `SAKANA_PROVIDER` 临时指定本次运行的服务商。
 
 ### Responses API 网关
 

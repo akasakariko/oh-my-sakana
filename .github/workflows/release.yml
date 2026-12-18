@@ -8,6 +8,10 @@ on:
       version:
         description: "Release version tag (e.g. v0.2.3)"
         required: true
+      dry_run:
+        description: "Build only, do not publish a release"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +48,11 @@ jobs:
             binary: oms.exe
             archive: zip
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,6 +66,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+          shared-key: release-${{ matrix.target }}
+          cache-bin: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install mold (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       # A Windows checkout writes the embedded_wasm symlinks as plain text
       # files, which core/build.rs then fails to parse as TOML. Copy the
       # checked-in components in, as the Windows CI job does.
@@ -77,6 +98,7 @@ jobs:
       - name: Build
         env:
           OMS_RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C linker=rust-lld' || runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
         run: cargo build --release --locked --manifest-path cli/Cargo.toml --target ${{ matrix.target }}
       - name: Package (Unix)
         if: runner.os != 'Windows'
@@ -99,6 +121,7 @@ jobs:
             dist/${{ matrix.asset }}.${{ matrix.archive }}.sha256
 
   release:
+    if: ${{ !inputs.dry_run }}
     needs: build
     runs-on: ubuntu-latest
     permissions:

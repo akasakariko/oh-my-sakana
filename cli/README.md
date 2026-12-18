@@ -43,6 +43,11 @@ Fully selected tabs in code stay tabs; selecting only some of the tab's
 display columns copies spaces. Use `/copy` for the entire last reply. Local clipboard tools confirm writes; over SSH (or
 without a local tool), OMS sends OSC 52, which your terminal must allow.
 
+You can also drag over an unsent prompt to select text. Releasing copies the
+selection when drag-to-copy is enabled; typing replaces it and Backspace
+deletes it even when automatic copying is disabled. A folded text paste
+copies its contents, not its label; attached images aren't copied as text.
+
 Set the behavior in `$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`):
 
 ```toml
@@ -154,13 +159,14 @@ directly. OMS uses a saved ChatGPT login if available or opens your browser
 for approval. If you already have a draft, press Ctrl+L to sign in
 without clearing or submitting it. Press Esc to cancel. Use `/login renew`
 to request browser approval again instead of reusing a saved sign-in.
-A fresh session on an API endpoint can also sign in with `/login` or Ctrl+L.
-If an API conversation already has messages, use a fresh session to sign in,
-then explicitly select ChatGPT with `/model` in the original conversation.
+If you sign in from an API conversation that already has messages, ChatGPT
+appears in `/model` alongside your API provider. Sign-in sends no conversation
+history and changes neither the current model nor your default for new sessions.
+Choose a ChatGPT model explicitly when you want to switch.
 After sign-in, `/effort` lists the levels offered by the selected model.
 
 To sign in from the shell, run `oms login chatgpt` and approve plan usage.
-Successful ChatGPT sign-in selects it for new sessions. Registering an API key
+Signing in from the shell or an empty conversation selects ChatGPT for new sessions. Registering an API key
 only makes that provider available: choose `/model provider/model` to switch
 and save the default. Resuming a conversation keeps its original destination.
 ChatGPT mode ignores gateway settings and uses OpenAI's public

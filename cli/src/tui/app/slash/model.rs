@@ -108,7 +108,7 @@ impl App {
     /// Run the session on `model` and `effort`. The client binds at session
     /// spawn, so this asks for a respawn — the same dance as a mode change.
     pub(in crate::tui::app) fn switch_model(&mut self, model: String, effort: Option<String>) {
-        if self.model != model {
+        if !picker::same_model(&self.model, &model) {
             self.measured_context = None;
         }
         self.model = model;
@@ -134,7 +134,7 @@ impl App {
     /// only when a singleton wasn't inferred from an old catalog.
     pub(in crate::tui::app) fn apply_model_choice(&mut self, model: String) {
         let offered = model_catalog::reasoning_efforts(&model);
-        let same = self.model == model;
+        let same = picker::same_model(&self.model, &model);
         let effort = self
             .effort
             .as_ref()
