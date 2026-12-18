@@ -15,6 +15,7 @@ use super::Block;
 pub(super) enum Item<'a> {
     Prompt(&'a str),
     Tool {
+        seq: usize,
         tool: &'a str,
         args: &'a str,
         /// `None` while the call runs.
@@ -86,6 +87,7 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
             } => items.push((
                 *seq,
                 Item::Tool {
+                    seq: *seq,
                     tool,
                     args,
                     output: Some(output),
@@ -99,6 +101,7 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
     if let Operation::Turn(turn) = op {
         items.extend(turn.tools.iter().map(|t| {
             let tool = Item::Tool {
+                seq: t.seq,
                 tool: &t.tool,
                 args: &t.args,
                 output: None,

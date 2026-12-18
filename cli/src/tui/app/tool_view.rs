@@ -8,7 +8,13 @@
 //! on every frame, so a resumed session lists what the live one did. The view
 //! keeps only where the reader is.
 
+mod browse;
+
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+use super::{clipboard, composer::Edit};
+use browse::Filters;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
@@ -25,11 +31,17 @@ use super::{App, Block};
 
 /// Where the reader is: the call that is open and the rows on screen.
 pub(super) struct ToolView {
-    /// The call being read, counted over the session's calls in start
-    /// order. `None` rides the newest call as calls arrive.
+    /// Start sequence of the selected call (never a filtered row number).
     selected: Option<usize>,
     /// The call Enter folded back to its header.
     folded: Option<usize>,
+    filters: Filters,
+    query: String,
+    editing: bool,
+    no_match: bool,
+    notice: Option<(Instant, &'static str)>,
+    /// Initially show the last line of the opened call.
+    tail: bool,
     /// First list row on screen.
     top: usize,
     /// PgUp/PgDn placed the window, so redraws leave it there.
@@ -43,28 +55,16 @@ pub(super) struct ToolView {
 }
 
 impl ToolView {
-    /// The selected call, `last` being the newest call's index.
-    fn current(&self, last: usize) -> usize {
-        self.selected.map_or(last, |at| at.min(last))
-    }
-
-    /// Select call `at`; landing on the newest rides it again.
-    fn select(&mut self, at: usize, last: usize) {
-        self.selected = (at < last).then_some(at);
-        self.folded = None;
-        self.paged = false;
-    }
-
     /// Move the window a page up or down; the next frame clamps it. Paging
     /// is reading, so the selection stays on `current` while calls arrive.
-    fn page_by(&mut self, current: usize, down: bool) {
+    fn page_by(&mut self, down: bool) {
         let step = self.page.saturating_sub(1).max(1);
         self.top = if down {
             self.top + step
         } else {
             self.top.saturating_sub(step)
         };
-        self.selected = Some(current);
+        self.tail = false;
         self.paged = true;
     }
 
@@ -79,10 +79,8 @@ impl ToolView {
         h: usize,
         cwd: &Path,
     ) -> Vec<Line<'static>> {
-        let calls = items.iter().filter(|item| item.is_call()).count();
-        let last = calls.saturating_sub(1);
-        let sel = self.current(last);
-        let open = self.folded != Some(sel);
+        let sel = self.selected;
+        let open = sel.is_some() && self.folded != sel;
 
         // Each item's height; a prompt after the first has a blank above it.
         let mut heights = Vec::with_capacity(items.len());
@@ -90,7 +88,7 @@ impl ToolView {
         // call under one: scrolling to the call keeps what it answers.
         let mut selected = 0..0;
         let mut prompt_at = None;
-        let (mut total, mut at) = (0, 0);
+        let mut total = 0;
         for item in items {
             let height = match item {
                 Item::Prompt(_) => {
@@ -98,12 +96,11 @@ impl ToolView {
                     prompt_at = Some(total + blank);
                     1 + blank
                 }
-                Item::Tool { .. } => {
-                    let is_sel = at == sel;
-                    at += 1;
+                Item::Tool { seq, .. } => {
+                    let is_sel = Some(*seq) == sel;
                     let height = if is_sel && open {
                         // A running call's header moves with the frame.
-                        let key = (sel, width, item.is_running());
+                        let key = (*seq, width, item.is_running());
                         if key.2 || self.wrapped.as_ref().map(|(k, _)| *k) != Some(key) {
                             let rows = call_rows(item, frame, width, true, Detail::Open, cwd);
                             self.wrapped = Some((key, rows));
@@ -123,13 +120,13 @@ impl ToolView {
             total += height;
         }
 
-        // Riding the newest call shows the end: its last lines, where a
+        // Opening or jumping to latest shows the last lines, where a
         // command prints its verdict. Browsing keeps the selected header on
         // screen and as much of its call under it as fits.
         let max_top = total.saturating_sub(h);
         if !self.paged {
-            self.top = if self.selected.is_none() {
-                max_top
+            self.top = if self.tail {
+                selected.end.saturating_sub(h)
             } else if selected.start < self.top {
                 selected.start
             } else if selected.end > self.top + h {
@@ -139,19 +136,14 @@ impl ToolView {
             };
         }
         self.top = self.top.min(max_top);
-        // Paged back to the end of the newest call: riding it again.
-        if self.paged && self.top == max_top && sel == last {
-            self.selected = None;
-            self.paged = false;
-        }
         self.page = h;
         let window = self.top..(self.top + h).min(total);
 
         let card = self.wrapped.as_ref().map_or(&[][..], |(_, rows)| rows);
         let mut rows = Vec::with_capacity(window.len());
-        let (mut row, mut at) = (0, 0);
+        let mut row = 0;
         for (item, height) in items.iter().zip(heights) {
-            let is_sel = item.is_call() && at == sel;
+            let is_sel = item.is_call() && item.seq() == sel;
             if row + height > window.start && row < window.end {
                 let skip = window.start.saturating_sub(row);
                 let take = window.end - row - skip;
@@ -170,7 +162,6 @@ impl ToolView {
                 }
             }
             row += height;
-            at += usize::from(item.is_call());
         }
         rows
     }
@@ -232,8 +223,18 @@ fn first_line(text: &str) -> Option<&str> {
 impl App {
     /// Ctrl+O: open the view on the newest call.
     pub(super) fn open_tool_view(&mut self) {
+        let selected = tool_items(&self.transcript, &self.op)
+            .iter()
+            .rev()
+            .find_map(Item::seq);
         self.tool_view = Some(ToolView {
-            selected: None,
+            selected,
+            filters: Filters::default(),
+            query: String::new(),
+            editing: false,
+            no_match: false,
+            notice: None,
+            tail: true,
             folded: None,
             top: 0,
             paged: false,
@@ -250,35 +251,104 @@ impl App {
     /// The view owns the keyboard while it is open. Esc, q, Ctrl+O and
     /// Ctrl+C go back to the chat; none of them touches the turn.
     pub(super) fn on_tool_view_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
-            || (ctrl && matches!(key.code, KeyCode::Char('o' | 'c')))
+        let Some(view) = self.tool_view.as_mut() else {
+            return;
+        };
+        let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+        if key.code == KeyCode::Esc && (view.editing || !view.query.is_empty()) {
+            view.editing = false;
+            view.query.clear();
+            view.no_match = false;
+            return;
+        }
+        if key.code == KeyCode::Esc
+            || (!view.editing && plain && key.code == KeyCode::Char('q'))
+            || (key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('o' | 'c')))
         {
             self.tool_view = None;
             return;
         }
-        let calls = tool_items(&self.transcript, &self.op)
-            .iter()
-            .filter(|item| item.is_call())
-            .count();
-        let last = calls.saturating_sub(1);
-        let Some(view) = &mut self.tool_view else {
+
+        let items = tool_items(&self.transcript, &self.op);
+        if !view.editing && plain {
+            match key.code {
+                KeyCode::Char('f') => view.filters.failed = !view.filters.failed,
+                KeyCode::Char('r') => view.filters.running = !view.filters.running,
+                _ => {}
+            }
+        }
+        let items = view.filters.apply(items);
+        view.reconcile(&items);
+        if view.editing {
+            match key.code {
+                KeyCode::Enter => view.editing = false,
+                KeyCode::Backspace => {
+                    view.query.pop();
+                }
+                _ => {
+                    if let Some(Edit::Insert(c)) = Edit::from_key(&key)
+                        .filter(|edit| matches!(edit, Edit::Insert(c) if !c.is_control()))
+                    {
+                        view.query.push(c);
+                    } else {
+                        return;
+                    }
+                }
+            }
+            view.find(&items, false, true);
             return;
-        };
-        let sel = view.current(last);
+        }
+        let ids = || items.iter().filter_map(Item::seq);
+        let selected = view.selected;
         match key.code {
-            KeyCode::Up => view.select(sel.saturating_sub(1), last),
-            KeyCode::Down => view.select((sel + 1).min(last), last),
-            KeyCode::Home => view.select(0, last),
-            KeyCode::End => view.select(last, last),
+            KeyCode::Char('/') if plain => {
+                view.query.clear();
+                view.no_match = false;
+                view.editing = true;
+            }
+            KeyCode::Char('n' | 'N') if plain => {
+                view.find(&items, key.code == KeyCode::Char('N'), false)
+            }
+            KeyCode::Char('f' | 'r') if plain => view.find(&items, false, true),
+            KeyCode::Char('y' | 'Y') if plain => {
+                let note = items
+                    .iter()
+                    .find(|i| i.is_call() && i.seq() == selected)
+                    .map_or("No call selected", |i| {
+                        i.copy(key.code == KeyCode::Char('Y'), clipboard::copy_text)
+                    });
+                view.notice = Some((Instant::now(), note));
+            }
+            KeyCode::Up => view.select(ids().rev().find(|id| Some(*id) < selected).or(selected)),
+            KeyCode::Down => view.select(ids().find(|id| Some(*id) > selected).or(selected)),
+            KeyCode::Home => view.select(ids().next()),
+            KeyCode::End => {
+                view.select(ids().next_back());
+                view.tail = true;
+            }
             KeyCode::Enter => {
-                view.folded = (view.folded != Some(sel)).then_some(sel);
+                view.folded = if view.folded == selected {
+                    None
+                } else {
+                    selected
+                };
                 view.paged = false;
             }
-            KeyCode::PageUp => view.page_by(sel, false),
-            KeyCode::PageDown => view.page_by(sel, true),
+            KeyCode::PageUp => view.page_by(false),
+            KeyCode::PageDown => view.page_by(true),
             _ => {}
         }
+    }
+
+    pub(super) fn paste_tool_query(&mut self, text: &str) {
+        let Some(view) = self.tool_view.as_mut().filter(|v| v.editing) else {
+            return;
+        };
+        view.query.extend(text.chars().filter(|c| !c.is_control()));
+        let items = view.filters.apply(tool_items(&self.transcript, &self.op));
+        view.reconcile(&items);
+        view.find(&items, false, true);
     }
 
     /// Paint the view over the whole screen: heading, the list, what the
@@ -290,7 +360,10 @@ impl App {
                 ("↑↓", "select"),
                 ("enter", "fold"),
                 ("pgup/pgdn", "scroll"),
-                ("end", "latest"),
+                ("/", "search"),
+                ("n/N", "matches"),
+                ("f/r", "failed/running"),
+                ("y/Y", "copy command/output"),
                 ("esc", "back to chat"),
             ],
             width,
@@ -321,18 +394,56 @@ impl App {
         }
         Paragraph::new(heading).render(chunks[1], buf);
 
-        let shown = match &mut self.tool_view {
-            Some(view) if calls > 0 => view.window(
+        let Some(view) = self.tool_view.as_mut() else {
+            return;
+        };
+        let items = view.filters.apply(items);
+        view.reconcile(&items);
+        let mut info = Vec::new();
+        if !view.filters.label().is_empty() {
+            info.push(format!("Filter: {}", view.filters.label()));
+        }
+        if view.editing || !view.query.is_empty() {
+            info.push(format!(
+                "/{}{}",
+                view.query,
+                if view.editing { "▏" } else { "" }
+            ));
+            if view.no_match {
+                info.push("No match".into());
+            }
+        }
+        if items
+            .iter()
+            .any(|i| i.seq() == view.selected && i.truncated())
+        {
+            info.push("Recorded output truncated".into());
+        }
+        if let Some((_, note)) = view
+            .notice
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(2))
+        {
+            info.insert(0, note.into());
+        }
+        Paragraph::new(ui::caption(info.join(" · "))).render(chunks[2], buf);
+        let shown = if items.is_empty() {
+            let text = if calls == 0 {
+                "No tool calls yet"
+            } else {
+                "No calls match the filters"
+            };
+            vec![Line::from(Span::styled(
+                format!("{}{text}", ui::MARGIN),
+                dim,
+            ))]
+        } else {
+            view.window(
                 &items,
                 self.anim_frame,
                 width,
                 chunks[3].height as usize,
                 &self.cwd,
-            ),
-            _ => vec![Line::from(Span::styled(
-                format!("{}No tool calls yet", ui::MARGIN),
-                dim,
-            ))],
+            )
         };
         Paragraph::new(shown).render(chunks[3], buf);
 
@@ -512,27 +623,30 @@ mod tests {
     }
 
     /// The view keeps up with the turn: a call that ends shows its output,
-    /// and the selection follows the newest call until the user moves it.
+    /// and the selection stays put until the user moves it.
     #[tokio::test]
-    async fn follows_the_newest_call_until_moved() {
+    async fn selects_latest_once_and_keeps_it_until_moved() {
         let mut app = running_session();
         app.on_term_event(ctrl('o'));
         end(&mut app, "c2", "warning: one");
         begin(&mut app, "c3", "git diff --stat");
         let text = screen(&mut app, 80, 24).join("\n");
-        assert!(text.contains("><> ○ Ran"), "on the newest: {text}");
+        assert!(
+            text.contains("│ warning: one"),
+            "keeps original selection: {text}"
+        );
         assert!(text.contains("git diff --stat"), "{text}");
 
-        app.on_term_event(k(KeyCode::Up));
+        app.on_term_event(k(KeyCode::Down));
         end(&mut app, "c3", " 1 file changed");
         begin(&mut app, "c4", "cargo build");
         let text = screen(&mut app, 80, 24).join("\n");
         assert!(
-            text.contains("│ warning: one"),
+            text.contains("│  1 file changed"),
             "the picked call stays open: {text}"
         );
         assert!(
-            !text.contains("1 file changed"),
+            !text.contains("output arrives"),
             "the newer call stays shut: {text}"
         );
 
@@ -771,7 +885,7 @@ mod tests {
     }
 
     /// Paging is reading: the call on screen stays open when a newer one
-    /// starts, and paging back to its end rides the newest call again.
+    /// starts, even after paging to its end.
     #[tokio::test]
     async fn paging_holds_the_call_being_read() {
         let mut app = mk();
@@ -792,7 +906,7 @@ mod tests {
         assert_eq!(before[3..20], after[3..20], "the page being read is kept");
         assert!(!after[3..20].join("\n").contains("echo next"), "{after:#?}");
 
-        // PgDn to the end of the call that is still the newest rides again.
+        // Paging to the end never transfers selection to an incoming call.
         let mut app = mk();
         app.on_core_event(ev("s", EventMsg::TurnStarted));
         begin(&mut app, "c1", "seq 100");
@@ -803,10 +917,14 @@ mod tests {
         screen(&mut app, 80, 24);
         begin(&mut app, "c2", "echo next");
         let text = screen(&mut app, 80, 24).join("\n");
-        assert!(text.contains("echo next"), "the newest call opens: {text}");
+        assert!(
+            text.contains("│ line 100"),
+            "still reading the same result: {text}"
+        );
+        assert!(!text.contains("output arrives"), "{text}");
     }
 
-    /// Enter folds one call: the next call to start opens as usual.
+    /// Enter folds one call: newer calls do not steal the selection.
     #[tokio::test]
     async fn a_fold_stays_with_its_call() {
         let mut app = running_session();
@@ -818,10 +936,112 @@ mod tests {
         end(&mut app, "c2", "clean");
         begin(&mut app, "c3", "git diff --stat");
         let text = screen(&mut app, 80, 24).join("\n");
-        assert!(text.contains("  git diff --stat"), "{text}");
+        assert!(text.contains("git diff --stat"), "{text}");
+        assert!(!text.contains("output arrives"), "{text}");
+        app.on_term_event(k(KeyCode::End));
+        let text = screen(&mut app, 80, 24).join("\n");
         assert!(
             text.contains("output arrives"),
             "the new call is open: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_matches_recorded_text_commands_and_names_and_wraps() {
+        let mut app = running_session();
+        end(&mut app, "c2", "more Tests");
+        typ(&mut app, "draft");
+        app.on_term_event(ctrl('o'));
+        typ(&mut app, "/TeSt");
+        app.on_term_event(k(KeyCode::Enter));
+        let initial = app.tool_view.as_ref().unwrap().selected;
+        typ(&mut app, "n");
+        assert_ne!(app.tool_view.as_ref().unwrap().selected, initial);
+        assert!(screen(&mut app, 80, 24)
+            .join("\n")
+            .contains("│ test result: ok."));
+        typ(&mut app, "N");
+        assert_eq!(app.tool_view.as_ref().unwrap().selected, initial);
+        typ(&mut app, "/");
+        app.on_term_event(crossterm::event::Event::Paste("baSH".into()));
+        assert!(!app.tool_view.as_ref().unwrap().no_match);
+        typ(&mut app, "qqfrY");
+        assert!(screen(&mut app, 80, 24).join("\n").contains("No match"));
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(app.tool_view_open());
+        assert!(app.tool_view.as_ref().unwrap().query.is_empty());
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(!app.tool_view_open());
+        assert_eq!(app.composer.text, "draft");
+    }
+
+    #[tokio::test]
+    async fn filters_union_and_keep_selection_by_start_sequence() {
+        let mut app = running_session();
+        begin(&mut app, "c3", "failure");
+        app.on_core_event(ev(
+            "s",
+            EventMsg::ToolCallEnd {
+                call_id: "c3".into(),
+                output: "diagnostic".into(),
+                exit_code: Some(1),
+                images: vec![],
+            },
+        ));
+        app.on_term_event(ctrl('o'));
+        typ(&mut app, "f");
+        let rows = screen(&mut app, 90, 24).join("\n");
+        assert!(rows.contains("Filter: failed") && rows.contains("diagnostic"));
+        assert!(!rows.contains("cargo clippy") && !rows.contains("cargo test"));
+        let selected = app.tool_view.as_ref().unwrap().selected;
+        typ(&mut app, "r");
+        begin(&mut app, "c4", "new command");
+        end(&mut app, "c2", "success");
+        let rows = screen(&mut app, 90, 24).join("\n");
+        assert!(
+            rows.contains("failed + running")
+                && rows.contains("new command")
+                && rows.contains("diagnostic")
+        );
+        assert_eq!(app.tool_view.as_ref().unwrap().selected, selected);
+        typ(&mut app, "f");
+        end(&mut app, "c4", "also done");
+        assert!(screen(&mut app, 90, 24)
+            .join("\n")
+            .contains("No calls match the filters"));
+    }
+
+    #[tokio::test]
+    async fn copy_uses_recorded_data_not_folded_rows() {
+        let mut app = running_session();
+        let command = "printf 'a\nb'";
+        begin(&mut app, "c3", command);
+        let text = "Warning: tool output truncated (original 99999 bytes, middle removed)\n\nfirst\nlast\n";
+        end(&mut app, "c3", text);
+        app.on_term_event(ctrl('o'));
+        app.on_term_event(k(KeyCode::Enter));
+        let rows = screen(&mut app, 90, 24).join("\n");
+        assert!(rows.contains("Recorded output truncated") && !rows.contains("middle removed"));
+        let items = tool_items(&app.transcript, &app.op);
+        let last = items.last().unwrap();
+        for (out, expected) in [(false, command), (true, text)] {
+            let note = last.copy(out, |payload| {
+                assert_eq!(payload, expected);
+                Ok(clipboard::Delivery::Local)
+            });
+            assert_eq!(
+                note,
+                if out {
+                    "Copied available output (truncated)"
+                } else {
+                    "Copied command"
+                }
+            );
+        }
+        let running = items.iter().find(|i| i.is_running()).unwrap();
+        assert_eq!(
+            running.copy(true, |_| panic!("no output")),
+            "No recorded output yet"
         );
     }
 
