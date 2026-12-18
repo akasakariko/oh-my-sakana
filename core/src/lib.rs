@@ -51,6 +51,8 @@ pub mod credentials;
 pub mod engine;
 pub(crate) mod error;
 pub mod learn;
+mod local_trace;
+pub use local_trace::flush_local_trace;
 pub mod login;
 pub mod middleware;
 pub mod model_catalog;
