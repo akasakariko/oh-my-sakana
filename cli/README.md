@@ -43,6 +43,10 @@ Fully selected tabs in code stay tabs; selecting only some of the tab's
 display columns copies spaces. Use `/copy` for the entire last reply. Local clipboard tools confirm writes; over SSH (or
 without a local tool), OMS sends OSC 52, which your terminal must allow.
 
+You can also drag over an unsent prompt to select text. Releasing copies the
+selection when drag-to-copy is enabled; typing replaces it and Backspace
+deletes it even when automatic copying is disabled.
+
 Set the behavior in `$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`):
 
 ```toml

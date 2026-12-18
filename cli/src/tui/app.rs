@@ -16,6 +16,7 @@ mod modes;
 mod op;
 mod picker;
 mod plan;
+mod prompt_mouse;
 mod replay;
 mod scrollback;
 mod selection;
@@ -170,6 +171,7 @@ pub struct App {
     // ── input ──
     /// The composer buffer and cursor (see [`composer::Composer`]).
     composer: Composer,
+    prompt_mouse: prompt_mouse::PromptMouse,
     /// First composer row on screen, once the text outgrows the visible rows.
     composer_top: usize,
     /// This workspace's past prompts and the `Up`/`Down` walk through them.
@@ -260,6 +262,7 @@ impl App {
             swim: fish::Swim::default(),
             last_width: 80,
             composer: Composer::new(),
+            prompt_mouse: prompt_mouse::PromptMouse::default(),
             composer_top: 0,
             learning: Default::default(),
             planning: None,

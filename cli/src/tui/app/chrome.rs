@@ -68,7 +68,11 @@ impl App {
     /// into `buf`, which must be sized `width x tail_height(width, height)`.
     /// The composer takes the rows the other parts leave. Returns the
     /// composer's cursor position within the buffer, when visible.
-    pub(in crate::tui) fn render_tail_into(&mut self, buf: &mut Buffer) -> Option<Position> {
+    pub(in crate::tui) fn render_tail_into(
+        &mut self,
+        buf: &mut Buffer,
+        screen_offset: i32,
+    ) -> Option<Position> {
         let area = buf.area;
         self.last_width = area.width;
 
@@ -76,6 +80,7 @@ impl App {
         // The modal stands in for the palette, the composer and the status
         // line; with no composer on screen there is no cursor to place.
         if let Some(modal) = &self.modal {
+            self.prompt_mouse.invalidate();
             let chunks =
                 Layout::vertical([Constraint::Length(live.len() as u16), Constraint::Min(0)])
                     .split(area);
@@ -96,7 +101,7 @@ impl App {
 
         Paragraph::new(live).render(chunks[0], buf);
         Paragraph::new(palette).render(chunks[1], buf);
-        let cursor = self.render_composer_into(buf, chunks[2]);
+        let cursor = self.render_composer_into(buf, chunks[2], screen_offset);
         self.render_status_into(buf, chunks[3]);
         cursor
     }
@@ -177,7 +182,12 @@ impl App {
     ///
     /// Rules, not a box: with no side borders the caret sits in the marker
     /// column.
-    fn render_composer_into(&mut self, buf: &mut Buffer, outer: Rect) -> Option<Position> {
+    fn render_composer_into(
+        &mut self,
+        buf: &mut Buffer,
+        outer: Rect,
+        screen_offset: i32,
+    ) -> Option<Position> {
         let boxed = WidgetBlock::default()
             .borders(Borders::TOP | Borders::BOTTOM)
             .border_style(Style::default().fg(theme::dim()));
@@ -185,7 +195,12 @@ impl App {
         boxed.render(outer, buf);
 
         let caret = Span::styled("› ", Style::default().fg(theme::brand()));
+        if area.is_empty() {
+            self.prompt_mouse.invalidate();
+            return None;
+        }
         if self.composer.is_empty() {
+            self.prompt_mouse.invalidate();
             // The longest hint that fits beside the caret.
             let hint = if self.exit_armed {
                 "ctrl+c again to quit"
@@ -218,6 +233,7 @@ impl App {
             .max((cursor_row + 1).saturating_sub(visible))
             .min(rows.len().saturating_sub(visible));
         self.composer_top = top;
+        self.prompt_mouse.frame(area, screen_offset, &rows, top);
 
         // The first row carries the caret; the rest indent to match.
         let ink = Style::default().fg(theme::ink());
@@ -248,6 +264,28 @@ impl App {
             })
             .collect();
         Paragraph::new(lines).render(area, buf);
+
+        // Paint only glyph cells of the draft, never the two-column marker.
+        // A selected explicit newline gets one highlighted trailing cell;
+        // a soft wrap is not a character and adds nothing to the selection.
+        if let Some(selected) = self.composer.selection() {
+            for (dy, row) in rows.iter().skip(top).take(visible).enumerate() {
+                let start = selected.start.max(row.start);
+                let end = selected.end.min(row.end);
+                if start > end {
+                    continue;
+                }
+                let col = |i| 2 + super::composer::cols(&self.composer.text[row.start..i]);
+                let newline =
+                    selected.contains(&row.end) && self.composer.text[row.end..].starts_with('\n');
+                for x in col(start)..(col(end) + usize::from(newline)).min(usize::from(area.width))
+                {
+                    if let Some(cell) = buf.cell_mut((area.x + x as u16, area.y + dy as u16)) {
+                        cell.modifier.insert(Modifier::REVERSED);
+                    }
+                }
+            }
+        }
 
         // Real terminal cursor at the composer offset (caret and continuation
         // indent are both 2 columns, so the base column is constant). The
@@ -299,7 +337,7 @@ mod tests {
         let status = |app: &mut super::App, width| {
             let h = app.tail_height(width, 24);
             let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
-            app.render_tail_into(&mut buf);
+            app.render_tail_into(&mut buf, 0);
             (0..width)
                 .map(|x| buf.cell((x, h - 1)).unwrap().symbol())
                 .collect::<String>()
@@ -360,7 +398,7 @@ mod tests {
         let mut app = mk();
         let h = app.tail_height(80, u16::MAX);
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, h));
-        app.render_tail_into(&mut buf);
+        app.render_tail_into(&mut buf, 0);
         let row = |y: u16| -> String {
             (0..80)
                 .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
@@ -381,7 +419,7 @@ mod tests {
             let h = app.tail_height(80, 12);
             assert!(h < 12, "leave a transcript row visible");
             let mut buf = Buffer::empty(Rect::new(0, 0, 80, h));
-            assert!(app.render_tail_into(&mut buf).is_some(), "input cursor");
+            assert!(app.render_tail_into(&mut buf, 0).is_some(), "input cursor");
             let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
             assert!(text.contains(command), "selected command: {command}");
             app.on_term_event(k(KeyCode::Up));
@@ -402,7 +440,7 @@ mod tests {
             assert!(h <= height, "the tail fits the terminal");
             let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 30, h));
             let cursor = app
-                .render_tail_into(&mut buf)
+                .render_tail_into(&mut buf, 0)
                 .expect("cursor stays on screen");
             let rows = (0..h)
                 .map(|y| {
@@ -456,7 +494,7 @@ mod tests {
             let h = app.tail_height(width, u16::MAX);
             let mut buf =
                 ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, h));
-            app.render_tail_into(&mut buf);
+            app.render_tail_into(&mut buf, 0);
             let row = |y: u16| -> String {
                 (0..width)
                     .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
