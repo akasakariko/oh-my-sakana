@@ -1,0 +1,358 @@
+//! Bounded, raw-byte working tree review. No Git commands, config, session
+//! data or network. All filenames and objects are read through directory handles.
+mod fs;
+mod preview;
+mod store;
+pub use preview::Change;
+
+use anyhow::{ensure, Context, Result};
+use cap_fs_ext::DirExt;
+use cap_std::fs::Dir;
+use gix_hash::ObjectId;
+use gix_object::Kind;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use store::{Store, HASH};
+const FILES: usize = 16384;
+const TEXT: usize = 256 * 1024;
+const ROWS: usize = 128;
+const VISITS: usize = 16384;
+
+#[derive(Default)]
+pub struct Report {
+    pub changes: Vec<Change>,
+    pub notice: String,
+}
+#[derive(Clone, Copy, PartialEq)]
+struct Entry {
+    mode: u32,
+    id: ObjectId,
+}
+impl Entry {
+    fn regular(self) -> bool {
+        matches!(self.mode, 0o100644 | 0o100755)
+    }
+}
+
+struct Scan<'a> {
+    root: &'a Path,
+    allowed: &'a dyn Fn(&Path) -> bool,
+    index: BTreeMap<String, Entry>,
+    tracked: BTreeSet<String>,
+    store: Store,
+    report: Report,
+    start: Instant,
+    visits: usize,
+    bytes: usize,
+    partial: bool,
+}
+
+pub fn read(root: &Path, allowed: &dyn Fn(&Path) -> bool) -> Result<Report> {
+    ensure!(
+        root.is_absolute() && allowed(root) && allowed(&root.join(".git")),
+        "Workspace is not readable"
+    );
+    let dir = fs::root(root)?;
+    let git=dir.open_dir_nofollow(".git").context("No local Git directory at the workspace root (linked worktrees and parent repositories are not opened).")?;
+    ensure!(git.symlink_metadata("HEAD").is_ok(), "Not a Git repository");
+    for path in ["commondir", "reftable"] {
+        ensure!(
+            matches!(git.symlink_metadata(path),Err(e) if e.kind()==io::ErrorKind::NotFound),
+            "Unsupported Git metadata layout"
+        );
+    }
+    let mut scan = Scan {
+        root,
+        allowed,
+        index: BTreeMap::new(),
+        tracked: BTreeSet::new(),
+        store: Store::new(git),
+        report: Report::default(),
+        start: Instant::now(),
+        visits: 0,
+        bytes: 0,
+        partial: false,
+    };
+    scan.load_index()?;
+    let head = scan
+        .store
+        .head_files()
+        .context("Cannot read HEAD within the local object limits (SHA-1 repositories only).")?;
+    scan.staged(&head)?;
+    scan.worktree(&dir)?;
+    let mut rules = Vec::new();
+    let exclude = scan.store.dir.open_dir_nofollow("info");
+    match exclude {
+        Ok(info) => {
+            if let Some(r) = rules_at(&info, "exclude", root)? {
+                rules.push(r)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    scan.untracked(&dir, Path::new(""), &mut rules, 0)?;
+    scan.report.changes.sort_by(|a, b| a.label.cmp(&b.label));
+    scan.report.notice = if scan.partial {
+        "Partial view (limits or unreadable paths); raw bytes, no Git filters."
+    } else {
+        "Raw file bytes · no Git filters"
+    }
+    .into();
+    Ok(scan.report)
+}
+
+impl Scan<'_> {
+    fn room(&mut self) -> bool {
+        let ok = self.report.changes.len() < ROWS
+            && self.visits < VISITS
+            && self.bytes < 64 * 1024 * 1024
+            && self.start.elapsed() < Duration::from_secs(8);
+        if !ok {
+            self.partial = true
+        }
+        ok
+    }
+    fn load_index(&mut self) -> Result<()> {
+        let bytes = match fs::bytes(&self.store.dir, Path::new("index"), 4 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let (index, _) = gix_index::State::from_bytes(
+            &bytes,
+            std::time::UNIX_EPOCH.into(),
+            HASH,
+            gix_index::decode::Options {
+                thread_limit: Some(1),
+                alloc_limit_bytes: Some(8 * 1024 * 1024),
+                ..Default::default()
+            },
+        )
+        .context("Unsupported or oversized Git index")?;
+        ensure!(
+            index.link().is_none() && !index.is_sparse() && index.entries().len() <= FILES,
+            "Split, sparse or oversized index not supported"
+        );
+        for e in index.entries() {
+            let name = std::str::from_utf8(e.path(&index))?;
+            let path = Path::new(name);
+            ensure!(
+                fs::valid(path) && !name.split('/').any(|s| s.eq_ignore_ascii_case(".git")),
+                "Unsupported index path"
+            );
+            self.tracked.insert(name.into());
+            ensure!(
+                e.stage_raw() == 0
+                    && !e.flags.intersects(
+                        gix_index::entry::Flags::SKIP_WORKTREE
+                            | gix_index::entry::Flags::INTENT_TO_ADD
+                    ),
+                "Unmerged, sparse or intent-to-add index not supported"
+            );
+            self.index.insert(
+                name.into(),
+                Entry {
+                    mode: e.mode.bits(),
+                    id: e.id,
+                },
+            );
+        }
+        Ok(())
+    }
+    fn blob(&mut self, e: Option<Entry>) -> Result<Vec<u8>> {
+        match e {
+            None => Ok(vec![]),
+            Some(e) => {
+                ensure!(e.regular());
+                let b = self.store.object(e.id, Kind::Blob)?;
+                ensure!(b.len() <= TEXT);
+                Ok(b)
+            }
+        }
+    }
+    fn staged(&mut self, head: &BTreeMap<String, Entry>) -> Result<()> {
+        let names: BTreeSet<_> = self.index.keys().chain(head.keys()).cloned().collect();
+        for n in names {
+            if !self.room() {
+                break;
+            }
+            let a = head.get(&n).copied();
+            let b = self.index.get(&n).copied();
+            if a == b || !(self.allowed)(&self.root.join(&n)) {
+                continue;
+            }
+            let change = match (self.blob(a), self.blob(b)) {
+                (Ok(old), Ok(new)) => Change::compare("staged", &n, &old, &new),
+                _ => Change::summary("staged", &n, "non-regular or bounded preview unavailable"),
+            };
+            self.report.changes.push(change);
+        }
+        Ok(())
+    }
+    fn worktree(&mut self, dir: &Dir) -> Result<()> {
+        for (n, entry) in self.index.clone() {
+            if !self.room() {
+                break;
+            }
+            if !(self.allowed)(&self.root.join(&n)) {
+                continue;
+            }
+            if !entry.regular() {
+                self.partial = true;
+                continue;
+            }
+            let path = Path::new(&n);
+            let working = match fs::bytes(dir, path, TEXT) {
+                Ok(b) => Some(b),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => {
+                    self.partial = true;
+                    continue;
+                }
+            };
+            if let Some(b) = &working {
+                self.bytes += b.len();
+                if gix_object::compute_hash(HASH, Kind::Blob, b)? == entry.id {
+                    #[cfg(unix)]
+                    {
+                        use cap_std::fs::PermissionsExt;
+                        let meta = fs::parent(dir, path)?
+                            .symlink_metadata(path.file_name().context("filename")?)?;
+                        if (meta.permissions().mode() & 0o100 != 0) != (entry.mode == 0o100755) {
+                            self.report.changes.push(Change::summary(
+                                "unstaged",
+                                &n,
+                                "executable bit changed",
+                            ));
+                        }
+                    }
+                    continue;
+                }
+            }
+            let change = match self.blob(Some(entry)) {
+                Ok(a) => {
+                    Change::compare("unstaged", &n, &a, working.as_deref().unwrap_or_default())
+                }
+                Err(_) => Change::summary("unstaged", &n, "bounded preview unavailable"),
+            };
+            self.report.changes.push(change);
+        }
+        Ok(())
+    }
+    fn untracked(
+        &mut self,
+        dir: &Dir,
+        base: &Path,
+        rules: &mut Vec<Gitignore>,
+        depth: usize,
+    ) -> Result<()> {
+        if !self.room() {
+            return Ok(());
+        }
+        if depth >= 40 {
+            self.partial = true;
+            return Ok(());
+        }
+        let abs = self.root.join(base);
+        if !(self.allowed)(&abs.join(".gitignore")) {
+            self.partial = true;
+            return Ok(());
+        }
+        let layer = match rules_at(dir, ".gitignore", &abs) {
+            Ok(r) => r,
+            Err(_) => {
+                self.partial = true;
+                return Ok(());
+            }
+        };
+        let pushed = layer.is_some();
+        rules.extend(layer);
+        for result in dir.entries()? {
+            if !self.room() {
+                break;
+            }
+            self.visits += 1;
+            let entry = result?;
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                self.partial = true;
+                continue;
+            };
+            if s.eq_ignore_ascii_case(".git") || !fs::valid(Path::new(s)) {
+                continue;
+            }
+            let path = base.join(s);
+            let full = self.root.join(&path);
+            if !(self.allowed)(&full) {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if rules
+                .iter()
+                .rev()
+                .map(|r| r.matched(&full, kind.is_dir()))
+                .find(|m| !m.is_none())
+                .is_some_and(|m| m.is_ignore())
+            {
+                continue;
+            }
+            let name = path
+                .to_str()
+                .context("path")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            if self.tracked.contains(&name) {
+                continue;
+            }
+            if kind.is_dir() {
+                if let Ok(child) = dir.open_dir_nofollow(s) {
+                    if matches!(child.symlink_metadata(".git"),Err(e) if e.kind()==io::ErrorKind::NotFound)
+                    {
+                        self.untracked(&child, &path, rules, depth + 1)?;
+                    }
+                } else {
+                    self.partial = true
+                }
+            } else if kind.is_file() {
+                let change = match fs::bytes(dir, Path::new(s), TEXT) {
+                    Ok(b) => {
+                        self.bytes += b.len();
+                        Change::compare("untracked", &name, &[], &b)
+                    }
+                    Err(_) => Change::summary("untracked", &name, "bounded preview unavailable"),
+                };
+                self.report.changes.push(change);
+            } else if kind.is_symlink() {
+                self.report.changes.push(Change::summary(
+                    "untracked",
+                    &name,
+                    "symlink (not followed)",
+                ))
+            }
+        }
+        if pushed {
+            rules.pop();
+        }
+        Ok(())
+    }
+}
+
+fn rules_at(dir: &Dir, name: &str, base: &Path) -> Result<Option<Gitignore>> {
+    match fs::bytes(dir, Path::new(name), 64 * 1024) {
+        Ok(b) => {
+            let mut builder = GitignoreBuilder::new(base);
+            for line in std::str::from_utf8(&b)?.lines() {
+                builder.add_line(None, line)?;
+            }
+            Ok(Some(builder.build()?))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}

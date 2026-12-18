@@ -32,6 +32,7 @@ tokio = { version = "1", features = ["net"] }
 semver = "1"
 
 [dependencies]
+oms-worktree = { path = "worktree" }
 sakanacode-core = { path = "../core", version = "0.2.1" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "signal", "process"] }
 anyhow = "1"
