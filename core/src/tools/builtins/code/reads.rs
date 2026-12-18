@@ -173,11 +173,12 @@ fn validated_listing(value: String) -> Result<String> {
 fn read(cwd: &Path, rel: &Path, policy: &Policy, kind: Kind, prefix: &str) -> Result<String> {
     let root = resolve_symlinks(cwd).context("project directory unavailable")?;
     let floor = Policy::planning(&root);
+    let lexical_allowed = policy.read_checker();
     let actual_allowed = policy.resolved_read_check();
     let actual_floor = floor.resolved_read_check();
     let allowed = |path: &Path| {
         let actual = root.join(path);
-        policy.check_read(&cwd.join(path)) && actual_allowed(&actual) && actual_floor(&actual)
+        lexical_allowed(&cwd.join(path)) && actual_allowed(&actual) && actual_floor(&actual)
     };
     ensure!(allowed(rel), "read denied by policy");
     // Walk from the resolved project root with no-follow descriptors. No

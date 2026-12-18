@@ -68,14 +68,17 @@ fn search(
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
         "expected a directory within the project"
     );
+    let lexical_read = policy.read_checker();
+    let resolved_read = policy.resolved_read_check();
     ensure!(
-        policy.check_read(&cwd.join(directory)),
+        lexical_read(&cwd.join(directory)),
         "directory is not readable"
     );
     let root = resolve_symlinks(cwd).context("unavailable project directory")?;
     let (dir, _) = open_parent_nofollow(&root, &directory.join("entry"), false)?;
     let mut pending = vec![(directory.to_owned(), dir)];
     let mut output = String::new();
+    let mut bytes = Vec::new();
     let mut entries = 0;
     let mut bytes_left = 16 * 1024 * 1024u64;
     let mut partial = false;
@@ -99,7 +102,7 @@ fn search(
             }
             let path = rel.join(&name);
             let full = cwd.join(&path);
-            if !policy.check_read(&full) {
+            if !lexical_read(&full) {
                 continue;
             }
             let Some(kind) = note_io(entry.file_type(), &mut partial) else {
@@ -126,11 +129,14 @@ fn search(
             if query.is_empty() {
                 continue;
             }
-            let Some(file) = note_io(policy.open_confined_read(&full), &mut partial) else {
+            let Some(file) = note_io(
+                policy.open_confined_read_with(&full, &lexical_read, &resolved_read),
+                &mut partial,
+            ) else {
                 continue;
             };
             let limit = bytes_left.min(512 * 1024);
-            let mut bytes = Vec::new();
+            bytes.clear();
             let read = file.take(limit).read_to_end(&mut bytes);
             bytes_left -= bytes.len() as u64;
             if note_io(read, &mut partial).is_none() {
@@ -141,15 +147,9 @@ fn search(
             let Some(text) = text_prefix(&bytes, capped) else {
                 continue;
             };
-            for (index, line) in text.lines().enumerate() {
-                if line.contains(query) {
-                    let excerpt: String = line.chars().take(240).collect();
-                    writeln!(output, "{label}:{}: {excerpt}", index + 1)?;
-                    if output.len() >= 16_384 {
-                        partial = true;
-                        break 'walk;
-                    }
-                }
+            if append_matches(&mut output, &label, text, query)? {
+                partial = true;
+                break 'walk;
             }
         }
     }
@@ -160,6 +160,24 @@ fn search(
         output.push_str("No matches.");
     }
     Ok(output)
+}
+
+fn append_matches(
+    output: &mut String,
+    label: &str,
+    text: &str,
+    query: &str,
+) -> anyhow::Result<bool> {
+    for (index, line) in text.lines().enumerate() {
+        if line.contains(query) {
+            let excerpt: String = line.chars().take(240).collect();
+            writeln!(output, "{label}:{}: {excerpt}", index + 1)?;
+            if output.len() >= 16_384 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Ignore an inaccessible entry, not the fact that this walk was incomplete.

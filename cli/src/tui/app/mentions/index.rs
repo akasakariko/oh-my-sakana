@@ -18,9 +18,9 @@ pub(super) struct Index {
     pub partial: bool,
 }
 
-struct Walk<'a> {
+struct Walk<'a, F> {
     root: &'a Path,
-    policy: Policy,
+    check_read: F,
     scope: &'a Path,
     visits: usize,
     rules: Vec<Gitignore>,
@@ -60,7 +60,7 @@ fn visible(name: &str) -> bool {
         && !matches!(name, "node_modules" | "target")
 }
 
-impl Walk<'_> {
+impl<F: Fn(&Path) -> bool> Walk<'_, F> {
     fn allowed(&self, path: &Path, dir: bool) -> bool {
         !self
             .rules
@@ -69,12 +69,12 @@ impl Walk<'_> {
             .map(|r| r.matched(path, dir))
             .find(|m| !m.is_none())
             .is_some_and(|m| m.is_ignore())
-            && self.policy.check_read(path)
+            && (self.check_read)(path)
     }
 
     fn visit(&mut self, dir: &Dir, base: &Path, depth: usize) {
         let abs = self.root.join(base);
-        if !self.policy.check_read(&abs.join(".gitignore")) {
+        if !(self.check_read)(&abs.join(".gitignore")) {
             return;
         }
         let Some(layer) = rules(dir, &abs) else {
@@ -169,7 +169,8 @@ impl Index {
             return Self::default();
         };
         let policy = Policy::read_only([root.clone()]);
-        if !policy.check_read(&root) {
+        let check_read = policy.read_checker();
+        if !check_read(&root) {
             return Self::default();
         }
         let Ok(dir) = root_dir(&root) else {
@@ -184,7 +185,7 @@ impl Index {
         }
         let mut walk = Walk {
             root: &root,
-            policy,
+            check_read,
             scope,
             visits: 0,
             rules: Vec::new(),
