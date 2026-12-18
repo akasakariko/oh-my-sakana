@@ -15,6 +15,8 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+  CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
 
 jobs:
 
@@ -173,7 +175,9 @@ jobs:
         python3 cli/tests/headless_tool_status.py cli/target/debug/oms
         python3 cli/tests/provider_switch.py cli/target/debug/oms
         python3 cli/tests/turn_progress.py cli/target/debug/oms
+        python3 cli/tests/prompt_selection.py cli/target/debug/oms
         python3 cli/tests/provider_presets.py cli/target/debug/oms
+        python3 cli/tests/plan_review.py cli/target/debug/oms
         python3 cli/tests/login_picker.py cli/target/debug/oms
         python3 cli/tests/login_smoke.py cli/target/debug/oms
 
@@ -238,6 +242,9 @@ jobs:
   windows:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: -C linker=rust-lld
     needs: std_modules
     runs-on: windows-latest
     steps:
@@ -246,11 +253,14 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: cli
         shared-key: windows-build
+        cache-bin: "false"
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Download std module components
       uses: actions/download-artifact@v8
@@ -281,14 +291,21 @@ jobs:
     - name: Smoke test
       shell: pwsh
       run: ./cli/target/debug/oms.exe --version
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@v2
+      with:
+        tool: nextest
     - name: Test session writer ownership and replay
-      run: cargo test --locked --manifest-path cli/Cargo.toml --test session_owner
+      run: cargo nextest run --locked --manifest-path cli/Cargo.toml --test session_owner
     - name: Test doctor with closed pipes and the platform shell
-      run: cargo test --locked --manifest-path cli/Cargo.toml --test doctor
+      run: cargo nextest run --locked --manifest-path cli/Cargo.toml --test doctor
 
   windows-mxc:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: -C linker=rust-lld
     needs: std_modules
     runs-on: windows-latest
     steps:
@@ -297,11 +314,14 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: cli
         shared-key: windows-mxc
+        cache-bin: "false"
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Download std module components
       uses: actions/download-artifact@v8
@@ -360,8 +380,14 @@ jobs:
         }
 
   windows-lint:
+    strategy:
+      matrix:
+        dir: [core, cli]
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: -C linker=rust-lld
     needs: std_modules
     runs-on: windows-latest
     steps:
@@ -370,11 +396,14 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: cli
-        shared-key: windows-lint
+        shared-key: windows-lint-${{ matrix.dir }}
+        cache-bin: "false"
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Download std module components
       uses: actions/download-artifact@v8
@@ -400,8 +429,5 @@ jobs:
           Remove-Item core/protocol -Force
           Copy-Item protocol core/protocol -Recurse
         }
-    - name: Lint the Windows core and CLI tests
-      run: |
-        cargo clippy --locked --manifest-path core/Cargo.toml --tests -- -D warnings
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        cargo clippy --locked --manifest-path cli/Cargo.toml --tests -- -D warnings
+    - name: Lint the Windows ${{ matrix.dir }} tests
+      run: cargo clippy --locked --manifest-path ${{ matrix.dir }}/Cargo.toml --tests -- -D warnings

@@ -79,6 +79,17 @@ fn control_key(key: KeyEvent) -> KeyEvent {
 
 impl App {
     pub fn on_term_event(&mut self, ev: CtEvent) {
+        if matches!(
+            ev,
+            CtEvent::Resize(..)
+                | CtEvent::Paste(_)
+                | CtEvent::Key(KeyEvent {
+                    kind: KeyEventKind::Press,
+                    ..
+                })
+        ) {
+            self.prompt_mouse.invalidate();
+        }
         if !matches!(ev, CtEvent::Mouse(_)) {
             self.selection.cancel();
         }
@@ -97,7 +108,7 @@ impl App {
                     MouseEventKind::ScrollDown => false,
                     _ => {
                         if self.modal.is_none() && self.tool_view.is_none() {
-                            if let Some(text) = self.selection.mouse(mouse) {
+                            if let Some(text) = self.mouse_selection(mouse) {
                                 self.selection.report(match clipboard::copy_text(&text) {
                                     Ok(clipboard::Delivery::Local) => "Copied ",
                                     Ok(clipboard::Delivery::Terminal) => {
@@ -107,11 +118,13 @@ impl App {
                                 });
                             }
                         } else {
+                            self.prompt_mouse.invalidate();
                             self.selection.cancel();
                         }
                         return;
                     }
                 };
+                self.prompt_mouse.invalidate();
                 self.selection.cancel();
                 if self.tool_view.is_some() {
                     let key = if up {
@@ -123,7 +136,7 @@ impl App {
                 } else if self
                     .modal
                     .as_ref()
-                    .is_some_and(|m| !matches!(m.panel, Panel::Plan(_)))
+                    .is_some_and(|m| !matches!(m.panel, Panel::Plan(..)))
                 {
                     self.on_modal_key(if up { KeyCode::Up } else { KeyCode::Down }, false);
                 } else {
@@ -416,7 +429,7 @@ impl App {
     pub(super) fn send_prompt(&mut self, text: String, options: UserInputOptions) {
         self.learning = Default::default();
         if let Some(planning) = self.planning.as_mut() {
-            planning.proposal = None;
+            *planning = Default::default();
         }
         if self.is_busy() {
             // A running turn reads it before its next model call; otherwise
@@ -488,14 +501,16 @@ impl App {
             }
             (_, KeyCode::Esc) => close = true,
             (_, KeyCode::Char('c')) if ctrl => close = true,
-            (Panel::Plan(choice), KeyCode::Up) => choice.move_by(-1),
-            (Panel::Plan(choice), KeyCode::Down) => choice.move_by(1),
-            (Panel::Plan(choice), KeyCode::Enter) => decision = Some(*choice),
-            (Panel::Plan(_), KeyCode::PageUp) => self.scrollback.page(true),
-            (Panel::Plan(_), KeyCode::PageDown) => self.scrollback.page(false),
-            (Panel::Plan(_), KeyCode::Home) => self.scrollback.first(),
-            (Panel::Plan(_), KeyCode::End) => self.scrollback.follow(),
-            (Panel::Plan(_), _) => {}
+            (Panel::Plan(choice, _), KeyCode::Up) => choice.move_by(-1),
+            (Panel::Plan(choice, _), KeyCode::Down) => choice.move_by(1),
+            (Panel::Plan(choice, plan), KeyCode::Enter) => {
+                decision = Some((*choice, std::mem::take(plan)))
+            }
+            (Panel::Plan(..), KeyCode::PageUp) => self.scrollback.page(true),
+            (Panel::Plan(..), KeyCode::PageDown) => self.scrollback.page(false),
+            (Panel::Plan(..), KeyCode::Home) => self.scrollback.first(),
+            (Panel::Plan(..), KeyCode::End) => self.scrollback.follow(),
+            (Panel::Plan(..), _) => {}
             (Panel::Model(picker), KeyCode::Up) => picker.move_sel(-1),
             (Panel::Model(picker), KeyCode::Down) => picker.move_sel(1),
             (Panel::Model(picker), KeyCode::Enter) => pick = picker.advance(),
@@ -513,8 +528,8 @@ impl App {
         if cancel_btw {
             self.request = Some(Request::CancelBtw);
         }
-        if let Some(choice) = decision {
-            self.choose_plan(choice);
+        if let Some((choice, plan)) = decision {
+            self.choose_plan(choice, plan);
         }
         if let Some((model, effort)) = pick {
             self.apply_model_pick(model, effort);
@@ -1038,7 +1053,7 @@ mod tests {
     fn words_row(app: &mut App) -> String {
         let (w, h) = (40, app.tail_height(40, u16::MAX));
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, w, h));
-        app.render_tail_into(&mut buf);
+        app.render_tail_into(&mut buf, 0);
         let row = |y: u16| -> String {
             (0..w)
                 .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
