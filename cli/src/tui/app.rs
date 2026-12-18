@@ -39,7 +39,7 @@ use std::time::Instant;
 use sakanacode_core::middleware::ExtCmd;
 use sakanacode_core::model_catalog;
 use sakanacode_core::providers::Quota;
-use sakanacode_core::session::client::Submitter;
+use sakanacode_core::session::client::{ContextStatus, Submitter};
 use sakanacode_core::session::store::SessionStore;
 
 use super::fish;
@@ -156,9 +156,9 @@ pub struct App {
     /// [`App::take_request`].
     request: Option<Request>,
     /// The context size the core last reported (`TokenUsage`), if any turn
-    /// has settled yet. The exact number that drives auto-compaction.
+    /// has settled yet. Used by /compact, not as a footer measurement.
     context_tokens: Option<u64>,
-    measured_context: Option<(u64, u64)>,
+    context_status: Option<ContextStatus>,
     /// The latest reply in the transcript, as the model wrote it (`/copy`).
     last_reply: Option<String>,
     /// The submission id of a continuation the host announced but has not
@@ -265,7 +265,7 @@ impl App {
             mode,
             request: None,
             context_tokens: None,
-            measured_context: None,
+            context_status: None,
             last_reply: None,
             continuation_pending: None,
             steering: Vec::new(),
@@ -479,7 +479,7 @@ impl App {
         self.transcript.reset();
         self.checklist = Default::default();
         self.context_tokens = None;
-        self.measured_context = None;
+        self.context_status = None;
         self.scrollback = Default::default();
         self.selection.cancel();
         self.selection.rows.clear();
@@ -510,7 +510,7 @@ impl App {
     /// Point the app at the submitter of a freshly respawned session.
     pub fn restore_settings(&mut self, settings: ClientSettings) {
         if self.model != settings.model {
-            self.measured_context = None;
+            self.context_status = None;
         }
         self.model = settings.model;
         self.effort = settings.effort;
@@ -607,7 +607,11 @@ impl App {
 
     /// Poll the foreground turn only; replayed and stale submissions cannot leak usage.
     pub fn sync_live_progress(&mut self, convo: &sakanacode_core::session::client::Conversation) {
-        self.measured_context = convo.measured_context(&self.model);
+        self.context_status = if self.signed_out() || self.provider_blocked.is_some() {
+            None
+        } else {
+            convo.context_status(&self.model)
+        };
         match &mut self.op {
             op::Operation::Turn(t) => {
                 if let Some(p) = convo.turn_progress(&t.id) {
@@ -627,16 +631,9 @@ impl App {
     }
 
     fn context_percent(&self) -> Option<u64> {
-        let (tokens, reported_window) = self.measured_context?;
-        let current = sakanacode_core::model_catalog::context_window(Some(&self.model));
-        let limit = if current == 0 {
-            reported_window
-        } else {
-            current
-        };
-        if limit == 0 || self.signed_out() {
-            return None;
-        }
+        let status = self.context_status?;
+        let tokens = status.tokens?;
+        let limit = status.window?;
         let percent = (u128::from(tokens) * 100 + u128::from(limit / 2)) / u128::from(limit);
         Some(u64::try_from(percent).unwrap_or(u64::MAX))
     }

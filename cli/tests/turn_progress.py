@@ -103,7 +103,8 @@ def exercise(binary, root, server):
         {"id": "fixture", "reasoning_efforts": ["low"], "base_url": f"http://127.0.0.1:{server.server_port}"}
     ]}))
     env = dict(HOME=str(root), PATH=os.defpath, TERM="xterm-256color", SAKANA_HOME=str(config),
-               SAKANA_MODEL="local", SAKANA_PROVIDER="fixture", SAKANA_THEME="dark")
+               SAKANA_MODEL="local", SAKANA_PROVIDER="fixture", SAKANA_THEME="dark",
+               SAKANA_AUTO_COMPACT_TOKEN_LIMIT="9000")
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(work)
@@ -143,19 +144,22 @@ def exercise(binary, root, server):
             while select.select([fd], [], [], 0)[0]:
                 os.read(fd, 65536)
             pending.clear()
+            if struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(8)))[1] == columns:
+                columns += 1
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
             text = collect(0.8)
             assert "Ask OMS" in text, "PTY did not repaint the footer"
             return text.rsplit("Ask OMS", 1)[1]
 
-        def wait_hidden_footer(columns):
+        def expect_limits_only(columns, window="10k", threshold="8500"):
+            expected = f"Context window {window} · Auto-compact at {threshold}"
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 text = force_footer(columns)
-                if "context used" not in text:
+                if expected in text and "%)" not in text and "context used" not in text:
                     return
                 columns = 120 if columns != 120 else 124
-            raise AssertionError(f"unknown context remained in the settled footer: {text[-500:]}")
+            raise AssertionError(f"expected only {expected!r} in the footer: {text[-500:]}")
 
         wait_for("Ask OMS")
         log = next((work / ".sakana/sessions").glob("*.jsonl"))
@@ -174,19 +178,20 @@ def exercise(binary, root, server):
                 time.sleep(0.025)
             raise AssertionError(f"matching settled usage after index {after} was not recorded")
 
+        expect_limits_only(119)  # override capped by the active model, before any request
         enter("First call, no usage")
         wait_for("unmeteredanswer")
         wait_usage(0, lambda r: "measurement" not in r)
-        assert "context used" not in force_footer(119), "history seed displayed as measured tokens"
+        expect_limits_only(123)  # the unmetered history seed is not a measurement
         server.phase = "zero"
         mark = len(usage_rows())
         enter("observed zero")
-        wait_for("0% context used")
+        wait_for("Context 0 / 10k (0%) · Auto-compact at 8500")
         wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 0)
         server.phase = "inputonly"
         mark = len(usage_rows())
         enter("no output or total usage")
-        wait_for("12% context used")
+        wait_for("Context 1200 / 10k (12%) · Auto-compact at 8500")
         last = wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 1200)
         assert last["total_output_tokens"] == 0
         server.phase = "unmetered"
@@ -194,7 +199,7 @@ def exercise(binary, root, server):
         enter("a materially different accepted prompt " * 10)
         wait_for("unmeteredanswer")
         wait_usage(mark, lambda r: "measurement" not in r)
-        assert "context used" not in force_footer(122), "an unmetered prompt reused an older input measurement"
+        expect_limits_only(122)
         server.phase = "retry"
         enter("inspect note.txt")
         wait_for("Retrying…")
@@ -207,12 +212,14 @@ def exercise(binary, root, server):
         server.gates[1].set()
         wait_for("↑ 120 ↓ 21 tokens")
         server.gates[2].set()
-        wait_for("24% context used")  # 2400 / 10000, not cumulative 2520 / 10000
-        collect(0.5)
+        wait_for("Context 2400 / 10k (24%) · Auto-compact at 8500")  # 2400 / 10000, not cumulative 2520 / 10000
+        narrow = force_footer(70)
+        assert "workspace-write" in narrow and "24% context used" in narrow, narrow
+        assert "Auto-compact at" not in narrow, narrow
         enter("/model second")
         wait_for("Model → second")
         collect(0.4)
-        assert "context used" not in force_footer(121), "new model reused the old model's usage"
+        expect_limits_only(121, "20k", "9k")  # same override, higher model cap
     finally:
         for gate in server.gates:
             gate.set()
@@ -223,12 +230,12 @@ def exercise(binary, root, server):
         os.waitpid(pid, 0)
         os.close(fd)
 
-    # Restart the actual CLI on the measured session. An explicit same-model
-    # resume must recover its token sample; a different model must hide it.
+    # Reopen a persisted session. Budget data may replay but the new live
+    # binding must see a measured prompt before the footer reports usage.
     logs = list((work / ".sakana/sessions").glob("*.jsonl"))
     assert len(logs) == 1, logs
-    for model, percent, mode in [("local", 24, "resume"), ("second", None, "cross"),
-                                 ("local", 24, "compact"), ("local", 3, "budget")]:
+    for model, mode in [("local", "resume"), ("second", "cross"),
+                        ("local", "compact"), ("local", "budget")]:
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(work)
@@ -237,11 +244,10 @@ def exercise(binary, root, server):
             pending = bytearray()
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
             wait_for("Ask OMS")
-            text = force_footer(118)
-            if percent is None:
-                assert "context used" not in text
+            if model == "local":
+                expect_limits_only(118)
             else:
-                assert f"{percent}% context used" in text, (model, text[-700:])
+                expect_limits_only(118, "20k", "9k")
             if mode == "compact":
                 for i, kind in enumerate(("compact", "compactmetered")):
                     server.phase = kind
@@ -249,16 +255,16 @@ def exercise(binary, root, server):
                     enter("/compact")
                     wait_for("Compacted ")
                     wait_usage(mark, lambda r: "measurement" not in r)
-                    wait_hidden_footer(121 + i)
+                    expect_limits_only(121 + i)
                     server.phase = "postcompact"
                     mark = len(usage_rows())
                     enter("next measured turn")
-                    wait_for("30% context used")
+                    wait_for("Context 3k / 10k (30%) · Auto-compact at 8500")
                     wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 3000)
                 server.phase = "longhistory"
                 mark = len(usage_rows())
                 enter("prepare a longer response")
-                wait_for("3% context used")
+                wait_for("Context 300 / 10k (3%) · Auto-compact at 8500")
                 wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 300)
             if mode == "budget":
                 # The resumed model's previous measured prompt is small; the

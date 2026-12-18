@@ -237,7 +237,9 @@ impl App {
                 tokens_after,
             } => {
                 self.context_tokens = Some(u64::from(tokens_after));
-                self.measured_context = None;
+                if let Some(status) = self.context_status.as_mut() {
+                    status.tokens = None;
+                }
                 if let Operation::Compact(c) = &mut self.op {
                     c.saw_result = true;
                 }

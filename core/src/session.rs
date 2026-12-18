@@ -19,7 +19,7 @@ pub use trusted_repos::trust_signature;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,6 +51,9 @@ use crate::transcript::{CompactionReason, Record, Transcript};
 pub struct TokenCounter {
     // The provider-scoped display sample, independent of estimated budgeting.
     observed_context: Mutex<Option<transcript::ContextObservation>>,
+    // A replayed observation remains valid for the transcript, but a live
+    // frontend must not present it as a measurement of this binding.
+    measured_since_open: AtomicBool,
     /// context token count for the last LLM call.
     context_tokens: AtomicU64,
     /// Last measured prompt, covering the first `measured_len` history messages.
@@ -946,6 +949,9 @@ impl Session {
                     tokens,
                     window: crate::model_catalog::context_window(Some(model)),
                 });
+            self.token_count
+                .measured_since_open
+                .store(true, Ordering::Release);
         }
     }
 
@@ -1119,7 +1125,10 @@ impl Session {
     /// Context-token threshold that triggers auto-compaction. Read live: the
     /// model catalog can fill after the session opens.
     pub(crate) fn compact_limit(&self) -> u64 {
-        crate::model_catalog::auto_compact_limit(self.client().catalog_ref(), self.compact_override)
+        crate::model_catalog::auto_compact_limit(
+            self.agent_state.client().catalog_ref(),
+            self.compact_override,
+        )
     }
 
     /// Hard limit, in bytes, on one tool result for the active model: a
