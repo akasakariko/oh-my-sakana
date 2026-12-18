@@ -286,6 +286,11 @@ def exercise(binary, a, b, root):
     assert "opaque-a" not in json.dumps(rebound[3]["input"])
     resume_turn(["resume", old_id], a, "resume-after-rebind")
     resume_turn(["--model", "b/vendor/shared", "resume", old_id], b, "explicit-new-destination")
+    # Removing the selected gateway must not silently use another destination.
+    (config / "providers.json").write_text(json.dumps({"providers": [a.config()]}))
+    missing = subprocess.run([binary, "doctor"], cwd=work, env=env, capture_output=True, timeout=30)
+    assert missing.returncode and b"saved provider is no longer configured" in missing.stderr
+    assert a.config()["base_url"].encode() in headless(["--model", "a/vendor/shared", "doctor"])
 
 
 def legacy_slug(binary, server, root):
