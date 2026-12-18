@@ -80,6 +80,9 @@ impl Selection {
     pub(super) fn active(&self) -> bool {
         self.gesture.is_some()
     }
+    pub(super) fn copy_enabled(&self) -> bool {
+        self.mode.enabled()
+    }
     pub(super) fn report(&mut self, text: &'static str) {
         self.feedback = Some((Instant::now(), text));
     }

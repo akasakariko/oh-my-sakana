@@ -462,3 +462,36 @@ the model on success. No state carries over between calls.
   5 seconds of execution, 16 MiB JS heap in 32 MiB WebAssembly memory; up to
   32 requests (4 concurrent), 128 KiB per file and 1,024 directory entries.
   Narrow large queries or use the ordinary paged `read_file` tool.
+
+### Prepare one project file with Code Mode (separate opt-in)
+
+Set `"@std/codemode-edit" = true` under the **global**
+`[runtime.tool_activation.modules]` and start a new session. This adds
+`code_edit`. It does not change `code`, and enabling the read-only module
+alone never enables editing. Neither tool is available in plan mode.
+
+A script may gather input and check project data in the existing isolated
+guest. Return one object with a visible project-relative filename and the
+complete UTF-8 contents (up to 16 KiB). For example, to generate a total:
+
+```js
+const counts = JSON.parse(await tools.read({path: "counts.json"}));
+if (!Array.isArray(counts) || !counts.every(Number.isInteger)) {
+    throw Error("counts.json must contain an array of integers");
+}
+return {path: "total.txt", content: counts.reduce((a, b) => a + b, 0) + "\n"};
+```
+
+Like [Pi’s nested tool calls](https://github.com/earendil-works/pi/blob/2f5b9b232ba0e1fc7d0669979dd67c27c81acd02/packages/coding-agent/src/extensions/codemode/tool.ts),
+this uses a session tool rather than granting JavaScript direct filesystem
+access. Unlike Pi’s general dispatcher, OMS submits only one final write,
+and only after the script finishes successfully. OMS calls the
+enabled native `write_file` with its own permission checks, middleware and
+fixed project path; it returns the write result, not the proposed contents.
+A denied or approval-required write does not run. When read-before-write is
+active, overwriting an existing, unknown file still requires an ordinary
+`read_file` call. A read inside the script cannot grant this permission.
+The write counts toward the 32-call budget. The five-second deadline covers
+preparation and admission; once an atomic write starts, OMS waits for its
+actual result. There is no shell, test runner, network, arbitrary tool
+dispatch, or multi-file transaction. Use normal tools for those workflows.

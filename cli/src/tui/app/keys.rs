@@ -79,6 +79,17 @@ fn control_key(key: KeyEvent) -> KeyEvent {
 
 impl App {
     pub fn on_term_event(&mut self, ev: CtEvent) {
+        if matches!(
+            ev,
+            CtEvent::Resize(..)
+                | CtEvent::Paste(_)
+                | CtEvent::Key(KeyEvent {
+                    kind: KeyEventKind::Press,
+                    ..
+                })
+        ) {
+            self.prompt_mouse.invalidate();
+        }
         if !matches!(ev, CtEvent::Mouse(_)) {
             self.selection.cancel();
         }
@@ -97,7 +108,7 @@ impl App {
                     MouseEventKind::ScrollDown => false,
                     _ => {
                         if self.modal.is_none() && self.tool_view.is_none() {
-                            if let Some(text) = self.selection.mouse(mouse) {
+                            if let Some(text) = self.mouse_selection(mouse) {
                                 self.selection.report(match clipboard::copy_text(&text) {
                                     Ok(clipboard::Delivery::Local) => "Copied ",
                                     Ok(clipboard::Delivery::Terminal) => {
@@ -107,11 +118,13 @@ impl App {
                                 });
                             }
                         } else {
+                            self.prompt_mouse.invalidate();
                             self.selection.cancel();
                         }
                         return;
                     }
                 };
+                self.prompt_mouse.invalidate();
                 self.selection.cancel();
                 if self.tool_view.is_some() {
                     let key = if up {
@@ -1025,7 +1038,7 @@ mod tests {
     fn words_row(app: &mut App) -> String {
         let (w, h) = (40, app.tail_height(40, u16::MAX));
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, w, h));
-        app.render_tail_into(&mut buf);
+        app.render_tail_into(&mut buf, 0);
         let row = |y: u16| -> String {
             (0..w)
                 .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
