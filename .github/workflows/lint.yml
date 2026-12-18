@@ -29,12 +29,15 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Install actionlint and shellcheck
+      - name: Install shellcheck
         uses: taiki-e/install-action@v2
         with:
-          tool: actionlint,shellcheck
+          tool: shellcheck
+      # The actionlint image bundles shellcheck for run: script checking.
       - name: Lint workflows with actionlint
-        run: actionlint -color
+        uses: docker://rhysd/actionlint:1.7.12
+        with:
+          args: -color
       - name: Lint shell scripts with ShellCheck
         if: always()
         run: |
