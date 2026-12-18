@@ -3,7 +3,7 @@
 //! The brand is a school of line-art fish with one in red. We render exactly
 //! that, small: three rows of muted fish swimming one way (`><>`) with a
 //! single bold-red fish among them swimming the other (`<><`), and the
-//! `Sakana Code` name and the version under them. Beside the school, behind
+//! `Oh My Sakana` name and the version under them. Beside the school, behind
 //! a thin rule, sit the workspace's recent sessions — or where to start, on a
 //! first run. The model and the folder are NOT here: the status line under
 //! the composer already shows them.
@@ -29,7 +29,7 @@ const SCHOOL_W: usize = 24;
 const TITLE_MAX: usize = 40;
 const AGE_W: usize = 10;
 
-const WORDMARK: &str = "Sakana Code";
+const WORDMARK: &str = "Oh My Sakana";
 
 /// The name: only the fish carry red, so it is plain bold ink.
 fn name() -> Span<'static> {
@@ -281,7 +281,7 @@ mod tests {
         );
         assert!(out[2].starts_with("    ><>  <><  ><>       │  fix the resize ghost fish"));
         assert!(out[2].ends_with("2h ago"));
-        assert!(out[4].starts_with("  Sakana Code           │  relay door pairing"));
+        assert!(out[4].starts_with("  Oh My Sakana          │  relay door pairing"));
         assert!(out[5].starts_with("  v0.1.0-nightly.61.1   │  check readme again"));
         // One rule column, top to bottom.
         let rule = out[1].find('│').unwrap();
@@ -329,20 +329,20 @@ mod tests {
         let out = rows(54, Some(NIGHTLY), &recent());
         assert_eq!(
             out[1],
-            "  ><> ><> ><> <><   Sakana Code  v0.1.0-nightly.61.1"
+            "  ><> ><> ><> <><   Oh My Sakana  v0.1.0-nightly.61.1"
         );
         assert_eq!(out[2], "");
         assert!(out[3].starts_with("  Recent sessions"));
         assert!(!out.concat().contains('│'));
 
         let out = rows(44, Some(NIGHTLY), &recent());
-        assert_eq!(out[1], "  ><> ><> ><> <><   Sakana Code");
+        assert_eq!(out[1], "  ><> ><> ><> <><   Oh My Sakana");
         assert_eq!(out[2], "  v0.1.0-nightly.61.1");
         assert!(out[5].starts_with("  fix the resize ghost fish") && out[5].ends_with("2h ago"));
 
         assert_eq!(
             rows(24, Some("0.1.0"), &[])[1..3],
-            ["  <><  Sakana Code", "  v0.1.0"]
+            ["  <><  Oh My Sakana", "  v0.1.0"]
         );
     }
 

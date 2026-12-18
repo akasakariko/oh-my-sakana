@@ -745,19 +745,24 @@ impl App {
         ));
         out.push(fish::line_in(&self.swim, width, coat));
         out.push(match &self.op {
-            Operation::Compact(_) => {
-                working::compacting_line(elapsed, &["esc cancel"], self.anim_frame, width as usize)
-            }
+            Operation::Compact(c) => working::line(
+                working::Activity::compact(self.context_percent()),
+                c.progress,
+                elapsed,
+                &["esc cancel"],
+                self.anim_frame,
+                width as usize,
+            ),
             Operation::Turn(t) => {
-                // A running call is the one Ctrl+O can show in full.
                 let hints: &[&str] = if t.tools.is_empty() {
                     &["esc interrupt"]
                 } else {
                     &["esc interrupt", "ctrl+o tool calls"]
                 };
-                working::working_line(
+                working::line(
+                    t.activity(self.context_percent()),
+                    t.progress,
                     elapsed,
-                    t.activity().as_deref(),
                     hints,
                     self.anim_frame,
                     width as usize,
@@ -825,7 +830,66 @@ fn sub_agent_summary(tool: &str, args: &str) -> Option<String> {
 /// A tool's input as one line: what a sub-agent call names, else the first
 /// common field a JSON call carries (see [`lead_field`]), else the raw
 /// arguments.
+/// A command preview (never the enclosing JSON). Both collapsed tool cards
+/// and the working line use exactly this presentation of provider arguments.
+fn command_preview(command: &str) -> String {
+    let lower = command.to_ascii_lowercase();
+    if command
+        .chars()
+        .any(|c| c.is_control() && !c.is_whitespace())
+        || [
+            "authorization",
+            "bearer ",
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "api_key",
+            "api-key",
+            "apikey",
+            "cookie",
+            "private key",
+            "sk-",
+            "ghp_",
+            "github_pat_",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        return "[redacted command]".to_owned();
+    }
+    one_line_clip(command, 80)
+}
+
+/// Cache just the display detail on tool begin, never render raw arguments
+/// or a patch body in the small always-on line.
+pub(super) fn activity_preview(tool: &str, args: &str, cwd: &Path) -> Option<String> {
+    match tool {
+        "bash" | "powershell" => {
+            let v: Value = serde_json::from_str(args).ok()?;
+            v.get("command")
+                .or_else(|| v.get("cmd"))?
+                .as_str()
+                .map(command_preview)
+        }
+        "apply_patch" => edits::preview(tool, args, 0, Some(cwd))
+            .filter(|edit| !edit.header.chars().any(char::is_control))
+            .map(|edit| one_line_clip(&edit.header, 80)),
+        "read_file" | "read_image" | "read_skill" | "edit_file" | "write_file" => {
+            lead_path(args, cwd)
+                .filter(|path| !path.chars().any(char::is_control))
+                .map(|path| one_line_clip(&path, 80))
+        }
+        _ => None,
+    }
+}
+
 fn summarize_args(tool: &str, args: &str) -> String {
+    if matches!(tool, "bash" | "powershell") {
+        if let Some(preview) = activity_preview(tool, args, Path::new("")) {
+            return preview;
+        }
+    }
     let lead = sub_agent_summary(tool, args).or_else(|| {
         let fields = serde_json::from_str::<Value>(args).ok()?;
         lead_field(fields.as_object()?).map(|(_, value)| value.to_owned())
@@ -1248,7 +1312,7 @@ mod tests {
         app.commit(Block::Raw("first note".into()));
         let text: String = flat(&app.take_unflushed_lines(80)).join("\n");
         assert!(
-            text.contains("Sakana Code") && text.contains("first note"),
+            text.contains("Oh My Sakana") && text.contains("first note"),
             "banner + note flush together"
         );
 

@@ -552,7 +552,7 @@ mod tests {
         // working line both carry the phrase.
         let visible = term.rows.join("\n");
         assert_eq!(
-            visible.matches("Compacting the context").count(),
+            visible.matches("Compacting").count(),
             2,
             "start note + working words visible: {visible}"
         );
@@ -675,7 +675,7 @@ mod tests {
         app.on_core_event(delta("\nnext paragraph".into()));
         frame(&mut app, &mut screen, &mut term);
         assert_eq!(term.rows[..10], anchored);
-        assert!(term.rows[H - 3].contains("Ask Sakana Code"));
+        assert!(term.rows[H - 3].contains("Ask OMS"));
         assert_eq!(term.row, H - 3);
         app.on_term_event(k(KeyCode::PageDown));
         frame(&mut app, &mut screen, &mut term);
@@ -736,7 +736,7 @@ mod tests {
         let out = frame(&mut app, &mut screen, &mut term);
         assert!(!out.contains("\x1b[3J"));
         assert!(!term.everything().contains("item "));
-        assert!(term.everything().contains("Ask Sakana Code"));
+        assert!(term.everything().contains("Ask OMS"));
     }
 
     #[tokio::test]

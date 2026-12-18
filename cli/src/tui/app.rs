@@ -54,6 +54,8 @@ pub(super) const LOGIN_NEEDS_FRESH: &str =
 /// An in-flight tool call: recorded on `ToolCallBegin`, committed to a `Tool`
 /// block on the matching `ToolCallEnd`.
 struct LiveTool {
+    // Computed once on begin; never reparse a patch on animation frames.
+    preview: Option<String>,
     call_id: String,
     tool: String,
     args: String,
@@ -147,6 +149,7 @@ pub struct App {
     /// The context size the core last reported (`TokenUsage`), if any turn
     /// has settled yet. The exact number that drives auto-compaction.
     context_tokens: Option<u64>,
+    measured_context: Option<(u64, u64)>,
     /// The latest reply in the transcript, as the model wrote it (`/copy`).
     last_reply: Option<String>,
     /// The submission id of a continuation the host announced but has not
@@ -241,6 +244,7 @@ impl App {
             mode,
             request: None,
             context_tokens: None,
+            measured_context: None,
             last_reply: None,
             continuation_pending: None,
             steering: Vec::new(),
@@ -417,6 +421,7 @@ impl App {
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
         self.context_tokens = None;
+        self.measured_context = None;
         self.scrollback = Default::default();
         self.selection.cancel();
         self.selection.rows.clear();
@@ -446,6 +451,9 @@ impl App {
 
     /// Point the app at the submitter of a freshly respawned session.
     pub fn restore_settings(&mut self, settings: ClientSettings) {
+        if self.model != settings.model {
+            self.measured_context = None;
+        }
         self.model = settings.model;
         self.effort = settings.effort;
         self.model_named = settings.model_named;
@@ -524,6 +532,42 @@ impl App {
                 self.request = Some(Request::Usage);
             }
         }
+    }
+
+    /// Poll the foreground turn only; replayed and stale submissions cannot leak usage.
+    pub fn sync_live_progress(&mut self, convo: &sakanacode_core::session::client::Conversation) {
+        self.measured_context = convo.measured_context(&self.model);
+        match &mut self.op {
+            op::Operation::Turn(t) => {
+                if let Some(p) = convo.turn_progress(&t.id) {
+                    if p.stream_delivered {
+                        t.on_stream_delivered();
+                    }
+                    t.progress = p;
+                }
+            }
+            op::Operation::Compact(c) => {
+                if let Some(p) = convo.turn_progress(&c.id) {
+                    c.progress = p;
+                }
+            }
+            op::Operation::Idle(_) => {}
+        }
+    }
+
+    fn context_percent(&self) -> Option<u64> {
+        let (tokens, reported_window) = self.measured_context?;
+        let current = sakanacode_core::model_catalog::context_window(Some(&self.model));
+        let limit = if current == 0 {
+            reported_window
+        } else {
+            current
+        };
+        if limit == 0 || self.signed_out() {
+            return None;
+        }
+        let percent = (u128::from(tokens) * 100 + u128::from(limit / 2)) / u128::from(limit);
+        Some(u64::try_from(percent).unwrap_or(u64::MAX))
     }
 
     /// The workspace this session runs in — what the selector lists.

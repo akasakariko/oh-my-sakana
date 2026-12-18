@@ -3,9 +3,11 @@
 //! Not in `config.toml`: that file is hand-authored, and rewriting it on every
 //! pick would destroy its comments and formatting.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use sakanacode_core::providers;
 use serde::{Deserialize, Serialize};
 
 const STATE_FILE_NAME: &str = "state.json";
@@ -19,22 +21,48 @@ pub struct ModelPrefs {
     /// Provider/account namespace for new picks. Older state had a bare model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Older files described a model namespace, not a durable provider choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
     /// Absent means the model's default level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
 }
 
-fn state_file_path(provider: &sakanacode_core::providers::Provider) -> Option<PathBuf> {
-    // The config path helper owns the `$SAKANA_HOME` resolution.
-    let config = sakanacode_core::project_config::global_config_path()?;
-    if provider.is_chatgpt() {
-        return Some(
-            config
-                .parent()?
-                .join(format!("state-{}.json", provider.cache_key())),
-        );
+fn state_path() -> Option<PathBuf> {
+    Some(sakanacode_core::project_config::global_config_dir()?.join(STATE_FILE_NAME))
+}
+
+fn state_file_path(provider: &providers::Provider) -> Option<PathBuf> {
+    let path = state_path()?;
+    Some(if provider.is_chatgpt() {
+        path.with_file_name(format!("state-{}.json", provider.cache_key()))
+    } else {
+        path
+    })
+}
+
+/// This lookup must not initialize the registry: the named built-in may
+/// itself need to be restored before we can resolve a model reference.
+pub fn initialize_provider() {
+    let saved = state_path().map(|p| load_from(&p)).unwrap_or_default();
+    if let Some(namespace) = saved.provider.filter(|_| saved.active) {
+        providers::set_startup_preference(namespace);
     }
-    Some(config.parent()?.join(STATE_FILE_NAME))
+}
+
+/// Login makes the subscription the default, not the run's flags or account
+/// label. The latter's explicit model/effort, if any, stays account-scoped.
+pub fn select_chatgpt() -> Result<()> {
+    providers::remember_chatgpt_registration()?;
+    write_state(
+        &state_path().context("no OMS home")?,
+        &ModelPrefs {
+            provider: Some(providers::CHATGPT_PREFERENCE.to_owned()),
+            active: true,
+            ..Default::default()
+        },
+    )
 }
 
 /// The saved defaults; a missing or malformed file reads as empty rather than
@@ -64,9 +92,13 @@ pub fn load_for(provider: &sakanacode_core::providers::Provider) -> ModelPrefs {
 
 /// Persist a `/model` pick as the default for future runs.
 pub fn save(model: &str, effort: Option<&str>) -> Result<()> {
-    let path = state_file_path(sakanacode_core::providers::active())
-        .context("no home directory for the state file")?;
-    save_to(&path, model, effort)
+    let (provider, _) = providers::selection(model)?;
+    let path = state_file_path(provider).context("no home directory for the state file")?;
+    save_to(&path, model, effort)?;
+    if provider.is_chatgpt() {
+        select_chatgpt()?;
+    }
+    Ok(())
 }
 
 fn load_from(path: &Path) -> ModelPrefs {
@@ -82,16 +114,22 @@ fn save_to(path: &Path, model: &str, effort: Option<&str>) -> Result<()> {
     let (p, slug) = sakanacode_core::providers::selection(model)?;
     let prefs = ModelPrefs {
         provider: Some(p.cache_key().into_owned()),
+        active: !p.is_chatgpt(),
         model: Some(slug.to_owned()),
         reasoning_effort: effort.map(str::to_owned),
     };
-    let json = serde_json::to_string_pretty(&prefs).context("serialize model default")?;
+    write_state(path, &prefs)
+}
+
+fn write_state(path: &Path, prefs: &ModelPrefs) -> Result<()> {
+    let json = serde_json::to_vec_pretty(prefs).context("serialize model default")?;
     let parent = path.parent().context("state file has no parent dir")?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("create state dir {}", parent.display()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("rename into {}", path.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&json)?;
+    tmp.persist(path)
+        .with_context(|| format!("replace {}", path.display()))?;
     Ok(())
 }
 

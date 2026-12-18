@@ -208,7 +208,7 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         name: "exit",
         aliases: &["quit"],
-        desc: "Quit Sakana Code",
+        desc: "Quit Oh My Sakana",
         needs_idle: false,
         run: exit,
     },

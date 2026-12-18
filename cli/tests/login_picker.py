@@ -122,8 +122,10 @@ def exercise(binary, root, server, baseline):
         assert not (cfg / "credentials.json").exists()
         send(b"\x7f" * len("unsent-draft"))
         time.sleep(.3)
-        for i, (host, (provider, _, _, _, catalog)) in enumerate(SERVICES.items(), 1):
+        for i, (host, (provider, _, _, _, catalog)) in enumerate(SERVICES.items()):
             count = len(server.posts)
+            state = cfg / "state.json"
+            before = state.read_bytes() if state.exists() else None
             submit("/login")
             see("Sign in to OMS")
             choose_api(i)
@@ -132,6 +134,7 @@ def exercise(binary, root, server, baseline):
             send(b"\r")
             see("Use /model to select a model.")
             assert len(server.posts) == count, "login submitted a turn"
+            assert (state.read_bytes() if state.exists() else None) == before, "registration selected a default"
             model = catalog[0]["id"]
             submit("/model " + provider + "/" + model)
             see("Model")
@@ -139,6 +142,12 @@ def exercise(binary, root, server, baseline):
             see("answer-" + provider)
             see("state=done:app=sakana-code")
             assert server.posts[-1][0] == provider
+            with terminal(binary, env, work) as (_, ready, _, ask, _):
+                ready(model)
+                ask("fresh process " + provider)
+                ready("answer-" + provider)
+                assert server.posts[-1][0] == provider
+                assert "fixture turn" not in json.dumps(server.posts[-1][1]["input"])
             if i == 1:
                 submit("/login")
                 see("Sign in to OMS")
@@ -238,6 +247,8 @@ def env_restart(binary, root, fixture, expect_missing=False):
             assert env["DEEPSEEK_API_KEY"].encode() not in path.read_bytes()
     without_key = dict(env)
     del without_key["DEEPSEEK_API_KEY"]
+    with terminal(binary, without_key, work) as (_, see, _, _, _):
+        see("Use /login")
     with terminal(binary, without_key, work, "resume", "--last") as (_, see, _, _, _):
         see("unavailable provider or different credentials")
 

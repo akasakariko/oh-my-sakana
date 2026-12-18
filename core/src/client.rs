@@ -324,6 +324,14 @@ impl LlmClient {
 
 /// Trait for types that can make LLM calls.
 pub trait LlmStreamHandler: Send {
+    /// This attempt has received a healthy provider response frame, even if
+    /// the model has not produced text, reasoning or usage yet.
+    fn on_response_active(&mut self) {}
+    /// Absolute usage reported so far for this provider request.
+    fn on_usage_update(&mut self, _input: Option<u64>, _output: Option<u64>) {}
+    fn on_reasoning_state(&mut self, _active: bool) {}
+    fn on_arguments_delta(&mut self, _delta: &str) {}
+
     fn on_message_delta(&mut self, _content: &str) -> Result<(), anyhow::Error> {
         Ok(())
     }
@@ -398,6 +406,19 @@ where
 }
 
 impl<'a> LlmStreamHandler for Arc<Mutex<dyn LlmStreamHandler + 'a>> {
+    fn on_response_active(&mut self) {
+        self.lock().unwrap().on_response_active();
+    }
+    fn on_usage_update(&mut self, input: Option<u64>, output: Option<u64>) {
+        self.lock().unwrap().on_usage_update(input, output);
+    }
+    fn on_reasoning_state(&mut self, active: bool) {
+        self.lock().unwrap().on_reasoning_state(active);
+    }
+    fn on_arguments_delta(&mut self, delta: &str) {
+        self.lock().unwrap().on_arguments_delta(delta);
+    }
+
     fn on_response_incomplete(&mut self, response: &Value) {
         self.lock()
             .expect("shared pointer for LLM event handler is poisoned")

@@ -80,6 +80,7 @@ fn main() -> Result<()> {
 }
 
 async fn run(args: Cli) -> Result<()> {
+    prefs::initialize_provider();
     providers::check()?;
 
     // Web search is on unless the flag or `[runtime.client] web_search =
@@ -166,8 +167,12 @@ async fn run(args: Cli) -> Result<()> {
             );
             login.open_browser();
             login.finish().await?;
+            // Validate the selected transport and catalog before replacing a
+            // working default, just like /login in the TUI.
+            providers::activate_chatgpt().await?;
+            prefs::select_chatgpt()?;
             eprintln!(
-                "Signed in to ChatGPT ({}). Run `export SAKANA_PROVIDER=chatgpt` to use your plan.",
+                "Signed in to ChatGPT ({}). New OMS sessions will use your plan.",
                 chatgpt::account()?
             );
             Ok(())
@@ -212,16 +217,39 @@ async fn run(args: Cli) -> Result<()> {
     }
 }
 
-async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSettings> {
-    // Only resolve the effective override: a shadowed environment value may
-    // contain a retired provider. An explicit provider beats stale prefs.
-    let env_model = std::env::var("SAKANA_MODEL").ok();
-    let explicit = [args.model.as_deref(), env_model.as_deref()]
+/// Only resolve the effective override: a shadowed environment value may
+/// contain a retired provider.
+fn startup_model<'a>(
+    args: &'a Cli,
+    env_model: Option<&'a str>,
+) -> Result<Option<(&'static providers::Provider, &'a str)>> {
+    let input = [args.model.as_deref(), env_model]
         .into_iter()
         .flatten()
-        .find(|m| !m.trim().is_empty())
-        .map(providers::resolve_input)
-        .transpose()?;
+        .map(str::trim)
+        .find(|m| !m.is_empty());
+    if matches!(
+        args.command,
+        None | Some(Command::Doctor | Command::Exec { .. })
+    ) {
+        if let Err(unavailable) = providers::check_startup_preference() {
+            // There is no default to attach a bare slug to. Use the strict
+            // provider prefix here, even with one cold generic replacement.
+            // The usual legacy slash-in-model heuristic still applies below.
+            return input
+                .map(providers::selection)
+                .transpose()?
+                .filter(|(_, slug)| Some(*slug) != input)
+                .map(Some)
+                .ok_or(unavailable);
+        }
+    }
+    input.map(providers::resolve_input).transpose()
+}
+
+async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSettings> {
+    let env_model = std::env::var("SAKANA_MODEL").ok();
+    let explicit = startup_model(args, env_model.as_deref())?;
     let saved = saved_for_launch();
     let selected = explicit
         .map(|(p, _)| p)
@@ -282,7 +310,8 @@ fn saved_for_launch() -> prefs::ModelPrefs {
     let saved = prefs::load();
     if saved.model.as_ref().is_some_and(|m| {
         providers::selection(m).map_or(true, |(p, _)| {
-            std::env::var_os("SAKANA_PROVIDER").is_some() && p.id != providers::active().id
+            (saved.active || std::env::var_os("SAKANA_PROVIDER").is_some())
+                && p.id != providers::active().id
         })
     }) {
         prefs::ModelPrefs::default()

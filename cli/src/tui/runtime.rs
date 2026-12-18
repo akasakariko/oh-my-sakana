@@ -101,6 +101,7 @@ impl Runtime {
             Some(until) if std::time::Instant::now() < until => Ok(()),
             _ => {
                 self.resize_hold = None;
+                self.app.sync_live_progress(&self.convo);
                 draw_frame(
                     &mut self.app,
                     &mut self.screen,
@@ -316,10 +317,16 @@ impl Runtime {
         self.app.restore_settings(settings);
         self.app.seed_catalog();
         self.app.rebind(self.convo.submitter());
-        Ok(warning.map_or_else(
+        let mut message = warning.map_or_else(
             || "Signed in to ChatGPT".to_owned(),
             |w| format!("Signed in to ChatGPT. {w}"),
-        ))
+        );
+        if let Err(error) = crate::prefs::select_chatgpt() {
+            message.push_str(&format!(
+                ". This run only: could not save the default: {error:#}"
+            ));
+        }
+        Ok(message)
     }
 
     async fn finish_planning(&mut self, fresh: bool) -> Result<()> {

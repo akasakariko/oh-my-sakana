@@ -56,7 +56,13 @@ On Windows, run in PowerShell:
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 ```
 
-> On Windows, running PowerShell commands through OMS currently requires Full Access. Read Only and Workspace Write refuse them.
+In builds with MXC support, restricted PowerShell commands use
+[Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc) on compatible
+Windows hosts. Run `oms doctor` to check this device. Read Only blocks workspace
+writes; Workspace Write permits writes in the project, not to protected paths.
+`--deny-network` also applies inside the container. Without MXC, restricted
+commands are refused, never retried with Full Access. Local `.ps1` scripts are
+subject to the host's execution policy, capped at RemoteSigned.
 
 The [installer](install.sh) downloads the archive for your platform, verifies
 its SHA-256 checksum and installs `oms` in `~/.local/bin`. To choose another
@@ -116,14 +122,13 @@ on the machine running the CLI.
 
 ```sh
 oms login chatgpt
-export SAKANA_PROVIDER=chatgpt
 oms doctor
 oms
 ```
 
 ChatGPT mode ignores gateway URLs and API keys. Clear any gateway-specific
-`SAKANA_MODEL` to use the first available model. Run `unset SAKANA_PROVIDER`
-to switch back. See [authentication](cli/README.md#auth--environment) for
+`SAKANA_MODEL` to use the first available model. Signing in makes ChatGPT the default for new sessions.
+Use `/model provider/model` to save another default, or `SAKANA_PROVIDER` for one run. See [authentication](cli/README.md#auth--environment) for
 account selection and usage limits.
 
 ### Responses API gateway
@@ -140,7 +145,7 @@ oms doctor
 ```
 
 `oms doctor` checks local settings without sending a model request.
-If you use `$SAKANA_HOME/providers.json` (default `~/.sakana/providers.json`), the first entry is the default. [Configure multiple providers](cli/README.md#multiple-providers), including [DeepSeek, OpenCode Go and Command Code GOAT](docs/PROVIDER_PRESETS.md), and switch with `/model provider/model` or `--model provider/model`.
+If you use `$SAKANA_HOME/providers.json` (default `~/.sakana/providers.json`), the first entry is the default until you select another. [Configure multiple providers](cli/README.md#multiple-providers), including [DeepSeek, OpenCode Go and Command Code GOAT](docs/PROVIDER_PRESETS.md), and switch with `/model provider/model` or `--model provider/model`.
 
 For API key providers, the CLI reads keys from environment variables.
 Without a custom endpoint, set `SAKANA_API_KEY` for the default Sakana API. The same settings apply to `oms exec` and

@@ -48,8 +48,10 @@ impl App {
                 // for it must not demote it to a plain turn.
                 Operation::Compact(_) => {}
                 // The optimistic submit already created the turn — refresh.
-                Operation::Turn(t) => t.restart(),
-                Operation::Idle(_) => self.op = Operation::Turn(TurnState::new(ev.id.clone())),
+                Operation::Turn(t) if t.id == ev.id => t.restart(),
+                Operation::Turn(_) | Operation::Idle(_) => {
+                    self.op = Operation::Turn(TurnState::new(ev.id.clone()))
+                }
             },
             EventMsg::AgentMessageDelta { delta } => {
                 if let Some(t) = self.op.turn_mut() {
@@ -95,6 +97,7 @@ impl App {
             EventMsg::ReasoningSummaryDelta { .. } => {
                 if let Some(t) = self.op.turn_mut() {
                     t.on_stream_delivered();
+                    t.progress.thinking = true;
                 }
             }
             EventMsg::WebSearchCall {
@@ -118,6 +121,8 @@ impl App {
             // the CLI never re-derives sizes from UI state (which diverges
             // from the history after /clear, respawns, and resumes).
             EventMsg::TokenUsage { context_tokens, .. } => {
+                // This event also carries a seed after unmetered/failed calls.
+                // /compact needs that signal; only a measured sample goes in the footer.
                 self.context_tokens = Some(context_tokens);
             }
             // Names are persisted in the shared index; the picker reads them when opened.
@@ -158,6 +163,7 @@ impl App {
                 }
                 if let Some(t) = self.op.turn_mut() {
                     t.on_tool_begin(LiveTool {
+                        preview: super::transcript::activity_preview(&tool, &args, &self.cwd),
                         call_id,
                         tool,
                         args,
@@ -211,6 +217,8 @@ impl App {
                 tokens_before,
                 tokens_after,
             } => {
+                self.context_tokens = Some(u64::from(tokens_after));
+                self.measured_context = None;
                 if let Operation::Compact(c) = &mut self.op {
                     c.saw_result = true;
                 }
@@ -759,8 +767,8 @@ mod tests {
             "partial text must be dropped"
         );
         assert_eq!(
-            app.op.turn().unwrap().activity().as_deref(),
-            Some("Reconnecting 1/5")
+            app.op.turn().unwrap().activity(None).detail.as_deref(),
+            Some("attempt 1/5")
         );
         assert!(
             matches!(app.transcript.blocks(), [Block::Banner]),
@@ -776,8 +784,8 @@ mod tests {
             },
         ));
         assert_eq!(
-            app.op.turn().unwrap().activity(),
-            None,
+            app.op.turn().unwrap().activity(None).verb,
+            "Working",
             "a recovered stream must not keep reading as reconnecting"
         );
         assert_eq!(app.op.turn().unwrap().stream.live, "partial again");
@@ -1045,10 +1053,7 @@ mod tests {
                 args: r#"{"command":"git status"}"#.into(),
             },
         ));
-        assert_eq!(
-            app.op.turn().unwrap().activity().as_deref(),
-            Some("Running command")
-        );
+        assert_eq!(app.op.turn().unwrap().activity(None).verb, "Running");
         assert!(
             matches!(app.transcript.blocks(), [Block::Banner]),
             "not committed until it ends"
@@ -1063,7 +1068,7 @@ mod tests {
                 images: Vec::new(),
             },
         ));
-        assert!(app.op.turn().unwrap().activity().is_none());
+        assert_eq!(app.op.turn().unwrap().activity(None).verb, "Working");
         match app.transcript.blocks() {
             [Block::Banner, Block::Tool {
                 tool,
@@ -1079,6 +1084,65 @@ mod tests {
             }
             other => panic!("expected one Tool block, got {} blocks", other.len()),
         }
+    }
+
+    #[tokio::test]
+    async fn activity_tracks_parallel_calls_and_drops_finished_operations() {
+        let mut app = mk();
+        let begin = |app: &mut App, id: &str, tool: &str, args: &str| {
+            app.on_core_event(ev(
+                "s",
+                EventMsg::ToolCallBegin {
+                    call_id: id.into(),
+                    tool: tool.into(),
+                    args: args.into(),
+                },
+            ))
+        };
+        let end = |app: &mut App, id: &str| {
+            app.on_core_event(ev(
+                "s",
+                EventMsg::ToolCallEnd {
+                    call_id: id.into(),
+                    output: String::new(),
+                    exit_code: Some(0),
+                    images: vec![],
+                },
+            ))
+        };
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        app.on_core_event(ev(
+            "s",
+            EventMsg::ReasoningSummaryDelta {
+                item_id: "r".into(),
+                summary_index: 0,
+                delta: "x".into(),
+            },
+        ));
+        assert!(live_text(&app).contains("Thinking…"));
+        begin(&mut app, "a", "read_file", r#"{"path":"a.rs"}"#);
+        begin(&mut app, "b", "read_file", r#"{"path":"b.rs"}"#);
+        assert!(live_text(&app).contains("Reading…  (2 files"));
+        end(&mut app, "b");
+        assert!(live_text(&app).contains("Reading…  (a.rs"));
+        begin(
+            &mut app,
+            "c",
+            "bash",
+            r#"{"command":"curl -H 'Authorization: Bearer private-value'"}"#,
+        );
+        assert!(live_text(&app).contains("Running…  (2 tools"));
+        end(&mut app, "a");
+        let shown = live_text(&app);
+        assert!(shown.contains("Running…  ([redacted command]"));
+        assert!(!shown.contains("private-value"), "{shown}");
+        end(&mut app, "c");
+        begin(&mut app, "d", "edit_file", r#"{"file_path":"src/lib.rs"}"#);
+        assert!(live_text(&app).contains("Editing…  (src/lib.rs"));
+        app.on_core_event(ev("s", EventMsg::TurnAborted));
+        assert!(!live_text(&app).contains("Editing…"));
+        app.on_core_event(ev("next", EventMsg::TurnStarted));
+        assert!(live_text(&app).contains("Working…"));
     }
 
     /// A nonzero exit marks the tool block as an error.

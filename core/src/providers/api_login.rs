@@ -16,20 +16,20 @@ static SESSION_KEYS: LazyLock<Mutex<BTreeMap<String, Option<String>>>> =
 
 // Each empty marker names only a pinned integration explicitly selected
 // through /login, independent of where its credential came from.
-fn activation_path(preset: Preset) -> Option<PathBuf> {
+fn activation_path(id: &str) -> Option<PathBuf> {
     Some(
         crate::project_config::global_config_dir()?
             .join("enabled-providers")
-            .join(preset.id()),
+            .join(id),
     )
 }
 
-pub(super) fn enabled_at_login(preset: Preset) -> bool {
-    activation_path(preset).is_some_and(|path| path.is_file())
+pub(super) fn enabled_at_login(id: &str) -> bool {
+    activation_path(id).is_some_and(|path| path.is_file())
 }
 
-fn remember_activation(preset: Preset) -> Result<()> {
-    let path = activation_path(preset).context("no OMS home to remember the selected provider")?;
+pub(super) fn remember_activation(id: &str) -> Result<()> {
+    let path = activation_path(id).context("no OMS home to remember the selected provider")?;
     std::fs::create_dir_all(path.parent().context("no activation directory")?)?;
     // Do not truncate existing state. The credential is never written here.
     std::fs::File::options()
@@ -174,7 +174,7 @@ impl Provider {
             );
         }
         if let Some(preset) = self.preset {
-            remember_activation(preset)?;
+            remember_activation(preset.id())?;
         }
         register_login(self)
     }

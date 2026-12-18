@@ -326,6 +326,26 @@ impl Conversation {
         &self.transcript_path
     }
 
+    /// The latest measured prompt for this provider and model, including
+    /// its last reported window. Hidden after compaction until remeasured.
+    pub fn measured_context(&self, selected: &str) -> Option<(u64, u64)> {
+        let session = self.session.upgrade()?;
+        let (provider, slug) = crate::providers::selection(selected).ok()?;
+        session
+            .token_count
+            .context_for(selected, (provider.id.as_str(), slug))
+    }
+
+    /// Latest local progress for this submission, including between model steps.
+    pub fn turn_progress(&self, id: &str) -> Option<super::TurnProgress> {
+        self.session
+            .upgrade()?
+            .live_progress
+            .lock()
+            .unwrap()
+            .for_id(id)
+    }
+
     /// Await the next event, or `None` once the session is gone.
     pub async fn next_event(&mut self) -> Option<Event> {
         self.rx_event.recv().await

@@ -71,6 +71,9 @@ impl App {
     /// Run the session on `model` and `effort`. The client binds at session
     /// spawn, so this asks for a respawn — the same dance as a mode change.
     pub(in crate::tui::app) fn switch_model(&mut self, model: String, effort: Option<String>) {
+        if self.model != model {
+            self.measured_context = None;
+        }
         self.model = model;
         self.effort = effort;
         self.model_due = None;
@@ -84,10 +87,10 @@ impl App {
 
     /// Apply a `/model` or `/effort` pick and save it.
     pub(in crate::tui::app) fn apply_model_pick(&mut self, model: String, effort: Option<String>) {
-        if model == self.model && effort == self.effort && self.provider_blocked.is_none() {
-            return;
-        }
-        if sakanacode_core::providers::configured().len() > 1 || self.provider_blocked.is_some() {
+        if sakanacode_core::providers::configured().len() > 1
+            || self.provider_blocked.is_some()
+            || self.signed_out()
+        {
             let mut next = self.client_settings();
             next.model.clone_from(&model);
             if let Err(err) = next.client() {
@@ -95,10 +98,15 @@ impl App {
                 return;
             }
         }
+        let blocked = self.provider_blocked.is_some() || self.signed_out();
         self.provider_blocked = None;
         self.pending_login = None;
         self.model_named = true;
-        self.switch_model(model, effort);
+        if model != self.model || effort != self.effort || blocked {
+            self.switch_model(model, effort);
+        }
+        // Selecting the current model is still an explicit default choice,
+        // e.g. when it was initially selected by a one-run flag.
         // Also the default for future runs; a save failure degrades to
         // this-run-only.
         if let Err(e) = crate::prefs::save(&self.model, self.effort.as_deref()) {
