@@ -10,6 +10,7 @@ mod chrome;
 mod clipboard;
 mod composer;
 mod events;
+mod history_search;
 mod keys;
 mod modal;
 mod modes;
@@ -174,6 +175,7 @@ pub struct App {
     composer_top: usize,
     /// This workspace's past prompts and the `Up`/`Down` walk through them.
     history: crate::history::History,
+    history_search: Option<history_search::HistorySearch>,
 
     /// In-memory /learn review; never part of the conversation or its transcript on disk.
     learning: slash::learn::Learning,
@@ -251,6 +253,7 @@ impl App {
             cwd_label: cwd_label(&cwd),
             recent_sessions,
             history: crate::history::History::load(&cwd),
+            history_search: None,
             cwd,
             transcript: transcript::Transcript::new(),
             scrollback: Default::default(),
