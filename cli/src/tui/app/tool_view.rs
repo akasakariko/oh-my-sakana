@@ -387,7 +387,7 @@ impl App {
         let mut ending = blocks
             .iter()
             .rev()
-            .skip_while(|b| matches!(b, Block::Raw(_)))
+            .skip_while(|b| matches!(b, Block::Raw(_) | Block::PlanPreview(_)))
             .peekable();
         if let Some(Block::Stopped(note)) = ending.peek() {
             let note = first_line(note).unwrap_or_default();
