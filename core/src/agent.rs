@@ -28,6 +28,7 @@ use crate::project_config::{
 };
 use crate::protocol::{Event, EventMsg, ToolInterruption, UserInputPayload};
 use crate::session::store::SessionStore;
+use crate::session::task_checklist::TaskChecklist;
 use crate::session::Session;
 use crate::tools::capability::ToolCapability;
 use crate::tools::registry::{planning_registry, root_registry, ToolRegistry};
@@ -251,6 +252,7 @@ pub struct AgentState {
     session_store: Option<Arc<SessionStore>>,
     /// Additional slash commands that middleware can handle.
     ext_cmds: Mutex<Vec<ExtCmd>>,
+    pub(crate) task_checklist: Option<TaskChecklist>,
 }
 
 impl AgentState {
@@ -268,13 +270,15 @@ impl AgentState {
             "sub-agent name must contain only ASCII letters, digits, or underscores"
         );
 
+        let mut tool_activation = self.tool_activation.clone();
+        tool_activation.task_checklist = false;
         Ok(Self {
             agent_id: generate_random_agent_id(basename),
             client: self.client.clone(),
             system_prompts: Arc::clone(&self.system_prompts),
             uses_default_system_prompt: self.uses_default_system_prompt,
             planning: self.planning,
-            tool_activation: self.tool_activation.clone(),
+            tool_activation,
             tool_services: self.tool_services.clone(),
             cwd: self.cwd.clone(),
             policy: self.policy.clone(),
@@ -290,6 +294,7 @@ impl AgentState {
             session_store: None,
             // Users cannot type slash commands to a sub-agent.
             ext_cmds: Mutex::new(Vec::new()),
+            task_checklist: None,
         })
     }
 
@@ -323,6 +328,7 @@ impl AgentState {
             parent_agent: None,
             session_store: None,
             ext_cmds: Mutex::new(Vec::new()),
+            task_checklist: None,
         }
     }
 
@@ -369,6 +375,7 @@ impl AgentState {
                 parent_agent: None,
                 session_store: None,
                 ext_cmds: Mutex::new(Vec::new()),
+                task_checklist: None,
             }),
             rx,
         )
@@ -408,6 +415,7 @@ impl AgentState {
                 parent_agent: None,
                 session_store: None,
                 ext_cmds: Mutex::new(Vec::new()),
+                task_checklist: None,
             }),
             rx,
         )
@@ -453,6 +461,14 @@ impl AgentState {
         self
     }
 
+    /// Opt this interactive integration into ephemeral task checklist updates.
+    /// The default leaves the tool and its local payloads unavailable.
+    pub fn with_task_checklist(mut self) -> Self {
+        self.task_checklist = Some(TaskChecklist::default());
+        self.tool_activation.task_checklist = true;
+        self
+    }
+
     pub fn with_ui_kind(mut self, ui_kind: &UiKind) -> Self {
         self.ui_kind = ui_kind.clone();
         self
@@ -491,6 +507,7 @@ impl AgentState {
     /// tool registry is filtered by it, never rebuilt.
     pub fn with_tool_activation(mut self, activation: &ToolActivation) -> Self {
         self.tool_activation = activation.clone();
+        self.tool_activation.task_checklist = self.task_checklist.is_some();
         self
     }
 
@@ -1031,7 +1048,9 @@ mod tests {
 
     #[test]
     fn subagent_fork_starts_with_an_empty_mailbox() {
-        let state = AgentState::test_default(LlmClient::new_null());
+        use crate::session::task_checklist::UPDATE_TASKS;
+        let state =
+            Arc::new(AgentState::new(LlmClient::new_null(), Path::new("")).with_task_checklist());
         state.open_mailbox();
         assert!(state
             .try_push_mail(
@@ -1043,6 +1062,15 @@ mod tests {
             .is_ok());
 
         let fork = state.fork_for_subagent("test").unwrap();
+        assert!(fork.task_checklist.is_none());
+        assert!(state
+            .tool_specs()
+            .iter()
+            .any(|spec| spec.name() == UPDATE_TASKS));
+        assert!(!fork
+            .tool_specs()
+            .iter()
+            .any(|spec| spec.name() == UPDATE_TASKS));
 
         assert_ne!(fork.agent_id(), state.agent_id());
         assert!(fork.take_mail().is_empty());

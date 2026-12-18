@@ -24,26 +24,38 @@ from headless_tool_status import Fixture
 BEGIN, END = b"\x1b[?2026h", b"\x1b[?2026l"
 UP, DOWN = b"\x1b[<64;8;5M", b"\x1b[<65;8;5M"
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+# This renderer emits one reset-and-set SGR per styled run.
+FOREGROUND = re.compile(rb"(?:^|;)(38;2;[0-9]+;[0-9]+;[0-9]+|38;5;[0-9]+|3[0-7]|9[0-7])(?:;|$)")
 
 
-def corpus():
+def corpus(start, end):
     return "\n\n".join(
         f"### Section {i:04d}\n\nRead **文件 {i}** · `src/example.rs`\n\n"
-        f"```diff\n-old value {i}\n+新しい値 {i}\n```" for i in range(480)
-    ) + "\n\nEND-OF-SCROLL-FIXTURE"
+        f"```diff\n-old value {i}\n+新しい値 {i}\n```" for i in range(start, end)
+    )
 
 
 class ScrollFixture(Fixture):
     def do_POST(self):
         assert self.path == "/responses"
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if any(item.get("type") == "function_call_output" for item in body["input"]):
-            events = [{"type": "response.output_text.delta", "delta": corpus()}]
+        outputs = {i.get("call_id") for i in body["input"] if i.get("type") == "function_call_output"}
+
+        def call(name, args, call_id):
+            return {"type": "response.output_item.done", "output_index": 1, "item": {
+                "type": "function_call", "name": name, "call_id": call_id, "arguments": json.dumps(args)
+            }}
+
+        if "edit" in outputs:
+            events = [{"type": "response.output_text.delta", "delta": corpus(474, 480) + "\n\nEND-OF-SCROLL-FIXTURE"}]
+        elif "read" in outputs:
+            events = [call("edit_file", {"file_path": "note.txt", "old_string": "DIFF_REMOVED",
+                                         "new_string": "DIFF_ADDED"}, "edit")]
         else:
-            events = [{"type": "response.output_item.done", "output_index": 0, "item": {
-                "type": "function_call", "call_id": "read", "name": "read_file",
-                "arguments": json.dumps({"path": "note.txt"}),
-            }}]
+            # The last few sections are separated by real tool cards, so
+            # both traversal distances actually paint the colored edit.
+            events = [{"type": "response.output_text.delta", "delta": corpus(0, 474)},
+                      call("read_file", {"path": "note.txt"}, "read")]
         events.append({"type": "response.completed", "response": {}})
         self.reply("text/event-stream", "".join("data: " + json.dumps(e) + "\n\n"
                                                 for e in events).encode())
@@ -54,6 +66,7 @@ class Frames:
         self.fd = fd
         self.buffer = bytearray()
         self.arrived = 0
+        self.diff_colors = {}
 
     def until(self, predicate, timeout=15):
         seen = []
@@ -76,6 +89,13 @@ class Frames:
             del self.buffer[:end + len(END)]
             if frame:
                 seen.append((self.arrived, len(frame)))
+                for tag in (b"-DIFF_REMOVED", b"+DIFF_ADDED"):
+                    at = frame.find(tag)
+                    if at >= 0:
+                        styles = re.findall(rb"\x1b\[([0-9;]+)m", frame[:at])
+                        color = FOREGROUND.search(styles[-1]) if styles else None
+                        if color:
+                            self.diff_colors[tag] = color.group(1)
                 plain = CSI.sub(b"", frame)
                 hints = re.findall(rb"([0-9]+) below", plain)
                 if hints:
@@ -95,10 +115,11 @@ def cli(binary, root, port):
     (work / ".sakana").mkdir(parents=True)
     home.mkdir()
     (work / ".sakana/config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
-    (work / "note.txt").write_text("tool output: " + "0123456789 中文\n" * 200)
+    (work / "note.txt").write_text("DIFF_REMOVED\ntool output: " + "0123456789 中文\n" * 200)
     (home / "providers.json").write_text(json.dumps({"providers": [{
         "id": "fixture", "base_url": f"http://127.0.0.1:{port}", "reasoning_efforts": ["low"]
     }]}))
+    (home / "config.toml").write_text('[runtime.tool_activation.modules]\n"@std/edit-file" = true\n')
     env = dict(HOME=str(home), SAKANA_HOME=str(home), PATH=os.defpath,
                SAKANA_THEME="dark", SAKANA_PROVIDER="fixture", SAKANA_MODEL="local",
                TERM="xterm-256color", NO_PROXY="127.0.0.1")
@@ -111,6 +132,7 @@ def cli(binary, root, port):
         e.get("item", {}).get("type") == "command_execution"
         and "tool output:" in e["item"].get("aggregated_output", "") for e in events
     ), "fixture did not exercise the read tool"
+    assert "DIFF_ADDED" in (work / "note.txt").read_text(), "edit fixture did not succeed"
     pid, fd = pty.fork()
     if not pid:
         os.chdir(work)
@@ -178,26 +200,45 @@ def exercise(frames, step):
     pos += count * step
     # A burst, abrupt reversal and a typed key follow the same queue. Check
     # exact final distance in *each direction*, not just a zero-net total.
-    burst, all_frames, gaps = [], [], []
-    for count, direction in [(48, 1), (24, -1), (36, 1), (48, -1)]:
-        start = frames.send((UP if direction == 1 else DOWN) * count)
-        pos += count * direction * step
-        seq = frames.until(below(pos))
-        burst.append(ms(seq[-1][0] - start))
-        all_frames.extend(n for _, n in seq)
-        gaps.extend(b[0] - a[0] for a, b in zip(seq, seq[1:]))
-    start = frames.send(UP * 35 + DOWN * 30 + b"q")
-    seen_step = False
+    def bursts(start_row, *, equal_distance=False):
+        elapsed, sizes, gaps, row = [], [], [], start_row
+        for amount, direction in [(48, 1), (24, -1), (36, 1), (48, -1)]:
+            # Same reports compares identical input; matching rows
+            # isolates batching from the change to the per-report distance.
+            reports = amount // step if equal_distance else amount
+            start = frames.send((UP if direction == 1 else DOWN) * reports)
+            row += reports * direction * step
+            seq = frames.until(below(row))
+            elapsed.append(ms(seq[-1][0] - start))
+            sizes.extend(n for _, n in seq)
+            gaps.extend(b[0] - a[0] for a, b in zip(seq, seq[1:]))
+        return row, elapsed, sizes, gaps
+
+    pos, burst, all_frames, gaps = bursts(pos)
+    draft = "Ω".encode()  # unique to the input field, never in the fixture
+    start = frames.send(UP * 35 + DOWN * 30 + draft)
+    last_offset, saw_peak = pos, False
     def reversed_then_key(plain):
-        nonlocal seen_step
-        seen_step |= bool(below(pos + 5 * step)(plain))
-        return bool(re.search(rb"(?<![A-Za-z])q(?![A-Za-z])", plain))
+        nonlocal last_offset, saw_peak
+        for n in re.findall(rb"([0-9]+) below", plain):
+            last_offset = int(n)
+            saw_peak |= last_offset == pos + 35 * step
+        if draft in plain:
+            assert saw_peak and last_offset == pos + 5 * step, (
+                "key overtook the reversal or final scroll position was lost", saw_peak, last_offset
+            )
+            return True
+        return False
+
     seq = frames.until(reversed_then_key)
-    assert seen_step, "key overtook the reversal or final scroll position was lost"
     key_ms = ms(seq[-1][0] - start)
     # Ctrl+End with a nonempty draft returns to the actual latest row.
     frames.send(b"\x1b[1;5F")
     frames.until(lambda plain: b"END-OF-SCROLL-FIXTURE" in plain)
+    frames.send(b"!")
+    frames.until(lambda plain: draft + b"!" in plain)
+    _, _, equal_sizes, _ = bursts(0, equal_distance=True)
+    assert len(set(frames.diff_colors.values())) == 2, f"missing colored edit rows: {frames.diff_colors!r}"
     return dict(isolated_input_to_draw_ms=[ms(x) for x in percentiles(laps)],
                 isolated_bytes_per_frame=percentiles(frame_sizes),
                 sustained_input_to_draw_ms=[ms(x) for x in percentiles(steady_latency)],
@@ -207,13 +248,14 @@ def exercise(frames, step):
                 burst_frames=len(all_frames), burst_bytes=sum(all_frames),
                 burst_bytes_per_frame=percentiles(all_frames),
                 burst_frame_interval_ms=[ms(x) for x in percentiles(gaps)] if gaps else [],
-                reversal_through_key_ms=key_ms)
+                reversal_through_key_ms=key_ms, equal_distance_frames=len(equal_sizes),
+                equal_distance_bytes=sum(equal_sizes))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda x: str(Path(x).resolve()))
-    parser.add_argument("--step", type=int, default=1, help="expected transcript rows per wheel report (older OMS: 3)")
+    parser.add_argument("--step", type=int, choices=(1, 3), default=1, help="expected transcript rows per wheel report (older OMS: 3)")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), ScrollFixture) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()

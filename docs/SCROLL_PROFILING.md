@@ -11,11 +11,16 @@ python3 cli/tests/scroll_profile.py /path/to/new/oms
 ```
 
 Use the same build profile, host and load. The script seeds and then resumes a
-completed conversation: real read-tool output and 480 Markdown sections with
-Chinese, Japanese, inline styles and fenced diffs. At 110×36 cells it checks
-isolated wheel reports, a one-second 120 reports/s stream, 156 reports in four
-alternating bursts, a 35-up/30-down reversal immediately followed by a key, and
-Ctrl+End. Distance, ordering and return-to-latest are correctness checks.
+completed conversation: real read-tool output, a successful edit of a temporary
+file, and 480 Markdown sections with Chinese, Japanese, inline styles and
+fenced diffs. Both the removal and addition in the edit card must reach the
+PTY with distinct foreground colors; a Markdown fence alone does not test this.
+At 110×36 cells it checks isolated reports, a one-second stream at 120 reports/s,
+156 reports in four alternating bursts, and a 35-up/30-down reversal followed
+by typing and Ctrl+End. One set of bursts uses identical input counts; this
+covers different row distances across the two builds (three vs one row/report).
+A separate control starts at the bottom for both, then travels exactly 48 rows
+up, 24 down, 36 up and 48 down. It therefore sends 52 vs 156 reports. Distance, ordering and return-to-latest are correctness checks.
 Timings are *not* pass/fail thresholds on shared CI.
 
 ## What the numbers mean
@@ -40,17 +45,20 @@ the short burst's total is not a per-frame percentile.
 | Measurement | Before | After |
 | --- | ---: | ---: |
 | Rows per isolated wheel report | 3 | 1 |
-| Isolated input-to-draw (ms) | 2.01 / 5.41 | 2.02 / 4.12 |
-| Sustained input-to-draw (ms) | 2.15 / 3.20 | 2.25 / 6.00 |
-| Sustained frame interval (ms) | 8.32 / 8.96 | 8.33 / 9.98 |
-| Sustained bytes/frame | 1,946 / 2,054 | 1,946 / 2,054 |
-| Four bursts, frames / total bytes | 156 / 305,097 | 7 / 13,268 |
-| Four bursts, bytes/frame | 1,946 / 2,054 | 1,929 / 2,054 |
-| Reversal through first typed key (ms) | 132.28 | 11.07 |
+| Isolated input-to-draw (ms) | 2.30 / 4.69 | 7.36 / 17.23 |
+| Sustained input-to-draw (ms) | 2.48 / 3.83 | 3.41 / 11.83 |
+| Sustained frame interval (ms) | 8.33 / 9.90 | 8.35 / 17.88 |
+| Sustained bytes/frame | 1,946 / 2,054 | 1,964 / 2,054 |
+| Four bursts, frames / total bytes | 156 / 305,107 | 7 / 12,210 |
+| Four bursts, bytes/frame | 1,931 / 2,054 | 1,602 / 1,985 |
+| Equal row distance, frames / total bytes | 52 / 102,686 | 7 / 12,910 |
+| Reversal through first typed key (ms) | 146.19 | 13.15 |
 
 The repeatable improvement on this host was queue catch-up, not a reduction
-in steady-state bytes per frame. The 16.7 ms (60 Hz) target is a reference
-for the sustained test, not evidence of a particular display frame rate.
+in steady-state bytes per frame. The 17.88 ms p95 above **missed** the 16.7 ms
+(60 Hz) reference in that run. Reversing run order gave 17.34 ms before and
+9.27 ms after; the equal-distance control still used 52 vs 8 frames and
+102,686 vs 15,281 bytes. Do not infer a guaranteed display frame rate.
 
 ## Native macOS check (not measured above)
 
