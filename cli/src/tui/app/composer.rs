@@ -108,6 +108,13 @@ impl Composer {
         self.selected.clone()
     }
 
+    /// Copy the underlying text of selected paste chips, never image data or
+    /// placeholders. Keep the selection itself in display-buffer bytes.
+    pub(super) fn selected_text(&self) -> Option<String> {
+        let text = self.expand_labels(self.selection()?, false);
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Select whole graphemes. A labelled paste remains one editing unit.
     pub(super) fn mouse_cell(&self, row: Range<usize>, column: usize) -> Option<Range<usize>> {
         let text = self.text.get(row.clone())?;
@@ -318,28 +325,35 @@ impl Composer {
 
     /// Expand text pastes and keep the image references in the prompt.
     pub fn expanded(&self) -> String {
-        self.expand_labels(true)
+        self.expand_labels(0..self.text.len(), true)
     }
 
     /// Prompt history can only restore text. Do not recall stale image labels.
     pub fn text_only(&self) -> String {
-        self.expand_labels(false)
+        self.expand_labels(0..self.text.len(), false)
     }
 
-    fn expand_labels(&self, include_images: bool) -> String {
+    // All callers use whole-label bounds. Only recorded positions expand,
+    // not text whose contents happen to look like a label.
+    fn expand_labels(&self, range: Range<usize>, include_images: bool) -> String {
         let mut out = String::new();
-        let mut at = 0;
-        for (range, &(_, paste)) in self.label_ranges().into_iter().zip(&self.labels) {
-            out.push_str(&self.text[at..range.start]);
+        let mut at = range.start;
+        for &(start, paste) in self
+            .labels
+            .iter()
+            .skip_while(|(start, _)| *start < range.start)
+            .take_while(|(start, _)| *start < range.end)
+        {
+            out.push_str(&self.text[at..start]);
             let (label, content) = &self.pastes[paste];
             out.push_str(match content {
                 Paste::Text(text) => text,
                 Paste::Image(_) if include_images => label,
                 Paste::Image(_) => "",
             });
-            at = range.end;
+            at = start + label.len();
         }
-        out.push_str(&self.text[at..]);
+        out.push_str(&self.text[at..range.end]);
         out
     }
 

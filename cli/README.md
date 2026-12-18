@@ -45,7 +45,8 @@ without a local tool), OMS sends OSC 52, which your terminal must allow.
 
 You can also drag over an unsent prompt to select text. Releasing copies the
 selection when drag-to-copy is enabled; typing replaces it and Backspace
-deletes it even when automatic copying is disabled.
+deletes it even when automatic copying is disabled. A folded text paste
+copies its contents, not its label; attached images aren't copied as text.
 
 Set the behavior in `$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`):
 

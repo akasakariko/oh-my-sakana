@@ -124,10 +124,7 @@ impl App {
                 if matches!(event.kind, MouseEventKind::Up(_)) {
                     self.prompt_mouse.drag = None;
                     if self.selection.copy_enabled() {
-                        return self
-                            .composer
-                            .selection()
-                            .map(|r| self.composer.text[r].to_owned());
+                        return self.composer.selected_text();
                     }
                 }
                 return None;
@@ -262,13 +259,46 @@ mod tests {
         app.composer.insert("end");
         paint(&mut app, 45, 20);
         app.mouse_selection(at(Down(Left), 3, 17)); // b
-        app.mouse_selection(at(Up(Left), 7, 17)); // inside the image label
+        assert_eq!(
+            app.mouse_selection(at(Up(Left), 7, 17)).as_deref(), // inside the image label
+            Some("b") // the image and its label are omitted from text clipboard
+        );
         app.composer.paste_image(vec![2]);
         assert_eq!(app.composer.text, "a[Image #2]end");
         assert_eq!(app.composer.images().collect::<Vec<_>>(), [&[2]]);
         assert!(app.composer.undo());
         assert_eq!(app.composer.text, "ab[Image #1]end");
         assert_eq!(app.composer.images().collect::<Vec<_>>(), [&[1]]);
+        paint(&mut app, 45, 20);
+        app.mouse_selection(at(Down(Left), 5, 17));
+        assert!(app.mouse_selection(at(Up(Left), 7, 17)).is_none());
+        app.composer.apply(Edit::Backspace);
+        assert_eq!(app.composer.text, "abend");
+        assert!(app.composer.images().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn selecting_a_folded_text_paste_copies_only_the_tracked_paste() {
+        let mut app = mk();
+        app.selection = Selection::new(CopyOnSelect::Always);
+        let literal = "[Pasted text #1 +12 lines]";
+        let original = "日本👩‍💻\n".repeat(12);
+        app.composer.set(format!("{literal} "));
+        app.composer.paste(&original);
+        app.composer.paste(&"not selected".repeat(100));
+        paint(&mut app, 110, 20);
+        let chip = 2 + (literal.len() as u16 + 1);
+        app.mouse_selection(at(Down(Left), chip + 1, 17));
+        // A partial gesture on a chip selects the whole editing unit.
+        assert_eq!(
+            app.mouse_selection(at(Up(Left), chip + 4, 17)).as_deref(),
+            Some(original.as_str())
+        );
+        app.mouse_selection(at(Down(Left), chip + 4, 17));
+        assert_eq!(
+            app.mouse_selection(at(Up(Left), 2, 17)).as_deref(),
+            Some(format!("{literal} {original}").as_str())
+        );
     }
 
     #[tokio::test]
