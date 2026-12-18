@@ -27,6 +27,8 @@ def run(binary, scenario, baseline, cache):
     requests = []
     context = "context" in scenario
     repeated = "repeated" in scenario
+    compact = scenario.startswith("compaction")
+    changed = scenario == "compaction changed instructions"
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -47,7 +49,18 @@ def run(binary, scenario, baseline, cache):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
             n = len(requests)
-            if n == 1:
+            if compact and n == 1:
+                if changed:
+                    (work / "AGENTS.md").write_text("instructions-after")
+                frames = [call("accepted", '{"path":"fixture.txt"}'),
+                          {"type":"response.completed","response":{"usage":{
+                              "input_tokens":1000000,"output_tokens":1,"total_tokens":1000001}}}]
+            elif compact and n == 2:
+                frames = [{"type":"response.output_text.delta","delta":"Summary: fixture-end"},
+                          {"type":"response.completed","response":{"usage":{
+                              "input_tokens":100,"output_tokens":1,"total_tokens":101,
+                              "input_tokens_details":{"cached_tokens":0 if changed else 17}}}}]
+            elif n == 1:
                 frames = [call("accepted", '{"path":"fixture.txt"}'), DONE]
             elif n == 2 or repeated:
                 if context:
@@ -69,10 +82,14 @@ def run(binary, scenario, baseline, cache):
         home.mkdir()
         work.mkdir()
         (work / "fixture.txt").write_text(TEXT)
+        if compact:
+            (work / "AGENTS.md").write_text("instructions-before")
         env = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "SYSTEMROOT", "WINDIR", "LD_LIBRARY_PATH")}
         env.update(HOME=str(home), USERPROFILE=str(home), SAKANA_HOME=str(home),
                    SAKANA_BASE_URL=f"http://127.0.0.1:{server.server_port}",
                    RAYON_NUM_THREADS="2", XDG_CACHE_HOME=cache, SAKANA_MODEL="local-test", NO_PROXY="127.0.0.1", NO_COLOR="1")
+        if compact:
+            env["SAKANA_AUTO_COMPACT_TOKEN_LIMIT"] = "100000"
         try:
             p = subprocess.run([binary, "--no-web-search", "exec", "--json", "Read fixture.txt"],
                                cwd=work, env=env, capture_output=True, text=True, timeout=300)
@@ -88,6 +105,24 @@ def run(binary, scenario, baseline, cache):
         assert "discard-me" not in json.dumps(transcript)
         assert "discard this text" not in p.stdout
         assert results[0] == [] and results[1] == [TEXT], [list(map(len, r)) for r in results]
+        if compact:
+            assert p.returncode == 0 and types[-1] == "turn.completed", (types, p.stderr)
+            assert len(requests) == 3 and results == [[], [TEXT], []]
+            first, summary, next_turn = requests
+            assert "instructions-before" in json.dumps(first["input"])
+            assert "CONTEXT CHECKPOINT COMPACTION" in summary["input"][-1]["content"]
+            assert "Summary: fixture-end" in json.dumps(next_turn["input"])
+            assert next_turn.get("tool_choice") is None
+            if changed:
+                assert "tools" not in summary and "tool_choice" not in summary
+                assert "instructions-before" not in json.dumps(summary["input"])
+            else:
+                assert summary["tools"] == first["tools"] and summary["tool_choice"] == "none"
+                assert summary["input"][:len(first["input"])] == first["input"]
+            assert events[-1]["usage"]["cached_input_tokens"] == (0 if changed else 17)
+            print(f"{scenario}: one tool result, three POSTs, synthetic cached tokens "
+                  f"{events[-1]['usage']['cached_input_tokens']}", flush=True)
+            return
         assert len(requests) == (2 if baseline else 3), (types, len(requests))
         assert p.returncode == int(baseline or repeated), (types, p.stderr)
         assert types.count("turn.retrying") == int(not baseline), types
@@ -111,6 +146,9 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", action="store_true")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as cache:
-        for case in ["output", "context", "output repeated", "context repeated"]:
+        cases = ["output", "context", "output repeated", "context repeated"]
+        if not options.baseline:
+            cases += ["compaction", "compaction changed instructions"]
+        for case in cases:
             run(str(options.binary.resolve()), case, options.baseline,
                 os.environ.get("XDG_CACHE_HOME", cache))

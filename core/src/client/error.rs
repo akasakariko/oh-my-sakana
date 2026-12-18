@@ -96,6 +96,7 @@ impl MaybeRetryable for LlmError {
                     "insufficient_quota"
                         | "invalid_prompt"
                         | "invalid_request_error"
+                        | "unsupported_parameter"
                         | "invalid_api_key"
                         | "max_output_tokens"
                         | "content_filter"
