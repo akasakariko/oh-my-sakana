@@ -104,12 +104,11 @@ SAKANA_PROVIDER=deepseek oms --model deepseek-flash
 
 ```sh
 oms login chatgpt
-export SAKANA_PROVIDER=chatgpt
 oms doctor
 oms
 ```
 
-ChatGPT 模式会忽略网关地址和 API Key。如果之前设置了网关专用的 `SAKANA_MODEL`，请先取消该变量以使用账号可用的首个模型。运行 `unset SAKANA_PROVIDER` 即可切回原来的配置。
+ChatGPT 模式会忽略网关地址和 API Key。如果之前设置了网关专用的 `SAKANA_MODEL`，请先取消该变量以使用账号可用的首个模型。登录后，新终端也默认使用 ChatGPT。用 `/model 服务商/模型` 保存其他默认服务商，或用 `SAKANA_PROVIDER` 临时指定本次运行的服务商。
 
 ### Responses API 网关
 
@@ -121,7 +120,7 @@ export SAKANA_MODEL=your-model-id
 oms doctor
 ```
 
-`oms doctor` 只检查本地配置，不会向模型发送请求。如果使用自定义的 `$SAKANA_HOME/providers.json`（默认路径为 `~/.sakana/providers.json`），首项是默认服务商。[配置多个服务商](cli/README.md#multiple-providers)后，可以用 `/model 服务商/模型` 在同一会话切换。内置 [DeepSeek、OpenCode Go、Command Code GOAT](docs/PROVIDER_PRESETS.md) 的 Responses 接入。无界面模式用 `--model 服务商/模型`。
+`oms doctor` 只检查本地配置，不会向模型发送请求。如果使用自定义的 `$SAKANA_HOME/providers.json`（默认路径为 `~/.sakana/providers.json`），在你主动选择其他服务商之前，首项是默认服务商。[配置多个服务商](cli/README.md#multiple-providers)后，可以用 `/model 服务商/模型` 在同一会话切换。内置 [DeepSeek、OpenCode Go、Command Code GOAT](docs/PROVIDER_PRESETS.md) 的 Responses 接入。无界面模式用 `--model 服务商/模型`。
 
 使用 API Key 时，CLI 从环境变量读取密钥。使用默认的 Sakana API 时，必须设置 `SAKANA_API_KEY`。`oms exec` 和 `oms resume` 也使用相同的配置。详见[服务商配置](cli/README.md#auth--environment)。
 

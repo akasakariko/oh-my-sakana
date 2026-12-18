@@ -457,6 +457,17 @@ pub fn bundled() -> &'static Provider {
     &BUNDLED
 }
 
+static STARTUP_PREFERENCE: OnceLock<String> = OnceLock::new();
+
+/// Set a frontend's saved provider namespace once, before resolving providers.
+pub fn set_startup_preference(namespace: String) {
+    let _ = STARTUP_PREFERENCE.set(namespace);
+}
+
+/// Subscription namespace independent of the environment-selected account.
+/// The slash distinguishes it from every user-configured provider ID.
+pub const CHATGPT_PREFERENCE: &str = "builtin/chatgpt";
+
 static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
     let implicit = || {
         let selected = std::env::var("SAKANA_PROVIDER").ok();
@@ -477,27 +488,32 @@ static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
         },
         None => implicit(),
     };
-    if std::env::var("SAKANA_PROVIDER").as_deref() == Ok("chatgpt")
+    let preferred = STARTUP_PREFERENCE.get().map(String::as_str);
+    let force_chatgpt = std::env::var("SAKANA_PROVIDER").as_deref() == Ok("chatgpt");
+    if (force_chatgpt
+        || preferred == Some(CHATGPT_PREFERENCE)
+        || api_login::enabled_at_login("chatgpt"))
         && !providers.iter().any(Provider::is_chatgpt)
     {
-        anyhow::ensure!(
-            !providers
-                .iter()
-                .any(|p| p.id == "chatgpt" || p.cache_key() == Provider::chatgpt().cache_key()),
-            "reserved ChatGPT provider ID"
-        );
-        providers.push(Provider::chatgpt());
+        let builtin = Provider::chatgpt();
+        if providers.iter().any(|p| api_login::conflicts(p, &builtin)) {
+            anyhow::ensure!(!force_chatgpt, "reserved ChatGPT provider ID");
+        } else {
+            providers.push(builtin);
+        }
     }
-    // Restore only pinned integrations previously enabled through interactive login.
+    // A saved pick can come from /model on a one-run provider override,
+    // independently of /login registration.
     for preset in Preset::ALL {
-        if !api_login::enabled_at_login(preset) {
+        let selected = preferred == Some(preset.cache_key());
+        if !selected && !api_login::enabled_at_login(preset.id()) {
             continue;
         }
         let p = preset.provider();
         if !providers
             .iter()
             .any(|other| api_login::conflicts(other, &p))
-            && p.api_key().is_some()
+            && (selected || p.api_key().is_some())
         {
             providers.push(p);
         }
@@ -560,14 +576,42 @@ pub fn configured() -> &'static [Provider] {
         .map_or_else(|| REGISTRY.as_deref().unwrap_or_default(), Vec::as_slice)
 }
 
+/// Keep the explicitly enabled subscription available for history resume
+/// even after a subsequent selection makes a different provider the default.
+pub fn remember_chatgpt_registration() -> anyhow::Result<()> {
+    api_login::remember_activation("chatgpt")
+}
+
 /// Default for an unqualified model, not mutable process-wide session state.
 pub fn active() -> &'static Provider {
     let selected = std::env::var("SAKANA_PROVIDER").ok();
     configured()
         .iter()
         .find(|p| Some(&p.id) == selected.as_ref())
+        .or_else(preferred_provider)
         .or_else(|| configured().first())
         .unwrap_or_else(|| bundled())
+}
+
+fn preferred_provider() -> Option<&'static Provider> {
+    let preferred = STARTUP_PREFERENCE.get()?.as_str();
+    configured().iter().find(|p| {
+        if p.is_chatgpt() {
+            preferred == CHATGPT_PREFERENCE
+        } else {
+            p.cache_key() == preferred
+        }
+    })
+}
+
+/// Do not silently send a new conversation to the first endpoint after the
+/// saved provider was removed or replaced by a different kind of provider.
+pub fn check_startup_preference() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::env::var_os("SAKANA_PROVIDER").is_some() || STARTUP_PREFERENCE.get().is_none() || preferred_provider().is_some(),
+        "the saved provider is no longer configured; set SAKANA_PROVIDER or choose --model provider/model"
+    );
+    Ok(())
 }
 
 /// Split the provider prefix only once; the rest is the exact wire slug.

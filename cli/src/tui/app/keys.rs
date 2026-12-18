@@ -1422,8 +1422,10 @@ mod tests {
         let (mut app, ws) = mk_ws();
         std::env::set_var("SAKANA_HOME", ws.path());
         crate::prefs::save("fugu", None).unwrap();
-        std::fs::create_dir(ws.path().join("state.json.tmp")).unwrap();
+        // A regular file cannot be the config directory.
+        std::env::set_var("SAKANA_HOME", ws.path().join("state.json"));
         app.apply_model_pick("fugu-ultra".into(), Some("high".into()));
+        std::env::set_var("SAKANA_HOME", ws.path());
         assert_eq!(crate::prefs::load().model.as_deref(), Some("fugu"));
 
         let was_named = app.model_named;

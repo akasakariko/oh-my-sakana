@@ -161,10 +161,13 @@ def exercise(binary, root, fixture, gateway=None):
         await_screen(master, screen, predicate, label)
 
     try:
+        state = root / "cfg" / "state.json"
         if gateway:
             wait(lambda: b"Ask OMS" in screen, "fresh configured API-provider prompt")
             wait(lambda: any(event[0] == "/models" and event[1] for event in gateway.events),
                  "authenticated API-provider catalog")
+            enter(master, "/model local/vendor/shared")
+            wait(state.is_file, "saved gateway default")
             enter(master, "/login")
         else:
             wait(lambda: b"Use /login" in screen, "signed-out prompt")
@@ -176,13 +179,29 @@ def exercise(binary, root, fixture, gateway=None):
             os.write(master, b"\r")
             wait(lambda: visible(screen, "Subscription provider"), "subscription provider picker")
             os.write(master, b"\r")
+        before = state.read_bytes() if state.exists() else None
         subscription()
         wait(lambda: capture.is_file() and capture.stat().st_size > 0, "browser attempt")
         first_url = capture.read_text()
         os.write(master, b"\x1b")
         wait(lambda: b"Sign-in cancelled" in screen, "cancellation")
         assert not fixture.posts
+        assert (state.read_bytes() if state.exists() else None) == before
         if gateway:
+            # A declined browser grant must not displace the working gateway.
+            os.write(master, b"\x0c")
+            screen.clear()
+            subscription()
+            wait(lambda: capture.read_text().endswith("\n") and capture.read_text() != first_url,
+                 "fresh authorization attempt")
+            first_url = capture.read_text()
+            grant = urllib.parse.parse_qs(urllib.parse.urlsplit(first_url).query)
+            denied = grant["redirect_uri"][0] + "?" + urllib.parse.urlencode(
+                {"state": grant["state"][0], "error": "access_denied"})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(denied, timeout=5) as r:
+                assert r.status == 200
+            wait(lambda: visible(screen, "authorization denied or cancelled"), "failed sign-in")
+            assert state.read_bytes() == before
             os.write(master, b"\x1b[200~" + DRAFT.encode() + b"\x1b[201~")
             wait(lambda: DRAFT.encode() in screen, "unsent API-session draft")
         os.write(master, b"\x0c")
@@ -199,6 +218,36 @@ def exercise(binary, root, fixture, gateway=None):
             assert r.status == 200
         wait(lambda: b"Signed in to ChatGPT" in screen, "browser approval")
         assert not fixture.posts, "login submitted the pending draft"
+        # Leave the signed-in process alive; a fresh process must not depend
+        # on its in-memory registry or be mistaken for a history resume.
+        selected = state.read_bytes()
+        if gateway:
+            # Each override applies only to that new process. No inference,
+            # account switch, or preference write is needed to inspect routing.
+            for args, override in [
+                    ([], {"SAKANA_PROVIDER": "local"}),
+                    ([], {"SAKANA_MODEL": "local/vendor/shared"}),
+                    (["--model", "local/vendor/shared"], {"SAKANA_MODEL": "chatgpt/fixture-model"})]:
+                result = subprocess.run([binary, *args, "doctor"], cwd=work,
+                                        env=dict(env, **override), capture_output=True, check=True)
+                assert gateway.config()["base_url"].encode() in result.stdout
+                assert state.read_bytes() == selected
+        first_signed_url = capture.read_text().strip()
+        pid2, fd2 = launch([], env)
+        screen2 = bytearray()
+        try:
+            await_screen(fd2, screen2, lambda: visible(screen2, "fixture-model")
+                         or visible(screen2, "Use /login")
+                         or (gateway and visible(screen2, "vendor/shared")), "new terminal provider")
+            assert visible(screen2, "fixture-model"), "new bare OMS did not restore ChatGPT"
+            enter(fd2, "second terminal only")
+            await_screen(fd2, screen2, lambda: b"mock-answer" in screen2, "independent ChatGPT reply")
+            second = fixture.posts.pop()
+            fixture.session_ids.pop()
+            assert second["model"] == "fixture-model" and DRAFT not in json.dumps(second["input"])
+            assert capture.read_text().strip() == first_signed_url, "restart reopened the browser"
+        finally:
+            stop(pid2, fd2)
         os.write(master, b"\r")
         wait(lambda: b"mock-answer" in screen, "manually submitted draft")
         assert len(fixture.posts) == 1

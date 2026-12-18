@@ -105,12 +105,11 @@ SAKANA_PROVIDER=deepseek oms --model deepseek-flash
 
 ```sh
 oms login chatgpt
-export SAKANA_PROVIDER=chatgpt
 oms doctor
 oms
 ```
 
-ChatGPT モードではゲートウェイの URL と API キーは使いません。ゲートウェイ用の `SAKANA_MODEL` を解除すると、アカウントで利用可能な最初のモデルが選択されます。`unset SAKANA_PROVIDER` で元の設定に戻せます。
+ChatGPT モードではゲートウェイの URL と API キーは使いません。ゲートウェイ用の `SAKANA_MODEL` を解除すると、アカウントで利用可能な最初のモデルが選択されます。サインイン後は新しい端末でも ChatGPT が既定です。`/model プロバイダー/モデル` で既定を変更できます。`SAKANA_PROVIDER` での指定は、その実行だけに適用されます。
 
 ### Responses API ゲートウェイ
 
@@ -122,7 +121,7 @@ export SAKANA_MODEL=your-model-id
 oms doctor
 ```
 
-`oms doctor` はローカルの設定を確認するだけで、モデルにリクエストを送りません。`$SAKANA_HOME/providers.json`（既定では `~/.sakana/providers.json`）を使う場合、先頭のプロバイダーが既定値です。[複数のプロバイダーを設定](cli/README.md#multiple-providers)すると、同じセッションで `/model provider/model`、ヘッドレスでは `--model provider/model` で切り替えられます。[DeepSeek・OpenCode Go・Command Code GOAT](docs/PROVIDER_PRESETS.md) 用の Responses プリセットも利用できます。
+`oms doctor` はローカルの設定を確認するだけで、モデルにリクエストを送りません。`$SAKANA_HOME/providers.json`（既定では `~/.sakana/providers.json`）を使う場合、別のプロバイダーを選択するまでは先頭が既定値です。[複数のプロバイダーを設定](cli/README.md#multiple-providers)すると、同じセッションで `/model provider/model`、ヘッドレスでは `--model provider/model` で切り替えられます。[DeepSeek・OpenCode Go・Command Code GOAT](docs/PROVIDER_PRESETS.md) 用の Responses プリセットも利用できます。
 
 API キーを使う場合、CLI は環境変数からキーを取得します。既定の Sakana API を使う場合は `SAKANA_API_KEY` を設定してください。`oms exec` と `oms resume` にも同じ設定が適用されます。詳しくは[プロバイダーの設定](cli/README.md#auth--environment)をご覧ください。
 
