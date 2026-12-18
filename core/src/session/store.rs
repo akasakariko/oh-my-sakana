@@ -22,7 +22,11 @@ use crate::constants::session_store::{BUSY_TIMEOUT, NAME_SIDECAR};
 use crate::transcript::{self, Record};
 
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2)])
+    Migrations::new(vec![
+        M::up(SCHEMA_V1),
+        M::up(SCHEMA_V2),
+        M::up("ALTER TABLE sessions ADD COLUMN provider TEXT"),
+    ])
 }
 
 const SCHEMA_V1: &str = r#"
@@ -48,7 +52,7 @@ UPDATE sessions SET name_is_manual = 1 WHERE name IS NOT NULL;
 "#;
 
 const SELECT_SESSION: &str = "SELECT id, project, ui_kind, title, name, model, reasoning_effort, \
-                              turns, created_at, updated_at, name_is_manual FROM sessions";
+                              turns, created_at, updated_at, name_is_manual, provider FROM sessions";
 
 /// One session, as the index knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +70,8 @@ pub struct SessionRow {
     pub name: Option<String>,
     /// Whether the set name is user-chosen, rather than automatically generated.
     pub name_is_manual: bool,
+    /// Provider/account namespace, absent from legacy session rows.
+    pub provider: Option<String>,
     pub model: String,
     pub reasoning_effort: String,
     /// User messages so far.
@@ -148,19 +154,32 @@ impl SessionStore {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<()> {
+        self.opened_with_provider(id, project, ui_kind, None, model, effort)
+    }
+
+    pub(crate) fn opened_with_provider(
+        &self,
+        id: &str,
+        project: &Path,
+        ui_kind: &UiKind,
+        provider: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
         let created = transcript::id_millis(id).unwrap_or_else(transcript::now_millis);
         let ui_kind = (!matches!(ui_kind, UiKind::Unknown)).then(|| ui_kind.to_string());
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO sessions
-                   (id, project, ui_kind, model, reasoning_effort, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, COALESCE(?4, ''), COALESCE(?5, ''), ?6, ?6)
+                   (id, project, ui_kind, model, reasoning_effort, created_at, updated_at, provider)
+                 VALUES (?1, ?2, ?3, COALESCE(?4, ''), COALESCE(?5, ''), ?6, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
                    project = excluded.project,
                    ui_kind = COALESCE(?3, ui_kind),
+                   provider = CASE WHEN ?4 IS NOT NULL THEN ?7 ELSE provider END,
                    model = COALESCE(?4, model),
-                   reasoning_effort = COALESCE(?5, reasoning_effort)",
-                params![id, project_key(project), ui_kind, model, effort, created],
+                   reasoning_effort = CASE WHEN ?7 IS NOT NULL THEN COALESCE(?5, '') ELSE COALESCE(?5, reasoning_effort) END",
+                params![id, project_key(project), ui_kind, model, effort, created, provider],
             )?;
             Ok(())
         })
@@ -329,6 +348,7 @@ fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         title: r.get(3)?,
         name: r.get(4)?,
         name_is_manual: r.get(10)?,
+        provider: r.get(11)?,
         model: r.get(5)?,
         reasoning_effort: r.get(6)?,
         turns: r.get(7)?,

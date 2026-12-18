@@ -25,8 +25,12 @@ use crate::cli::PermissionMode;
 
 /// The default API needs a key. Custom endpoints may handle authentication
 /// themselves. Never forward a stored account credential to a gateway.
-pub fn model_api_key(base_url: &str) -> Result<String> {
-    let key = providers::active().api_key_from_env().unwrap_or_default();
+pub fn model_api_key(provider: &providers::Provider) -> Result<String> {
+    let base_url = provider.resolved_base_url();
+    let key = provider.api_key_from_env().unwrap_or_default();
+    if let Some(name) = provider.required_api_key_env() {
+        anyhow::ensure!(!key.is_empty(), "set {name} to use {}", provider.id);
+    }
     anyhow::ensure!(
         !key.is_empty()
             || base_url.trim_end_matches('/')
@@ -43,6 +47,11 @@ pub struct ClientSettings {
     /// Whether the flag or the environment named the model; one that neither
     /// named follows the model list.
     pub model_named: bool,
+    /// Only an explicit launch flag may override an indexed session destination.
+    pub resume_override: bool,
+    /// An explicit launch flag beats the effort recorded by a resumed session.
+    /// Environment and saved defaults for new chats do not.
+    pub resume_effort_override: Option<String>,
     /// `None` only when the model offers none.
     pub effort: Option<String>,
     pub web_search: bool,
@@ -53,16 +62,85 @@ pub struct ClientSettings {
 }
 
 impl ClientSettings {
+    /// Unknown old destinations may be read, but never implicitly receive a
+    /// transcript via a guessed provider on the next prompt.
+    pub fn needs_destination(store: &SessionStore, id: &str) -> Result<bool> {
+        Ok(store.get(id)?.is_none_or(|row| row.provider.is_none()))
+    }
+
+    pub fn for_session(
+        &self,
+        store: &SessionStore,
+        id: &str,
+        override_saved: bool,
+    ) -> Result<Self> {
+        let mut restored = self.clone();
+        if override_saved {
+            return Ok(restored);
+        }
+        if let Some(row) = store.get(id)? {
+            let provider = if let Some(key) = &row.provider {
+                providers::configured().iter().find(|p| p.session_key() == *key)
+                    .with_context(|| format!("session {id} uses an unavailable provider or different credentials; restore the original endpoint and key, or explicitly run oms --model provider/model resume {id} to rebind it"))?
+            } else {
+                // No endpoint was recorded by older versions. Don't invent one;
+                // retain the legacy default and the session's literal wire slug.
+                providers::active()
+            };
+            if !row.model.is_empty() {
+                restored.model = provider.reference(&row.model);
+                restored.model_named = true;
+                restored.pending_login = None;
+                restored.startup_warning = None;
+                restored.effort = restored.resume_effort_override.take().or_else(|| {
+                    (!row.reasoning_effort.trim().is_empty()).then_some(row.reasoning_effort)
+                });
+                // ChatGPT effort levels are only authoritative after the
+                // account's live catalog has loaded, not from cached model IDs.
+                if !provider.is_chatgpt() {
+                    restored.validate_effort();
+                }
+            }
+        }
+        Ok(restored)
+    }
+
+    /// Apply the selected model's supported efforts, once its catalog is ready.
+    pub fn validate_effort(&mut self) {
+        use sakanacode_core::model_catalog;
+
+        let default = model_catalog::default_reasoning_effort(&self.model);
+        if let Some(requested) = self.effort.take() {
+            if model_catalog::reasoning_efforts(&self.model).contains(&requested) {
+                self.effort = Some(requested);
+                return;
+            }
+            let message = format!(
+                "{} doesn't take reasoning effort {requested}; using its default",
+                self.model
+            );
+            if let Some(warning) = self.startup_warning.as_mut() {
+                warning.push_str(&format!(". {message}"));
+            } else {
+                self.startup_warning = Some(message);
+            }
+        }
+        self.effort = default;
+    }
+
     pub fn client(&self) -> Result<LlmClient> {
-        let provider = providers::active();
-        let client = if provider.is_chatgpt() {
-            LlmClient::Http(sakanacode_core::client::HttpClient::chatgpt(&self.model))
+        let (provider, slug) = providers::selection(&self.model)?;
+        let http = if provider.is_chatgpt() {
+            sakanacode_core::chatgpt::check()?;
+            sakanacode_core::client::HttpClient::chatgpt(slug)
         } else {
-            let base_url = provider.resolved_base_url();
-            let key = model_api_key(&base_url)?;
-            LlmClient::new_http(base_url, key, &self.model)
+            sakanacode_core::client::HttpClient::new(
+                provider.resolved_base_url(),
+                model_api_key(provider)?,
+                slug,
+            )
         };
-        Ok(client
+        Ok(LlmClient::Http(http.with_provider(provider))
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
             .with_web_search(self.web_search))
     }

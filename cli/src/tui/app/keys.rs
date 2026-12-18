@@ -218,7 +218,9 @@ impl App {
             // composer.
             KeyCode::Char('g') if ctrl => self.request_edit(),
             // Login runs outside the composer; never turn a draft into a command.
-            KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL && self.signed_out() => {
+            KeyCode::Char('l')
+                if key.modifiers == KeyModifiers::CONTROL && self.can_start_login() =>
+            {
                 self.run_slash("login", "");
             }
             // Not Ctrl+Alt: Windows reports AltGr, which types text, that way.
@@ -366,6 +368,10 @@ impl App {
     }
 
     fn submit_draft(&mut self, text: String, is_cmd: bool) {
+        if let Some(message) = &self.provider_blocked {
+            self.note(format!("· {message}"));
+            return;
+        }
         if self.signed_out() {
             self.note(super::LOGIN_HINT.into());
             return;
@@ -1421,10 +1427,16 @@ mod tests {
         app.apply_model_pick("fugu-ultra".into(), Some("high".into()));
         assert_eq!(crate::prefs::load().model.as_deref(), Some("fugu"));
 
-        app.signed_in(vec!["fugu".into(), "fugu-ultra".into()]);
+        let was_named = app.model_named;
+        let (settings, warning) = app.signed_in_settings(
+            sakanacode_core::providers::bundled(),
+            &["fugu".into(), "fugu-ultra".into()],
+        );
+        assert!(warning.is_none());
+        app.restore_settings(settings);
         assert_eq!(app.model, "fugu-ultra");
         assert_eq!(app.effort.as_deref(), Some("high"));
-        assert!(!app.model_named);
+        assert_eq!(app.model_named, was_named);
     }
 
     /// A live list without a named model points the user at `/model`.

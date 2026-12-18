@@ -16,6 +16,12 @@ fn user_record(text: &str) -> Record {
 async fn a_live_writer_allows_replay_but_not_a_second_resume() {
     let dir = tempfile::tempdir().unwrap();
     let state = || AgentState::new(LlmClient::new_null(), dir.path());
+    let mut fresh = Conversation::spawn_unchecked(state());
+    assert!(
+        fresh.is_pristine(),
+        "initial system instructions are not user history"
+    );
+    fresh.shutdown().await;
     let id = "test-session";
     let path = session_file_path(dir.path(), id);
     let writer = Transcript::open(dir.path(), id);
@@ -29,6 +35,10 @@ async fn a_live_writer_allows_replay_but_not_a_second_resume() {
     drop(writer);
 
     let mut resumed = Conversation::resume_unchecked(id, state()).unwrap();
+    assert!(
+        !resumed.is_pristine(),
+        "live history must block a login rebind"
+    );
     // Replay must still see both messages through its own reader, and no
     // fresh-session prompt may have been appended in place of the history.
     let messages = read_messages(&path).unwrap();

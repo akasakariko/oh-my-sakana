@@ -48,6 +48,8 @@ pub use transcript::Block;
 
 pub(super) const LOGIN_HINT: &str =
     "· Use /login or Ctrl+L to sign in with ChatGPT, or restart with SAKANA_BASE_URL or SAKANA_API_KEY set.";
+pub(super) const LOGIN_NEEDS_FRESH: &str =
+    "· Sign in with ChatGPT in a fresh OMS session, then use /model to explicitly change this session's provider.";
 
 /// An in-flight tool call: recorded on `ToolCallBegin`, committed to a `Tool`
 /// block on the matching `ToolCallEnd`.
@@ -112,6 +114,8 @@ pub struct App {
     /// Whether the flag or the environment named the model (see
     /// [`ClientSettings::model_named`]).
     model_named: bool,
+    /// Fresh unconfigured sessions can still choose a provider without sending inference.
+    pub(super) provider_blocked: Option<String>,
     /// Reasoning effort sent with every request; `None` only when the model
     /// offers none. Changed with `/model`.
     effort: Option<String>,
@@ -222,6 +226,7 @@ impl App {
             pending_login,
             model,
             model_named,
+            provider_blocked: None,
             effort,
             web_search,
             session_id,
@@ -262,30 +267,68 @@ impl App {
         }
     }
 
+    pub fn seed_catalog(&mut self) {
+        self.known_models = Some(model_catalog::choices());
+    }
+
+    pub fn catalog_arrived(&mut self, provider_id: &str) {
+        if let Ok((provider, _)) = sakanacode_core::providers::selection(&self.model) {
+            if provider.id == provider_id {
+                let offered = model_catalog::model_ids_for(provider)
+                    .into_iter()
+                    .map(|id| provider.reference(&id))
+                    .collect();
+                let current = self.model.clone();
+                self.set_known_models(offered, Some(&current));
+            }
+        }
+        self.seed_catalog();
+    }
+
     pub fn signed_out(&self) -> bool {
         self.pending_login.is_some()
     }
 
-    pub fn signed_in(&mut self, models: Vec<String>) -> Option<String> {
-        // A /model pick may only exist in this session if saving it failed.
-        // Revalidate it on renewal without treating it as a startup flag.
+    pub(super) fn login_keeps_destination(&self) -> bool {
+        self.provider_blocked.is_none()
+            && sakanacode_core::providers::selection(&self.model)
+                .is_ok_and(|(provider, _)| provider.is_chatgpt())
+    }
+
+    pub(super) fn can_start_login(&self) -> bool {
+        !self.has_turns || self.login_keeps_destination()
+    }
+
+    pub fn signed_in_settings(
+        &self,
+        provider: &sakanacode_core::providers::Provider,
+        ids: &[String],
+    ) -> (ClientSettings, Option<String>) {
+        let models: Vec<_> = ids.iter().map(|id| provider.reference(id)).collect();
         let keep_live = !self.signed_out() && models.contains(&self.model);
-        let overrides = self
+        let flags = self
             .pending_login
-            .take()
-            .unwrap_or_else(|| crate::prefs::ModelPrefs {
-                model: Some(self.model.clone()),
-                reasoning_effort: self.effort.clone(),
-            });
-        let (named, warning);
-        (self.model, self.effort, named, warning) =
-            crate::configured_model(overrides, &models, true);
+            .clone()
+            .or_else(|| {
+                sakanacode_core::providers::selection(&self.model)
+                    .is_ok_and(|(current, _)| current.id == provider.id)
+                    .then(|| crate::prefs::ModelPrefs {
+                        model: Some(self.model.clone()),
+                        reasoning_effort: self.effort.clone(),
+                        ..Default::default()
+                    })
+            })
+            .unwrap_or_default();
+        let (model, effort, named, warning) =
+            crate::configured_chatgpt_model(provider, flags, &models);
+        let mut settings = self.client_settings();
+        settings.model = model;
+        settings.effort = effort;
         if !keep_live {
-            self.model_named = named;
+            settings.model_named = named;
         }
-        self.known_models = Some(models);
-        self.model_due = None;
-        warning
+        settings.pending_login = None;
+        (settings, warning)
     }
 
     /// Hand over the discovered model list; an already-open picker keeps the
@@ -310,7 +353,11 @@ impl App {
 
     /// Move an idle session to the model the discovered list gave it.
     fn follow_model_list(&mut self) {
-        if self.is_busy() || self.planning.is_some() || self.request.is_some() {
+        if self.provider_blocked.is_some()
+            || self.is_busy()
+            || self.planning.is_some()
+            || self.request.is_some()
+        {
             return;
         }
         let Some(model) = self.model_due.take().filter(|m| *m != self.model) else {
@@ -382,6 +429,8 @@ impl App {
         ClientSettings {
             model: self.model.clone(),
             model_named: self.model_named,
+            resume_override: false,
+            resume_effort_override: None,
             effort: self.effort.clone(),
             web_search: self.web_search,
             pending_login: self.pending_login.clone(),
@@ -390,6 +439,15 @@ impl App {
     }
 
     /// Point the app at the submitter of a freshly respawned session.
+    pub fn restore_settings(&mut self, settings: ClientSettings) {
+        self.model = settings.model;
+        self.effort = settings.effort;
+        self.model_named = settings.model_named;
+        self.model_due = None;
+        self.provider_blocked = None;
+        self.pending_login = settings.pending_login;
+    }
+
     pub fn rebind(&mut self, submitter: Submitter) {
         self.learning = Default::default();
         self.planning = None;
@@ -625,6 +683,8 @@ pub(crate) mod test_support {
             ClientSettings {
                 model: "fugu".to_string(),
                 model_named: false,
+                resume_override: false,
+                resume_effort_override: None,
                 effort: None,
                 web_search: true,
                 pending_login: None,

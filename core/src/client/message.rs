@@ -43,6 +43,11 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(skip)]
     pub response_items: Vec<Value>,
+    /// Only the producing provider/account and model may receive opaque items.
+    /// Missing on old transcripts; never include this local tag on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub(crate) response_origin: Option<String>,
     /// The provider's id for the response this assistant message came from.
     /// Feedback rates the last one in a turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +102,7 @@ impl Message {
             tool_call_id: None,
             exit_code: None,
             response_items: Vec::new(),
+            response_origin: None,
             response_id: None,
             author: None,
             is_cmd: input.is_cmd(),
@@ -113,6 +119,7 @@ impl Message {
             tool_call_id: Some(tool_call_id.into()),
             exit_code: None,
             response_items: Vec::new(),
+            response_origin: None,
             response_id: None,
             author: None,
             is_cmd: false,
@@ -129,6 +136,7 @@ impl Message {
             tool_call_id: None,
             exit_code: None,
             response_items: Vec::new(),
+            response_origin: None,
             response_id: None,
             author: None,
             is_cmd: false,
@@ -189,6 +197,12 @@ impl Message {
             }
             return items;
         }
+        self.portable_items()
+    }
+
+    /// Reconstruct visible content and client-executed tool calls/results,
+    /// without response IDs, private reasoning, server tools, or signatures.
+    pub(crate) fn portable_items(&self) -> Vec<Value> {
         // if this message is not an LLM message (or an LLM message rewritten
         // by a middleware), we need to reconstruct JSON ourselves from the
         // original data, as below.
@@ -275,6 +289,11 @@ impl Reply {
             message: Message::assistant(""),
             usage: None,
         }
+    }
+
+    pub(crate) fn with_origin(mut self, origin: Option<String>) -> Self {
+        self.message.response_origin = origin;
+        self
     }
 
     pub const fn message(&self) -> &Message {

@@ -87,7 +87,7 @@ export SAKANA_MODEL=your-model-id
 oms doctor
 ```
 
-`oms doctor` 只检查本地配置，不会向模型发送请求。如果使用自定义的 `$SAKANA_HOME/providers.json`（默认路径为 `~/.sakana/providers.json`），CLI 会选择其中的第一个服务商，并按其 `env_keys` 读取环境变量。
+`oms doctor` 只检查本地配置，不会向模型发送请求。如果使用自定义的 `$SAKANA_HOME/providers.json`（默认路径为 `~/.sakana/providers.json`），首项是默认服务商。[配置多个服务商](cli/README.md#multiple-providers)后，可以用 `/model 服务商/模型` 在同一会话切换。内置 [DeepSeek、OpenCode Go、Command Code GOAT](docs/PROVIDER_PRESETS.md) 的 Responses 接入。无界面模式用 `--model 服务商/模型`。
 
 使用 API Key 时，CLI 从环境变量读取密钥。使用默认的 Sakana API 时，必须设置 `SAKANA_API_KEY`。`oms exec` 和 `oms resume` 也使用相同的配置。详见[服务商配置](cli/README.md#auth--environment)。
 

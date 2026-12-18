@@ -1,0 +1,244 @@
+//! Opt-in, pinned integrations for coding providers that speak Responses.
+//! Keep routing quirks here: no CLI switch should guess a provider from a model name.
+
+use serde_json::Value;
+
+use super::{EnvKeys, Login, ModelListOp, Provider, QuotaMethod};
+use crate::client::LlmError;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Preset {
+    DeepSeek,
+    OpenCodeGo,
+    CommandCodeGoat,
+}
+
+impl Preset {
+    pub(super) const ALL: [Self; 3] = [Self::DeepSeek, Self::OpenCodeGo, Self::CommandCodeGoat];
+
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| preset.id() == name)
+    }
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek",
+            Self::OpenCodeGo => "opencode-go",
+            Self::CommandCodeGoat => "commandcode-goat",
+        }
+    }
+
+    /// Slash cannot occur in a configured provider ID; an old custom endpoint
+    /// cannot populate the pinned service's model cache or saved selection.
+    pub(super) const fn cache_key(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "builtin/deepseek",
+            Self::OpenCodeGo => "builtin/opencode-go",
+            Self::CommandCodeGoat => "builtin/commandcode-goat",
+        }
+    }
+
+    pub(super) fn public_catalog(self) -> bool {
+        self == Self::CommandCodeGoat
+    }
+
+    pub(super) const fn key_env(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DEEPSEEK_API_KEY",
+            Self::OpenCodeGo => "OPENCODE_API_KEY",
+            Self::CommandCodeGoat => "CMD_API_KEY",
+        }
+    }
+
+    const fn base_url(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "https://api.deepseek.com",
+            Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
+            Self::CommandCodeGoat => "https://api.commandcode.ai/provider/v1",
+        }
+    }
+
+    pub(super) const fn default_model(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek-flash",
+            Self::OpenCodeGo => "kimi-k3",
+            Self::CommandCodeGoat => "deepseek/deepseek-v4-flash",
+        }
+    }
+
+    pub(super) fn provider(self) -> Provider {
+        Provider {
+            id: self.id().into(),
+            base_url: self.base_url().into(),
+            preset: Some(self),
+            // Omit effort rather than guessing one for a gateway's mixed catalog.
+            reasoning_efforts: match self {
+                Self::DeepSeek => vec!["high".into(), "low".into(), "max".into(), "none".into()],
+                Self::OpenCodeGo | Self::CommandCodeGoat => Vec::new(),
+            },
+            model_override: Default::default(),
+            env_keys: EnvKeys {
+                api_key: Some(self.key_env().into()),
+                ..Default::default()
+            },
+            model_list: ModelListOp::default(),
+            login: Login::NotSupported,
+            quota: QuotaMethod::Unknown,
+        }
+    }
+
+    pub(super) const fn models_url_override(self) -> Option<&'static str> {
+        match self {
+            Self::OpenCodeGo => Some("https://opencode.ai/inference/go/v1/models"),
+            Self::DeepSeek | Self::CommandCodeGoat => None,
+        }
+    }
+
+    /// Translate live provider catalog records into the common /models shape.
+    pub(super) fn normalize_model(self, item: &mut Value) -> bool {
+        let window = match self {
+            Self::DeepSeek => return true,
+            Self::OpenCodeGo => {
+                if item["type"] != "chat"
+                    || item
+                        .pointer("/capabilities/tools/supported")
+                        .and_then(Value::as_bool)
+                        != Some(true)
+                {
+                    return false;
+                }
+                item.pointer("/limit/context").and_then(Value::as_u64)
+            }
+            Self::CommandCodeGoat => {
+                if !item["supported_endpoints"].as_array().is_some_and(|paths| {
+                    paths.iter().any(|path| path.as_str() == Some("/responses"))
+                }) {
+                    return false;
+                }
+                item["context_length"].as_u64()
+            }
+        };
+        if let Some(window) = window {
+            item["context_window"] = window.into();
+        }
+        true
+    }
+
+    pub(crate) fn supports_web_search(self, model: &str) -> bool {
+        // Go/GOAT proxy many upstreams. A Responses endpoint alone is not evidence
+        // of support for a server-executed tool; local function tools remain available.
+        self == Self::DeepSeek && model == "deepseek-v4-pro"
+    }
+
+    pub(crate) const fn session_header(self) -> Option<&'static str> {
+        match self {
+            Self::OpenCodeGo => Some("x-opencode-session"),
+            Self::DeepSeek | Self::CommandCodeGoat => None,
+        }
+    }
+
+    pub(crate) async fn validate_model(self, model: &str, key: &str) -> Result<(), LlmError> {
+        if self != Self::CommandCodeGoat {
+            return Ok(());
+        }
+        let provider = self.provider();
+        if crate::model_catalog::model_ids_for(&provider)
+            .iter()
+            .any(|id| id == model)
+        {
+            return Ok(());
+        }
+        // Cold cache, or a newly released slug. Never send a prompt to an
+        // endpoint unless the provider advertises that this model can use it.
+        let models = crate::model_catalog::store_fetch(&provider, key).await?;
+        if models.iter().any(|id| id == model) {
+            Ok(())
+        } else {
+            Err(LlmError::Other(format!("Command Code model {model} does not advertise /v1/responses; choose a Responses model from /model")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn opt_in_pins_authenticated_endpoints() {
+        for (preset, url, catalog_url, key) in [
+            (
+                Preset::DeepSeek,
+                "https://api.deepseek.com",
+                "https://api.deepseek.com/models",
+                "DEEPSEEK_API_KEY",
+            ),
+            (
+                Preset::OpenCodeGo,
+                "https://opencode.ai/inference/go/openai/v1",
+                "https://opencode.ai/inference/go/v1/models",
+                "OPENCODE_API_KEY",
+            ),
+            (
+                Preset::CommandCodeGoat,
+                "https://api.commandcode.ai/provider/v1",
+                "https://api.commandcode.ai/provider/v1/models",
+                "CMD_API_KEY",
+            ),
+        ] {
+            let id = preset.id();
+            let config = json!({"providers":[{"builtin":id}]});
+            let p = super::super::parse_first_provider(&config.to_string()).unwrap();
+            assert_eq!(p.preset, Some(preset));
+            assert_eq!(p.resolved_base_url(), url);
+            assert_eq!(p.required_api_key_env(), Some(key));
+            let request = p.new_request("fixture", "models").build().unwrap();
+            assert_eq!(request.url().as_str(), catalog_url);
+            if preset.public_catalog() {
+                assert!(!request.headers().contains_key("Authorization"));
+            } else {
+                assert_eq!(request.headers()["Authorization"], "Bearer fixture");
+            }
+            assert!(p.cache_key().contains('/'));
+            let custom = json!({"providers":[{"id":id,"base_url":"http://local.invalid","reasoning_efforts":[]}]});
+            assert_ne!(
+                p.cache_key(),
+                super::super::parse_first_provider(&custom.to_string())
+                    .unwrap()
+                    .cache_key()
+            );
+            assert!(super::super::api_key_envs().iter().any(|k| k == key));
+            let override_url =
+                json!({"providers":[{"builtin":id,"base_url":"https://other.invalid"}]});
+            assert!(super::super::parse_first_provider(&override_url.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn normalize_only_models_usable_via_responses() {
+        let go = Preset::OpenCodeGo;
+        let mut chat = json!({"id":"kimi-k3","type":"chat","limit":{"context":42000},"capabilities":{"tools":{"supported":true}}});
+        assert!(go.normalize_model(&mut chat));
+        assert_eq!(chat["context_window"], 42000);
+        assert!(!go.normalize_model(&mut json!({"id":"embed","type":"embedding"})));
+        assert!(!go.normalize_model(
+            &mut json!({"type":"chat", "capabilities":{"tools":{"supported":false}}})
+        ));
+        assert!(!go.normalize_model(&mut json!({"type":"chat"})));
+        let goat = Preset::CommandCodeGoat;
+        let mut model = json!({"id":"provider/slug","supported_endpoints":["/chat/completions","/responses"],"context_length":17000});
+        assert!(goat.normalize_model(&mut model));
+        assert_eq!(model["context_window"], 17000);
+        for mut other in [
+            json!({"supported_endpoints":["/messages"]}),
+            json!({"supported_endpoints":[]}),
+            json!({}),
+        ] {
+            assert!(!goat.normalize_model(&mut other));
+        }
+        assert!(Preset::DeepSeek.supports_web_search("deepseek-v4-pro"));
+        assert!(!Preset::DeepSeek.supports_web_search("deepseek-flash"));
+        assert!(!go.supports_web_search("kimi-k3"));
+        assert!(!goat.supports_web_search("deepseek/deepseek-v4-pro"));
+    }
+}

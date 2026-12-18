@@ -292,6 +292,25 @@ impl Conversation {
         }
     }
 
+    /// Whether this live conversation is idle and contains only its initial
+    /// system instructions. Frontends hold off submissions while checking.
+    pub fn is_pristine(&self) -> bool {
+        self.session.upgrade().is_some_and(|session| {
+            if session.is_busy() || !session.queue.lock().unwrap().is_empty() {
+                return false;
+            }
+            let history = session.history.lock().unwrap();
+            let initial = session.agent_state.system_prompts();
+            history.len() == initial.len()
+                && history.iter().zip(initial).all(|(recorded, seed)| {
+                    matches!(
+                        (serde_json::to_vec(recorded), serde_json::to_vec(seed)),
+                        (Ok(recorded), Ok(seed)) if recorded == seed
+                    )
+                })
+        })
+    }
+
     /// A clonable submit handle, for driving the conversation from other tasks.
     pub fn submitter(&self) -> Submitter {
         self.sub.clone()
