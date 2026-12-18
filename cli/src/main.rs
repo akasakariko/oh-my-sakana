@@ -32,6 +32,7 @@ pub(crate) mod build_constants {
     include!(concat!(env!("OUT_DIR"), "/build_constants.rs"));
 }
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -43,6 +44,15 @@ use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{chatgpt, model_catalog, providers};
 
 use cli::{Cli, Command, ModuleCmd};
+
+/// A pipeline consumer may already have all it needs. Other I/O errors
+/// (such as a full output file) should still reach the caller.
+fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
 
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
@@ -244,7 +254,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         warning = None;
     }
     if let Some(warning) = warning.as_ref().filter(|_| !interactive && !args.json) {
-        eprintln!("oms: {warning}");
+        ignore_broken_pipe(writeln!(io::stderr(), "oms: {warning}"))?;
     }
     let awaiting_auth = interactive
         && if selected.is_chatgpt() {

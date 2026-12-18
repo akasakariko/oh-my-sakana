@@ -1,9 +1,10 @@
 //! `oms doctor` — the effective configuration and auth state, as a
 //! preflight check.
 
+use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sakanacode_core::providers;
 
 use crate::cli::PermissionMode;
@@ -41,57 +42,70 @@ pub async fn run(
     };
     let in_git = cwd.ancestors().any(|p| p.join(".git").exists());
 
-    println!("oms doctor");
-    println!("  version    {}", crate::update::VERSION);
-    println!("  install    {}", crate::update::describe());
-    println!("  cwd        {}", cwd.display());
-    println!("  base url   {base}");
+    // Remember the first write failure and stop printing, but always
+    // finish the checks: a closed stdout must not hide an invalid engine.
+    let mut output = Ok(());
+    macro_rules! report {
+        ($($args:tt)*) => {
+            if output.is_ok() {
+                output = writeln!(io::stdout(), $($args)*);
+            }
+        };
+    }
+
+    report!("oms doctor");
+    report!("  version    {}", crate::update::VERSION);
+    report!("  install    {}", crate::update::describe());
+    report!("  cwd        {}", cwd.display());
+    report!("  base url   {base}");
     if chatgpt {
-        println!("  account    {}", sakanacode_core::chatgpt::account()?);
+        let account = sakanacode_core::chatgpt::account()?;
+        report!("  account    {account}");
     }
     if chatgpt
         && !client.model_named
         && sakanacode_core::model_catalog::model_ids_for(provider).is_empty()
     {
-        println!("  model      selected from ChatGPT at startup");
+        report!("  model      selected from ChatGPT at startup");
     } else {
-        println!("  model      {model}");
+        report!("  model      {model}");
     }
-    println!("  effort     {}", effort.as_deref().unwrap_or("none"));
-    println!("  web search {}", if *web_search { "on" } else { "off" });
+    report!("  effort     {}", effort.as_deref().unwrap_or("none"));
+    report!("  web search {}", if *web_search { "on" } else { "off" });
     let label = if chatgpt { "auth   " } else { "api key" };
-    println!("  {label}    {}", auth.as_ref().unwrap_or(&"missing"));
+    report!("  {label}    {}", auth.as_ref().unwrap_or(&"missing"));
     // The same resolution a run performs, so doctor gates on it too.
     let engine_check = spawn::resolve_engine(engine, cwd);
     match &engine_check {
-        Ok(choice) => println!("  engine     {}", choice.label),
-        Err(e) => println!("  engine     BROKEN — {e:#}"),
+        Ok(choice) => report!("  engine     {}", choice.label),
+        Err(e) => report!("  engine     BROKEN — {e:#}"),
     }
-    println!("  git repo   {}", if in_git { "yes" } else { "no" });
+    report!("  git repo   {}", if in_git { "yes" } else { "no" });
 
     // What the sandbox will and won't allow, in plain words — the same
     // policy `policy_for` builds for a session with these flags.
     match mode {
         PermissionMode::ReadOnly => {
-            println!("  sandbox    read-only — no writes at all;");
-            println!("             reads cover the project and home, minus keys and credentials");
+            report!("  sandbox    read-only — no writes at all;");
+            report!("             reads cover the project and home, minus keys and credentials");
         }
         PermissionMode::WorkspaceWrite => {
-            println!("  sandbox    workspace-write — writes stay inside the project;");
-            println!("             reads cover the project and home, minus keys and credentials");
+            report!("  sandbox    workspace-write — writes stay inside the project;");
+            report!("             reads cover the project and home, minus keys and credentials");
         }
         PermissionMode::FullAccess => {
-            println!("  sandbox    full-access — NO confinement; everything is readable");
-            println!("             and writable, including keys and credentials");
+            report!("  sandbox    full-access — NO confinement; everything is readable");
+            report!("             and writable, including keys and credentials");
         }
     }
-    // Confined modes refuse every `bash` call on a host that cannot confine it.
+    // Confined modes refuse the native shell on a host that cannot confine it.
     if mode != PermissionMode::FullAccess {
+        let shell = if cfg!(windows) { "powershell" } else { "bash" };
         let policy = spawn::policy_for(mode, cwd, allow_network);
         match sakanacode_core::sandbox::backend(&policy, cwd).await {
-            Ok(backend) => println!("             enforced by {backend}"),
-            Err(e) => println!(
-                "             UNAVAILABLE — {e:#}; `bash` is refused (--yolo runs it unconfined)"
+            Ok(backend) => report!("             enforced by {backend}"),
+            Err(e) => report!(
+                "             UNAVAILABLE — {e:#}; `{shell}` is refused (--yolo runs it unconfined)"
             ),
         }
     }
@@ -100,12 +114,13 @@ pub async fn run(
         (_, true) => "allowed for commands",
         (_, false) => "denied for commands (--deny-network)",
     };
-    println!("  network    {network}");
+    report!("  network    {network}");
     match crate::logger::path() {
-        Some(path) => println!("  log        {}", path.display()),
-        None => println!("  log        none — no home folder"),
+        Some(path) => report!("  log        {}", path.display()),
+        None => report!("  log        none — no home folder"),
     }
 
+    crate::ignore_broken_pipe(output).context("write doctor report")?;
     auth?;
     engine_check.map(drop)
 }

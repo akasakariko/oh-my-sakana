@@ -60,7 +60,12 @@ fn keep_panics(path: PathBuf) {
         let saved = record_panic(&path, panic);
         default_hook(panic);
         if saved.is_ok() {
-            eprintln!("oms: crash details saved to {}", path.display());
+            // Never panic a second time if the stderr reader is gone.
+            let _ = writeln!(
+                std::io::stderr(),
+                "oms: crash details saved to {}",
+                path.display()
+            );
         }
     }));
 }
