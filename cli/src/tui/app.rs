@@ -293,7 +293,11 @@ impl App {
     }
 
     pub fn seed_catalog(&mut self) {
-        self.known_models = Some(model_catalog::choices());
+        let choices = model_catalog::choices();
+        if let Some(modal::Panel::Model(picker)) = self.modal.as_mut().map(|m| &mut m.panel) {
+            picker.refresh(&self.model, &choices);
+        }
+        self.known_models = Some(choices);
     }
 
     pub fn catalog_arrived(&mut self, provider_id: &str) {
@@ -360,8 +364,8 @@ impl App {
         (settings, warning)
     }
 
-    /// Hand over the discovered model list; an already-open picker keeps the
-    /// list it opened with. A session whose model nobody named moves to what
+    /// Reconcile the live model with its own provider before publishing the
+    /// combined catalog to the picker. An unnamed session moves to what
     /// `saved` (the saved `/model` pick) and the list give, once idle; a named
     /// model the list lacks is only noted.
     pub fn set_known_models(&mut self, models: Vec<String>, saved: Option<&str>) {
@@ -376,6 +380,16 @@ impl App {
                 self.model
             ));
         }
+        if self.model_due.is_none()
+            && models.contains(&self.model)
+            && crate::spawn::pending_effort(&self.model, self.effort.as_deref()).is_none()
+            && self
+                .effort
+                .as_ref()
+                .is_some_and(|e| !model_catalog::reasoning_efforts(&self.model).contains(e))
+        {
+            self.model_due = Some(self.model.clone());
+        }
         self.known_models = Some(models);
         self.follow_model_list();
     }
@@ -389,7 +403,7 @@ impl App {
         {
             return;
         }
-        let Some(model) = self.model_due.take().filter(|m| *m != self.model) else {
+        let Some(model) = self.model_due.take() else {
             return;
         };
         let listed = |known: &Vec<String>| known.contains(&self.model);
@@ -397,6 +411,17 @@ impl App {
             self.note(format!("· {} is no longer available", self.model));
         }
         let offered = model_catalog::reasoning_efforts(&model);
+        if model == self.model {
+            if crate::spawn::pending_effort(&model, self.effort.as_deref()).is_some() {
+                return;
+            }
+            let Some(old) = self.effort.as_ref().filter(|e| !offered.contains(*e)) else {
+                return;
+            };
+            self.note(format!(
+                "· {model} no longer advertises reasoning effort {old}"
+            ));
+        }
         let effort = self.effort.take().filter(|e| offered.contains(e));
         let effort = effort.or_else(|| model_catalog::default_reasoning_effort(&model));
         self.switch_model(model, effort);

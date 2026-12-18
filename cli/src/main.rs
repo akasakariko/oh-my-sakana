@@ -260,26 +260,51 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         .unwrap_or_else(providers::active);
     let interactive =
         args.prompt.is_none() && matches!(args.command, None | Some(Command::Resume { .. }));
+    let env_effort = std::env::var("SAKANA_REASONING_EFFORT").ok();
     let listed = startup_catalog(selected, args).await?;
     let saved_model = saved
         .model
         .filter(|m| !selected.is_chatgpt() || listed.is_empty() || listed.contains(m));
-    let env_effort = std::env::var("SAKANA_REASONING_EFFORT").ok();
-    let efforts = [args.effort.clone(), env_effort, saved.reasoning_effort];
-    let (model, mut effort, model_named, mut warning) = resolve_model(
+    let has_saved = saved_model.is_some();
+    let (mut model, model_named) = select_model(
         [
             explicit.map(|(p, slug)| p.reference(slug)),
             None,
             saved_model,
         ],
-        efforts.clone(),
         &listed,
     );
+    let efforts = [args.effort.clone(), env_effort, saved.reasoning_effort];
+    let requested = efforts
+        .iter()
+        .filter_map(Option::as_deref)
+        .find(|e| !e.trim().is_empty());
+    // The effective model can be the catalog's first row, not the provider's
+    // preset default. Always check the level against the actual destination.
+    // Interactive launch does its synchronous retry after resolving the session.
+    let (target, slug) = providers::selection(&model)?;
+    if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
+        && requested.is_some()
+        && target.needs_effort_catalog(slug, requested)
+        && spawn::model_api_key(target).is_ok()
+    {
+        if let Ok(ids) = model_catalog::refresh_provider(target).await {
+            if !model_named && !has_saved && !ids.is_empty() && !ids.iter().any(|id| id == slug) {
+                let fresh: Vec<_> = ids.iter().map(|id| target.reference(id)).collect();
+                model = unnamed_model(None, &fresh);
+            }
+        }
+    }
+    let (mut effort, mut warning) = resolve_effort(&model, requested);
     if interactive && selected.is_chatgpt() {
         // The account's live catalog is fetched only after choosing the
         // destination in Runtime. Don't drop an effort while it is still cold.
-        effort = efforts.into_iter().flatten().find(|e| !e.trim().is_empty());
+        effort = requested.map(str::to_owned);
         warning = None;
+    }
+    if let Some(level) = requested.filter(|_| spawn::pending_effort(&model, requested).is_some()) {
+        warning = (!interactive).then(|| format!("Could not verify reasoning effort {level} for {model}; using the provider default and retaining the preference"));
+        effort = Some(level.to_owned());
     }
     if let Some(warning) = warning.as_ref().filter(|_| !interactive && !args.json) {
         ignore_broken_pipe(writeln!(io::stderr(), "oms: {warning}"))?;
@@ -498,6 +523,16 @@ fn resolve_model(
     effort: [Option<String>; 3],
     listed: &[String],
 ) -> (String, Option<String>, bool, Option<String>) {
+    let (model, named) = select_model(model, listed);
+    let requested = effort
+        .iter()
+        .filter_map(Option::as_deref)
+        .find(|e| !e.trim().is_empty());
+    let (effort, warning) = resolve_effort(&model, requested);
+    (model, effort, named, warning)
+}
+
+fn select_model(model: [Option<String>; 3], listed: &[String]) -> (String, bool) {
     let [flag, env, saved] = model.map(|m| m.filter(|m| !m.trim().is_empty()));
     let named = flag.or(env);
     let model_named = named.is_some();
@@ -505,25 +540,23 @@ fn resolve_model(
     let model = named
         .or(saved)
         .unwrap_or_else(|| unnamed_model(None, listed));
-    let offered = model_catalog::reasoning_efforts(&model);
-    let default = model_catalog::default_reasoning_effort(&model);
-    let effort = effort.into_iter().flatten().find(|e| !e.trim().is_empty());
-    // An effort the model doesn't accept would fail every request, as a saved
-    // pick can after switching providers; drop it for the model's default.
-    let mut warning = None;
-    let effort = effort.filter(|effort| {
-        let accepted = offered.contains(effort);
-        if !accepted {
-            let fallback = default.as_deref().unwrap_or("none");
-            warning = Some(format!(
-                "{model} doesn't take reasoning effort {effort}, using {fallback}"
-            ));
-        }
-        accepted
-    });
-    // Always explicit: `None` only for a model that offers no efforts.
-    let effort = effort.or(default);
-    (model, effort, model_named, warning)
+    (model, model_named)
+}
+
+fn resolve_effort(model: &str, requested: Option<&str>) -> (Option<String>, Option<String>) {
+    let default = model_catalog::default_reasoning_effort(model);
+    let Some(level) = requested else {
+        return (default, None);
+    };
+    if model_catalog::reasoning_efforts(model)
+        .iter()
+        .any(|choice| choice == level)
+    {
+        return (Some(level.to_owned()), None);
+    }
+    let fallback = default.as_deref().unwrap_or("the provider default");
+    let warning = format!("{model} doesn't take reasoning effort {level}, using {fallback}");
+    (default, Some(warning))
 }
 
 #[cfg(test)]

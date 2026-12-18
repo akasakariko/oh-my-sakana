@@ -118,6 +118,16 @@ impl Preset {
                 {
                     return false;
                 }
+                // The Go catalog is authoritative for its gateway, not the
+                // native vendor's model name or reasoning/toggle support alone.
+                let reasoning = &item["capabilities"]["reasoning"];
+                let efforts = match reasoning["supported"].as_bool() {
+                    Some(false) => Some(Vec::new()),
+                    Some(true) if reasoning["effort"].is_null() => Some(Vec::new()),
+                    Some(true) => reasoning["effort"].as_array().cloned(),
+                    None => None, // Partial record: not proof of an unsupported level.
+                };
+                item["reasoning_efforts"] = efforts.map_or(Value::Null, Value::Array);
                 item.pointer("/limit/context").and_then(Value::as_u64)
             }
             Self::CommandCodeGoat => {
@@ -133,6 +143,30 @@ impl Preset {
             item["context_window"] = window.into();
         }
         true
+    }
+
+    /// An already-running turn can make another POST before the UI may safely
+    /// rebind it. Check the pinned preset's own cache, not the default provider.
+    pub(crate) fn request_effort<'a>(
+        self,
+        model: &str,
+        requested: &'a str,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        use std::borrow::Cow;
+        if self == Self::OpenCodeGo {
+            let provider = self.provider();
+            if provider.needs_effort_catalog(model, Some(requested)) {
+                return None;
+            }
+            let offered = provider.efforts_for(model);
+            if !offered.iter().any(|level| level == requested) {
+                return match offered.as_ref() {
+                    [only] => Some(Cow::Owned(only.clone())),
+                    _ => None,
+                };
+            }
+        }
+        Some(Cow::Borrowed(requested))
     }
 
     pub(crate) fn supports_web_search(self, model: &str) -> bool {
@@ -229,6 +263,49 @@ mod tests {
                 json!({"providers":[{"builtin":id,"base_url":"https://other.invalid"}]});
             assert!(super::super::parse_first_provider(&override_url.to_string()).is_err());
         }
+    }
+
+    #[test]
+    fn go_efforts_follow_the_exact_catalog_record_not_native_deepseek() {
+        let parse = |reasoning: Value| {
+            let mut item = json!({
+                "id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash 1214", "type": "chat",
+                "capabilities": { "tools": {"supported": true}, "reasoning": reasoning }
+            });
+            assert!(Preset::OpenCodeGo.normalize_model(&mut item));
+            crate::model_catalog::CatalogEntry::from_json_value(item).unwrap()
+        };
+        let entry = parse(json!({"supported": true, "effort": ["low", "high", "max"]}));
+        assert_eq!(
+            entry.reasoning_efforts.as_ref().unwrap(),
+            &["low", "high", "max"]
+        );
+        assert_eq!(entry.name.as_deref(), Some("DeepSeek V4.1 Flash 1214"));
+        // A cache restart preserves the capabilities and display name.
+        let cached = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            serde_json::from_value::<crate::model_catalog::CatalogEntry>(cached).unwrap(),
+            entry
+        );
+        let legacy: crate::model_catalog::CatalogEntry =
+            serde_json::from_value(json!({"id": "old"})).unwrap();
+        assert!(legacy.reasoning_efforts.is_none() && legacy.name.is_none());
+        for unsupported in [
+            json!({"supported": true}),
+            json!({"supported": true, "toggle": true}),
+            json!({"supported": false, "effort": ["high"]}),
+        ] {
+            assert!(parse(unsupported).reasoning_efforts == Some(Vec::new()));
+        }
+        for partial in [Value::Null, json!({"supported": true, "effort": "high"})] {
+            assert!(parse(partial).reasoning_efforts.is_none());
+        }
+        assert_eq!(
+            parse(json!({"supported":true,"effort":["max", null, "", "max"]}))
+                .reasoning_efforts
+                .unwrap(),
+            ["max"]
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
@@ -156,6 +156,13 @@ impl Client {
         self
     }
 
+    fn request_effort(&self) -> Option<Cow<'_, str>> {
+        let requested = self.reasoning_effort.as_deref()?;
+        self.preset.map_or(Some(Cow::Borrowed(requested)), |p| {
+            p.request_effort(&self.model, requested)
+        })
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         Some(&self.model)
     }
@@ -265,7 +272,7 @@ impl Client {
             "stream": true,
         });
 
-        if let Some(effort) = &self.reasoning_effort {
+        if let Some(effort) = self.request_effort() {
             body["reasoning"] = serde_json::json!({ "effort": effort });
         }
 
