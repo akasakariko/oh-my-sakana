@@ -3,9 +3,9 @@
 //! variable nor an old Sakana installation selects the source or destination.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
@@ -98,9 +98,44 @@ async fn update_from(
     let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
     // Pin both downloads to the same tag, even if another release is published.
     let url = format!("{download_root}/v{latest}/{name}");
-    eprintln!("Downloading {name}…");
+    let stderr = io::stderr();
+    let columns = if stderr.is_terminal()
+        && std::env::var_os("CI").is_none()
+        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
+    {
+        stderr_columns()
+    } else {
+        0
+    };
+    let mut progress = if columns > "Fetch".len() {
+        let mut progress = DownloadProgress::new(stderr);
+        // The checksum request and archive headers might take a while even
+        // before there is anything to count. Clear the line on either error.
+        progress.waiting(columns);
+        Some(progress)
+    } else {
+        eprintln!("Downloading {name}…");
+        None
+    };
+
     let checksum = fetch(client, &format!("{url}.sha256"), CHECK_TIMEOUT, 1024).await?;
-    let archive = fetch(client, &url, DOWNLOAD_TIMEOUT, MAX_ARCHIVE).await?;
+    let archive = fetch_with_progress(
+        client,
+        &url,
+        DOWNLOAD_TIMEOUT,
+        MAX_ARCHIVE,
+        |received, total, finished| {
+            if let Some(progress) = progress.as_mut() {
+                progress.draw(received, total, finished, stderr_columns(), Instant::now());
+            }
+        },
+    )
+    .await?;
+    let interactive = progress.is_some();
+    drop(progress);
+    if interactive {
+        eprintln!("Verifying and installing OMS {latest}…");
+    }
     install(&exe, &installed_file, &latest, &name, &checksum, &archive)
         .await
         .with_context(|| format!("could not update {}", exe.display()))?;
@@ -117,6 +152,16 @@ async fn fetch(
     timeout: Duration,
     limit: usize,
 ) -> Result<Vec<u8>> {
+    fetch_with_progress(client, url, timeout, limit, |_, _, _| {}).await
+}
+
+async fn fetch_with_progress(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    mut progress: impl FnMut(usize, Option<u64>, bool),
+) -> Result<Vec<u8>> {
     let mut response = client
         .get(url)
         .timeout(timeout)
@@ -129,15 +174,190 @@ async fn fetch(
         "GET {url}: {}",
         response.status()
     );
+    let total = response.content_length().filter(|&n| n != 0);
     let mut bytes = Vec::new();
+    progress(0, total, false);
     while let Some(chunk) = response.chunk().await? {
         ensure!(
             chunk.len() <= limit - bytes.len(),
             "response too large: {url}"
         );
         bytes.extend_from_slice(&chunk);
+        progress(bytes.len(), total, false);
     }
+    progress(bytes.len(), total, true);
     Ok(bytes)
+}
+
+#[cfg(unix)]
+fn stderr_columns() -> usize {
+    // Use the actual output fd: stdout may be redirected, and there may be
+    // no controlling tty. A failed query (or zero columns) disables the bar.
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ writes to a live winsize and does not retain it.
+    if unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) } == 0 {
+        usize::from(size.ws_col)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(unix))]
+fn stderr_columns() -> usize {
+    crossterm::terminal::size().map_or(0, |(columns, _)| usize::from(columns))
+}
+
+struct DownloadProgress<W: Write> {
+    output: W,
+    last_draw: Option<(Instant, usize)>,
+    frame: usize,
+    visible: bool,
+}
+
+impl<W: Write> DownloadProgress<W> {
+    fn new(output: W) -> Self {
+        Self {
+            output,
+            last_draw: None,
+            frame: 0,
+            visible: false,
+        }
+    }
+
+    fn waiting(&mut self, columns: usize) {
+        let line = ["Downloading OMS...", "Downloading...", "Fetch"]
+            .into_iter()
+            .find(|line| line.len() < columns);
+        self.write_line(line);
+    }
+
+    fn draw(
+        &mut self,
+        received: usize,
+        total: Option<u64>,
+        finished: bool,
+        columns: usize,
+        now: Instant,
+    ) {
+        // Render the first response immediately after the waiting label and
+        // re-fit whenever the terminal changes size. Only byte updates at
+        // the same width are rate limited.
+        if received != 0
+            && !finished
+            && self.last_draw.is_some_and(|(last, old_columns)| {
+                old_columns == columns && now.duration_since(last) < Duration::from_millis(100)
+            })
+        {
+            return;
+        }
+        let line = download_line(received as u64, total, finished, self.frame, columns);
+        self.frame = self.frame.wrapping_add(1);
+        self.last_draw = Some((now, columns));
+        self.write_line(line.as_deref());
+    }
+
+    fn write_line(&mut self, line: Option<&str>) {
+        if let Some(line) = line {
+            self.visible = true;
+            // A terminal error should not interrupt installation. Leave the
+            // cursor at the start of the status row, including between frames.
+            let _ = crossterm::execute!(
+                self.output,
+                crossterm::cursor::MoveToColumn(0),
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+                crossterm::style::Print(line),
+                crossterm::cursor::MoveToColumn(0)
+            );
+        } else {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.visible {
+            self.visible = false;
+            let _ = crossterm::execute!(
+                self.output,
+                crossterm::cursor::MoveToColumn(0),
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine)
+            );
+        }
+    }
+}
+
+impl<W: Write> Drop for DownloadProgress<W> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn download_line(
+    received: u64,
+    total: Option<u64>,
+    finished: bool,
+    frame: usize,
+    columns: usize,
+) -> Option<String> {
+    // Leave the last column empty so the row cannot enter a pending wrap.
+    let width = columns.saturating_sub(1);
+    let bytes = format_bytes(received);
+    if let Some(total) = total {
+        // Don't advertise completion until the HTTP body reaches EOF.
+        let percent = (received.saturating_mul(100) / total).min(if finished { 100 } else { 99 });
+        let total = format_bytes(total);
+        let prefix = "Downloading OMS [";
+        let suffix = format!("] {percent:>3}%  {bytes} / {total}");
+        // The block glyphs may be two cells in terminals with wide ambiguous
+        // characters; budget conservatively before falling back to ASCII.
+        let bars = (width.saturating_sub(prefix.len() + suffix.len()) / 2).min(16);
+        if bars >= 4 {
+            let filled = percent as usize * bars / 100;
+            return Some(format!(
+                "{prefix}{}{}{suffix}",
+                "█".repeat(filled),
+                "░".repeat(bars - filled)
+            ));
+        }
+        [
+            format!("Downloading OMS {percent}% {bytes} / {total}"),
+            format!("{percent}% {bytes} / {total}"),
+            format!("{percent}% {bytes}"),
+            format!("{percent}%"),
+        ]
+        .into_iter()
+        .find(|line| line.len() <= width)
+    } else {
+        let frame = ['|', '/', '-', '\\'][frame % 4];
+        [
+            format!("Downloading OMS {frame}  {bytes}"),
+            format!("{frame} {bytes}"),
+            frame.to_string(),
+        ]
+        .into_iter()
+        .find(|line| line.len() <= width)
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        let (divisor, unit) = if bytes < 1024 * 1024 {
+            (1024, "KiB")
+        } else {
+            (1024 * 1024, "MiB")
+        };
+        format!(
+            "{}.{:01} {unit}",
+            bytes / divisor,
+            (bytes % divisor) * 10 / divisor
+        )
+    }
 }
 
 fn latest_version(bytes: &[u8]) -> Result<Version> {
@@ -525,6 +745,151 @@ mod tests {
         let mut tar = tar::Builder::new(gz);
         tar.append_data(&mut header, name, body.as_bytes()).unwrap();
         tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn archive_progress_uses_received_body_bytes_and_only_finishes_at_eof() -> Result<()> {
+        for (headers, body, limit, total, success) in [
+            ("Content-Length: 6", b"abcdef".as_slice(), 12, Some(6), true),
+            (
+                "Transfer-Encoding: chunked",
+                b"3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+                12,
+                None,
+                true,
+            ),
+            ("Content-Length: 6", b"abc", 12, Some(6), false),
+            ("Content-Length: 6", b"abcdef", 5, Some(6), false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/archive", listener.local_addr()?);
+            let client = reqwest::Client::builder().no_proxy().build()?;
+            let mut events = Vec::new();
+            let server = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                }
+                reader
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\n{headers}\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                reader.write_all(body).await.unwrap();
+            };
+            let (_, result) = tokio::join!(
+                server,
+                fetch_with_progress(&client, &url, CHECK_TIMEOUT, limit, |bytes, total, done| {
+                    events.push((bytes, total, done));
+                })
+            );
+            assert_eq!(events.first(), Some(&(0, total, false)));
+            assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+            assert_eq!(result.is_ok(), success);
+            if success {
+                assert_eq!(result?, b"abcdef");
+                assert_eq!(events.pop(), Some((6, total, true)));
+            }
+            assert!(events
+                .iter()
+                .all(|&(bytes, _, done)| !done && bytes <= limit));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refreshes_in_place_without_showing_completion_before_eof() {
+        let mut output = Vec::new();
+        let now = Instant::now();
+        {
+            let mut progress = DownloadProgress::new(&mut output);
+            progress.draw(0, Some(1024), false, 80, now);
+            progress.draw(256, Some(1024), false, 80, now + Duration::from_millis(10));
+            progress.draw(512, Some(1024), false, 80, now + Duration::from_millis(200));
+            progress.draw(
+                1024,
+                Some(1024),
+                false,
+                80,
+                now + Duration::from_millis(400),
+            );
+            progress.draw(1024, Some(1024), true, 80, now + Duration::from_millis(401));
+        }
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("25%"));
+        assert!(!output.contains('\n'));
+        assert!(output.ends_with("\x1b[2K"));
+        let positions = ["  0%", " 50%", " 99%", "100%"].map(|s| output.find(s).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(output.contains("512 B / 1.0 KiB"));
+        let mut unknown = Vec::new();
+        {
+            let mut progress = DownloadProgress::new(&mut unknown);
+            progress.draw(0, None, false, 80, now);
+            progress.draw(512, None, false, 80, now + Duration::from_millis(200));
+        }
+        let unknown = String::from_utf8(unknown).unwrap();
+        assert!(unknown.contains("|  0 B"));
+        assert!(unknown.contains("/  512 B"));
+        assert!(!unknown.contains('%'));
+        assert!(unknown.ends_with("\x1b[2K"));
+    }
+
+    #[test]
+    fn progress_frames_fit_a_single_row_even_with_wide_bar_glyphs() {
+        use unicode_width::UnicodeWidthStr;
+
+        for columns in 0..=100 {
+            for (bytes, total) in [(0, Some(1500)), (750, Some(1500)), (1024, None)] {
+                if let Some(line) = download_line(bytes, total, false, 0, columns) {
+                    assert!(line.width_cjk() < columns, "{columns}: {line:?}");
+                }
+            }
+        }
+        assert_eq!(
+            download_line(512, Some(1024), false, 0, 24).as_deref(),
+            Some("50% 512 B / 1.0 KiB")
+        );
+        assert_eq!(
+            download_line(1024, Some(1024), true, 0, 6).as_deref(),
+            Some("100%")
+        );
+        assert_eq!(
+            download_line(1024, None, false, 1, 12).as_deref(),
+            Some("/ 1.0 KiB")
+        );
+        assert!(download_line(0, Some(1024), false, 0, 0).is_none());
+    }
+
+    #[test]
+    fn waiting_and_resized_progress_rows_are_cleared_on_drop() {
+        let mut waiting = Vec::new();
+        {
+            let mut progress = DownloadProgress::new(&mut waiting);
+            progress.waiting(12);
+        }
+        let waiting = String::from_utf8(waiting).unwrap();
+        assert!(waiting.contains("Fetch"));
+        assert!(waiting.ends_with("\x1b[2K"));
+
+        let now = Instant::now();
+        let mut output = Vec::new();
+        {
+            let mut progress = DownloadProgress::new(&mut output);
+            progress.waiting(80);
+            progress.draw(0, Some(1024), false, 80, now);
+            progress.draw(512, Some(1024), false, 24, now);
+        }
+        let output = String::from_utf8(output).unwrap();
+        let positions =
+            ["Downloading OMS...", "  0%", "50% 512 B / 1.0 KiB"].map(|s| output.find(s).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(output.ends_with("\x1b[2K"));
     }
 
     fn digest(name: &str, archive: &[u8]) -> Vec<u8> {
