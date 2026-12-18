@@ -35,7 +35,8 @@ impl App {
         let path = sakanacode_core::transcript::session_file_path(&self.cwd, &self.session_id);
         self.context_tokens = None;
         self.context_status = None;
-        let Ok(events) = sakanacode_core::transcript::history_events(&path) else {
+        let Ok(events) = sakanacode_core::transcript::history_events_with_interruptions(&path)
+        else {
             return 0;
         };
         let first = self.transcript.blocks().len();
@@ -44,7 +45,7 @@ impl App {
             sender_id: String::new(),
             msg,
         };
-        for (_, msg) in events {
+        for (_, msg, interruption) in events {
             match msg {
                 EventMsg::UserMessage(input) => {
                     if !input.text().trim().is_empty() {
@@ -62,7 +63,7 @@ impl App {
                     if !self.op.is_active() {
                         self.on_core_event(event(EventMsg::TurnStarted));
                     }
-                    self.on_core_event(event(msg));
+                    self.on_core_event_with_interruption(event(msg), interruption);
                 }
             }
         }
@@ -105,6 +106,47 @@ mod tests {
         &app.transcript.blocks()[1..]
     }
 
+    #[tokio::test]
+    async fn replay_uses_recorded_outcomes_without_replaying_animation() {
+        use crate::tui::toolcard::CardStatus;
+        let mut cancelled: serde_json::Value =
+            serde_json::from_str(&result("stop", None, "middleware changed the message")).unwrap();
+        cancelled["tool_interruption"] = serde_json::json!("cancelled");
+        let (cwd, id) = seed(
+            "tool_outcomes",
+            &[
+                message("user", "read and run"),
+                calls("", "ok", "read_file", r#"{"path":"界.txt"}"#),
+                result("ok", None, "error: cancelled"),
+                calls("", "stop", "bash", r#"{"command":"sleep 20"}"#),
+                cancelled.to_string(),
+                calls("", "error", "read_file", r#"{"path":"missing"}"#),
+                result("error", Some(1), "error: cancelled"),
+                calls("", "missing", "bash", r#"{"command":"sleep 20"}"#),
+            ],
+        );
+        let app = replayed(&cwd, &id);
+        let final_states: Vec<_> = shown(&app)
+            .iter()
+            .filter_map(|b| match b {
+                Block::Tool {
+                    status, duration, ..
+                } => Some((*status, *duration)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            final_states,
+            [
+                (CardStatus::Ok, None),
+                (CardStatus::Cancelled, None),
+                (CardStatus::Error, None),
+                (CardStatus::OutcomeUnknown, None),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(cwd);
+    }
+
     /// The replayed view pairs each tool call back with its result and drops
     /// the system prompt — what the user reads is the conversation, not the
     /// plumbing.
@@ -131,7 +173,7 @@ mod tests {
                 tool,
                 args,
                 output,
-                is_error,
+                status,
                 duration,
                 seq: 0,
             }, Block::Assistant(a2)] => {
@@ -140,7 +182,7 @@ mod tests {
                 assert_eq!(tool, "bash");
                 assert_eq!(args, r#"{"command":"cargo build"}"#);
                 assert!(output.contains("Finished"));
-                assert!(!is_error);
+                assert_eq!(*status, crate::tui::toolcard::CardStatus::Ok);
                 assert!(duration.is_none(), "the log has no timings to replay");
                 assert_eq!(a2, "green");
             }
@@ -312,7 +354,15 @@ mod tests {
         let app = replayed(&cwd, &id);
         let failed: Vec<bool> = shown(&app)
             .iter()
-            .map(|block| matches!(block, Block::Tool { is_error: true, .. }))
+            .map(|block| {
+                matches!(
+                    block,
+                    Block::Tool {
+                        status: crate::tui::toolcard::CardStatus::Error,
+                        ..
+                    }
+                )
+            })
             .collect();
         assert_eq!(failed, [true, false]);
         let _ = std::fs::remove_dir_all(&cwd);

@@ -10,10 +10,12 @@ use std::sync::{Arc, Weak};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
-use crate::agent::AgentState;
+use crate::agent::{AgentState, EventSender, FrontendEvent};
+use crate::client::message::Message;
+use crate::constants::agent::LEGACY_DEFAULT_SYSTEM_PROMPT;
 use crate::engine::EngineImpl;
 use crate::middleware::ExtCmd;
-use crate::protocol::{Attachment, Event, Op, Submission, UserInputPayload};
+use crate::protocol::{Attachment, Event, Op, Submission, ToolInterruption, UserInputPayload};
 use crate::session::task_checklist::TaskStep;
 use crate::session::trusted_repos;
 use crate::session::OpenSessionError;
@@ -118,7 +120,7 @@ pub struct ContextStatus {
 /// Dropping it ends the session; [`Conversation::shutdown`] also waits for that.
 pub struct Conversation {
     sub: Submitter,
-    rx_event: UnboundedReceiver<Event>,
+    rx_event: UnboundedReceiver<FrontendEvent>,
     id: String,
     transcript_path: PathBuf,
     session: Weak<Session>,
@@ -152,7 +154,7 @@ impl Conversation {
         let (events, rx_event) = mpsc::unbounded_channel();
         let agent = Arc::new(
             agent_state
-                .with_event_sender(events)
+                .with_event_sender(EventSender::Frontend(events))
                 .refresh_middleware_host(),
         );
         let engine = agent
@@ -192,7 +194,7 @@ impl Conversation {
         let (events, rx_event) = mpsc::unbounded_channel();
         let agent = Arc::new(
             agent_state
-                .with_event_sender(events)
+                .with_event_sender(EventSender::Frontend(events))
                 .refresh_middleware_host(),
         );
         let engine = agent
@@ -290,18 +292,26 @@ impl Conversation {
 
     fn prepare_agent(
         agent_state: AgentState,
-    ) -> anyhow::Result<(Arc<AgentState>, EngineImpl, UnboundedReceiver<Event>)> {
+    ) -> anyhow::Result<(
+        Arc<AgentState>,
+        EngineImpl,
+        UnboundedReceiver<FrontendEvent>,
+    )> {
         let (events, rx_event) = mpsc::unbounded_channel();
         let agent = Arc::new(
             agent_state
-                .with_event_sender(events)
+                .with_event_sender(EventSender::Frontend(events))
                 .refresh_middleware_host(),
         );
         let engine = agent.engine_builder().build()?;
         Ok((agent, engine, rx_event))
     }
 
-    fn launch(session: Session, engine: EngineImpl, rx_event: UnboundedReceiver<Event>) -> Self {
+    fn launch(
+        session: Session,
+        engine: EngineImpl,
+        rx_event: UnboundedReceiver<FrontendEvent>,
+    ) -> Self {
         let id = session.id.clone();
         let transcript_path = session.transcript.path().to_owned();
         let (tx_sub, rx_sub) = mpsc::unbounded_channel::<Submission>();
@@ -331,10 +341,16 @@ impl Conversation {
             let initial = session.agent_state.system_prompts();
             history.len() == initial.len()
                 && history.iter().zip(initial).all(|(recorded, seed)| {
-                    matches!(
-                        (serde_json::to_vec(recorded), serde_json::to_vec(seed)),
-                        (Ok(recorded), Ok(seed)) if recorded == seed
-                    )
+                    // A pre-upgrade session with just its stock prompt is still empty.
+                    let legacy_seed = session.agent_state.uses_default_system_prompt()
+                        && recorded.role == "system"
+                        && recorded.content.as_deref() == Some(LEGACY_DEFAULT_SYSTEM_PROMPT);
+                    let seed = if legacy_seed {
+                        serde_json::to_vec(&Message::system(LEGACY_DEFAULT_SYSTEM_PROMPT))
+                    } else {
+                        serde_json::to_vec(seed)
+                    };
+                    matches!((serde_json::to_vec(recorded), seed), (Ok(recorded), Ok(seed)) if recorded == seed)
                 })
         })
     }
@@ -416,6 +432,16 @@ impl Conversation {
 
     /// Await the next event, or `None` once the session is gone.
     pub async fn next_event(&mut self) -> Option<Event> {
+        self.next_event_with_interruption()
+            .await
+            .map(|(event, _)| event)
+    }
+
+    /// The next event and any host-reported interruption of that exact tool.
+    /// The regular event and its process exit code remain unchanged.
+    pub async fn next_event_with_interruption(
+        &mut self,
+    ) -> Option<(Event, Option<ToolInterruption>)> {
         self.rx_event.recv().await
     }
 
@@ -508,6 +534,25 @@ mod handoff_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pristine_legacy_session_still_contains_only_its_initial_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "legacy-pristine";
+        {
+            let saved = crate::transcript::Transcript::open(tmp.path(), id);
+            assert!(
+                saved.append(&crate::transcript::Record::message(Message::system(
+                    LEGACY_DEFAULT_SYSTEM_PROMPT
+                )))
+            );
+        }
+        let mut convo =
+            Conversation::resume_unchecked(id, execution(LlmClient::new_null(), tmp.path()))
+                .unwrap();
+        assert!(convo.is_pristine());
+        convo.shutdown().await;
     }
 
     #[tokio::test]

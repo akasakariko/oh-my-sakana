@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use crossterm::event::Event as CtEvent;
 use sakanacode_core::client::LlmClient;
-use sakanacode_core::protocol::Event;
+use sakanacode_core::protocol::{Event, ToolInterruption};
 use sakanacode_core::providers::Quota;
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
@@ -112,11 +112,15 @@ impl Runtime {
         }
     }
 
-    fn fold_core_event(&mut self, event: Event) {
-        if let Some(steps) = self.convo.take_task_checklist_update(&event) {
+    fn fold_core_event(&mut self, event: Event, interruption: Option<ToolInterruption>) {
+        // Match the checklist snap to this completion without losing the
+        // independently supplied tool-interruption metadata. A cancelled
+        // completion must not update the checklist.
+        if let (None, Some(steps)) = (interruption, self.convo.take_task_checklist_update(&event)) {
             self.app.on_task_checklist_update(&event.id, steps);
         }
-        self.app.on_core_event(event);
+        self.app
+            .on_core_event_with_interruption(event, interruption);
     }
 
     /// Wait for the next event and fold it; then drain whatever the core has
@@ -138,8 +142,8 @@ impl Runtime {
                 }
                 None => return Flow::Quit, // input thread ended
             },
-            maybe_core = self.convo.next_event() => match maybe_core {
-                Some(ev) => self.fold_core_event(ev),
+            maybe_core = self.convo.next_event_with_interruption() => match maybe_core {
+                Some((ev, interruption)) => self.fold_core_event(ev, interruption),
                 None => return Flow::Quit, // session gone
             },
             changed = async { self.models_rx.as_mut().expect("guarded").recv().await },
@@ -171,15 +175,15 @@ impl Runtime {
         self.drain_core_events().await
     }
 
-    /// Each `next_event()` poll acts as a try-recv — the ready() arm wins as
+    /// Each `next_event_with_interruption()` poll acts as a try-recv — the ready() arm wins as
     /// soon as the queue is empty, and the batch is folded into one repaint
     /// at the loop top.
     async fn drain_core_events(&mut self) -> Flow {
         for _ in 0..64 {
             tokio::select! {
                 biased;
-                maybe_core = self.convo.next_event() => match maybe_core {
-                    Some(ev) => self.fold_core_event(ev),
+                maybe_core = self.convo.next_event_with_interruption() => match maybe_core {
+                    Some((ev, interruption)) => self.fold_core_event(ev, interruption),
                     None => return Flow::Quit,
                 },
                 _ = std::future::ready(()) => break,
