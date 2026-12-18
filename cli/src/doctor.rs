@@ -70,7 +70,11 @@ pub async fn run(
     } else {
         report!("  model      {model}");
     }
-    report!("  effort     {}", effort.as_deref().unwrap_or("none"));
+    report!(
+        "  effort     {}",
+        spawn::pending_effort(model, effort.as_deref())
+            .unwrap_or_else(|| effort.as_deref().unwrap_or("provider default").to_owned())
+    );
     report!("  web search {}", if *web_search { "on" } else { "off" });
     let label = if chatgpt { "auth   " } else { "api key" };
     report!("  {label}    {}", auth.as_ref().unwrap_or(&"missing"));

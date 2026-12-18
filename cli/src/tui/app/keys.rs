@@ -99,7 +99,14 @@ impl App {
             CtEvent::Key(k) if k.kind == KeyEventKind::Press => self.on_key(control_key(k)),
             CtEvent::Key(_) => {}
             // The modal and the tool view own the input while open.
-            CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
+            CtEvent::Paste(_) if self.tool_view.is_some() => {}
+            CtEvent::Paste(text) if self.modal.is_some() => {
+                if let Some(Panel::Model(picker)) = self.modal.as_mut().map(|m| &mut m.panel) {
+                    picker.edit_filter(|query| {
+                        query.extend(text.chars().filter(|c| !c.is_control()))
+                    });
+                }
+            }
             CtEvent::Paste(s) if self.history_search.is_some() => self.paste_history_query(&s),
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
             CtEvent::Mouse(mouse) => {
@@ -138,7 +145,10 @@ impl App {
                     .as_ref()
                     .is_some_and(|m| !matches!(m.panel, Panel::Plan(..)))
                 {
-                    self.on_modal_key(if up { KeyCode::Up } else { KeyCode::Down }, false);
+                    self.on_modal_key(KeyEvent::new(
+                        if up { KeyCode::Up } else { KeyCode::Down },
+                        KeyModifiers::NONE,
+                    ));
                 } else {
                     self.scrollback.scroll(if up { 3 } else { -3 });
                 }
@@ -201,7 +211,7 @@ impl App {
 
         // While the modal is open it owns the keyboard.
         if self.modal.is_some() {
-            self.on_modal_key(key.code, ctrl);
+            self.on_modal_key(key);
             self.exit_armed = false;
             return;
         }
@@ -520,16 +530,17 @@ impl App {
     /// `/model` picker browses with them and Enter advances (model → effort
     /// → apply). Everything else is swallowed so no keystroke leaks into the
     /// composer underneath.
-    fn on_modal_key(&mut self, code: KeyCode, ctrl: bool) {
+    fn on_modal_key(&mut self, key: KeyEvent) {
         let Some(modal) = self.modal.as_mut() else {
             return;
         };
         let mut close = false;
         let mut pick = None;
+        let mut model_only = false;
         let mut decision = None;
-        match (&mut modal.panel, code) {
+        match (&mut modal.panel, key.code) {
             (_, KeyCode::Esc) => close = true,
-            (_, KeyCode::Char('c')) if ctrl => close = true,
+            (_, KeyCode::Char('c')) if key.modifiers == KeyModifiers::CONTROL => close = true,
             (Panel::Plan(choice, _), KeyCode::Up) => choice.move_by(-1),
             (Panel::Plan(choice, _), KeyCode::Down) => choice.move_by(1),
             (Panel::Plan(choice, plan), KeyCode::Enter) => {
@@ -542,7 +553,30 @@ impl App {
             (Panel::Plan(..), _) => {}
             (Panel::Model(picker), KeyCode::Up) => picker.move_sel(-1),
             (Panel::Model(picker), KeyCode::Down) => picker.move_sel(1),
-            (Panel::Model(picker), KeyCode::Enter) => pick = picker.advance(),
+            (Panel::Model(picker), KeyCode::Enter) => {
+                model_only = picker.is_model_step();
+                pick = picker.advance();
+            }
+            (Panel::Model(picker), KeyCode::Backspace) => picker.edit_filter(|query| {
+                query.pop();
+            }),
+            (Panel::Model(picker), KeyCode::Char('u'))
+                if key.modifiers == KeyModifiers::CONTROL =>
+            {
+                picker.edit_filter(String::clear)
+            }
+            (Panel::Model(picker), KeyCode::Char(_)) => {
+                // Normal and Shift characters (and Windows AltGr), never shortcuts.
+                if let Some(Edit::Insert(c)) = Edit::from_key(&key) {
+                    if !c.is_control()
+                        && !key.modifiers.intersects(
+                            KeyModifiers::SUPER | KeyModifiers::META | KeyModifiers::HYPER,
+                        )
+                    {
+                        picker.edit_filter(|query| query.push(c));
+                    }
+                }
+            }
             (Panel::Model(_), _) => {}
             (_, KeyCode::Enter) => close = true,
             (_, KeyCode::Up) => modal.scroll(-1),
@@ -558,7 +592,11 @@ impl App {
             self.choose_plan(choice, plan);
         }
         if let Some((model, effort)) = pick {
-            self.apply_model_pick(model, effort);
+            if model_only {
+                self.apply_model_choice(model);
+            } else {
+                self.apply_model_pick(model, effort);
+            }
         }
     }
 
@@ -1422,6 +1460,66 @@ mod tests {
 
     // ── /model picker ──
 
+    #[tokio::test]
+    async fn model_filter_owns_text_backspace_clear_and_navigation() {
+        let mut app = mk();
+        app.known_models = Some(["test-one", "test-two", "other"].map(String::from).into());
+        app.run_slash("model", "");
+        let title = |app: &App| {
+            let Panel::Model(p) = &app.modal.as_ref().unwrap().panel else {
+                panic!("not a picker")
+            };
+            p.title()
+        };
+        typ(&mut app, "SaKaNa/TEST-");
+        app.on_term_event(kmod(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        app.on_term_event(kmod(KeyCode::Char('o'), KeyModifiers::ALT));
+        assert!(title(&app).ends_with("SaKaNa/TEST-"));
+        app.on_term_event(CtEvent::Paste("魚".into()));
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(title(&app).ends_with('魚'), "zero results do not confirm");
+        app.on_term_event(k(KeyCode::Backspace));
+        assert!(title(&app).ends_with("TEST-"));
+        app.on_term_event(k(KeyCode::Down));
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(title(&app), "Reasoning effort for test-two");
+        typ(&mut app, "ignored");
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(app.modal.is_none() && app.composer.is_empty());
+        app.run_slash("model", "");
+        assert_eq!(title(&app), "Model");
+        typ(&mut app, "does-not-match");
+        app.on_term_event(kmod(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.on_term_event(k(KeyCode::Up));
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(title(&app), "Reasoning effort for other");
+    }
+
+    #[tokio::test]
+    async fn model_picker_does_not_steal_paste_from_reverse_history_search() {
+        let (mut app, _workspace) = mk_ws();
+        assert!(app.history.remember("older matching draft").is_none());
+        assert!(app.history.remember("newer draft").is_none());
+        let ctrl_r = || kmod(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        app.run_slash("model", "");
+        app.on_term_event(ctrl_r());
+        assert!(
+            app.history_search.is_none(),
+            "the open model picker owns Ctrl+R"
+        );
+        app.on_term_event(CtEvent::Paste("model-only".into()));
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(app.composer.is_empty());
+
+        app.on_term_event(ctrl_r());
+        assert!(app.history_search.is_some());
+        app.on_term_event(CtEvent::Paste("older matching".into()));
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(app.composer.text, "older matching draft");
+        assert!(app.history_search.is_none() && app.modal.is_none());
+    }
+
     /// `/model` opens the picker; arrows + Enter walk model → effort → apply.
     #[tokio::test]
     async fn slash_model_picks_model_then_effort_and_requests_respawn() {
@@ -1445,9 +1543,10 @@ mod tests {
             "picker opened"
         );
 
-        // While open, ordinary typing is swallowed, not composed.
+        // Typing now filters without composing; Backspace restores both rows.
         typ(&mut app, "x");
         assert!(app.composer.is_empty());
+        app.on_term_event(k(KeyCode::Backspace));
 
         // Down to the second model, Enter; Down to the second effort, Enter.
         app.on_term_event(k(KeyCode::Down));
@@ -1503,6 +1602,24 @@ mod tests {
         assert_eq!(app.model, "fugu-ultra");
         assert_eq!(app.effort.as_deref(), Some("high"));
         assert_eq!(app.model_named, was_named);
+    }
+
+    #[tokio::test]
+    async fn discovery_rebinds_the_same_model_if_its_effort_was_revoked() {
+        let mut app = mk();
+        app.model_named = true;
+        app.effort = Some("retired-level".to_owned());
+        app.set_known_models(vec![app.model.clone()], None);
+        assert_eq!(app.take_request(), Some(Request::Restart));
+        assert_eq!(
+            app.effort,
+            sakanacode_core::model_catalog::default_reasoning_effort(&app.model)
+        );
+        app.set_known_models(vec![app.model.clone()], None);
+        assert!(
+            app.take_request().is_none(),
+            "do not restart again for an accepted level"
+        );
     }
 
     /// A live list without a named model points the user at `/model`.

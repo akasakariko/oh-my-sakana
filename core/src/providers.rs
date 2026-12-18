@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::client::LlmError;
 use crate::constants::llm_api::{LIST_MODELS_TIMEOUT, QUERY_QUOTA_TIMEOUT};
 use crate::constants::path::PROVIDERS_FILE;
-use crate::model_catalog::ModelMetadata;
+use crate::model_catalog::{CatalogEntry, ModelMetadata};
 
 const BUNDLED_FILE: &str = include_str!("../providers.json");
 
@@ -248,15 +248,39 @@ impl Provider {
     pub(crate) fn default_effort_for(&self, model_id: &str) -> Option<String> {
         if self.is_chatgpt() {
             crate::chatgpt::default_effort(model_id)
+        } else if self.preset == Some(Preset::OpenCodeGo) {
+            // Only a live singleton makes the choice unambiguous. A cached
+            // singleton may no longer be the only level.
+            if self.needs_effort_catalog(model_id, None) {
+                return None;
+            }
+            match self.efforts_for(model_id).as_ref() {
+                [only] => Some(only.clone()),
+                _ => None,
+            }
         } else {
             self.efforts_for(model_id).first().cloned()
         }
+    }
+
+    /// An old or absent Go cache is not evidence against an explicit preference.
+    pub fn needs_effort_catalog(&self, model_id: &str, level: Option<&str>) -> bool {
+        self.preset == Some(Preset::OpenCodeGo)
+            && crate::model_catalog::effort_needs_discovery(self, model_id, level)
     }
 
     /// The efforts `model_id` accepts: its own list, else the provider's.
     pub fn efforts_for(&self, model_id: &str) -> Cow<'_, [String]> {
         if self.is_chatgpt() {
             return Cow::Owned(crate::chatgpt::reasoning_efforts(model_id));
+        }
+        if self.preset == Some(Preset::OpenCodeGo) {
+            return Cow::Owned(
+                crate::model_catalog::read_provider_model(self, model_id, |entry| {
+                    entry.reasoning_efforts.clone()
+                })
+                .unwrap_or_default(),
+            );
         }
         self.model_override
             .get(model_id)
@@ -291,8 +315,30 @@ impl Provider {
     /// An empty key sends no Authorization header. An empty model list is allowed;
     /// the caller decides whether to fall back to its default choices.
     pub async fn list_models(&self, api_key: &str) -> Result<Vec<ModelMetadata>, LlmError> {
+        Ok(self
+            .catalog_entries(api_key)
+            .await?
+            .into_iter()
+            .map(|entry| entry.model)
+            .collect())
+    }
+
+    pub(crate) async fn catalog_entries(
+        &self,
+        api_key: &str,
+    ) -> Result<Vec<CatalogEntry>, LlmError> {
         if self.is_chatgpt() {
-            return crate::chatgpt::list_models().await;
+            return Ok(crate::chatgpt::list_models()
+                .await?
+                .into_iter()
+                .map(|model| {
+                    let name = crate::chatgpt::display_name(&model.id);
+                    CatalogEntry {
+                        name,
+                        ..model.into()
+                    }
+                })
+                .collect());
         }
         match &self.model_list {
             ModelListOp::ModelsApi { extra_headers } => {
@@ -331,7 +377,7 @@ impl Provider {
         &self,
         api_key: &str,
         extra_headers: &[(String, String)],
-    ) -> Result<Vec<ModelMetadata>, LlmError> {
+    ) -> Result<Vec<CatalogEntry>, LlmError> {
         #[derive(Deserialize, Debug)]
         struct ModelsResponse {
             data: Vec<serde_json::Value>,
@@ -358,7 +404,7 @@ impl Provider {
             .await
             .map_err(|e| LlmError::Transport(format!("list models: bad response: {e}")))?;
 
-        let mut models: Vec<ModelMetadata> = Vec::with_capacity(parsed.data.len());
+        let mut models: Vec<CatalogEntry> = Vec::with_capacity(parsed.data.len());
         for mut value in parsed.data {
             if self.preset.is_some_and(|p| !p.normalize_model(&mut value)) {
                 continue;
@@ -373,10 +419,13 @@ impl Provider {
                     base.insert(key.clone(), replacement.clone());
                 }
             }
-            let model = ModelMetadata::from_json_value(value)
+            let entry = CatalogEntry::from_json_value(value)
                 .map_err(|e| LlmError::Transport(format!("list models: bad response: {e}")))?;
-            if !model.id.is_empty() && !model.disabled && !models.iter().any(|m| m.id == model.id) {
-                models.push(model);
+            if !entry.model.id.is_empty()
+                && !entry.model.disabled
+                && !models.iter().any(|m| m.model.id == entry.model.id)
+            {
+                models.push(entry);
             }
         }
         Ok(models)
