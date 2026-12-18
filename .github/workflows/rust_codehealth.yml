@@ -6,9 +6,14 @@ on:
   pull_request:
     branches: [ "main" ]
 
+concurrency:
+  group: rust-code-health-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
@@ -245,6 +250,7 @@ jobs:
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: cli
+        shared-key: windows-build
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Download std module components
       uses: actions/download-artifact@v8
@@ -270,8 +276,6 @@ jobs:
           Remove-Item core/protocol -Force
           Copy-Item protocol core/protocol -Recurse
         }
-    - name: Build core
-      run: cargo build --locked --manifest-path core/Cargo.toml
     - name: Build CLI
       run: cargo build --locked --manifest-path cli/Cargo.toml
     - name: Smoke test
@@ -281,6 +285,48 @@ jobs:
       run: cargo test --locked --manifest-path cli/Cargo.toml --test session_owner
     - name: Test doctor with closed pipes and the platform shell
       run: cargo test --locked --manifest-path cli/Cargo.toml --test doctor
+
+  windows-mxc:
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+    needs: std_modules
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: cli
+        shared-key: windows-mxc
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Download std module components
+      uses: actions/download-artifact@v8
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    # Symlinks do not survive a Windows checkout; copy the components in.
+    - name: Copy embedded std modules
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+        Get-ChildItem "$env:RUNNER_TEMP/std-modules" -Directory | ForEach-Object {
+          $name = $_.Name
+          Copy-Item "$($_.FullName)/$name.wasm" "std_modules/$name/$name.wasm" -Force
+          # embedded_wasm entries are symlinks into std_modules; remove the
+          # link first or Copy-Item resolves it and copies a file onto itself.
+          Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+          Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+          Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+          Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+        }
+        if (!(Test-Path core/protocol -PathType Container)) {
+          Remove-Item core/protocol -Force
+          Copy-Item protocol core/protocol -Recurse
+        }
     # On older Windows this is a refusal test, not a live containment pass.
     # Each unavailable fixture prints the reason alongside its executing test.
     - name: Identify MXC capability and run sandbox policy tests
@@ -289,11 +335,6 @@ jobs:
     - name: Exercise restricted PowerShell or verify fail-closed refusal
       run: |
         cargo test --locked --manifest-path core/Cargo.toml --lib builtins::powershell:: -- --nocapture --test-threads=1
-    - name: Lint the Windows core and CLI tests
-      run: |
-        cargo clippy --locked --manifest-path core/Cargo.toml --tests -- -D warnings
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        cargo clippy --locked --manifest-path cli/Cargo.toml --tests -- -D warnings
     - name: Check the release SDK cannot report required telemetry
       run: |
         $sdk = cargo pkgid --locked --manifest-path core/Cargo.toml -p mxc-sdk
@@ -317,3 +358,50 @@ jobs:
             throw "Release MXC did not explicitly disable both telemetry flags"
           }
         }
+
+  windows-lint:
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+    needs: std_modules
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: cli
+        shared-key: windows-lint
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Download std module components
+      uses: actions/download-artifact@v8
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    # Symlinks do not survive a Windows checkout; copy the components in.
+    - name: Copy embedded std modules
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+        Get-ChildItem "$env:RUNNER_TEMP/std-modules" -Directory | ForEach-Object {
+          $name = $_.Name
+          Copy-Item "$($_.FullName)/$name.wasm" "std_modules/$name/$name.wasm" -Force
+          # embedded_wasm entries are symlinks into std_modules; remove the
+          # link first or Copy-Item resolves it and copies a file onto itself.
+          Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+          Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+          Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+          Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+        }
+        if (!(Test-Path core/protocol -PathType Container)) {
+          Remove-Item core/protocol -Force
+          Copy-Item protocol core/protocol -Recurse
+        }
+    - name: Lint the Windows core and CLI tests
+      run: |
+        cargo clippy --locked --manifest-path core/Cargo.toml --tests -- -D warnings
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo clippy --locked --manifest-path cli/Cargo.toml --tests -- -D warnings
