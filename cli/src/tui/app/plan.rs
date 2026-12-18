@@ -430,7 +430,7 @@ mod tests {
             EventMsg::TurnComplete,
         );
         assert!(app.modal.is_none() && app.planning.as_ref().unwrap().text().is_none());
-        let (queue_id, _) = app.steering[0].clone();
+        let queue_id = app.steering[0].id.clone();
         app.on_core_event(ev(
             "next",
             EventMsg::QueueMessageState {

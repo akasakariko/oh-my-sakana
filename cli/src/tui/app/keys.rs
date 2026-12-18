@@ -306,6 +306,19 @@ impl App {
             // Up/Down move within a multi-line draft first; only at the buffer's
             // top or bottom edge do they reach the prompt history, so a
             // Shift+Enter draft stays navigable.
+            KeyCode::Up
+                if key.modifiers.is_empty()
+                    && !self.history.walking()
+                    && self.composer.is_empty()
+                    && !self.steering.is_empty() =>
+            {
+                self.request_pending(true)
+            }
+            KeyCode::Char('x')
+                if key.modifiers == KeyModifiers::CONTROL && !self.steering.is_empty() =>
+            {
+                self.request_pending(false)
+            }
             KeyCode::Up => {
                 if !self.composer.move_up(&self.composer_rows(self.last_width)) {
                     self.history_prev();
@@ -483,20 +496,31 @@ impl App {
                 self.remember(prompt.trim());
             }
         }
+        let draft = self.is_busy().then(|| self.composer.take_draft()).flatten();
         self.composer.clear_submitted();
-        self.send_prompt(
+        self.send_with_draft(
             text,
             UserInputOptions {
                 attachments,
                 is_cmd,
                 ..Default::default()
             },
+            draft,
         );
     }
 
     /// Send without recording a second history entry when a built-in
     /// expands the command the user already typed into a model prompt.
     pub(super) fn send_prompt(&mut self, text: String, options: UserInputOptions) {
+        self.send_with_draft(text, options, None);
+    }
+
+    fn send_with_draft(
+        &mut self,
+        text: String,
+        options: UserInputOptions,
+        draft: Option<super::composer::Draft>,
+    ) {
         self.learning = Default::default();
         if let Some(planning) = self.planning.as_mut() {
             *planning = Default::default();
@@ -516,7 +540,8 @@ impl App {
                     ..options
                 },
             );
-            self.steering.push((client_message_id, text));
+            self.steering
+                .push(super::pending::Pending::new(client_message_id, text, draft));
             return;
         }
         // The core does not echo user input back, so commit it immediately,
@@ -1707,7 +1732,11 @@ mod tests {
         use sakanacode_core::protocol::{EventMsg, QueueMessageState};
         let mut app = mk();
         app.on_core_event(ev("s1", EventMsg::TurnStarted));
-        app.steering.push(("m1".to_owned(), "next".to_owned()));
+        app.steering.push(super::super::pending::Pending::new(
+            "m1".to_owned(),
+            "next".to_owned(),
+            None,
+        ));
         app.set_known_models(vec!["other-model".to_owned()], None);
         app.on_core_event(ev("s1", EventMsg::TurnComplete));
         app.on_core_event(ev(
