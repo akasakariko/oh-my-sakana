@@ -113,6 +113,90 @@ jobs:
           Compress-Archive -Path dist/oms.exe -DestinationPath "dist/${{ matrix.asset }}.zip" -Force
           $hash = (Get-FileHash "dist/${{ matrix.asset }}.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -Encoding ascii "dist/${{ matrix.asset }}.zip.sha256" "$hash  ${{ matrix.asset }}.zip"
+      # Smoke-test the exact archive that will be published: verify its
+      # checksum sidecar, extract it fresh, and run the binary. This runs
+      # inside the build job, so a bad archive fails the build and the
+      # release job (which needs build) never publishes it. Dry runs get
+      # the same check without publishing anything.
+      - name: Smoke test packaged archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -eu
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "$ASSET.tar.gz.sha256"
+          else
+            shasum -a 256 -c "$ASSET.tar.gz.sha256"
+          fi
+          smoke="$RUNNER_TEMP/oms-smoke-$ASSET"
+          mkdir -p "$smoke"
+          tar -xzf "$ASSET.tar.gz" -C "$smoke"
+          test -x "$smoke/oms"
+          expected="oms ${TAG#v}"
+          # The x86_64 macOS archive is built on an arm64 runner. Run it
+          # under Rosetta when available; if the runner image ever drops
+          # Rosetta, fall back to checking the Mach-O architecture rather
+          # than failing the release for a runner change.
+          runner_arch="$(uname -m)"
+          case "$TARGET" in
+            x86_64-*) target_arch=x86_64 ;;
+            aarch64-*) target_arch=arm64 ;;
+            *) target_arch="$runner_arch" ;;
+          esac
+          # Linux arm64 reports aarch64, macOS reports arm64.
+          [ "$runner_arch" = aarch64 ] && runner_arch=arm64
+          run_oms() {
+            if [ "$target_arch" != "$runner_arch" ]; then
+              arch -x86_64 "$smoke/oms" "$@"
+            else
+              "$smoke/oms" "$@"
+            fi
+          }
+          if [ "$target_arch" != "$runner_arch" ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "::warning::Rosetta unavailable; verifying $ASSET architecture only"
+            file "$smoke/oms" | grep -q "x86_64"
+            exit 0
+          fi
+          version="$(run_oms --version)"
+          echo "$version"
+          [ "$version" = "$expected" ] || {
+            echo "expected '$expected', got '$version'" >&2; exit 1; }
+          run_oms --help | grep -q "Usage: oms"
+      - name: Smoke test packaged archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ASSET: ${{ matrix.asset }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "dist/$env:ASSET.zip"
+          $sidecar = (Get-Content -Raw "$zip.sha256").Trim()
+          $expectedHash = ($sidecar -split '\s+')[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "checksum mismatch for $zip"
+          }
+          $smoke = Join-Path $env:RUNNER_TEMP "oms-smoke-$env:ASSET"
+          New-Item -ItemType Directory -Force $smoke | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $smoke -Force
+          $oms = Join-Path $smoke 'oms.exe'
+          if (!(Test-Path $oms)) { throw "oms.exe missing from $zip" }
+          $expected = "oms $($env:TAG -replace '^v','')"
+          $version = (& $oms --version).Trim()
+          Write-Host $version
+          if ($LASTEXITCODE -ne 0 -or $version -ne $expected) {
+            throw "expected '$expected', got '$version'"
+          }
+          $help = (& $oms --help | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch 'Usage: oms') {
+            throw "oms --help did not print usage"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
