@@ -176,11 +176,9 @@ pub mod glyph {
     pub const LEAD: &str = "…";
     /// Reply marker: the first row of an assistant message.
     pub const REPLY: &str = "●";
-    /// A running tool call (pulsing).
-    pub const CALL: &str = "○";
-    /// A settled tool call; its color says how it ended (a failure also
-    /// says so in words, so it reads without color).
-    pub const CALL_DONE: &str = "●";
+    /// Tool calls always use the same single-column diamond; their state is
+    /// conveyed by color and a diagnostic label, not by changing glyphs.
+    pub const CALL: &str = "◆";
     /// Something is weaker than asked for, and still runs.
     pub const WARN: &str = "▲";
     pub const FAIL: &str = "✗";
@@ -288,9 +286,8 @@ mod tests {
 
     #[test]
     fn marks_differ() {
-        assert_ne!(glyph::CALL_DONE, glyph::FAIL);
+        assert_ne!(glyph::CALL, glyph::FAIL);
         assert_ne!(glyph::REPLY, glyph::CALL);
-        assert_ne!(glyph::CALL_DONE, glyph::CALL);
     }
 
     #[test]

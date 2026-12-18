@@ -2,10 +2,11 @@
 
 use std::time::Instant;
 
-use sakanacode_core::protocol::{Event, EventMsg, QueueMessageState};
+use sakanacode_core::protocol::{Event, EventMsg, QueueMessageState, ToolInterruption};
 
 use super::op::{Finish, Operation, TurnState};
 use super::{usage, App, Block, LiveTool};
+use crate::tui::toolcard::CardStatus;
 use crate::web_search::Search;
 
 /// The note for a failed turn, live or replayed: a usage limit says when it
@@ -27,6 +28,14 @@ impl App {
     /// busy-rejection Error for a stray second submission can't reset a
     /// running turn.
     pub fn on_core_event(&mut self, ev: Event) {
+        self.on_core_event_with_interruption(ev, None);
+    }
+
+    pub(in crate::tui) fn on_core_event_with_interruption(
+        &mut self,
+        ev: Event,
+        interruption: Option<ToolInterruption>,
+    ) {
         // The core counts a turn when the engine records the prompt, and no
         // event says so: ask on each event until it has.
         if !self.has_turns {
@@ -186,12 +195,12 @@ impl App {
             } => {
                 let done = self.op.turn_mut().and_then(|t| t.on_tool_end(&call_id));
                 if let Some(lt) = done {
-                    let is_error = matches!(exit_code, Some(code) if code != 0);
+                    let status = CardStatus::settled(exit_code, interruption);
                     self.commit(Block::Tool {
                         tool: lt.tool,
                         args: lt.args,
                         output,
-                        is_error,
+                        status,
                         duration: Some(lt.started.elapsed()),
                         seq: lt.seq,
                     });
@@ -474,7 +483,7 @@ mod tests {
             Some(Block::Assistant(t)) if t == "Searching."
         ));
         let live = live_text(&app);
-        assert!(live.contains("○ Web search"), "running row: {live:?}");
+        assert!(live.contains("◆ Web search"), "running row: {live:?}");
         assert!(
             live.contains("Searching the web…"),
             "working line: {live:?}"
@@ -484,7 +493,7 @@ mod tests {
         // what it looked for, but no longer reads as searching.
         app.on_core_event(ev(&id, search("ws_1", "completed", None)));
         let live = live_text(&app);
-        assert!(live.contains("● Web search") && live.contains("Working…"));
+        assert!(live.contains("◆ Web search") && live.contains("Working…"));
         let action = serde_json::json!({"type": "search", "query": "michael telloyan"});
         app.on_core_event(ev(&id, search("ws_1", "completed", Some(action.clone()))));
         // Repeated after the item, it adds nothing.
@@ -524,7 +533,7 @@ mod tests {
         app.on_term_event(k(KeyCode::Enter));
         let id = turn_id(&app).expect("turn id tracked");
         app.on_core_event(ev(&id, search("ws_1", "completed", None)));
-        assert!(live_text(&app).contains("● Web search"));
+        assert!(live_text(&app).contains("◆ Web search"));
         app.on_core_event(ev(&id, delta("Answer.")));
         assert!(matches!(
             app.transcript.blocks().last(),
@@ -1096,13 +1105,13 @@ mod tests {
                 tool,
                 args,
                 output,
-                is_error,
+                status,
                 ..
             }] => {
                 assert_eq!(tool, "bash");
                 assert_eq!(args, r#"{"command":"git status"}"#);
                 assert_eq!(output, "clean");
-                assert!(!is_error);
+                assert_eq!(*status, CardStatus::Ok);
             }
             other => panic!("expected one Tool block, got {} blocks", other.len()),
         }
@@ -1191,7 +1200,13 @@ mod tests {
         ));
         assert!(matches!(
             app.transcript.blocks(),
-            [Block::Banner, Block::Tool { is_error: true, .. }]
+            [
+                Block::Banner,
+                Block::Tool {
+                    status: CardStatus::Error,
+                    ..
+                }
+            ]
         ));
     }
 
