@@ -273,6 +273,8 @@ impl Message {
 /// the API reported (present only when the server includes it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reply {
+    #[serde(skip)]
+    pub(crate) prefix: Option<super::http::PreparedPrefix>,
     message: Message,
     usage: Option<Usage>,
 }
@@ -280,15 +282,16 @@ pub struct Reply {
 impl Reply {
     /// Construct [`StreamReply`] with consuming the parts.
     pub const fn from_parts(message: Message, usage: Option<Usage>) -> Self {
-        Self { message, usage }
+        Self {
+            message,
+            usage,
+            prefix: None,
+        }
     }
 
     /// Construct empty reply.
     pub fn cancelled_empty() -> Self {
-        Self {
-            message: Message::assistant(""),
-            usage: None,
-        }
+        Self::from_parts(Message::assistant(""), None)
     }
 
     pub(crate) fn with_origin(mut self, origin: Option<String>) -> Self {

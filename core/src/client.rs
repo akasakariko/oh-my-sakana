@@ -101,6 +101,24 @@ impl LlmClient {
         }
     }
 
+    pub(crate) fn for_summary(
+        self,
+        prefix: http::PreparedPrefix,
+        live: &[Message],
+        tools: &[ToolSpec],
+        batch: &[Message],
+    ) -> Option<Self> {
+        match self {
+            Self::Http(client) => Some(Self::Http(client.for_summary(prefix, live, tools, batch)?)),
+            Self::Retryable(client) => Some(Self::Retryable(
+                client.for_summary(prefix, live, tools, batch)?,
+            )),
+            Self::Null => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
     /// Oneshot call for LLM.
     pub fn oneshot<'a>(
         &'a self,

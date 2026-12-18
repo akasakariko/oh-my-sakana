@@ -442,30 +442,68 @@ impl MiddlewareHost {
     pub(crate) async fn reduce_model_request(
         &self,
         turn: MiddlewareTurnContext<'_>,
-        mut messages: Vec<Message>,
+        messages: Vec<Message>,
         tools: &mut Vec<ToolSpec>,
     ) -> (Vec<Message>, Option<Message>, Option<MiddlewarePointAudit>) {
         let handlers = self.handlers(POINT_MODEL_BEFORE_CALL);
         if handlers.is_empty() {
             return (messages, None, None);
         }
-        let mut audit = MiddlewarePointAudit::new(POINT_MODEL_BEFORE_CALL);
         let _guard = self.invoke_lock.lock().await;
         let mut state = StateLease::take(&self.state, self.state_file(&turn), self.pinned.get());
+        Self::shape_request(&handlers, &turn, messages, tools, &mut state).await
+    }
+
+    /// Revalidate dynamic instructions without replaying arbitrary plugins or
+    /// changing their persistent state (e.g. counting an extra Goal step).
+    pub(crate) async fn preview_model_request(
+        &self,
+        turn: MiddlewareTurnContext<'_>,
+        messages: Vec<Message>,
+        tools: &mut Vec<ToolSpec>,
+    ) -> Option<Vec<Message>> {
+        let handlers = self.handlers(POINT_MODEL_BEFORE_CALL);
+        if !handlers.iter().all(|imp| match imp {
+            MiddlewareImpl::Builtin(_) => imp.id() == super::goal::ID,
+            MiddlewareImpl::Wasm(_) => matches!(
+                imp.source(),
+                Some(
+                    "embedded:base_system_prompt.wasm"
+                        | "embedded:agents_md_loader.wasm"
+                        | "embedded:skills_loader.wasm"
+                        | "embedded:session_title.wasm"
+                )
+            ),
+        }) {
+            return None;
+        }
+        let _guard = self.invoke_lock.lock().await;
+        let mut state = self
+            .state
+            .lock()
+            .expect("middleware state poisoned")
+            .clone();
+        let (messages, short, _) =
+            Self::shape_request(&handlers, &turn, messages, tools, &mut state).await;
+        short.is_none().then_some(messages)
+    }
+
+    async fn shape_request(
+        handlers: &[MiddlewareImpl],
+        turn: &MiddlewareTurnContext<'_>,
+        mut messages: Vec<Message>,
+        tools: &mut Vec<ToolSpec>,
+        state: &mut MiddlewareState,
+    ) -> (Vec<Message>, Option<Message>, Option<MiddlewarePointAudit>) {
+        let mut audit = MiddlewarePointAudit::new(POINT_MODEL_BEFORE_CALL);
         let mut short_circuit = None;
-        for imp in &handlers {
+        for imp in handlers {
             let payload = MiddlewareEventPayload::model_before_call(
                 messages.iter().map(Into::into).collect(),
                 tools.iter().map(ToolSpec::to_summary).collect(),
             );
             let actions = imp
-                .invoke_one(
-                    POINT_MODEL_BEFORE_CALL,
-                    &turn,
-                    payload,
-                    &mut state,
-                    &mut audit,
-                )
+                .invoke_one(POINT_MODEL_BEFORE_CALL, turn, payload, state, &mut audit)
                 .await;
             apply_model_before_actions(
                 imp.id(),

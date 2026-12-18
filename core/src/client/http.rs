@@ -38,9 +38,23 @@ impl std::fmt::Debug for Auth {
     }
 }
 
+/// One successful request, held only across its tool batch. Never serialized or logged.
+#[derive(Clone)]
+pub(crate) struct PreparedPrefix {
+    origin: String,
+    session: String,
+    body: Value,
+}
+impl std::fmt::Debug for PreparedPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreparedPrefix")
+    }
+}
+
 /// Talks to an OpenAI-compatible `/responses` endpoint.
 #[derive(Clone, Debug)]
 pub struct Client {
+    summary_body: Option<std::sync::Arc<PreparedPrefix>>,
     http: reqwest::Client,
     base_url: String,
     auth: Auth,
@@ -83,6 +97,7 @@ impl Client {
     fn build(base_url: String, auth: Auth, model: String) -> Self {
         let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         Self {
+            summary_body: None,
             http: builder
                 .connect_timeout(CONNECT_TIMEOUT)
                 .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
@@ -306,6 +321,43 @@ impl Client {
         body
     }
 
+    /// Match the *actual* previously posted request, including provider-specific
+    /// lowering, opaque-item filtering, effort and complete tool schemas.
+    pub(super) fn for_summary(
+        mut self,
+        prefix: PreparedPrefix,
+        live: &[Message],
+        tools: &[ToolSpec],
+        batch: &[Message],
+    ) -> Option<Self> {
+        if !matches!(self.auth, Auth::ApiKey(_))
+            || self.web_search()
+            || self.response_origin().as_ref() != Some(&prefix.origin)
+            || self.session_id.as_ref() != Some(&prefix.session)
+        {
+            return None;
+        }
+        let mut expected = prefix.body;
+        let tail = self.build_request_payload(batch, &[]);
+        let input = expected.get_mut("input")?.as_array_mut()?;
+        input.extend_from_slice(tail["input"].as_array()?);
+        if expected != self.build_request_payload(live, tools) {
+            return None;
+        }
+        expected["input"].as_array_mut()?.extend(
+            Message::user(crate::constants::agent::SUMMARIZATION_PROMPT).to_response_items(),
+        );
+        // No hosted tools were advertised. A non-conforming endpoint returning
+        // a local call cannot execute it; the summary consumer rejects the reply.
+        expected["tool_choice"] = "none".into();
+        self.summary_body = Some(std::sync::Arc::new(PreparedPrefix {
+            origin: prefix.origin,
+            session: prefix.session,
+            body: expected,
+        }));
+        Some(self)
+    }
+
     /// Build and issue a Stream-API request.
     pub fn stream<'a, H>(
         &'a self,
@@ -319,7 +371,11 @@ impl Client {
     {
         let cancel = cancel.clone();
         let tools = tools.to_vec();
-        let messages = messages.to_vec();
+        let messages = if self.summary_body.is_some() {
+            Vec::new()
+        } else {
+            messages.to_vec()
+        };
         Box::pin(async move {
             if let (Some(preset), Auth::ApiKey(key)) = (self.preset, &self.auth) {
                 tokio::select! {
@@ -328,23 +384,47 @@ impl Client {
                     result = preset.validate_model(&self.model, key) => result?,
                 }
             }
-            let body = self.build_request_payload(&messages, &tools);
+            let body = self.summary_body.as_ref().map_or_else(
+                || Cow::Owned(self.build_request_payload(&messages, &tools)),
+                |summary| Cow::Borrowed(&summary.body),
+            );
             let mut request = self
                 .http
                 .post(format!("{}/responses", self.base_url))
                 .header(USER_AGENT, self.user_agent())
-                .json(&body);
+                .json(body.as_ref());
             request = match &self.auth {
                 Auth::ChatGpt => crate::chatgpt::authorize(request).await?,
                 Auth::ApiKey(key) if !key.trim().is_empty() => request.bearer_auth(key),
                 Auth::ApiKey(_) => request,
             };
             let request = self.with_session_headers(request);
-            crate::local_trace::model_request(
+            let mut reply = crate::local_trace::model_request(
                 &cancel,
                 self.send_response(request, handler, &cancel),
             )
-            .await
+            .await?;
+            if self.summary_body.is_none()
+                && !self.web_search()
+                && matches!(self.auth, Auth::ApiKey(_))
+                && reply
+                    .message()
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+                && !cancel.is_cancelled()
+            {
+                if let (Some(origin), Some(session)) =
+                    (self.response_origin(), self.session_id.as_ref())
+                {
+                    reply.prefix = Some(PreparedPrefix {
+                        origin,
+                        session: session.clone(),
+                        body: body.into_owned(),
+                    });
+                }
+            }
+            Ok(reply)
         })
     }
 
@@ -467,6 +547,70 @@ mod tests {
     use super::*;
     use crate::client::NullHandler;
     use crate::retry::MaybeRetryable;
+
+    #[test]
+    fn prepared_prefix_requires_the_same_transport_and_live_input() {
+        let provider = serde_json::from_value::<crate::providers::Provider>(serde_json::json!({"id":"fixture","base_url":"https://one.invalid","reasoning_efforts":[]})).unwrap();
+        let client = |url: &str, key: &str| {
+            Client::new(url, key, "model")
+                .with_provider(&provider)
+                .with_web_search(false)
+                .with_session_id("s1")
+        };
+        let original = client("https://one.invalid", "key-one");
+        let messages = [Message::system("policy"), Message::user("history")];
+        let tools = [ToolSpec::function(
+            "read".into(),
+            "desc".into(),
+            serde_json::json!({"type":"object"}),
+        )
+        .unwrap()];
+        let prefix = PreparedPrefix {
+            origin: original.response_origin().unwrap(),
+            session: "s1".into(),
+            body: original.build_request_payload(&messages, &tools),
+        };
+        let batch = [Message::tool_result("c1", "current output")];
+        let live: Vec<_> = messages.iter().chain(&batch).cloned().collect();
+        let check = |c: Client, hist: &[Message], specs: &[ToolSpec]| {
+            c.for_summary(prefix.clone(), hist, specs, &batch).is_some()
+        };
+        assert!(check(original.clone(), &live, &tools));
+        for other in [
+            client("https://two.invalid", "key-one"),
+            client("https://one.invalid", "key-two"),
+            original.clone().with_model("other"),
+            original.clone().with_session_id("s2"),
+            original.clone().with_reasoning_effort("high"),
+            original.clone().with_web_search(true),
+            Client::chatgpt("model"),
+        ] {
+            assert!(!check(other, &live, &tools));
+        }
+        assert!(!check(original.clone(), &live, &[]));
+        for (ix, text) in [
+            (0, "changed policy"),
+            (1, "changed history"),
+            (2, "changed result"),
+        ] {
+            let mut changed = live.clone();
+            changed[ix].content = Some(text.to_owned());
+            assert!(!check(original.clone(), &changed, &tools));
+        }
+        // A live origin mismatch strips an opaque response item. The old bytes
+        // must not come back merely because the user-visible text is identical.
+        let mut opaque = Message::assistant("visible")
+            .with_response_items([serde_json::json!({"type":"reasoning","id":"private"})]);
+        opaque.response_origin = original.response_origin();
+        let previous = PreparedPrefix {
+            body: original.build_request_payload(&[opaque.clone()], &tools),
+            ..prefix
+        };
+        opaque.response_origin = None;
+        assert!(original
+            .for_summary(previous, &[opaque], &tools, &[])
+            .is_none());
+    }
 
     #[test]
     fn opaque_items_stay_with_origin_but_visible_text_and_tool_pairs_travel() {

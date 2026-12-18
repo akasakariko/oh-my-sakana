@@ -205,6 +205,28 @@ pub(crate) fn tool_context<'a>(
     }
 }
 
+// Only these deterministic request-shape failures warrant a second, tool-free
+// attempt. Never turn authentication, billing, or transport errors into retries.
+fn rejects_prepared_summary(err: &LlmError) -> bool {
+    matches!(
+        err,
+        LlmError::Http {
+            status: 400 | 413 | 422,
+            ..
+        } | LlmError::ContextWindowExceeded(_)
+    ) || matches!(err, LlmError::Api{code:Some(code),..} if matches!(code.as_str(), "invalid_request_error" | "invalid_prompt" | "unsupported_parameter"))
+}
+
+/// Passed only along the builtin turn's stack, never through session state.
+pub(crate) struct PriorStep {
+    prefix: crate::client::http::PreparedPrefix,
+    history_len: usize,
+}
+pub(crate) enum Step<'a> {
+    Model(&'a [ToolSpec]),
+    Summary(Option<Box<LlmClient>>),
+}
+
 pub struct Session {
     trace_session: u64,
     /// Stable session id; names the transcript file.
@@ -1473,7 +1495,9 @@ impl Session {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<Message, SessionError> {
-        self.call_llm_with_recovery(id, cancel, None).await
+        self.call_llm_with_recovery(id, cancel, None)
+            .await
+            .map(|(reply, _)| reply)
     }
 
     pub(crate) async fn call_llm_with_recovery(
@@ -1481,16 +1505,15 @@ impl Session {
         id: &str,
         cancel: &CancellationToken,
         mut recovery: Option<&mut TurnRecovery>,
-    ) -> Result<Message, SessionError> {
+    ) -> Result<(Message, Option<PriorStep>), SessionError> {
         let agent_state = self.agent_state();
+        let history = self.messages();
+        let history_len = history.len();
+        let mut prior = None;
         let mut tool_specs = agent_state.tool_specs();
         let (mut messages, short_circuit, request_audit) = self
             .middleware_host()
-            .reduce_model_request(
-                self.middleware_turn_context(id),
-                self.messages(),
-                &mut tool_specs,
-            )
+            .reduce_model_request(self.middleware_turn_context(id), history, &mut tool_specs)
             .await;
         if let Some(audit) = request_audit {
             self.record_middleware(id, None, audit);
@@ -1501,30 +1524,12 @@ impl Session {
             // so `model.after_response` does not see it either.
             reply
         } else {
-            // A request-scoped instruction, never written into the transcript:
-            // same-session approval must return to the normal agent prompt.
-            if agent_state.planning {
-                // The stock prompt explicitly instructs the model to edit.
-                messages.retain(|m| {
-                    m.role != "system"
-                        || m.content.as_deref()
-                            != Some(crate::constants::agent::DEFAULT_SYSTEM_PROMPT)
-                });
-                messages.insert(0, Message::system(include_str!("plan.md")));
-            }
-            // The history keeps the user's images as files: load them now.
-            for message in &mut messages {
-                crate::attachments::load_images(
-                    agent_state.cwd(),
-                    &self.id,
-                    &mut message.attachments,
-                );
-            }
-            let reply = match self
+            self.prepare_messages(&mut messages);
+            let mut reply = match self
                 .stream_step(
                     id,
                     &mut messages,
-                    Some(&tool_specs),
+                    Step::Model(&tool_specs),
                     cancel,
                     recovery.as_deref_mut(),
                 )
@@ -1540,6 +1545,10 @@ impl Session {
                     return Err(SessionError::LlmCall(e));
                 }
             };
+            prior = reply.prefix.take().map(|prefix| PriorStep {
+                prefix,
+                history_len,
+            });
             let mut reply_msg = reply.message().clone();
 
             let response_audit = self
@@ -1576,68 +1585,131 @@ impl Session {
                 response_id: reply_msg.response_id.clone(),
             },
         );
-        Ok(reply_msg)
+        Ok((reply_msg, prior))
+    }
+
+    fn prepare_messages(&self, messages: &mut Vec<Message>) {
+        let agent_state = &self.agent_state;
+        // A request-scoped instruction, never written into the transcript:
+        // same-session approval must return to the normal agent prompt.
+        if agent_state.planning {
+            // The stock prompt explicitly instructs the model to edit.
+            messages.retain(|m| {
+                m.role != "system"
+                    || m.content.as_deref() != Some(crate::constants::agent::DEFAULT_SYSTEM_PROMPT)
+            });
+            messages.insert(0, Message::system(include_str!("plan.md")));
+        }
+        // The history keeps the user's images as files: load them now.
+        for message in messages {
+            crate::attachments::load_images(agent_state.cwd(), &self.id, &mut message.attachments);
+        }
+    }
+
+    pub(crate) async fn checked_summary(
+        &self,
+        id: &str,
+        history: &[Message],
+        prior: PriorStep,
+    ) -> Option<LlmClient> {
+        let batch = history.get(prior.history_len..)?;
+        let (assistant, results) = batch.split_first()?;
+        let calls = assistant.tool_calls.as_ref()?;
+        let ids: HashSet<_> = calls.iter().map(|c| c.id.as_str()).collect();
+        let outputs: HashSet<_> = results
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        if assistant.role != "assistant"
+            || calls.is_empty()
+            || calls.len() != ids.len()
+            || ids.contains("")
+            || ids != outputs
+            || results.len() != calls.len()
+        {
+            return None;
+        }
+        let mut tools = self.agent_state.tool_specs();
+        let mut live = self
+            .middleware_host()
+            .preview_model_request(
+                self.middleware_turn_context(id),
+                history.to_vec(),
+                &mut tools,
+            )
+            .await?;
+        self.prepare_messages(&mut live);
+        self.client()
+            .for_summary(prior.prefix, &live, &tools, batch)
     }
 
     /// Retry only the prepared model step. Never replay middleware or a tool batch.
-    /// A summary (`step_tools = None`) shares the turn's budget but streams no text to the user.
+    /// A summary shares the turn's budget but streams no text to the user.
     /// Its overflow can also drop an older exchange.
     pub(crate) async fn stream_step(
         &self,
         id: &str,
         messages: &mut Vec<Message>,
-        step_tools: Option<&[ToolSpec]>,
+        step: Step<'_>,
         cancel: &CancellationToken,
         mut recovery: Option<&mut TurnRecovery>,
     ) -> Result<Reply, LlmError> {
         if let Some(state) = recovery.as_deref() {
             state.clip_tools(messages);
         }
-        let client = self.client();
-        let tools = step_tools.unwrap_or_default();
+        let summary = !matches!(step, Step::Model(_));
+        let (client, tools, mut preferred) = match step {
+            Step::Model(tools) => (self.client(), tools, None),
+            Step::Summary(prepared) => (
+                self.client().with_web_search(false),
+                &[][..],
+                prepared.filter(|_| recovery.as_deref().is_none_or(|r| r.clips.is_empty())),
+            ),
+        };
         loop {
-            self.live_progress
-                .lock()
-                .unwrap()
-                .begin(id, step_tools.is_none());
+            self.live_progress.lock().unwrap().begin(id, summary);
             let mut handler = EventEmitter {
                 id,
                 session: self,
-                summary: step_tools.is_none(),
+                summary,
                 retry_count: 0,
                 recover_limits: recovery.is_some(),
                 output_limit: false,
                 web_search: false,
             };
-            let err = match client.stream(messages, tools, &mut handler, cancel).await {
+            let request = preferred.take();
+            let err = match request
+                .as_deref()
+                .unwrap_or(&client)
+                .stream(messages, tools, &mut handler, cancel)
+                .await
+            {
                 Ok(reply) => {
-                    let reported = reply.usage();
-                    if let Some(usage) = reported {
-                        self.record_usage(usage);
-                    }
-                    let input = {
-                        let mut meter = self.live_progress.lock().unwrap();
-                        if let Some(usage) = reported {
-                            meter.usage(Some(usage.prompt_tokens), Some(usage.completion_tokens));
+                    self.finish_step_usage(&reply);
+                    if summary
+                        && (reply.message().tool_calls.is_some()
+                            || reply
+                                .message()
+                                .response_items
+                                .iter()
+                                .any(|v| v["type"] == "web_search_call"))
+                    {
+                        if request.is_some() && !cancel.is_cancelled() {
+                            continue;
                         }
-                        let input = meter.reported_input();
-                        meter.finish();
-                        input
-                    };
-                    if reported.is_none() {
-                        if let Some(tokens) = input {
-                            // Only the prompt is known; do not invent billing counters.
-                            self.token_count.set_context_tokens(tokens);
-                            self.token_count
-                                .measure(tokens, self.history.lock().unwrap().len());
-                            self.observe_context(tokens);
-                        } else {
-                            // A successful new prompt supersedes the previous
-                            // sample even if the provider never metered it.
-                            *self.token_count.observed_context.lock().unwrap() = None;
-                        }
+                        return Err(LlmError::Other(
+                            "compaction returned a tool call instead of a summary".into(),
+                        ));
                     }
                     return Ok(reply);
+                }
+                Err(err)
+                    if request.is_some()
+                        && !cancel.is_cancelled()
+                        && rejects_prepared_summary(&err) =>
+                {
+                    continue
                 }
                 Err(err) => err,
             };
@@ -1663,7 +1735,7 @@ impl Session {
             } else if matches!(err, LlmError::ContextWindowExceeded(_)) && state.try_clip(messages)
             {
                 "Context limit reached. Retrying with shorter tool results."
-            } else if step_tools.is_none()
+            } else if summary
                 && matches!(err, LlmError::ContextWindowExceeded(_))
                 && trim_oldest_exchange(messages, true)
             {
@@ -1682,6 +1754,35 @@ impl Session {
                     message: reason.to_owned(),
                 },
             );
+        }
+    }
+
+    fn finish_step_usage(&self, reply: &Reply) {
+        let reported = reply.usage();
+        if let Some(usage) = reported {
+            self.record_usage(usage);
+        }
+        let input = {
+            let mut meter = self.live_progress.lock().unwrap();
+            if let Some(usage) = reported {
+                meter.usage(Some(usage.prompt_tokens), Some(usage.completion_tokens));
+            }
+            let input = meter.reported_input();
+            meter.finish();
+            input
+        };
+        if reported.is_none() {
+            if let Some(tokens) = input {
+                // Only the prompt is known; do not invent billing counters.
+                self.token_count.set_context_tokens(tokens);
+                self.token_count
+                    .measure(tokens, self.history.lock().unwrap().len());
+                self.observe_context(tokens);
+            } else {
+                // A successful new prompt supersedes the previous
+                // sample even if the provider never metered it.
+                *self.token_count.observed_context.lock().unwrap() = None;
+            }
         }
     }
 
