@@ -93,6 +93,11 @@ impl App {
         if !matches!(ev, CtEvent::Mouse(_)) {
             self.selection.cancel();
         }
+        self.route_term_event(ev);
+        self.sync_mentions();
+    }
+
+    fn route_term_event(&mut self, ev: CtEvent) {
         match ev {
             // Only act on key PRESS: Kitty-protocol terminals also deliver
             // Release/Repeat, which would double-fire every keystroke.
@@ -212,6 +217,13 @@ impl App {
         // While the modal is open it owns the keyboard.
         if self.modal.is_some() {
             self.on_modal_key(key);
+            self.exit_armed = false;
+            return;
+        }
+
+        // Core/editor events can replace the draft between terminal events.
+        self.sync_mentions();
+        if self.mentions.key(key, &mut self.composer) {
             self.exit_armed = false;
             return;
         }
