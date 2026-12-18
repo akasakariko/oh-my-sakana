@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
-use crate::protocol::{EventMsg, TaskStatus, TaskStep};
+use crate::session::task_checklist::{TaskStatus, TaskStep, TASKS_MODULE, UPDATE_TASKS};
 use crate::tools::registry::ModuleSpec;
 use crate::tools::tooldefs::{ToolArgs, ToolImpl, ToolOutput};
 use crate::tools::ToolCapability;
@@ -23,7 +23,7 @@ const MAX_LABEL_CHARS: usize = 160;
 impl BuiltinModule for TasksModule {
     fn spec(&self) -> ModuleSpec {
         ModuleSpec::new(
-            "@std/tasks",
+            TASKS_MODULE,
             "Task checklist",
             "Show explicit progress on the current turn.",
             true,
@@ -38,7 +38,7 @@ impl BuiltinModule for TasksModule {
 fn spec() -> ToolSpec {
     serde_json::from_value(json!({
         "type": "function",
-        "name": "update_tasks",
+        "name": UPDATE_TASKS,
         "description": "Show the user your progress on a multi-step task in this turn. Send the full ordered checklist each time, explicitly marking each step's current status. Use concise labels and at most one active step. An empty list clears it. This does not execute steps or change the approved plan.",
         "parameters": {
             "type": "object", "additionalProperties": false,
@@ -97,7 +97,10 @@ async fn update_tasks(args: ToolArgs) -> anyhow::Result<ToolOutput> {
     let steps = parse(args.args)?;
     ensure!(!args.cancel.is_cancelled(), "task update cancelled");
     args.agent_state
-        .emit(&turn.id, EventMsg::TaskChecklistUpdated { steps });
+        .task_checklist
+        .as_ref()
+        .context("the frontend did not enable task checklist updates")?
+        .publish(&turn.id, &turn.call_id, steps);
     Ok(ToolOutput::text("Updated the task checklist."))
 }
 

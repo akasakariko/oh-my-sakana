@@ -745,21 +745,21 @@ mod checklist_tests {
 
     #[tokio::test]
     async fn explicit_updates_only_replace_the_current_turn_and_preserve_visibility() {
-        use sakanacode_core::protocol::{TaskStatus, TaskStep};
+        use sakanacode_core::session::task_checklist::{TaskStatus, TaskStep};
 
         let mut app = mk();
         app.implement_plan("1. Approved step".into(), false);
         let id = turn_id(&app).unwrap();
-        let update = |label: &str| EventMsg::TaskChecklistUpdated {
-            steps: vec![TaskStep {
+        let update = |label: &str| {
+            vec![TaskStep {
                 label: label.to_owned(),
                 status: TaskStatus::Completed,
-            }],
+            }]
         };
-        app.on_core_event(ev("another-turn", update("Old update")));
+        app.on_task_checklist_update("another-turn", update("Old update"));
         assert!(paint(&mut app, 40).1.contains("approved plan"));
         app.on_term_event(ctrl('t'));
-        app.on_core_event(ev(&id, update("Finished step")));
+        app.on_task_checklist_update(&id, update("Finished step"));
         assert!(!paint(&mut app, 40).1.contains("Tasks 1/1"));
         app.on_term_event(ctrl('t'));
         let text = paint(&mut app, 40).1;
@@ -768,10 +768,10 @@ mod checklist_tests {
                 && text.contains("agent update")
                 && text.contains("[x] Finished step")
         );
-        app.on_core_event(ev(&id, EventMsg::TaskChecklistUpdated { steps: vec![] }));
+        app.on_task_checklist_update(&id, vec![]);
         assert!(!paint(&mut app, 40).1.contains("Tasks"));
         app.on_core_event(ev(&id, EventMsg::TurnComplete));
-        app.on_core_event(ev(&id, update("Late update")));
+        app.on_task_checklist_update(&id, update("Late update"));
         assert!(!paint(&mut app, 40).1.contains("Late update"));
     }
 

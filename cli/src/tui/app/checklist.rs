@@ -4,9 +4,20 @@
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use sakanacode_core::protocol::{TaskStatus as State, TaskStep};
+use sakanacode_core::session::task_checklist::{TaskStatus as State, TaskStep};
 
+use super::{op::Operation, App};
 use crate::tui::theme;
+
+impl App {
+    pub(in crate::tui) fn on_task_checklist_update(&mut self, turn_id: &str, steps: Vec<TaskStep>) {
+        if matches!(&self.op, Operation::Turn(turn) if turn.id == turn_id)
+            && self.planning.is_none()
+        {
+            self.checklist.replace_live(steps);
+        }
+    }
+}
 
 fn row(state: State, label: &str) -> Line<'static> {
     let (mark, color) = match state {

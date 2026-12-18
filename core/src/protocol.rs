@@ -267,27 +267,6 @@ pub enum QueueMessageState {
     Steered,
 }
 
-/// The agent's explicitly reported state, not a measurement of work performed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum TaskStatus {
-    Pending,
-    Active,
-    Completed,
-    Failed,
-    Skipped,
-}
-
-/// One entry in a turn's current checklist, in display order.
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(export)]
-pub struct TaskStep {
-    pub label: String,
-    pub status: TaskStatus,
-}
-
 /// Core → frontend payloads.
 ///
 /// Invariant: every turn emits exactly one `TurnStarted` followed by exactly
@@ -438,9 +417,6 @@ pub enum EventMsg {
         error_code: String,
         params: serde_json::Value,
     },
-    /// Replace this turn's advisory checklist. This is emitted by the actual
-    /// builtin, never synthesized from tool output or assistant messages.
-    TaskChecklistUpdated { steps: Vec<TaskStep> },
 }
 
 impl EventMsg {

@@ -107,7 +107,6 @@ mod tests {
             "wait_sub_tasks",
             "run_sub_agent",
             "continue",
-            "update_tasks",
         ] {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }

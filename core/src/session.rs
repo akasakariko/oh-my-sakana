@@ -9,6 +9,7 @@ mod error;
 mod headless;
 mod progress;
 pub mod store;
+pub mod task_checklist;
 mod trusted_repos;
 
 pub use error::{OpenSessionError, SessionError};
