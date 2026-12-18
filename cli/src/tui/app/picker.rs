@@ -3,7 +3,7 @@
 //! type owns the steps, the selections, and the list rows.
 
 use ratatui::text::{Line, Span};
-use sakanacode_core::model_catalog;
+use sakanacode_core::{model_catalog, providers};
 
 use super::super::ui;
 
@@ -45,13 +45,13 @@ fn effort_rows(model: &str) -> Vec<Option<String>> {
 /// and the session's own, each in endpoint order.
 fn listed_models(
     known: &[String],
-    current: &str,
+    is_current: impl Fn(&str) -> bool,
     preferred: impl Fn(&str) -> bool,
     representative: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     let (mut models, rest): (Vec<String>, Vec<String>) = known
         .iter()
-        .filter(|m| preferred(m) || representative(m) || *m == current)
+        .filter(|m| preferred(m) || representative(m) || is_current(m))
         .cloned()
         .partition(|m| preferred(m));
     models.extend(rest);
@@ -77,21 +77,28 @@ impl ModelPicker {
         current_effort: Option<&str>,
         known_models: Option<&[String]>,
     ) -> Self {
+        // A catalog refresh can qualify a previously bare model after a new
+        // provider is registered. Match the provider and full wire slug.
+        let live = providers::selection(current_model).ok();
+        let is_current = |candidate: &str| {
+            candidate == current_model
+                || live.is_some_and(|(provider, slug)| {
+                    providers::selection(candidate).is_ok_and(|(other, candidate_slug)| {
+                        provider.id == other.id && slug == candidate_slug
+                    })
+                })
+        };
         let models = match known_models {
             Some(known) if !known.is_empty() => {
                 let mut listed = listed_models(
                     known,
-                    current_model,
+                    is_current,
                     model_catalog::is_preferred,
                     model_catalog::is_representative,
                 );
-                if sakanacode_core::providers::configured().len() > 1 {
+                if providers::configured().len() > 1 {
                     // Stable sort retains each provider's preferred-first order.
-                    listed.sort_by_key(|id| {
-                        sakanacode_core::providers::selection(id)
-                            .ok()
-                            .map(|(p, _)| &p.id)
-                    });
+                    listed.sort_by_key(|id| providers::selection(id).ok().map(|(p, _)| &p.id));
                 }
                 // Never an empty list: the selection indexes into it.
                 if listed.is_empty() {
@@ -100,7 +107,7 @@ impl ModelPicker {
                     listed
                 }
             }
-            _ if sakanacode_core::providers::configured().len() > 1 => {
+            _ if providers::configured().len() > 1 => {
                 vec![current_model.to_owned()]
             }
             _ => {
@@ -112,7 +119,7 @@ impl ModelPicker {
                 models
             }
         };
-        let model_idx = models.iter().position(|m| m == current_model).unwrap_or(0);
+        let model_idx = models.iter().position(|m| is_current(m)).unwrap_or(0);
 
         let efforts = effort_rows(current_model);
         let effort_idx = efforts
@@ -205,7 +212,7 @@ impl ModelPicker {
                 .models
                 .iter()
                 .map(|m| {
-                    let name = sakanacode_core::providers::selection(m)
+                    let name = providers::selection(m)
                         .ok()
                         .filter(|(p, _)| p.is_chatgpt())
                         .and_then(|(_, slug)| sakanacode_core::chatgpt::display_name(slug))
@@ -307,8 +314,14 @@ mod tests {
     #[test]
     fn lists_preferred_models_first_and_hides_the_other_pinned_versions() {
         let known = ["fugu", "fugu-v1", "fugu-v2", "fugu-ultra", "fugu-ultra-v1"].map(String::from);
-        let listed =
-            |current| listed_models(&known, current, |m| m == "fugu-v2", |m| !m.contains("-v"));
+        let listed = |current| {
+            listed_models(
+                &known,
+                |m| m == current,
+                |m| m == "fugu-v2",
+                |m| !m.contains("-v"),
+            )
+        };
         assert_eq!(listed("fugu"), ["fugu-v2", "fugu", "fugu-ultra"]);
         // The session's own pinned version stays listed, in endpoint order.
         assert_eq!(

@@ -16,12 +16,13 @@ import sys
 import tempfile
 import termios
 import threading
+from types import SimpleNamespace
 import time
 import urllib.parse
 import urllib.request
 
-from login_picker import visible
-from provider_presets import QuietHandler, ephemeral_tls
+from login_picker import terminal, visible
+from provider_presets import ModelAPI, QuietHandler, ephemeral_tls
 from provider_switch import Endpoint
 
 AUTH = "auth.openai.com"
@@ -35,12 +36,27 @@ def b64(data):
 
 class Proxy(QuietHandler):
     def do_CONNECT(self):
-        if self.path not in {AUTH + ":443", API + ":443"}:
+        if self.path not in {AUTH + ":443", API + ":443", "opencode.ai:443"}:
             return self.send_error(403)
         self.send_response_only(200, "Connection Established")
         self.end_headers()
         with self.server.tls.wrap_socket(self.connection, server_side=True) as sock:
-            OpenAI(sock, self.client_address, self.server)
+            if self.path == "opencode.ai:443":
+                GoAPI(sock, self.client_address, self.server.go)
+            else:
+                OpenAI(sock, self.client_address, self.server)
+
+
+class GoAPI(ModelAPI):
+    def do_GET(self):
+        if self.server.release_catalog is None:
+            return super().do_GET()
+        if service := self.fixture(2):
+            self.server.catalog_requested.set()
+            if not self.server.release_catalog.wait(timeout=60):
+                return self.send_error(504)
+            models = [dict(service[4][0], id="other-chat"), *service[4]]
+            self.body(json.dumps({"data": models}).encode(), "application/json")
 
 
 class OpenAI(QuietHandler):
@@ -58,10 +74,10 @@ class OpenAI(QuietHandler):
             return self.reply({"keys": [self.server.jwk]})
         if (host, self.path) == (API, "/v1/models") and self.authorized():
             return self.reply({"models": [{
-                "slug": "fixture-model", "visibility": "list",
+                "slug": slug, "visibility": "list",
                 "default_reasoning_level": "medium",
                 "supported_reasoning_levels": self.server.efforts,
-            }]})
+            } for slug in self.server.slugs]})
         self.send_error(404)
 
     def authorized(self):
@@ -98,7 +114,7 @@ class OpenAI(QuietHandler):
         self.send_error(404)
 
 
-def exercise(binary, root, fixture, gateway=None):
+def setup(root, fixture):
     root.mkdir()
     work = root / "work"
     work.mkdir()
@@ -113,6 +129,29 @@ def exercise(binary, root, fixture, gateway=None):
            "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}"}
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
         env["XDG_CACHE_HOME"] = cache
+    return work, capture, env
+
+
+def browser_opened(capture):
+    deadline = time.monotonic() + 15
+    while not capture.exists() or not capture.read_text().endswith("\n"):
+        assert time.monotonic() < deadline, "browser did not launch"
+        time.sleep(.05)
+
+
+def callback(capture, fixture, denied=False):
+    params = urllib.parse.parse_qs(urllib.parse.urlsplit(capture.read_text()).query)
+    fixture.challenge, fixture.nonce = params["code_challenge"][0], params["nonce"][0]
+    result = {"error": "access_denied"} if denied else {
+        "code": "fixture-grant", "client_id": "fixture-registered",
+    }
+    url = params["redirect_uri"][0] + "?" + urllib.parse.urlencode({"state": params["state"][0], **result})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=5) as r:
+        assert r.status == 200
+
+
+def exercise(binary, root, fixture, gateway=None):
+    work, capture, env = setup(root, fixture)
     if gateway:
         config = root / "cfg"
         config.mkdir()
@@ -195,11 +234,7 @@ def exercise(binary, root, fixture, gateway=None):
             wait(lambda: capture.read_text().endswith("\n") and capture.read_text() != first_url,
                  "fresh authorization attempt")
             first_url = capture.read_text()
-            grant = urllib.parse.parse_qs(urllib.parse.urlsplit(first_url).query)
-            denied = grant["redirect_uri"][0] + "?" + urllib.parse.urlencode(
-                {"state": grant["state"][0], "error": "access_denied"})
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(denied, timeout=5) as r:
-                assert r.status == 200
+            callback(capture, fixture, denied=True)
             wait(lambda: visible(screen, "authorization denied or cancelled"), "failed sign-in")
             assert state.read_bytes() == before
             os.write(master, b"\x1b[200~" + DRAFT.encode() + b"\x1b[201~")
@@ -209,13 +244,7 @@ def exercise(binary, root, fixture, gateway=None):
         subscription()
         wait(lambda: capture.read_text().endswith("\n") and capture.read_text() != first_url,
              "second browser attempt")
-        params = urllib.parse.parse_qs(urllib.parse.urlsplit(capture.read_text()).query)
-        fixture.challenge, fixture.nonce = params["code_challenge"][0], params["nonce"][0]
-        callback = params["redirect_uri"][0] + "?" + urllib.parse.urlencode({
-            "state": params["state"][0], "code": "fixture-grant", "client_id": "fixture-registered",
-        })
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(callback, timeout=5) as r:
-            assert r.status == 200
+        callback(capture, fixture)
         wait(lambda: b"Signed in to ChatGPT" in screen, "browser approval")
         assert not fixture.posts, "login submitted the pending draft"
         # Leave the signed-in process alive; a fresh process must not depend
@@ -293,11 +322,195 @@ def exercise(binary, root, fixture, gateway=None):
     resume("medium", ["--model", "fixture-model", "--effort", "retired"], warning=True)
 
 
+def active_registration(binary, root, fixture):
+    work, capture, env = setup(root, fixture)
+    # The file backend persists API keys only in this isolated HOME's default
+    # credential directory, not an arbitrary SAKANA_HOME.
+    cfg = root / ".sakana"
+    env["SAKANA_HOME"] = str(cfg)
+    state = cfg / "state.json"
+    go = fixture.go
+
+    with terminal(binary, env, work) as (send, see, paste, submit, _):
+        see("Use /login")
+        submit("/login")
+        see("Sign in to OMS")
+        send(b"\x1b[B")
+        time.sleep(.1)
+        send(b"\r")
+        see("API key provider")
+        send(b"\x1b[B" * 2)
+        time.sleep(.1)
+        send(b"\r")
+        see("API key (hidden)")
+        paste(go.keys["opencode.ai"])
+        send(b"\r")
+        see("Use /model to select a model")
+        submit("/model opencode-go/kimi-k3")
+        see("Model")
+        submit("before registration")
+        see("answer-opencode-go")
+        see("state=done:app=")
+        before = state.read_bytes()
+        sid = go.posts[-1][3]
+        assert sid and len(go.posts) == 1
+
+        # Exercise both command paths and a cancelled/failed browser grant.
+        submit("/login")
+        see("Sign in to OMS")
+        send(b"\r")
+        see("Subscription provider")
+        send(b"\r")
+        browser_opened(capture)
+        send(b"\x1b")
+        see("Sign-in cancelled")
+        for denied in (True, False):
+            count = len(go.posts)
+            capture.unlink(missing_ok=True)
+            submit("/login chatgpt")
+            browser_opened(capture)
+            callback(capture, fixture, denied)
+            see("authorization denied or cancelled" if denied else "Current model unchanged")
+            assert state.read_bytes() == before and not fixture.posts and len(go.posts) == count
+            if denied:
+                submit("after declined login")
+                see("state=done:app=")
+                assert len(go.posts) == count + 1 and go.posts[-1][3] == sid
+
+        submit("/model")
+        see("chatgpt/fixture-model")
+        send(b"\x1b")
+        time.sleep(.2)
+        submit("still on Go")
+        see("answer-opencode-go")
+        see("state=done:app=")
+        assert len(go.posts) == 3 and not fixture.posts and go.posts[-1][3] == sid
+        same_provider = json.dumps(go.posts[-1][1]["input"])
+        assert "before registration" in same_provider and "only-for-go" in same_provider
+
+        with terminal(binary, env, work) as (key, ready, _, ask, _):
+            ready("kimi-k3")
+            ask("/model")
+            ready("chatgpt/fixture-model")
+            key(b"\x1b")
+            time.sleep(.2)
+            ask("fresh process on Go")
+            ready("answer-opencode-go")
+            assert go.posts[-1][3] != sid and not fixture.posts
+            assert state.read_bytes() == before
+
+        submit("/model chatgpt/fixture-model")
+        see("Model")
+        assert not fixture.posts
+        submit("explicitly switched")
+        see("mock-answer")
+        assert len(fixture.posts) == 1 and fixture.session_ids == [sid]
+        inputs = json.dumps(fixture.posts[0]["input"])
+        assert "still on Go" in inputs and "explicitly switched" in inputs
+        assert "opaque-go" not in inputs and "only-for-go" not in inputs
+        assert json.loads(state.read_text())["provider"] == "builtin/chatgpt"
+        see("state=done:app=")
+        capture.unlink()
+        submit("/login chatgpt")
+        see("Signed in to ChatGPT")
+        assert not capture.exists() and len(fixture.posts) == 1
+        submit("after saved ChatGPT login")
+        deadline = time.monotonic() + 15
+        while len(fixture.posts) == 1:
+            assert time.monotonic() < deadline, "no new request after reusing ChatGPT login"
+            time.sleep(.05)
+        assert fixture.session_ids == [sid, sid]
+        assert "explicitly switched" in json.dumps(fixture.posts[-1]["input"])
+
+
+def sole_provider_registration(binary, root, fixture):
+    work, capture, env = setup(root, fixture)
+    cfg = root / "cfg"
+    cfg.mkdir()
+    # With one provider at launch, the live model reference is unqualified.
+    (cfg / "providers.json").write_text(json.dumps({"providers": [{"builtin": "opencode-go"}]}))
+    go = fixture.go
+    env["OPENCODE_API_KEY"] = go.keys["opencode.ai"]
+    fixture.slugs = ["kimi-k3"]  # The other provider offers the same wire slug.
+    with terminal(binary, env, work, "--model", "kimi-k3") as (send, see, _, submit, _):
+        see("Ask OMS")
+        before = len(go.posts)
+        submit("before registering another provider")
+        see("state=done:app=")
+        assert len(go.posts) == before + 1
+        sid = go.posts[-1][3]
+        assert sid
+        submit("/login chatgpt")
+        browser_opened(capture)
+        callback(capture, fixture)
+        see("Current model unchanged")
+        assert not fixture.posts and not (cfg / "state.json").exists()
+
+        submit("/model")
+        see("chatgpt/kimi-k3")
+        see("opencode-go/kimi-k3")
+        send(b"\r")
+        see("Reasoning effort for opencode-go/kimi-k3")
+        send(b"\r")
+        see("Model")
+        assert json.loads((cfg / "state.json").read_text())["provider"] == "builtin/opencode-go"
+        submit("after confirming current model")
+        see("state=done:app=")
+        assert not fixture.posts and len(go.posts) == before + 2
+        assert go.posts[-1][3] == sid and go.posts[-1][1]["model"] == "kimi-k3"
+        assert "only-for-go" in json.dumps(go.posts[-1][1]["input"])
+
+
+def delayed_catalog_registration(binary, root, fixture):
+    work, capture, env = setup(root, fixture)
+    cfg = root / "cfg"
+    go = fixture.go
+    env["SAKANA_PROVIDER"] = "opencode-go"
+    env["OPENCODE_API_KEY"] = go.keys["opencode.ai"]
+    go.catalog_requested = threading.Event()
+    go.release_catalog = threading.Event()
+    try:
+        with terminal(binary, env, work) as (send, see, _, submit, _):
+            see("Ask OMS")
+            assert go.catalog_requested.wait(15)
+            before = len(go.posts)
+            submit("before delayed catalog")
+            see("state=done:app=")
+            assert len(go.posts) == before + 1
+            assert go.posts[-1][1]["model"] == "kimi-k3"
+            sid = go.posts[-1][3]
+
+            submit("/login chatgpt")
+            browser_opened(capture)
+            callback(capture, fixture)
+            see("Current model unchanged")
+            go.release_catalog.set()
+            deadline = time.monotonic() + 15
+            catalog = cfg / "models.json"
+            while "other-chat" not in catalog.read_text():
+                assert time.monotonic() < deadline, "Go catalog did not arrive"
+                time.sleep(.05)
+            # Opening and cancelling the picker confirms the catalog reached the
+            # UI. Nothing is selected; the next prompt must keep the live model.
+            submit("/model")
+            see("opencode-go/other-chat")
+            send(b"\x1b")
+            time.sleep(.2)
+            submit("after delayed catalog")
+            see("state=done:app=")
+            assert len(go.posts) == before + 2 and go.posts[-1][3] == sid
+            assert go.posts[-1][1]["model"] == "kimi-k3"
+            assert not fixture.posts and not (cfg / "state.json").exists()
+    finally:
+        go.release_catalog.set()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as fixture:
-            fixture.tls = ephemeral_tls(root, [AUTH, API])
+            fixture.tls = ephemeral_tls(root, [AUTH, API, "opencode.ai"])
+            fixture.go = SimpleNamespace(keys={"opencode.ai": "go-fixture-key"}, posts=[], release_catalog=None)
             fixture.signing_key = root / "leaf.key"
             modulus = subprocess.check_output(
                 ["openssl", "rsa", "-in", fixture.signing_key, "-modulus", "-noout"],
@@ -307,6 +520,7 @@ if __name__ == "__main__":
             fixture.posts = []
             fixture.session_ids = []
             fixture.efforts = ["low", "medium", "high"]
+            fixture.slugs = ["fixture-model"]
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             try:
                 binary = os.path.abspath(sys.argv[1])
@@ -315,6 +529,15 @@ if __name__ == "__main__":
                 fixture.session_ids.clear()
                 with Endpoint("local", 16000, "low") as gateway:
                     exercise(binary, root / "api-default", fixture, gateway)
+                fixture.posts.clear()
+                fixture.session_ids.clear()
+                active_registration(binary, root / "active-go", fixture)
+                fixture.posts.clear()
+                fixture.session_ids.clear()
+                sole_provider_registration(binary, root / "sole-provider", fixture)
+                fixture.posts.clear()
+                fixture.session_ids.clear()
+                delayed_catalog_registration(binary, root / "delayed-catalog", fixture)
             finally:
                 fixture.shutdown()
-    print("PASS: signed-out and API-default login, draft safety, and cold-catalog effort resume")
+    print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume, active Go registration, model preselection, and delayed catalog discovery")
