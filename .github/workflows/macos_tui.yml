@@ -74,22 +74,20 @@ jobs:
         run: cargo build --locked --manifest-path cli/Cargo.toml
       # Same headless terminal exercises the Ubuntu cli job runs, now against
       # a native macOS binary (PTY, termios, clipboard cfg paths included).
+      # Each script gets a marker and a hard timeout so a macOS-only hang
+      # fails in minutes and names the script, instead of eating the job
+      # timeout anonymously (the first run hung >10 min with no marker).
       - name: Exercise the headless CLI and terminal
         run: |
-          python3 cli/tests/headless_resume.py cli/target/debug/oms
-          python3 cli/tests/headless_tool_status.py cli/target/debug/oms
-          python3 cli/tests/local_trace.py cli/target/debug/oms
-          python3 cli/tests/provider_switch.py cli/target/debug/oms
-          python3 cli/tests/turn_progress.py cli/target/debug/oms
-          python3 cli/tests/pending_messages.py cli/target/debug/oms
-          python3 cli/tests/prompt_selection.py cli/target/debug/oms
-          python3 cli/tests/scroll_profile.py cli/target/debug/oms
-          python3 cli/tests/tool_view.py cli/target/debug/oms
-          python3 cli/tests/worktree_diff.py cli/target/debug/oms
-          python3 cli/tests/file_mentions.py cli/target/debug/oms
-          python3 cli/tests/provider_presets.py cli/target/debug/oms
-          python3 cli/tests/plan_review.py cli/target/debug/oms
-          python3 cli/tests/login_picker.py cli/target/debug/oms
-          python3 cli/tests/login_smoke.py cli/target/debug/oms
+          for script in \
+            headless_resume headless_tool_status local_trace provider_switch \
+            turn_progress pending_messages prompt_selection scroll_profile \
+            tool_view worktree_diff file_mentions provider_presets \
+            plan_review login_picker login_smoke; do
+            echo "::group::$script"
+            perl -e 'alarm shift; exec @ARGV' 240 \
+              python3 -u "cli/tests/$script.py" cli/target/debug/oms
+            echo "::endgroup::"
+          done
       - name: Exercise headless limit recovery against a local Responses server
         run: python3 cli/tests/headless_limits.py cli/target/debug/oms
