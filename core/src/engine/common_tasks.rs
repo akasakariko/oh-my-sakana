@@ -107,6 +107,8 @@ async fn stream_summary_with_trim(
             Ok(reply) => return Ok(reply.message().content.clone().unwrap_or_default()),
             Err(LlmError::ContextWindowExceeded(msg)) if recovery.is_none() => {
                 if trim_oldest_exchange(&mut input, false) {
+                    crate::local_trace::Span::start(crate::local_trace::Kind::RetryRecovery)
+                        .finish(crate::local_trace::Outcome::Ok);
                     continue;
                 }
                 // Trimmed everything and it still overflows: the summarization
@@ -181,6 +183,25 @@ fn with_llm_code(message: anyhow::Error, error: &LlmError) -> Coded<anyhow::Erro
 /// codex, the summary and kept messages are all `user` messages; the system
 /// prefix leads the replacement.
 pub async fn run_compaction(
+    session: &Session,
+    id: &str,
+    reason: CompactionReason,
+    cancel: &CancellationToken,
+    recovery: Option<&mut TurnRecovery>,
+) -> Result<bool, Coded<anyhow::Error>> {
+    use crate::local_trace::{Kind, Outcome, Span};
+    let span = Span::start(Kind::Compaction);
+    let result = compact(session, id, reason, cancel, recovery).await;
+    span.finish(match result {
+        Err(_) => Outcome::Error,
+        Ok(false) if cancel.is_cancelled() => Outcome::Cancelled,
+        Ok(false) => Outcome::Skipped,
+        Ok(true) => Outcome::Ok,
+    });
+    result
+}
+
+async fn compact(
     session: &Session,
     id: &str,
     reason: CompactionReason,
