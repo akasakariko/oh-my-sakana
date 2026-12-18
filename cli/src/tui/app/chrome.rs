@@ -77,7 +77,12 @@ impl App {
         } else {
             slash::match_count(&self.composer.text, &self.ext_cmds)
         };
-        base + matches.min(room) as u16
+        let extra = if matches == 0 && self.history_search.is_none() {
+            self.checklist.rows(room.min(usize::from(height / 4)))
+        } else {
+            matches.min(room)
+        };
+        base + extra as u16
     }
 
     /// Paint the pinned footer (activity, palette, composer, status)
@@ -107,16 +112,29 @@ impl App {
         }
         let palette = self.palette_lines(area.width, area.height.saturating_sub(live.len() as u16));
 
+        let checklist = if palette.is_empty() && self.history_search.is_none() {
+            let room = area
+                .height
+                .saturating_sub(live.len() as u16 + self.composer_height(area.width));
+            self.checklist.lines(usize::from(room))
+        } else {
+            Vec::new()
+        };
         let chunks = Layout::vertical([
             Constraint::Length(live.len() as u16),
-            Constraint::Length(palette.len() as u16),
+            Constraint::Length((checklist.len() + palette.len()) as u16),
             Constraint::Min(0),    // composer
             Constraint::Length(1), // status line
         ])
         .split(area);
 
         Paragraph::new(live).render(chunks[0], buf);
-        Paragraph::new(palette).render(chunks[1], buf);
+        Paragraph::new(if checklist.is_empty() {
+            palette
+        } else {
+            checklist
+        })
+        .render(chunks[1], buf);
         let cursor = self.render_composer_into(buf, chunks[2], screen_offset);
         self.render_status_into(buf, chunks[3]);
         cursor

@@ -9,7 +9,7 @@ import threading
 import time
 from unittest.mock import patch
 
-from login_picker import terminal
+from login_picker import terminal, visible
 from provider_presets import Loopback, ModelAPI, SERVICES, ephemeral_tls
 
 MODEL = "deepseek-v4.1-flash"
@@ -47,7 +47,7 @@ def run(binary, root, fixture, fresh, baseline):
     unframed = BODY if fresh else "Here is the proposal:\n" + TAGGED + "\nPlease review."
     fixture.answers = ["<proposed_plan>Original proposal for review.</proposed_plan>", unframed, "implementation response"]
     fixture.requests = []
-    with terminal(binary, env, work, "--model", "opencode-go/" + MODEL) as (send, see, paste, submit, _):
+    with terminal(binary, env, work, "--model", "opencode-go/" + MODEL) as (send, see, paste, submit, stream):
         see("enter send")
         submit("/plan Discuss sentinel-79")
         see(PICKER)
@@ -77,6 +77,23 @@ def run(binary, root, fixture, fresh, baseline):
         time.sleep(.15)
         send(b"\r")
         see("implementation response")
+        header = "Tasks 0/2"
+        if "--before-checklist" not in sys.argv:
+            see(header)
+        paste("unsent-checklist-draft")
+        see("unsent-checklist-draft")
+        send(b"\x14")  # hide; the composer retains the draft
+        time.sleep(.15)
+        send(b"!")
+        see("unsent-checklist-draft!")
+        send(b"\x14")  # show: the same explicit two steps, neither inferred done
+        if "--before-checklist" in sys.argv:
+            send(b"?")
+            see("unsent-checklist-draft!?")
+            assert not visible(stream, header), "expected pre-feature binary"
+        else:
+            see(header)
+            see("Check the heading in the fixture.")
     assert len(fixture.requests) == 3 and not fixture.answers
     old_id = fixture.requests[0][0]
     new_id, implementation = fixture.requests[-1]
