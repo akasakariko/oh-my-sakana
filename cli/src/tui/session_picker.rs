@@ -30,6 +30,7 @@
 
 use std::path::Path;
 
+use super::input::TerminalEvents;
 use crate::sessions::{PreviewLine, SessionSummary};
 use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -37,7 +38,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use sakanacode_core::session::store::SessionStore;
-use tokio::sync::mpsc;
 
 use super::terminal::TerminalGuard;
 use super::theme;
@@ -825,7 +825,7 @@ fn short_session_id(id: &str) -> String {
 /// changes when a key does something, so it repaints on input alone.
 pub async fn run(
     guard: &mut TerminalGuard,
-    term_rx: &mut mpsc::UnboundedReceiver<CtEvent>,
+    term_rx: &mut TerminalEvents,
     sessions: Vec<SessionSummary>,
     current_id: Option<String>,
     context: Context,
