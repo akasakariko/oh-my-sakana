@@ -229,7 +229,7 @@ async fn compact(
     let tokens_before = session.compaction_tokens();
 
     // Input = the whole current history + the summarization request.
-    let mut input = snapshot.clone();
+    let mut input = session.with_current_default_prompt(snapshot.clone());
     input.push(Message::user(SUMMARIZATION_PROMPT));
 
     let optimized = if let Some(prior) = prior {

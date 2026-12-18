@@ -4,6 +4,11 @@
 system prompt from a MiniJinja template before every model call. The rendered
 template is authoritative: the previous base system prompt is not appended.
 
+The default template identifies the root agent as **Oh My Sakana (OMS)**.
+Its active model line comes from the current call, not the agent name or the
+project name. When the host supplies no model, the prompt says it is unknown;
+a model ID alone is not evidence of the provider.
+
 It runs at `model.before_call` with `priority = 100`, before the embedded
 `agents_md_loader` module (default priority `0`). The loader therefore receives
 the rendered prompt and appends project `AGENTS.md` instructions to it.

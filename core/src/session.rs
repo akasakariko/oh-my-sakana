@@ -30,7 +30,10 @@ use crate::agent::{AgentState, MailType};
 use crate::client::message::{Message, Reply};
 use crate::client::protocol::{ToolCall, ToolSpec, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
-use crate::constants::agent::{DEFAULT_AUTO_CONTINUATION_LIMIT, TASK_STOP_GRACE};
+use crate::constants::agent::{
+    DEFAULT_AUTO_CONTINUATION_LIMIT, DEFAULT_SYSTEM_PROMPT, LEGACY_DEFAULT_SYSTEM_PROMPT,
+    TASK_STOP_GRACE,
+};
 use crate::constants::envkey::AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIMIT_ENV;
 use crate::constants::envkey::AUTO_CONTINUATION_LIMIT as AUTO_CONTINUATION_LIMIT_ENV;
 use crate::constants::session_store::LIVE_TOOL_IMAGE_BUDGET;
@@ -1516,7 +1519,7 @@ impl Session {
         mut recovery: Option<&mut TurnRecovery>,
     ) -> Result<(Message, Option<PriorStep>), SessionError> {
         let agent_state = self.agent_state();
-        let history = self.messages();
+        let history = self.with_current_default_prompt(self.messages());
         let history_len = history.len();
         let mut prior = None;
         let mut tool_specs = agent_state.tool_specs();
@@ -1597,6 +1600,34 @@ impl Session {
         Ok((reply_msg, prior))
     }
 
+    /// Add model facts to the built-in root prompt on the request copy only.
+    /// Middleware can still replace it and the transcript keeps its original seed.
+    pub(crate) fn with_current_default_prompt(&self, mut messages: Vec<Message>) -> Vec<Message> {
+        if self.is_subagent
+            || self.agent_state.planning
+            || !self.agent_state.uses_default_system_prompt()
+        {
+            return messages;
+        }
+        let Some(message) = messages.first_mut().filter(|message| {
+            message.role == "system"
+                && matches!(
+                    message.content.as_deref(),
+                    Some(DEFAULT_SYSTEM_PROMPT | LEGACY_DEFAULT_SYSTEM_PROMPT)
+                )
+        }) else {
+            return messages;
+        };
+        let model = self
+            .agent_state
+            .client()
+            .model_id()
+            .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+            .unwrap_or("unknown");
+        message.content = Some(format!("{DEFAULT_SYSTEM_PROMPT}\nActive model: {model}."));
+        messages
+    }
+
     fn prepare_messages(&self, messages: &mut Vec<Message>) {
         let agent_state = &self.agent_state;
         // A request-scoped instruction, never written into the transcript:
@@ -1605,7 +1636,10 @@ impl Session {
             // The stock prompt explicitly instructs the model to edit.
             messages.retain(|m| {
                 m.role != "system"
-                    || m.content.as_deref() != Some(crate::constants::agent::DEFAULT_SYSTEM_PROMPT)
+                    || !matches!(
+                        m.content.as_deref(),
+                        Some(DEFAULT_SYSTEM_PROMPT | LEGACY_DEFAULT_SYSTEM_PROMPT)
+                    )
             });
             messages.insert(0, Message::system(include_str!("plan.md")));
         }
@@ -1644,7 +1678,7 @@ impl Session {
             .middleware_host()
             .preview_model_request(
                 self.middleware_turn_context(id),
-                history.to_vec(),
+                self.with_current_default_prompt(history.to_vec()),
                 &mut tools,
             )
             .await?;
@@ -2560,6 +2594,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fallback_prompt_uses_the_current_model_and_preserves_saved_instructions() {
+        use crate::client::mock::{completion_response, request_has_message};
+        use crate::project_config::MiddlewareActivation;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("ok"))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "first-model");
+        let ordinary = |client| {
+            AgentState::new(client, cwd.path()).with_middleware_activation_config(
+                MiddlewareActivation {
+                    enabled: false,
+                    ..Default::default()
+                },
+            )
+        };
+        let cancel = CancellationToken::new();
+        let fresh = Session::new("fresh-fallback", Arc::new(ordinary(client.clone())));
+        fresh.record(Message::user("Which model are you?"));
+        fresh.call_llm("fresh", &cancel).await.unwrap();
+
+        const CUSTOM: &str = "Keep replies concise.";
+        {
+            let saved = Transcript::open(cwd.path(), "previous-version");
+            assert!(saved.append(&Record::message(Message::system(
+                LEGACY_DEFAULT_SYSTEM_PROMPT
+            ))));
+            assert!(saved.append(&Record::message(Message::system(CUSTOM))));
+            // Even an exact match for the old default is not a system prompt here.
+            assert!(saved.append(&Record::message(Message::user(
+                LEGACY_DEFAULT_SYSTEM_PROMPT
+            ))));
+        }
+        let switched = client.clone().with_model("other/model");
+        let resumed = Session::resume(
+            "previous-version".into(),
+            Arc::new(ordinary(switched.clone())),
+        )
+        .unwrap();
+        resumed.call_llm("resumed", &cancel).await.unwrap();
+        assert_eq!(
+            resumed.messages()[0].content.as_deref(),
+            Some(LEGACY_DEFAULT_SYSTEM_PROMPT)
+        );
+        drop(resumed);
+
+        let planner = Arc::new(AgentState::planner(switched, cwd.path()));
+        let resumed_plan = Session::resume("previous-version".into(), planner).unwrap();
+        resumed_plan.call_llm("plan", &cancel).await.unwrap();
+
+        // A caller may intentionally select any text, even the old stock string.
+        let customized =
+            ordinary(client).with_system_prompts([Message::system(LEGACY_DEFAULT_SYSTEM_PROMPT)]);
+        let custom = Session::new("explicit-prompt", Arc::new(customized));
+        custom.record(Message::user("keep this prompt"));
+        custom.call_llm("custom", &cancel).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let system_prompts = |index: usize| {
+            let request: serde_json::Value = requests[index].body_json().unwrap();
+            request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["role"] == "system")
+                .map(|item| item["content"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(DEFAULT_SYSTEM_PROMPT.starts_with("You are Oh My Sakana (OMS), a coding agent."));
+        let expected = |model| format!("{DEFAULT_SYSTEM_PROMPT}\nActive model: {model}.");
+        assert_eq!(system_prompts(0), [expected("first-model")]);
+        assert_eq!(
+            system_prompts(1),
+            [expected("other/model"), CUSTOM.to_owned()]
+        );
+        assert_eq!(
+            system_prompts(2),
+            [include_str!("plan.md").to_owned(), CUSTOM.to_owned()]
+        );
+        assert_eq!(system_prompts(3), [LEGACY_DEFAULT_SYSTEM_PROMPT]);
+        for request in &requests[1..=2] {
+            assert!(request_has_message(
+                request,
+                "user",
+                LEGACY_DEFAULT_SYSTEM_PROMPT
+            ));
+        }
+    }
+
+    #[test]
+    fn fallback_prompt_reports_an_unknown_model_without_guessing() {
+        let cwd = tempfile::tempdir().unwrap();
+        let session = fresh_session(cwd.path(), "no-model");
+        let messages = session.with_current_default_prompt(session.messages());
+        assert_eq!(
+            messages[0].content.as_deref(),
+            Some(format!("{DEFAULT_SYSTEM_PROMPT}\nActive model: unknown.").as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn planning_instructions_are_request_scoped_and_fresh_execution_drops_history() {
         use crate::client::mock::{completion_response, request_has_message_containing};
 
@@ -2594,6 +2734,13 @@ mod tests {
                 request_has_message_containing(req, "system", "Plan mode is active"),
                 i == 0
             );
+            if i == 0 {
+                assert!(!request_has_message_containing(
+                    req,
+                    "system",
+                    "You are Oh My Sakana (OMS)"
+                ));
+            }
             assert_eq!(
                 request_has_message_containing(req, "user", "old investigation"),
                 i != 2
