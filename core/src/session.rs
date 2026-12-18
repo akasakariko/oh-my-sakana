@@ -720,14 +720,14 @@ impl Session {
 
     /// Snapshot the queued user inputs into the transcript, so resume can
     /// restore them. Called with the queue lock held, after a change to them.
-    fn persist_queue(&self, queue: &[Submission]) {
+    fn persist_queue(&self, queue: &[Submission]) -> bool {
         self.append(Record::queue(queue.iter().filter_map(|submission| {
             if let Op::UserInput(input) = &submission.op {
                 Some(input)
             } else {
                 None
             }
-        })));
+        })))
     }
 
     /// Queue a submission that needs the foreground task slot.
@@ -749,7 +749,6 @@ impl Session {
         if is_input {
             self.persist_queue(&queue);
         }
-        drop(queue);
 
         if let Some(client_message_id) = queue_state_event {
             self.emit(
@@ -760,6 +759,36 @@ impl Session {
                 },
             );
         }
+        drop(queue);
+    }
+
+    /// Claim an acknowledged follow-up before dispatch. The queue lock also
+    /// serializes promotions and end-of-turn requeue; take_steering shares the
+    /// mailbox lock with the consumer. Never return a copy after either wins.
+    fn withdraw_pending(&self, id: &str) -> anyhow::Result<bool> {
+        anyhow::ensure!(!id.is_empty(), "missing pending message id");
+        let mut queue = self.queue.lock().unwrap();
+        if let Some(index) = queue
+            .iter()
+            .position(|s| matches!(&s.op, Op::UserInput(input) if input.client_message_id() == id))
+        {
+            let entry = queue.remove(index);
+            if !self.persist_queue(&queue) {
+                queue.insert(index, entry);
+                anyhow::bail!("could not save the updated queue");
+            }
+            return Ok(true);
+        }
+        // The entry may have been promoted from a previously persisted
+        // queue. Before returning ownership, ensure resume cannot replay it.
+        anyhow::ensure!(
+            self.persist_queue(&queue),
+            "could not save the updated queue"
+        );
+        // Keep queue → mailbox atomic with end-of-turn requeue.
+        let withdrawn = self.agent_state.take_steering(id).is_some();
+        drop(queue);
+        Ok(withdrawn)
     }
 
     /// Pop the next queued submission.
@@ -792,31 +821,13 @@ impl Session {
         let Op::UserInput(input) = &queue[index].op else {
             unreachable!("only user-input submissions can be promoted to steering");
         };
-        if self
-            .agent_state
-            .try_push_mail(
-                MailType::Steering {
-                    submission_id: queue[index].id.clone(),
-                    input: input.clone(),
-                },
-                Message::user_from_input(input),
-            )
-            .is_err()
-        {
+        if !self.accept_steering(event_id, &queue[index].id, input) {
             log::warn!("Instructed to use a queued message as a steering message. However, the turn is now going to finish, and no longer accept the new steering message. This message will be treated as a normal queued message.");
             return;
         }
         queue.remove(index);
         self.persist_queue(&queue);
         drop(queue);
-
-        self.emit(
-            event_id,
-            EventMsg::QueueMessageState {
-                client_message_id: client_message_id.to_owned(),
-                state: QueueMessageState::Steering,
-            },
-        );
     }
 
     /// Requeue one steering message unless the active turn has already read it.
@@ -828,7 +839,6 @@ impl Session {
         };
         queue.push(Submission::new(submission_id, input));
         self.persist_queue(&queue);
-        drop(queue);
         self.emit(
             event_id,
             EventMsg::QueueMessageState {
@@ -836,6 +846,7 @@ impl Session {
                 state: QueueMessageState::Queued,
             },
         );
+        drop(queue);
     }
 
     /// Drain all agent mail into the conversation history.
@@ -881,7 +892,6 @@ impl Session {
         if changed {
             self.persist_queue(&queue);
         }
-        drop(queue);
         for (event_id, client_message_id) in queued_ids {
             self.emit(
                 &event_id,
@@ -891,6 +901,7 @@ impl Session {
                 },
             );
         }
+        drop(queue);
     }
 
     /// Close an empty mailbox, or leave a non-empty mailbox open.
@@ -1436,26 +1447,38 @@ impl Session {
 
     /// Steer a user message into the running turn's mailbox.
     pub(crate) fn steer_user_input(&self, event_id: &str, input: &UserInputPayload) -> bool {
-        let pushed = self
-            .agent_state
-            .try_push_mail(
-                crate::agent::MailType::Steering {
-                    submission_id: event_id.to_owned(),
+        self.accept_steering(event_id, event_id, input)
+    }
+
+    /// Initial steering and later promotion publish under the mailbox lock.
+    /// A `QueueMessageState` send is nonblocking and never routes back into
+    /// an agent mailbox. No callback acquires the queue (queue → mailbox).
+    fn accept_steering(
+        &self,
+        event_id: &str,
+        submission_id: &str,
+        input: &UserInputPayload,
+    ) -> bool {
+        self.agent_state
+            .try_push_mail_then(
+                MailType::Steering {
+                    submission_id: submission_id.to_owned(),
                     input: input.clone(),
                 },
                 Message::user_from_input(input),
-            )
-            .is_ok();
-        if pushed && !input.client_message_id().is_empty() {
-            self.emit(
-                event_id,
-                EventMsg::QueueMessageState {
-                    client_message_id: input.client_message_id().to_owned(),
-                    state: QueueMessageState::Steering,
+                || {
+                    if !input.client_message_id().is_empty() {
+                        self.emit(
+                            event_id,
+                            EventMsg::QueueMessageState {
+                                client_message_id: input.client_message_id().to_owned(),
+                                state: QueueMessageState::Steering,
+                            },
+                        );
+                    }
                 },
-            );
-        }
-        pushed
+            )
+            .is_ok()
     }
 
     /// Send the current history to the model and return its reply.
@@ -3495,6 +3518,43 @@ mod tests {
                 QueueMessageState::Steered,
             ]
         );
+    }
+
+    #[test]
+    fn withdrawing_pending_is_exclusive_with_each_delivery_path() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (agent, _rx) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
+        let session = Session::new("withdraw", agent);
+        let input = |id: &str| {
+            UserInputPayload::new(id)
+                .with_client_message_id(id)
+                .with_attachments(vec![attachment()])
+        };
+        for id in ["keep", "edit", "deliver"] {
+            session.enqueue_submission(Submission::new(id, input(id)));
+        }
+        assert!(session.withdraw_pending("edit").unwrap());
+        assert!(!session.withdraw_pending("edit").unwrap());
+        assert_eq!(queued_texts(&session), ["keep", "deliver"]);
+        assert_eq!(session.pop_queue().unwrap().id, "keep");
+        assert!(!session.withdraw_pending("keep").unwrap());
+        session.agent_state.open_mailbox();
+        session.start_steering("deliver", "deliver");
+        assert!(session.steer_user_input("remove", &input("remove")));
+        assert!(session.withdraw_pending("remove").unwrap());
+        assert!(session.drain_mailbox("turn"));
+        assert!(!session.withdraw_pending("deliver").unwrap());
+        let history = session.messages();
+        assert!(history
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("deliver")
+                && msg.attachments == [attachment()]));
+        assert!(history
+            .iter()
+            .all(|msg| msg.content.as_deref() != Some("remove")));
+        let saved = session.transcript.verified_records().unwrap();
+        assert!(restore(saved).1.is_empty());
     }
 
     #[test]

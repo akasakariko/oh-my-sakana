@@ -248,6 +248,10 @@ const HELP_KEYS: &[(&str, &str)] = &[
         "Jump to the first row / follow live output",
     ),
     ("ctrl+o", "Show every tool call in full"),
+    (
+        "up / ctrl+x",
+        "Edit (empty draft) / withdraw newest pending message",
+    ),
     ("ctrl+t", "Show or hide the approved plan checklist"),
     ("esc", "Stop the response; twice to clear what you typed"),
     ("ctrl+c", "Stop, clear, then quit"),

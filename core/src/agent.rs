@@ -551,12 +551,25 @@ impl AgentState {
         mail_type: MailType,
         message: Message,
     ) -> Result<(), Message> {
+        self.try_push_mail_then(mail_type, message, || {})
+    }
+
+    /// Publish a nonblocking acknowledgement while the just-inserted mail is
+    /// still protected from a drain, withdrawal, or turn-end requeue.
+    #[allow(clippy::result_large_err, reason = "ownership-recovery idiom.")]
+    pub(crate) fn try_push_mail_then(
+        &self,
+        mail_type: MailType,
+        message: Message,
+        acknowledge: impl FnOnce(),
+    ) -> Result<(), Message> {
         let mut mailbox = self.mailbox.lock().unwrap();
         if !mailbox.open {
             return Err(message);
         }
         mailbox.messages.push((mail_type, message));
-        drop(mailbox); // it's meaningless currently, just for silencing clippy false-positive.
+        acknowledge();
+        drop(mailbox);
         Ok(())
     }
 
@@ -958,6 +971,29 @@ mod tests {
     use crate::client::LlmClient;
     use crate::project_config::ToolActivation;
     use crate::protocol::{Event, EventMsg};
+
+    #[test]
+    fn acknowledged_mail_cannot_be_drained_before_publication() {
+        let state = AgentState::test_default(LlmClient::new_null());
+        state.open_mailbox();
+        let mut observed = false;
+        let mail = MailType::SubAgent {
+            sender_agent_id: String::new(),
+        };
+        state
+            .try_push_mail_then(mail, Message::user("held"), || {
+                // Deterministically probe the precise race window: a competing
+                // turn-end that takes the mailbox here must still be excluded.
+                assert!(matches!(
+                    state.mailbox.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                observed = true;
+            })
+            .unwrap();
+        assert!(observed);
+        assert_eq!(state.close_and_take_mail().len(), 1);
+    }
 
     #[test]
     fn subagent_fork_starts_with_an_empty_mailbox() {
