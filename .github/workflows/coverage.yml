@@ -1,0 +1,83 @@
+name: Coverage report
+
+# Weekly line-coverage report for core and cli (cargo-llvm-cov). Report
+# only: there is no coverage threshold gate. The lcov file and the per-file
+# summary are uploaded as artifacts; the TOTAL line goes to the run summary.
+# Not run on pull requests, as an instrumented build plus the full test
+# suite would slow the normal CI wall clock.
+on:
+  schedule:
+    - cron: "23 2 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  coverage:
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [core, cli]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Same bubblewrap setup as the tests job in rust_codehealth.yml: core
+      # sandbox tests need user namespaces on Ubuntu.
+      - name: Set up bubblewrap
+        if: matrix.dir == 'core'
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          /usr/bin/bwrap --unshare-user --cap-drop ALL --ro-bind / / /usr/bin/bwrap --version
+      - name: Run tests under coverage
+        env:
+          DIR: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          cargo llvm-cov --locked --manifest-path "$DIR/Cargo.toml" \
+            --lcov --output-path "coverage-$DIR.lcov"
+          cargo llvm-cov report --manifest-path "$DIR/Cargo.toml" \
+            --summary-only > "coverage-$DIR-summary.txt"
+          {
+            echo "## Coverage: $DIR"
+            echo
+            echo '```text'
+            grep -E "^(Filename|TOTAL)" "coverage-$DIR-summary.txt" || true
+            echo '```'
+            echo
+            echo "Full per-file summary and lcov data are in the coverage-$DIR artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-${{ matrix.dir }}
+          path: |
+            coverage-${{ matrix.dir }}.lcov
+            coverage-${{ matrix.dir }}-summary.txt
+          retention-days: 30
+          if-no-files-found: warn
