@@ -13,7 +13,7 @@ from login_picker import terminal
 from provider_presets import Loopback, ModelAPI, SERVICES, ephemeral_tls
 
 MODEL = "deepseek-v4.1-flash"
-BODY = "1. Adjust the example heading.\n2. Check the heading in the fixture."
+BODY = "1. Adjust the example heading.\n\nMakefile:\n\t@echo harmless-fixture\n\n2. Check the heading in the fixture."
 TAGGED = "<proposed_plan>\n" + BODY + "\n</proposed_plan>"
 PICKER = "Implement this plan?"
 

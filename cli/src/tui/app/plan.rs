@@ -17,10 +17,21 @@ pub(super) enum Planning {
     // Never auto-open for ordinary prose, which may just be a question.
     Manual(String),
     Malformed,
+    Unreviewable,
 }
 
 impl Planning {
     pub(super) fn capture(text: &str) -> Self {
+        // Never approve content the terminal would erase, hide or reorder.
+        // Newlines (including CRLF) and tabs have a literal review rendering.
+        if text.split('\n').any(|line| {
+            line.strip_suffix('\r').unwrap_or(line).chars().any(|c| {
+                (c.is_control() && c != '\t')
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        }) {
+            return Self::Unreviewable;
+        }
         let text = text.trim();
         if text.is_empty() {
             return Self::Waiting;
@@ -48,7 +59,7 @@ impl Planning {
     pub(super) fn text(&self) -> Option<&str> {
         match self {
             Self::Tagged(text) | Self::Manual(text) => Some(text),
-            Self::Waiting | Self::Malformed => None,
+            Self::Waiting | Self::Malformed | Self::Unreviewable => None,
         }
     }
 }
@@ -58,6 +69,7 @@ const CLOSE: &str = "</proposed_plan>";
 const MANUAL: &str =
     "· No standalone proposal. Use /plan to review the candidate text, or keep discussing.";
 const MALFORMED: &str = "· Expected one nonempty <proposed_plan> block. Use /plan reformat to request a complete proposal.";
+const UNREVIEWABLE: &str = "· The reply contains control characters that cannot be reviewed literally. Use /plan reformat to request plain text.";
 const REFORMAT: &str = "Restate the proposed plan as one complete, self-contained <proposed_plan> block with no surrounding prose. If a decision is still needed, ask instead. Do not implement anything.";
 
 fn has_marker(text: &str) -> bool {
@@ -192,6 +204,7 @@ impl App {
             }
             Some(Planning::Manual(_)) => self.note(MANUAL.into()),
             Some(Planning::Malformed | Planning::Waiting) => self.note(MALFORMED.into()),
+            Some(Planning::Unreviewable) => self.note(UNREVIEWABLE.into()),
             None => {}
         }
     }
@@ -201,16 +214,16 @@ impl App {
             return;
         };
         let Some(plan) = candidate.text().map(str::to_owned) else {
-            self.note(if matches!(candidate, Planning::Malformed) {
-                MALFORMED.into()
-            } else {
-                "· Still planning. Describe a task or use /plan reformat to request a complete proposal.".into()
-            });
+            self.note(match candidate {
+                Planning::Malformed => MALFORMED,
+                Planning::Unreviewable => UNREVIEWABLE,
+                _ => "· Still planning. Describe a task or use /plan reformat to request a complete proposal.",
+            }.into());
             return;
         };
         if matches!(candidate, Planning::Manual(_)) {
             self.scrollback.follow();
-            self.note(format!("· Review the exact text to implement:\n{plan}"));
+            self.commit(super::Block::PlanPreview(plan.clone()));
         }
         // Bind the picker to what the user reviewed, never a later response.
         self.modal = Some(Modal::new(Panel::Plan(Decision::Discuss, plan)));
@@ -310,6 +323,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn text_that_cannot_be_reviewed_literally_is_not_offered_for_approval() {
+        for text in [
+            "first\rsecond",
+            "a\x08b",
+            "<proposed_plan>a\u{202e}b</proposed_plan>",
+        ] {
+            assert!(matches!(Planning::capture(text), Planning::Unreviewable));
+        }
+        assert!(matches!(
+            Planning::capture("one\r\n\ttwo"),
+            Planning::Manual(_)
+        ));
+    }
+
     #[tokio::test]
     async fn manual_review_previews_the_exact_candidate_and_needs_a_choice() {
         for reply in [
@@ -323,7 +351,7 @@ mod tests {
             assert!(matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t == MANUAL));
             app.run_slash("plan", "");
             assert!(
-                matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.ends_with("\ndo this"))
+                matches!(app.transcript.blocks().last(), Some(Block::PlanPreview(t)) if t == "do this")
             );
             app.on_term_event(k(KeyCode::Enter));
             assert_eq!(app.take_request(), None);
