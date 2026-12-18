@@ -138,7 +138,7 @@ printf "Continue" | oms -p --resume "$session_id"
 oms exec "generate release notes" --json -o RELEASE_NOTES.md
 ```
 
-Headless resume selects an indexed session from the current workspace (or `-C DIR`) by ID, unambiguous partial ID, or name. It uses the recorded provider, account, and model, not the defaults for a new chat. The JSONL `thread.started.thread_id` is the original ID. An unavailable, ambiguous, busy, damaged, or queued session fails without starting another one. Scripts can distinguish selection failures via `error.code` (`session.no_match`, `session.ambiguous`, or `session.locked`). Use interactive resume to resolve pending input or change the destination.
+Headless resume selects an indexed session from the current workspace (or `-C DIR`) by ID, unambiguous partial ID, or name. It uses the recorded provider, account, and model, not the defaults for a new chat. The JSONL `thread.started.thread_id` is the original ID. An unavailable, ambiguous, busy, damaged, or queued session fails without starting another one. Scripts can distinguish selection failures via `error.code` (`session.no_match`, `session.ambiguous`, `session.missing_transcript`, or `session.locked`). Use interactive resume to resolve pending input or change the destination.
 
 ### Global & headless flags
 

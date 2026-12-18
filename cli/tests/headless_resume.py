@@ -145,7 +145,11 @@ def check(binary, root, server):
         run("exec", "--resume", sid, "unused", fail=reason)
         assert path.read_bytes() == snapshot[0] + extra and log.read_bytes() == snapshot[1]
     path.unlink()
-    run("exec", "--resume", sid, "unused", fail="")
+    with sqlite3.connect(home / "sessions.db") as db:
+        before = db.execute("select * from sessions where id=?", [sid]).fetchone()
+        assert run("exec", "--resume", sid, "unused", fail="no saved transcript") == "session.missing_transcript"
+        assert db.execute("select * from sessions where id=?", [sid]).fetchone() == before
+    assert server.gets == gets_before_failures
     assert not path.exists() and log.read_bytes() == snapshot[1]
     assert len(server.calls) == 5
 

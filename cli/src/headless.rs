@@ -50,6 +50,8 @@ pub fn startup_failure(error: &anyhow::Error) -> serde_json::Value {
     let mut event = schema::turn_failed(&format!("{error:#}"));
     if let Some(error) = error.downcast_ref::<OpenSessionError>() {
         event["error"]["code"] = json!(error.code());
+    } else if error.is::<sakanacode_core::transcript::MissingTranscript>() {
+        event["error"]["code"] = json!("session.missing_transcript");
     } else if let Some(selection) = error.downcast_ref::<crate::sessions::SessionMatchError>() {
         use crate::sessions::SessionMatchError::{Ambiguous, Missing};
         event["error"]["code"] = json!(match selection {

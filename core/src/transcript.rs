@@ -308,6 +308,16 @@ impl Drop for Writer {
     }
 }
 
+/// A workspace-scoped index row has no corresponding transcript on disk.
+#[derive(Debug)]
+pub struct MissingTranscript(String);
+
+impl std::fmt::Display for MissingTranscript {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session {} has no saved transcript", self.0)
+    }
+}
+
 impl Transcript {
     /// Open (creating) a writer, degrading a fresh session to memory on failure.
     pub fn open(cwd: &Path, session_id: &str) -> Self {
@@ -365,12 +375,20 @@ impl Transcript {
             !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
             "invalid session id"
         );
-        let dir = Dir::open_ambient_dir(cwd, cap_std::ambient_authority())?
-            .open_dir_nofollow(SAKANA_DIR)?
-            .open_dir_nofollow(SESSIONS_SUBDIR)?;
+        let open_error = |e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::Error::new(e).context(MissingTranscript(id.to_owned()))
+            } else {
+                anyhow::Error::from(e)
+            }
+        };
+        let dir = Dir::open_ambient_dir(cwd, cap_std::ambient_authority())
+            .and_then(|dir| dir.open_dir_nofollow(SAKANA_DIR))
+            .and_then(|dir| dir.open_dir_nofollow(SESSIONS_SUBDIR))
+            .map_err(open_error)?;
         let name = format!("{id}.jsonl");
         ensure!(
-            dir.symlink_metadata(&name)?.is_file(),
+            dir.symlink_metadata(&name).map_err(open_error)?.is_file(),
             "not a regular transcript"
         );
         let mut options = CapOptions::new();
@@ -391,7 +409,7 @@ impl Transcript {
                     session_id: id.to_owned(),
                 });
             }
-            anyhow::Error::from(e)
+            open_error(e)
         })?;
         let meta = file.metadata()?;
         ensure!(
