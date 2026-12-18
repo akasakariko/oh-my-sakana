@@ -643,7 +643,7 @@ impl App {
             .recent_committed_lines(width, max, &self.recent_sessions, &self.cwd)
     }
 
-    /// In-flight calls, pending steering and streamed text are scrollable
+    /// In-flight calls and streamed text are scrollable
     /// along with the committed transcript, not pinned above the input.
     pub(in crate::tui) fn live_lines(&self, width: u16) -> Vec<Row> {
         let mut out = Vec::new();
@@ -715,26 +715,6 @@ impl App {
                     }
                 }
             }
-        }
-        // Sent but not read yet: one dim row each, under what the model reads
-        // first. A row, not the full text, so a long paste can't overflow
-        // the live region.
-        for (_, text) in &self.steering {
-            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            out.push(Line::raw("").into());
-            out.push(
-                Line::from(vec![
-                    Span::styled(
-                        format!("{} ", theme::glyph::GUTTER),
-                        Style::default().fg(theme::dim()),
-                    ),
-                    Span::styled(
-                        toolcard::clip_text(&flat, (width as usize).saturating_sub(2)),
-                        Style::default().fg(theme::dim()),
-                    ),
-                ])
-                .into(),
-            );
         }
         out
     }

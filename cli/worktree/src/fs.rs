@@ -69,6 +69,9 @@ pub(crate) fn bytes(dir: &Dir, path: &Path, limit: usize) -> io::Result<Vec<u8>>
     let dir = parent(dir, path)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let meta = dir.symlink_metadata(name)?;
+    if meta.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
     if !meta.is_file() || meta.len() > limit as u64 {
         return Err(io::ErrorKind::InvalidData.into());
     }

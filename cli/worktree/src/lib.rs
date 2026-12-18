@@ -44,7 +44,6 @@ struct Scan<'a> {
     root: &'a Path,
     allowed: &'a dyn Fn(&Path) -> bool,
     index: BTreeMap<String, Entry>,
-    tracked: BTreeSet<String>,
     store: Store,
     report: Report,
     start: Instant,
@@ -71,7 +70,6 @@ pub fn read(root: &Path, allowed: &dyn Fn(&Path) -> bool) -> Result<Report> {
         root,
         allowed,
         index: BTreeMap::new(),
-        tracked: BTreeSet::new(),
         store: Store::new(git),
         report: Report::default(),
         start: Instant::now(),
@@ -147,7 +145,6 @@ impl Scan<'_> {
                 fs::valid(path) && !name.split('/').any(|s| s.eq_ignore_ascii_case(".git")),
                 "Unsupported index path"
             );
-            self.tracked.insert(name.into());
             ensure!(
                 e.stage_raw() == 0
                     && !e.flags.intersects(
@@ -211,7 +208,16 @@ impl Scan<'_> {
             let path = Path::new(&n);
             let working = match fs::bytes(dir, path, TEXT) {
                 Ok(b) => Some(b),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::IsADirectory
+                            | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
+                }
                 Err(_) => {
                     self.partial = true;
                     continue;
@@ -285,7 +291,11 @@ impl Scan<'_> {
                 self.partial = true;
                 continue;
             };
-            if s.eq_ignore_ascii_case(".git") || !fs::valid(Path::new(s)) {
+            if s.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            if !fs::valid(Path::new(s)) {
+                self.partial = true;
                 continue;
             }
             let path = base.join(s);
@@ -307,7 +317,13 @@ impl Scan<'_> {
                 .to_str()
                 .context("path")?
                 .replace(std::path::MAIN_SEPARATOR, "/");
-            if self.tracked.contains(&name) {
+            // A directory can replace an indexed file: the file disappeared,
+            // but its new children are untracked. Never enter submodules.
+            if self
+                .index
+                .get(&name)
+                .is_some_and(|e| !kind.is_dir() || e.mode == 0o160000)
+            {
                 continue;
             }
             if kind.is_dir() {

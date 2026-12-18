@@ -18,6 +18,7 @@ mod mentions;
 mod modal;
 mod modes;
 mod op;
+mod pending;
 mod picker;
 mod plan;
 mod prompt_mouse;
@@ -79,6 +80,11 @@ pub enum Request {
     Implement {
         plan: String,
         fresh: bool,
+    },
+    /// Claim this acknowledged follow-up before restoring or discarding it.
+    WithdrawPending {
+        id: String,
+        edit: bool,
     },
     /// Start a new chat (`/clear`).
     Clear,
@@ -161,9 +167,9 @@ pub struct App {
     /// closes the gap with `TurnStarted` or `AutoContinuationDropped`.
     continuation_pending: Option<String>,
     /// Messages sent mid-turn that the model has not read yet, as
-    /// `(client message id, text)`. Each becomes a User block when the core
+    /// local drafts. Each becomes a User block when the core
     /// reports it `Steered` into the running turn or `Submitted` as its own.
-    steering: Vec<(String, String)>,
+    steering: Vec<pending::Pending>,
     /// `dir (branch)` label for the status line.
     cwd_label: String,
     /// The workspace's latest other sessions as `(title, age)`, for the banner.
@@ -520,6 +526,7 @@ impl App {
         self.checklist = Default::default();
         self.swap_armed = false;
         self.ctrl_d_armed = false;
+        self.steering.clear();
         self.submitter = submitter;
         self.ext_cmds.clear();
         // The new session inherits no continuation from the old one.
@@ -547,6 +554,7 @@ impl App {
         self.draft_stash = None;
         self.swap_armed = false;
         self.ctrl_d_armed = false;
+        self.steering.clear();
         self.session_id = id;
         self.ext_cmds.clear();
         self.has_turns = false;

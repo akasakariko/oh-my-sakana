@@ -137,3 +137,38 @@ fn links_are_listed_not_read_and_control_characters_are_not_rendered() {
         .flat_map(|c| &c.lines)
         .all(|s| !s.contains("outside sample") && !s.contains('\x1b')));
 }
+
+#[test]
+fn tracked_file_replaced_by_directory_shows_removal_and_local_children() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("item"), "old file\n").unwrap();
+    git(root, &["add", "item"]);
+    git(root, &["commit", "-qm", "file"]);
+    fs::remove_file(root.join("item")).unwrap();
+    fs::create_dir(root.join("item")).unwrap();
+    fs::write(root.join("item/child"), "new child\n").unwrap();
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(report
+        .changes
+        .iter()
+        .any(|c| c.label == "unstaged  item  +0 −1"));
+    assert!(report
+        .changes
+        .iter()
+        .any(|c| c.label == "untracked  item/child  +1 −0"));
+    assert!(!report.notice.contains("Partial"));
+}
+
+#[cfg(unix)]
+#[test]
+fn omitted_nonportable_filename_is_not_reported_as_a_complete_clean_scan() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("draft:copy"), "ordinary note\n").unwrap();
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(report.changes.is_empty());
+    assert!(report.notice.contains("Partial"));
+}
