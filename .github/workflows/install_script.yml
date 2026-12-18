@@ -84,7 +84,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTFLAGS: "-C linker=rust-lld"
       NO_PROXY: "127.0.0.1"
-      no_proxy: "127.0.0.1"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
