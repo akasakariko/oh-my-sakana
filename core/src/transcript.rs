@@ -346,6 +346,92 @@ impl Transcript {
         })
     }
 
+    /// Open an existing regular transcript without following links, taking
+    /// the same exclusive writer lease as interactive clients. Read through
+    /// that handle, not a second lookup which might see a replacement.
+    pub(crate) fn existing(cwd: &Path, id: &str) -> Result<(Self, String)> {
+        use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
+        use cap_std::fs::{Dir, OpenOptions as CapOptions};
+        use std::io::{Read as _, Seek as _};
+        ensure!(
+            !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+            "invalid session id"
+        );
+        let dir = Dir::open_ambient_dir(cwd, cap_std::ambient_authority())?
+            .open_dir_nofollow(SAKANA_DIR)?
+            .open_dir_nofollow(SESSIONS_SUBDIR)?;
+        let name = format!("{id}.jsonl");
+        ensure!(
+            dir.symlink_metadata(&name)?.is_file(),
+            "not a regular transcript"
+        );
+        let mut options = CapOptions::new();
+        options.read(true).append(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        cap_std::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | libc::O_NOCTTY);
+        #[cfg(windows)]
+        cap_std::fs::OpenOptionsExt::share_mode(
+            &mut options,
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+        );
+        let file = dir.open_with(&name, &options).map_err(|e| {
+            #[cfg(windows)]
+            if e.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+            {
+                return anyhow::anyhow!("session {id} is busy");
+            }
+            anyhow::Error::from(e)
+        })?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "not a private regular transcript"
+        );
+        let mut file = file.into_std();
+        #[cfg(not(windows))]
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => anyhow::anyhow!("session {id} is busy"),
+            TryLockError::Error(e) => e.into(),
+        })?;
+        // Replay must not read a linked snapshot or append events through a
+        // sidecar which does not belong to this workspace.
+        for suffix in [
+            "events.jsonl",
+            "middleware-state.json",
+            "middleware-state.json.tmp",
+        ] {
+            let sidecar = format!("{id}.{suffix}");
+            match dir.symlink_metadata(&sidecar) {
+                Ok(meta) => {
+                    ensure!(meta.is_file(), "invalid session sidecar: {suffix}");
+                    let f = dir.open_with(
+                        sidecar,
+                        CapOptions::new().read(true).follow(FollowSymlinks::No),
+                    )?;
+                    ensure!(
+                        f.metadata()?.nlink() == 1,
+                        "linked session sidecar: {suffix}"
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        file.rewind()?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let transcript = Self {
+            writer: Mutex::new(Writer {
+                file: Some(file),
+                complete_len: Some(text.len() as u64),
+            }),
+            path: session_file_path(cwd, id),
+            in_use: false,
+        };
+        Ok((transcript, text))
+    }
+
     /// Whether another handle, in this or another process, holds the session.
     pub const fn in_use(&self) -> bool {
         self.in_use
@@ -664,15 +750,22 @@ pub(crate) fn read_for_resume(
     path: &Path,
     model: Option<&str>,
 ) -> Result<(Vec<Record>, Option<ContextObservation>)> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read transcript {}", path.display()))?;
+    parse_for_resume(&text, model)
+}
+
+pub(crate) fn parse_for_resume(
+    text: &str,
+    model: Option<&str>,
+) -> Result<(Vec<Record>, Option<ContextObservation>)> {
     #[derive(Default, Deserialize)]
     struct Annotation {
         #[serde(default)]
         measurement: Option<ContextObservation>,
     }
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("read transcript {}", path.display()))?;
     let mut latest = None;
-    let records = parse_with(&text, |record, line| {
+    let records = parse_with(text, |record, line| {
         if matches!(record, Record::TokenUsage { .. }) {
             latest = serde_json::from_str::<Annotation>(line)
                 .unwrap_or_default()

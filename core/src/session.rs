@@ -315,6 +315,22 @@ impl Session {
             // Nothing to resume: start fresh (this writes the system prompt).
             return Ok(Self::start_fresh(id, transcript, agent_state));
         }
+        Ok(Self::resume_parts(
+            id,
+            transcript,
+            agent_state,
+            (history, queued, accepted),
+            observation,
+        ))
+    }
+
+    fn resume_parts(
+        id: String,
+        transcript: Arc<Transcript>,
+        agent_state: Arc<AgentState>,
+        (history, queued, accepted): (Vec<Message>, Vec<UserInputPayload>, VecDeque<String>),
+        observation: Option<transcript::ContextObservation>,
+    ) -> Self {
         let session = Self::from_parts(id, transcript, history, agent_state);
         *session.token_count.observed_context.lock().unwrap() = observation;
         session
@@ -328,7 +344,49 @@ impl Session {
             .map(|(index, input)| Submission::new(format!("resumed-{index}"), input))
             .collect();
         *session.accepted.lock().unwrap() = accepted;
-        Ok(session)
+        session
+    }
+
+    /// Strict resume for unattended input. Validate the destination and queue
+    /// under the writer lock, before index_opened or middleware restoration.
+    fn resume_headless(id: &str, agent: Arc<AgentState>) -> anyhow::Result<Self> {
+        use anyhow::{ensure, Context as _};
+        let (transcript, text) = Transcript::existing(agent.cwd(), id)?;
+        let row = agent
+            .session_store()
+            .context("no session index")?
+            .get(id)?
+            .context("missing indexed session")?;
+        let key = agent
+            .client()
+            .provider_key()
+            .context("no provider identity")?;
+        ensure!(
+            row.project == agent.cwd().canonicalize()?
+                && row.provider.as_deref() == Some(key)
+                && agent.client().model_id() == Some(row.model.as_str()),
+            "session workspace or destination changed"
+        );
+        let (records, observed) = transcript::parse_for_resume(&text, agent.client().catalog_ref())
+            .map_err(|_| anyhow::anyhow!("session {id} has a damaged transcript"))?;
+        ensure!(
+            records
+                .iter()
+                .any(|r| matches!(r, Record::Message {message, ..} if message.is_user_input())),
+            "session has no saved user turn"
+        );
+        let parts = restore(records);
+        ensure!(
+            parts.1.is_empty(),
+            "session has queued input; resolve it interactively before headless resume"
+        );
+        Ok(Self::resume_parts(
+            id.to_owned(),
+            Arc::new(transcript),
+            agent,
+            parts,
+            observed,
+        ))
     }
 
     /// Shared constructor. Seeds `context_tokens` from the history so the trigger

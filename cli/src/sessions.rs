@@ -92,37 +92,70 @@ pub fn latest_session(store: &SessionStore, cwd: &Path) -> Option<SessionSummary
 /// conversation is worse than refusing. Damaged sessions resolve too, so the
 /// caller can say WHY it refused rather than claiming nothing matched.
 pub fn resolve_session(store: &SessionStore, cwd: &Path, needle: &str) -> Option<SessionSummary> {
+    let rows = list_sessions(store, cwd);
+    let index = match_selector(
+        needle,
+        rows.iter()
+            .map(|r| (r.transcript.id.as_str(), r.name.as_deref())),
+    )?;
+    rows.into_iter().nth(index)
+}
+
+/// Unlike the picker, unattended resume may not adopt unindexed files from
+/// another workspace, or fall back to a different conversation.
+pub fn indexed_resume(
+    store: &SessionStore,
+    cwd: &Path,
+    needle: Option<&str>,
+    last: bool,
+) -> Result<SessionRow> {
+    let rows: Vec<_> = store
+        .list(Some(cwd))?
+        .into_iter()
+        .filter(|r| r.turns > 0)
+        .collect();
+    match (needle, last) {
+        (None, true) => rows
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no past sessions in {} to resume", cwd.display())),
+        (Some(needle), false) => {
+            let i = match_selector(
+                needle,
+                rows.iter().map(|r| (r.id.as_str(), r.name.as_deref())),
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!("no unique session in {} matches {needle:?}", cwd.display())
+            })?;
+            Ok(rows.into_iter().nth(i).expect("matched row"))
+        }
+        _ => anyhow::bail!("use --resume SESSION or --resume --last"),
+    }
+}
+
+fn match_selector<'a>(
+    needle: &str,
+    rows: impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone,
+) -> Option<usize> {
     let needle = needle.trim();
     if needle.is_empty() {
         return None;
     }
     let lower = needle.to_lowercase();
-    let sessions = list_sessions(store, cwd);
-    if let Some(exact) = sessions.iter().find(|s| s.transcript.id == needle) {
-        return Some(exact.clone());
-    }
-    if let Some(named) = unique_match(&sessions, |s| {
-        s.name.as_deref().is_some_and(|n| n.to_lowercase() == lower)
-    }) {
-        return Some(named);
-    }
-    unique_match(&sessions, |s| {
-        s.name
-            .as_deref()
-            .is_some_and(|n| n.to_lowercase().contains(&lower))
-    })
-    .or_else(|| unique_match(&sessions, |s| s.transcript.id.starts_with(needle)))
-    .or_else(|| unique_match(&sessions, |s| s.transcript.id.ends_with(needle)))
-}
-
-/// The one session satisfying `pred`, or `None` when none or several do.
-fn unique_match(
-    sessions: &[SessionSummary],
-    pred: impl Fn(&SessionSummary) -> bool,
-) -> Option<SessionSummary> {
-    let mut matches = sessions.iter().filter(|s| pred(s));
-    let first = matches.next()?;
-    matches.next().is_none().then(|| first.clone())
+    let unique = |pred: &dyn Fn(&str, Option<&str>) -> bool| {
+        let mut matches = rows
+            .clone()
+            .enumerate()
+            .filter(|(_, (id, name))| pred(id, *name));
+        let (i, _) = matches.next()?;
+        matches.next().is_none().then_some(i)
+    };
+    rows.clone()
+        .position(|(id, _)| id == needle)
+        .or_else(|| unique(&|_, n| n.is_some_and(|n| n.to_lowercase() == lower)))
+        .or_else(|| unique(&|_, n| n.is_some_and(|n| n.to_lowercase().contains(&lower))))
+        .or_else(|| unique(&|id, _| id.starts_with(needle)))
+        .or_else(|| unique(&|id, _| id.ends_with(needle)))
 }
 
 /// Copy session `source_id` of `cwd` into a new session and return its id.

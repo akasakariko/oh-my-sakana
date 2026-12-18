@@ -74,9 +74,18 @@ fn main() -> Result<()> {
         _ => {}
     }
     logger::init();
-    runtime
+    let json_exec =
+        args.json && (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })));
+    match runtime
         .block_on(run(args))
         .inspect_err(|error| log::error!("{error:#}"))
+    {
+        Err(error) if json_exec => {
+            println!("{}", headless::turn_failed(&format!("{error:#}")));
+            std::process::exit(1);
+        }
+        result => result,
+    }
 }
 
 async fn run(args: Cli) -> Result<()> {
@@ -94,7 +103,6 @@ async fn run(args: Cli) -> Result<()> {
             .and_then(|path| load_runtime_section::<ClientConfig>(&path, "client").ok()?)
             .and_then(|config| config.web_search)
             .unwrap_or(true);
-    let client = client_settings(&args, web_search).await?;
 
     // `-C/--cwd`: the workspace subcommands report on (and, later, the
     // directory the agent's tools run in). Defaults to the process cwd.
@@ -105,6 +113,14 @@ async fn run(args: Cli) -> Result<()> {
     // Absolute, once: the sandbox changes root before it enters the folder,
     // where a relative `-C project` would name `/project`.
     let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+    // Resolve before looking up the default provider: a session may belong
+    // to a different account, and a missing target needs no provider at all.
+    let resume = headless::saved_session(&args, &cwd, web_search).await?;
+    let (target, store, client) = if let Some((id, store, client)) = resume {
+        (Some(id), Some(store), client)
+    } else {
+        (None, None, client_settings(&args, web_search).await?)
+    };
     let mode = args.sandbox_mode();
     let allow_network = !args.deny_network;
     let engine = args.engine.clone();
@@ -113,12 +129,13 @@ async fn run(args: Cli) -> Result<()> {
     let command = match args.prompt {
         Some(prompt) => Some(Command::Exec {
             prompt: Some(prompt),
+            resume_args: args.resume_args,
         }),
         None => args.command,
     };
 
     match command {
-        Some(Command::Exec { prompt }) => {
+        Some(Command::Exec { prompt, .. }) => {
             headless::run(
                 cwd,
                 prompt,
@@ -129,7 +146,8 @@ async fn run(args: Cli) -> Result<()> {
                 headless::Options {
                     json: args.json,
                     output_last_message: args.output_last_message,
-                    store: open_store(args.json),
+                    store: store.unwrap_or_else(|| open_store(args.json)),
+                    resume: target,
                 },
             )
             .await
