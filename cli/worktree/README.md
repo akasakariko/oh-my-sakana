@@ -1,0 +1,33 @@
+# Local working tree review
+
+This private CLI component reads the session's workspace, not a model session
+baseline. A change already present when OMS started is included. Staged compares
+HEAD to the index; unstaged compares the index to raw local bytes. A path can
+appear twice. No user or model is credited with the edits.
+
+It reads ordinary SHA-1 repositories with an in-workspace Git directory, loose
+and packed objects, and ordinary indexes. It never launches Git or loads Git
+config, alternates, attributes, hooks, external diff/clean filters, textconv,
+or remote objects. Consequently, CRLF conversions and other configured filters
+can differ from Git's porcelain. Repository ignore files and info/exclude are
+honored, not user-global ignore files. Linked worktrees, repositories above the
+workspace, sparse/split/conflicted indexes, and submodule contents are not
+opened. Missing, special, and symlinked data are not followed outside the root.
+
+OMS session transcripts, history, credentials, logs, traces and runtime state
+are omitted under any `.sakana` directory, even if accidentally tracked.
+Ordinary project config and skills remain visible. The same exclusions apply
+to a custom OMS home in the workspace, including historical paths and reserved
+staging names. The custom home spelling and its on-disk location are both
+considered when deciding what to exclude.
+
+Files are opened relative to no-follow directory handles. The UI only holds
+a bounded in-memory result. Limits include 128 changed entries, 256 KiB of
+text per input, 192 preview lines, 16,384 index entries and directory visits,
+64 MiB of packed data, and an eight-second scan budget. A limited scan is
+marked partial. A tracked working file too large to compare is listed as
+unreviewed, not assumed changed or clean. Unavailable repository metadata is an
+error, not a clean tree.
+
+Run the Git fixtures with the normal CLI tests, or independently with
+`cargo test --manifest-path cli/worktree/Cargo.toml`.

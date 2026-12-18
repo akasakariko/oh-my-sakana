@@ -275,6 +275,13 @@ impl App {
             // suspend-and-edit flow as `/edit`, seeded with what is in the
             // composer.
             KeyCode::Char('g') if ctrl => self.request_edit(),
+            KeyCode::F(4)
+                if key.modifiers.is_empty()
+                    && !self.palette_is_open()
+                    && self.mentions.height() == 0 =>
+            {
+                self.run_slash("diff", "")
+            }
             // Login runs outside the composer; never turn a draft into a command.
             KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
                 self.run_slash("login", "");
@@ -459,7 +466,7 @@ impl App {
             // signed out, the composer is the only copy of a rejected /learn.
             let learning = name == "learn";
             // Even a mistaken /login <key> must not reach prompt history.
-            if !learning && name != "login" {
+            if !learning && !matches!(name.as_str(), "login" | "diff") {
                 self.remember(&text);
             }
             if !learning || !self.signed_out() {
@@ -586,6 +593,7 @@ impl App {
         match (&mut modal.panel, key.code) {
             (_, KeyCode::Esc) => close = true,
             (_, KeyCode::Char('c')) if key.modifiers == KeyModifiers::CONTROL => close = true,
+            (Panel::Diff(viewer), code) => viewer.key(code),
             (Panel::Plan(choice, _), KeyCode::Up) => choice.move_by(-1),
             (Panel::Plan(choice, _), KeyCode::Down) => choice.move_by(1),
             (Panel::Plan(choice, plan), KeyCode::Enter) => {
@@ -1460,6 +1468,36 @@ mod tests {
                 panel: Panel::Status(_),
                 ..
             })
+        ));
+    }
+
+    #[tokio::test]
+    async fn diff_is_local_and_does_not_replace_the_draft_or_an_open_picker() {
+        let mut app = mk();
+        app.composer.set("keep this draft".into());
+        app.on_term_event(k(KeyCode::F(4)));
+        assert!(matches!(
+            app.modal.as_ref().map(|m| &m.panel),
+            Some(Panel::Diff(_))
+        ));
+        let blocks = app.transcript.blocks().len();
+        for code in [
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Char('n'),
+            KeyCode::Char('p'),
+            KeyCode::Esc,
+        ] {
+            app.on_term_event(k(code));
+        }
+        assert!(app.modal.is_none() && app.take_request().is_none() && !app.op.is_active());
+        assert_eq!(app.composer.text, "keep this draft");
+        assert_eq!(app.transcript.blocks().len(), blocks);
+        app.run_slash("help", "");
+        app.on_term_event(k(KeyCode::F(4)));
+        assert!(matches!(
+            app.modal.as_ref().map(|m| &m.panel),
+            Some(Panel::Help(_))
         ));
     }
 

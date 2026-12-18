@@ -126,7 +126,13 @@ fn write_state(path: &Path, prefs: &ModelPrefs) -> Result<()> {
     let parent = path.parent().context("state file has no parent dir")?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("create state dir {}", parent.display()))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    // A reserved staging name keeps in-flight state out of local /diff.
+    // Keep its shape in sync with oms_worktree's runtime artifact filter.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".oms-prefs-")
+        .rand_bytes(16)
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
     tmp.write_all(&json)?;
     tmp.persist(path)
         .with_context(|| format!("replace {}", path.display()))?;

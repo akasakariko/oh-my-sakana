@@ -108,6 +108,17 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: status,
     },
     SlashCmd {
+        name: "diff",
+        aliases: &[],
+        desc: "Review local working tree changes",
+        needs_idle: false,
+        run: |app, _| {
+            app.modal = Some(Modal::new(Panel::Diff(super::diff::Viewer::open(
+                app.cwd.clone(),
+            ))));
+        },
+    },
+    SlashCmd {
         name: "login",
         aliases: &[],
         desc: "Sign in with a subscription or API key",
@@ -224,7 +235,7 @@ impl App {
         if let Some(message) = &self.provider_blocked {
             if !matches!(
                 cmd.name,
-                "login" | "model" | "resume" | "help" | "status" | "exit"
+                "login" | "model" | "resume" | "help" | "status" | "diff" | "exit"
             ) {
                 self.note(format!("· {message}"));
                 return;
@@ -244,7 +255,10 @@ impl App {
             return;
         }
         if self.planning.is_some()
-            && !matches!(cmd.name, "plan" | "help" | "status" | "copy" | "exit")
+            && !matches!(
+                cmd.name,
+                "plan" | "help" | "status" | "diff" | "copy" | "exit"
+            )
         {
             self.note(format!(
                 "· /{name} is unavailable in Plan mode. Use /plan cancel first."

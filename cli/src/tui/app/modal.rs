@@ -25,6 +25,7 @@ use super::usage;
 pub(super) enum Panel {
     /// `/usage`; `None` until the provider answers.
     Usage(Option<Quota>),
+    Diff(super::diff::Viewer),
     /// `/status`, with the facts captured when the command ran.
     Status(StatusInfo),
     /// `/help`.
@@ -89,6 +90,7 @@ impl Modal {
 
     fn title(&self) -> String {
         match &self.panel {
+            Panel::Diff(_) => "Working tree diff".into(),
             Panel::Usage(_) => "Usage".to_string(),
             Panel::Status(_) => "Status".to_string(),
             Panel::Help(_) => "Help".to_string(),
@@ -106,6 +108,7 @@ impl Modal {
             ))]
         };
         match &self.panel {
+            Panel::Diff(_) => unreachable!("diff renders only its viewport"),
             Panel::Usage(None) => quiet("Checking usage…"),
             // Core reports a provider without a quota API and a failed query
             // alike as an empty quota, so one line covers both.
@@ -129,6 +132,9 @@ impl Modal {
     /// rule, the panel, and the keys. A panel taller than the room scrolls.
     pub(super) fn lines(&self, width: u16, max_rows: u16) -> Vec<Line<'static>> {
         let width = width as usize;
+        if let Panel::Diff(viewer) = &self.panel {
+            return viewer.lines(width, max_rows as usize);
+        }
         let body = self.body(width);
         // The rule and a blank row above the body, a blank row below it.
         let room = |keys: &[Line]| (max_rows as usize).saturating_sub(3 + keys.len()).max(1);
@@ -233,6 +239,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("alt+left / right", "Move by word"),
     ("ctrl+z", "Undo the last edit"),
     ("ctrl+s", "Stash or restore the current prompt draft"),
+    ("f4", "Review local changes without clearing the draft"),
     ("ctrl+g", "Edit the prompt in $VISUAL or $EDITOR"),
     ("pgup / pgdn", "Scroll the conversation by half a page"),
     (

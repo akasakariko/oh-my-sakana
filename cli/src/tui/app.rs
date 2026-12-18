@@ -10,6 +10,7 @@ mod checklist;
 mod chrome;
 mod clipboard;
 mod composer;
+mod diff;
 mod events;
 mod history_search;
 mod keys;
@@ -595,6 +596,9 @@ impl App {
         self.swim
             .tick(self.op.is_active(), fish::roam_bound(self.last_width));
         if let Some(modal) = &mut self.modal {
+            if let modal::Panel::Diff(diff) = &mut modal.panel {
+                diff.poll();
+            }
             if modal.usage_due(Instant::now()) {
                 self.request = Some(Request::Usage);
             }
