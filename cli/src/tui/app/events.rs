@@ -34,6 +34,12 @@ impl App {
             self.has_turns = row.is_some_and(|row| row.turns > 0);
         }
         let matches_active = self.op.matches(&ev.id);
+        // A queued prompt or continuation can start without send_prompt.
+        if matches!(ev.msg, EventMsg::TurnStarted)
+            && !matches!(&self.op, Operation::Turn(t) if t.id == ev.id)
+        {
+            self.checklist = Default::default();
+        }
         if !self.accept_plan_event(&ev.msg, matches_active) {
             return;
         }
@@ -209,6 +215,7 @@ impl App {
                     // Its turn is accepted: busy from here, not from its
                     // `TurnStarted`.
                     if state == QueueMessageState::Submitted && !self.op.is_active() {
+                        self.checklist = Default::default();
                         self.op = Operation::Turn(TurnState::new(ev.id.clone()));
                     }
                 }

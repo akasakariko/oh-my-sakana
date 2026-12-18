@@ -43,11 +43,14 @@ impl App {
         if self.history_search.is_some() {
             return Vec::new();
         }
+        let limit = available.saturating_sub(self.composer_height(width)) as usize;
+        if self.mentions.height() != 0 {
+            return self.mentions.lines(limit);
+        }
         let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
         if rows.is_empty() {
             return rows;
         }
-        let limit = available.saturating_sub(self.composer_height(width)) as usize;
         let start = (self.palette_selected + 1)
             .min(rows.len())
             .saturating_sub(limit);
@@ -69,10 +72,17 @@ impl App {
         let room = height.saturating_sub(base + 1) as usize;
         let matches = if self.history_search.is_some() {
             0
+        } else if self.mentions.height() != 0 {
+            self.mentions.height()
         } else {
             slash::match_count(&self.composer.text, &self.ext_cmds)
         };
-        base + matches.min(room) as u16
+        let extra = if matches == 0 && self.history_search.is_none() {
+            self.checklist.rows(room.min(usize::from(height / 4)))
+        } else {
+            matches.min(room)
+        };
+        base + extra as u16
     }
 
     /// Paint the pinned footer (activity, palette, composer, status)
@@ -102,16 +112,29 @@ impl App {
         }
         let palette = self.palette_lines(area.width, area.height.saturating_sub(live.len() as u16));
 
+        let checklist = if palette.is_empty() && self.history_search.is_none() {
+            let room = area
+                .height
+                .saturating_sub(live.len() as u16 + self.composer_height(area.width));
+            self.checklist.lines(usize::from(room))
+        } else {
+            Vec::new()
+        };
         let chunks = Layout::vertical([
             Constraint::Length(live.len() as u16),
-            Constraint::Length(palette.len() as u16),
+            Constraint::Length((checklist.len() + palette.len()) as u16),
             Constraint::Min(0),    // composer
             Constraint::Length(1), // status line
         ])
         .split(area);
 
         Paragraph::new(live).render(chunks[0], buf);
-        Paragraph::new(palette).render(chunks[1], buf);
+        Paragraph::new(if checklist.is_empty() {
+            palette
+        } else {
+            checklist
+        })
+        .render(chunks[1], buf);
         let cursor = self.render_composer_into(buf, chunks[2], screen_offset);
         self.render_status_into(buf, chunks[3]);
         cursor

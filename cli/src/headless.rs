@@ -34,13 +34,33 @@ use anyhow::{Context, Result};
 use sakanacode_core::providers;
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
+use sakanacode_core::session::HeadlessResume;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::PermissionMode;
 use crate::spawn::{self, ClientSettings};
 use event_log::EventLog;
-use schema::{outcome_word, turn_failed};
+use schema::outcome_word;
+/// Structured preflight errors let scripts distinguish a missing selection
+/// from a busy writer without depending on English diagnostic text.
+pub fn startup_failure(error: &anyhow::Error) -> serde_json::Value {
+    use sakanacode_core::{session::OpenSessionError, CodedError as _};
+
+    let mut event = schema::turn_failed(&format!("{error:#}"));
+    if let Some(error) = error.downcast_ref::<OpenSessionError>() {
+        event["error"]["code"] = json!(error.code());
+    } else if error.is::<sakanacode_core::transcript::MissingTranscript>() {
+        event["error"]["code"] = json!("session.missing_transcript");
+    } else if let Some(selection) = error.downcast_ref::<crate::sessions::SessionMatchError>() {
+        use crate::sessions::SessionMatchError::{Ambiguous, Missing};
+        event["error"]["code"] = json!(match selection {
+            Missing => "session.no_match",
+            Ambiguous => "session.ambiguous",
+        });
+    }
+    event
+}
 
 /// Headless run options.
 pub struct Options {
@@ -50,6 +70,51 @@ pub struct Options {
     pub output_last_message: Option<PathBuf>,
     /// The session index the run registers in.
     pub store: Arc<SessionStore>,
+    /// Exact workspace-scoped session selected before provider initialization.
+    pub resume: Option<HeadlessResume>,
+}
+
+/// Look up the session before reading fresh-chat preferences or fetching a catalog.
+pub async fn saved_session(
+    args: &crate::Cli,
+    cwd: &Path,
+    web_search: bool,
+) -> Result<Option<(HeadlessResume, Arc<SessionStore>, ClientSettings)>> {
+    let resume_args = match &args.command {
+        Some(crate::Command::Exec { resume_args, .. }) => resume_args,
+        _ => &args.resume_args,
+    };
+    let Some(needle) = &resume_args.resume else {
+        return Ok(None);
+    };
+    let store = SessionStore::open(
+        &SessionStore::default_path()
+            .ok_or_else(|| anyhow::anyhow!("no home for session index"))?,
+    )?;
+    let row = crate::sessions::indexed_resume(&store, cwd, needle.as_deref(), resume_args.last)?;
+    let provider = spawn::recorded_provider(&row)?;
+    anyhow::ensure!(!row.model.is_empty(), "this session has no recorded model");
+    if let Some(flag) = args.model.as_deref() {
+        let (p, slug) = providers::resolve_input(flag)?;
+        anyhow::ensure!(p.id == provider.id && slug == row.model, "headless resume cannot change the saved destination; use the interactive session to switch models");
+    }
+    // New-session defaults must not leak into a saved session.
+    let mut client = ClientSettings {
+        model: provider.reference(&row.model),
+        model_named: true,
+        resume_override: false,
+        resume_effort_override: None,
+        effort: args
+            .effort
+            .clone()
+            .or_else(|| (!row.reasoning_effort.is_empty()).then_some(row.reasoning_effort)),
+        web_search,
+        pending_login: None,
+        startup_warning: None,
+    };
+    let saved = HeadlessResume::open(cwd, &row.id, &format!("{}/{}", provider.id, row.model))?;
+    client.prepare_destination(false).await?;
+    Ok(Some((saved, Arc::new(store), client)))
 }
 
 /// Run a single turn and exit. `Error` terminal → exit(1); `TurnAborted` →
@@ -66,28 +131,7 @@ pub async fn run(
     allow_network: bool,
     client: ClientSettings,
     engine: Option<String>,
-    opts: Options,
-) -> Result<()> {
-    match run_inner(cwd, prompt, mode, allow_network, client, engine, &opts).await {
-        Ok(()) => Ok(()),
-        Err(e) if opts.json => {
-            // The exit below skips `main`, which logs every other fatal error.
-            log::error!("{e:#}");
-            println!("{}", turn_failed(&format!("{e:#}")));
-            std::process::exit(1);
-        }
-        Err(e) => Err(e),
-    }
-}
-
-async fn run_inner(
-    cwd: PathBuf,
-    prompt: Option<String>,
-    mode: PermissionMode,
-    allow_network: bool,
-    client: ClientSettings,
-    engine: Option<String>,
-    opts: &Options,
+    mut opts: Options,
 ) -> Result<()> {
     let prompt = match prompt {
         Some(p) if p != "-" => p,
@@ -136,8 +180,17 @@ async fn run_inner(
         engine,
         Arc::clone(&opts.store),
     );
-    let mut convo = Conversation::spawn_unchecked(agent.with_token_limit_recovery());
-    let mut log = EventLog::beside(convo.transcript_path());
+    let agent = agent.with_token_limit_recovery();
+    let (mut convo, mut log) = if let Some(saved) = opts.resume.take() {
+        let sidecars = saved.sidecars();
+        let convo = Conversation::resume_headless(saved, agent)?;
+        let log = EventLog::from_file(convo.transcript_path(), sidecars.open_events().ok());
+        (convo, log)
+    } else {
+        let convo = Conversation::spawn_unchecked(agent);
+        let log = EventLog::beside(convo.transcript_path());
+        (convo, log)
+    };
     let mut out = tokio::io::stdout();
 
     // On stderr in either output mode: stdout stays the JSONL stream.
@@ -190,7 +243,7 @@ async fn run_inner(
         }
     });
     let (mut exit_code, last_message, metrics) =
-        drain::drain_turn(&mut convo, &sub_id, opts, &mut out, &mut log).await;
+        drain::drain_turn(&mut convo, &sub_id, &opts, &mut out, &mut log).await;
 
     // `-o/--output-last-message`: persist the final assistant text — only
     // when there is one, so file presence is a meaningful success signal.
@@ -227,6 +280,7 @@ async fn run_inner(
 
     // Drop the conversation explicitly (cascades core shutdown) before exit.
     drop(convo);
+    sakanacode_core::flush_local_trace();
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

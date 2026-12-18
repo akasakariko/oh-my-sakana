@@ -6,11 +6,13 @@
 
 pub mod client;
 mod error;
+mod headless;
 mod progress;
 pub mod store;
 mod trusted_repos;
 
 pub use error::{OpenSessionError, SessionError};
+pub use headless::{HeadlessResume, SessionSidecars};
 pub use progress::TurnProgress;
 pub use trusted_repos::trust_signature;
 
@@ -204,6 +206,7 @@ pub(crate) fn tool_context<'a>(
 }
 
 pub struct Session {
+    trace_session: u64,
     /// Stable session id; names the transcript file.
     id: String,
     /// Whether this session was spawned as a nested agent.
@@ -251,6 +254,7 @@ impl Session {
         let system_prompts = agent_state.system_prompts().to_vec();
         let context_tokens = approx_history_tokens(&system_prompts);
         let session = Self {
+            trace_session: crate::local_trace::next_id(),
             id,
             is_subagent: false,
             history: Mutex::new(Vec::new()),
@@ -315,12 +319,32 @@ impl Session {
             // Nothing to resume: start fresh (this writes the system prompt).
             return Ok(Self::start_fresh(id, transcript, agent_state));
         }
+        Ok(Self::resume_parts(
+            id,
+            transcript,
+            agent_state,
+            (history, queued, accepted),
+            observation,
+            None,
+        ))
+    }
+
+    fn resume_parts(
+        id: String,
+        transcript: Arc<Transcript>,
+        agent_state: Arc<AgentState>,
+        (history, queued, accepted): (Vec<Message>, Vec<UserInputPayload>, VecDeque<String>),
+        observation: Option<transcript::ContextObservation>,
+        state: Option<(SessionSidecars, crate::middleware::MiddlewareState)>,
+    ) -> Self {
         let session = Self::from_parts(id, transcript, history, agent_state);
         *session.token_count.observed_context.lock().unwrap() = observation;
-        session
-            .agent_state
-            .middleware_host()
-            .restore_state(&session.id);
+        let middleware = session.agent_state.middleware_host();
+        if let Some((files, state)) = state {
+            middleware.install_headless_state(files, state);
+        } else {
+            middleware.restore_state(&session.id);
+        }
         // Restored input waits for `RunQueue` or the next input, never runs by itself.
         *session.queue.lock().unwrap() = queued
             .into_iter()
@@ -328,7 +352,7 @@ impl Session {
             .map(|(index, input)| Submission::new(format!("resumed-{index}"), input))
             .collect();
         *session.accepted.lock().unwrap() = accepted;
-        Ok(session)
+        session
     }
 
     /// Shared constructor. Seeds `context_tokens` from the history so the trigger
@@ -341,6 +365,7 @@ impl Session {
     ) -> Self {
         let context_tokens = approx_history_tokens(&history);
         let session = Self {
+            trace_session: crate::local_trace::next_id(),
             id,
             is_subagent: false,
             history: Mutex::new(history),
@@ -391,12 +416,13 @@ impl Session {
     /// Keep the writer (and its exclusive lock) and carry the live history
     /// across an agent change. A new session must use `Session::new` instead.
     fn rebind_agent(&self, agent_state: Arc<AgentState>) -> Self {
-        let session = Self::from_parts(
+        let mut session = Self::from_parts(
             self.id.clone(),
             Arc::clone(&self.transcript),
             self.history.lock().unwrap().clone(),
             agent_state,
         );
+        session.trace_session = self.trace_session;
         session
             .agent_state
             .middleware_host()
@@ -942,6 +968,7 @@ impl Session {
     /// any auto-compaction that ran inside the task).
     pub(crate) fn emit_turn_complete(&self, id: &str) {
         self.emit_context_usage(id);
+        crate::local_trace::end_turn(id, crate::local_trace::Outcome::Ok);
         self.emit(id, EventMsg::TurnComplete);
     }
 
@@ -967,6 +994,7 @@ impl Session {
             self.record_middleware(id, None, audit);
         }
         self.emit_context_usage(id);
+        crate::local_trace::end_turn(id, crate::local_trace::Outcome::Cancelled);
         self.emit(id, EventMsg::TurnAborted);
     }
 
@@ -997,6 +1025,7 @@ impl Session {
     where
         E: CodedError,
     {
+        crate::local_trace::end_turn(id, crate::local_trace::Outcome::Error);
         log::error!("Turn {id} failed with error {error}.");
 
         let message = format!("{error}");
@@ -1165,7 +1194,12 @@ impl Session {
                 id: id_str.clone(),
             };
             self.emit(&id_str, EventMsg::TurnStarted);
-            f(Arc::clone(&self), cancel_token).await;
+            crate::local_trace::scope(
+                self.trace_session,
+                &id_str,
+                f(Arc::clone(&self), cancel_token),
+            )
+            .await;
         });
         *session.task.lock().unwrap() = Some(task);
     }
@@ -1614,6 +1648,8 @@ impl Session {
             } else {
                 return Err(err);
             };
+            crate::local_trace::Span::start(crate::local_trace::Kind::RetryRecovery)
+                .finish(crate::local_trace::Outcome::Ok);
             state.retries += 1;
             self.emit(
                 id,
@@ -1627,6 +1663,30 @@ impl Session {
     }
 
     pub(crate) async fn call_tool(
+        &self,
+        id: &str,
+        call: ToolCall,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<(String, Option<i32>)> {
+        use crate::local_trace::{Kind, Outcome, Span};
+        let span = Span::start(
+            if matches!(call.function.name.as_str(), "code" | "code_edit") {
+                Kind::CodeTool
+            } else {
+                Kind::Tool
+            },
+        );
+        let result = self.run_tool(id, call, cancel).await;
+        span.finish(match &result {
+            Err(_) => Outcome::Error,
+            Ok((_, Some(code))) if *code != 0 => Outcome::Error,
+            Ok(_) if cancel.is_cancelled() => Outcome::Cancelled,
+            Ok(_) => Outcome::Ok,
+        });
+        result
+    }
+
+    async fn run_tool(
         &self,
         id: &str,
         mut call: ToolCall,

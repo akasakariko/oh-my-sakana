@@ -917,14 +917,13 @@ pub(crate) async fn run_sub_agent(
     //       currently very confusing because for the top-level agent it is a submission id that is
     //       sequentially numbered in [`Submitted::submit`]. Here, for sub-agents, the event sender
     //       id is not checked at all. So we just use an empty str.
-    engine
-        .run_single_turn(
-            Arc::clone(&session),
-            String::new(),
-            instruction.to_owned(),
-            cancel,
-        )
-        .await?;
+    crate::local_trace::without_foreground_trace(engine.run_single_turn(
+        Arc::clone(&session),
+        String::new(),
+        instruction.to_owned(),
+        cancel,
+    ))
+    .await?;
     Ok(session)
 }
 

@@ -673,15 +673,21 @@ mod tests {
         );
         let session = Arc::new(Session::new("parent-session".to_owned(), agent_state));
 
-        crate::engine::EngineImpl::Builtin
-            .run_single_turn(
+        let (result, requests, tools) = crate::local_trace::foreground_counts(
+            crate::engine::EngineImpl::Builtin.run_single_turn(
                 session,
                 "parent-turn".to_owned(),
                 "delegate this".to_owned(),
                 &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            ),
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            (requests, tools),
+            (2, 1),
+            "inline child is not foreground spend"
+        );
 
         let mut agent_messages = Vec::new();
         let mut tool_result = None;
@@ -809,18 +815,23 @@ mod tests {
         );
         let session = Arc::new(Session::new("parent", Arc::clone(&agent_state)));
 
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            EngineImpl::Builtin.run_single_turn(
-                session,
-                "turn".to_owned(),
-                "delegate this".to_owned(),
-                &CancellationToken::new(),
-            ),
-        )
-        .await
-        .expect("the failed turn must settle")
-        .unwrap();
+        let (result, requests, tools) =
+            crate::local_trace::foreground_counts(tokio::time::timeout(
+                Duration::from_secs(3),
+                EngineImpl::Builtin.run_single_turn(
+                    session,
+                    "turn".to_owned(),
+                    "delegate this".to_owned(),
+                    &CancellationToken::new(),
+                ),
+            ))
+            .await;
+        assert_eq!(
+            (requests, tools),
+            (2, 1),
+            "spawned child is not foreground spend"
+        );
+        result.expect("the failed turn must settle").unwrap();
 
         let mut spawned = false;
         while let Ok(event) = event_rx.try_recv() {

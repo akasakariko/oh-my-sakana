@@ -495,3 +495,42 @@ The write counts toward the 32-call budget. The five-second deadline covers
 preparation and admission; once an atomic write starts, OMS waits for its
 actual result. There is no shell, test runner, network, arbitrary tool
 dispatch, or multi-file transaction. Use normal tools for those workflows.
+
+### Local turn tracing (opt-in)
+
+Run the same read-only task in two new sessions, with the same model and
+unchanged files. For the first run leave Code Mode off; for the second enable
+[read-only Code Mode](#read-only-code-mode-opt-in) in your global config.
+Enable tracing in each OMS process, for example:
+
+```sh
+OMS_LOCAL_TRACE=1 oms exec "Read a.txt and b.txt and report their lengths."
+python3 scripts/trace_summary.py --timeline "${SAKANA_HOME:-$HOME/.sakana}"/traces/*.jsonl
+```
+
+Run the Python command from the source checkout. Each opted-in process writes
+at most one randomly named JSONL file under the absolute OMS home. Each line
+contains numeric session/turn/span identifiers (local to this run), a fixed
+operation and outcome, and a monotonic start offset and duration in microseconds.
+Sort by sequence, not file order: overlapping spans finish in different orders.
+A turn row is the terminal marker and covers the other spans. A resumed process
+gets fresh trace IDs; these are not transcript IDs.
+
+Count actual Responses POST attempts, including retries and compaction model
+calls. Transport backoff is timed separately; recovery retries without a backoff
+are point events. Tool spans count requested top-level calls; `code_tool`
+identifies `code` / `code_edit`, not each internal read. Check which tools the
+model actually chose. Only terminal usage fields reported by the provider are
+included, never context estimates. An absent token count is unknown, not zero.
+The summary refuses exact totals for incomplete turns or missing usage.
+Synchronous and asynchronous child-agent requests are both excluded; only the
+parent tool span is timed. These are foreground measurements, not whole-account billing.
+
+There is no collector, exporter or network transmission of traces. Without
+`OMS_LOCAL_TRACE=1` no trace directory is created. Trace records exclude
+message text, tool names/arguments/results, errors, paths, repository names,
+user/account IDs and credentials. This applies to these files, not to OMS's
+separate session transcripts or application logs. Keep your OMS home on a local
+drive outside shared or version-controlled directories. The writer drops records if
+its 256-entry queue fills, the file reaches 8 MiB, or writing fails. Abrupt
+exit can lose the tail. Delete old trace files when you no longer need them.
