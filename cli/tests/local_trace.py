@@ -175,16 +175,17 @@ def check_comparison(root):
             assert not proc.stdout, proc.stdout
             return
         assert proc.returncode == 0, proc.stderr
+        assert "Tool attempts do not prove execution." in proc.stdout, proc.stdout
         return {label: (a, b, d) for label, a, b, d in
-                (line.rsplit(None, 3) for line in proc.stdout.splitlines()[2:])}
+                (line.rsplit(None, 3) for line in proc.stdout.splitlines()[3:])}
 
     assert run(plain, code) == {
         "model requests": ("3", "2", "-1"), "input tokens": ("36", "24", "-12"),
-        "output tokens": ("9", "6", "-3"), "ordinary tool calls": ("2", "0", "-2"),
-        "Code Mode tool calls": ("0", "1", "+1"),
+        "output tokens": ("9", "6", "-3"), "ordinary tool attempts": ("2", "0", "-2"),
+        "Code Mode attempts": ("0", "1", "+1"),
     }
     run(code, plain, "plain:")
-    run(plain, plain, "no successful top-level Code Mode call")
+    run(plain, plain, "no Code Mode attempt reported ok")
 
     rows = [json.loads(line) for line in code.read_text().splitlines()]
     variant = root / "variant.jsonl"
@@ -192,6 +193,18 @@ def check_comparison(root):
     def write(records):
         variant.write_text("".join(json.dumps(r) + "\n" for r in records))
         return variant
+
+    # A synthetic gate can return an approval prompt or short-circuit before
+    # dispatch, leaving this same "ok" span. The compact trace has no separate
+    # dispatch marker; the report must describe attempts, not execution.
+    gate_rows = [
+        {"session": 1, "turn": 1, "seq": i, "kind": kind, "outcome": "ok",
+         "start_us": 0, "duration_us": 1}
+        for i, kind in enumerate(("model_request", "code_tool", "model_request", "turn"))
+    ]
+    gate_metrics = run(plain, write(gate_rows))
+    assert gate_metrics["Code Mode attempts"] == ("0", "1", "+1"), gate_metrics
+    assert gate_metrics["input tokens"] == ("36", "unknown", "unknown"), gate_metrics
 
     # Insertion order is not span order. A missing input count isn't a zero,
     # and doesn't prevent reporting output counts from that same request.

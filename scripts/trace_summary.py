@@ -52,11 +52,14 @@ def comparison_metrics(path, *, code_mode):
     code = [r for r in rows if r["kind"] == "code_tool"]
     if not requests:
         raise ValueError(f"{side}: trace contains no model requests")
+    # A span covers tool admission as well as dispatch. An "ok" span can
+    # represent a returned approval prompt or a middleware short-circuit.
+    # Check the requested category and reported status, not actual execution.
     if code_mode:
         if not any(r["outcome"] == "ok" for r in code):
-            raise ValueError("Code Mode: no successful top-level Code Mode call")
+            raise ValueError("Code Mode: no Code Mode attempt reported ok")
     elif code or not any(r["outcome"] == "ok" for r in ordinary):
-        raise ValueError("plain: expected a successful ordinary tool call and no Code Mode calls")
+        raise ValueError("plain: need an ordinary attempt that reported ok and no Code Mode attempts")
 
     def tokens(key):
         values = [r[key] for r in requests if key in r]
@@ -65,14 +68,15 @@ def comparison_metrics(path, *, code_mode):
         return sum(values) if len(values) == len(requests) else None
 
     return {"model requests": len(requests), "input tokens": tokens("input_tokens"),
-            "output tokens": tokens("output_tokens"), "ordinary tool calls": len(ordinary),
-            "Code Mode tool calls": len(code)}
+            "output tokens": tokens("output_tokens"), "ordinary tool attempts": len(ordinary),
+            "Code Mode attempts": len(code)}
 
 
 def compare(plain_path, code_path):
     plain = comparison_metrics(plain_path, code_mode=False)
     code = comparison_metrics(code_path, code_mode=True)
     print("Foreground totals. Delta = Code Mode minus plain.")
+    print("Tool attempts do not prove execution. Verify both runs' tool results and answers independently.")
     print(f"{'metric':<22} {'plain':>10} {'Code Mode':>10} {'delta':>10}")
     for label, a in plain.items():
         b = code[label]

@@ -145,6 +145,15 @@ starts. The live plan stays available to review with `/plan` or copy with
 Plan mode is interactive only: resuming a saved chat does not resume this
 mode or automatically implement a proposal.
 
+**Task checklist.** Press **Ctrl+T** to hide or show the current turn’s
+checklist above the prompt. It can start from an approved list in `/plan` or
+from an explicit `update_tasks` report during an ordinary turn. A new report
+replaces the displayed list, not the approved instructions; a hidden list
+stays hidden. `[>]` marks the active step, `[x]` completed, `[!]` failed,
+`[-]` skipped, and `[ ]` pending. Only completed steps count towards the
+header. Progress is agent-reported, never inferred from command output. The
+next turn starts without the previous checklist.
+
 ### Project instructions (OMS)
 
 Start `oms` in the directory you want to document (or use `oms -C <dir>`),
@@ -528,8 +537,8 @@ parent tool span is timed. These are foreground measurements, not whole-account 
 
 For a paired measurement, run the **same task** once per fresh `oms exec`
 process as above, with identical input files, model and reasoning settings.
-In each run check the actual answer: the private trace cannot prove they did
-equivalent work. Use the two compact JSONL files from these runs, in order:
+Verify the tool results and the final answer in each run. The private trace
+alone cannot show whether the tools ran or the tasks did equivalent work. Use the two compact JSONL files from these runs, in order:
 
 ```sh
 python3 scripts/trace_summary.py --compare plain.jsonl code.jsonl
@@ -537,11 +546,14 @@ python3 scripts/trace_summary.py --compare plain.jsonl code.jsonl
 
 This prints plain and Code Mode totals and their signed difference (Code Mode
 minus plain) for model request attempts, input tokens, output tokens and
-top-level ordinary/Code Mode tool calls. Each side must contain one complete,
-successful turn. The plain turn must use an ordinary tool and no Code Mode;
-the other must actually use Code Mode successfully. Enabling the module
-alone does not count. Missing provider usage makes that particular total
-and its delta unknown. Retries and compaction requests count; operations
+top-level ordinary/Code Mode tool attempts. Each side must contain one
+complete turn that reported success. The plain trace must record an ordinary
+attempt with status `ok` and no Code Mode attempt; the other must record a
+Code Mode attempt with status `ok`. These are attempted requests, not proof
+of execution. For example, an approval interruption or a middleware
+short-circuit can produce an `ok` status without the requested tool running.
+Exclude runs where the intended work did not happen. Missing provider usage
+makes that particular total and its delta unknown. Retries and compaction requests count; operations
 inside a batch are not extra model requests. The command only reads the two
 files and never contacts a model. A pair is an observation, not a savings
 estimate: repeat matched runs to see variability. The numbers from the
