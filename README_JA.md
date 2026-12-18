@@ -55,7 +55,7 @@ Windows では PowerShell で次のコマンドを実行します。
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 ```
 
-> Windows で OMS から PowerShell コマンドを実行するには、現在 Full Access が必要です。Read Only と Workspace Write では実行できません。
+MXC 対応ビルドでは、対応する Windows 環境で [Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc) を使って PowerShell コマンドを制限付きで実行できます。`oms doctor` で確認してください。Read Only ではワークスペースへの書き込みが禁止され、Workspace Write ではプロジェクト内への書き込みが可能ですが、保護対象のパスには書き込めません。`--deny-network` はコンテナー内でも有効です。MXC を利用できない場合は実行を拒否し、Full Access に切り替えて再試行することはありません。ローカルの `.ps1` はホストの実行ポリシーに従い、RemoteSigned より緩い設定では実行されません。
 
 [インストールスクリプト](install.sh)は、OS と CPU に合ったアーカイブをダウンロードし、SHA-256 チェックサムを検証してから `oms` を `~/.local/bin` にインストールします。インストール先を変更する場合は、事前に環境変数 `OMS_INSTALL_DIR` を設定してください。
 
@@ -105,12 +105,11 @@ SAKANA_PROVIDER=deepseek oms --model deepseek-flash
 
 ```sh
 oms login chatgpt
-export SAKANA_PROVIDER=chatgpt
 oms doctor
 oms
 ```
 
-ChatGPT モードではゲートウェイの URL と API キーは使いません。ゲートウェイ用の `SAKANA_MODEL` を解除すると、アカウントで利用可能な最初のモデルが選択されます。`unset SAKANA_PROVIDER` で元の設定に戻せます。
+ChatGPT モードではゲートウェイの URL と API キーは使いません。ゲートウェイ用の `SAKANA_MODEL` を解除すると、アカウントで利用可能な最初のモデルが選択されます。サインイン後は新しい端末でも ChatGPT が既定です。`/model プロバイダー/モデル` で既定を変更できます。`SAKANA_PROVIDER` での指定は、その実行だけに適用されます。
 
 ### Responses API ゲートウェイ
 
@@ -122,7 +121,7 @@ export SAKANA_MODEL=your-model-id
 oms doctor
 ```
 
-`oms doctor` はローカルの設定を確認するだけで、モデルにリクエストを送りません。`$SAKANA_HOME/providers.json`（既定では `~/.sakana/providers.json`）を使う場合、先頭のプロバイダーが既定値です。[複数のプロバイダーを設定](cli/README.md#multiple-providers)すると、同じセッションで `/model provider/model`、ヘッドレスでは `--model provider/model` で切り替えられます。[DeepSeek・OpenCode Go・Command Code GOAT](docs/PROVIDER_PRESETS.md) 用の Responses プリセットも利用できます。
+`oms doctor` はローカルの設定を確認するだけで、モデルにリクエストを送りません。`$SAKANA_HOME/providers.json`（既定では `~/.sakana/providers.json`）を使う場合、別のプロバイダーを選択するまでは先頭が既定値です。[複数のプロバイダーを設定](cli/README.md#multiple-providers)すると、同じセッションで `/model provider/model`、ヘッドレスでは `--model provider/model` で切り替えられます。[DeepSeek・OpenCode Go・Command Code GOAT](docs/PROVIDER_PRESETS.md) 用の Responses プリセットも利用できます。
 
 API キーを使う場合、CLI は環境変数からキーを取得します。既定の Sakana API を使う場合は `SAKANA_API_KEY` を設定してください。`oms exec` と `oms resume` にも同じ設定が適用されます。詳しくは[プロバイダーの設定](cli/README.md#auth--environment)をご覧ください。
 

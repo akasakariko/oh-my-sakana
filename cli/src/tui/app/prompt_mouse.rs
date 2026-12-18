@@ -110,6 +110,11 @@ impl App {
     /// Produce a payload before invoking the system clipboard, so it is also
     /// possible to exercise gestures without ever touching a real clipboard.
     pub(super) fn mouse_selection(&mut self, event: MouseEvent) -> Option<String> {
+        if self.history_search.is_some() {
+            // Still allow transcript drags without touching the hidden draft.
+            self.prompt_mouse.invalidate();
+            return self.selection.mouse(event);
+        }
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.prompt_mouse.start(&mut self.composer, event) {
@@ -319,6 +324,59 @@ mod tests {
             app.mouse_selection(at(Up(Left), 8, first + 1)).as_deref(),
             Some("line 10\nline 11")
         );
+    }
+
+    #[tokio::test]
+    async fn history_search_keeps_mouse_events_off_the_hidden_draft() {
+        use crate::tui::app::{
+            test_support::{ctrl, k},
+            Block,
+        };
+        use crossterm::event::{Event, KeyCode};
+
+        let mut app = mk();
+        app.selection = Selection::new(CopyOnSelect::Always);
+        app.commit(Block::Raw("transcript line".into()));
+        app.composer.set("keep draft".into());
+        paint(&mut app, 50, 20);
+        app.mouse_selection(at(Down(Left), 2, 17));
+        assert_eq!(
+            app.mouse_selection(at(Up(Left), 5, 17)).as_deref(),
+            Some("keep")
+        );
+
+        app.on_term_event(ctrl('r'));
+        assert!(app.history_search.is_some());
+        let (buf, _) = paint(&mut app, 50, 20);
+        let chrome: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(chrome.contains("History:"));
+        assert!(!chrome.contains("keep draft"));
+        assert!(app.prompt_mouse.rows.is_empty());
+        // Physical row 17 used to be the prompt. The preview there is not it.
+        app.mouse_selection(at(Down(Left), 2, 17));
+        app.mouse_selection(at(Drag(Left), 8, 17));
+        assert!(app.mouse_selection(at(Up(Left), 8, 17)).is_none());
+        assert_eq!(app.composer.selected_text().as_deref(), Some("keep"));
+
+        let transcript = app
+            .selection
+            .rows
+            .iter()
+            .position(|row| row.to_string() == "transcript line")
+            .unwrap() as u16;
+        app.mouse_selection(at(Down(Left), 0, transcript));
+        assert_eq!(
+            app.mouse_selection(at(Up(Left), 9, transcript)).as_deref(),
+            Some("transcript")
+        );
+        app.on_term_event(Event::Paste("a query".into()));
+        assert_eq!(app.composer.text, "keep draft");
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(app.history_search.is_none());
+        paint(&mut app, 50, 20);
+        assert_eq!(app.composer.selected_text().as_deref(), Some("keep"));
+        app.on_term_event(k(KeyCode::Backspace));
+        assert_eq!(app.composer.text, " draft");
     }
 
     #[tokio::test]

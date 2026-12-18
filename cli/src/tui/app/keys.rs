@@ -100,6 +100,7 @@ impl App {
             CtEvent::Key(_) => {}
             // The modal and the tool view own the input while open.
             CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
+            CtEvent::Paste(s) if self.history_search.is_some() => self.paste_history_query(&s),
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
             CtEvent::Mouse(mouse) => {
                 let up = match mouse.kind {
@@ -177,6 +178,14 @@ impl App {
         // The Ctrl+O view owns the keyboard, history walk included.
         if self.tool_view.is_some() {
             self.on_tool_view_key(key);
+            return;
+        }
+
+        if self.modal.is_none()
+            && (self.history_search.is_some() || super::history_search::is_search_key(key))
+        {
+            self.on_history_search_key(key);
+            self.exit_armed = false;
             return;
         }
 
@@ -1435,8 +1444,10 @@ mod tests {
         let (mut app, ws) = mk_ws();
         std::env::set_var("SAKANA_HOME", ws.path());
         crate::prefs::save("fugu", None).unwrap();
-        std::fs::create_dir(ws.path().join("state.json.tmp")).unwrap();
+        // A regular file cannot be the config directory.
+        std::env::set_var("SAKANA_HOME", ws.path().join("state.json"));
         app.apply_model_pick("fugu-ultra".into(), Some("high".into()));
+        std::env::set_var("SAKANA_HOME", ws.path());
         assert_eq!(crate::prefs::load().model.as_deref(), Some("fugu"));
 
         let was_named = app.model_named;

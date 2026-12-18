@@ -79,6 +79,38 @@ def folded_paste(binary, root):
         see("head ! tail")
 
 
+def history_overlay(binary, root):
+    env = fixture_env(root)
+    workspace_history = root / ".sakana"
+    workspace_history.mkdir()
+    (workspace_history / "history.jsonl").write_text('"archived repair"\n')
+    with terminal(binary, env, root) as (send, see, paste, _, stream):
+        see("Use /login")
+        paste("keep draft")
+        see("keep draft")
+        send(mouse(0, 3, 34) + mouse(32, 6, 34) + mouse(0, 6, 34, True))
+        see(base64.b64encode(b"keep").decode())
+
+        send(b"\x12")  # Ctrl+R opens history search over the draft
+        see("History:")
+        see("archived repair")
+        # The former draft row is now part of the history overlay.
+        send(mouse(0, 3, 34) + mouse(32, 7, 34) + mouse(0, 7, 34, True))
+        paste("repair")
+        see("History: repair")
+        send(b"\x1b")
+        see("keep draft")
+        send(b"!")
+        see("! draft")
+        assert stream.count(b"\x1b]52;c;") == 1
+
+        # Native history search still accepts a match into the composer.
+        send(b"\x12")
+        see("History:")
+        send(b"\r")
+        see("archived repair")
+
+
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
     for disabled in (False, True):
@@ -86,4 +118,6 @@ if __name__ == "__main__":
             exercise(binary, Path(tmp), disabled)
     with tempfile.TemporaryDirectory() as tmp:
         folded_paste(binary, Path(tmp))
-    print("PASS: prompt drag highlighting, copy-on-release, editing, opt-out and folded paste")
+    with tempfile.TemporaryDirectory() as tmp:
+        history_overlay(binary, Path(tmp))
+    print("PASS: prompt selection, editing, opt-out, folded paste and history overlay")
