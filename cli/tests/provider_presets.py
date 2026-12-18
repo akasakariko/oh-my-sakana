@@ -171,7 +171,7 @@ def exercise(binary, root, fixture):
              "switch to " + model)
         time.sleep(.3)
     try:
-        wait(lambda: b"Ask Sakana Code" in screen, "first paint")
+        wait(lambda: b"Ask OMS" in screen, "first paint")
         enter("first fixture turn")
         wait(lambda: b"answer-deepseek" in screen, "DeepSeek tool round trip")
         switch("opencode-go/kimi-k3")

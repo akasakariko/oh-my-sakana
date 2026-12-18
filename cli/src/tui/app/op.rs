@@ -11,9 +11,10 @@
 use std::time::Instant;
 
 use super::stream::Streamer;
-use super::transcript::row_name;
 use super::LiveTool;
+use crate::tui::working::{fmt_elapsed, Activity};
 use crate::web_search::Searches;
+use sakanacode_core::session::TurnProgress;
 
 /// What the session is doing right now.
 pub(super) enum Operation {
@@ -46,8 +47,8 @@ pub(super) struct RetryStatus {
 impl RetryStatus {
     fn label(&self) -> String {
         match self.max_attempts {
-            Some(max) => format!("Reconnecting {}/{max}", self.attempt),
-            None => format!("Reconnecting {}", self.attempt),
+            Some(max) => format!("attempt {}/{max}", self.attempt),
+            None => format!("attempt {}", self.attempt),
         }
     }
 }
@@ -72,6 +73,7 @@ pub(super) struct TurnState {
     pub(super) searches: Searches,
     /// A stream retry in progress, if any.
     reconnect: Option<RetryStatus>,
+    pub(super) progress: TurnProgress,
 }
 
 impl TurnState {
@@ -83,29 +85,75 @@ impl TurnState {
             tools: Vec::new(),
             searches: Searches::default(),
             reconnect: None,
+            progress: TurnProgress::default(),
         }
     }
 
-    /// What the working line says the turn is doing right now — a reconnect,
-    /// else a web search, else the running tool (`Running command`). `None`
-    /// while the model works.
-    pub(super) fn activity(&self) -> Option<String> {
-        match &self.reconnect {
-            Some(retry) => Some(retry.label()),
-            None if self.searches.live().iter().any(|s| s.took.is_none()) => {
-                Some("Searching the web".to_string())
-            }
-            None => self.tools.last().map(|t| running_label(&t.tool)),
+    /// Derived from live calls: an end event removes just its own call.
+    pub(super) fn activity(&self, percent: Option<u64>) -> Activity {
+        if let Some(retry) = &self.reconnect {
+            return Activity::new("Retrying", Some(retry.label()));
         }
+        if self.progress.compacting {
+            return Activity::compact(percent);
+        }
+        let searches = self
+            .searches
+            .live()
+            .iter()
+            .filter(|s| s.took.is_none())
+            .count();
+        let total = self.tools.len() + searches;
+        if total > 1 {
+            if searches == 0
+                && self
+                    .tools
+                    .iter()
+                    .all(|t| matches!(t.tool.as_str(), "read_file" | "read_image"))
+            {
+                return Activity::new("Reading", Some(format!("{total} files")));
+            }
+            return Activity::new("Running", Some(format!("{total} tools")));
+        }
+        if searches != 0 {
+            return Activity::new("Searching the web", None);
+        }
+        let Some(t) = self.tools.last() else {
+            return if self.progress.thinking {
+                Activity::new("Thinking", None)
+            } else {
+                Activity::working()
+            };
+        };
+        let (verb, detail) = match t.tool.as_str() {
+            "bash" | "powershell" => (
+                "Running",
+                t.preview.as_ref().map(|cmd| {
+                    format!(
+                        "{cmd} · {} running",
+                        fmt_elapsed(t.started.elapsed().as_secs())
+                    )
+                }),
+            ),
+            "read_file" | "read_image" | "read_skill" => ("Reading", t.preview.clone()),
+            "write_file" | "edit_file" | "apply_patch" => ("Editing", t.preview.clone()),
+            "search_repo" => ("Searching", None),
+            "spawn_sub_agent" | "run_sub_agent" => ("Running agent", None),
+            "wait_sub_tasks" => ("Waiting for agents", None),
+            _ => ("Working", None),
+        };
+        Activity::new(verb, detail)
     }
 
     /// The retried stream delivered — the reconnect notice retires.
     pub(super) fn on_stream_delivered(&mut self) {
+        self.progress.thinking = false;
         self.reconnect = None;
     }
 
     /// A tool began; any reconnect notice is stale.
     pub(super) fn on_tool_begin(&mut self, tool: LiveTool) {
+        self.progress.thinking = false;
         self.reconnect = None;
         self.tools.push(tool);
     }
@@ -124,6 +172,7 @@ impl TurnState {
     pub(super) fn on_retry(&mut self, attempt: u32, max_attempts: Option<u32>) -> bool {
         let abandoned = self.stream.on_retry();
         self.searches.retry();
+        self.progress.thinking = false;
         self.reconnect = Some(RetryStatus {
             attempt,
             max_attempts,
@@ -138,27 +187,13 @@ impl TurnState {
         self.tools.clear();
         self.searches = Searches::default();
         self.reconnect = None;
-    }
-}
-
-/// What the bottom working line says while `tool` is running.
-fn running_label(tool: &str) -> String {
-    match tool {
-        "bash" | "powershell" => "Running command".to_string(),
-        "read_file" => "Reading file".to_string(),
-        "search_repo" => "Searching project".to_string(),
-        "write_file" => "Writing file".to_string(),
-        "edit_file" | "apply_patch" => "Editing file".to_string(),
-        "read_image" => "Reading image".to_string(),
-        "read_skill" => "Reading skill".to_string(),
-        "spawn_sub_agent" | "run_sub_agent" => "Running agent".to_string(),
-        "wait_sub_tasks" => "Waiting for agents".to_string(),
-        other => format!("Running {}", row_name(other)),
+        self.progress = TurnProgress::default();
     }
 }
 
 /// A running `/compact`'s outcome tracking.
 pub(super) struct CompactState {
+    pub(super) progress: TurnProgress,
     /// Submission id, same contract as [`TurnState::id`].
     pub(super) id: String,
     /// Drives the compacting line's elapsed tail.
@@ -174,6 +209,7 @@ impl CompactState {
         Self {
             id,
             started: Instant::now(),
+            progress: TurnProgress::default(),
             saw_result: false,
             interrupted: false,
         }

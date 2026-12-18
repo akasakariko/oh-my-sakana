@@ -55,6 +55,19 @@ impl std::str::FromStr for CompactionReason {
     }
 }
 
+/// A displayable context measurement. A seeded history estimate is never
+/// recorded here; the provider-qualified key prevents reusing a different
+/// model's tokenizer or window after a resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextObservation {
+    /// Provider-qualified catalog key, not credentials or request content.
+    pub model: String,
+    /// Latest measured prompt size, never an estimate of a replacement history.
+    pub tokens: u64,
+    /// Last known limit for this exact model. Zero means unknown.
+    pub window: u64,
+}
+
 /// One line in the transcript. Internally tagged so non-message records
 /// (compaction steps, §4) share the same append-only log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +146,8 @@ pub enum Record {
         /// Unix epoch millis when appended.
         ts: u64,
         context_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        measurement: Option<ContextObservation>,
         #[serde(default)]
         context_window: u64,
         #[serde(default)]
@@ -228,6 +243,7 @@ impl Record {
         Self::TokenUsage {
             ts: now_millis(),
             context_tokens,
+            measurement: None,
             context_window,
             compact_limit,
             last_output_tokens,
@@ -235,6 +251,13 @@ impl Record {
             total_output_tokens,
             total_cached_input_tokens,
         }
+    }
+
+    pub(crate) fn with_measurement(mut self, value: Option<ContextObservation>) -> Self {
+        if let Self::TokenUsage { measurement, .. } = &mut self {
+            *measurement = value;
+        }
+        self
     }
 
     /// Build a compaction record (stamps time + format version). Panics if
@@ -671,6 +694,7 @@ fn conversation_marks(records: &[Record]) -> Vec<(usize, u64, EventMsg)> {
                 total_input_tokens,
                 total_output_tokens,
                 total_cached_input_tokens,
+                ..
             } => marks.push((
                 position,
                 *ts,

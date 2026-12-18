@@ -159,7 +159,7 @@ def exercise(binary, root, fixture, gateway=None):
 
     try:
         if gateway:
-            wait(lambda: b"Ask Sakana Code" in screen, "fresh configured API-provider prompt")
+            wait(lambda: b"Ask OMS" in screen, "fresh configured API-provider prompt")
             wait(lambda: any(event[0] == "/models" and event[1] for event in gateway.events),
                  "authenticated API-provider catalog")
             enter(master, "/login")

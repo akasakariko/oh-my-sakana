@@ -71,6 +71,9 @@ impl App {
     /// Run the session on `model` and `effort`. The client binds at session
     /// spawn, so this asks for a respawn — the same dance as a mode change.
     pub(in crate::tui::app) fn switch_model(&mut self, model: String, effort: Option<String>) {
+        if self.model != model {
+            self.measured_context = None;
+        }
         self.model = model;
         self.effort = effort;
         self.model_due = None;

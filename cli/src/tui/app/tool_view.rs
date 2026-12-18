@@ -343,18 +343,30 @@ impl App {
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
         let status = match &self.op {
-            Operation::Turn(t) => working::working_line(
+            Operation::Turn(t) => working::line(
+                t.activity(self.context_percent()),
+                t.progress,
                 elapsed,
-                t.activity().as_deref(),
                 &[],
                 self.anim_frame,
                 width,
             ),
-            Operation::Compact(_) => working::compacting_line(elapsed, &[], self.anim_frame, width),
-            // A continuation or a sent message is about to start a turn.
-            Operation::Idle(_) if self.is_busy() => {
-                working::working_line(0, None, &[], self.anim_frame, width)
-            }
+            Operation::Compact(c) => working::line(
+                working::Activity::compact(self.context_percent()),
+                c.progress,
+                elapsed,
+                &[],
+                self.anim_frame,
+                width,
+            ),
+            Operation::Idle(_) if self.is_busy() => working::line(
+                working::Activity::working(),
+                Default::default(),
+                0,
+                &[],
+                self.anim_frame,
+                width,
+            ),
             Operation::Idle(_) => self.finished_line(width),
         };
         Paragraph::new(status).render(chunks[5], buf);
@@ -490,15 +502,12 @@ mod tests {
             "the fish marks the running call: {text}"
         );
         assert_eq!(
-            text.matches("--flag").count(),
+            rows[..rows.len() - 3].join("\n").matches("--flag").count(),
             30,
             "the whole command: {text}"
         );
         assert!(text.contains("output arrives when the call ends"), "{text}");
-        assert!(
-            text.contains("Running command…"),
-            "the turn's status: {text}"
-        );
+        assert!(text.contains("Running…"), "the turn's status: {text}");
         assert!(text.contains("esc back to chat"), "{text}");
     }
 
@@ -781,7 +790,7 @@ mod tests {
         begin(&mut app, "c2", "echo next");
         let after = screen(&mut app, 80, 24);
         assert_eq!(before[3..20], after[3..20], "the page being read is kept");
-        assert!(!after.join("\n").contains("echo next"), "{after:#?}");
+        assert!(!after[3..20].join("\n").contains("echo next"), "{after:#?}");
 
         // PgDn to the end of the call that is still the newest rides again.
         let mut app = mk();
