@@ -13,6 +13,7 @@ use gix_object::Kind;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     io,
     path::Path,
     time::{Duration, Instant},
@@ -76,10 +77,9 @@ pub fn read_with_home(
             "Unsupported Git metadata layout"
         );
     }
-    let project_state = root.join(".sakana");
     let permitted = |path: &Path| {
-        !runtime_artifact(&project_state, path)
-            && !home.is_some_and(|base| runtime_artifact(base, path))
+        !path.strip_prefix(root).is_ok_and(project_runtime_artifact)
+            && !home.is_some_and(|base| home_runtime_artifact(base, path))
             && allowed(path)
     };
     let mut scan = Scan {
@@ -391,7 +391,21 @@ fn rules_at(dir: &Dir, name: &str, base: &Path) -> Result<Option<Gitignore>> {
 
 /// Compare full path components, not textual prefixes. Keep config.toml,
 /// project skills and similarly named ordinary files reviewable.
-fn runtime_artifact(base: &Path, path: &Path) -> bool {
+fn project_runtime_artifact(relative: &Path) -> bool {
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        if part.as_os_str().eq_ignore_ascii_case(".sakana")
+            && parts
+                .peek()
+                .is_some_and(|name| runtime_artifact_name(name.as_os_str()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn home_runtime_artifact(base: &Path, path: &Path) -> bool {
     let mut tail = path.components();
     if !base.components().all(|expected| {
         tail.next().is_some_and(|actual| {
@@ -402,9 +416,11 @@ fn runtime_artifact(base: &Path, path: &Path) -> bool {
     }) {
         return false;
     }
-    let Some(name) = tail.next() else {
-        return false;
-    };
+    tail.next()
+        .is_some_and(|name| runtime_artifact_name(name.as_os_str()))
+}
+
+fn runtime_artifact_name(name: &OsStr) -> bool {
     [
         "sessions",
         "history.jsonl",
@@ -424,5 +440,5 @@ fn runtime_artifact(base: &Path, path: &Path) -> bool {
         "models.json",
     ]
     .iter()
-    .any(|artifact| name.as_os_str().eq_ignore_ascii_case(artifact))
+    .any(|artifact| name.eq_ignore_ascii_case(artifact))
 }

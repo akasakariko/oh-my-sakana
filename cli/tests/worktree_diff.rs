@@ -228,3 +228,39 @@ fn private_runtime_state_is_never_a_diff_but_project_config_is_reviewable() {
             .any(|c| c.label == format!("unstaged  {p}  +1 −1")));
     }
 }
+
+#[test]
+fn nested_project_runtime_is_excluded_without_hiding_project_files() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    let staged = "child/.sakana/sessions/staged-note";
+    let unstaged = "child/.sakana/history.jsonl";
+    let untracked = "child/deeper/.sakana/sessions/untracked-note";
+    let config = "child/.sakana/config.toml";
+    let similar = "child/.sakana-example/sessions/ordinary-note";
+    for name in [staged, unstaged, untracked, config, similar] {
+        let p = root.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        if [unstaged, config].contains(&name) {
+            fs::write(p, "fixture baseline\n").unwrap();
+        }
+    }
+    git(root, &["add", unstaged, config]);
+    git(root, &["commit", "-qm", "nested project fixture"]);
+    for name in [staged, unstaged, untracked, config, similar] {
+        fs::write(root.join(name), "new fixture note\n").unwrap();
+    }
+    git(root, &["add", staged]);
+
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    let labels: Vec<_> = report.changes.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "unstaged  child/.sakana/config.toml  +1 −1",
+            "untracked  child/.sakana-example/sessions/ordinary-note  +1 −0",
+        ]
+    );
+    assert!(!report.notice.contains("Partial"));
+}
