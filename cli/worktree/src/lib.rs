@@ -9,6 +9,7 @@ use anyhow::{ensure, Context, Result};
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use gix_hash::ObjectId;
+use gix_index::entry::Stage;
 use gix_object::Kind;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::{
@@ -46,6 +47,8 @@ struct Scan<'a> {
     root: &'a Path,
     allowed: &'a dyn Fn(&Path) -> bool,
     index: BTreeMap<String, Entry>,
+    // Nonzero index stages are alternative versions, not normal staged files.
+    conflicts: BTreeMap<String, u8>,
     store: Store,
     report: Report,
     start: Instant,
@@ -109,6 +112,7 @@ pub fn read_with_homes(
         root,
         allowed: &permitted,
         index: BTreeMap::new(),
+        conflicts: BTreeMap::new(),
         store: Store::new(git),
         report: Report::default(),
         start: Instant::now(),
@@ -186,20 +190,24 @@ impl Scan<'_> {
                 "Unsupported index path"
             );
             ensure!(
-                e.stage_raw() == 0
-                    && !e.flags.intersects(
-                        gix_index::entry::Flags::SKIP_WORKTREE
-                            | gix_index::entry::Flags::INTENT_TO_ADD
-                    ),
-                "Unmerged, sparse or intent-to-add index not supported"
+                !e.flags.intersects(
+                    gix_index::entry::Flags::SKIP_WORKTREE | gix_index::entry::Flags::INTENT_TO_ADD
+                ),
+                "Sparse or intent-to-add index not supported"
             );
-            self.index.insert(
-                name.into(),
-                Entry {
-                    mode: e.mode.bits(),
-                    id: e.id,
-                },
-            );
+            if e.stage() == Stage::Unconflicted {
+                ensure!(!self.conflicts.contains_key(name), "Mixed index stages");
+                self.index.insert(
+                    name.into(),
+                    Entry {
+                        mode: e.mode.bits(),
+                        id: e.id,
+                    },
+                );
+            } else {
+                ensure!(!self.index.contains_key(name), "Mixed index stages");
+                *self.conflicts.entry(name.into()).or_default() |= 1 << e.stage_raw();
+            }
         }
         Ok(())
     }
@@ -215,14 +223,25 @@ impl Scan<'_> {
         }
     }
     fn staged(&mut self, head: &BTreeMap<String, Entry>) -> Result<()> {
-        let names: BTreeSet<_> = self.index.keys().chain(head.keys()).cloned().collect();
+        let names: BTreeSet<_> = self
+            .index
+            .keys()
+            .chain(head.keys())
+            .chain(self.conflicts.keys())
+            .cloned()
+            .collect();
         for n in names {
             if !self.room() {
                 break;
             }
             let a = head.get(&n).copied();
             let b = self.index.get(&n).copied();
-            if a == b || !(self.allowed)(&self.root.join(&n)) {
+            let conflict = self.conflicts.get(&n);
+            if (a == b && conflict.is_none()) || !(self.allowed)(&self.root.join(&n)) {
+                continue;
+            }
+            if let Some(&stages) = conflict {
+                self.report.changes.push(conflict_summary(&n, stages));
                 continue;
             }
             let detail = match (a, b) {
@@ -338,7 +357,12 @@ impl Scan<'_> {
             return Ok(());
         }
         let abs = self.root.join(base);
-        if !(self.allowed)(&abs.join(".gitignore")) {
+        // An unresolved ignore file cannot reliably filter untracked paths.
+        // Keep this subtree out of the report rather than guess a side.
+        let ignore = base.join(".gitignore");
+        if !(self.allowed)(&abs.join(".gitignore"))
+            || (!self.conflicts.is_empty() && self.conflicts.contains_key(&index_path(&ignore)?))
+        {
             self.partial = true;
             return Ok(());
         }
@@ -384,12 +408,20 @@ impl Scan<'_> {
             {
                 continue;
             }
-            let name = path
-                .to_str()
-                .context("path")?
-                .replace(std::path::MAIN_SEPARATOR, "/");
+            let name = index_path(&path)?;
             // A directory can replace an indexed file: the file disappeared,
             // but its new children are untracked. Never enter submodules.
+            // A conflicted path has index entries but no stage-zero entry.
+            // Do not read its working contents or mislabel it as untracked.
+            if self.conflicts.contains_key(&name) {
+                // Conflict stages do not establish that a replacement
+                // directory is safe to enter. Its children may be untracked,
+                // so report that this subtree was not reviewed.
+                if kind.is_dir() {
+                    self.partial = true;
+                }
+                continue;
+            }
             if self
                 .index
                 .get(&name)
@@ -431,6 +463,28 @@ impl Scan<'_> {
         }
         Ok(())
     }
+}
+
+fn index_path(path: &Path) -> Result<String> {
+    Ok(path
+        .to_str()
+        .context("path")?
+        .replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
+fn conflict_summary(path: &str, mask: u8) -> Change {
+    // Name the stages that actually exist (e.g. add/add has no base).
+    // Counts against one arbitrary side would misrepresent the merge.
+    let stages = [
+        (Stage::Base, "base"),
+        (Stage::Ours, "ours"),
+        (Stage::Theirs, "theirs"),
+    ]
+    .into_iter()
+    .filter_map(|(stage, name)| (mask & (1 << stage as u8) != 0).then_some(name))
+    .collect::<Vec<_>>()
+    .join(", ");
+    Change::summary("conflicted", path, &format!("index stages: {stages}"))
 }
 
 fn mode_detail(old: u32, new: u32) -> String {
