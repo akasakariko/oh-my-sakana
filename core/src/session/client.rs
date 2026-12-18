@@ -11,6 +11,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use crate::agent::AgentState;
+use crate::client::message::Message;
+use crate::constants::agent::LEGACY_DEFAULT_SYSTEM_PROMPT;
 use crate::engine::EngineImpl;
 use crate::middleware::ExtCmd;
 use crate::protocol::{Attachment, Event, Op, Submission, UserInputPayload};
@@ -330,10 +332,16 @@ impl Conversation {
             let initial = session.agent_state.system_prompts();
             history.len() == initial.len()
                 && history.iter().zip(initial).all(|(recorded, seed)| {
-                    matches!(
-                        (serde_json::to_vec(recorded), serde_json::to_vec(seed)),
-                        (Ok(recorded), Ok(seed)) if recorded == seed
-                    )
+                    // A pre-upgrade session with just its stock prompt is still empty.
+                    let legacy_seed = session.agent_state.uses_default_system_prompt()
+                        && recorded.role == "system"
+                        && recorded.content.as_deref() == Some(LEGACY_DEFAULT_SYSTEM_PROMPT);
+                    let seed = if legacy_seed {
+                        serde_json::to_vec(&Message::system(LEGACY_DEFAULT_SYSTEM_PROMPT))
+                    } else {
+                        serde_json::to_vec(seed)
+                    };
+                    matches!((serde_json::to_vec(recorded), seed), (Ok(recorded), Ok(seed)) if recorded == seed)
                 })
         })
     }
@@ -495,6 +503,25 @@ mod handoff_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pristine_legacy_session_still_contains_only_its_initial_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "legacy-pristine";
+        {
+            let saved = crate::transcript::Transcript::open(tmp.path(), id);
+            assert!(
+                saved.append(&crate::transcript::Record::message(Message::system(
+                    LEGACY_DEFAULT_SYSTEM_PROMPT
+                )))
+            );
+        }
+        let mut convo =
+            Conversation::resume_unchecked(id, execution(LlmClient::new_null(), tmp.path()))
+                .unwrap();
+        assert!(convo.is_pristine());
+        convo.shutdown().await;
     }
 
     #[tokio::test]
