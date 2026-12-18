@@ -5,6 +5,7 @@ fn git(cwd: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_DEFAULT_HASH", "sha1")
         .env(
             "GIT_CONFIG_GLOBAL",
             if cfg!(windows) { "NUL" } else { "/dev/null" },
@@ -153,7 +154,8 @@ fn tracked_file_replaced_by_directory_shows_removal_and_local_children() {
     assert!(report
         .changes
         .iter()
-        .any(|c| c.label == "unstaged  item  +0 −1"));
+        .any(|c| c.label == "unstaged  item  +0 −1  · deleted file"
+            && c.lines.iter().any(|line| line == "-old file")));
     assert!(report
         .changes
         .iter()
@@ -263,4 +265,186 @@ fn nested_project_runtime_is_excluded_without_hiding_project_files() {
         ]
     );
     assert!(!report.notice.contains("Partial"));
+}
+
+#[test]
+fn empty_file_deletions_and_staged_modes_keep_their_status() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    for name in ["staged-empty", "unstaged-empty"] {
+        fs::write(root.join(name), []).unwrap();
+    }
+    for name in ["mode-only", "mode-and-text"] {
+        fs::write(root.join(name), "old text\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "mode and presence fixture"]);
+    fs::remove_file(root.join("staged-empty")).unwrap();
+    git(root, &["add", "-u", "--", "staged-empty"]);
+    fs::remove_file(root.join("unstaged-empty")).unwrap();
+    fs::write(root.join("mode-and-text"), "new text\n").unwrap();
+    #[cfg(unix)]
+    for name in ["mode-only", "mode-and-text"] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        root,
+        &["add", "--chmod=+x", "--", "mode-only", "mode-and-text"],
+    );
+
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    for (area, file) in [("staged", "staged-empty"), ("unstaged", "unstaged-empty")] {
+        let expected = format!("{area}  {file}  +0 −0  · deleted file");
+        let row = report
+            .changes
+            .iter()
+            .find(|row| row.label == expected)
+            .unwrap();
+        assert_eq!(row.lines, ["deleted file"]);
+    }
+    let mode_only = report
+        .changes
+        .iter()
+        .find(|row| row.label == "staged  mode-only  · mode 100644 → 100755")
+        .unwrap();
+    assert_eq!(mode_only.lines, ["mode 100644 → 100755"]);
+    let with_hunks = report
+        .changes
+        .iter()
+        .find(|row| row.label == "staged  mode-and-text  +1 −1  · mode 100644 → 100755")
+        .unwrap();
+    assert_eq!(with_hunks.lines[0], "mode 100644 → 100755");
+    assert!(with_hunks.lines.iter().any(|line| line == "-old text"));
+    assert!(with_hunks.lines.iter().any(|line| line == "+new text"));
+}
+
+#[test]
+fn oversized_tracked_file_is_unreviewed_not_assumed_clean() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    let path = root.join("large.bin");
+    let mut bytes = vec![0; 300 * 1024];
+    fs::write(&path, &bytes).unwrap();
+    git(root, &["add", "large.bin"]);
+    git(root, &["commit", "-qm", "ordinary large binary"]);
+    bytes[1] = 9;
+    fs::write(path, bytes).unwrap();
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(report.partial);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(
+        report.changes[0].label,
+        "unreviewed  large.bin  · working file unavailable; change not determined",
+    );
+}
+
+#[test]
+fn bounded_preview_never_leaves_an_empty_navigable_hunk() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    let original = (0..30).map(|i| format!("line {i}\n")).collect::<String>();
+    fs::write(root.join("notes"), &original).unwrap();
+    git(root, &["add", "notes"]);
+    git(root, &["commit", "-qm", "truncation fixture"]);
+    fs::write(
+        root.join("notes"),
+        original
+            .replace("line 0\n", &"first hunk\n".repeat(185))
+            .replace("line 29\n", "second hunk\n"),
+    )
+    .unwrap();
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    let lines = &report.changes[0].lines;
+    assert!(lines.len() <= 192);
+    assert_eq!(lines.last().unwrap(), "[preview truncated]");
+    assert_eq!(
+        lines.iter().filter(|line| line.starts_with("@@")).count(),
+        1
+    );
+    assert!(lines
+        .windows(2)
+        .all(|pair| !pair[0].starts_with("@@") || pair[1] != "[preview truncated]"));
+}
+
+#[test]
+fn head_keeps_unicode_branch_name_suffix() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    git(root, &["branch", "-m", "ordinary"]);
+    fs::write(root.join("note"), "ordinary branch\n").unwrap();
+    git(root, &["add", "note"]);
+    git(root, &["commit", "-qm", "first fixture branch"]);
+    let wide_space_name = "ordinary\u{00a0}";
+    git(root, &["checkout", "-qb", wide_space_name]);
+    fs::write(root.join("note"), "other branch\n").unwrap();
+    git(root, &["commit", "-qam", "second fixture branch"]);
+    for packed in [false, true] {
+        if packed {
+            git(root, &["pack-refs", "--all"]);
+        }
+        for branch in ["ordinary", wide_space_name] {
+            git(root, &["checkout", "-q", branch]);
+            let report = oms_worktree::read(root, &|_| true).unwrap();
+            assert!(report.changes.is_empty() && !report.partial, "{branch:?}");
+        }
+    }
+}
+
+#[test]
+fn reserved_runtime_names_do_not_hide_ordinary_neighbor_files() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    let home = root.join("custom");
+    fs::create_dir(&home).unwrap();
+    for name in [
+        "state-chatgpt-fixture_1.json",
+        ".oms-0123456789abcdef.tmp",
+        ".oms-prefs-ABCDEF0123456789.tmp",
+        "state-chatgpt-guide.md",
+        ".oms-note.tmp",
+    ] {
+        fs::write(home.join(name), "ordinary synthetic fixture\n").unwrap();
+    }
+    let report = oms_worktree::read_with_home(root, Some(&home), &|_| true).unwrap();
+    let labels: Vec<_> = report
+        .changes
+        .iter()
+        .map(|row| row.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "untracked  custom/.oms-note.tmp  +1 −0",
+            "untracked  custom/state-chatgpt-guide.md  +1 −0",
+        ]
+    );
+}
+
+#[test]
+fn case_distinct_sibling_is_not_the_custom_home() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    let home = root.join("custom");
+    fs::create_dir(&home).unwrap();
+    let sibling = root.join("Custom");
+    match fs::create_dir(&sibling) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return,
+        Err(e) => panic!("cannot create fixture directory: {e}"),
+    }
+    fs::write(home.join("state.json"), "synthetic default\n").unwrap();
+    fs::write(sibling.join("state.json"), "ordinary project file\n").unwrap();
+    let report = oms_worktree::read_with_home(root, Some(&home), &|_| true).unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(
+        report.changes[0].label,
+        "untracked  Custom/state.json  +1 −0"
+    );
 }

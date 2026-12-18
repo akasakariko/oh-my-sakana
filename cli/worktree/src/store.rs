@@ -144,7 +144,11 @@ impl Store {
 
     fn head(&self) -> Result<Option<ObjectId>> {
         let raw = fs::bytes(&self.dir, Path::new("HEAD"), 4096)?;
-        let head = std::str::from_utf8(&raw)?.trim_end();
+        let head = std::str::from_utf8(&raw)?;
+        let head = head
+            .strip_suffix("\r\n")
+            .or_else(|| head.strip_suffix('\n'))
+            .unwrap_or(head);
         if let Some(name) = head.strip_prefix("ref: ") {
             ensure!(name.starts_with("refs/heads/") && fs::valid(Path::new(name)));
             match fs::bytes(&self.dir, Path::new(name), 128) {

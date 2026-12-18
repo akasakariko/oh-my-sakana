@@ -1,6 +1,9 @@
 use similar::{ChangeTag, TextDiff};
 use std::time::Duration;
 
+const PREVIEW_LINES: usize = 192;
+const TRUNCATED: &str = "[preview truncated]";
+
 pub struct Change {
     pub label: String,
     pub lines: Vec<String>,
@@ -13,14 +16,29 @@ impl Change {
             lines: vec![note.into()],
         }
     }
-    pub(crate) fn compare(area: &str, path: &str, old: &[u8], new: &[u8]) -> Self {
+    pub(crate) fn with_detail(mut self, detail: Option<&str>) -> Self {
+        if let Some(detail) = detail {
+            self.label.push_str("  · ");
+            self.label.push_str(detail);
+            self.lines.insert(0, detail.into());
+        }
+        self
+    }
+    pub(crate) fn compare(
+        area: &str,
+        path: &str,
+        old: &[u8],
+        new: &[u8],
+        detail: Option<&str>,
+    ) -> Self {
         let text = |b: &[u8]| !b.contains(&0) && std::str::from_utf8(b).is_ok();
         if !text(old) || !text(new) {
             return Self::summary(
                 area,
                 path,
                 &format!("binary: {} → {} bytes", old.len(), new.len()),
-            );
+            )
+            .with_detail(detail);
         }
         let a = std::str::from_utf8(old).unwrap_or_default();
         let b = std::str::from_utf8(new).unwrap_or_default();
@@ -36,11 +54,17 @@ impl Change {
             }
         }
         let mut lines = Vec::new();
+        // Reserve one row for truncation and one for an optional status line.
+        let limit = PREVIEW_LINES - 1 - usize::from(detail.is_some());
         'hunks: for h in diff.unified_diff().context_radius(3).iter_hunks() {
+            if lines.len() + 2 > limit {
+                lines.push(TRUNCATED.into());
+                break;
+            }
             lines.push(format!("{}", h.header()));
             for change in h.iter_changes() {
-                if lines.len() >= 192 {
-                    lines.push("[preview truncated]".into());
+                if lines.len() >= limit {
+                    lines.push(TRUNCATED.into());
                     break 'hunks;
                 }
                 let mut line = change.tag().to_string();
@@ -54,12 +78,13 @@ impl Change {
                 lines.push(line);
             }
         }
-        if lines.is_empty() {
-            lines.push("No text hunks (empty file or mode change).".into())
+        if lines.is_empty() && detail.is_none() {
+            lines.push("No text hunks.".into())
         }
         Self {
             label: format!("{area}  {path}  +{plus} −{minus}"),
             lines,
         }
+        .with_detail(detail)
     }
 }

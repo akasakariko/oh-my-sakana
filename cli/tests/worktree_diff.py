@@ -8,18 +8,24 @@ import tempfile
 from login_picker import terminal, visible
 
 
-def exercise(binary, base, baseline):
+def fixture(base):
     work, home = base / "work", base / "home"
     work.mkdir()
     home.mkdir()
     env = dict(HOME=str(home), SAKANA_HOME=str(home / ".sakana"), PATH=os.defpath,
-               TERM="xterm-256color", SAKANA_THEME="dark", GIT_CONFIG_NOSYSTEM="1")
+               TERM="xterm-256color", SAKANA_THEME="dark", GIT_CONFIG_NOSYSTEM="1",
+               GIT_DEFAULT_HASH="sha1")
     def git(*args):
         subprocess.run(["git", "-c", "user.email=fixture@example.invalid", "-c",
                         "user.name=Fixture", *args], cwd=work, env=env,
                        check=True, stdout=subprocess.DEVNULL)
 
     git("init", "-q")
+    return home, work, env, git
+
+
+def exercise(binary, base, baseline):
+    home, work, env, git = fixture(base)
     original = "\n".join(f"line {n}" for n in range(30)) + "\n"
     (work / "sample.txt").write_text(original)
     git("add", "sample.txt")
@@ -33,7 +39,8 @@ def exercise(binary, base, baseline):
                                             .replace("line 29\n", last))
     (work / "untracked.txt").write_text("NEW FILE\n")
     index = (work / ".git/index").read_bytes()
-    with terminal(binary, env, work) as (send, see, paste, submit, stream):
+    # A normal relative -C is resolved by OMS before opening the viewer.
+    with terminal(binary, env, home, "-C", "../work") as (send, see, paste, submit, stream):
         see("Use /login")
         submit("/diff")
         if baseline:
@@ -65,7 +72,43 @@ def exercise(binary, base, baseline):
     assert (work / ".git/index").read_bytes() == index
 
 
+def exercise_status(binary, base):
+    home, work, env, git = fixture(base)
+    executable = work / "mode.sh"
+    executable.write_text("# benign mode fixture\n")
+    executable.chmod(0o644)
+    (work / "removed.txt").touch()
+    large = work / "large.bin"
+    large.write_bytes(bytes(300 * 1024))
+    git("add", ".")
+    git("commit", "-qm", "status fixture")
+    executable.chmod(0o755)
+    git("add", "--chmod=+x", "--", "mode.sh")
+    (work / "removed.txt").unlink()
+    large.write_bytes(b"\x00\x03" + bytes(300 * 1024 - 2))
+    index = (work / ".git/index").read_bytes()
+
+    with terminal(binary, env, home, "-C", "../work") as (send, see, _, submit, stream):
+        see("Use /login")
+        submit("/diff")
+        see("Partial view")
+        see("staged  mode.sh  · mode 100644 → 100755")
+        see("unreviewed  large.bin  · working file unavailable; change not determined")
+        see("unstaged  removed.txt  +0 −0  · deleted file")
+        assert not visible(stream, "No changes in reviewed files")
+        send(b"\x1b[B")
+        send(b"\x1b[B")  # select the deletion after the mode and unreviewed rows
+        send(b"\r")
+        see("deleted file")
+    assert (work / ".git/index").read_bytes() == index
+
+
 if __name__ == "__main__":
+    binary = str(Path(sys.argv[1]).resolve())
+    baseline = "--baseline" in sys.argv
     with tempfile.TemporaryDirectory() as root:
-        exercise(str(Path(sys.argv[1]).resolve()), Path(root), "--baseline" in sys.argv)
+        exercise(binary, Path(root), baseline)
+    if not baseline:
+        with tempfile.TemporaryDirectory() as root:
+            exercise_status(binary, Path(root))
     print("Working tree diff PTY passed")

@@ -53,10 +53,12 @@ impl Viewer {
         match rx.try_recv() {
             Ok(Ok(report)) => {
                 self.report = report;
-                self.note = if self.report.changes.is_empty() {
-                    "No changes in reviewed files.".into()
-                } else {
+                self.note = if !self.report.changes.is_empty() {
                     String::new()
+                } else if self.report.partial {
+                    "No changes confirmed; scan is incomplete.".into()
+                } else {
+                    "No changes in reviewed files.".into()
                 };
             }
             Ok(Err(why)) => self.note = why,
@@ -165,6 +167,25 @@ impl Viewer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn empty_partial_scan_does_not_claim_the_worktree_is_clean() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Report {
+            partial: true,
+            ..Report::default()
+        }))
+        .unwrap();
+        let mut viewer = Viewer {
+            job: Some(rx),
+            report: Report::default(),
+            note: String::new(),
+            file: 0,
+            line: None,
+        };
+        viewer.poll();
+        assert_eq!(viewer.note, "No changes confirmed; scan is incomplete.");
+    }
+
     // Check the complete visible rows, not just bytes a terminal driver
     // chooses to emit for cells changed since its last frame.
     #[test]
@@ -180,7 +201,7 @@ mod tests {
                     label: "unstaged  sample.txt".into(),
                     lines,
                 }],
-                notice: String::new(),
+                ..Report::default()
             },
             note: String::new(),
             file: 0,

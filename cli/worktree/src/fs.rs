@@ -31,29 +31,50 @@ pub(crate) fn valid(p: &Path) -> bool {
 }
 
 pub(crate) fn root(path: &Path) -> io::Result<Dir> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let anchor: PathBuf = path
+    workspace_dir(path).map(|(_, dir)| dir)
+}
+
+/// Resolve the caller-selected directory without making a lexical `link/..`
+/// equivalent to the link's parent or following any directory symlink.
+pub(crate) fn workspace_dir(path: &Path) -> io::Result<(PathBuf, Dir)> {
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut normalized: PathBuf = path
         .components()
         .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
         .collect();
-    let mut dir = Dir::open_ambient_dir(anchor, cap_std::ambient_authority())?;
+    let mut dir = Dir::open_ambient_dir(&normalized, cap_std::ambient_authority())?;
+    let mut parents = Vec::new();
     for c in path.components() {
-        if let Component::Normal(name) = c {
-            dir = dir.open_dir_nofollow(name)?;
+        match c {
+            Component::Normal(name) => {
+                let child = dir.open_dir_nofollow(name)?;
+                parents.push(dir);
+                dir = child;
+                normalized.push(name);
+            }
+            Component::ParentDir => {
+                if let Some(parent) = parents.pop() {
+                    dir = parent;
+                    normalized.pop();
+                }
+            }
+            _ => {}
         }
     }
-    Ok(dir)
+    Ok((normalized, dir))
 }
 
-pub(crate) fn parent(dir: &Dir, p: &Path) -> io::Result<Dir> {
+fn subdir(dir: &Dir, p: &Path) -> io::Result<Dir> {
     let mut dir = dir.try_clone()?;
-    for c in p.parent().into_iter().flat_map(Path::components) {
+    for c in p.components() {
         let Component::Normal(n) = c else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
@@ -62,11 +83,27 @@ pub(crate) fn parent(dir: &Dir, p: &Path) -> io::Result<Dir> {
     Ok(dir)
 }
 
+pub(crate) fn directory_id(dir: &Dir, path: &Path) -> Option<(u64, u64)> {
+    use cap_fs_ext::MetadataExt;
+    let metadata = subdir(dir, path).ok()?.dir_metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+pub(crate) struct LocalFile {
+    pub bytes: Vec<u8>,
+    /// Git's regular-file mode derived from the opened file, if supported.
+    pub mode: Option<u32>,
+}
+
 pub(crate) fn bytes(dir: &Dir, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    Ok(read_file(dir, path, limit)?.bytes)
+}
+
+pub(crate) fn read_file(dir: &Dir, path: &Path, limit: usize) -> io::Result<LocalFile> {
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let dir = parent(dir, path)?;
+    let dir = subdir(dir, path.parent().unwrap_or_else(|| Path::new("")))?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let meta = dir.symlink_metadata(name)?;
     if meta.is_dir() {
@@ -80,13 +117,25 @@ pub(crate) fn bytes(dir: &Dir, path: &Path, limit: usize) -> io::Result<Vec<u8>>
     #[cfg(unix)]
     cap_std::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK | libc::O_NOCTTY);
     let f = dir.open_with(name, &opts)?;
-    if !f.metadata()?.is_file() {
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    #[cfg(unix)]
+    let mode = {
+        use cap_std::fs::PermissionsExt;
+        Some(if meta.permissions().mode() & 0o100 != 0 {
+            0o100755
+        } else {
+            0o100644
+        })
+    };
+    #[cfg(not(unix))]
+    let mode = None;
     let mut buf = Vec::new();
     f.take(limit as u64 + 1).read_to_end(&mut buf)?;
     if buf.len() > limit {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(buf)
+    Ok(LocalFile { bytes: buf, mode })
 }

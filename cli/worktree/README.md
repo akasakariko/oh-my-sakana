@@ -17,13 +17,17 @@ opened. Missing, special, and symlinked data are not followed outside the root.
 OMS session transcripts, history, credentials, logs, traces and runtime state
 are omitted under any `.sakana` directory, even if accidentally tracked.
 Ordinary project config and skills remain visible. The same exclusions apply
-to a custom OMS home in the workspace.
+to a custom OMS home in the workspace, including historical paths and reserved
+staging names. The custom home spelling and its on-disk location are both
+considered when deciding what to exclude.
 
 Files are opened relative to no-follow directory handles. The UI only holds
 a bounded in-memory result. Limits include 128 changed entries, 256 KiB of
 text per input, 192 preview lines, 16,384 index entries and directory visits,
 64 MiB of packed data, and an eight-second scan budget. A limited scan is
-marked partial; unavailable metadata is an error, not a clean tree.
+marked partial. A tracked working file too large to compare is listed as
+unreviewed, not assumed changed or clean. Unavailable repository metadata is an
+error, not a clean tree.
 
 Run the Git fixtures with the normal CLI tests, or independently with
 `cargo test --manifest-path cli/worktree/Cargo.toml`.

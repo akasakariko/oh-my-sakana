@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -29,6 +29,7 @@ const VISITS: usize = 16384;
 pub struct Report {
     pub changes: Vec<Change>,
     pub notice: String,
+    pub partial: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 struct Entry {
@@ -53,6 +54,13 @@ struct Scan<'a> {
     partial: bool,
 }
 
+/// Normalize the explicitly selected CLI workspace before constructing its
+/// read policy. Repository-controlled paths still require strict relative
+/// components and are never resolved by this function.
+pub fn normalize_workspace_root(root: &Path) -> io::Result<PathBuf> {
+    fs::workspace_dir(root).map(|(path, _)| path)
+}
+
 pub fn read(root: &Path, allowed: &dyn Fn(&Path) -> bool) -> Result<Report> {
     read_with_home(root, None, allowed)
 }
@@ -62,6 +70,15 @@ pub fn read(root: &Path, allowed: &dyn Fn(&Path) -> bool) -> Result<Report> {
 pub fn read_with_home(
     root: &Path,
     home: Option<&Path>,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Report> {
+    read_with_homes(root, home.as_slice(), allowed)
+}
+
+/// Exclude both configured and resolved spellings of the CLI's private home.
+pub fn read_with_homes(
+    root: &Path,
+    homes: &[&Path],
     allowed: &dyn Fn(&Path) -> bool,
 ) -> Result<Report> {
     ensure!(
@@ -77,10 +94,16 @@ pub fn read_with_home(
             "Unsupported Git metadata layout"
         );
     }
+    let homes: Vec<_> = homes
+        .iter()
+        .filter_map(|p| p.strip_prefix(root).ok())
+        .map(HomeScope::new)
+        .collect();
     let permitted = |path: &Path| {
-        !path.strip_prefix(root).is_ok_and(project_runtime_artifact)
-            && !home.is_some_and(|base| home_runtime_artifact(base, path))
-            && allowed(path)
+        path.strip_prefix(root).is_ok_and(|relative| {
+            !project_runtime_artifact(relative)
+                && !homes.iter().any(|scope| scope.excludes(relative, &dir))
+        }) && allowed(path)
     };
     let mut scan = Scan {
         root,
@@ -113,6 +136,7 @@ pub fn read_with_home(
     }
     scan.untracked(&dir, Path::new(""), &mut rules, 0)?;
     scan.report.changes.sort_by(|a, b| a.label.cmp(&b.label));
+    scan.report.partial = scan.partial;
     scan.report.notice = if scan.partial {
         "Partial view · raw bytes · no Git filters · OMS private state excluded"
     } else {
@@ -201,9 +225,28 @@ impl Scan<'_> {
             if a == b || !(self.allowed)(&self.root.join(&n)) {
                 continue;
             }
+            let detail = match (a, b) {
+                (Some(_), None) => Some("deleted file".into()),
+                (Some(old), Some(new))
+                    if old.regular() && new.regular() && old.mode != new.mode =>
+                {
+                    let mode = mode_detail(old.mode, new.mode);
+                    if old.id == new.id {
+                        // The index and HEAD already agree on contents. Don't
+                        // open or diff the blob just to report its mode change.
+                        self.report
+                            .changes
+                            .push(Change::summary("staged", &n, &mode));
+                        continue;
+                    }
+                    Some(mode)
+                }
+                _ => None,
+            };
             let change = match (self.blob(a), self.blob(b)) {
-                (Ok(old), Ok(new)) => Change::compare("staged", &n, &old, &new),
-                _ => Change::summary("staged", &n, "non-regular or bounded preview unavailable"),
+                (Ok(old), Ok(new)) => Change::compare("staged", &n, &old, &new, detail.as_deref()),
+                _ => Change::summary("staged", &n, "non-regular or bounded preview unavailable")
+                    .with_detail(detail.as_deref()),
             };
             self.report.changes.push(change);
         }
@@ -222,7 +265,7 @@ impl Scan<'_> {
                 continue;
             }
             let path = Path::new(&n);
-            let working = match fs::bytes(dir, path, TEXT) {
+            let working = match fs::read_file(dir, path, TEXT) {
                 Ok(b) => Some(b),
                 Err(e)
                     if matches!(
@@ -236,33 +279,45 @@ impl Scan<'_> {
                 }
                 Err(_) => {
                     self.partial = true;
+                    self.report.changes.push(Change::summary(
+                        "unreviewed",
+                        &n,
+                        "working file unavailable; change not determined",
+                    ));
                     continue;
                 }
             };
-            if let Some(b) = &working {
-                self.bytes += b.len();
-                if gix_object::compute_hash(HASH, Kind::Blob, b)? == entry.id {
-                    #[cfg(unix)]
-                    {
-                        use cap_std::fs::PermissionsExt;
-                        let meta = fs::parent(dir, path)?
-                            .symlink_metadata(path.file_name().context("filename")?)?;
-                        if (meta.permissions().mode() & 0o100 != 0) != (entry.mode == 0o100755) {
-                            self.report.changes.push(Change::summary(
-                                "unstaged",
-                                &n,
-                                "executable bit changed",
-                            ));
-                        }
+            let detail = if let Some(file) = &working {
+                let mode = file
+                    .mode
+                    .filter(|mode| *mode != entry.mode)
+                    .map(|mode| mode_detail(entry.mode, mode));
+                self.bytes += file.bytes.len();
+                if gix_object::compute_hash(HASH, Kind::Blob, &file.bytes)? == entry.id {
+                    if let Some(detail) = &mode {
+                        self.report
+                            .changes
+                            .push(Change::summary("unstaged", &n, detail));
                     }
                     continue;
                 }
-            }
+                mode
+            } else {
+                Some("deleted file".into())
+            };
             let change = match self.blob(Some(entry)) {
-                Ok(a) => {
-                    Change::compare("unstaged", &n, &a, working.as_deref().unwrap_or_default())
-                }
-                Err(_) => Change::summary("unstaged", &n, "bounded preview unavailable"),
+                Ok(a) => Change::compare(
+                    "unstaged",
+                    &n,
+                    &a,
+                    working
+                        .as_ref()
+                        .map(|file| file.bytes.as_slice())
+                        .unwrap_or_default(),
+                    detail.as_deref(),
+                ),
+                Err(_) => Change::summary("unstaged", &n, "bounded preview unavailable")
+                    .with_detail(detail.as_deref()),
             };
             self.report.changes.push(change);
         }
@@ -344,9 +399,12 @@ impl Scan<'_> {
             }
             if kind.is_dir() {
                 if let Ok(child) = dir.open_dir_nofollow(s) {
-                    if matches!(child.symlink_metadata(".git"),Err(e) if e.kind()==io::ErrorKind::NotFound)
-                    {
-                        self.untracked(&child, &path, rules, depth + 1)?;
+                    match child.symlink_metadata(".git") {
+                        Ok(_) => {} // Deliberately skip nested repositories.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            self.untracked(&child, &path, rules, depth + 1)?;
+                        }
+                        Err(_) => self.partial = true,
                     }
                 } else {
                     self.partial = true
@@ -355,7 +413,7 @@ impl Scan<'_> {
                 let change = match fs::bytes(dir, Path::new(s), TEXT) {
                     Ok(b) => {
                         self.bytes += b.len();
-                        Change::compare("untracked", &name, &[], &b)
+                        Change::compare("untracked", &name, &[], &b, None)
                     }
                     Err(_) => Change::summary("untracked", &name, "bounded preview unavailable"),
                 };
@@ -373,6 +431,10 @@ impl Scan<'_> {
         }
         Ok(())
     }
+}
+
+fn mode_detail(old: u32, new: u32) -> String {
+    format!("mode {old:06o} → {new:06o}")
 }
 
 fn rules_at(dir: &Dir, name: &str, base: &Path) -> Result<Option<Gitignore>> {
@@ -405,23 +467,50 @@ fn project_runtime_artifact(relative: &Path) -> bool {
     false
 }
 
-fn home_runtime_artifact(base: &Path, path: &Path) -> bool {
-    let mut tail = path.components();
-    if !base.components().all(|expected| {
-        tail.next().is_some_and(|actual| {
-            actual
-                .as_os_str()
-                .eq_ignore_ascii_case(expected.as_os_str())
-        })
-    }) {
-        return false;
+struct HomeScope<'a> {
+    relative: &'a Path,
+    depth: usize,
+}
+
+impl<'a> HomeScope<'a> {
+    fn new(relative: &'a Path) -> Self {
+        Self {
+            relative,
+            depth: relative.components().count(),
+        }
     }
-    tail.next()
-        .is_some_and(|name| runtime_artifact_name(name.as_os_str()))
+
+    fn excludes(&self, path: &Path, root: &Dir) -> bool {
+        let mut components = path.components();
+        let at: PathBuf = components.by_ref().take(self.depth).collect();
+        if !components
+            .next()
+            .is_some_and(|name| runtime_artifact_name(name.as_os_str()))
+        {
+            return false;
+        }
+        if at == self.relative {
+            return true;
+        }
+        if let (Some(home), Some(candidate)) = (
+            fs::directory_id(root, self.relative),
+            fs::directory_id(root, &at),
+        ) {
+            // Honor the filesystem, including case-distinct siblings on a
+            // case-sensitive volume and alternate casing on other volumes.
+            return home == candidate;
+        }
+        // Historical files can outlive the home directory. If either prefix
+        // cannot be identified, protect case aliases conservatively.
+        self.relative
+            .components()
+            .zip(at.components())
+            .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+    }
 }
 
 fn runtime_artifact_name(name: &OsStr) -> bool {
-    [
+    if [
         "sessions",
         "history.jsonl",
         "traces",
@@ -441,4 +530,32 @@ fn runtime_artifact_name(name: &OsStr) -> bool {
     ]
     .iter()
     .any(|artifact| name.eq_ignore_ascii_case(artifact))
+    {
+        return true;
+    }
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    if let Some(account) = name
+        .strip_prefix("state-chatgpt-")
+        .and_then(|name| name.strip_suffix(".json"))
+    {
+        // Provider::cache_key preserves the optional local ChatGPT label.
+        return account
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    }
+    let Some(temporary) = name
+        .strip_prefix(".oms-")
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    // Atomic core state writes use 16 hex digits. The CLI's preference
+    // writer reserves the "prefs-" variant with 16 random alphanumerics.
+    (temporary.len() == 16 && temporary.bytes().all(|b| b.is_ascii_hexdigit()))
+        || temporary
+            .strip_prefix("prefs-")
+            .is_some_and(|name| name.len() == 16 && name.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
