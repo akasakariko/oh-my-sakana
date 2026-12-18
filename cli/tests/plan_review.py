@@ -24,12 +24,23 @@ def respond(handler):
     payload = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
     assert payload["model"] == MODEL
     handler.server.requests.append((handler.headers["x-opencode-session"], payload))
-    text = handler.server.answers.pop(0)
-    events = [{"type": "response.output_text.delta", "delta": chunk}
-              for chunk in (text[:9], text[9:])]
-    events += [{"type": "response.output_item.done", "output_index": 0, "item": {
-        "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}},
-        {"type": "response.completed", "response": {"usage": {"input_tokens": 12, "output_tokens": 6}}}]
+    answer = handler.server.answers.pop(0)
+    if isinstance(answer, tuple):
+        gate, answer = answer
+        if not gate.wait(60):
+            raise RuntimeError("live progress fixture did not advance")
+    if isinstance(answer, dict):
+        assert any(t.get("name") == "update_tasks" for t in payload["tools"])
+        call = {"type": "function_call", "call_id": answer["id"], "name": "update_tasks",
+                "arguments": json.dumps({"steps": answer["steps"]})}
+        events = [{"type": "response.output_item.done", "output_index": 0, "item": call}]
+    else:
+        events = [{"type": "response.output_text.delta", "delta": chunk}
+                  for chunk in (answer[:9], answer[9:])]
+        events.append({"type": "response.output_item.done", "output_index": 0, "item": {
+            "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": answer}]}})
+    events.append({"type": "response.completed",
+                   "response": {"usage": {"input_tokens": 12, "output_tokens": 6}}})
     handler.body("".join("data: " + json.dumps(e) + "\n\n" for e in events).encode(),
                  "text/event-stream")
 
@@ -94,11 +105,43 @@ def run(binary, root, fixture, fresh, baseline):
         else:
             see(header)
             see("Check the heading in the fixture.")
-    assert len(fixture.requests) == 3 and not fixture.answers
-    old_id = fixture.requests[0][0]
-    new_id, implementation = fixture.requests[-1]
+        plan_requests = fixture.requests[:]
+        if fresh and "--before-checklist" not in sys.argv:
+            # Start an ordinary turn without /plan. Hold the next provider replies
+            # until the PTY has actually drawn each report during the active turn.
+            second, finish = threading.Event(), threading.Event()
+            order = ["Inspect fixture", "Check result"]
+            def snapshot(call_id, states):
+                return {"id": call_id, "steps": [
+                    {"label": label, "status": state} for label, state in zip(order, states)]}
+            fixture.answers.extend([snapshot("tasks1", ["active", "pending"]),
+                                    (second, snapshot("tasks2", ["completed", "active"])),
+                                    (finish, "Live checklist fixture finished.")])
+            try:
+                send(b"\x15")  # discard only the fixture's unsent draft
+                submit("Report the fixture task list")
+                see("agent update")
+                see("[>] Inspect fixture")
+                second.set()
+                see("Tasks 1/2")
+                see("[>] Check result")
+                finish.set()
+                see("Live checklist fixture finished.")
+            finally:
+                second.set()
+                finish.set()
+            assert len(fixture.requests) == 6
+            # Each successful native dispatch, not merely proposed JSON, fed its
+            # confirmation back to the model in the subsequent request.
+            for index, call_id in [(4, "tasks1"), (5, "tasks2")]:
+                assert any(i.get("type") == "function_call_output" and i.get("call_id") == call_id
+                           and "Updated the task checklist." in str(i.get("output"))
+                           for i in fixture.requests[index][1]["input"])
+    assert len(plan_requests) == 3 and not fixture.answers
+    old_id = plan_requests[0][0]
+    new_id, implementation = plan_requests[-1]
     assert old_id and new_id and (old_id != new_id) == fresh
-    for _, planning in fixture.requests[:2]:
+    for _, planning in plan_requests[:2]:
         assert {tool.get("name") for tool in planning["tools"]} <= {"search_repo", "read_file"}
         assert "isolated-plan-" not in json.dumps(planning["input"])
     inputs = implementation["input"]

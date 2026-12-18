@@ -15,9 +15,10 @@ workspace, sparse/split indexes, and submodule contents are not opened.
 Unmerged index paths appear once as `conflicted`, with the stages actually
 present (base, ours, theirs). No side is chosen, previewed, or written. Other
 paths keep their normal staged, unstaged, or untracked comparisons. If a
-directory's `.gitignore` is conflicted, its untracked scan is withheld and
-labeled partial until that ignore file is resolved. Missing, special, and symlinked
-data are not followed outside the root.
+conflicted path is now a directory, its untracked children are not scanned and
+the view is labeled partial. A conflicted `.gitignore` likewise withholds the
+affected untracked subtree until the ignore file is resolved. Missing, special,
+and symlinked data are not followed outside the root.
 
 OMS session transcripts, history, credentials, logs, traces and runtime state
 are omitted under any `.sakana` directory, even if accidentally tracked.

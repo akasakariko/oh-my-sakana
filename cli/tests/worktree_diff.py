@@ -133,6 +133,22 @@ def exercise_conflict(binary, base):
     assert (work / ".git/index").read_bytes() == index
     assert path.read_bytes() == contents
 
+    # The unresolved index is unchanged, but this path now hides a subtree
+    # from the viewer. The UI must say the untracked scan was incomplete.
+    path.unlink()
+    path.mkdir()
+    note = path / "human-note.txt"
+    note.write_text("note in the replacement directory\n")
+    with terminal(binary, env, home, "-C", "../work") as (_, see, _, submit, stream):
+        see("Use /login")
+        submit("/diff")
+        see("Partial view")
+        see("conflicted  agenda.txt")
+        see("untracked  draft.txt")
+        assert not visible(stream, "human-note.txt")
+    assert (work / ".git/index").read_bytes() == index
+    assert note.read_text() == "note in the replacement directory\n"
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())

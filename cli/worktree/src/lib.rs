@@ -414,6 +414,12 @@ impl Scan<'_> {
             // A conflicted path has index entries but no stage-zero entry.
             // Do not read its working contents or mislabel it as untracked.
             if self.conflicts.contains_key(&name) {
+                // Conflict stages do not establish that a replacement
+                // directory is safe to enter. Its children may be untracked,
+                // so report that this subtree was not reviewed.
+                if kind.is_dir() {
+                    self.partial = true;
+                }
                 continue;
             }
             if self

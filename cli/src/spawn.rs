@@ -387,7 +387,9 @@ pub fn spawn(
     engine: EngineBuilder,
     store: Arc<SessionStore>,
 ) -> Conversation {
-    Conversation::spawn_unchecked(agent_state(client, cwd, mode, allow_network, engine, store))
+    Conversation::spawn_unchecked(
+        agent_state(client, cwd, mode, allow_network, engine, store).with_task_checklist(),
+    )
 }
 
 /// Rebuild the conversation under a different `mode`, RESUMING `session_id` so
@@ -409,7 +411,7 @@ pub fn respawn(
 ) -> Result<Conversation, OpenSessionError> {
     Conversation::resume_unchecked(
         &session_id,
-        agent_state(client, cwd, mode, allow_network, engine, store),
+        agent_state(client, cwd, mode, allow_network, engine, store).with_task_checklist(),
     )
 }
 
@@ -423,14 +425,17 @@ pub fn spawn_with_trust(
     store: Arc<SessionStore>,
 ) -> Result<Conversation> {
     with_trust(cwd, || {
-        Conversation::spawn(agent_state(
-            client.clone(),
-            cwd,
-            mode,
-            allow_network,
-            engine.clone(),
-            Arc::clone(&store),
-        ))
+        Conversation::spawn(
+            agent_state(
+                client.clone(),
+                cwd,
+                mode,
+                allow_network,
+                engine.clone(),
+                Arc::clone(&store),
+            )
+            .with_task_checklist(),
+        )
     })
 }
 
@@ -454,7 +459,8 @@ pub fn respawn_with_trust(
                 allow_network,
                 engine.clone(),
                 Arc::clone(&store),
-            ),
+            )
+            .with_task_checklist(),
         )
     })
 }

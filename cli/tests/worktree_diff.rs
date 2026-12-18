@@ -530,6 +530,66 @@ fn normal_merge_conflicts_are_distinct_from_unaffected_worktree_changes() {
 }
 
 #[test]
+fn directory_replacing_an_unresolved_file_has_a_partial_untracked_view() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let part = root.join("part");
+    git(root, &["init", "-qb", "original"]);
+    fs::write(&part, "base\n").unwrap();
+    git(root, &["add", "part"]);
+    git(root, &["commit", "-qm", "base"]);
+    git(root, &["checkout", "-qb", "incoming"]);
+    fs::write(&part, "incoming\n").unwrap();
+    git(root, &["commit", "-qam", "incoming"]);
+    git(root, &["checkout", "-q", "original"]);
+    fs::write(&part, "local\n").unwrap();
+    git(root, &["commit", "-qam", "local"]);
+    assert_eq!(
+        git_output(root, &["merge", "--no-edit", "incoming"])
+            .status
+            .code(),
+        Some(1)
+    );
+    fs::remove_file(&part).unwrap();
+    fs::create_dir(&part).unwrap();
+    let note = part.join("human-note.txt");
+    fs::write(&note, "note in the replacement directory\n").unwrap();
+    fs::write(root.join("outside"), "reviewable\n").unwrap();
+    let status = git_output(root, &["status", "--porcelain", "--untracked-files=all"]);
+    assert!(status.status.success());
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(status.lines().any(|line| line == "UU part"));
+    assert!(status.lines().any(|line| line == "?? part/human-note.txt"));
+
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let report = oms_worktree::read(root, &|path| {
+        assert!(!path.starts_with(&part) || path == part, "entered conflict");
+        true
+    })
+    .unwrap();
+    assert!(report.partial);
+    assert!(report.notice.starts_with("Partial view"));
+    let labels: Vec<_> = report
+        .changes
+        .iter()
+        .map(|change| change.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "conflicted  part  · index stages: base, ours, theirs",
+            "untracked  outside  +1 −0",
+        ]
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        fs::read_to_string(&note).unwrap(),
+        "note in the replacement directory\n"
+    );
+    assert!(!root.join(".git/index.lock").exists());
+}
+
+#[test]
 fn unmerged_ignore_rules_withhold_only_the_affected_untracked_subtree() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

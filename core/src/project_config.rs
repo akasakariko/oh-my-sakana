@@ -262,6 +262,9 @@ pub struct ToolActivation {
     /// E.g. a sub-agent is not allowed to spawn further sub-agents.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     disabled_tools: BTreeSet<String>,
+    /// The task-reporting builtin requires a consuming in-process frontend.
+    #[serde(skip)]
+    pub(crate) task_checklist: bool,
 }
 
 impl ToolActivation {
