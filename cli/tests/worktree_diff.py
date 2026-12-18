@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from login_picker import terminal
+from login_picker import terminal, visible
 
 
 def exercise(binary, base, baseline):
@@ -24,11 +24,16 @@ def exercise(binary, base, baseline):
     (work / "sample.txt").write_text(original)
     git("add", "sample.txt")
     git("commit", "-qm", "benign fixture")
-    (work / "sample.txt").write_text(original.replace("line 0\n", "FIRST HUNK\n")
-                                            .replace("line 29\n", "LAST HUNK\n"))
+    # The modal is bottom-aligned. With two short hunks both already fit;
+    # n can leave the last hunk in unchanged terminal cells, which are not
+    # emitted again by the incremental renderer. Make navigation necessary.
+    first = "AAAAAA\n" + "left change\n" * 48
+    last = "ZZZZZZ\n" + "right change\n" * 48
+    (work / "sample.txt").write_text(original.replace("line 0\n", first)
+                                            .replace("line 29\n", last))
     (work / "untracked.txt").write_text("NEW FILE\n")
     index = (work / ".git/index").read_bytes()
-    with terminal(binary, env, work) as (send, see, paste, submit, _):
+    with terminal(binary, env, work) as (send, see, paste, submit, stream):
         see("Use /login")
         submit("/diff")
         if baseline:
@@ -38,11 +43,12 @@ def exercise(binary, base, baseline):
         see("sample.txt")
         see("untracked.txt")
         send(b"\r")
-        see("FIRST HUNK")
+        see("AAAAAA")
+        assert not visible(stream, "ZZZZZZ"), "second hunk must begin off screen"
         send(b"n")
-        see("LAST HUNK")
+        see("ZZZZZZ")
         send(b"p")
-        see("FIRST HUNK")
+        see("AAAAAA")
         send(b"\r")
         see("untracked.txt")
         send(b"\x1b[B")

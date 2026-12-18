@@ -160,3 +160,51 @@ impl Viewer {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Check the complete visible rows, not just bytes a terminal driver
+    // chooses to emit for cells changed since its last frame.
+    #[test]
+    fn next_and_previous_replace_one_offscreen_hunk_with_the_other() {
+        let mut lines = vec!["@@ first @@".into(), "+AAAAAA".into()];
+        lines.extend(std::iter::repeat_n("+left change".into(), 48));
+        lines.extend(["@@ second @@".into(), "+ZZZZZZ".into()]);
+        lines.extend(std::iter::repeat_n("+right change".into(), 48));
+        let mut viewer = Viewer {
+            job: None,
+            report: Report {
+                changes: vec![Change {
+                    label: "unstaged  sample.txt".into(),
+                    lines,
+                }],
+                notice: String::new(),
+            },
+            note: String::new(),
+            file: 0,
+            line: None,
+        };
+        let frame = |viewer: &Viewer| {
+            viewer
+                .lines(155, 33)
+                .into_iter()
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        viewer.key(KeyCode::Enter);
+        let first = frame(&viewer);
+        assert!(
+            first.contains("@@ first @@") && first.contains("AAAAAA") && !first.contains("ZZZZZZ")
+        );
+        viewer.key(KeyCode::Char('n'));
+        let next = frame(&viewer);
+        assert!(
+            next.contains("@@ second @@") && next.contains("ZZZZZZ") && !next.contains("AAAAAA")
+        );
+        viewer.key(KeyCode::Char('p'));
+        assert_eq!(frame(&viewer), first);
+    }
+}
