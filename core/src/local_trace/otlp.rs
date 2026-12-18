@@ -23,7 +23,21 @@ pub(super) struct Encoder {
     instance: Uuid,
     // Bounded by the same 8 MiB per-file limit as the records. Keeping IDs
     // for the lifetime of this file tolerates out-of-order span completion.
-    turns: HashMap<u64, Uuid>,
+    turns: HashMap<u64, Turn>,
+}
+
+struct Turn {
+    trace: Uuid,
+    terminal_seen: bool,
+}
+
+impl Turn {
+    fn new() -> Self {
+        Self {
+            trace: Uuid::new_v4(),
+            terminal_seen: false,
+        }
+    }
 }
 
 impl Encoder {
@@ -38,17 +52,25 @@ impl Encoder {
         let Some((start, end)) = timestamps(r) else {
             return Ok(None);
         };
-        let trace = self.turns.entry(r.turn).or_insert_with(Uuid::new_v4);
+        let turn = self.turns.entry(r.turn).or_insert_with(Turn::new);
+        // The first terminal settles the frontend, and may be the last thing
+        // recorded before a headless process exits. Do not wait for engine
+        // cleanup. If the engine emits another terminal, preserve it as a
+        // point observation, not a second span with the same root ID.
+        let is_terminal = matches!(r.kind, Kind::Turn);
+        let is_root = is_terminal && !turn.terminal_seen;
+        turn.terminal_seen |= is_terminal;
+        let trace = turn.trace;
         // A v4 UUID's low 64 bits include the variant, so are never zero.
         let root_id = format!("{:016x}", trace.as_u64_pair().1);
-        let is_root = matches!(r.kind, Kind::Turn);
         let span_id = if is_root {
             root_id.clone()
         } else {
             format!("{:016x}", Uuid::new_v4().as_u64_pair().1)
         };
         let (name, kind) = match r.kind {
-            Kind::Turn => ("oms.turn", 1),
+            Kind::Turn if is_root => ("oms.turn", 1),
+            Kind::Turn => ("oms.turn_terminal", 1),
             Kind::ModelRequest => ("oms.model_request", 3), // CLIENT
             Kind::Tool => ("oms.tool", 1),                  // INTERNAL
             Kind::CodeTool => ("oms.code_tool", 1),
@@ -85,7 +107,7 @@ impl Encoder {
             "spanId": span_id,
             "name": name,
             "kind": kind,
-            "startTimeUnixNano": start.to_string(),
+            "startTimeUnixNano": (if is_terminal && !is_root { end } else { start }).to_string(),
             "endTimeUnixNano": end.to_string(),
             "attributes": attrs,
             "status": {"code": status_code}
@@ -153,6 +175,42 @@ mod tests {
             assert!(parent.get("parentSpanId").is_none());
             assert_eq!(child["startTimeUnixNano"], "1700000000000020000");
             assert_eq!(child["endTimeUnixNano"], "1700000000000025000");
+        }
+    }
+
+    #[test]
+    fn first_terminal_is_the_only_root_and_later_notifications_are_not_lost() {
+        let mut encoder = Encoder::new();
+        let a = value(&mut encoder, &request(10, 0, Kind::Tool));
+        let mut success = request(10, 1, Kind::Turn);
+        success.start_us = 0;
+        success.duration_us = 100;
+        let root = value(&mut encoder, &success);
+        let mut late_tool = request(10, 2, Kind::Tool);
+        late_tool.start_us = 160;
+        let b = value(&mut encoder, &late_tool);
+        let mut failure = request(10, 3, Kind::Turn);
+        failure.start_us = 0;
+        failure.duration_us = 200;
+        failure.outcome = Outcome::Error;
+        let terminal = value(&mut encoder, &failure);
+
+        assert_eq!(root["name"], "oms.turn");
+        assert_eq!(root["status"]["code"], 1);
+        assert_eq!(terminal["name"], "oms.turn_terminal");
+        assert_eq!(terminal["status"]["code"], 2);
+        assert_eq!(terminal["startTimeUnixNano"], "1700000000000200000");
+        assert_eq!(terminal["endTimeUnixNano"], terminal["startTimeUnixNano"]);
+        assert!(terminal["attributes"]
+            .as_array()
+            .unwrap()
+            .contains(&text_attr("oms.seq", "3")));
+        let mut ids = std::collections::HashSet::new();
+        ids.insert(root["spanId"].as_str().unwrap());
+        for child in [&a, &b, &terminal] {
+            assert_eq!(child["traceId"], root["traceId"]);
+            assert_eq!(child["parentSpanId"], root["spanId"]);
+            assert!(ids.insert(child["spanId"].as_str().unwrap()));
         }
     }
 

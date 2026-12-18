@@ -543,7 +543,10 @@ random `service.instance.id`; group sessions by that ID and the opaque
 timestamps are derived from a single clock reading at turn start plus monotonic
 offsets (microsecond resolution). `oms.seq` reports start order, not file order.
 Missing sequence numbers or a missing turn span indicate that the trace is
-incomplete. Provider-reported, representable counts appear as
+incomplete. The turn span records the first terminal notification, the one
+that settles the frontend. If the engine emits another terminal notification,
+an `oms.turn_terminal` point span records its later outcome without replacing
+or duplicating the turn span. Provider-reported, representable counts appear as
 `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` on model spans;
 missing counts remain unknown. Use `OMS_LOCAL_TRACE=1` with the comparison
 script above if you want compact numeric totals.
