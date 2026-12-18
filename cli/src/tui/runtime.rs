@@ -36,7 +36,7 @@ struct Runtime {
     input: super::input::InputHandle,
     term_rx: mpsc::UnboundedReceiver<CtEvent>,
     /// Model discovery's one answer; `None` once it has arrived or failed.
-    models_rx: Option<oneshot::Receiver<Vec<String>>>,
+    models_rx: Option<mpsc::UnboundedReceiver<String>>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     tick: tokio::time::Interval,
@@ -133,13 +133,13 @@ impl Runtime {
                 Some(ev) => self.app.on_core_event(ev),
                 None => return Flow::Quit, // session gone
             },
-            models = async { self.models_rx.as_mut().expect("guarded").await },
+            changed = async { self.models_rx.as_mut().expect("guarded").recv().await },
                 if self.models_rx.is_some() =>
             {
-                self.models_rx = None;
-                if let Ok(models) = models {
-                    let saved = crate::prefs::load().model;
-                    self.app.set_known_models(models, saved.as_deref());
+                if let Some(changed) = changed {
+                    self.app.catalog_arrived(&changed);
+                } else {
+                    self.models_rx = None;
                 }
             },
             quota = async { self.quota_rx.as_mut().expect("guarded").await },
@@ -187,6 +187,7 @@ impl Runtime {
             // conversation, keeping the session id so the transcript context
             // carries over.
             Request::Restart => {
+                self.quota_rx = None;
                 self.respawn_with(self.client()?).await;
             }
             Request::StartPlan(task) => {
@@ -216,38 +217,63 @@ impl Runtime {
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
             Request::Edit(seed) => self.edit(&seed)?,
-            Request::Login { renew } => {
-                // Leave the composer completely outside the login flow. In
-                // particular, signing in must not submit anything it holds.
-                let result = super::login::run(&mut self.guard, &mut self.term_rx, renew).await;
-                self.screen.reset();
-                match result {
-                    Ok(models) => {
-                        self.models_rx = None;
-                        let warning = self.app.signed_in(models);
-                        self.convo.rebind_agent(self.agent_state()?).await?;
-                        self.app.rebind(self.convo.submitter());
-                        self.app.note("· Signed in to ChatGPT".into());
-                        if let Some(message) = warning {
-                            self.app.note(format!("· {message}"));
-                        }
-                    }
-                    Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
-                }
-                // An Enter from the login screen must not submit the draft.
-                // Let the reader finish its current key burst before draining.
-                self.input.pause();
-                while self.term_rx.try_recv().is_ok() {}
-                self.input.resume();
-            }
+            Request::Login { renew } => self.login(renew).await,
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
-                    self.quota_rx = Some(super::spawn_quota_query());
+                    let (provider, _) =
+                        sakanacode_core::providers::selection(&self.app.client_settings().model)?;
+                    self.quota_rx = Some(super::spawn_quota_query(provider));
                 }
             }
         }
         Ok(())
+    }
+
+    async fn login(&mut self, renew: bool) {
+        // The index may be missing a recorded turn. Trust the core's live
+        // conversation before changing a destination without an explicit /model.
+        let keeps_destination = self.app.login_keeps_destination();
+        if !keeps_destination && !self.convo.is_pristine() {
+            self.app.note(super::app::LOGIN_NEEDS_FRESH.into());
+            return;
+        }
+        // The composer stays outside the browser flow; no draft can reach the agent.
+        let result = async {
+            let models = super::login::run(&mut self.guard, &mut self.term_rx, renew).await?;
+            anyhow::ensure!(
+                keeps_destination || self.convo.is_pristine(),
+                "ChatGPT sign-in saved. Use /model to explicitly change this session's provider"
+            );
+            let provider = sakanacode_core::providers::configured()
+                .iter()
+                .find(|p| p.is_chatgpt())
+                .ok_or_else(|| anyhow::anyhow!("ChatGPT is not registered"))?;
+            let (settings, warning) = self.app.signed_in_settings(provider, &models);
+            let agent = self.agent_state_for(super::client(&settings)?);
+            // Hand off the live writer and history before publishing new app settings.
+            self.convo.rebind_agent(agent).await?;
+            self.quota_rx = None;
+            self.app.restore_settings(settings);
+            self.app.seed_catalog();
+            self.app.rebind(self.convo.submitter());
+            Ok::<_, anyhow::Error>(warning)
+        }
+        .await;
+        self.screen.reset();
+        match result {
+            Ok(warning) => {
+                self.app.note("· Signed in to ChatGPT".into());
+                if let Some(message) = warning {
+                    self.app.note(format!("· {message}"));
+                }
+            }
+            Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
+        }
+        // A browser-screen Enter must not become a submission in the composer.
+        self.input.pause();
+        while self.term_rx.try_recv().is_ok() {}
+        self.input.resume();
     }
 
     async fn finish_planning(&mut self, fresh: bool) -> Result<()> {
@@ -255,14 +281,18 @@ impl Runtime {
     }
 
     fn agent_state(&self) -> Result<sakanacode_core::agent::AgentState> {
-        Ok(spawn::agent_state(
-            self.client()?,
+        Ok(self.agent_state_for(self.client()?))
+    }
+
+    fn agent_state_for(&self, client: LlmClient) -> sakanacode_core::agent::AgentState {
+        spawn::agent_state(
+            client,
             &self.cwd,
             self.app.mode(),
             self.allow_network,
             self.engine.builder.clone(),
             Arc::clone(&self.store),
-        ))
+        )
     }
 
     /// The app already reset the transcript. The next frame replaces the
@@ -324,14 +354,41 @@ impl Runtime {
             }
             // Opened before the current one closes, so a session held by
             // another process leaves this one untouched.
-            Resumption::Switch(id) => match self.respawn(self.client()?, id.clone()) {
-                Ok(convo) => {
-                    std::mem::replace(&mut self.convo, convo).shutdown().await;
-                    self.app.rebind(self.convo.submitter());
-                    self.app.show_resumed_session(id);
+            Resumption::Switch(id) => {
+                let opened = async {
+                    let mut settings =
+                        self.app
+                            .client_settings()
+                            .for_session(&self.store, &id, false)?;
+                    let unknown = ClientSettings::needs_destination(&self.store, &id)?;
+                    let client = if unknown {
+                        LlmClient::new_null()
+                    } else {
+                        prepare_client(&mut settings, false).await?
+                    };
+                    let convo = self.respawn(client, id.clone())?;
+                    Ok::<_, anyhow::Error>((settings, convo, unknown))
                 }
-                Err(in_use) => self.app.note(format!("· {in_use}")),
-            },
+                .await;
+                match opened {
+                    Ok((mut settings, convo, unknown)) => {
+                        std::mem::replace(&mut self.convo, convo).shutdown().await;
+                        self.quota_rx = None;
+                        let warning = settings.startup_warning.take();
+                        self.app.restore_settings(settings);
+                        self.app.rebind(self.convo.submitter());
+                        self.app.show_resumed_session(id);
+                        if let Some(warning) = warning {
+                            self.app.note(format!("· {warning}"));
+                        }
+                        if unknown {
+                            self.app.provider_blocked = Some(LEGACY_DESTINATION.into());
+                            self.app.note(format!("· {LEGACY_DESTINATION}"));
+                        }
+                    }
+                    Err(error) => self.app.note(format!("· Could not resume: {error:#}")),
+                }
+            }
             Resumption::Stay => {}
             Resumption::Quit => self.app.should_quit = true,
         }
@@ -360,6 +417,9 @@ impl Runtime {
 
     /// The client for the next conversation, from the app's current settings.
     fn client(&self) -> Result<LlmClient> {
+        if self.app.provider_blocked.is_some() {
+            return Ok(LlmClient::new_null());
+        }
         super::client(&self.app.client_settings())
     }
 
@@ -478,18 +538,48 @@ impl Runtime {
     }
 }
 
+/// Resolve account-specific catalog defaults only *after* deciding which
+/// session/provider is being opened. A failing default must not touch another
+/// provider's credentials or prevent resuming a working session.
+const LEGACY_DESTINATION: &str = "This legacy conversation has no recorded provider. Use /model provider/model to choose where its history may be sent.";
+
+async fn prepare_client(settings: &mut ClientSettings, fresh: bool) -> Result<LlmClient> {
+    use sakanacode_core::{chatgpt, model_catalog, providers};
+
+    let (provider, slug) = providers::selection(&settings.model)?;
+    if provider.is_chatgpt() {
+        chatgpt::check()?;
+        let ids = model_catalog::refresh_provider(provider).await?;
+        if !ids.iter().any(|id| id == slug) {
+            // Never change the saved model on resume, or a model explicitly
+            // chosen to rebind an existing session.
+            anyhow::ensure!(fresh, "ChatGPT account does not offer {slug}");
+            let id = ids
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("no models available for this ChatGPT account"))?;
+            if settings.model_named {
+                settings.startup_warning = Some(format!("{slug} is not available for this ChatGPT account. Using {id}; run /model to choose another"));
+            }
+            settings.model = provider.reference(id);
+        }
+        settings.validate_effort();
+    }
+    let client = super::client(settings)?;
+    settings.pending_login = None;
+    Ok(client)
+}
+
 /// The session event loop. Chat, tool details and the in-session picker
 /// share one alternate screen, including while a response is streaming.
 pub(super) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
     allow_network: bool,
-    mut settings: ClientSettings,
+    settings: ClientSettings,
     engine: Option<String>,
     resume: super::Resume,
     store: Arc<SessionStore>,
 ) -> Result<()> {
-    let client = super::client(&settings)?;
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     let middleware_notes = super::middleware_notes(&cwd);
@@ -531,6 +621,41 @@ pub(super) async fn run(
             }
         }
         other => other,
+    };
+
+    let unknown = match &resume {
+        super::Resume::Session(id) | super::Resume::Fork(id) if !settings.resume_override => {
+            ClientSettings::needs_destination(&store, id)?
+        }
+        _ => false,
+    };
+    let mut settings = match &resume {
+        super::Resume::Session(id) | super::Resume::Fork(id) => {
+            settings.for_session(&store, id, settings.resume_override)?
+        }
+        _ => settings,
+    };
+    let fresh = matches!(&resume, super::Resume::Fresh);
+    let (client, provider_error) = if unknown {
+        settings.pending_login = None;
+        (LlmClient::new_null(), Some(LEGACY_DESTINATION.into()))
+    } else {
+        match prepare_client(&mut settings, fresh).await {
+            Ok(client) => (client, None),
+            Err(error) if fresh => {
+                if sakanacode_core::providers::selection(&settings.model)
+                    .is_ok_and(|(p, _)| p.is_chatgpt()) && crate::needs_chatgpt_login(&error)
+                {
+                    settings.pending_login.get_or_insert_with(|| crate::prefs::ModelPrefs {
+                        model: settings.model_named.then(|| settings.model.clone()),
+                        reasoning_effort: settings.effort.clone(),
+                        ..Default::default()
+                    });
+                }
+                (LlmClient::new_null(), Some(format!("Provider unavailable: {error:#}. Use /model to choose another provider, or configure the account and retry.")))
+            }
+            Err(error) => anyhow::bail!("cannot resume with the saved destination: {error:#}. Restore its credentials or explicitly use --model provider/model."),
+        }
     };
 
     // Past the client and engine checks, so a launch that ends there leaves
@@ -577,6 +702,9 @@ pub(super) async fn run(
     let guard = TerminalGuard::new()?;
     let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
 
+    let (selected, _) = sakanacode_core::providers::selection(&settings.model)?;
+    let prefetched =
+        (selected.is_chatgpt() && provider_error.is_none()).then_some(selected.id.as_str());
     let startup_warning = settings.startup_warning.take();
     let mut app = App::new(
         convo.submitter(),
@@ -608,13 +736,16 @@ pub(super) async fn run(
         app.note(note.clone());
     }
 
-    let models_rx = if app.signed_out() {
+    if let Some(message) = provider_error {
+        app.note(format!("· {message}"));
+        app.provider_blocked = Some(message);
+    }
+    if app.signed_out() {
         app.note(super::app::LOGIN_HINT.into());
-        None
-    } else {
-        Some(super::spawn_model_discovery())
-    };
-
+    }
+    app.seed_catalog();
+    let models_rx = (!app.signed_out() || sakanacode_core::providers::configured().len() > 1)
+        .then(|| super::spawn_model_discovery(prefetched));
     let mut rt = Runtime {
         app,
         convo,

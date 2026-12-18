@@ -31,20 +31,17 @@ use anyhow::Result;
 use sakanacode_core::client::LlmClient;
 use sakanacode_core::providers::{self, Quota};
 use sakanacode_core::session::store::SessionStore;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::cli::PermissionMode;
 use crate::spawn::ClientSettings;
 
 /// The client a TUI session runs on.
 fn client(settings: &ClientSettings) -> Result<LlmClient> {
-    if settings.pending_login.is_some() {
-        return Ok(LlmClient::new_null());
-    }
     Ok(settings
         .client()?
         .with_metadata([("client", "Sakana Code")])
-        .with_client_name(&format!("sakana-code-cli/{}", crate::update::VERSION))
+        .with_client_name(&format!("oh-my-sakana/{}", crate::update::VERSION))
         .with_retry())
 }
 
@@ -63,38 +60,38 @@ fn middleware_notes(cwd: &std::path::Path) -> Vec<String> {
     }
 }
 
-/// Model discovery: one background fetch, from the same env the client was
-/// built from. It refreshes core's model catalog and cache, which sessions
-/// read live, and answers the `/model` picker with the live list.
-pub(crate) fn spawn_model_discovery() -> oneshot::Receiver<Vec<String>> {
-    let (models_tx, models_rx) = oneshot::channel();
-    if providers::active().is_chatgpt() {
-        // Already fetched at startup to resolve the account's default model.
-        let _ = models_tx.send(sakanacode_core::model_catalog::model_ids());
-        return models_rx;
-    }
-    let api_key = api_key();
-    tokio::spawn(async move {
-        if let Ok(models) = sakanacode_core::model_catalog::refresh(&api_key).await {
-            let _ = models_tx.send(models);
+/// Each endpoint reports independently: a slow/unavailable catalog must not
+/// hide another provider's models or change the active inference target.
+pub(crate) fn spawn_model_discovery(prefetched: Option<&str>) -> mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    for provider in providers::configured() {
+        if Some(provider.id.as_str()) == prefetched {
+            let _ = tx.send(provider.id.clone());
+            continue;
         }
-    });
-    models_rx
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            if sakanacode_core::model_catalog::refresh_provider(provider)
+                .await
+                .is_ok()
+            {
+                let _ = tx.send(provider.id.clone());
+            }
+        });
+    }
+    rx
 }
 
-/// Background requests use the same provider environment as inference.
-fn api_key() -> String {
-    providers::active().api_key_from_env().unwrap_or_default()
-}
-
-/// Ask the provider for the user's quota, for `/usage`.
-pub(crate) fn spawn_quota_query() -> oneshot::Receiver<Quota> {
-    let (quota_tx, quota_rx) = oneshot::channel();
-    let api_key = api_key();
+/// Only the selected provider may receive its usage credential.
+pub(crate) fn spawn_quota_query(
+    provider: &'static providers::Provider,
+) -> oneshot::Receiver<Quota> {
+    let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        let _ = quota_tx.send(providers::active().quota(&api_key).await);
+        let key = provider.api_key_from_env().unwrap_or_default();
+        let _ = tx.send(provider.quota(&key).await);
     });
-    quota_rx
+    rx
 }
 
 /// Which session a launch opens on.

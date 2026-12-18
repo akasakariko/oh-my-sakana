@@ -19,7 +19,8 @@ pub async fn run(
     client: &ClientSettings,
     engine: Option<&str>,
 ) -> Result<()> {
-    let base = providers::active().resolved_base_url();
+    let provider = providers::selection(&client.model)?.0;
+    let base = provider.resolved_base_url();
     let ClientSettings {
         model,
         effort,
@@ -27,11 +28,11 @@ pub async fn run(
         ..
     } = client;
 
-    let chatgpt = providers::active().is_chatgpt();
+    let chatgpt = provider.is_chatgpt();
     let auth = if chatgpt {
         sakanacode_core::chatgpt::check().map(|()| "ChatGPT (saved session)")
     } else {
-        spawn::model_api_key(&base).map(|key| {
+        spawn::model_api_key(provider).map(|key| {
             if key.is_empty() {
                 "unset (no Authorization header)"
             } else {
@@ -61,7 +62,10 @@ pub async fn run(
         let account = sakanacode_core::chatgpt::account()?;
         report!("  account    {account}");
     }
-    if chatgpt && !client.model_named && sakanacode_core::model_catalog::model_ids().is_empty() {
+    if chatgpt
+        && !client.model_named
+        && sakanacode_core::model_catalog::model_ids_for(provider).is_empty()
+    {
         report!("  model      selected from ChatGPT at startup");
     } else {
         report!("  model      {model}");

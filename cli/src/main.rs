@@ -213,50 +213,99 @@ async fn run(args: Cli) -> Result<()> {
 }
 
 async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSettings> {
+    // Only resolve the effective override: a shadowed environment value may
+    // contain a retired provider. An explicit provider beats stale prefs.
+    let env_model = std::env::var("SAKANA_MODEL").ok();
+    let explicit = [args.model.as_deref(), env_model.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|m| !m.trim().is_empty())
+        .map(providers::resolve_input)
+        .transpose()?;
+    let saved = saved_for_launch();
+    let selected = explicit
+        .map(|(p, _)| p)
+        .or_else(|| {
+            let (p, _) = providers::selection(saved.model.as_deref()?).ok()?;
+            Some(p)
+        })
+        .unwrap_or_else(providers::active);
     let interactive =
         args.prompt.is_none() && matches!(args.command, None | Some(Command::Resume { .. }));
-    let provider = providers::active();
-    let flags = prefs::ModelPrefs {
-        model: args.model.clone(),
-        reasoning_effort: args.effort.clone(),
-    };
-    // Keep explicit flags until /login can resolve them against the account's catalog.
-    let signed_out = || spawn::ClientSettings {
-        model: "Signed out".into(),
-        model_named: false,
-        effort: None,
-        web_search,
-        pending_login: Some(flags.clone()),
-        startup_warning: None,
-    };
-    let listed = if provider.is_chatgpt()
-        && matches!(
-            args.command,
-            None | Some(Command::Exec { .. } | Command::Resume { .. })
-        ) {
-        match providers::activate_chatgpt().await {
-            Ok(models) => models,
-            Err(error) if interactive && needs_chatgpt_login(&error) => return Ok(signed_out()),
-            Err(error) => return Err(error),
-        }
-    } else {
-        if interactive && spawn::model_api_key(&provider.resolved_base_url()).is_err() {
-            return Ok(signed_out());
-        }
-        model_catalog::model_ids()
-    };
-    let (model, effort, model_named, warning) = configured_model(flags, &listed, interactive);
-    if let Some(warning) = warning.as_ref().filter(|_| !interactive) {
+    let listed = startup_catalog(selected, args).await?;
+    let saved_model = saved
+        .model
+        .filter(|m| !selected.is_chatgpt() || listed.is_empty() || listed.contains(m));
+    let env_effort = std::env::var("SAKANA_REASONING_EFFORT").ok();
+    let efforts = [args.effort.clone(), env_effort, saved.reasoning_effort];
+    let (model, mut effort, model_named, mut warning) = resolve_model(
+        [
+            explicit.map(|(p, slug)| p.reference(slug)),
+            None,
+            saved_model,
+        ],
+        efforts.clone(),
+        &listed,
+    );
+    if interactive && selected.is_chatgpt() {
+        // The account's live catalog is fetched only after choosing the
+        // destination in Runtime. Don't drop an effort while it is still cold.
+        effort = efforts.into_iter().flatten().find(|e| !e.trim().is_empty());
+        warning = None;
+    }
+    if let Some(warning) = warning.as_ref().filter(|_| !interactive && !args.json) {
         ignore_broken_pipe(writeln!(io::stderr(), "oms: {warning}"))?;
     }
+    let awaiting_auth = interactive
+        && if selected.is_chatgpt() {
+            chatgpt::check().is_err()
+        } else {
+            spawn::model_api_key(selected).is_err()
+        };
     Ok(spawn::ClientSettings {
         model,
         model_named,
+        resume_override: args.model.as_deref().is_some_and(|m| !m.trim().is_empty()),
+        resume_effort_override: args.effort.clone().filter(|e| !e.trim().is_empty()),
         effort,
         web_search,
-        pending_login: None,
+        pending_login: awaiting_auth.then(|| prefs::ModelPrefs {
+            model: args.model.clone(),
+            reasoning_effort: args.effort.clone(),
+            ..Default::default()
+        }),
         startup_warning: warning.filter(|_| interactive),
     })
+}
+
+fn saved_for_launch() -> prefs::ModelPrefs {
+    let saved = prefs::load();
+    if saved.model.as_ref().is_some_and(|m| {
+        providers::selection(m).map_or(true, |(p, _)| {
+            std::env::var_os("SAKANA_PROVIDER").is_some() && p.id != providers::active().id
+        })
+    }) {
+        prefs::ModelPrefs::default()
+    } else {
+        saved
+    }
+}
+
+async fn startup_catalog(provider: &providers::Provider, args: &Cli) -> Result<Vec<String>> {
+    let mut models = if provider.is_chatgpt()
+        && (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
+    {
+        model_catalog::refresh_provider(provider).await?
+    } else {
+        model_catalog::model_ids_for(provider)
+    };
+    if let Some(model) = provider
+        .preset_default_model()
+        .filter(|_| models.is_empty())
+    {
+        models.push(model.to_owned());
+    }
+    Ok(models.iter().map(|slug| provider.reference(slug)).collect())
 }
 
 fn needs_chatgpt_login(error: &anyhow::Error) -> bool {
@@ -266,26 +315,27 @@ fn needs_chatgpt_login(error: &anyhow::Error) -> bool {
     }
 }
 
-/// Resolve startup and in-session sign-in against the same provider-specific preferences.
-fn configured_model(
+/// Resolve only ChatGPT candidates after an explicit sign-in, independently of
+/// the registry's (possibly still API-key) default and other providers' prefs.
+fn configured_chatgpt_model(
+    provider: &providers::Provider,
     flags: prefs::ModelPrefs,
     listed: &[String],
-    interactive: bool,
 ) -> (String, Option<String>, bool, Option<String>) {
-    let saved = prefs::load();
-    let mut sources = [flags.model, std::env::var("SAKANA_MODEL").ok(), saved.model];
-    let (sources, unavailable) = if providers::active().is_chatgpt() && !listed.is_empty() {
-        if interactive {
-            chatgpt_model_sources(sources, listed)
+    let saved = prefs::load_for(provider);
+    let qualify = |model: String| {
+        if model.trim().is_empty() || model.contains('/') {
+            model
         } else {
-            // Preserve an explicit headless choice; never silently route an
-            // unattended request to a different model.
-            sources[2] = sources[2].take().filter(|m| listed.contains(m));
-            (sources, None)
+            provider.reference(model.trim())
         }
-    } else {
-        (sources, None)
     };
+    let sources = [
+        flags.model.map(qualify),
+        std::env::var("SAKANA_MODEL").ok().map(qualify),
+        saved.model,
+    ];
+    let (sources, unavailable) = chatgpt_model_sources(sources, listed);
     let (model, effort, named, effort_warning) = resolve_model(
         sources,
         [

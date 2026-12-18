@@ -87,6 +87,7 @@ fn start(app: &mut App, global: bool, focus: &str, previous: Option<Proposal>) {
         app.note("Couldn't configure the learning model; nothing was saved.".into());
         return;
     };
+    let client = client.with_session_id(&app.session_id);
     let cwd = app.cwd.clone();
     let policy = policy(app);
     let recent = context(app);
