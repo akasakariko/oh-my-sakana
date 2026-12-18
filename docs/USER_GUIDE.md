@@ -523,12 +523,14 @@ identifies `code` / `code_edit`, not each internal read. Check which tools the
 model actually chose. Only terminal usage fields reported by the provider are
 included, never context estimates. An absent token count is unknown, not zero.
 The summary refuses exact totals for incomplete turns or missing usage.
-These are foreground-turn measurements, not whole-account billing.
+Synchronous and asynchronous child-agent requests are both excluded; only the
+parent tool span is timed. These are foreground measurements, not whole-account billing.
 
 There is no collector, exporter or network transmission of traces. Without
 `OMS_LOCAL_TRACE=1` no trace directory is created. Trace records exclude
 message text, tool names/arguments/results, errors, paths, repository names,
 user/account IDs and credentials. This applies to these files, not to OMS's
-separate session transcripts or application logs. The writer drops records if
+separate session transcripts or application logs. Keep your OMS home on a local
+drive outside shared or version-controlled directories. The writer drops records if
 its 256-entry queue fills, the file reaches 8 MiB, or writing fails. Abrupt
 exit can lose the tail. Delete old trace files when you no longer need them.

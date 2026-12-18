@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Kind {
+pub enum Kind {
     Turn,
     ModelRequest,
     RetryWait,
@@ -26,7 +26,7 @@ pub(crate) enum Kind {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Outcome {
+pub enum Outcome {
     Ok,
     Error,
     Cancelled,
@@ -115,7 +115,7 @@ pub fn flush_local_trace() {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-pub(crate) fn next_id() -> u64 {
+pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -131,10 +131,11 @@ struct Context {
 
 tokio::task_local! {
     static TURN: Context;
+    static CHILD: ();
     static USAGE: Cell<(Option<u64>, Option<u64>)>;
 }
 
-pub(crate) async fn scope<F: Future>(session: u64, id: &str, task: F) -> F::Output {
+pub async fn scope<F: Future>(session: u64, id: &str, task: F) -> F::Output {
     let Some(writer) = WRITER.get_or_init(start_writer) else {
         return task.await;
     };
@@ -152,14 +153,28 @@ pub(crate) async fn scope<F: Future>(session: u64, id: &str, task: F) -> F::Outp
     .await
 }
 
-pub(crate) struct Span(Option<(Record, Instant, SyncSender<Entry>)>);
+/// An inline child shares its parent's Tokio task, unlike a spawned child.
+/// Keep both out of the foreground totals; this scope does not spawn, cancel
+/// or otherwise change execution of the child.
+pub async fn without_foreground_trace<F: Future>(task: F) -> F::Output {
+    CHILD.scope((), task).await
+}
+
+fn in_child() -> bool {
+    CHILD.try_with(|()| ()).is_ok()
+}
+
+pub struct Span(Option<(Record, Instant, SyncSender<Entry>)>);
 
 fn micros(duration: Duration) -> u64 {
     duration.as_micros().try_into().unwrap_or(u64::MAX)
 }
 
 impl Span {
-    pub(crate) fn start(kind: Kind) -> Self {
+    pub fn start(kind: Kind) -> Self {
+        if in_child() {
+            return Self(None);
+        }
         Self(
             TURN.try_with(|ctx| {
                 let now = Instant::now();
@@ -190,7 +205,7 @@ impl Span {
         )
     }
 
-    pub(crate) fn finish(mut self, outcome: Outcome) {
+    pub fn finish(mut self, outcome: Outcome) {
         if let Some((ref mut record, _, _)) = self.0 {
             record.outcome = outcome;
         }
@@ -206,7 +221,7 @@ impl Drop for Span {
     }
 }
 
-pub(crate) fn end_turn(id: &str, outcome: Outcome) {
+pub fn end_turn(id: &str, outcome: Outcome) {
     if TURN.try_with(|ctx| ctx.submission == id).unwrap_or(false) {
         Span::start(Kind::Turn).finish(outcome);
     }
@@ -214,14 +229,17 @@ pub(crate) fn end_turn(id: &str, outcome: Outcome) {
 
 // Only provider-reported sides are present, and snapshots replace rather
 // than sum earlier snapshots from the same HTTP attempt.
-pub(crate) fn reported(input: Option<u64>, output: Option<u64>) {
+pub fn reported(input: Option<u64>, output: Option<u64>) {
+    if in_child() {
+        return;
+    }
     let _ = USAGE.try_with(|usage| {
         let old = usage.get();
         usage.set((input.or(old.0), output.or(old.1)));
     });
 }
 
-pub(crate) async fn model_request<T, E, F: Future<Output = Result<T, E>>>(
+pub async fn model_request<T, E, F: Future<Output = Result<T, E>>>(
     cancel: &CancellationToken,
     request: F,
 ) -> Result<T, E> {
@@ -248,24 +266,40 @@ pub(crate) async fn model_request<T, E, F: Future<Output = Result<T, E>>>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn context(writer: SyncSender<Entry>) -> Context {
-        Context {
-            writer,
-            session: 7,
-            turn: 9,
-            seq: Cell::new(0),
-            start: Instant::now(),
-            submission: "private-submission".into(),
+pub async fn foreground_counts<F: Future>(task: F) -> (F::Output, usize, usize) {
+    let (writer, reader) = mpsc::sync_channel(32);
+    let result = TURN.scope(test_context(writer), task).await;
+    let mut requests = 0;
+    let mut tools = 0;
+    for entry in reader.try_iter() {
+        if let Entry::Record(record) = entry {
+            requests += usize::from(matches!(record.kind, Kind::ModelRequest));
+            tools += usize::from(matches!(record.kind, Kind::Tool));
         }
     }
+    (result, requests, tools)
+}
+
+#[cfg(test)]
+fn test_context(writer: SyncSender<Entry>) -> Context {
+    Context {
+        writer,
+        session: 7,
+        turn: 9,
+        seq: Cell::new(0),
+        start: Instant::now(),
+        submission: "private-submission".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[tokio::test]
     async fn record_only_reported_sides_even_on_errors() {
         let (writer, reader) = mpsc::sync_channel(8);
-        TURN.scope(context(writer), async {
+        TURN.scope(test_context(writer), async {
             let result = model_request(&CancellationToken::new(), async {
                 reported(Some(7), None);
                 reported(Some(11), None);
@@ -296,9 +330,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_child_modes_leave_parent_request_accounting_unchanged() {
+        async fn request() {
+            model_request(&CancellationToken::new(), async {
+                reported(Some(3), Some(2));
+                Ok::<_, ()>(())
+            })
+            .await
+            .unwrap();
+        }
+        let ((), requests, tools) = foreground_counts(async {
+            request().await;
+            let outer = Span::start(Kind::Tool);
+            without_foreground_trace(request()).await;
+            tokio::spawn(without_foreground_trace(request()))
+                .await
+                .unwrap();
+            outer.finish(Outcome::Ok);
+            request().await;
+        })
+        .await;
+        assert_eq!((requests, tools), (2, 1));
+    }
+
+    #[tokio::test]
     async fn full_or_disconnected_queue_does_not_hold_the_turn() {
         let (writer, reader) = mpsc::sync_channel(1);
-        TURN.scope(context(writer), async {
+        TURN.scope(test_context(writer), async {
             Span::start(Kind::Tool).finish(Outcome::Ok);
             Span::start(Kind::ModelRequest).finish(Outcome::Error);
             assert_eq!(reader.try_iter().count(), 1);
