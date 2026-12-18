@@ -201,7 +201,9 @@ jobs:
             # By design the renamed running exe stays as .old until the
             # next install/update cleans it up; it must be the old binary.
             if (Test-Path "$oms.old") {
-              if ((& "$oms.old" --version).Trim() -ne 'oms 0.0.10') { throw 'oms.exe.old is not the old binary' }
+              $oldCopy = Join-Path $work 'oms-old.exe'
+              Copy-Item "$oms.old" $oldCopy -Force
+              if ((& $oldCopy --version).Trim() -ne 'oms 0.0.10') { throw 'oms.exe.old is not the old binary' }
             }
             Write-Host 'install.ps1 and oms update end to end passed'
           } finally {
