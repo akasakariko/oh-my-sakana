@@ -35,7 +35,9 @@ impl App {
         }
         let matches_active = self.op.matches(&ev.id);
         // A queued prompt or continuation can start without send_prompt.
-        if matches!(ev.msg, EventMsg::TurnStarted) && !matches_active {
+        if matches!(ev.msg, EventMsg::TurnStarted)
+            && !matches!(&self.op, Operation::Turn(t) if t.id == ev.id)
+        {
             self.checklist = Default::default();
         }
         if !self.accept_plan_event(&ev.msg, matches_active) {

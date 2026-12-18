@@ -1,6 +1,7 @@
 //! The reviewed list is a snapshot. A successful command, finished turn, or
 //! the model saying "done" is not evidence that a particular step completed.
 
+use pulldown_cmark::{Event, Parser, Tag};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
@@ -38,11 +39,14 @@ fn item(line: &str) -> Option<(State, &str)> {
     let numbered = line.find(['.', ')']).and_then(|end| {
         let (digits, tail) = line.split_at(end);
         (!digits.is_empty() && digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| tail[1..].strip_prefix(' '))
+            .then(|| tail[1..].strip_prefix([' ', '\t']))
             .flatten()
     });
     let body = numbered
-        .or_else(|| ["- ", "* ", "+ "].iter().find_map(|p| line.strip_prefix(p)))?
+        .or_else(|| {
+            line.strip_prefix(['-', '*', '+'])?
+                .strip_prefix([' ', '\t'])
+        })?
         .trim_start();
     let marked = [
         ("[ ] ", State::Pending),
@@ -53,7 +57,11 @@ fn item(line: &str) -> Option<(State, &str)> {
         ("[-] ", State::Skipped),
     ]
     .into_iter()
-    .find_map(|(mark, state)| body.strip_prefix(mark).map(|s| (state, s)));
+    .find_map(|(mark, state)| {
+        body.strip_prefix(mark.trim_end())?
+            .strip_prefix([' ', '\t'])
+            .map(|s| (state, s))
+    });
     let (state, label) = marked.or_else(|| numbered.map(|_| (State::Pending, body)))?;
     (!label.trim().is_empty()).then_some((state, label.trim()))
 }
@@ -69,33 +77,33 @@ pub(super) struct Checklist {
 impl Checklist {
     pub(super) fn approved(plan: &str) -> Self {
         let mut list = Self::default();
-        let mut fence = None;
+        let mut depth = 0;
+        let mut ordered = false;
         if plan.len() > 64 * 1024 {
             return list;
         }
-        for line in plan.lines() {
-            let left = line.trim_start_matches(' ');
-            let indent = line.len() - left.len();
-            let delimiter = left.chars().next().filter(|c| matches!(c, '`' | '~'));
-            if let Some(c) = delimiter.filter(|_| indent <= 3) {
-                let size = left.bytes().take_while(|b| *b == c as u8).count();
-                if let Some((start, len)) = fence {
-                    if c == start && size >= len && left[size..].trim().is_empty() {
-                        fence = None;
-                    }
-                } else if size >= 3 {
-                    fence = Some((c, size));
+        // A depth-one Item is an immediate child of a document-level List.
+        // CommonMark decides indentation and handles quotes, comments, fenced
+        // examples and nested lists. The source range preserves explicit marks.
+        for (event, span) in Parser::new(plan).into_offset_iter() {
+            if let Event::Start(Tag::List(start)) = &event {
+                if depth == 0 {
+                    ordered = start.is_some();
                 }
+            }
+            let top_item = matches!(event, Event::Start(Tag::Item)) && depth == 1;
+            match event {
+                // HTML comments can cross list/container boundaries. Do not
+                // expose a partially hidden step in a source-based preview.
+                Event::Html(_) | Event::InlineHtml(_) => return Self::default(),
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth -= 1,
+                _ => {}
+            }
+            if !top_item {
                 continue;
             }
-            if fence.is_some() || indent != 0 || line.starts_with('\t') {
-                continue;
-            }
-            // Raw HTML can surround example lists or hidden comments. Prefer
-            // no preview to presenting such content as an approved work item.
-            if left.starts_with('<') {
-                return Self::default();
-            }
+            let line = plan[span].lines().next().unwrap_or_default().trim_start();
             if let Some((state, label)) = item(line) {
                 if list.steps.len() == 128 {
                     // Don't show a deceptively partial total.
@@ -111,6 +119,10 @@ impl Checklist {
                     short.push('…');
                 }
                 list.steps.push((state, short));
+            } else if ordered {
+                // A later paragraph can label an initially empty item. Don't
+                // silently count only the one-line subset of an ordered plan.
+                return Self::default();
             }
         }
         list
@@ -181,6 +193,24 @@ mod tests {
         assert_eq!(list.rows(12), 0);
         list.toggle();
         assert_eq!(list.lines(2)[1].to_string().trim(), "[>] Active");
+    }
+
+    #[test]
+    fn commonmark_siblings_not_nested_items_or_html_comments() {
+        let rows = Checklist::approved("1. Write notes\n  2. Review").lines(10);
+        assert!(rows[0].to_string().contains("Tasks 0/2"));
+        assert_eq!(rows[2].to_string().trim(), "[ ] Review");
+        let nested = "1. Write notes\n   1. Nested example\n2. Review";
+        let rows = Checklist::approved(nested).lines(10);
+        assert_eq!(rows.len(), 3);
+        assert!(!rows.iter().any(|l| l.to_string().contains("Nested")));
+        for indent in [1, 2, 3] {
+            let comment = format!(
+                "1. Write notes\n\n{}<!-- example only\n- [x] Example completed task\n-->",
+                " ".repeat(indent)
+            );
+            assert_eq!(Checklist::approved(&comment).rows(8), 0);
+        }
     }
 
     #[test]
