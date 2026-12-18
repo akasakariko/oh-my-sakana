@@ -1,15 +1,18 @@
 //! Process-wide middleware implementations and ordered hook lookup.
 
 use super::errors::{ModuleLoadError, ModuleLoadReport};
-use super::MiddlewareImpl;
+use super::{MiddlewareImpl, STANDARD_MIDDLEWARE_HOOKS};
 use crate::project_config::{wasm_middleware_dir, ComponentParametersConfig};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// In-memory registry of runtime modules.
 #[derive(Clone, Debug)]
 pub(super) struct MiddlewareRegistry {
     entries: Vec<MiddlewareImpl>,
+    /// Pre-sorted handler lists per standard hook point.
+    hook_handlers: HashMap<&'static str, Arc<[MiddlewareImpl]>>,
     /// Results from direct children of the middleware directory.
     user_reports: Vec<ModuleLoadReport>,
 }
@@ -20,10 +23,25 @@ impl MiddlewareRegistry {
     }
 
     /// An empty registry.
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             entries: Vec::new(),
+            hook_handlers: HashMap::new(),
             user_reports: Vec::new(),
+        }
+    }
+
+    fn rebuild_hook_index(&mut self) {
+        self.hook_handlers.clear();
+        for &point in STANDARD_MIDDLEWARE_HOOKS {
+            let mut matched: Vec<MiddlewareImpl> = self
+                .entries
+                .iter()
+                .filter(|e| e.handles(point))
+                .cloned()
+                .collect();
+            matched.sort_by_key(|m| std::cmp::Reverse(m.priority()));
+            self.hook_handlers.insert(point, Arc::from(matched));
         }
     }
 
@@ -40,6 +58,7 @@ impl MiddlewareRegistry {
             Err(imp)
         } else {
             self.entries.push(imp);
+            self.rebuild_hook_index();
             Ok(())
         }
     }
@@ -51,11 +70,18 @@ impl MiddlewareRegistry {
 
     /// Manifests that contribute a handler at `point`, in invocation order
     /// (priority desc, then registration order).
-    pub(super) fn get_handlers(&self, point: &str) -> Vec<MiddlewareImpl> {
-        let mut matched: Vec<&MiddlewareImpl> =
-            self.entries.iter().filter(|e| e.handles(point)).collect();
+    pub(super) fn get_handlers(&self, point: &str) -> Arc<[MiddlewareImpl]> {
+        if let Some(cached) = self.hook_handlers.get(point) {
+            return Arc::clone(cached);
+        }
+        let mut matched: Vec<MiddlewareImpl> = self
+            .entries
+            .iter()
+            .filter(|e| e.handles(point))
+            .cloned()
+            .collect();
         matched.sort_by_key(|m| std::cmp::Reverse(m.priority()));
-        matched.into_iter().cloned().collect()
+        Arc::from(matched)
     }
 
     pub(super) fn user_reports(&self) -> &[ModuleLoadReport] {
@@ -74,6 +100,7 @@ impl MiddlewareRegistry {
                 imp.set_parameter_overrides(&overrides);
             }
         }
+        self.rebuild_hook_index();
     }
 
     /// Rebuild the registry from immutable built-ins and the current contents
@@ -82,6 +109,7 @@ impl MiddlewareRegistry {
     /// registry entry.
     pub(super) fn reload_user_middlewares(&mut self) {
         self.entries.clear();
+        self.hook_handlers.clear();
         self.user_reports.clear();
         let parameters = super::runtime::configured_parameters();
         self.load_standard_middlewares(&parameters);
@@ -148,22 +176,38 @@ impl MiddlewareRegistry {
         &mut self,
         parameters: &crate::project_config::ComponentParametersConfig,
     ) {
-        let _ = self.register(super::goal::Goals.into());
+        for entry in standard_middlewares() {
+            let mut entry = entry.clone();
+            if let MiddlewareImpl::Wasm(imp) = &mut entry {
+                super::runtime::apply_configured_parameters(imp, parameters);
+            }
+            if !self.contains_id(entry.id()) {
+                self.entries.push(entry);
+            }
+        }
+        self.rebuild_hook_index();
+    }
+}
+
+/// Process-wide immutable standard middlewares. Sharing their `Arc` compiled
+/// handles lets registry reloads preserve lazy Wasmtime compilations.
+fn standard_middlewares() -> &'static [MiddlewareImpl] {
+    static STANDARD: OnceLock<Vec<MiddlewareImpl>> = OnceLock::new();
+    STANDARD.get_or_init(|| {
+        let mut built = vec![MiddlewareImpl::from(super::goal::Goals)];
         for embedded in crate::std_modules::MIDDLEWARE {
-            match embedded.manifest().and_then(|manifest| {
-                let mut imp = super::wasm::Impl::embedded(manifest, embedded.wasm())?;
-                super::runtime::apply_configured_parameters(&mut imp, parameters);
-                Ok(imp)
-            }) {
-                Ok(imp) => {
-                    let _ = self.register(imp.into());
-                }
+            match embedded
+                .manifest()
+                .and_then(|manifest| super::wasm::Impl::embedded(manifest, embedded.wasm()))
+            {
+                Ok(imp) => built.push(imp.into()),
                 Err(error) => {
                     log::warn!("embedded middleware {}: {error}", embedded.locator());
                 }
             }
         }
-    }
+        built
+    })
 }
 
 impl Default for MiddlewareRegistry {
@@ -174,12 +218,27 @@ impl Default for MiddlewareRegistry {
     }
 }
 
+static REGISTRY: OnceLock<RwLock<MiddlewareRegistry>> = OnceLock::new();
+
 /// Compilation is process-wide because a component is independent of project
 /// activation. Per-project switches and per-session state stay in
 /// [`super::runtime::MiddlewareHost`].
 pub(super) fn shared() -> &'static RwLock<MiddlewareRegistry> {
-    static REGISTRY: OnceLock<RwLock<MiddlewareRegistry>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(MiddlewareRegistry::default()))
+}
+
+/// Reload the shared registry without compiling twice on first initialization.
+pub(super) fn reload_shared() -> Vec<ModuleLoadReport> {
+    if let Some(lock) = REGISTRY.get() {
+        let mut registry = lock.write().expect("middleware registry poisoned");
+        registry.reload_user_middlewares();
+        return registry.user_reports().to_vec();
+    }
+    shared()
+        .read()
+        .expect("middleware registry poisoned")
+        .user_reports()
+        .to_vec()
 }
 
 #[cfg(test)]
@@ -362,5 +421,34 @@ mod tests {
             .error
             .as_ref()
             .is_some_and(|error| error.to_string().contains("module.duplicate_id")));
+    }
+
+    #[test]
+    fn cached_hook_handlers_reflect_parameter_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let middleware_dir = root.path().join("wasm_middleware");
+        install_counter(&middleware_dir.join("counter"), "@test/counter");
+
+        let mut registry = MiddlewareRegistry::new();
+        registry.load_user_middlewares_from(&middleware_dir, &ComponentParametersConfig::default());
+        let before = registry.get_handlers(crate::middleware::POINT_MODEL_BEFORE_CALL);
+        assert_eq!(before.len(), 1);
+
+        let mut configured = ComponentParametersConfig::default();
+        configured.set(
+            "@test/counter".into(),
+            std::collections::BTreeMap::from([(
+                "prefix_prompt".into(),
+                toml::Value::String("updated".into()),
+            )]),
+        );
+        registry.apply_parameters(&configured);
+
+        let after = registry.get_handlers(crate::middleware::POINT_MODEL_BEFORE_CALL);
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].middleware_parameters().unwrap()["prefix_prompt"],
+            "updated"
+        );
     }
 }

@@ -113,7 +113,7 @@ async fn execute(mut args: ToolArgs, editing: bool) -> Result<ToolOutput> {
         .context("expected string argument: code")?;
     ensure!(source.len() <= LIMIT, "code source exceeds 16 KiB");
     let script = format!(
-        "{}\nbridge.start(async (tools,text) => {{\n'use strict';\n{source}\n}}, {editing});void 0;",
+        "{}\nbridge.start(async (tools,text) => {{\n'use strict';\n{source}\n}}, {editing});bridge;",
         include_str!("bridge.js")
     );
     let token = args.cancel.child_token();
@@ -137,11 +137,13 @@ async fn execute(mut args: ToolArgs, editing: bool) -> Result<ToolOutput> {
         let _permit = permit;
         let runtime = tokio::runtime::Handle::current();
         vm::run(module, args.cancel.clone(), TIMEOUT, |vm| {
-            vm.eval(&script)?;
+            let bridge = vm.eval_handle(&script)?;
+            let poll_fn = vm.prop(bridge, "poll")?;
+            let settle_fn = vm.prop(bridge, "settleJson")?;
             let mut count = 0;
             loop {
                 vm.drain_jobs()?;
-                let message = vm.eval("bridge.poll()")?;
+                let message = vm.call_noargs_string(poll_fn, bridge)?;
                 match serde_json::from_str::<Step>(&message).context("invalid code response")? {
                     Step::Done { output, truncated } => {
                         ensure!(!editing, "expected one file proposal");
@@ -175,7 +177,7 @@ async fn execute(mut args: ToolArgs, editing: bool) -> Result<ToolOutput> {
                         for reply in replies {
                             // Keep the temporary guest allocation bounded by one file.
                             let json = serde_json::to_string(&reply)?;
-                            vm.eval(&format!("bridge.settle({json});void 0;"))?;
+                            vm.call_with_str(settle_fn, bridge, &json)?;
                         }
                     }
                 }
