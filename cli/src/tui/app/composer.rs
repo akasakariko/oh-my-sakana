@@ -31,6 +31,15 @@ enum Paste {
     Image(Vec<u8>),
 }
 
+/// A stashed prompt draft preserving text, cursor, collapsed text pastes,
+/// and image attachments.
+pub(super) struct Draft {
+    text: String,
+    cursor: usize,
+    pastes: Vec<(String, Paste)>,
+    labels: Labels,
+}
+
 /// One editing operation on the composer. The keys that produce each one are
 /// listed in `Edit::from_key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +187,43 @@ impl Composer {
         self.labels.clear();
         self.away = None;
         self.moved();
+    }
+
+    /// Take the current non-empty draft (text, cursor, and paste/image
+    /// attachments) and clear the composer. Returns `None` when empty.
+    pub(super) fn take_draft(&mut self) -> Option<Draft> {
+        if self.is_empty() {
+            return None;
+        }
+        let draft = Draft {
+            text: std::mem::take(&mut self.text),
+            cursor: std::mem::take(&mut self.cursor),
+            pastes: std::mem::take(&mut self.pastes),
+            labels: std::mem::take(&mut self.labels),
+        };
+        self.undo.clear();
+        self.away = None;
+        self.moved();
+        Some(draft)
+    }
+
+    /// Restore a previously stashed draft (text, cursor, and attachments).
+    pub(super) fn restore_draft(&mut self, draft: Draft) {
+        self.text = draft.text;
+        self.cursor = draft.cursor.min(self.text.len());
+        self.pastes = draft.pastes;
+        self.labels = draft.labels;
+        self.undo.clear();
+        self.away = None;
+        self.moved();
+    }
+
+    /// Swap the current draft with `draft`, returning the previous buffer if
+    /// it was non-empty.
+    pub(super) fn swap_draft(&mut self, draft: Draft) -> Option<Draft> {
+        let current = self.take_draft();
+        self.restore_draft(draft);
+        current
     }
 
     /// Replace the whole buffer, cursor at the end.
@@ -967,5 +1013,39 @@ mod tests {
         assert_eq!(shown(&c), "héllo |ünïcode");
         c.kill_to_line_end();
         assert_eq!(shown(&c), "héllo |");
+    }
+
+    #[test]
+    fn draft_stash_preserves_cursor_collapsed_pastes_and_images() {
+        let mut c = Composer::new();
+        assert!(c.take_draft().is_none());
+
+        c.insert("before ");
+        let big = format!("{}\n", ["line"; 12].join("\n"));
+        c.paste(&big);
+        c.insert(" mid ");
+        c.paste_image(vec![1, 2, 3, 4]);
+        c.insert(" after");
+        // Park cursor inside "after" rather than at the end.
+        c.move_left();
+        c.move_left();
+        let expected_shown = shown(&c);
+        let expected_expanded = c.expanded();
+
+        let stashed = c.take_draft().expect("non-empty draft stashes");
+        assert!(c.is_empty());
+        assert_eq!(c.cursor, 0);
+        assert_eq!(c.images().count(), 0);
+
+        c.insert("replacement");
+        c.move_word_left();
+        let swapped = c.swap_draft(stashed).expect("non-empty buffer swaps out");
+        assert_eq!(shown(&c), expected_shown);
+        assert_eq!(c.expanded(), expected_expanded);
+        assert_eq!(c.images().collect::<Vec<_>>(), vec![&[1, 2, 3, 4]]);
+
+        c.take_draft();
+        c.restore_draft(swapped);
+        assert_eq!(shown(&c), "|replacement");
     }
 }
