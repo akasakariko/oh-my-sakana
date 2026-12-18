@@ -39,9 +39,9 @@ Oh My Sakana（OMS）は macOS、Linux、Windows（x86_64）で動作するタ�
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-プロバイダーを設定していない場合は、`oms` を起動し、`/login` で ChatGPT にログインできます。入力中の下書きを残すには `Ctrl+L` を押します。保存済みの認証情報を更新するには `/login renew` を使います。次回の起動時やスクリプトでの利用については[認証手順](../cli/README.md#auth--environment)を参照してください。
+`oms` を起動して `/login` を入力します。**Subscription → ChatGPT** を選ぶとブラウザーで認証できます。**API key** を選ぶと、プロバイダーを選んで画面に表示されない入力欄にキーを入力できます。ログインだけでは会話の接続先は切り替わりません。切り替えるには `/model` を使います。下書きを残したままログインメニューを開くには `Ctrl+L` を押します。ChatGPT の再認証には `/login renew` を使います。キーの保存先やスクリプトでの利用については[認証手順](../cli/README.md#auth--environment)を参照してください。
 
-API キーを使う場合は、プロバイダーの環境変数から読み取ります。既定の Sakana API を利用する場合は、シェルまたは起動スクリプトで `SAKANA_API_KEY` を設定してください。ローカルの Responses API サーバーを使う場合は、接続先とモデル ID を指定し、サーバーが認証を要求する場合にのみキーを設定します。
+環境変数で API キーを設定すると、保存済みのキーより優先されます。既定の Sakana API を利用する場合は、シェルまたは起動スクリプトで `SAKANA_API_KEY` を設定してください。ローカルの Responses API サーバーを使う場合は、接続先とモデル ID を指定し、サーバーが認証を要求する場合にのみキーを設定します。
 
 ```sh
 export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
@@ -51,7 +51,7 @@ oms doctor            # モデルにリクエストを送信せずに設定を�
 
 独自の接続先を指定してキーを設定しない場合、`Authorization` ヘッダーは送信されません。ヘッドレス実行やセッションの再開にも同じ設定が適用されます。
 
-[DeepSeek、OpenCode Go、Command Code GOAT](PROVIDER_PRESETS.md) を使う場合は、各サービスの API キーを環境変数に設定します。`~/.sakana/providers.json` で[複数のプロバイダー](../cli/README.md#multiple-providers)を有効にすると、`/model` で一覧を開くか、`/model provider/model` で直接切り替えられます。
+[DeepSeek、OpenCode Go、Command Code GOAT](PROVIDER_PRESETS.md) をログインメニューを使わずに設定する場合は、各サービスの API キーを環境変数に設定します。`~/.sakana/providers.json` で[複数のプロバイダー](../cli/README.md#multiple-providers)を有効にすると、`/model` で一覧を開くか、`/model provider/model` で直接切り替えられます。
 
 ### セッションの開始と再開
 
@@ -75,7 +75,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 | コマンド | 説明 |
 | --- | --- |
 | `/help` | 利用可能なスラッシュコマンドとキーショートカットの一覧を表示 |
-| `/login` | ChatGPT にログイン。再認証には `/login renew` を使用 |
+| `/login` | サブスクリプションまたは API キーを選択。ChatGPT の再認証には `/login renew` を使用 |
 | `/status` | セッションID/名前、モデル、推論エフォート、ワークスペース、権限モード、ネットワーク、Web検索状態を表示 |
 | `/usage` | プランの利用率および制限リセット日時の確認 |
 | `/model [name]` | モデルと推論エフォートの選択ピッカーを開く（または直接指定） |
@@ -150,7 +150,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | 送信せずに改行を挿入 |
 | `Up` / `Down` | 複数行の下書き内を行移動（先頭・末尾で行移動するとプロンプト入力履歴を呼び出し） |
 | `Shift+Tab` | 権限モードを `workspace-write` と `read-only` で切り替え（`full-access` からは `workspace-write` に戻る） |
-| `Ctrl+L` | ログインできる状態で下書きを残したまま ChatGPT の認証を開始 |
+| `Ctrl+L` | 利用可能なときに、下書きを残したままログインメニューを開く |
 | `Ctrl+G` | 現在の下書きを `$VISUAL` または `$EDITOR` で編集 |
 | `Ctrl+O` | ツール呼び出しビューを開く：このセッションのツール呼び出しを一覧表示し、選択中の呼び出しのコマンドと出力を全文表示（`Esc` でチャットに戻る。実行中のターンは止まらない） |
 | `Ctrl+Z` | 直前の入力を取り消す（Undo） |

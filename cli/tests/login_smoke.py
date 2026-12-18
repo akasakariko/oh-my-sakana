@@ -20,6 +20,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from login_picker import visible
 from provider_presets import QuietHandler, ephemeral_tls
 from provider_switch import Endpoint
 
@@ -110,6 +111,8 @@ def exercise(binary, root, fixture, gateway=None):
            "SAKANA_HOME": str(root / "cfg"), "SAKANA_THEME": "dark", "TERM": "xterm-256color",
            "OMS_TEST_BROWSER": str(capture), "SSL_CERT_FILE": str(root.parent / "ca.pem"),
            "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}"}
+    if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+        env["XDG_CACHE_HOME"] = cache
     if gateway:
         config = root / "cfg"
         config.mkdir()
@@ -168,6 +171,12 @@ def exercise(binary, root, fixture, gateway=None):
             os.write(master, b"\x1b[200~" + DRAFT.encode() + b"\x1b[201~")
             wait(lambda: DRAFT.encode() in screen, "draft before login")
             os.write(master, b"\x0c")
+        def subscription():
+            wait(lambda: visible(screen, "Sign in to OMS"), "method picker")
+            os.write(master, b"\r")
+            wait(lambda: visible(screen, "Subscription provider"), "subscription provider picker")
+            os.write(master, b"\r")
+        subscription()
         wait(lambda: capture.is_file() and capture.stat().st_size > 0, "browser attempt")
         first_url = capture.read_text()
         os.write(master, b"\x1b")
@@ -177,6 +186,8 @@ def exercise(binary, root, fixture, gateway=None):
             os.write(master, b"\x1b[200~" + DRAFT.encode() + b"\x1b[201~")
             wait(lambda: DRAFT.encode() in screen, "unsent API-session draft")
         os.write(master, b"\x0c")
+        screen.clear()
+        subscription()
         wait(lambda: capture.read_text().endswith("\n") and capture.read_text() != first_url,
              "second browser attempt")
         params = urllib.parse.parse_qs(urllib.parse.urlsplit(capture.read_text()).query)

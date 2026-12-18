@@ -88,7 +88,7 @@ pub(crate) fn spawn_quota_query(
 ) -> oneshot::Receiver<Quota> {
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        let key = provider.api_key_from_env().unwrap_or_default();
+        let key = provider.api_key().unwrap_or_default();
         let _ = tx.send(provider.quota(&key).await);
     });
     rx

@@ -90,7 +90,7 @@ pub async fn refresh(api_key: &str) -> Result<Vec<String>, LlmError> {
 
 /// Discover using only this provider's credentials.
 pub async fn refresh_provider(provider: &providers::Provider) -> Result<Vec<String>, LlmError> {
-    store_fetch(provider, &provider.api_key_from_env().unwrap_or_default()).await
+    store_fetch(provider, &provider.api_key().unwrap_or_default()).await
 }
 
 pub(crate) async fn store_fetch(

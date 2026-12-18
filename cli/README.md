@@ -64,7 +64,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | --- | --- |
 | `/help` | List the commands and keyboard shortcuts |
 | `/status` | Show the session, model, reasoning effort, workspace, permissions, network, and web search state |
-| `/login` | Sign in with ChatGPT for this session or renew your ChatGPT login |
+| `/login` | Choose a subscription or API key; `/login renew` renews ChatGPT |
 | `/usage` | Show plan usage percentages and when limits reset |
 | `/model [name]` | Choose a model and reasoning effort, or switch directly with `/model provider/model` |
 | `/effort [level]` | Choose a reasoning effort supported by the current model |
@@ -89,7 +89,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
-| `Ctrl+L` | Start ChatGPT sign-in when available, preserving the draft |
+| `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
 | `Ctrl+Z` | Undo the last composer edit |
@@ -149,9 +149,9 @@ oms exec "generate release notes" --json -o RELEASE_NOTES.md
 
 ### ChatGPT subscription
 
-With no provider configured, open `oms` and type `/login` to use ChatGPT in
-this session. OMS uses a saved ChatGPT login if available or opens your
-browser for approval. If you already have a draft, press Ctrl+L to sign in
+Type `/login` and choose **Subscription → ChatGPT**, or use `/login chatgpt`
+directly. OMS uses a saved ChatGPT login if available or opens your browser
+for approval. If you already have a draft, press Ctrl+L to sign in
 without clearing or submitting it. Press Esc to cancel. Use `/login renew`
 to request browser approval again instead of reusing a saved sign-in.
 A fresh session on an API endpoint can also sign in with `/login` or Ctrl+L.
@@ -198,6 +198,24 @@ session expires. Set per-app limits or disconnect the app in
 - `oms doctor` checks local settings without contacting the provider.
   It exits non-zero if neither a custom endpoint nor a key is configured,
   or if the selected engine fails to load.
+
+### Interactive API keys
+
+Choose **API key** in `/login`, select a provider, check its endpoint and enter
+the key in the hidden field. OMS never asks for keys in a slash argument.
+Existing environment keys take priority and aren't copied into storage.
+Keychain builds use the OS credential store. Default Unix builds use the
+private (0600) `~/.sakana/credentials.json`; other builds and non-default
+config locations without a keychain use process memory only. To use an API key
+across restarts there, supply the provider's environment variable. OMS remembers
+only explicitly selected built-ins using empty files under
+`$SAKANA_HOME/enabled-providers/`. It never copies an environment key. Removing
+a marker disables automatic discovery of that built-in on the next start
+(unless you explicitly configure it).
+
+Login does not send a prompt or change an existing conversation's API provider.
+Use `/model` when you want to switch. Do not change credentials for an active
+conversation with history: open a fresh session to rotate the key instead.
 
 ### Multiple providers
 

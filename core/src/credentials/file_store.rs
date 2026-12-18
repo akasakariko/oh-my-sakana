@@ -48,18 +48,37 @@ fn get_at(path: &Path, qualified: &str) -> Option<String> {
 }
 
 fn set_at(path: &Path, qualified: &str, value: &str) -> Result<()> {
+    let _guard = lock_vault(path)?;
     let mut map = read(path);
     map.insert(qualified.to_owned(), value.to_owned());
     write(path, &map)
 }
 
 fn delete_at(path: &Path, qualified: &str) -> Result<bool> {
+    let _guard = lock_vault(path)?;
     let mut map = read(path);
     if map.remove(qualified).is_none() {
         return Ok(false);
     }
     write(path, &map)?;
     Ok(true)
+}
+
+// Registration and API keys share a single map. Serialize the entire
+// read/modify/replace, including across different OMS processes.
+fn lock_vault(path: &Path) -> Result<std::fs::File> {
+    let dir = path
+        .parent()
+        .context("credentials file has no parent dir")?;
+    std::fs::create_dir_all(dir).context("create credentials directory")?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path.with_extension("lock"))
+        .context("open credentials lock")?;
+    file.lock().context("lock credentials")?;
+    Ok(file)
 }
 
 fn read(path: &Path) -> BTreeMap<String, String> {
@@ -78,9 +97,17 @@ fn write(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
         .context("credentials file has no parent dir")?;
     std::fs::create_dir_all(dir).context("create sakanacode home dir")?;
     let body = serde_json::json!({ "version": FILE_VERSION, "credentials": map }).to_string();
-    let tmp = dir.join(format!(".credentials.json.{}.tmp", std::process::id()));
+    let tmp = path.with_extension("pending");
+    // A previous process may have died before rename. Under the vault lock
+    // unlink its staging entry, never reopen it with its old mode.
+    if let Err(err) = std::fs::remove_file(&tmp) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err).context("remove stale credentials staging file");
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // Never follow or reuse a pre-existing temp file with wider permissions.
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -141,6 +168,18 @@ mod tests {
 
         set_at(&path, "system/api_key", "k").unwrap();
         assert_eq!(get_at(&path, "system/api_key").as_deref(), Some("k"));
+    }
+
+    #[test]
+    fn unrelated_concurrent_updates_survive() {
+        let path = temp_vault();
+        std::thread::scope(|scope| {
+            for key in ["first", "second", "third", "fourth"] {
+                let path = &path;
+                scope.spawn(move || set_at(path, key, "fixture").unwrap());
+            }
+        });
+        assert_eq!(read(&path).len(), 4);
     }
 
     #[cfg(unix)]

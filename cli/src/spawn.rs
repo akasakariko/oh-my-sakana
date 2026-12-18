@@ -27,7 +27,7 @@ use crate::cli::PermissionMode;
 /// themselves. Never forward a stored account credential to a gateway.
 pub fn model_api_key(provider: &providers::Provider) -> Result<String> {
     let base_url = provider.resolved_base_url();
-    let key = provider.api_key_from_env().unwrap_or_default();
+    let key = provider.api_key().unwrap_or_default();
     if let Some(name) = provider.required_api_key_env() {
         anyhow::ensure!(!key.is_empty(), "set {name} to use {}", provider.id);
     }

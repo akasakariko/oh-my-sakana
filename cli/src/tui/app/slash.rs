@@ -110,7 +110,7 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         name: "login",
         aliases: &[],
-        desc: "Sign in with ChatGPT for this session",
+        desc: "Sign in with a subscription or API key",
         needs_idle: true,
         run: login,
     },
@@ -274,6 +274,8 @@ fn help(app: &mut App, _args: &str) {
 fn login(app: &mut App, args: &str) {
     if !matches!(args, "" | "chatgpt" | "renew") {
         app.note("Usage: /login [chatgpt|renew]".into());
+    } else if args.is_empty() {
+        app.request = Some(Request::LoginPicker);
     } else if !app.can_start_login() {
         app.note(super::LOGIN_NEEDS_FRESH.into());
     } else {

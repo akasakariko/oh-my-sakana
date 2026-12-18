@@ -41,11 +41,18 @@ To install or update from source:
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-With no provider configured, open `oms` and type `/login` to sign in with ChatGPT.
+Open `oms` and type `/login`. Choose **Subscription → ChatGPT** for browser
+sign-in, or **API key → provider** to enter a masked key. OpenAI API, DeepSeek,
+OpenCode Go, Command Code GOAT and your configured endpoints appear in the menu.
+Check the endpoint shown before entering a key. API login fetches only model
+metadata. Use `/model` to explicitly select the destination for your next turn.
 If you have a draft, press Ctrl+L to sign in without clearing or submitting it.
 Use `/login renew` to open the browser even when a saved sign-in is available.
 For future runs and headless use, see the [sign-in instructions](../cli/README.md#auth--environment).
-For API key providers, the CLI reads the key from the environment. Set
+An environment key takes precedence. Otherwise the picker tells you where the
+key will be kept: the OS store on keychain-enabled builds, an owner-only (0600)
+vault in the default Unix config directory, or memory for this process. Keys
+are not stored in `providers.json`, prompt history, or model preferences. Set
 `SAKANA_API_KEY` for the default Sakana API. For a local Responses API server, use its base URL and
 model ID. Supply a key only if that server requires one.
 
@@ -58,9 +65,9 @@ oms doctor            # Check local settings without sending a model request
 With a custom endpoint and no key, requests omit the `Authorization` header.
 These settings also apply to headless runs and resumed sessions.
 
-For [DeepSeek, OpenCode Go, or Command Code GOAT](PROVIDER_PRESETS.md),
-set the matching API key in your environment. With several providers enabled
-in `~/.sakana/providers.json`, use `/model` to browse models or
+To configure [DeepSeek, OpenCode Go, or Command Code GOAT](PROVIDER_PRESETS.md)
+without the interactive picker, set the matching API key in your environment.
+With several providers enabled in `~/.sakana/providers.json`, use `/model` to browse models or
 `/model provider/model` to switch directly. See [multiple providers](../cli/README.md#multiple-providers)
 for configuration examples and how OMS handles resumed sessions.
 
@@ -90,7 +97,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
-| `/login` | Sign in with ChatGPT for this session |
+| `/login` | Choose subscription or API-key sign-in |
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
 | `/effort [level]` | Choose a reasoning effort supported by the current model |
@@ -209,7 +216,7 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move cursor across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
-| `Ctrl+L` | Start ChatGPT sign-in when available while preserving the draft |
+| `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Open the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
 | `Ctrl+Z` | Undo the last composer edit |

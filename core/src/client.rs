@@ -272,13 +272,13 @@ impl LlmClient {
             let base_url = provider.resolved_base_url();
             if let Some(name) = provider.required_api_key_env() {
                 anyhow::ensure!(
-                    provider.api_key_from_env().is_some(),
+                    provider.api_key().is_some(),
                     "set {name} to use {}",
                     provider.id
                 );
             }
             let api_key = provider
-                .api_key_from_env()
+                .api_key()
                 .or_else(|| {
                     (base_url.trim_end_matches('/') == crate::providers::bundled().base_url)
                         .then(crate::credentials::load_api_key)

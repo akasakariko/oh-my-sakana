@@ -8,20 +8,27 @@ use crate::client::LlmError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Preset {
+    OpenAi,
     DeepSeek,
     OpenCodeGo,
     CommandCodeGoat,
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 3] = [Self::DeepSeek, Self::OpenCodeGo, Self::CommandCodeGoat];
+    pub(super) const ALL: [Self; 4] = [
+        Self::OpenAi,
+        Self::DeepSeek,
+        Self::OpenCodeGo,
+        Self::CommandCodeGoat,
+    ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|preset| preset.id() == name)
     }
 
-    const fn id(self) -> &'static str {
+    pub(super) const fn id(self) -> &'static str {
         match self {
+            Self::OpenAi => "openai",
             Self::DeepSeek => "deepseek",
             Self::OpenCodeGo => "opencode-go",
             Self::CommandCodeGoat => "commandcode-goat",
@@ -32,6 +39,7 @@ impl Preset {
     /// cannot populate the pinned service's model cache or saved selection.
     pub(super) const fn cache_key(self) -> &'static str {
         match self {
+            Self::OpenAi => "builtin/openai",
             Self::DeepSeek => "builtin/deepseek",
             Self::OpenCodeGo => "builtin/opencode-go",
             Self::CommandCodeGoat => "builtin/commandcode-goat",
@@ -44,6 +52,7 @@ impl Preset {
 
     pub(super) const fn key_env(self) -> &'static str {
         match self {
+            Self::OpenAi => "OPENAI_API_KEY",
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             Self::OpenCodeGo => "OPENCODE_API_KEY",
             Self::CommandCodeGoat => "CMD_API_KEY",
@@ -52,6 +61,7 @@ impl Preset {
 
     const fn base_url(self) -> &'static str {
         match self {
+            Self::OpenAi => "https://api.openai.com/v1",
             Self::DeepSeek => "https://api.deepseek.com",
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
             Self::CommandCodeGoat => "https://api.commandcode.ai/provider/v1",
@@ -60,6 +70,7 @@ impl Preset {
 
     pub(super) const fn default_model(self) -> &'static str {
         match self {
+            Self::OpenAi => "gpt-5",
             Self::DeepSeek => "deepseek-flash",
             Self::OpenCodeGo => "kimi-k3",
             Self::CommandCodeGoat => "deepseek/deepseek-v4-flash",
@@ -74,7 +85,7 @@ impl Preset {
             // Omit effort rather than guessing one for a gateway's mixed catalog.
             reasoning_efforts: match self {
                 Self::DeepSeek => vec!["high".into(), "low".into(), "max".into(), "none".into()],
-                Self::OpenCodeGo | Self::CommandCodeGoat => Vec::new(),
+                Self::OpenAi | Self::OpenCodeGo | Self::CommandCodeGoat => Vec::new(),
             },
             model_override: Default::default(),
             env_keys: EnvKeys {
@@ -90,14 +101,14 @@ impl Preset {
     pub(super) const fn models_url_override(self) -> Option<&'static str> {
         match self {
             Self::OpenCodeGo => Some("https://opencode.ai/inference/go/v1/models"),
-            Self::DeepSeek | Self::CommandCodeGoat => None,
+            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat => None,
         }
     }
 
     /// Translate live provider catalog records into the common /models shape.
     pub(super) fn normalize_model(self, item: &mut Value) -> bool {
         let window = match self {
-            Self::DeepSeek => return true,
+            Self::OpenAi | Self::DeepSeek => return true,
             Self::OpenCodeGo => {
                 if item["type"] != "chat"
                     || item
@@ -133,7 +144,7 @@ impl Preset {
     pub(crate) const fn session_header(self) -> Option<&'static str> {
         match self {
             Self::OpenCodeGo => Some("x-opencode-session"),
-            Self::DeepSeek | Self::CommandCodeGoat => None,
+            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat => None,
         }
     }
 
@@ -167,6 +178,12 @@ mod tests {
     #[test]
     fn opt_in_pins_authenticated_endpoints() {
         for (preset, url, catalog_url, key) in [
+            (
+                Preset::OpenAi,
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/models",
+                "OPENAI_API_KEY",
+            ),
             (
                 Preset::DeepSeek,
                 "https://api.deepseek.com",

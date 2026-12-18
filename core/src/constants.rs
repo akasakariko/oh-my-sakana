@@ -455,6 +455,8 @@ pub(crate) mod policy {
         ".cargo/credentials",
         ".cargo/credentials.toml",
         ".sakana/credentials.json",
+        ".sakana/credentials.pending",
+        ".sakana/credentials.lock",
         ".sakana/trusted_repos.json",
         "Library/Keychains",
         // Credentials stored next to common toolchain state: future read

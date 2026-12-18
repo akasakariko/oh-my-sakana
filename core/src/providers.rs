@@ -1,6 +1,8 @@
 //! Immutable provider registry. A selection binds endpoint and credentials together.
 
+mod api_login;
 mod presets;
+pub use api_login::api_login_choices;
 pub(crate) use presets::Preset;
 
 use std::borrow::Cow;
@@ -193,7 +195,7 @@ impl Provider {
 
     /// Binding used by the CLI to look up the currently configured destination.
     pub fn session_key(&self) -> String {
-        let key = (!self.is_chatgpt()).then(|| self.api_key_from_env().unwrap_or_default());
+        let key = (!self.is_chatgpt()).then(|| self.api_key().unwrap_or_default());
         self.session_key_for(&self.resolved_base_url(), key.as_deref())
     }
 
@@ -486,12 +488,47 @@ static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
         );
         providers.push(Provider::chatgpt());
     }
+    // Restore only pinned integrations previously enabled through interactive login.
+    for preset in Preset::ALL {
+        if !api_login::enabled_at_login(preset) {
+            continue;
+        }
+        let p = preset.provider();
+        if !providers
+            .iter()
+            .any(|other| api_login::conflicts(other, &p))
+            && p.api_key().is_some()
+        {
+            providers.push(p);
+        }
+    }
     Ok(providers)
 });
 
-// Explicit TUI sign-in can add ChatGPT without changing the global default or
-// invalidating the provider references already held by other sessions.
-static SIGNED_IN_PROVIDERS: OnceLock<Vec<Provider>> = OnceLock::new();
+// One immutable snapshot per possible addition; existing static references
+// remain valid and concurrent activations can only grow this bounded chain.
+static SIGNED_IN_PROVIDERS: [OnceLock<Vec<Provider>>; Preset::ALL.len() + 1] =
+    [const { OnceLock::new() }; Preset::ALL.len() + 1];
+
+fn register_login(provider: &Provider) -> anyhow::Result<()> {
+    let mut previous = REGISTRY.as_deref().unwrap_or_default();
+    for slot in &SIGNED_IN_PROVIDERS {
+        if previous.contains(provider) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !previous.iter().any(|p| api_login::conflicts(p, provider)),
+            "provider ID or key variable conflicts with configuration"
+        );
+        previous = slot.get_or_init(|| {
+            let mut next = previous.to_vec();
+            next.push(provider.clone());
+            next
+        });
+    }
+    anyhow::ensure!(previous.contains(provider), "provider registry full");
+    Ok(())
+}
 
 /// Use the signed-in account's catalog; never activate a custom alias or change
 /// the registry on a login, refresh or catalog failure.
@@ -509,11 +546,7 @@ pub async fn activate_chatgpt() -> anyhow::Result<Vec<String>> {
     );
     let ids = crate::model_catalog::refresh_provider(provider).await?;
     if existing.is_none() {
-        SIGNED_IN_PROVIDERS.get_or_init(|| {
-            let mut providers = configured().to_vec();
-            providers.push(builtin);
-            providers
-        });
+        register_login(&builtin)?;
     }
     Ok(ids)
 }
@@ -521,7 +554,9 @@ pub async fn activate_chatgpt() -> anyhow::Result<Vec<String>> {
 /// Enabled providers in file order, then any added by interactive sign-in.
 pub fn configured() -> &'static [Provider] {
     SIGNED_IN_PROVIDERS
-        .get()
+        .iter()
+        .rev()
+        .find_map(OnceLock::get)
         .map_or_else(|| REGISTRY.as_deref().unwrap_or_default(), Vec::as_slice)
 }
 
