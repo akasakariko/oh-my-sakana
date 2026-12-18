@@ -15,15 +15,43 @@ fn line_suffix(text: &str) -> Option<usize> {
         .then_some(path.len())
 }
 
+// Scan forward: an @ preceded by space can still be part of a quoted path.
+fn trigger(text: &str, start: usize, prefix: &str) -> Option<usize> {
+    let mut chars = prefix.char_indices().peekable();
+    let mut at = None;
+    let mut quoted = false;
+    let mut escaped = false;
+    while let Some((i, c)) = chars.next() {
+        if quoted {
+            if c.is_control() {
+                at = None;
+                quoted = false;
+                escaped = false;
+            } else if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c.is_whitespace() {
+            at = None;
+        } else if c == '@' && (start + i == 0 || text[..start + i].ends_with(char::is_whitespace)) {
+            at = Some(i);
+            if chars.peek().is_some_and(|&(_, next)| next == '"') {
+                chars.next();
+                quoted = true;
+            }
+        }
+    }
+    at
+}
+
 pub(super) fn at(text: &str, cursor: usize) -> Option<Token> {
     // Limit scanning even for an enormous pasted or single-line draft.
     let start = text.ceil_char_boundary(cursor.saturating_sub(2048));
     let prefix = text.get(start..cursor)?;
-    let (at, _) = prefix.rmatch_indices('@').find(|(i, _)| {
-        let pos = start + i;
-        pos == 0 || text[..pos].ends_with(char::is_whitespace)
-    })?;
-    let at = start + at;
+    let at = start + trigger(text, start, prefix)?;
     let end = text.floor_char_boundary((at + 2048).min(text.len()));
     let tail = &text[at + 1..end];
     let cursor_in_tail = cursor - (at + 1);
@@ -48,15 +76,17 @@ pub(super) fn at(text: &str, cursor: usize) -> Option<Token> {
             }
             escaped = false;
         }
-        let n = close.unwrap_or_else(|| tail.find(char::is_control).unwrap_or(tail.len()));
-        let after = &tail[n..];
-        let s = &after[..after.find(char::is_whitespace).unwrap_or(after.len())];
-        let suffix = if s.starts_with(':') && line_suffix(s) == Some(0) {
-            s
+        if let Some(n) = close {
+            let after = &tail[n..];
+            let s = &after[..after.find(char::is_whitespace).unwrap_or(after.len())];
+            let suffix = if line_suffix(s) == Some(0) { s } else { "" };
+            (n + suffix.len(), path, suffix)
         } else {
-            ""
-        };
-        (n + suffix.len(), path, suffix)
+            // With no closing quote there is no explicit token end. The rest
+            // of the line may be ordinary prose; never replace past the caret.
+            let until_control = tail.find(char::is_control).unwrap_or(tail.len());
+            (cursor_in_tail.min(until_control), path, "")
+        }
     } else {
         let len = tail.find(char::is_whitespace).unwrap_or(tail.len());
         let word = &tail[..len];
@@ -98,6 +128,39 @@ pub(super) fn spell(path: &str, suffix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_quote_replaces_only_through_the_caret() {
+        let mut draft = r#"please check @"設計 before publishing"#.to_owned();
+        let caret = r#"please check @"設計"#.len();
+        let token = at(&draft, caret).unwrap();
+        assert_eq!(token.query, "設計");
+        draft.replace_range(token.span, &spell("src/設計 notes.md", &token.suffix));
+        assert_eq!(
+            draft,
+            r#"please check @"src/設計 notes.md" before publishing"#
+        );
+    }
+
+    #[test]
+    fn quoted_path_keeps_embedded_at_sign_and_range() {
+        let mut draft = format!("see {} later", spell("design @home.md", ":2-3"));
+        let caret = r#"see @"design @home"#.len();
+        let token = at(&draft, caret).unwrap();
+        assert_eq!(token.query, "design @home");
+        assert_eq!(token.suffix, ":2-3");
+        draft.replace_range(token.span, &spell("src/design @home.md", &token.suffix));
+        assert_eq!(draft, r#"see @"src/design @home.md":2-3 later"#);
+        let next = r#"@"design @home.md" and @auth"#;
+        let t = at(next, next.len()).unwrap();
+        assert_eq!(t.query, "auth");
+
+        let escaped = spell(r#"design "quoted" @home.md"#, ":2-3");
+        let token = at(&escaped, escaped.len()).unwrap();
+        assert_eq!(token.query, r#"design "quoted" @home.md"#);
+        assert_eq!(token.suffix, ":2-3");
+        assert_eq!(token.span, 0..escaped.len());
+    }
 
     #[test]
     fn inserts_one_exact_path_preserving_line_range_and_surrounding_words() {

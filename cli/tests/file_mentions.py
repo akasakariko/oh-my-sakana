@@ -14,6 +14,7 @@ def exercise(binary, root, baseline):
     src.mkdir(parents=True)
     (src / "auth.rs").touch()
     (src / "日本 auth.md").touch()
+    (src / "design @home.md").touch()
     (src / "auth-ignored.txt").touch()
     (workspace / ".gitignore").write_text("*-ignored.txt\n")
     outside = root / "unrelated"
@@ -49,6 +50,16 @@ def exercise(binary, root, baseline):
         time.sleep(.15)
         send(b"!")
         see("check @auth:120-160!")
+        send(b"\x03")  # clear the draft, not history
+        before = 'please check @"design @ho'
+        after = " before publishing"
+        paste(before + after)
+        see(before + after)
+        send(b"\x1b[D" * len(after))  # put caret in the middle of the draft
+        see("src/design @home.md")
+        send(b"\t")
+        see('please check @"src/design @home.md" before publishing')
+
 
 
 if __name__ == "__main__":

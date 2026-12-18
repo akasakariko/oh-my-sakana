@@ -309,4 +309,26 @@ mod tests {
         assert_eq!(app.composer.text, "first @a:2-5 tail");
         assert_eq!(app.composer.cursor, "first @a".len());
     }
+    #[tokio::test]
+    async fn completing_an_unfinished_quote_keeps_text_after_caret() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("design notes.md"), "").unwrap();
+        let mut app = mk_in(root.path().into());
+        app.on_term_event(Event::Paste(
+            r#"please check @"des before publishing"#.into(),
+        ));
+        app.composer.cursor = r#"please check @"des"#.len();
+        app.sync_mentions();
+        ready(&mut app);
+        assert_eq!(app.mentions.paths, ["design notes.md"]);
+        app.on_term_event(k(KeyCode::Tab));
+        assert_eq!(
+            app.composer.text,
+            r#"please check @"design notes.md" before publishing"#
+        );
+        assert_eq!(
+            app.composer.cursor,
+            r#"please check @"design notes.md""#.len()
+        );
+    }
 }
