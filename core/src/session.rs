@@ -9,6 +9,7 @@ mod error;
 mod headless;
 mod progress;
 pub mod store;
+pub mod task_checklist;
 mod trusted_repos;
 
 pub use error::{OpenSessionError, SessionError};
@@ -27,10 +28,13 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentState, MailType};
-use crate::client::message::{Message, Reply};
+use crate::client::message::{Message, Reply, ToolExchange};
 use crate::client::protocol::{ToolCall, ToolSpec, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
-use crate::constants::agent::{DEFAULT_AUTO_CONTINUATION_LIMIT, TASK_STOP_GRACE};
+use crate::constants::agent::{
+    DEFAULT_AUTO_CONTINUATION_LIMIT, DEFAULT_SYSTEM_PROMPT, LEGACY_DEFAULT_SYSTEM_PROMPT,
+    TASK_STOP_GRACE,
+};
 use crate::constants::envkey::AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIMIT_ENV;
 use crate::constants::envkey::AUTO_CONTINUATION_LIMIT as AUTO_CONTINUATION_LIMIT_ENV;
 use crate::constants::session_store::LIVE_TOOL_IMAGE_BUDGET;
@@ -42,8 +46,10 @@ use crate::middleware::{
     MiddlewareHost, MiddlewareTurnContext, SessionContinuation, SessionTitleProposal,
     TokenUsageSummary, ToolResultEdit,
 };
-use crate::protocol::{EventMsg, Op, QueueMessageState, Submission, UserInputPayload};
-use crate::tools::media::ToolOutputAttachment;
+use crate::protocol::{
+    EventMsg, Op, QueueMessageState, Submission, ToolInterruption, UserInputPayload,
+};
+use crate::tools::media::{ToolOutputAttachment, ToolOutputImage};
 use crate::transcript;
 use crate::transcript::{CompactionReason, Record, Transcript};
 
@@ -1516,7 +1522,7 @@ impl Session {
         mut recovery: Option<&mut TurnRecovery>,
     ) -> Result<(Message, Option<PriorStep>), SessionError> {
         let agent_state = self.agent_state();
-        let history = self.messages();
+        let history = self.with_current_default_prompt(self.messages());
         let history_len = history.len();
         let mut prior = None;
         let mut tool_specs = agent_state.tool_specs();
@@ -1597,6 +1603,34 @@ impl Session {
         Ok((reply_msg, prior))
     }
 
+    /// Add model facts to the built-in root prompt on the request copy only.
+    /// Middleware can still replace it and the transcript keeps its original seed.
+    pub(crate) fn with_current_default_prompt(&self, mut messages: Vec<Message>) -> Vec<Message> {
+        if self.is_subagent
+            || self.agent_state.planning
+            || !self.agent_state.uses_default_system_prompt()
+        {
+            return messages;
+        }
+        let Some(message) = messages.first_mut().filter(|message| {
+            message.role == "system"
+                && matches!(
+                    message.content.as_deref(),
+                    Some(DEFAULT_SYSTEM_PROMPT | LEGACY_DEFAULT_SYSTEM_PROMPT)
+                )
+        }) else {
+            return messages;
+        };
+        let model = self
+            .agent_state
+            .client()
+            .model_id()
+            .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+            .unwrap_or("unknown");
+        message.content = Some(format!("{DEFAULT_SYSTEM_PROMPT}\nActive model: {model}."));
+        messages
+    }
+
     fn prepare_messages(&self, messages: &mut Vec<Message>) {
         let agent_state = &self.agent_state;
         // A request-scoped instruction, never written into the transcript:
@@ -1605,7 +1639,10 @@ impl Session {
             // The stock prompt explicitly instructs the model to edit.
             messages.retain(|m| {
                 m.role != "system"
-                    || m.content.as_deref() != Some(crate::constants::agent::DEFAULT_SYSTEM_PROMPT)
+                    || !matches!(
+                        m.content.as_deref(),
+                        Some(DEFAULT_SYSTEM_PROMPT | LEGACY_DEFAULT_SYSTEM_PROMPT)
+                    )
             });
             messages.insert(0, Message::system(include_str!("plan.md")));
         }
@@ -1644,7 +1681,7 @@ impl Session {
             .middleware_host()
             .preview_model_request(
                 self.middleware_turn_context(id),
-                history.to_vec(),
+                self.with_current_default_prompt(history.to_vec()),
                 &mut tools,
             )
             .await?;
@@ -1834,6 +1871,7 @@ impl Session {
         // transcript, or model history; one oversized result must never
         // overflow the next model request.
         let max_bytes = self.tool_output_max_bytes();
+        let mut interruption = None;
         let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
             cap_tool_output(&mut output, max_bytes);
             (output, exit_code, Vec::new())
@@ -1850,7 +1888,20 @@ impl Session {
                 .await
             {
                 Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
-                Err(e) => failed_tool_dispatch(e),
+                Err(e) => {
+                    // A concurrent interrupt does not change what caused an
+                    // independent error. Record the reason before middleware
+                    // can rewrite the tool's textual result.
+                    let cancelled = e.is::<ToolCancelled>();
+                    interruption = cancelled.then_some(ToolInterruption::Cancelled);
+                    (
+                        format!("error: {e:#}"),
+                        (!cancelled).then_some(FAILURE_EXIT_CODE),
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                    )
+                }
             };
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
@@ -1891,28 +1942,45 @@ impl Session {
             (output, exit_code, media)
         };
 
+        self.emit_and_record_tool_result(id, call.id, &output, exit_code, interruption, media);
+        Ok((output, exit_code))
+    }
+
+    /// Send the settled call to the frontend and record the same outcome for
+    /// replay. Only the live event and memory hold the validated image bytes.
+    fn emit_and_record_tool_result(
+        &self,
+        id: &str,
+        call_id: String,
+        output: &str,
+        exit_code: Option<i32>,
+        interruption: Option<ToolInterruption>,
+        media: Vec<ToolOutputImage>,
+    ) {
         // Typed attachments carry origin (this call id), audit metadata, and
         // the live bytes together.
         let attachments: Vec<_> = media
             .into_iter()
-            .map(|image| ToolOutputAttachment::from_validated(&call.id, image))
+            .map(|image| ToolOutputAttachment::from_validated(&call_id, image))
             .collect();
         let image_urls: Vec<String> = attachments
             .iter()
             .map(|attachment| attachment.data_url.clone())
             .collect();
 
-        self.emit(
+        self.agent_state.emit_with_interruption(
             id,
             EventMsg::ToolCallEnd {
-                call_id: call.id.clone(),
-                output: output.clone(),
+                call_id: call_id.clone(),
+                output: output.to_owned(),
                 exit_code,
                 images: image_urls,
             },
+            interruption,
         );
-        let mut result = Message::tool_result(call.id, output.clone());
+        let mut result = Message::tool_result(call_id, output);
         result.exit_code = exit_code;
+        result.tool_interruption = interruption;
         self.record(result);
         // The wire tool result is text-only (see `Message::to_response_items`),
         // so any images the tool produced ride in as a follow-up user message
@@ -1931,28 +1999,7 @@ impl Session {
             // Bound live memory across a long session by total attachment bytes.
             self.retain_tool_images_within_budget(LIVE_TOOL_IMAGE_BUDGET);
         }
-        Ok((output, exit_code))
     }
-}
-
-fn failed_tool_dispatch(
-    error: anyhow::Error,
-) -> (
-    String,
-    Option<i32>,
-    Vec<crate::tools::ToolCapability>,
-    Vec<String>,
-    bool,
-) {
-    // A concurrent interrupt does not change what caused an independent error.
-    let exit_code = (!error.is::<ToolCancelled>()).then_some(FAILURE_EXIT_CODE);
-    (
-        format!("error: {error:#}"),
-        exit_code,
-        Vec::new(),
-        Vec::new(),
-        false,
-    )
 }
 
 /// Kept across model steps but never persisted or shared between turns.
@@ -2463,18 +2510,12 @@ fn repair_missing_tool_results<T: Clone>(history: Vec<(T, Message)>) -> Vec<(T, 
     let mut answered = HashSet::new();
     for (_, message) in &history {
         let mut message_calls = Vec::new();
-        // Use the same representation as the request builder: raw response
-        // items override tool_calls when both are present in an old transcript.
-        for item in message.to_response_items() {
-            let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            match item["type"].as_str() {
-                Some("function_call") => message_calls.push(id.to_owned()),
-                Some("function_call_output") => {
+        for item in message.tool_exchanges() {
+            match item {
+                ToolExchange::Call(id) => message_calls.push(id.to_owned()),
+                ToolExchange::Output(id) => {
                     answered.insert(id.to_owned());
                 }
-                _ => {}
             }
         }
         calls.push(message_calls);
@@ -2487,13 +2528,12 @@ fn repair_missing_tool_results<T: Clone>(history: Vec<(T, Message)>) -> Vec<(T, 
             if answered.insert(id.clone()) {
                 // Insert beside the call, before subsequent conversation, not
                 // at the end of a history that may already have later turns.
-                repaired.push((
-                    tag.clone(),
-                    Message::tool_result(
-                        id,
-                        r#"{"error":{"code":"agent_aborted","message":"[agent aborted while tool call]","execution_status":"unknown"}}"#,
-                    ),
-                ));
+                let mut result = Message::tool_result(
+                    id,
+                    r#"{"error":{"code":"agent_aborted","message":"[agent aborted while tool call]","execution_status":"unknown"}}"#,
+                );
+                result.tool_interruption = Some(ToolInterruption::OutcomeUnknown);
+                repaired.push((tag.clone(), result));
             }
         }
     }
@@ -2560,6 +2600,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fallback_prompt_uses_the_current_model_and_preserves_saved_instructions() {
+        use crate::client::mock::{completion_response, request_has_message};
+        use crate::project_config::MiddlewareActivation;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("ok"))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "first-model");
+        let ordinary = |client| {
+            AgentState::new(client, cwd.path()).with_middleware_activation_config(
+                MiddlewareActivation {
+                    enabled: false,
+                    ..Default::default()
+                },
+            )
+        };
+        let cancel = CancellationToken::new();
+        let fresh = Session::new("fresh-fallback", Arc::new(ordinary(client.clone())));
+        fresh.record(Message::user("Which model are you?"));
+        fresh.call_llm("fresh", &cancel).await.unwrap();
+
+        const CUSTOM: &str = "Keep replies concise.";
+        {
+            let saved = Transcript::open(cwd.path(), "previous-version");
+            assert!(saved.append(&Record::message(Message::system(
+                LEGACY_DEFAULT_SYSTEM_PROMPT
+            ))));
+            assert!(saved.append(&Record::message(Message::system(CUSTOM))));
+            // Even an exact match for the old default is not a system prompt here.
+            assert!(saved.append(&Record::message(Message::user(
+                LEGACY_DEFAULT_SYSTEM_PROMPT
+            ))));
+        }
+        let switched = client.clone().with_model("other/model");
+        let resumed = Session::resume(
+            "previous-version".into(),
+            Arc::new(ordinary(switched.clone())),
+        )
+        .unwrap();
+        resumed.call_llm("resumed", &cancel).await.unwrap();
+        assert_eq!(
+            resumed.messages()[0].content.as_deref(),
+            Some(LEGACY_DEFAULT_SYSTEM_PROMPT)
+        );
+        drop(resumed);
+
+        let planner = Arc::new(AgentState::planner(switched, cwd.path()));
+        let resumed_plan = Session::resume("previous-version".into(), planner).unwrap();
+        resumed_plan.call_llm("plan", &cancel).await.unwrap();
+
+        // A caller may intentionally select any text, even the old stock string.
+        let customized =
+            ordinary(client).with_system_prompts([Message::system(LEGACY_DEFAULT_SYSTEM_PROMPT)]);
+        let custom = Session::new("explicit-prompt", Arc::new(customized));
+        custom.record(Message::user("keep this prompt"));
+        custom.call_llm("custom", &cancel).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let system_prompts = |index: usize| {
+            let request: serde_json::Value = requests[index].body_json().unwrap();
+            request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["role"] == "system")
+                .map(|item| item["content"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(DEFAULT_SYSTEM_PROMPT.starts_with("You are Oh My Sakana (OMS), a coding agent."));
+        let expected = |model| format!("{DEFAULT_SYSTEM_PROMPT}\nActive model: {model}.");
+        assert_eq!(system_prompts(0), [expected("first-model")]);
+        assert_eq!(
+            system_prompts(1),
+            [expected("other/model"), CUSTOM.to_owned()]
+        );
+        assert_eq!(
+            system_prompts(2),
+            [include_str!("plan.md").to_owned(), CUSTOM.to_owned()]
+        );
+        assert_eq!(system_prompts(3), [LEGACY_DEFAULT_SYSTEM_PROMPT]);
+        for request in &requests[1..=2] {
+            assert!(request_has_message(
+                request,
+                "user",
+                LEGACY_DEFAULT_SYSTEM_PROMPT
+            ));
+        }
+    }
+
+    #[test]
+    fn fallback_prompt_reports_an_unknown_model_without_guessing() {
+        let cwd = tempfile::tempdir().unwrap();
+        let session = fresh_session(cwd.path(), "no-model");
+        let messages = session.with_current_default_prompt(session.messages());
+        assert_eq!(
+            messages[0].content.as_deref(),
+            Some(format!("{DEFAULT_SYSTEM_PROMPT}\nActive model: unknown.").as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn planning_instructions_are_request_scoped_and_fresh_execution_drops_history() {
         use crate::client::mock::{completion_response, request_has_message_containing};
 
@@ -2594,6 +2740,13 @@ mod tests {
                 request_has_message_containing(req, "system", "Plan mode is active"),
                 i == 0
             );
+            if i == 0 {
+                assert!(!request_has_message_containing(
+                    req,
+                    "system",
+                    "You are Oh My Sakana (OMS)"
+                ));
+            }
             assert_eq!(
                 request_has_message_containing(req, "user", "old investigation"),
                 i != 2
@@ -2915,9 +3068,12 @@ mod tests {
     #[tokio::test]
     async fn call_tool_running_shell_cancel_keeps_no_exit_code() {
         let cwd = tempfile::tempdir().unwrap();
-        let (agent_state, mut event_rx) =
-            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
-        let session = Session::new("s".to_owned(), agent_state);
+        let (state, _) = AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
+        let (tx, mut event_rx) = mpsc::unbounded_channel();
+        let state = Arc::into_inner(state)
+            .expect("unshared test agent")
+            .with_event_sender(crate::agent::EventSender::Frontend(tx));
+        let session = Session::new("s".to_owned(), Arc::new(state));
         let call = ToolCall {
             id: "call_1".to_owned(),
             kind: "function".to_owned(),
@@ -2926,6 +3082,7 @@ mod tests {
                 arguments: r#"{"command":"printf ready > started; exec sleep 60"}"#.to_owned(),
             },
         };
+        session.record(Message::assistant("").with_tool_calls([call.clone()]));
         let cancel = CancellationToken::new();
         let started = cwd.path().join("started");
 
@@ -2944,20 +3101,39 @@ mod tests {
         assert_eq!(output, "error: cancelled");
         assert_eq!(exit_code, None);
         let events = std::iter::from_fn(|| event_rx.try_recv().ok())
-            .map(|event| event.msg)
+            .map(|(event, interruption)| (event.msg, interruption))
             .collect::<Vec<_>>();
         assert!(matches!(
             events.as_slice(),
             [
-                EventMsg::ToolCallBegin { call_id, .. },
-                EventMsg::ToolCallEnd {
-                    call_id: end_call_id,
-                    exit_code: None,
-                    ..
-                }
+                (EventMsg::ToolCallBegin { call_id, .. }, None),
+                (
+                    EventMsg::ToolCallEnd {
+                        call_id: end_call_id,
+                        exit_code: None,
+                        ..
+                    },
+                    Some(ToolInterruption::Cancelled),
+                )
             ] if call_id == end_call_id
         ));
-        assert_eq!(session.messages().last().unwrap().exit_code, None);
+        let messages = session.messages();
+        let result = messages.last().unwrap();
+        assert_eq!(result.exit_code, None);
+        assert_eq!(result.tool_interruption, Some(ToolInterruption::Cancelled));
+        let replayed = transcript::history_events_with_interruptions(session.transcript.path())
+            .expect("read back the transcript");
+        assert!(replayed.iter().any(|(_, msg, interruption)| matches!(
+            (msg, interruption),
+            (
+                EventMsg::ToolCallEnd {
+                    call_id,
+                    exit_code: None,
+                    ..
+                },
+                Some(ToolInterruption::Cancelled)
+            ) if call_id == "call_1"
+        )));
     }
 
     /// The host's note about an attachment it dropped is its own edit of the

@@ -117,7 +117,8 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 
 `/rewind` skips automated middleware continuations when their source was
 recorded. Older logs didn't distinguish them from human prompts, so the
-picker still shows unmarked inputs.
+picker still shows unmarked inputs. After a crash, a missing tool result
+remains an unknown outcome; rewinding does not rerun that tool.
 
 ### Plan before coding (OMS)
 
@@ -149,6 +150,15 @@ starts. The live plan stays available to review with `/plan` or copy with
 `/copy`; retry requires a new approval.
 Plan mode is interactive only: resuming a saved chat does not resume this
 mode or automatically implement a proposal.
+
+**Task checklist.** Press **Ctrl+T** to hide or show the current turn’s
+checklist above the prompt. It can start from an approved list in `/plan` or
+from an explicit `update_tasks` report during an ordinary turn. A new report
+replaces the displayed list, not the approved instructions; a hidden list
+stays hidden. `[>]` marks the active step, `[x]` completed, `[!]` failed,
+`[-]` skipped, and `[ ]` pending. Only completed steps count towards the
+header. Progress is agent-reported, never inferred from command output. The
+next turn starts without the previous checklist.
 
 ### Project instructions (OMS)
 
@@ -531,8 +541,34 @@ The summary refuses exact totals for incomplete turns or missing usage.
 Synchronous and asynchronous child-agent requests are both excluded; only the
 parent tool span is timed. These are foreground measurements, not whole-account billing.
 
-There is no collector, exporter or network transmission of traces. Without
-`OMS_LOCAL_TRACE=1` no trace directory is created. Trace records exclude
+For OpenTelemetry-compatible tools, choose the local OTLP/JSON format instead:
+
+```sh
+OMS_LOCAL_TRACE=otlp oms exec "Read a.txt and b.txt and report their lengths."
+# One OTLP ExportTraceServiceRequest per line; read locally, e.g. with jq.
+jq -c '.resourceSpans[].scopeSpans[].spans[] | {name,startTimeUnixNano,endTimeUnixNano}' \
+  "${SAKANA_HOME:-$HOME/.sakana}"/traces/otlp/*.jsonl
+```
+
+This uses the same bounded writer and the same foreground observations as the
+compact format, but writes under `traces/otlp/` rather than `traces/`. A turn
+is one trace, with phase spans parented to its turn span. Each process gets a
+random `service.instance.id`; group sessions by that ID and the opaque
+`oms.session` attribute, not by file paths or transcript IDs. Nanosecond epoch
+timestamps are derived from a single clock reading at turn start plus monotonic
+offsets (microsecond resolution). `oms.seq` reports start order, not file order.
+Missing sequence numbers or a missing turn span indicate that the trace is
+incomplete. The turn span records the first terminal notification, the one
+that settles the frontend. If the engine emits another terminal notification,
+an `oms.turn_terminal` point span records its later outcome without replacing
+or duplicating the turn span. Provider-reported, representable counts appear as
+`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` on model spans;
+missing counts remain unknown. Use `OMS_LOCAL_TRACE=1` with the comparison
+script above if you want compact numeric totals.
+
+There is no collector, network exporter or automatic tracing via `OTEL_*`
+environment variables. Without
+`OMS_LOCAL_TRACE=1` or `OMS_LOCAL_TRACE=otlp` no trace directory is created. Trace records exclude
 message text, tool names/arguments/results, errors, paths, repository names,
 user/account IDs and credentials. This applies to these files, not to OMS's
 separate session transcripts or application logs. Keep your OMS home on a local

@@ -10,10 +10,13 @@ use std::sync::{Arc, Weak};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
-use crate::agent::AgentState;
+use crate::agent::{AgentState, EventSender, FrontendEvent};
+use crate::client::message::Message;
+use crate::constants::agent::LEGACY_DEFAULT_SYSTEM_PROMPT;
 use crate::engine::EngineImpl;
 use crate::middleware::ExtCmd;
-use crate::protocol::{Attachment, Event, Op, Submission, UserInputPayload};
+use crate::protocol::{Attachment, Event, Op, Submission, ToolInterruption, UserInputPayload};
+use crate::session::task_checklist::TaskStep;
 use crate::session::trusted_repos;
 use crate::session::OpenSessionError;
 use crate::session::Session;
@@ -117,7 +120,7 @@ pub struct ContextStatus {
 /// Dropping it ends the session; [`Conversation::shutdown`] also waits for that.
 pub struct Conversation {
     sub: Submitter,
-    rx_event: UnboundedReceiver<Event>,
+    rx_event: UnboundedReceiver<FrontendEvent>,
     id: String,
     transcript_path: PathBuf,
     session: Weak<Session>,
@@ -151,7 +154,7 @@ impl Conversation {
         let (events, rx_event) = mpsc::unbounded_channel();
         let agent = Arc::new(
             agent_state
-                .with_event_sender(events)
+                .with_event_sender(EventSender::Frontend(events))
                 .refresh_middleware_host(),
         );
         let engine = agent
@@ -191,7 +194,7 @@ impl Conversation {
         let (events, rx_event) = mpsc::unbounded_channel();
         let agent = Arc::new(
             agent_state
-                .with_event_sender(events)
+                .with_event_sender(EventSender::Frontend(events))
                 .refresh_middleware_host(),
         );
         let engine = agent
@@ -289,18 +292,26 @@ impl Conversation {
 
     fn prepare_agent(
         agent_state: AgentState,
-    ) -> anyhow::Result<(Arc<AgentState>, EngineImpl, UnboundedReceiver<Event>)> {
+    ) -> anyhow::Result<(
+        Arc<AgentState>,
+        EngineImpl,
+        UnboundedReceiver<FrontendEvent>,
+    )> {
         let (events, rx_event) = mpsc::unbounded_channel();
         let agent = Arc::new(
             agent_state
-                .with_event_sender(events)
+                .with_event_sender(EventSender::Frontend(events))
                 .refresh_middleware_host(),
         );
         let engine = agent.engine_builder().build()?;
         Ok((agent, engine, rx_event))
     }
 
-    fn launch(session: Session, engine: EngineImpl, rx_event: UnboundedReceiver<Event>) -> Self {
+    fn launch(
+        session: Session,
+        engine: EngineImpl,
+        rx_event: UnboundedReceiver<FrontendEvent>,
+    ) -> Self {
         let id = session.id.clone();
         let transcript_path = session.transcript.path().to_owned();
         let (tx_sub, rx_sub) = mpsc::unbounded_channel::<Submission>();
@@ -330,10 +341,16 @@ impl Conversation {
             let initial = session.agent_state.system_prompts();
             history.len() == initial.len()
                 && history.iter().zip(initial).all(|(recorded, seed)| {
-                    matches!(
-                        (serde_json::to_vec(recorded), serde_json::to_vec(seed)),
-                        (Ok(recorded), Ok(seed)) if recorded == seed
-                    )
+                    // A pre-upgrade session with just its stock prompt is still empty.
+                    let legacy_seed = session.agent_state.uses_default_system_prompt()
+                        && recorded.role == "system"
+                        && recorded.content.as_deref() == Some(LEGACY_DEFAULT_SYSTEM_PROMPT);
+                    let seed = if legacy_seed {
+                        serde_json::to_vec(&Message::system(LEGACY_DEFAULT_SYSTEM_PROMPT))
+                    } else {
+                        serde_json::to_vec(seed)
+                    };
+                    matches!((serde_json::to_vec(recorded), seed), (Ok(recorded), Ok(seed)) if recorded == seed)
                 })
         })
     }
@@ -415,7 +432,29 @@ impl Conversation {
 
     /// Await the next event, or `None` once the session is gone.
     pub async fn next_event(&mut self) -> Option<Event> {
+        self.next_event_with_interruption()
+            .await
+            .map(|(event, _)| event)
+    }
+
+    /// The next event and any host-reported interruption of that exact tool.
+    /// The regular event and its process exit code remain unchanged.
+    pub async fn next_event_with_interruption(
+        &mut self,
+    ) -> Option<(Event, Option<ToolInterruption>)> {
         self.rx_event.recv().await
+    }
+
+    /// Take the latest opt-in checklist update if it belongs to this exact
+    /// tool completion. It does not alter the public event stream. Like the UI,
+    /// a slow consumer may skip superseded snapshots, never replay stale data.
+    pub fn take_task_checklist_update(&self, event: &Event) -> Option<Vec<TaskStep>> {
+        let session = self.session.upgrade()?;
+        let agent = session.agent_state();
+        if event.sender_id != agent.agent_id() {
+            return None;
+        }
+        agent.task_checklist.as_ref()?.take_for(event)
     }
 
     /// End the session and wait until its engine loop and running turn are gone.
@@ -495,6 +534,25 @@ mod handoff_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pristine_legacy_session_still_contains_only_its_initial_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "legacy-pristine";
+        {
+            let saved = crate::transcript::Transcript::open(tmp.path(), id);
+            assert!(
+                saved.append(&crate::transcript::Record::message(Message::system(
+                    LEGACY_DEFAULT_SYSTEM_PROMPT
+                )))
+            );
+        }
+        let mut convo =
+            Conversation::resume_unchecked(id, execution(LlmClient::new_null(), tmp.path()))
+                .unwrap();
+        assert!(convo.is_pristine());
+        convo.shutdown().await;
     }
 
     #[tokio::test]
@@ -599,6 +657,112 @@ mod handoff_tests {
             ));
             assert!(transcript::summarize(&file)
                 .is_some_and(|summary| summary.turns > 0 && !summary.damaged));
+        }
+    }
+}
+
+#[cfg(test)]
+mod checklist_compatibility_tests {
+    use super::*;
+    use crate::client::protocol::{FunctionCall, ToolCall};
+    use crate::client::LlmClient;
+    use crate::protocol::EventMsg;
+    use crate::session::task_checklist::{TaskStatus, UPDATE_TASKS};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    // A consumer compiled against the pre-checklist event enum needs neither
+    // a wildcard nor a new branch. It still receives the old JSON shape.
+    fn legacy_kind(event: &EventMsg) -> &str {
+        match event {
+            EventMsg::ToolCallBegin { .. } => "tool_call_begin",
+            EventMsg::ToolCallEnd { .. } => "tool_call_end",
+            EventMsg::TurnStarted
+            | EventMsg::AgentMessageDelta { .. }
+            | EventMsg::AgentMessage { .. }
+            | EventMsg::ReasoningSummaryDelta { .. }
+            | EventMsg::WebSearchCall { .. }
+            | EventMsg::QueueMessageState { .. }
+            | EventMsg::UserMessage(_)
+            | EventMsg::Compacted { .. }
+            | EventMsg::TitleUpdated { .. }
+            | EventMsg::TokenUsage { .. }
+            | EventMsg::StreamRetry { .. }
+            | EventMsg::AutoContinuation { .. }
+            | EventMsg::AutoContinuationDropped { .. }
+            | EventMsg::TurnComplete
+            | EventMsg::TurnAborted
+            | EventMsg::Error { .. } => "other",
+        }
+    }
+
+    #[tokio::test]
+    async fn opted_in_updates_preserve_legacy_event_stream() {
+        for opted_in in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let agent = AgentState::new(LlmClient::new_null(), tmp.path());
+            let agent = if opted_in {
+                agent.with_task_checklist()
+            } else {
+                agent
+            };
+            assert_eq!(
+                agent
+                    .tool_specs()
+                    .iter()
+                    .any(|spec| spec.name() == UPDATE_TASKS),
+                opted_in
+            );
+            let mut convo = Conversation::spawn_unchecked(agent);
+            let session = convo.session.upgrade().unwrap();
+            let (out, code) = session
+                .call_tool(
+                    "turn-id",
+                    ToolCall {
+                        id: "call-id".to_owned(),
+                        kind: "function".to_owned(),
+                        function: FunctionCall {
+                            name: UPDATE_TASKS.to_owned(),
+                            arguments: r#"{"steps":[{"label":"Inspect notes","status":"active"}]}"#
+                                .to_owned(),
+                        },
+                    },
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let [begin, end] = tokio::time::timeout(Duration::from_secs(5), async {
+                [
+                    convo.next_event().await.unwrap(),
+                    convo.next_event().await.unwrap(),
+                ]
+            })
+            .await
+            .unwrap();
+            assert_eq!(legacy_kind(&begin.msg), "tool_call_begin");
+            assert_eq!(legacy_kind(&end.msg), "tool_call_end");
+            assert_eq!(
+                serde_json::to_value(&end.msg).unwrap(),
+                serde_json::json!({
+                    "type": "tool_call_end", "call_id": "call-id", "output": out,
+                    "exit_code": code, "images": []
+                })
+            );
+            assert!(convo.take_task_checklist_update(&begin).is_none());
+            if opted_in {
+                assert_eq!(code, None);
+                assert_eq!(out, "Updated the task checklist.");
+                let steps = convo.take_task_checklist_update(&end).unwrap();
+                assert_eq!(steps.len(), 1);
+                assert_eq!(steps[0].label, "Inspect notes");
+                assert_eq!(steps[0].status, TaskStatus::Active);
+            } else {
+                assert!(out.contains("unknown tool"), "{out}");
+                assert!(convo.take_task_checklist_update(&end).is_none());
+            }
+            assert!(convo.take_task_checklist_update(&end).is_none());
+            assert!(convo.rx_event.try_recv().is_err());
+            convo.shutdown().await;
         }
     }
 }

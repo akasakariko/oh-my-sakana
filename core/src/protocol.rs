@@ -267,6 +267,17 @@ pub enum QueueMessageState {
     Steered,
 }
 
+/// Why a tool cannot report a normal completion. This is local display metadata,
+/// not a process exit code or model-visible output.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolInterruption {
+    /// The tool acknowledged cancellation, not merely a concurrent interrupt.
+    Cancelled,
+    /// A resumed log has a call but no durable result (e.g. a process crash).
+    OutcomeUnknown,
+}
+
 /// Core → frontend payloads.
 ///
 /// Invariant: every turn emits exactly one `TurnStarted` followed by exactly

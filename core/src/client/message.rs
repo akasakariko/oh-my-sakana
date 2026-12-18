@@ -6,6 +6,12 @@ use super::protocol::{ToolCall, Usage};
 use crate::protocol::{Attachment, UserInputOrigin, UserInputPayload};
 use crate::tools::media::ToolOutputAttachment;
 
+/// A function call or its output in the same representation used on the wire.
+pub(crate) enum ToolExchange<'a> {
+    Call(&'a str),
+    Output(&'a str),
+}
+
 /// One message in the conversation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields = nullable)]
@@ -36,6 +42,10 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub exit_code: Option<i32>,
+    /// Host-recorded disposition; never infer interruption from a tool's output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub(crate) tool_interruption: Option<crate::protocol::ToolInterruption>,
     /// Exact output items returned by the Responses API.
     ///
     /// Replaying these keeps reasoning and function-call context intact
@@ -97,7 +107,7 @@ impl Message {
 
     /// A user prompt, not a sub-agent report or an automated continuation.
     /// Older logs without provenance treat unmarked inputs as human.
-    pub fn is_human_input(&self) -> bool {
+    pub(crate) fn is_human_input(&self) -> bool {
         self.is_user_input() && self.input_origin.is_user()
     }
 
@@ -163,6 +173,35 @@ impl Message {
     pub fn with_author<S: Into<String>>(mut self, author: Option<S>) -> Self {
         self.author = author.map(Into::into);
         self
+    }
+
+    /// Inspect call links without building a provider payload. This must use
+    /// the same precedence as `to_response_items`: old raw items, if present,
+    /// replace the typed calls or result, not supplement them.
+    pub(crate) fn tool_exchanges(&self) -> impl Iterator<Item = ToolExchange<'_>> {
+        let raw = self.response_items.iter().filter_map(|item| {
+            let id = item["call_id"].as_str().filter(|id| !id.is_empty())?;
+            match item["type"].as_str() {
+                Some("function_call") => Some(ToolExchange::Call(id)),
+                Some("function_call_output") => Some(ToolExchange::Output(id)),
+                _ => None,
+            }
+        });
+        let (calls, output) = if !self.response_items.is_empty() {
+            (&[][..], None)
+        } else if self.role == "tool" {
+            (&[][..], self.tool_call_id.as_deref())
+        } else {
+            (self.tool_calls.as_deref().unwrap_or_default(), None)
+        };
+        raw.chain(
+            calls
+                .iter()
+                .map(|call| call.id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(ToolExchange::Call),
+        )
+        .chain(output.filter(|id| !id.is_empty()).map(ToolExchange::Output))
     }
 
     /// Convert one transcript message to Responses API input items.

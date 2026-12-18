@@ -10,6 +10,7 @@
 //! is append-only — compaction (§4) appends a record (raw messages stay), it
 //! never rewrites earlier lines. Resume folds at the latest compaction.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use anyhow::{ensure, Context, Result};
 use cap_fs_ext::MetadataExt;
 use serde::{Deserialize, Serialize};
 
-use crate::client::message::Message;
+use crate::client::message::{Message, ToolExchange};
 use crate::constants::path::{SAKANA_DIR, SESSIONS_SUBDIR};
 use crate::constants::session_store::{PREVIEW_LINES, SUMMARY_CHARS};
 use crate::middleware::audit::MiddlewarePointAudit;
@@ -909,12 +910,120 @@ fn conversation_marks(records: &[Record]) -> Vec<(usize, u64, EventMsg)> {
     marks
 }
 
+/// Log positions and one-based ordinals of user prompts that can be forked
+/// before, without splitting a recorded call/output pair. Include raw prompts
+/// from before compaction, not the synthetic messages in replacements.
+pub fn rewind_prompt_positions(records: &[Record]) -> Vec<(usize, usize)> {
+    let mut positions = Vec::new();
+    let mut number = 0;
+    let mut start = 0;
+    let mut replacement = &[][..];
+
+    for (end, record) in records.iter().enumerate() {
+        if let Record::Compaction {
+            replacement: next, ..
+        } = record
+        {
+            // Resume also ignores an empty or hand-edited replacement.
+            if !next.is_empty() {
+                rewind_segment(
+                    replacement,
+                    records,
+                    start..end,
+                    &mut number,
+                    &mut positions,
+                );
+                (replacement, start) = (next, end + 1);
+            }
+        }
+    }
+    rewind_segment(
+        replacement,
+        records,
+        start..records.len(),
+        &mut number,
+        &mut positions,
+    );
+    positions
+}
+
+fn rewind_segment(
+    replacement: &[Message],
+    records: &[Record],
+    range: std::ops::Range<usize>,
+    number: &mut usize,
+    positions: &mut Vec<(usize, usize)>,
+) {
+    let raw = records[range.clone()]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            if let Record::Message { message, .. } = r {
+                Some((range.start + i, message))
+            } else {
+                None
+            }
+        });
+    // Resume repairs an orphaned call beside its announcement with an
+    // unknown outcome. Only calls with recorded outputs stay open until the
+    // actual output. Old logs cannot distinguish pre-crash steering from
+    // post-resume prompts for orphaned calls, so use the same repaired view.
+    let answered: HashSet<_> = replacement
+        .iter()
+        .chain(raw.clone().map(|(_, message)| message))
+        .flat_map(Message::tool_exchanges)
+        .filter_map(|item| match item {
+            ToolExchange::Output(id) => Some(id),
+            ToolExchange::Call(_) => None,
+        })
+        .collect();
+    let mut pending = HashSet::new();
+    for (position, message) in replacement
+        .iter()
+        .map(|message| (None, message))
+        .chain(raw.map(|(position, message)| (Some(position), message)))
+    {
+        if let Some(position) = position.filter(|_| message.is_human_input()) {
+            *number += 1;
+            if pending.is_empty() {
+                positions.push((position, *number));
+            }
+        }
+        for item in message.tool_exchanges() {
+            match item {
+                ToolExchange::Call(id) if answered.contains(id) => {
+                    pending.insert(id);
+                }
+                ToolExchange::Output(id) => {
+                    pending.remove(id);
+                }
+                ToolExchange::Call(_) => {}
+            }
+        }
+    }
+}
+
 /// A session as events, each with the time its record was written, for a
 /// client that did not watch it live.
 ///
 /// Every message as written, not folded at compactions: those only change
 /// what the model sees.
 pub fn history_events(path: &Path) -> Result<Vec<(u64, EventMsg)>> {
+    project_history_events(path, |at, event, _| (at, event))
+}
+
+/// Replay terminal tool dispositions alongside the original events. Legacy
+/// logs without this metadata keep their old exit-code interpretation.
+pub fn history_events_with_interruptions(
+    path: &Path,
+) -> Result<Vec<(u64, EventMsg, Option<crate::protocol::ToolInterruption>)>> {
+    project_history_events(path, |at, event, interruption| (at, event, interruption))
+}
+
+fn project_history_events<T>(
+    path: &Path,
+    row: impl Fn(u64, EventMsg, Option<crate::protocol::ToolInterruption>) -> T,
+) -> Result<Vec<T>> {
     let records = read_records(path)?;
     let queued = records.iter().rev().find_map(|record| {
         if let Record::Queue { ts, pending } = record {
@@ -930,7 +1039,7 @@ pub fn history_events(path: &Path) -> Result<Vec<(u64, EventMsg)>> {
     for ((position, ts), message) in crate::session::replay_timed(records) {
         // Log order, not time: a failure and the next input can share a millisecond.
         while let Some((_, marked_at, mark)) = marks.next_if(|(mark, ..)| *mark < position) {
-            events.push((marked_at, mark));
+            events.push(row(marked_at, mark, None));
         }
         if message.role == "user" && !message.is_user_input() {
             continue;
@@ -941,7 +1050,7 @@ pub fn history_events(path: &Path) -> Result<Vec<(u64, EventMsg)>> {
             "user" if text.is_some() || !message.attachments.is_empty() => {
                 let input = UserInputPayload::new(text.unwrap_or_default())
                     .with_attachments(message.attachments);
-                events.push((ts, EventMsg::UserMessage(input)));
+                events.push(row(ts, EventMsg::UserMessage(input), None));
             }
             "assistant" => {
                 // Provider searches are not function calls. Their completed
@@ -954,7 +1063,7 @@ pub fn history_events(path: &Path) -> Result<Vec<(u64, EventMsg)>> {
                     let Some(item_id) = item.get("id").and_then(serde_json::Value::as_str) else {
                         continue;
                     };
-                    events.push((
+                    events.push(row(
                         ts,
                         EventMsg::WebSearchCall {
                             item_id: item_id.to_owned(),
@@ -966,22 +1075,26 @@ pub fn history_events(path: &Path) -> Result<Vec<(u64, EventMsg)>> {
                                 .to_owned(),
                             action: item.get("action").cloned(),
                         },
+                        None,
                     ));
                 }
                 let response_id = message.response_id;
-                events.extend(text.map(|text| (ts, EventMsg::AgentMessage { text, response_id })));
+                events.extend(
+                    text.map(|text| row(ts, EventMsg::AgentMessage { text, response_id }, None)),
+                );
                 events.extend(message.tool_calls.into_iter().flatten().map(|call| {
-                    (
+                    row(
                         ts,
                         EventMsg::ToolCallBegin {
                             call_id: call.id,
                             tool: call.function.name,
                             args: call.function.arguments,
                         },
+                        None,
                     )
                 }));
             }
-            "tool" => events.push((
+            "tool" => events.push(row(
                 ts,
                 EventMsg::ToolCallEnd {
                     call_id: message.tool_call_id.unwrap_or_default(),
@@ -989,23 +1102,25 @@ pub fn history_events(path: &Path) -> Result<Vec<(u64, EventMsg)>> {
                     exit_code: message.exit_code,
                     images: Vec::new(),
                 },
+                message.tool_interruption,
             )),
             // System prompts are setup, not conversation.
             _ => {}
         }
     }
-    events.extend(marks.map(|(_, marked_at, mark)| (marked_at, mark)));
+    events.extend(marks.map(|(_, marked_at, mark)| row(marked_at, mark, None)));
     if let Some((ts, pending)) = queued {
         for input in pending {
             let client_message_id = input.client_message_id().to_owned();
-            events.push((ts, EventMsg::UserMessage(input)));
+            events.push(row(ts, EventMsg::UserMessage(input), None));
             if !client_message_id.is_empty() {
-                events.push((
+                events.push(row(
                     ts,
                     EventMsg::QueueMessageState {
                         client_message_id,
                         state: QueueMessageState::Queued,
                     },
+                    None,
                 ));
             }
         }

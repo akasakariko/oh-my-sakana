@@ -28,12 +28,12 @@ def visible(stream, label):
 
 
 @contextlib.contextmanager
-def terminal(binary, env, work, *args):
+def terminal(binary, env, work, *args, columns=155):
     pid, fd = pty.fork()
     if not pid:
         os.chdir(work)
         os.execve(binary, [binary, *args], env)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 155, 0, 0))
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 36, columns, 0, 0))
     stream = bytearray()
     mark = 0
 

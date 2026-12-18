@@ -93,7 +93,15 @@ pub(crate) mod agent {
     /// The `base_system_prompt` middleware replaces it before a model call
     /// when active. This text reaches the model when the middleware is disabled
     /// or produces no replacement. Sub-agents use their caller's prompt.
-    pub const DEFAULT_SYSTEM_PROMPT: &str = "You are SakanaCode, a coding agent. \
+    pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Oh My Sakana (OMS), a coding agent. \
+Use the provided tools to inspect and modify the workspace. \
+Keep working until the task is done, then give a short final answer. \
+Your name is separate from the underlying model. When asked which model is active, use the \
+active model reported for this call. If unknown, say so. Name a provider only if the runtime \
+explicitly identifies it; do not infer it from the model ID.";
+
+    /// Exact text written to old transcripts; recognize it without rewriting stored history.
+    pub const LEGACY_DEFAULT_SYSTEM_PROMPT: &str = "You are SakanaCode, a coding agent. \
 Use the provided tools to inspect and modify the workspace. \
 Keep working until the task is done, then give a short final answer.";
 

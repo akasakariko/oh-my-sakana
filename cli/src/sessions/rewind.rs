@@ -1,8 +1,7 @@
 //! Rewind points are log positions, not timestamps or display labels. The log
 //! retains the pre-compaction messages as well as the replacement; never offer
-//! a synthetic summary, a middleware continuation, a subagent report, or a
-//! point inside an open tool call.
-use std::collections::HashSet;
+//! a synthetic summary or a non-human input, or split a recorded call/output
+//! pair. A call that lost its output is repaired by the normal resume path.
 use std::path::Path;
 
 use anyhow::{ensure, Result};
@@ -35,54 +34,28 @@ pub(crate) fn list(cwd: &Path, id: &str) -> Result<Vec<Point>> {
 }
 
 fn points(history: &[Record]) -> Vec<Point> {
-    let mut points = Vec::new();
-    let mut pending = HashSet::new();
-    let mut number = 0;
-    for (index, record) in history.iter().enumerate() {
-        match record {
-            Record::Compaction { replacement, .. } => {
-                pending.clear();
-                // A compaction supersedes only the model's view after it.
-                for message in replacement {
-                    if let Some(calls) = &message.tool_calls {
-                        pending.extend(calls.iter().map(|c| c.id.as_str()));
-                    }
-                    if let Some(id) = &message.tool_call_id {
-                        pending.remove(id.as_str());
-                    }
-                }
-            }
-            Record::Message { ts, message } => {
-                if message.is_human_input() {
-                    number += 1;
-                    let text = message.content.as_deref().unwrap_or("");
-                    if pending.is_empty()
-                        && (!text.trim().is_empty() || !message.attachments.is_empty())
-                    {
-                        let label = if text.trim().is_empty() {
-                            "[attached file]".to_string()
-                        } else {
-                            transcript::one_line(text)
-                        };
-                        points.push(Point {
-                            record: index,
-                            timestamp: *ts,
-                            number,
-                            label,
-                        });
-                    }
-                }
-                if let Some(calls) = &message.tool_calls {
-                    pending.extend(calls.iter().map(|c| c.id.as_str()));
-                }
-                if let Some(id) = &message.tool_call_id {
-                    pending.remove(id.as_str());
-                }
-            }
-            _ => {}
-        }
-    }
-    points
+    transcript::rewind_prompt_positions(history)
+        .into_iter()
+        .filter_map(|(record, number)| {
+            let Record::Message { ts, message } = &history[record] else {
+                return None;
+            };
+            let text = message.content.as_deref().unwrap_or("");
+            let label = if !text.trim().is_empty() {
+                transcript::one_line(text)
+            } else if !message.attachments.is_empty() {
+                "[attached file]".to_string()
+            } else {
+                return None;
+            };
+            Some(Point {
+                record,
+                timestamp: *ts,
+                number,
+                label,
+            })
+        })
+        .collect()
 }
 
 /// Keep records strictly before the selected input, including only earlier
@@ -127,6 +100,96 @@ mod tests {
             [(1, "same"), (3, "same")]
         );
         assert_ne!(choices[0], choices[1]);
+        let _ = std::fs::remove_dir_all(cwd);
+    }
+
+    #[test]
+    fn rewind_after_a_crash_keeps_the_unknown_outcome_without_retrying() {
+        let (cwd, id) = seed(
+            "rewind_recovered",
+            &[
+                message("user", "original prompt"),
+                calls("interrupted", "lost", "read_file", "{}"),
+                message("user", "prompt after resume"),
+                message("assistant", "reply after resume"),
+            ],
+        );
+        let choices = list(&cwd, &id).unwrap();
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[1].label, "prompt after resume");
+        let store = SessionStore::open(&cwd.join("index.sqlite")).unwrap();
+        store.backfill(&cwd).unwrap();
+        let source = session_file_path(&cwd, &id);
+        let original = std::fs::read(&source).unwrap();
+        let fork = fork_before(&store, &cwd, &id, &choices[1]).unwrap();
+        let copied = transcript::read_records(&session_file_path(&cwd, &fork)).unwrap();
+        let rebuilt = sakanacode_core::session::rebuild(copied);
+        assert_eq!(rebuilt.len(), 3);
+        assert_eq!(rebuilt[0].content.as_deref(), Some("original prompt"));
+        assert_eq!(rebuilt[2].tool_call_id.as_deref(), Some("lost"));
+        let result: serde_json::Value =
+            serde_json::from_str(rebuilt[2].content.as_deref().unwrap()).unwrap();
+        assert_eq!(result["error"]["execution_status"], "unknown");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        let _ = std::fs::remove_dir_all(cwd);
+    }
+
+    #[test]
+    fn rewind_waits_for_raw_tool_outputs_without_trusting_typed_overrides() {
+        let mut empty: serde_json::Value =
+            serde_json::from_str(&compaction("ignored empty replacement")).unwrap();
+        empty["replacement"] = serde_json::json!([]);
+        let (cwd, id) = seed(
+            "rewind_raw_calls",
+            &[
+                message("user", "before tools"),
+                r#"{"type":"message","ts":1,"role":"assistant","response_items":[{"type":"function_call","call_id":"raw","name":"read_file","arguments":"{}"}]}"#.into(),
+                empty.to_string(),
+                message("user", "not while the call is open"),
+                r#"{"type":"message","ts":1,"role":"tool","tool_call_id":"wrong","response_items":[{"type":"function_call_output","call_id":"raw","output":"done"}]}"#.into(),
+                message("user", "after the recorded result"),
+            ],
+        );
+        let choices = list(&cwd, &id).unwrap();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|p| (p.record, p.number, p.label.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, 1, "before tools"), (5, 3, "after the recorded result")]
+        );
+        let _ = std::fs::remove_dir_all(cwd);
+    }
+
+    #[test]
+    fn rewind_uses_the_tool_calls_kept_by_each_compaction() {
+        let mut kept: serde_json::Value = serde_json::from_str(&compaction("replacement")).unwrap();
+        kept["replacement"] = serde_json::json!([
+            {"role":"user","content":"not a selectable prompt"},
+            {"role":"assistant", "response_items":[
+                {"type":"function_call","call_id":"retained","name":"read_file","arguments":"{}"}
+            ]}
+        ]);
+        let (cwd, id) = seed(
+            "rewind_compaction_tools",
+            &[
+                message("user", "before compaction"),
+                calls("orphaned", "old", "read_file", "{}"),
+                message("user", "after orphaned call"),
+                kept.to_string(),
+                message("user", "inside retained tool pair"),
+                result("retained", None, "recorded"),
+                message("user", "after recorded output"),
+            ],
+        );
+        let choices = list(&cwd, &id).unwrap();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|p| (p.record, p.number))
+                .collect::<Vec<_>>(),
+            [(0, 1), (2, 2), (6, 4)]
+        );
         let _ = std::fs::remove_dir_all(cwd);
     }
 

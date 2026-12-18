@@ -1,36 +1,37 @@
-//! The reviewed list is a snapshot. A successful command, finished turn, or
-//! the model saying "done" is not evidence that a particular step completed.
+//! An accepted plan or an explicit task update supplies a full snapshot.
+//! Commands, prose and terminal events are never evidence of completion.
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
+use sakanacode_core::session::task_checklist::{TaskStatus as State, TaskStep};
 
+use super::{op::Operation, App};
 use crate::tui::theme;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
-    Pending,
-    Active,
-    Done,
-    Failed,
-    Skipped,
+impl App {
+    pub(in crate::tui) fn on_task_checklist_update(&mut self, turn_id: &str, steps: Vec<TaskStep>) {
+        if matches!(&self.op, Operation::Turn(turn) if turn.id == turn_id)
+            && self.planning.is_none()
+        {
+            self.checklist.replace_live(steps);
+        }
+    }
 }
 
-impl State {
-    fn row(self, label: &str) -> Line<'static> {
-        let (mark, color) = match self {
-            Self::Pending => ("[ ]", theme::muted()),
-            Self::Active => ("[>]", theme::brand()),
-            Self::Done => ("[x]", theme::success()),
-            Self::Failed => ("[!]", theme::error()),
-            Self::Skipped => ("[-]", theme::dim()),
-        };
-        let mut style = Style::default().fg(color);
-        if self == Self::Active {
-            style = style.add_modifier(Modifier::BOLD);
-        }
-        Line::styled(format!(" {mark} {label}"), style)
+fn row(state: State, label: &str) -> Line<'static> {
+    let (mark, color) = match state {
+        State::Pending => ("[ ]", theme::muted()),
+        State::Active => ("[>]", theme::brand()),
+        State::Completed => ("[x]", theme::success()),
+        State::Failed => ("[!]", theme::error()),
+        State::Skipped => ("[-]", theme::dim()),
+    };
+    let mut style = Style::default().fg(color);
+    if state == State::Active {
+        style = style.add_modifier(Modifier::BOLD);
     }
+    Line::styled(format!(" {mark} {label}"), style)
 }
 
 /// Never reinterpret a quoted example, code block, nested bullet or random
@@ -51,15 +52,15 @@ fn item<'a>(line: &'a str, first: &Event<'_>) -> Option<(State, &'a str)> {
     let marked = [
         ("[ ] ", State::Pending),
         ("[>] ", State::Active),
-        ("[x] ", State::Done),
-        ("[X] ", State::Done),
+        ("[x] ", State::Completed),
+        ("[X] ", State::Completed),
         ("[!] ", State::Failed),
         ("[-] ", State::Skipped),
     ]
     .into_iter()
     .find_map(|(mark, state)| {
         let marker_is_inline = match state {
-            State::Done => matches!(first, Event::TaskListMarker(true)),
+            State::Completed => matches!(first, Event::TaskListMarker(true)),
             State::Pending => matches!(first, Event::TaskListMarker(false)),
             State::Active | State::Failed | State::Skipped => {
                 matches!(first, Event::Text(text) if text.starts_with('['))
@@ -87,6 +88,7 @@ fn item<'a>(line: &'a str, first: &Event<'_>) -> Option<(State, &'a str)> {
 pub(super) struct Checklist {
     steps: Vec<(State, String)>,
     hidden: bool,
+    live: bool,
     done: usize,
     active: Option<usize>,
 }
@@ -139,7 +141,7 @@ impl Checklist {
                 if state == State::Active {
                     list.active.get_or_insert(list.steps.len());
                 }
-                list.done += usize::from(state == State::Done);
+                list.done += usize::from(state == State::Completed);
                 let mut chars = label.chars().map(|c| if c == '\t' { ' ' } else { c });
                 let mut short = chars.by_ref().take(160).collect::<String>();
                 if chars.next().is_some() {
@@ -153,6 +155,20 @@ impl Checklist {
             }
         }
         list
+    }
+
+    pub(super) fn replace_live(&mut self, steps: Vec<TaskStep>) {
+        self.live = true;
+        self.done = steps
+            .iter()
+            .filter(|step| step.status == State::Completed)
+            .count();
+        self.active = steps.iter().position(|step| step.status == State::Active);
+        self.steps = steps
+            .into_iter()
+            .map(|step| (step.status, step.label))
+            .collect();
+        // `hidden` is the user's choice for this turn, including after a refresh.
     }
 
     pub(super) fn toggle(&mut self) {
@@ -177,7 +193,12 @@ impl Checklist {
         let visible = rows - 1;
         let total = self.steps.len();
         let start = self.active.unwrap_or(0).min(total.saturating_sub(visible));
-        let mut header = format!(" Tasks {}/{total} · approved plan", self.done);
+        let source = if self.live {
+            "agent update"
+        } else {
+            "approved plan"
+        };
+        let mut header = format!(" Tasks {}/{total} · {source}", self.done);
         if visible < total && visible != 0 {
             header.push_str(&format!(" · {}–{}/{total}", start + 1, start + visible));
         }
@@ -189,7 +210,7 @@ impl Checklist {
         out.extend(
             self.steps[start..start + visible]
                 .iter()
-                .map(|(s, label)| s.row(label)),
+                .map(|(state, label)| row(*state, label)),
         );
         out
     }

@@ -24,6 +24,12 @@ def exercise(binary, root, baseline):
                 for i, (role, text) in enumerate(turns)]
     provenance = dict(by="middleware", module_id="@test/auto")
     messages[3]["input_origin"] = provenance
+    # A crash before the old tool's output was written must not hide prompts
+    # appended after re-opening this session.
+    crashed = "call_lost_before_resume"
+    messages[2]["response_items"] = [dict(
+        type="function_call", call_id=crashed, name="read_file", arguments="{}"
+    )]
     source.write_text("".join(json.dumps(msg) + "\n" for msg in messages))
     original = source.read_bytes()
     note = work / "uncommitted.txt"
@@ -65,6 +71,7 @@ def exercise(binary, root, baseline):
         assert "continued-answer" in content, content
         kept = next(r for r in branch if r.get("content") == "continuation-fixture")
         assert kept["input_origin"] == provenance, kept
+        assert messages[2]["response_items"] in [r.get("response_items") for r in branch]
         assert "second-turn" not in content and "second-answer" not in content, content
     assert source.read_bytes() == original
     assert note.read_text() == "independent file edit"
