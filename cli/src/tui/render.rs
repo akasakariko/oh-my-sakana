@@ -48,7 +48,7 @@ fn draw_frame_at(
     // rows and never place the cursor outside the physical screen.
     let clipped = footer.saturating_sub(height);
     let cursor = app
-        .render_tail_into(&mut buf)
+        .render_tail_into(&mut buf, i32::from(chat) - i32::from(clipped))
         .filter(|p| p.x < width && (clipped..footer).contains(&p.y))
         .map(|p| Position::new(p.x, chat + (p.y - clipped)));
     rows.extend((clipped..footer).map(|y| row_to_ansi(&buf, y, &[])));

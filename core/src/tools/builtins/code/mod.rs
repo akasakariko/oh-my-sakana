@@ -1,5 +1,6 @@
 //! Opt-in Pi-style code mode. All JavaScript lives inside a fresh guest;
-//! only typed, bounded read requests cross the boundary.
+//! only typed, bounded requests cross the boundary.
+mod edit;
 mod reads;
 mod vm;
 
@@ -19,7 +20,32 @@ use crate::tools::registry::ModuleSpec;
 use crate::tools::tooldefs::{ToolArgs, ToolImpl, ToolOutput};
 use crate::tools::ToolCapability;
 
+pub(super) struct CodeEditModule;
 pub(super) struct CodeModule;
+
+impl BuiltinModule for CodeEditModule {
+    fn spec(&self) -> ModuleSpec {
+        ModuleSpec::new(
+            "@std/codemode-edit",
+            "Code mode: single-file writes",
+            "Prepare one small project file in JavaScript, then submit it to write_file.",
+            false,
+        )
+    }
+
+    fn tools(&self) -> Vec<(ToolSpec, Arc<ToolImpl>, Vec<ToolCapability>)> {
+        let spec = serde_json::from_value(json!({
+            "type": "function", "name": "code_edit",
+            "description": "Use an async JS function body to prepare one small project file. Use await tools.read({path}), tools.grep({path,pattern}) or tools.ls({path}) to gather inputs and validate them in JS. Return exactly {path,content} with the complete UTF-8 text (16 KiB max). Only then will the host call write_file; its permission checks and read-before-write still apply. A read inside the script does not authorize an overwrite. Visible project-relative regular files only, no links, shell or network. At most 31 reads and one write.",
+            "parameters": {"type":"object","properties":{"code":{"type":"string","description":"Async JavaScript function body (16 KiB max)."}},"required":["code"]}
+        })).expect("valid code_edit spec");
+        vec![(
+            spec,
+            ToolImpl::from_async_fn(|args| execute(args, true)),
+            vec![ToolCapability::FsRead, ToolCapability::FsWrite],
+        )]
+    }
+}
 
 impl BuiltinModule for CodeModule {
     fn spec(&self) -> ModuleSpec {
@@ -44,7 +70,7 @@ impl BuiltinModule for CodeModule {
         })).expect("valid code spec");
         vec![(
             spec,
-            ToolImpl::from_async_fn(code),
+            ToolImpl::from_async_fn(|args| execute(args, false)),
             vec![ToolCapability::FsRead],
         )]
     }
@@ -60,6 +86,7 @@ enum Step {
     Calls { calls: Vec<reads::Request> },
     Done { output: String, truncated: bool },
     Failed { error: String },
+    Write { write: edit::Proposal },
 }
 
 fn bounded(value: String, max: usize) -> String {
@@ -75,13 +102,18 @@ fn bound_output(mut value: String, max: usize, already_truncated: bool) -> Strin
     value
 }
 
-async fn code(mut args: ToolArgs) -> Result<ToolOutput> {
+enum Completion {
+    Read(ToolOutput),
+    Write(edit::Proposal, bool),
+}
+
+async fn execute(mut args: ToolArgs, editing: bool) -> Result<ToolOutput> {
     let source = args.args["code"]
         .as_str()
         .context("expected string argument: code")?;
     ensure!(source.len() <= LIMIT, "code source exceeds 16 KiB");
     let script = format!(
-        "{}\nbridge.start(async (tools,text) => {{\n'use strict';\n{source}\n}});void 0;",
+        "{}\nbridge.start(async (tools,text) => {{\n'use strict';\n{source}\n}}, {editing});void 0;",
         include_str!("bridge.js")
     );
     let token = args.cancel.child_token();
@@ -97,7 +129,11 @@ async fn code(mut args: ToolArgs) -> Result<ToolOutput> {
         () = token.cancelled() => bail!(ToolCancelled("code cancelled")),
         module = tokio::task::spawn_blocking(vm::compile) => module??,
     };
+    let args = Arc::new(args);
+    let guest_args = Arc::clone(&args);
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
     let work = tokio::task::spawn_blocking(move || {
+        let args = guest_args;
         let _permit = permit;
         let runtime = tokio::runtime::Handle::current();
         vm::run(module, args.cancel.clone(), TIMEOUT, |vm| {
@@ -108,13 +144,24 @@ async fn code(mut args: ToolArgs) -> Result<ToolOutput> {
                 let message = vm.eval("bridge.poll()")?;
                 match serde_json::from_str::<Step>(&message).context("invalid code response")? {
                     Step::Done { output, truncated } => {
-                        return Ok(ToolOutput::text(bound_output(output, LIMIT, truncated))
-                            .with_used((count != 0).then_some(ToolCapability::FsRead)))
+                        ensure!(!editing, "expected one file proposal");
+                        return Ok(Completion::Read(
+                            ToolOutput::text(bound_output(output, LIMIT, truncated))
+                                .with_used((count != 0).then_some(ToolCapability::FsRead)),
+                        ));
+                    }
+                    Step::Write { write } => {
+                        ensure!(editing, "read-only code cannot write");
+                        ensure!(count < 32, "code call limit exceeded");
+                        return Ok(Completion::Write(write, count != 0));
                     }
                     Step::Failed { error } => bail!("code: {}", bounded(error, 1024)),
                     Step::Calls { calls } => {
                         ensure!(!calls.is_empty(), "unresolved code promise");
-                        ensure!(count + calls.len() <= 32, "code call limit exceeded");
+                        ensure!(
+                            count + calls.len() <= 32 - usize::from(editing),
+                            "code call limit exceeded"
+                        );
                         let replies = runtime.block_on(async {
                             tokio::select! {
                                 () = args.cancel.cancelled() => bail!(ToolCancelled("code cancelled")),
@@ -135,11 +182,18 @@ async fn code(mut args: ToolArgs) -> Result<ToolOutput> {
             }
         })
     });
-    tokio::select! {
+    let prepared = tokio::select! {
         () = token.cancelled() => bail!(ToolCancelled("code cancelled")),
-        result = tokio::time::timeout(TIMEOUT, work) => result.context("code timed out")?,
-    }?
+        result = tokio::time::timeout_at(deadline, work) => result.context("code timed out")?,
+    }??;
+    match prepared {
+        Completion::Read(output) => Ok(output),
+        Completion::Write(proposal, read) => edit::commit(&args, proposal, read, deadline).await,
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod edit_tests;

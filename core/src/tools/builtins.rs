@@ -59,6 +59,7 @@ pub(crate) const BUILTIN_MODULES: &[&dyn BuiltinModule] = &[
     &sub_agent::SubAgentModule,
     &cont::ContinueModule,
     &code::CodeModule,
+    &code::CodeEditModule,
 ];
 
 /// Register every builtin module into `r`, enabled or not, each under its id.

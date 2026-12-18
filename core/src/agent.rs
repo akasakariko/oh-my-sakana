@@ -658,6 +658,16 @@ impl AgentState {
             .await
     }
 
+    /// Pin the enabled native write implementation. A disabled or shadowed
+    /// built-in must not turn a fixed project write into a plugin invocation.
+    pub(crate) fn code_file_writer(&self) -> Option<Arc<crate::tools::tooldefs::ToolImpl>> {
+        let tool =
+            self.registry()
+                .get_impl("write_file", &self.tool_activation, &self.tool_services)?;
+        (!self.planning && matches!(&*tool, crate::tools::tooldefs::ToolImpl::AsyncFn(_)))
+            .then_some(tool)
+    }
+
     pub(crate) fn native_read_allowed(&self, name: &str) -> bool {
         !self.planning
             && !self.tool_activation.tool_disabled(name)

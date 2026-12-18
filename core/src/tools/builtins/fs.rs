@@ -299,14 +299,25 @@ define_tool!(
     args = {
         path: String => ( type = "string", description = "Path to the file."),
         content: String => ( type = "string", description = "Full file contents to write."),
+        fixed_project_path: Option<bool> => ( type = "boolean", description = "Require a relative project path and refuse symlinked targets or parent directories."),
     },
     required = ["path", "content"],
     spec_fn = write_file_spec,
-    async fn write_file(args, cwd, policy, _cancel) {
+    async fn write_file(args, cwd, policy, cancel) {
         let full = cwd.join(&args.path).clean();
         let bytes = args.content.len();
         let policy = policy.clone();
-        tokio::task::spawn_blocking(move || policy.confined_write(&full, args.content.as_bytes()))
+        let path = std::path::PathBuf::from(&args.path);
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                anyhow::bail!(crate::error::ToolCancelled("write cancelled"));
+            }
+            if args.fixed_project_path == Some(true) {
+                policy.fixed_project_write(&cwd, &path, args.content.as_bytes())
+            } else {
+                policy.confined_write(&full, args.content.as_bytes())
+            }
+        })
             .await
             .context("join atomic write")??;
         Ok(ToolOutput::text(format!(
