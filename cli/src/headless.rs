@@ -280,6 +280,7 @@ pub async fn run(
 
     // Drop the conversation explicitly (cascades core shutdown) before exit.
     drop(convo);
+    sakanacode_core::flush_local_trace();
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
