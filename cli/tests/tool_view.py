@@ -69,11 +69,99 @@ def exercise(binary, root, port):
         see("Ask")
 
 
+class MarkerFixture(Fixture):
+    """Only loopback, with deterministic synthetic tools, never credentials."""
+    def do_POST(self):
+        if self.path != "/responses":
+            return self.send_error(404)
+        json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.step += 1
+
+        def call(index, name, **args):
+            return {"type": "response.output_item.done", "output_index": index, "item": {
+                "type": "function_call", "call_id": f"mark-{self.server.step}-{index}",
+                "name": name, "arguments": json.dumps(args)}}
+
+        if self.server.step == 1:
+            events = [call(0, "read_file", path="界面.txt"),
+                      call(1, "read_file", path="missing.txt"),
+                      call(2, "bash", command="printf '完成'"),
+                      call(3, "write_file", path="改动.txt", content="新内容")]
+        elif self.server.step == 3:
+            events = [call(0, "bash", command="printf ready > started; exec sleep 45")]
+        else:
+            events = [{"type": "response.output_text.delta", "delta": "marker-finished"}]
+        events.append({"type": "response.completed", "response": {}})
+        self.reply("text/event-stream", "".join("data: " + json.dumps(e) + "\n\n"
+                                                for e in events).encode())
+
+
+def markers(binary, root, port):
+    """An interrupted shell remains cancelled after resume on a narrow, colorless TTY."""
+    work = root / "work"
+    cfg = root / "config"
+    work.mkdir()
+    cfg.mkdir()
+    (work / ".sakana").mkdir()
+    (work / ".sakana/config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
+    # A successful read can return these exact bytes; never mistake that for a cancellation.
+    (work / "界面.txt").write_text("error: cancelled")
+    (cfg / "providers.json").write_text(json.dumps({"providers": [{
+        "id": "local", "base_url": f"http://127.0.0.1:{port}", "reasoning_efforts": ["low"],
+    }]}))
+    env = {"HOME": str(root), "PATH": os.defpath, "SAKANA_HOME": str(cfg),
+           "SAKANA_THEME": "dark", "TERM": "xterm-256color"}
+    if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+        env["XDG_CACHE_HOME"] = cache
+    opts = ("--model", "local/local", "--no-web-search")
+    with terminal(binary, env, work, *opts, columns=54) as (send, see, _, submit, _stream):
+        see("Ask")
+        submit("marker fixture")
+        see("marker-finished")
+        see("◆ Read  界面.txt")
+        see("◆ Wrote  改动.txt")
+        see("│ 完成")
+        assert (work / "改动.txt").read_text() == "新内容"
+        submit("marker interrupt")
+        # The dispatch actually entered the shell; observing its begin event alone
+        # would let a fast Escape test cancellation before the command even runs.
+        deadline = time.monotonic() + 20
+        while not (work / "started").exists():
+            assert time.monotonic() < deadline, "synthetic shell did not start"
+            time.sleep(.05)
+        see("◆ Ran")
+        send(b"\x1b")
+        see("cancelled")
+        see("Interrupted")
+    session = next((work / ".sakana/sessions").glob("*.jsonl"))
+    rows = [json.loads(line) for line in session.read_text().splitlines()]
+    marked = [r for r in rows if r.get("tool_interruption") == "cancelled"]
+    assert len(marked) == 1 and marked[0]["tool_call_id"] == "mark-3-0", marked
+    with terminal(binary, {**env, "NO_COLOR": "1"}, work, *opts, "resume", session.stem,
+                  columns=54) as (send, see, *_):
+        see("◆ Read  界面.txt")
+        see("◆ Read  failed")
+        see("◆ Ran  cancelled")
+        see("● marker-finished")  # assistant marker is independent
+        send(b"\x0f")
+        see("Tool calls")
+        see("◆ Ran  cancelled")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Fixture) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             exercise(str(Path(sys.argv[1]).resolve()), Path(tmp), server.server_port)
+        finally:
+            server.shutdown()
+
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), MarkerFixture) as server:
+        server.step = 0
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            markers(str(Path(sys.argv[1]).resolve()), Path(tmp), server.server_port)
         finally:
             server.shutdown()

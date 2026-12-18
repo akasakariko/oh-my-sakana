@@ -130,8 +130,8 @@ impl Runtime {
                 }
                 None => return Flow::Quit, // input thread ended
             },
-            maybe_core = self.convo.next_event() => match maybe_core {
-                Some(ev) => self.app.on_core_event(ev),
+            maybe_core = self.convo.next_event_with_interruption() => match maybe_core {
+                Some((ev, interruption)) => self.app.on_core_event_with_interruption(ev, interruption),
                 None => return Flow::Quit, // session gone
             },
             changed = async { self.models_rx.as_mut().expect("guarded").recv().await },
@@ -163,15 +163,15 @@ impl Runtime {
         self.drain_core_events().await
     }
 
-    /// Each `next_event()` poll acts as a try-recv — the ready() arm wins as
+    /// Each `next_event_with_interruption()` poll acts as a try-recv — the ready() arm wins as
     /// soon as the queue is empty, and the batch is folded into one repaint
     /// at the loop top.
     async fn drain_core_events(&mut self) -> Flow {
         for _ in 0..64 {
             tokio::select! {
                 biased;
-                maybe_core = self.convo.next_event() => match maybe_core {
-                    Some(ev) => self.app.on_core_event(ev),
+                maybe_core = self.convo.next_event_with_interruption() => match maybe_core {
+                    Some((ev, interruption)) => self.app.on_core_event_with_interruption(ev, interruption),
                     None => return Flow::Quit,
                 },
                 _ = std::future::ready(()) => break,

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use super::super::clipboard::Delivery;
 use super::super::tool::Item;
 use super::ToolView;
+use crate::tui::toolcard::CardStatus;
 
 #[derive(Default)]
 pub(super) struct Filters {
@@ -34,7 +35,14 @@ impl Filters {
         for item in items {
             if !item.is_call() {
                 prompt = Some(item);
-            } else if (self.failed && matches!(item, Item::Tool { is_error: true, .. }))
+            } else if (self.failed
+                && matches!(
+                    item,
+                    Item::Tool {
+                        status: CardStatus::Error,
+                        ..
+                    }
+                ))
                 || (self.running && item.is_running())
             {
                 kept.extend(prompt.take());

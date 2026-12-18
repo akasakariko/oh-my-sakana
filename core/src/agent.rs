@@ -26,7 +26,7 @@ use crate::policy::Policy;
 use crate::project_config::{
     project_config_path, MiddlewareActivation, ToolActivation, ToolServiceActivation,
 };
-use crate::protocol::{Event, EventMsg, UserInputPayload};
+use crate::protocol::{Event, EventMsg, ToolInterruption, UserInputPayload};
 use crate::session::store::SessionStore;
 use crate::session::Session;
 use crate::tools::capability::ToolCapability;
@@ -61,6 +61,10 @@ struct Mailbox {
     messages: Vec<(MailType, Message)>,
 }
 
+/// In-process local metadata travels with the exact event, without altering
+/// the public protocol shape or event correlation ids.
+pub(crate) type FrontendEvent = (Event, Option<ToolInterruption>);
+
 #[derive(Clone, Debug, Default)]
 pub(crate) enum EventSender {
     /// default (null sender).
@@ -68,6 +72,8 @@ pub(crate) enum EventSender {
     Null,
     /// mpsc channel for publishing events (mainly for connecting to outside (front-end))
     Channel(UnboundedSender<Event>),
+    /// In-process frontends additionally receive typed tool interruption metadata.
+    Frontend(UnboundedSender<FrontendEvent>),
     /// weak-pointer to other agent. this is used for inter-agent communication.
     AgentMailbox(Weak<AgentState>),
 }
@@ -82,14 +88,20 @@ impl EventSender {
         match self {
             Self::Null => false,
             Self::Channel(tx) => !tx.is_closed(),
+            Self::Frontend(tx) => !tx.is_closed(),
             Self::AgentMailbox(agent) => agent.strong_count() > 0,
         }
     }
 
-    pub fn send(&self, event: Event) -> Result<(), anyhow::Error> {
+    fn send(
+        &self,
+        event: Event,
+        interruption: Option<ToolInterruption>,
+    ) -> Result<(), anyhow::Error> {
         match self {
             Self::Null => Ok(()),
             Self::Channel(tx) => tx.send(event).map_err(anyhow::Error::from),
+            Self::Frontend(tx) => tx.send((event, interruption)).map_err(anyhow::Error::from),
             Self::AgentMailbox(agent) => {
                 #[allow(
                     clippy::wildcard_enum_match_arm,
@@ -742,11 +754,23 @@ impl AgentState {
     }
 
     pub fn emit(&self, id: &str, msg: crate::protocol::EventMsg) {
-        drop(self.tx_event.send(Event {
-            id: id.to_owned(),
-            sender_id: self.agent_id.clone(),
-            msg,
-        }));
+        self.emit_with_interruption(id, msg, None);
+    }
+
+    pub(crate) fn emit_with_interruption(
+        &self,
+        id: &str,
+        msg: EventMsg,
+        interruption: Option<ToolInterruption>,
+    ) {
+        drop(self.tx_event.send(
+            Event {
+                id: id.to_owned(),
+                sender_id: self.agent_id.clone(),
+                msg,
+            },
+            interruption,
+        ));
     }
 
     pub(crate) fn middleware_host(&self) -> &MiddlewareHost {
@@ -1063,14 +1087,17 @@ mod tests {
         let sender = EventSender::AgentMailbox(Arc::downgrade(&state));
 
         sender
-            .send(Event {
-                id: "subtask".to_owned(),
-                sender_id: "agent-child".to_owned(),
-                msg: EventMsg::AgentMessage {
-                    text: " \n".to_owned(),
-                    response_id: None,
+            .send(
+                Event {
+                    id: "subtask".to_owned(),
+                    sender_id: "agent-child".to_owned(),
+                    msg: EventMsg::AgentMessage {
+                        text: " \n".to_owned(),
+                        response_id: None,
+                    },
                 },
-            })
+                None,
+            )
             .unwrap();
 
         assert!(state.take_mail().is_empty());
@@ -1095,11 +1122,14 @@ mod tests {
             },
         ] {
             sender
-                .send(Event {
-                    id: "subtask".to_owned(),
-                    sender_id: "agent-child".to_owned(),
-                    msg,
-                })
+                .send(
+                    Event {
+                        id: "subtask".to_owned(),
+                        sender_id: "agent-child".to_owned(),
+                        msg,
+                    },
+                    None,
+                )
                 .unwrap();
         }
 
