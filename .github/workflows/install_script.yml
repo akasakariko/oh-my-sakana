@@ -189,7 +189,11 @@ jobs:
             & $oms update
             if ($LASTEXITCODE -ne 0) { throw 'oms update failed' }
             if ((& $oms --version).Trim() -ne 'oms 0.0.11') { throw 'updated version is not 0.0.11' }
-            if (Test-Path "$oms.old") { throw 'update left oms.exe.old behind' }
+            # By design the renamed running exe stays as .old until the
+            # next install/update cleans it up; it must be the old binary.
+            if (Test-Path "$oms.old") {
+              if ((& "$oms.old" --version).Trim() -ne 'oms 0.0.10') { throw 'oms.exe.old is not the old binary' }
+            }
             Write-Host 'install.ps1 and oms update end to end passed'
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
