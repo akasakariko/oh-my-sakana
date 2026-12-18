@@ -12,6 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WidgetBlock, Borders, Paragraph, Widget};
 
 use super::super::{theme, ui};
+use super::history_search::HistorySearch;
 use super::modes::mode_status;
 use super::slash;
 use super::App;
@@ -30,12 +31,18 @@ impl App {
 
     /// Two rules around the input, the input itself, and the status line.
     fn composer_height(&self, width: u16) -> u16 {
+        if self.history_search.is_some() {
+            return 4 + HistorySearch::PREVIEW_ROWS;
+        }
         3 + self.composer_rows(width).len().clamp(1, COMPOSER_MAX_ROWS) as u16
     }
 
     /// Scroll the palette within the space left above the composer, keeping
     /// the selection visible even when middleware adds more commands.
     fn palette_lines(&self, width: u16, available: u16) -> Vec<Line<'static>> {
+        if self.history_search.is_some() {
+            return Vec::new();
+        }
         let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
         if rows.is_empty() {
             return rows;
@@ -60,7 +67,11 @@ impl App {
             .min(height)
             .max(live + 4);
         let room = height.saturating_sub(base + 1) as usize;
-        let matches = slash::match_count(&self.composer.text, &self.ext_cmds);
+        let matches = if self.history_search.is_some() {
+            0
+        } else {
+            slash::match_count(&self.composer.text, &self.ext_cmds)
+        };
         base + matches.min(room) as u16
     }
 
@@ -178,11 +189,18 @@ impl App {
     /// Rules, not a box: with no side borders the caret sits in the marker
     /// column.
     fn render_composer_into(&mut self, buf: &mut Buffer, outer: Rect) -> Option<Position> {
-        let boxed = WidgetBlock::default()
+        let mut boxed = WidgetBlock::default()
             .borders(Borders::TOP | Borders::BOTTOM)
             .border_style(Style::default().fg(theme::dim()));
+        if self.history_search.is_some() && outer.width >= 41 {
+            boxed = boxed.title_bottom(" Ctrl+R older · Enter edit · Esc cancel ");
+        }
         let area = boxed.inner(outer);
         boxed.render(outer, buf);
+
+        if let Some(search) = &self.history_search {
+            return search.render(&self.history, buf, area);
+        }
 
         let caret = Span::styled("› ", Style::default().fg(theme::brand()));
         if self.composer.is_empty() {

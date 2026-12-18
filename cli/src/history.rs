@@ -63,8 +63,8 @@ impl History {
         }
     }
 
-    #[cfg(test)]
-    fn entries(&self) -> &[String] {
+    /// Saved prompts in chronological order.
+    pub(crate) fn entries(&self) -> &[String] {
         &self.entries
     }
 
