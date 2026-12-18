@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, Stdout};
 
 use super::event_log::EventLog;
-use super::schema::{command_execution, oneline, turn_failed, web_search, ItemIds, Metrics};
+use super::schema::{
+    command_execution, oneline, turn_failed, web_search, CommandPhase, ItemIds, Metrics,
+};
 use super::Options;
 use crate::web_search::{describe, Search, Searches};
 
@@ -148,7 +150,7 @@ pub async fn drain_turn(
                 let id = items.next();
                 let started = json!({
                     "type": "item.started",
-                    "item": command_execution(&id, tool, args, "", None),
+                    "item": command_execution(&id, tool, args, CommandPhase::Started),
                 });
                 open_tools.insert(call_id.clone(), (id, tool.clone(), args.clone()));
                 Some(started)
@@ -164,7 +166,7 @@ pub async fn drain_turn(
                     .unwrap_or_else(|| (items.next(), String::new(), String::new()));
                 Some(json!({
                     "type": "item.completed",
-                    "item": command_execution(&id, &tool, &args, output, *code),
+                    "item": command_execution(&id, &tool, &args, CommandPhase::Finished { output, exit_code: *code }),
                 }))
             }
             // Informational: the core is retrying a transient API failure.
