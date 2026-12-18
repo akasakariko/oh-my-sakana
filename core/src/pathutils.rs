@@ -26,6 +26,18 @@ pub fn native_separators(path: &str) -> PathBuf {
     }
 }
 
+/// A single native file name, with neither separator allowed on any platform.
+pub fn is_bare_file_name(name: &str) -> bool {
+    if name.contains(['/', '\\']) {
+        return false;
+    }
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
 /// Resolve symlinks while preserving native path prefixes and non-existent trailing components.
 ///
 /// A link target is walked as the system walks it: what it treats as a
@@ -258,6 +270,15 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     use super::*;
+
+    #[test]
+    fn bare_names_observe_platform_prefixes_and_both_separators() {
+        assert!(is_bare_file_name("helper.exe"));
+        for name in ["", ".", "..", "bin/file", r"bin\file", "helper/"] {
+            assert!(!is_bare_file_name(name), "{name}");
+        }
+        assert_eq!(is_bare_file_name("C:helper"), !cfg!(windows));
+    }
 
     /// Resolve a temporary directory to the path its filesystem walk starts from.
     ///
