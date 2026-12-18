@@ -19,20 +19,27 @@ impl ItemIds {
     }
 }
 
-/// A codex `command_execution` item. `exit_code: None` before the process
-/// exits (the `item.started` shape); the completed shape carries the code
-/// and its pass/fail status.
-pub fn command_execution(
-    id: &str,
-    tool: &str,
-    args: &str,
-    output: &str,
-    exit_code: Option<i32>,
-) -> Value {
-    let status = match exit_code {
-        None if output.is_empty() => "in_progress",
-        Some(c) if c != 0 => "failed",
-        _ => "completed",
+/// A non-process tool may finish with neither output nor an exit code.
+pub enum CommandPhase<'a> {
+    Started,
+    Finished {
+        output: &'a str,
+        exit_code: Option<i32>,
+    },
+}
+
+/// The lifecycle event, not its payload, determines whether the item is done.
+pub fn command_execution(id: &str, tool: &str, args: &str, phase: CommandPhase<'_>) -> Value {
+    let (output, exit_code, status) = match phase {
+        CommandPhase::Started => ("", None, "in_progress"),
+        CommandPhase::Finished { output, exit_code } => {
+            let failed = exit_code.is_some_and(|code| code != 0);
+            (
+                output,
+                exit_code,
+                if failed { "failed" } else { "completed" },
+            )
+        }
     };
     json!({
         "id": id,
@@ -159,15 +166,31 @@ mod tests {
         let mut ids = ItemIds::default();
         // A command's started/completed pair shares one item id.
         let id = ids.next();
-        let started = command_execution(&id, "bash", r#"{"command":"ls"}"#, "", None);
+        let started = command_execution(&id, "bash", r#"{"command":"ls"}"#, CommandPhase::Started);
         assert_eq!(started["id"], "item_0");
         assert_eq!(started["type"], "command_execution");
         assert_eq!(started["status"], "in_progress");
         assert_eq!(started["exit_code"], Value::Null);
-        let done = command_execution(&id, "bash", r#"{"command":"ls"}"#, "ok", Some(0));
+        let done = command_execution(
+            &id,
+            "bash",
+            r#"{"command":"ls"}"#,
+            CommandPhase::Finished {
+                output: "ok",
+                exit_code: Some(0),
+            },
+        );
         assert_eq!(done["id"], "item_0");
         assert_eq!(done["status"], "completed");
-        let failed = command_execution(&ids.next(), "bash", "{}", "boom", Some(2));
+        let failed = command_execution(
+            &ids.next(),
+            "bash",
+            "{}",
+            CommandPhase::Finished {
+                output: "boom",
+                exit_code: Some(2),
+            },
+        );
         assert_eq!(failed["id"], "item_1");
         assert_eq!(failed["status"], "failed");
 
