@@ -102,6 +102,19 @@ impl Retryable {
         })
     }
 
+    pub(super) fn for_summary(
+        self,
+        prefix: super::http::PreparedPrefix,
+        live: &[Message],
+        tools: &[ToolSpec],
+        batch: &[Message],
+    ) -> Option<Self> {
+        Some(Self {
+            inner: Box::new(self.inner.for_summary(prefix, live, tools, batch)?),
+            ..self
+        })
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         self.inner.model_id()
     }

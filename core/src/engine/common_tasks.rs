@@ -12,7 +12,9 @@ use crate::constants::agent::{
 use crate::error::Coded;
 use crate::error::CodedError;
 use crate::protocol::EventMsg;
-use crate::session::{approx_history_tokens, approx_token_count, Session, TurnRecovery};
+use crate::session::{
+    approx_history_tokens, approx_token_count, PriorStep, Session, Step, TurnRecovery,
+};
 use crate::transcript::CompactionReason;
 
 /// User message text from `history`, oldest first, excluding the system prefix
@@ -98,10 +100,17 @@ async fn stream_summary_with_trim(
     mut input: Vec<Message>,
     cancel: &CancellationToken,
     mut recovery: Option<&mut TurnRecovery>,
+    mut preferred: Option<crate::client::LlmClient>,
 ) -> Result<String, LlmError> {
     loop {
         match session
-            .stream_step(id, &mut input, None, cancel, recovery.as_deref_mut())
+            .stream_step(
+                id,
+                &mut input,
+                Step::Summary(preferred.take().map(Box::new)),
+                cancel,
+                recovery.as_deref_mut(),
+            )
             .await
         {
             Ok(reply) => return Ok(reply.message().content.clone().unwrap_or_default()),
@@ -188,10 +197,11 @@ pub async fn run_compaction(
     reason: CompactionReason,
     cancel: &CancellationToken,
     recovery: Option<&mut TurnRecovery>,
+    prior: Option<PriorStep>,
 ) -> Result<bool, Coded<anyhow::Error>> {
     use crate::local_trace::{Kind, Outcome, Span};
     let span = Span::start(Kind::Compaction);
-    let result = compact(session, id, reason, cancel, recovery).await;
+    let result = compact(session, id, reason, cancel, recovery, prior).await;
     span.finish(match result {
         Err(_) => Outcome::Error,
         Ok(false) if cancel.is_cancelled() => Outcome::Cancelled,
@@ -207,6 +217,7 @@ async fn compact(
     reason: CompactionReason,
     cancel: &CancellationToken,
     mut recovery: Option<&mut TurnRecovery>,
+    prior: Option<PriorStep>,
 ) -> Result<bool, Coded<anyhow::Error>> {
     let snapshot = session.messages();
     let user_messages = collect_user_messages(&snapshot);
@@ -221,12 +232,24 @@ async fn compact(
     let mut input = snapshot.clone();
     input.push(Message::user(SUMMARIZATION_PROMPT));
 
-    let summary = stream_summary_with_trim(session, id, input, cancel, recovery.as_deref_mut())
-        .await
-        .map_err(|e| {
-            let message = anyhow::anyhow!("compaction failed (reason={e})");
-            with_llm_code(message, &e)
-        })?;
+    let optimized = if let Some(prior) = prior {
+        session.checked_summary(id, &snapshot, prior).await
+    } else {
+        None
+    };
+    let summary = stream_summary_with_trim(
+        session,
+        id,
+        input,
+        cancel,
+        recovery.as_deref_mut(),
+        optimized,
+    )
+    .await
+    .map_err(|e| {
+        let message = anyhow::anyhow!("compaction failed (reason={e})");
+        with_llm_code(message, &e)
+    })?;
     if cancel.is_cancelled() {
         // Interrupted mid-summary: skip compacting this turn (not an error).
         return Ok(false);
@@ -283,8 +306,10 @@ async fn compact(
 pub fn spawn_compaction(session: Arc<Session>, id: String, reason: CompactionReason) {
     Arc::clone(&session).spawn_task(
         &id.clone(),
-        async move |session, cancel| match run_compaction(&session, &id, reason, &cancel, None)
-            .await
+        async move |session, cancel| match run_compaction(
+            &session, &id, reason, &cancel, None, None,
+        )
+        .await
         {
             Ok(_) => session.emit_turn_complete(&id),
             Err(e) => session.emit_turn_failed(&id, &e),
@@ -339,6 +364,7 @@ mod tests {
             CompactionReason::Manual,
             &CancellationToken::new(),
             None,
+            None,
         )
         .await
         .expect("trim must recover the compaction");
@@ -378,6 +404,7 @@ mod tests {
                 CompactionReason::Tokens,
                 &CancellationToken::new(),
                 Some(&mut recovery),
+                None,
             )
             .await;
             assert_eq!(result.is_ok(), compacts);

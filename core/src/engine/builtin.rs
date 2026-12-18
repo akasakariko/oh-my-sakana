@@ -89,6 +89,7 @@ pub async fn run_turn(
 
     // Off once compaction can't get under the limit, so steps aren't all re-summarized.
     let mut compaction_helps = true;
+    let mut previous = None;
     let mut recovery = session
         .agent_state()
         .recover_token_limits
@@ -111,6 +112,7 @@ pub async fn run_turn(
                 CompactionReason::Tokens,
                 cancel,
                 recovery.as_mut(),
+                previous.take(),
             )
             .await
             {
@@ -125,13 +127,14 @@ pub async fn run_turn(
             }
         }
 
-        let Ok(reply) = session
+        let Ok((reply, sent)) = session
             .call_llm_with_recovery(id, cancel, recovery.as_mut())
             .await
         else {
             return;
         };
 
+        previous = sent;
         let calls = reply.tool_calls.clone().unwrap_or_default();
         session.record(reply); // reply moved here.
 
@@ -508,6 +511,13 @@ mod tests {
     async fn unattended(
         responses: Vec<ResponseTemplate>,
     ) -> (Vec<wiremock::Request>, Vec<EventMsg>, Vec<Message>) {
+        unattended_transport(responses, true).await
+    }
+
+    async fn unattended_transport(
+        responses: Vec<ResponseTemplate>,
+        web: bool,
+    ) -> (Vec<wiremock::Request>, Vec<EventMsg>, Vec<Message>) {
         use wiremock::matchers::path;
         use wiremock::{Mock, MockServer};
 
@@ -521,8 +531,14 @@ mod tests {
                 .await;
         }
         let cwd = tempfile::tempdir().unwrap();
+        let provider = serde_json::from_value(
+            json!({"id":"fixture", "base_url":server.uri(),"reasoning_efforts":[]}),
+        )
+        .unwrap();
+        let http = crate::client::HttpClient::new(server.uri(), "test-key", "test-model")
+            .with_provider(&provider);
         let (mut agent, mut rx) = AgentState::test_with_cwd_and_event_rx(
-            LlmClient::new_http(server.uri(), "test-key", "test-model").with_retry(),
+            LlmClient::Http(http).with_web_search(web).with_retry(),
             cwd.path(),
         );
         Arc::get_mut(&mut agent).unwrap().recover_token_limits = true;
@@ -538,6 +554,104 @@ mod tests {
         assert_eq!(requests.len(), expected);
         let events = std::iter::from_fn(|| rx.try_recv().ok().map(|event| event.msg)).collect();
         (requests, events, session.messages())
+    }
+
+    #[tokio::test]
+    async fn compaction_prefix_is_exact_and_one_shot_after_a_tool_batch() {
+        let summary = [
+            json!({"type":"response.output_text.delta","delta":"remembered BLUE"}),
+            json!({"type":"response.completed","response":{"usage":{"input_tokens":55,"input_tokens_details":{"cached_tokens":17},"output_tokens":1,"total_tokens":56}}}),
+        ];
+        let (reqs, events, _) = unattended_transport(
+            vec![
+                sse(&[step("c1", "BLUE")], 1_000_000),
+                stream(summary.iter()),
+                text_reply("done"),
+            ],
+            false,
+        )
+        .await;
+        let first: Value = reqs[0].body_json().unwrap();
+        let compact: Value = reqs[1].body_json().unwrap();
+        let next: Value = reqs[2].body_json().unwrap();
+        let prefix = first["input"].as_array().unwrap();
+        let input = compact["input"].as_array().unwrap();
+        assert_eq!(&input[..prefix.len()], prefix);
+        assert_eq!(input.len(), prefix.len() + 3);
+        assert_eq!(input[prefix.len()]["call_id"], "c1");
+        assert_eq!(
+            input[prefix.len() + 1],
+            json!({"type":"function_call_output","call_id":"c1","output":"BLUE"})
+        );
+        assert_eq!(
+            input.last().unwrap()["content"],
+            crate::constants::agent::SUMMARIZATION_PROMPT
+        );
+        assert!(!first["tools"].as_array().unwrap().is_empty());
+        assert_eq!(first["tools"], compact["tools"]);
+        assert_eq!(compact["tool_choice"], "none");
+        assert!(next.get("tool_choice").is_none());
+        assert!(!has_tool_result(&reqs[2]));
+        assert!(has_user_text(&reqs[2], "remembered BLUE"));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            EventMsg::TokenUsage {
+                total_cached_input_tokens: 17,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn incompatible_summary_falls_back_without_tools_or_fake_cache_usage() {
+        // The provider either rejects inert schemas or returns a call despite
+        // tool_choice=none. Neither path may execute that call or lose the result.
+        for rejected in [
+            ResponseTemplate::new(422),
+            stream([json!({"type":"response.failed","response":{"error":{"code":"unsupported_parameter","message":"tool_choice not supported"}}})].iter()),
+            sse(&[step("never-run", "NO")], 10),
+        ] {
+            let (reqs, events, _) = unattended_transport(
+                vec![
+                    sse(&[step("c1", "BLUE")], 1_000_000),
+                    rejected,
+                    text_reply("kept BLUE"),
+                    text_reply("done"),
+                ],
+                false,
+            )
+            .await;
+            assert_eq!(reqs[1].body_json::<Value>().unwrap()["tool_choice"], "none");
+            let fallback: Value = reqs[2].body_json().unwrap();
+            assert!(fallback.get("tool_choice").is_none() && fallback.get("tools").is_none());
+            assert!(has_tool_result(&reqs[2]));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, EventMsg::ToolCallEnd { .. }))
+                    .count(),
+                1
+            );
+            assert!(events.iter().any(|e| matches!(
+                e,
+                EventMsg::TokenUsage {
+                    total_cached_input_tokens: 0,
+                    ..
+                }
+            )));
+        }
+        let (reqs, _, _) = unattended(vec![
+            sse(&[step("c1", "BLUE")], 1_000_000),
+            text_reply("kept BLUE"),
+            text_reply("done"),
+        ])
+        .await;
+        assert!(reqs[0].body_json::<Value>().unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["type"] == "web_search"));
+        assert!(reqs[1].body_json::<Value>().unwrap().get("tools").is_none());
     }
 
     #[tokio::test]
