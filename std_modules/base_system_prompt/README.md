@@ -1,6 +1,6 @@
 # base_system_prompt
 
-`base_system_prompt` is an embedded Sakana Code middleware that renders the leading
+`base_system_prompt` is a built-in OMS middleware that renders the leading
 system prompt from a MiniJinja template before every model call. The rendered
 template is authoritative: the previous base system prompt is not appended.
 

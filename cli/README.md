@@ -1,6 +1,6 @@
 # oms
 
-The terminal frontend for [sakanacode-core](../core/README.md). The core
+`oms` is the [Oh My Sakana](../README.md) terminal frontend for [sakanacode-core](../core/README.md). The core
 library runs in-process and owns the agent logic.
 
 See the **[CLI user guide](../docs/USER_GUIDE.md#1-interactive-cli-oms-tui)**
@@ -66,7 +66,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/status` | Show the session, model, reasoning effort, workspace, permissions, network, and web search state |
 | `/login` | Sign in with ChatGPT for this session or renew your ChatGPT login |
 | `/usage` | Show plan usage percentages and when limits reset |
-| `/model [name]` | Switch the model and reasoning effort |
+| `/model [name]` | Choose a model and reasoning effort, or switch directly with `/model provider/model` |
 | `/effort [level]` | Choose a reasoning effort supported by the current model |
 | `/plan [task]` | [Review a plan](../docs/USER_GUIDE.md#plan-before-coding-oms), then implement here or in a fresh session |
 | `/init` | [Create an `AGENTS.md` guide](../docs/USER_GUIDE.md#project-instructions-oms) in this workspace if absent |
@@ -79,7 +79,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/resume` | Reopen a past session in this workspace |
 | `/fork` | Continue in a copy of this session |
 | `/rename <name>` | Name this session so `/resume` can find it |
-| `/exit` (alias: `/quit`) | Quit Sakana Code |
+| `/exit` (alias: `/quit`) | Exit OMS |
 
 ### Keyboard shortcuts
 
@@ -89,6 +89,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
+| `Ctrl+L` | Start ChatGPT sign-in when available, preserving the draft |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
 | `Ctrl+Z` | Undo the last composer edit |
@@ -106,12 +107,16 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 
 Use `oms exec [PROMPT]` or `-p` / `--prompt [PROMPT]` for non-interactive
 automation and shell pipelines. Omit `PROMPT` (or pass `-`) to read the prompt
-from `stdin`:
+from `stdin`.
 
 Headless runs load repository instructions without a trust prompt. Only run
 them on code you trust. For untrusted code, use an isolated CI runner without
 access to sensitive credentials and with restricted network access.
-`--deny-network` limits shell commands, not Sakana Code's own model connection.
+`--deny-network` limits network access for sandboxed shell commands. OMS can still contact the model provider.
+
+On Windows, the PowerShell tool currently requires Full Access. Read Only and
+Workspace Write refuse PowerShell commands. Run `oms doctor` to inspect the
+sandbox available on your system.
 
 ```sh
 # Direct prompt
@@ -131,7 +136,7 @@ oms exec "generate release notes" --json -o RELEASE_NOTES.md
 | --- | --- |
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (shorthand for `exec`) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Working directory for the session |
-| `--model <NAME>` | Override the model for this run (over `SAKANA_MODEL`) |
+| `--model <NAME>` | Select a model ID or `provider/model` for this run, overriding `SAKANA_MODEL` |
 | `--effort <NAME>` | Override `SAKANA_REASONING_EFFORT` for this run |
 | `--permission-mode <MODE>` | Sandbox mode: `read-only`, `workspace-write` (default), or `full-access` |
 | `--yolo` | Shorthand for `--permission-mode full-access` |
@@ -265,8 +270,13 @@ contacting GitHub or replacing the binary.
 
 ## Build
 
+The Cargo package is `sakanacode` and the executable is `oms`. The CLI uses
+[prebuilt components](../core/README.md#embedded-modules) from this checkout.
+To build from the repository root and run the local binary:
+
 ```bash
 cd cli
 cargo build --release
 cargo test
+cargo run --release -- --version
 ```

@@ -1,8 +1,9 @@
-# Contributing to Sakana Code
+# Contributing to Oh My Sakana (OMS)
 
 [English](CONTRIBUTING.md) | [日本語](CONTRIBUTING_JA.md)
 
-We welcome issues and pull requests, but we make no commitment to review,
+We welcome [issues](https://github.com/akasakariko/oh-my-sakana/issues) and
+pull requests for OMS, but we make no commitment to review,
 respond to, or merge any contribution. We only process what aligns with our
 current priorities, and we may merge a PR directly, close it without review,
 or adapt it in an internal change. Please do not include secrets or private
@@ -20,14 +21,14 @@ the maintainer on triage duty on a best-effort basis.
 If we need more information, a maintainer adds the `needs-info` label. An issue
 that waits on a reply for 7 days is closed automatically, and you can reopen it
 at any time. Do not include secrets or private data, and do not report security
-vulnerabilities in an issue (see [SECURITY.md](SECURITY.md)).
+vulnerabilities in an issue (see [Support](SUPPORT.md#security-vulnerabilities)).
 
 ## Pull requests
 
 - Link the confirmed issue.
 - Keep changes focused and explain how you tested them.
 - Add third-party code or assets only if their licenses permit use and
-  redistribution with Sakana Code. Identify each component's source, version,
+  redistribution with OMS. Identify each component's source, version,
   license, and required notices in the PR.
 - Sign off every non-merge commit (`git commit -s`).
 
@@ -44,5 +45,4 @@ to submit it before opening a PR.
 
 ## Security
 
-Do not report vulnerabilities in public issues or PRs. See
-[SECURITY.md](SECURITY.md).
+Do not report vulnerabilities in public issues or PRs. See [OMS support](SUPPORT.md#security-vulnerabilities) for guidance on reports affecting upstream Sakana Code.

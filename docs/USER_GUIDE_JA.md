@@ -2,7 +2,7 @@
 
 [English](USER_GUIDE.md) | [日本語](USER_GUIDE_JA.md)
 
-Oh My Sakana（OMS）は macOS と Linux で動作するターミナル向けコーディングエージェントです。対話型の `oms` とヘッドレス実行の `oms exec` は、同じ Rust コア（`sakanacode-core`）、スキル、WebAssembly プラグインを使用します。
+Oh My Sakana（OMS）は macOS、Linux、Windows（x86_64）で動作するターミナル向けコーディングエージェントです。対話型の `oms` とヘッドレス実行の `oms exec` は、同じ Rust コア（`sakanacode-core`）、スキル、WebAssembly プラグインを使用します。
 
 ---
 
@@ -31,7 +31,7 @@ Oh My Sakana（OMS）は macOS と Linux で動作するターミナル向けコ
 
 ### インストールと認証
 
-[macOS・Linux 向けのビルド済みバイナリ](../README_JA.md#インストール)では、`oms update --check` でバージョンを比較し、`oms update` で新しい安定版に更新できます。自動更新は行いません。
+[macOS・Linux・Windows 向けのビルド済みバイナリ](../README_JA.md#インストール)では、`oms update --check` でバージョンを比較し、`oms update` で新しい安定版に更新できます。自動更新は行いません。
 
 ソースからインストールまたは更新する場合は、次のコマンドを実行します。
 
@@ -39,7 +39,9 @@ Oh My Sakana（OMS）は macOS と Linux で動作するターミナル向けコ
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-ChatGPT でログインする場合は[認証手順](../cli/README.md#auth--environment)を参照してください。API キーを使う場合は、プロバイダーの環境変数から読み取ります。既定の Sakana API を利用する場合は、シェルまたは起動スクリプトで `SAKANA_API_KEY` を設定してください。ローカルの Responses API サーバーを使う場合は、接続先とモデル ID を指定し、サーバーが認証を要求する場合にのみキーを設定します。
+プロバイダーを設定していない場合は、`oms` を起動し、`/login` で ChatGPT にログインできます。入力中の下書きを残すには `Ctrl+L` を押します。保存済みの認証情報を更新するには `/login renew` を使います。次回の起動時やスクリプトでの利用については[認証手順](../cli/README.md#auth--environment)を参照してください。
+
+API キーを使う場合は、プロバイダーの環境変数から読み取ります。既定の Sakana API を利用する場合は、シェルまたは起動スクリプトで `SAKANA_API_KEY` を設定してください。ローカルの Responses API サーバーを使う場合は、接続先とモデル ID を指定し、サーバーが認証を要求する場合にのみキーを設定します。
 
 ```sh
 export SAKANA_BASE_URL=http://127.0.0.1:8000/v1
@@ -48,6 +50,8 @@ oms doctor            # モデルにリクエストを送信せずに設定を�
 ```
 
 独自の接続先を指定してキーを設定しない場合、`Authorization` ヘッダーは送信されません。ヘッドレス実行やセッションの再開にも同じ設定が適用されます。
+
+[DeepSeek、OpenCode Go、Command Code GOAT](PROVIDER_PRESETS.md) を使う場合は、各サービスの API キーを環境変数に設定します。`~/.sakana/providers.json` で[複数のプロバイダー](../cli/README.md#multiple-providers)を有効にすると、`/model` で一覧を開くか、`/model provider/model` で直接切り替えられます。
 
 ### セッションの開始と再開
 
@@ -71,12 +75,14 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 | コマンド | 説明 |
 | --- | --- |
 | `/help` | 利用可能なスラッシュコマンドとキーショートカットの一覧を表示 |
+| `/login` | ChatGPT にログイン。再認証には `/login renew` を使用 |
 | `/status` | セッションID/名前、モデル、推論エフォート、ワークスペース、権限モード、ネットワーク、Web検索状態を表示 |
 | `/usage` | プランの利用率および制限リセット日時の確認 |
 | `/model [name]` | モデルと推論エフォートの選択ピッカーを開く（または直接指定） |
 | `/effort [level]` | 推論エフォートを切り替え（`high`, `xhigh`） |
 | `/plan [タスク]` | 実装の前に計画を確認し、現在の会話または新しい会話で実行する |
 | `/goal [目標]` | セッションの目標を設定・確認。`pause` で一時停止、`resume` で再開、`clear` で解除 |
+| `/init` | 作業ディレクトリに `AGENTS.md` がない場合に作成 |
 | `/learn [指示]` | ルールまたはスキルを提案し、差分を確認してから承認・修正・破棄する |
 | `/compact` | 会話コンテキストを要約圧縮してトークン容量を確保 |
 | `/copy` | 直前の応答をクリップボードにコピー |
@@ -144,6 +150,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | 送信せずに改行を挿入 |
 | `Up` / `Down` | 複数行の下書き内を行移動（先頭・末尾で行移動するとプロンプト入力履歴を呼び出し） |
 | `Shift+Tab` | 権限モードを `workspace-write` と `read-only` で切り替え（`full-access` からは `workspace-write` に戻る） |
+| `Ctrl+L` | ログインできる状態で下書きを残したまま ChatGPT の認証を開始 |
 | `Ctrl+G` | 現在の下書きを `$VISUAL` または `$EDITOR` で編集 |
 | `Ctrl+O` | ツール呼び出しビューを開く：このセッションのツール呼び出しを一覧表示し、選択中の呼び出しのコマンドと出力を全文表示（`Esc` でチャットに戻る。実行中のターンは止まらない） |
 | `Ctrl+Z` | 直前の入力を取り消す（Undo） |
@@ -164,6 +171,8 @@ TUI 待機中に `Shift+Tab` で `workspace-write` と `read-only` を切り替�
 - **`workspace-write`（デフォルト）：** ファイル書き込みやシェル実行は対象ワークスペースおよび一時フォルダ内に制限されます。`.git/hooks`、`.git/config`、`.cargo/config.toml`、`.sakana` などの重要設定ファイルは書き換えから保護されます。シェルの外部ネットワーク接続は標準で許可されます（`--deny-network` で拒否可能）。
 - **`read-only`：** ファイルの読み取りのみ可能で、書き込みは禁止されます。シェルの外部ネットワーク接続は標準で許可されます（`--deny-network` で拒否可能）。
 - **`full-access`（または `--yolo`）：** OS のサンドボックス保護を無効化し、全領域へのアクセスを許可します。
+
+Windows では現在、Read Only と Workspace Write で PowerShell コマンドを実行できません。Full Access ではサンドボックスの制限が解除されます。`oms doctor` で設定を確認できます。
 
 macOS では、シェルのサンドボックス化に `/usr/bin/sandbox-exec` を使用します。Linux 6.2 以降では、Landlock と seccomp が常に適用されます。
 
@@ -232,7 +241,8 @@ cat prompt.txt | oms exec -
 | --- | --- |
 | `SAKANA_API_KEY` | モデルリクエストの認証に使用する API キー（既定の API では必須） |
 | `SAKANA_BASE_URL` | API ベース URL（デフォルト: `https://api.sakana.ai/v1`） |
-| `SAKANA_MODEL` | デフォルトで使用するモデル名 |
+| `SAKANA_PROVIDER` | 既定のプロバイダー ID（`chatgpt`、`deepseek` など） |
+| `SAKANA_MODEL` | 既定のモデル ID または `provider/model` |
 | `SAKANA_REASONING_EFFORT` | デフォルトの推論エフォート（`high`, `xhigh`） |
 | `SAKANA_HOME` | 設定、セッション、スキルの基底ディレクトリ（デフォルト: `~/.sakana`） |
 | `SAKANA_THEME` | CLI の配色パレットを強制（`dark` または `light`） |

@@ -1,6 +1,6 @@
 # Read-before-write enforcer middleware
 
-A Sakana Code WASM middleware (Rust) that refuses to overwrite an existing file
+An OMS WebAssembly middleware (Rust) that refuses to overwrite an existing file
 the session has neither read nor written — and says why, so the model can fix it
 on the next turn.
 
@@ -123,16 +123,11 @@ enforcement:
 
 ## Build
 
-Requires [`cargo component`](https://github.com/bytecodealliance/cargo-component):
-
-```sh
-cargo install cargo-component
-./compile.sh
-```
-
-This produces `read_before_write.wasm` next to `manifest.toml`. `core`'s
-`build.rs` builds and embeds the component on its own, so a plain
-`cargo build -p sakanacode-core` picks up source changes here.
+OMS ships a prebuilt `read_before_write.wasm` next to `manifest.toml`.
+After editing this module, follow the [component rebuild example](../../core/README.md#embedded-modules)
+from the repository root. It builds this module, copies the binary into
+`std_modules/read_before_write/`, and rebuilds the CLI. Building the core
+alone only embeds the existing binary.
 
 ## Enable / disable in a project
 

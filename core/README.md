@@ -1,10 +1,9 @@
 # sakanacode-core
 
-Frontend-agnostic runtime for Sakana Code. It owns the agent loop, sessions and
+Oh My Sakana (OMS) uses this Rust library for the agent loop, sessions and
 transcripts, the model client, built-in and Wasm tools, sandbox policy,
 middleware and engine hooks, credentials, and configuration. Frontends drive it
-in-process through `Conversation::spawn`; the `oms` CLI is one such frontend
-and contains no agent logic of its own.
+in-process through `Conversation::spawn`. The `oms` CLI is one such frontend.
 
 This file is included as the crate's rustdoc (`src/lib.rs`), so it doubles as
 the API landing page.
@@ -12,13 +11,16 @@ the API landing page.
 ## Requirements
 
 - Rust (stable) and a native C/C++ build toolchain.
-- `cargo-component` (`cargo install cargo-component --locked`) and the
-  `wasm32-wasip1` target (`rustup target add wasm32-wasip1`). `build.rs`
-  compiles the Rust modules in `../std_modules` and embeds them, so both are
-  build dependencies.
+- The repository includes prebuilt WebAssembly components. `core/build.rs`
+  embeds them without invoking a Wasm compiler. Only install the toolchain
+  in [Embedded modules](#embedded-modules) if you need to rebuild them.
+- On Windows, make sure Git checked out the links in `core/embedded_wasm`
+  and `core/protocol` as links. For a checkout with plain text placeholders,
+  see the Windows job in `.github/workflows/rust_codehealth.yml`.
 - macOS uses `/usr/bin/sandbox-exec` for sandboxed `bash`. Linux uses Landlock
-  (kernel 6.2+) and, when available, bubblewrap for extra protection; older
-  kernels cannot enforce the sandbox, so only Full Access works there.
+  (kernel 6.2+) and, when available, bubblewrap for extra protection. Older
+  kernels cannot run confined shell commands. On Windows, the PowerShell tool
+  currently requires Full Access.
 
 ## Build and test
 
@@ -31,12 +33,12 @@ cargo fmt --manifest-path core/Cargo.toml -- --check
 
 The crate enables a broad set of Clippy lints, and CI treats warnings as
 errors. Linux sandbox tests use bubblewrap when it is installed and fall back
-to Landlock alone otherwise.
+to Landlock and seccomp otherwise.
 
 The `keychain` feature is off by default. It stores credentials in the OS
 credential store instead of `$SAKANA_HOME/credentials.json`; unsigned macOS
 builds prompt for the login password after every rebuild, so normal
-development keeps it off and official releases enable it.
+development keeps it off.
 
 ## Using it
 
@@ -109,10 +111,10 @@ running turn to stop.
 | Variable | Effect |
 | --- | --- |
 | `SAKANA_HOME` | Base directory for config, sessions, and credentials (default `~/.sakana`). |
-| `SAKANA_PROVIDER` | Set to `chatgpt` to use a saved ChatGPT subscription with the public OpenAI API. |
+| `SAKANA_PROVIDER` | Select a provider by ID, such as `chatgpt` for a saved ChatGPT login or `deepseek` for the DeepSeek preset. |
 | `SAKANA_CHATGPT_ACCOUNT` | Local account label for ChatGPT sign-in and requests (default `default`). |
-| `SAKANA_API_KEY` | For API key providers, `LlmClient::from_env` falls back to the system credential. The CLI reads keys only from the provider environment. |
-| `SAKANA_MODEL` | Default model id. |
+| `SAKANA_API_KEY` | Key for the default Sakana API. `LlmClient::from_env` can fall back to a stored key for the bundled endpoint. The CLI reads API keys from the environment. |
+| `SAKANA_MODEL` | Model ID or `provider/model`. |
 | `SAKANA_REASONING_EFFORT` | Default reasoning effort. |
 | `SAKANA_MAX_RETRIES` | Overrides the default retry budget. |
 
@@ -128,18 +130,24 @@ pair or an unknown `kind` is a build error. The `*.wasm` entries are symlinks to
 components built in `std_modules/`, so the embedded set changes as soon as a
 module is rebuilt.
 
-Build a module with `cargo component build --release` and copy
-`target/wasm32-wasip1/release/<name>.wasm` next to its `manifest.toml` (some
-modules ship a `compile.sh` that does this). Then link it into the embedded set:
+To rebuild an existing component after editing its Rust source, run these
+commands from the repository root in a POSIX shell. Replace
+`read_before_write` with the module directory name as needed.
 
 ```sh
-for manifest in std_modules/*/Cargo.toml; do
-  d=$(dirname "$manifest")
-  n=$(basename "$d")
-  ln -sf "../../std_modules/$n/$n.wasm" "core/embedded_wasm/$n.wasm"
-  ln -sf "../../std_modules/$n/manifest.toml" "core/embedded_wasm/$n.toml"
-done
+cargo install cargo-component --locked
+rustup target add wasm32-wasip1
+name=read_before_write
+dir="std_modules/$name"
+out="$PWD/target/oms-components"
+CARGO_TARGET_DIR="$out" cargo component build --release --manifest-path "$dir/Cargo.toml"
+cp "$out/wasm32-wasip1/release/$name.wasm" "$dir/$name.wasm"
+cargo build --manifest-path cli/Cargo.toml
 ```
+
+For a new component, add links for both the binary and the manifest under
+`core/embedded_wasm/` before building the CLI. Existing modules already have
+these links. Run `cargo run --manifest-path cli/Cargo.toml -- module list` to inspect the loaded modules.
 
 The bundled modules are middleware and tool components; a frontend selects an
 engine with `EngineBuilder`.
@@ -169,6 +177,6 @@ on the tagged `type` field.
 
 ## License
 
-First-party Sakana Code code is licensed under the
-[Apache License, Version 2.0](https://github.com/SakanaAI/SakanaCode/blob/main/LICENSE).
+First-party code in this repository is licensed under the
+[Apache License, Version 2.0](https://github.com/akasakariko/oh-my-sakana/blob/main/LICENSE).
 Third-party code and assets keep their own licenses.

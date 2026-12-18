@@ -1,6 +1,6 @@
 # Session title middleware
 
-A Sakana Code WASM middleware that suggests short titles for sessions based
+An OMS WebAssembly middleware that suggests short titles for sessions based
 on what the conversation is about, rather than just the first message.
 
 ## How it works
@@ -58,11 +58,11 @@ and also leave the system prompt unchanged.
 
 ## Build and tests
 
-`core/build.rs` builds and embeds this component along with the other standard
-modules. To build and test it independently:
+The CLI embeds the checked-in component. After changing its source, use
+the [component rebuild instructions](../../core/README.md#embedded-modules)
+with `name=session_title`. Run the module tests from the repository root.
 
 ```sh
-cargo component build --release --manifest-path std_modules/session_title/Cargo.toml
 cargo test --manifest-path std_modules/session_title/Cargo.toml
 ```
 

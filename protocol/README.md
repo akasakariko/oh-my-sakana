@@ -1,7 +1,7 @@
-# Sakana Code plugin protocols
+# OMS plugin protocols
 
 This directory is the language-neutral source of truth for JSON exchanged
-between Sakana Code and Wasm plugins. Schemas use JSON Schema Draft 2020-12 and are
+between OMS and Wasm plugins. Schemas use JSON Schema Draft 2020-12 and are
 versioned independently for each plugin API.
 
 WIT and JSON Schema have separate responsibilities:
@@ -13,7 +13,12 @@ WIT and JSON Schema have separate responsibilities:
 - Each language uses its ecosystem's schema generator and adds only
   language-specific runtime behavior around the generated DTOs.
 
+See the [Rust SDK](../sdk/rust/README.md) and [Go SDK](../sdk/go/README.md)
+for examples of using these types in OMS plugins.
+
 ## Maintainer commands
+
+Run from the repository root.
 
 ```sh
 ./protocol/check-contracts.sh

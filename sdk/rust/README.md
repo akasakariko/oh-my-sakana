@@ -1,6 +1,7 @@
-# Sakana Code Rust SDK
+# OMS Rust SDK
 
-`sakanacode-sdk` generates protocol types once from the JSON schemas in
+The [OMS](../../README.md) Rust SDK retains the crate name `sakanacode-sdk`.
+It generates protocol types once from the JSON schemas in
 this checkout. Import them from `sakanacode_sdk::middleware`, `::tool`, or
 `::engine` according to the plugin kind. Component WIT bindings and host
 functions remain in each plugin.

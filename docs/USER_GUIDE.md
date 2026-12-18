@@ -2,7 +2,7 @@
 
 [English](USER_GUIDE.md) | [日本語](USER_GUIDE_JA.md)
 
-Oh My Sakana (OMS) is a terminal coding agent for macOS and Linux. Interactive `oms` sessions and headless `oms exec` runs use the same Rust core (`sakanacode-core`), skills, and WebAssembly plugins.
+Oh My Sakana (OMS) is a terminal coding agent for macOS, Linux, and x86_64 Windows. Interactive `oms` sessions and headless `oms exec` runs use the same Rust core (`sakanacode-core`), skills, and WebAssembly plugins.
 
 ---
 
@@ -31,7 +31,7 @@ Oh My Sakana (OMS) is a terminal coding agent for macOS and Linux. Interactive `
 
 ### Installation & Authentication
 
-For [prebuilt OMS on macOS or Linux](../README.md#install), use
+For [prebuilt OMS on macOS, Linux, or Windows](../README.md#install), use
 `oms update --check` to compare versions and `oms update` to install a
 newer stable release. Updates are manual.
 
@@ -57,6 +57,12 @@ oms doctor            # Check local settings without sending a model request
 
 With a custom endpoint and no key, requests omit the `Authorization` header.
 These settings also apply to headless runs and resumed sessions.
+
+For [DeepSeek, OpenCode Go, or Command Code GOAT](PROVIDER_PRESETS.md),
+set the matching API key in your environment. With several providers enabled
+in `~/.sakana/providers.json`, use `/model` to browse models or
+`/model provider/model` to switch directly. See [multiple providers](../cli/README.md#multiple-providers)
+for configuration examples and how OMS handles resumed sessions.
 
 ### Starting & Resuming Sessions
 
@@ -185,7 +191,7 @@ target and exact change. A rule goes in the project's `AGENTS.md`; a procedure
 becomes `.agents/skills/<name>/SKILL.md`. Existing skills (including those in
 `.sakana/skills`) are updated in place. To target a **user skill** instead, use
 `/learn --global <instruction>` (same skill directories under your home).
-Sakana does not load a global `AGENTS.md`.
+OMS does not load a global `AGENTS.md`.
 
 Nothing is written until you type `/learn approve` with the preview's current ID.
 `show` redisplays it, `revise` requests a new preview and ID, and `reject`
@@ -203,6 +209,7 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move cursor across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
+| `Ctrl+L` | Start ChatGPT sign-in when available while preserving the draft |
 | `Ctrl+G` | Open the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
 | `Ctrl+Z` | Undo the last composer edit |
@@ -223,6 +230,8 @@ In the TUI, press `Shift+Tab` while idle to switch between `workspace-write` and
 - **`workspace-write` (Default):** File writes and shell commands are confined to the workspace directory and temporary directories; `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` are protected from modification by file tools. Outbound network access is enabled by default (disable with `--deny-network`).
 - **`read-only`:** Tools can read files but cannot write to disk; outbound network access in shell commands stays enabled (disable with `--deny-network`).
 - **`full-access` (or `--yolo`):** Disables OS sandboxing completely.
+
+On Windows, OMS currently refuses PowerShell commands in Read Only and Workspace Write. Full Access allows commands without sandbox restrictions. Check the current mode with `oms doctor`.
 
 On macOS, shell sandboxing uses `/usr/bin/sandbox-exec`. On Linux 6.2+, Landlock and seccomp are always enforced.
 
@@ -295,7 +304,8 @@ All global flags can be used with interactive `oms`, `oms resume`, or headless `
 | --- | --- |
 | `SAKANA_API_KEY` | Bearer token for model requests, required for the default API |
 | `SAKANA_BASE_URL` | API base URL override (default: `https://api.sakana.ai/v1`) |
-| `SAKANA_MODEL` | Default model identifier |
+| `SAKANA_PROVIDER` | Default provider ID, such as `chatgpt` or `deepseek` |
+| `SAKANA_MODEL` | Default model ID or `provider/model` |
 | `SAKANA_REASONING_EFFORT` | Default reasoning effort for the selected model |
 | `SAKANA_HOME` | Base directory for config, sessions, and skills (default: `~/.sakana`) |
 | `SAKANA_THEME` | Force CLI theme palette (`dark` or `light`) |
