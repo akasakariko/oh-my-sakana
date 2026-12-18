@@ -745,23 +745,21 @@ impl App {
         let hint_line = |text: &str| {
             Line::styled(format!("{text} "), Style::default().fg(theme::dim())).right_aligned()
         };
-        let top_hint = self.selection.feedback().map_or_else(
-            || {
-                let scroll = self.scrollback.hint(width);
-                if !self.op.is_active() {
-                    scroll
-                } else if self.swap_armed {
-                    hint_line(DRAFT_SWAP_HINT)
-                } else if scroll.width() > 0 {
-                    scroll
-                } else if self.draft_stash.is_some() {
-                    hint_line(DRAFT_SAVED_HINT)
-                } else {
-                    scroll
-                }
-            },
-            |text| Line::styled(text, Style::default().fg(theme::dim())).right_aligned(),
-        );
+        let top_hint = if self.op.is_active() && self.swap_armed {
+            hint_line(DRAFT_SWAP_HINT)
+        } else {
+            self.selection.feedback().map_or_else(
+                || {
+                    let scroll = self.scrollback.hint(width);
+                    if self.op.is_active() && scroll.width() == 0 && self.draft_stash.is_some() {
+                        hint_line(DRAFT_SAVED_HINT)
+                    } else {
+                        scroll
+                    }
+                },
+                |text| Line::styled(text, Style::default().fg(theme::dim())).right_aligned(),
+            )
+        };
         out.push(top_hint);
         out.push(fish::line_in(&self.swim, width, coat));
         out.push(match &self.op {

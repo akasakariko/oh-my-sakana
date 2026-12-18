@@ -2114,4 +2114,39 @@ mod tests {
         app.on_term_event(ctrl('z'));
         assert_eq!(app.composer.text, "abc");
     }
+
+    #[tokio::test]
+    async fn active_turn_swap_confirmation_prioritizes_over_copy_feedback() {
+        let mut app = mk();
+        app.op = Operation::Turn(TurnState::new("t".into()));
+
+        typ(&mut app, "draft a");
+        app.on_term_event(ctrl('s'));
+        typ(&mut app, "draft b");
+        app.selection.report("Copied ");
+
+        // Before swap is armed, clipboard feedback is shown on the top row.
+        let before: String = app.activity_lines(80)[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(before.contains("Copied "), "{before:?}");
+
+        // Arming swap during the 2-second copy window must show the swap hint instead.
+        app.on_term_event(ctrl('s'));
+        assert!(app.swap_armed);
+        assert!(app.selection.feedback().is_some());
+
+        let after: String = app.activity_lines(80)[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            after.contains("Draft saved · ctrl+s again to swap"),
+            "{after:?}"
+        );
+        assert!(!after.contains("Copied "), "{after:?}");
+    }
 }
