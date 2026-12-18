@@ -15,10 +15,11 @@ def fixture(base):
     env = dict(HOME=str(home), SAKANA_HOME=str(home / ".sakana"), PATH=os.defpath,
                TERM="xterm-256color", SAKANA_THEME="dark", GIT_CONFIG_NOSYSTEM="1",
                GIT_DEFAULT_HASH="sha1")
-    def git(*args):
-        subprocess.run(["git", "-c", "user.email=fixture@example.invalid", "-c",
+    def git(*args, expected=0):
+        result = subprocess.run(["git", "-c", "user.email=fixture@example.invalid", "-c",
                         "user.name=Fixture", *args], cwd=work, env=env,
-                       check=True, stdout=subprocess.DEVNULL)
+                       check=False, capture_output=True)
+        assert result.returncode == expected, (args, result.stderr)
 
     git("init", "-q")
     return home, work, env, git
@@ -103,6 +104,36 @@ def exercise_status(binary, base):
     assert (work / ".git/index").read_bytes() == index
 
 
+def exercise_conflict(binary, base):
+    home, work, env, git = fixture(base)
+    git("branch", "-m", "original")
+    path = work / "agenda.txt"
+    path.write_text("base line\n")
+    git("add", "agenda.txt")
+    git("commit", "-qm", "base")
+    git("checkout", "-qb", "incoming")
+    path.write_text("incoming change\n")
+    git("commit", "-qam", "incoming")
+    git("checkout", "-q", "original")
+    path.write_text("local change\n")
+    git("commit", "-qam", "local")
+    git("merge", "--no-edit", "incoming", expected=1)
+    (work / "draft.txt").write_text("independent draft\n")
+    index = (work / ".git/index").read_bytes()
+    contents = path.read_bytes()
+
+    with terminal(binary, env, home, "-C", "../work") as (send, see, _, submit, _):
+        see("Use /login")
+        submit("/diff")
+        see("conflicted  agenda.txt")
+        see("untracked  draft.txt")
+        send(b"\r")
+        see("index stages: base, ours, theirs")
+        send(b"\x1b")
+    assert (work / ".git/index").read_bytes() == index
+    assert path.read_bytes() == contents
+
+
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
     baseline = "--baseline" in sys.argv
@@ -111,4 +142,6 @@ if __name__ == "__main__":
     if not baseline:
         with tempfile.TemporaryDirectory() as root:
             exercise_status(binary, Path(root))
+        with tempfile.TemporaryDirectory() as root:
+            exercise_conflict(binary, Path(root))
     print("Working tree diff PTY passed")
