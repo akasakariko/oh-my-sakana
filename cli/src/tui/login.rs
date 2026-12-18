@@ -5,11 +5,11 @@ pub(super) use picker::{api_key, choose, Target};
 
 use std::future::Future;
 
+use super::input::TerminalEvents;
 use anyhow::{Context, Result};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::widgets::{Paragraph, Wrap};
 use sakanacode_core::{chatgpt, providers};
-use tokio::sync::mpsc;
 
 use super::terminal::TerminalGuard;
 
@@ -17,7 +17,7 @@ use super::terminal::TerminalGuard;
 /// falls through to browser approval without deleting saved credentials.
 pub(super) async fn run(
     guard: &mut TerminalGuard,
-    input: &mut mpsc::UnboundedReceiver<Event>,
+    input: &mut TerminalEvents,
     renew: bool,
 ) -> Result<Vec<String>> {
     guard.prepare_picker()?;
@@ -73,7 +73,7 @@ fn saved_models(
 
 pub(super) async fn wait<T>(
     guard: &mut TerminalGuard,
-    input: &mut mpsc::UnboundedReceiver<Event>,
+    input: &mut TerminalEvents,
     message: &str,
     task: impl Future<Output = Result<T>>,
 ) -> Result<Option<T>> {
