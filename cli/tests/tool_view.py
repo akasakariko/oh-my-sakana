@@ -113,7 +113,9 @@ def markers(binary, root, port):
            "SAKANA_THEME": "dark", "TERM": "xterm-256color"}
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
         env["XDG_CACHE_HOME"] = cache
-    opts = ("--model", "local/local", "--no-web-search")
+    # The isolated fixture supplies every command; host-specific sandbox
+    # availability is not what this terminal regression is testing.
+    opts = ("--model", "local/local", "--no-web-search", "--permission-mode", "full-access")
     with terminal(binary, env, work, *opts, columns=54) as (send, see, _, submit, _stream):
         see("Ask")
         submit("marker fixture")

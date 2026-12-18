@@ -985,7 +985,7 @@ mod tests {
     // ── transcript rendering of tool activity ──
 
     /// A settled tool block paints as the compact activity row: header line
-    /// with the status circle, output folded behind the rail — no box frame.
+    /// with the status diamond, output folded behind the rail — no box frame.
     #[tokio::test]
     async fn settled_tool_renders_as_activity_row() {
         let mut app = mk();
