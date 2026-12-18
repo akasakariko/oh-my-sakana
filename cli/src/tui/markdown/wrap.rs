@@ -13,17 +13,17 @@ pub(super) fn cw(s: &str) -> usize {
 }
 
 /// Split `s` at the first point where terminal display width would exceed
-/// `max`, returning `(head, tail)`. Never splits a multibyte glyph. If the first
-/// glyph alone is wider than `max`, it is still taken to guarantee progress.
-fn split_at_cols(s: &str, max: usize) -> (String, String) {
+/// `max`, returning `(head, tail)`. Never splits a grapheme cluster. If the first
+/// cluster alone is wider than `max`, it is still taken to guarantee progress.
+fn split_at_cols(s: &str, max: usize) -> (&str, &str) {
     let mut used = 0;
     for (idx, cluster) in s.grapheme_indices(true) {
         used += cw(cluster);
         if used > max && idx != 0 {
-            return (s[..idx].to_owned(), s[idx..].to_owned());
+            return s.split_at(idx);
         }
     }
-    (s.to_owned(), String::new())
+    (s, "")
 }
 
 /// A leading indent fragment carried onto wrapped lines (already styled).
@@ -49,11 +49,12 @@ pub(super) fn wrap_inline(
         href: Option<&'a str>,
     }
     impl Tok<'_> {
-        fn span(&self, mut text: String) -> Span<'static> {
-            if let Some(href) = self.href {
-                text = format!("\n{href}\n{text}");
-            }
-            Span::styled(text, self.style)
+        fn span(&self, text: &str) -> Span<'static> {
+            let content = match self.href {
+                Some(href) => format!("\n{href}\n{text}"),
+                None => text.to_owned(),
+            };
+            Span::styled(content, self.style)
         }
     }
     let mut tokens: Vec<Tok> = Vec::new();
@@ -137,7 +138,9 @@ pub(super) fn wrap_inline(
             continue;
         }
         let mut word: &str = &tok.text;
-        let mut owned: String;
+        // Only graphic ASCII has exactly one column per byte. Measure other
+        // text as a string: Unicode widths need not be additive.
+        let ascii = word.bytes().all(|b| b.is_ascii_graphic());
         loop {
             if word.is_empty() {
                 break;
@@ -145,27 +148,29 @@ pub(super) fn wrap_inline(
             let max = avail(started);
             let space = usize::from(pending_space.is_some());
             let room = max.saturating_sub(cur_w + space);
-            let wlen = cw(word);
+            let wlen = if ascii { word.len() } else { cw(word) };
             if wlen <= room || (cur_w == 0 && wlen <= max) {
                 if let Some(gap) = pending_space {
                     cur.push(if gap.href.is_some() && gap.href == tok.href {
-                        gap.span(" ".into())
+                        gap.span(" ")
                     } else {
                         Span::raw(" ")
                     });
                     cur_w += 1;
                 }
-                cur.push(tok.span(word.to_string()));
+                cur.push(tok.span(word));
                 cur_w += wlen;
                 pending_space = None;
                 break;
             } else if cur_w == 0 {
                 // Word longer than an empty line — hard break it.
-                let take = max.max(1);
-                let (chunk, rest) = split_at_cols(word, take);
+                let (chunk, rest) = if ascii {
+                    word.split_at(max)
+                } else {
+                    split_at_cols(word, max)
+                };
                 cur.push(tok.span(chunk));
-                owned = rest;
-                word = &owned;
+                word = rest;
                 push_line!();
                 before = Join::Tight;
                 pending_space = None;
