@@ -362,6 +362,19 @@ impl Conversation {
             .for_id(id)
     }
 
+    /// Withdraw an acknowledged user input from this conversation's pending
+    /// queue or unread mailbox. False means the input is no longer pending;
+    /// a frontend must not restore or resubmit its local copy.
+    ///
+    /// # Errors
+    /// Returns an error if the session ended or the queue update failed.
+    pub fn withdraw_pending(&self, client_message_id: &str) -> anyhow::Result<bool> {
+        self.session
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the conversation ended"))?
+            .withdraw_pending(client_message_id)
+    }
+
     /// Await the next event, or `None` once the session is gone.
     pub async fn next_event(&mut self) -> Option<Event> {
         self.rx_event.recv().await

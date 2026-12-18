@@ -214,6 +214,10 @@ impl Runtime {
                     self.app.implement_plan(plan, fresh);
                 }
             }
+            Request::WithdrawPending { id, edit } => {
+                let result = self.convo.withdraw_pending(&id);
+                self.app.pending_result(&id, edit, result);
+            }
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,

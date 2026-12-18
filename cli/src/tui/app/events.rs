@@ -206,10 +206,15 @@ impl App {
                 if let Some(i) = self
                     .steering
                     .iter()
-                    .position(|(id, _)| *id == client_message_id)
+                    .position(|pending| pending.id == client_message_id)
                 {
-                    let (_, text) = self.steering.remove(i);
-                    self.commit(Block::User(text));
+                    // A pending revision only supersedes the candidate once
+                    // the core actually consumes it, not if the user recalls it.
+                    if let Some(planning) = self.planning.as_mut() {
+                        *planning = Default::default();
+                    }
+                    let pending = self.steering.remove(i);
+                    self.commit(Block::User(pending.text));
                     // Its turn is accepted: busy from here, not from its
                     // `TurnStarted`.
                     if state == QueueMessageState::Submitted && !self.op.is_active() {
@@ -218,8 +223,15 @@ impl App {
                     }
                 }
             }
-            // Queued and Steering are steps on the way.
-            EventMsg::QueueMessageState { .. } => {}
+            EventMsg::QueueMessageState {
+                client_message_id,
+                state,
+            } => {
+                if let Some(pending) = self.steering.iter_mut().find(|p| p.id == client_message_id)
+                {
+                    pending.state = Some(state);
+                }
+            }
             EventMsg::Compacted {
                 tokens_before,
                 tokens_after,
@@ -422,6 +434,7 @@ mod tests {
             .into_iter()
             .map(|row| row.line)
             .chain(app.activity_lines(80))
+            .chain(app.pending_lines(8))
             .flat_map(|l| l.spans.into_iter().map(|s| s.content.into_owned()))
             .collect()
     }
@@ -564,7 +577,7 @@ mod tests {
                 images: Vec::new(),
             },
         ));
-        let id = app.steering[0].0.clone();
+        let id = app.steering[0].id.clone();
         app.on_core_event(ev(
             &turn_id,
             EventMsg::QueueMessageState {
@@ -592,7 +605,7 @@ mod tests {
         let turn_id = app.op.turn().unwrap().id.clone();
         typ(&mut app, "second");
         app.on_term_event(k(KeyCode::Enter));
-        let id = app.steering[0].0.clone();
+        let id = app.steering[0].id.clone();
         let queue = |state| {
             ev(
                 "next",
@@ -636,7 +649,7 @@ mod tests {
                 app.on_term_event(k(KeyCode::Enter));
                 typ(&mut app, "second");
                 app.on_term_event(k(KeyCode::Enter));
-                app.steering[0].0.clone()
+                app.steering[0].id.clone()
             })
             .collect();
         assert_ne!(ids[0], ids[1]);

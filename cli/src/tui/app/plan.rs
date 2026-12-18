@@ -183,10 +183,16 @@ impl App {
     }
 
     pub(super) fn finish_plan(&mut self, how: Finish) {
-        if !matches!(how, Finish::Complete) || self.is_busy() {
+        if !matches!(how, Finish::Complete) || self.continuation_pending.is_some() {
             if let Some(planning) = &mut self.planning {
                 *planning = Planning::Waiting;
             }
+            return;
+        }
+        // A completed proposal stays dormant while a follow-up waits. It
+        // becomes reviewable again if all revisions are claimed back before
+        // dispatch. An actually delivered revision invalidates it immediately.
+        if !self.steering.is_empty() {
             return;
         }
         match self.planning {
@@ -420,6 +426,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn undelivered_revision_preserves_proposal_on_either_side_of_turn_complete() {
+        for complete_first in [false, true] {
+            let mut app = mk();
+            app.start_planning("inspect".into());
+            let turn = turn_id(&app).unwrap();
+            app.on_core_event(ev(
+                &turn,
+                EventMsg::AgentMessage {
+                    text: "<proposed_plan>Original</proposed_plan>".into(),
+                    response_id: None,
+                },
+            ));
+            typ(&mut app, "revision");
+            app.on_term_event(k(KeyCode::Enter));
+            let id = app.steering[0].id.clone();
+            app.on_core_event(ev(
+                "follow-up",
+                EventMsg::QueueMessageState {
+                    client_message_id: id.clone(),
+                    state: sakanacode_core::protocol::QueueMessageState::Queued,
+                },
+            ));
+            if complete_first {
+                app.on_core_event(ev(&turn, EventMsg::TurnComplete));
+            }
+            app.run_slash("plan", "");
+            app.choose_plan(Decision::Here, "Original".into());
+            assert!(app.modal.is_none() && app.take_request().is_none());
+            app.pending_result(&id, false, Ok(true));
+            if !complete_first {
+                app.on_core_event(ev(&turn, EventMsg::TurnComplete));
+            }
+            app.run_slash("plan", "");
+            assert!(
+                matches!(app.modal.as_ref().map(|m| &m.panel), Some(Panel::Plan(_, text)) if text == "Original")
+            );
+            assert!(app.take_request().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn queued_revision_discards_the_old_plan_and_a_draft_defers_the_picker() {
         let mut app = mk();
         app.start_planning("inspect".into());
@@ -429,8 +476,10 @@ mod tests {
             "<proposed_plan>old</proposed_plan>",
             EventMsg::TurnComplete,
         );
-        assert!(app.modal.is_none() && app.planning.as_ref().unwrap().text().is_none());
-        let (queue_id, _) = app.steering[0].clone();
+        app.run_slash("plan", "");
+        app.choose_plan(Decision::Fresh, "old".into());
+        assert!(app.modal.is_none() && app.take_request().is_none());
+        let queue_id = app.steering[0].id.clone();
         app.on_core_event(ev(
             "next",
             EventMsg::QueueMessageState {
