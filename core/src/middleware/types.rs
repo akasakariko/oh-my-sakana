@@ -265,6 +265,7 @@ impl From<Message> for crate::client::message::Message {
             attachments: message.attachments,
             tool_output_attachments: Vec::new(),
             exit_code: None,
+            tool_interruption: None,
             tool_calls: message.tool_calls.map(|calls| {
                 calls
                     .into_iter()

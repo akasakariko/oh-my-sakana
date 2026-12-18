@@ -36,6 +36,10 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub exit_code: Option<i32>,
+    /// Host-recorded disposition; never infer interruption from a tool's output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub(crate) tool_interruption: Option<crate::protocol::ToolInterruption>,
     /// Exact output items returned by the Responses API.
     ///
     /// Replaying these keeps reasoning and function-call context intact
@@ -101,6 +105,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             exit_code: None,
+            tool_interruption: None,
             response_items: Vec::new(),
             response_origin: None,
             response_id: None,
@@ -118,6 +123,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             exit_code: None,
+            tool_interruption: None,
             response_items: Vec::new(),
             response_origin: None,
             response_id: None,
@@ -135,6 +141,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             exit_code: None,
+            tool_interruption: None,
             response_items: Vec::new(),
             response_origin: None,
             response_id: None,

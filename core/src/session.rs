@@ -45,8 +45,10 @@ use crate::middleware::{
     MiddlewareHost, MiddlewareTurnContext, SessionContinuation, SessionTitleProposal,
     TokenUsageSummary, ToolResultEdit,
 };
-use crate::protocol::{EventMsg, Op, QueueMessageState, Submission, UserInputPayload};
-use crate::tools::media::ToolOutputAttachment;
+use crate::protocol::{
+    EventMsg, Op, QueueMessageState, Submission, ToolInterruption, UserInputPayload,
+};
+use crate::tools::media::{ToolOutputAttachment, ToolOutputImage};
 use crate::transcript;
 use crate::transcript::{CompactionReason, Record, Transcript};
 
@@ -1868,6 +1870,7 @@ impl Session {
         // transcript, or model history; one oversized result must never
         // overflow the next model request.
         let max_bytes = self.tool_output_max_bytes();
+        let mut interruption = None;
         let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
             cap_tool_output(&mut output, max_bytes);
             (output, exit_code, Vec::new())
@@ -1884,7 +1887,20 @@ impl Session {
                 .await
             {
                 Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
-                Err(e) => failed_tool_dispatch(e),
+                Err(e) => {
+                    // A concurrent interrupt does not change what caused an
+                    // independent error. Record the reason before middleware
+                    // can rewrite the tool's textual result.
+                    let cancelled = e.is::<ToolCancelled>();
+                    interruption = cancelled.then_some(ToolInterruption::Cancelled);
+                    (
+                        format!("error: {e:#}"),
+                        (!cancelled).then_some(FAILURE_EXIT_CODE),
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                    )
+                }
             };
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
@@ -1925,28 +1941,45 @@ impl Session {
             (output, exit_code, media)
         };
 
+        self.emit_and_record_tool_result(id, call.id, &output, exit_code, interruption, media);
+        Ok((output, exit_code))
+    }
+
+    /// Send the settled call to the frontend and record the same outcome for
+    /// replay. Only the live event and memory hold the validated image bytes.
+    fn emit_and_record_tool_result(
+        &self,
+        id: &str,
+        call_id: String,
+        output: &str,
+        exit_code: Option<i32>,
+        interruption: Option<ToolInterruption>,
+        media: Vec<ToolOutputImage>,
+    ) {
         // Typed attachments carry origin (this call id), audit metadata, and
         // the live bytes together.
         let attachments: Vec<_> = media
             .into_iter()
-            .map(|image| ToolOutputAttachment::from_validated(&call.id, image))
+            .map(|image| ToolOutputAttachment::from_validated(&call_id, image))
             .collect();
         let image_urls: Vec<String> = attachments
             .iter()
             .map(|attachment| attachment.data_url.clone())
             .collect();
 
-        self.emit(
+        self.agent_state.emit_with_interruption(
             id,
             EventMsg::ToolCallEnd {
-                call_id: call.id.clone(),
-                output: output.clone(),
+                call_id: call_id.clone(),
+                output: output.to_owned(),
                 exit_code,
                 images: image_urls,
             },
+            interruption,
         );
-        let mut result = Message::tool_result(call.id, output.clone());
+        let mut result = Message::tool_result(call_id, output);
         result.exit_code = exit_code;
+        result.tool_interruption = interruption;
         self.record(result);
         // The wire tool result is text-only (see `Message::to_response_items`),
         // so any images the tool produced ride in as a follow-up user message
@@ -1965,28 +1998,7 @@ impl Session {
             // Bound live memory across a long session by total attachment bytes.
             self.retain_tool_images_within_budget(LIVE_TOOL_IMAGE_BUDGET);
         }
-        Ok((output, exit_code))
     }
-}
-
-fn failed_tool_dispatch(
-    error: anyhow::Error,
-) -> (
-    String,
-    Option<i32>,
-    Vec<crate::tools::ToolCapability>,
-    Vec<String>,
-    bool,
-) {
-    // A concurrent interrupt does not change what caused an independent error.
-    let exit_code = (!error.is::<ToolCancelled>()).then_some(FAILURE_EXIT_CODE);
-    (
-        format!("error: {error:#}"),
-        exit_code,
-        Vec::new(),
-        Vec::new(),
-        false,
-    )
 }
 
 /// Kept across model steps but never persisted or shared between turns.
@@ -2521,13 +2533,12 @@ fn repair_missing_tool_results<T: Clone>(history: Vec<(T, Message)>) -> Vec<(T, 
             if answered.insert(id.clone()) {
                 // Insert beside the call, before subsequent conversation, not
                 // at the end of a history that may already have later turns.
-                repaired.push((
-                    tag.clone(),
-                    Message::tool_result(
-                        id,
-                        r#"{"error":{"code":"agent_aborted","message":"[agent aborted while tool call]","execution_status":"unknown"}}"#,
-                    ),
-                ));
+                let mut result = Message::tool_result(
+                    id,
+                    r#"{"error":{"code":"agent_aborted","message":"[agent aborted while tool call]","execution_status":"unknown"}}"#,
+                );
+                result.tool_interruption = Some(ToolInterruption::OutcomeUnknown);
+                repaired.push((tag.clone(), result));
             }
         }
     }
@@ -2849,6 +2860,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
                 exit_code: None,
+                tool_interruption: None,
                 response_items: Vec::new(),
                 response_origin: None,
                 response_id: None,
@@ -3071,9 +3083,12 @@ mod tests {
     #[tokio::test]
     async fn call_tool_running_shell_cancel_keeps_no_exit_code() {
         let cwd = tempfile::tempdir().unwrap();
-        let (agent_state, mut event_rx) =
-            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
-        let session = Session::new("s".to_owned(), agent_state);
+        let (state, _) = AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
+        let (tx, mut event_rx) = mpsc::unbounded_channel();
+        let state = Arc::into_inner(state)
+            .expect("unshared test agent")
+            .with_event_sender(crate::agent::EventSender::Frontend(tx));
+        let session = Session::new("s".to_owned(), Arc::new(state));
         let call = ToolCall {
             id: "call_1".to_owned(),
             kind: "function".to_owned(),
@@ -3082,6 +3097,7 @@ mod tests {
                 arguments: r#"{"command":"printf ready > started; exec sleep 60"}"#.to_owned(),
             },
         };
+        session.record(Message::assistant("").with_tool_calls([call.clone()]));
         let cancel = CancellationToken::new();
         let started = cwd.path().join("started");
 
@@ -3100,20 +3116,39 @@ mod tests {
         assert_eq!(output, "error: cancelled");
         assert_eq!(exit_code, None);
         let events = std::iter::from_fn(|| event_rx.try_recv().ok())
-            .map(|event| event.msg)
+            .map(|(event, interruption)| (event.msg, interruption))
             .collect::<Vec<_>>();
         assert!(matches!(
             events.as_slice(),
             [
-                EventMsg::ToolCallBegin { call_id, .. },
-                EventMsg::ToolCallEnd {
-                    call_id: end_call_id,
-                    exit_code: None,
-                    ..
-                }
+                (EventMsg::ToolCallBegin { call_id, .. }, None),
+                (
+                    EventMsg::ToolCallEnd {
+                        call_id: end_call_id,
+                        exit_code: None,
+                        ..
+                    },
+                    Some(ToolInterruption::Cancelled),
+                )
             ] if call_id == end_call_id
         ));
-        assert_eq!(session.messages().last().unwrap().exit_code, None);
+        let messages = session.messages();
+        let result = messages.last().unwrap();
+        assert_eq!(result.exit_code, None);
+        assert_eq!(result.tool_interruption, Some(ToolInterruption::Cancelled));
+        let replayed = transcript::history_events_with_interruptions(session.transcript.path())
+            .expect("read back the transcript");
+        assert!(replayed.iter().any(|(_, msg, interruption)| matches!(
+            (msg, interruption),
+            (
+                EventMsg::ToolCallEnd {
+                    call_id,
+                    exit_code: None,
+                    ..
+                },
+                Some(ToolInterruption::Cancelled)
+            ) if call_id == "call_1"
+        )));
     }
 
     /// The host's note about an attachment it dropped is its own edit of the
@@ -3636,6 +3671,7 @@ mod tests {
             tool_output_attachments: Vec::new(),
             attachments: Vec::new(),
             exit_code: None,
+            tool_interruption: None,
             tool_calls: Some(vec![crate::client::protocol::ToolCall {
                 id: "c1".to_owned(),
                 kind: "function".to_owned(),

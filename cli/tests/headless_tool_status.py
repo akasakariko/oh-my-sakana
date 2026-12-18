@@ -30,10 +30,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             return self.send_error(404)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         outputs = [i for i in body["input"] if i.get("type") == "function_call_output"]
+        # This handler is shared with PTY tests using a plain HTTP server.
+        timeout_mode = getattr(self.server, "check_timeout", False)
         if outputs:
-            self.server.tool_outputs = outputs
+            if timeout_mode:
+                self.server.tool_outputs = outputs
             events = [{"type": "response.output_text.delta", "delta": "done"}]
-        elif self.server.check_timeout:
+        elif timeout_mode:
             # A fixed synthetic build: both streams emit diagnostics, then stall.
             args = {"command": "printf compile-start; printf compile-warning >&2; exec sleep 30",
                     "timeout_ms": 1500}

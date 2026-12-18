@@ -20,7 +20,7 @@ pub(super) enum Item<'a> {
         args: &'a str,
         /// `None` while the call runs.
         output: Option<&'a str>,
-        is_error: bool,
+        status: CardStatus,
         duration: Option<Duration>,
     },
 }
@@ -31,7 +31,13 @@ impl Item<'_> {
     }
 
     pub(super) fn is_running(&self) -> bool {
-        matches!(self, Item::Tool { output: None, .. })
+        matches!(
+            self,
+            Item::Tool {
+                status: CardStatus::Running(_),
+                ..
+            }
+        )
     }
 
     /// The call's card, the whole call for [`Detail::Open`]. A prompt has
@@ -49,14 +55,13 @@ impl Item<'_> {
                 tool,
                 args,
                 output,
-                is_error,
+                status,
                 duration,
                 ..
             } => {
-                let status = match output {
-                    None => CardStatus::Running(frame),
-                    Some(_) if is_error => CardStatus::Error,
-                    Some(_) => CardStatus::Ok,
+                let status = match status {
+                    CardStatus::Running(_) => CardStatus::Running(frame),
+                    settled => settled,
                 };
                 tool_card(tool, args, output, status, duration, width, detail, cwd)
             }
@@ -81,7 +86,7 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
                 tool,
                 args,
                 output,
-                is_error,
+                status,
                 duration,
                 seq,
             } => items.push((
@@ -91,7 +96,7 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
                     tool,
                     args,
                     output: Some(output),
-                    is_error: *is_error,
+                    status: *status,
                     duration: *duration,
                 },
             )),
@@ -105,7 +110,7 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
                 tool: &t.tool,
                 args: &t.args,
                 output: None,
-                is_error: false,
+                status: CardStatus::Running(0),
                 duration: Some(t.started.elapsed()),
             };
             (t.seq, tool)
