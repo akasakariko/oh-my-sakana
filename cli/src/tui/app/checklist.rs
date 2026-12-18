@@ -1,7 +1,7 @@
 //! The reviewed list is a snapshot. A successful command, finished turn, or
 //! the model saying "done" is not evidence that a particular step completed.
 
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
@@ -35,7 +35,7 @@ impl State {
 
 /// Never reinterpret a quoted example, code block, nested bullet or random
 /// paragraph as a step. Plain numbered steps start pending.
-fn item(line: &str) -> Option<(State, &str)> {
+fn item<'a>(line: &'a str, first: &Event<'_>) -> Option<(State, &'a str)> {
     let numbered = line.find(['.', ')']).and_then(|end| {
         let (digits, tail) = line.split_at(end);
         (!digits.is_empty() && digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit()))
@@ -58,11 +58,28 @@ fn item(line: &str) -> Option<(State, &str)> {
     ]
     .into_iter()
     .find_map(|(mark, state)| {
+        let marker_is_inline = match state {
+            State::Done => matches!(first, Event::TaskListMarker(true)),
+            State::Pending => matches!(first, Event::TaskListMarker(false)),
+            State::Active | State::Failed | State::Skipped => {
+                matches!(first, Event::Text(text) if text.starts_with('['))
+            }
+        };
+        if !marker_is_inline {
+            return None;
+        }
         body.strip_prefix(mark.trim_end())?
             .strip_prefix([' ', '\t'])
             .map(|s| (state, s))
     });
-    let (state, label) = marked.or_else(|| numbered.map(|_| (State::Pending, body)))?;
+    let plain_inline = matches!(
+        first,
+        Event::Text(_)
+            | Event::Code(_)
+            | Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. })
+    );
+    let (state, label) = marked
+        .or_else(|| (numbered.is_some() && plain_inline).then_some((State::Pending, body)))?;
     (!label.trim().is_empty()).then_some((state, label.trim()))
 }
 
@@ -84,8 +101,12 @@ impl Checklist {
         }
         // A depth-one Item is an immediate child of a document-level List.
         // CommonMark decides indentation and handles quotes, comments, fenced
-        // examples and nested lists. The source range preserves explicit marks.
-        for (event, span) in Parser::new(plan).into_offset_iter() {
+        // examples and nested lists. Keep the source only for the first-line
+        // label and OMS-specific marks, never for deciding what is inline.
+        let mut events = Parser::new_ext(plan, Options::ENABLE_TASKLISTS)
+            .into_offset_iter()
+            .peekable();
+        while let Some((event, span)) = events.next() {
             if let Event::Start(Tag::List(start)) = &event {
                 if depth == 0 {
                     ordered = start.is_some();
@@ -103,8 +124,14 @@ impl Checklist {
             if !top_item {
                 continue;
             }
+            // Loose items wrap their first inline event in a paragraph. Tight
+            // items emit it directly. Do not look past a first block like code.
+            if matches!(events.peek(), Some((Event::Start(Tag::Paragraph), _))) {
+                events.next();
+                depth += 1;
+            }
             let line = plan[span].lines().next().unwrap_or_default().trim_start();
-            if let Some((state, label)) = item(line) {
+            if let Some((state, label)) = events.peek().and_then(|(first, _)| item(line, first)) {
                 if list.steps.len() == 128 {
                     // Don't show a deceptively partial total.
                     return Self::default();
@@ -211,6 +238,27 @@ mod tests {
             );
             assert_eq!(Checklist::approved(&comment).rows(8), 0);
         }
+    }
+
+    #[test]
+    fn only_real_checkboxes_count_not_code_first_items() {
+        for plan in [
+            "-     [x] Example output\n- [x] Real checked task\n- [ ] Real pending task",
+            "-     [x] Example output\n\n- [x] Real checked task\n\n- [ ] Real pending task",
+            "- ```text\n  [x] Example output\n  ```\n- [x] Real checked task\n- [ ] Real pending task",
+        ] {
+            let rows = Checklist::approved(plan).lines(8);
+            assert!(rows[0].to_string().contains("Tasks 1/2"));
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[1].to_string().trim(), "[x] Real checked task");
+            assert_eq!(rows[2].to_string().trim(), "[ ] Real pending task");
+        }
+        // An unsupported code-first ordered item means the preview cannot
+        // represent all ordered steps. Do not show a partial count instead.
+        assert_eq!(
+            Checklist::approved("1.     [x] Example output\n2. Real ordered step").rows(8),
+            0,
+        );
     }
 
     #[test]
