@@ -292,11 +292,14 @@ impl SessionStore {
                 .collect()
         })?;
         for path in entries.flatten().map(|entry| entry.path()) {
-            let indexed = path.extension().is_none_or(|ext| ext != "jsonl")
-                || path
-                    .file_stem()
-                    .is_none_or(|stem| known.contains(&*stem.to_string_lossy()));
-            if indexed {
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            // Headless exec writes <id>.events.jsonl beside the transcript for metrics.
+            if id.ends_with(".events") || known.contains(id) {
                 continue;
             }
             let Some(summary) = transcript::summarize(&path) else {
@@ -596,6 +599,27 @@ mod tests {
         store.backfill(&project).unwrap();
         store.backfill(&dir.path().join("empty")).unwrap();
         assert_eq!(store.list(Some(&project)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn backfill_skips_headless_event_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let project = dir.path().join("proj");
+        let id = "0000000007000-abcdef12";
+        Transcript::open(&project, id).append(&Record::message(Message::user("hello")));
+        let events = session_file_path(&project, id).with_extension("events.jsonl");
+        let metrics = r#"{"id":"s","sender_id":"agent","msg":{"type":"turn_started"}}"#;
+        std::fs::write(&events, metrics).unwrap();
+
+        for _ in 0..2 {
+            store.backfill(&project).unwrap();
+            let rows = store.list(Some(&project)).unwrap();
+            assert_eq!(rows.len(), 1, "only the transcript should be indexed");
+            assert_eq!(rows[0].id, id);
+            assert_eq!(rows[0].title, "hello");
+            assert_eq!(std::fs::read_to_string(&events).unwrap(), metrics);
+        }
     }
 
     /// A folder moved on disk lists again once it is indexed at its new path:
