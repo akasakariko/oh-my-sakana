@@ -221,19 +221,43 @@ impl App {
         }
         if self.composer.is_empty() {
             self.prompt_mouse.invalidate();
+            let fit_hint = |options: [&'static str; 2], fallback: &'static str| {
+                options
+                    .into_iter()
+                    .find(|hint| 2 + ui::cols(hint) <= area.width as usize)
+                    .unwrap_or(fallback)
+            };
             // The longest hint that fits beside the caret.
-            let hint = if self.exit_armed {
-                "ctrl+c again to quit"
+            let hint = if self.ctrl_d_armed {
+                fit_hint(
+                    [
+                        "ctrl+d again to quit (discards saved draft)",
+                        "ctrl+d again to quit",
+                    ],
+                    "ctrl+d again to quit",
+                )
+            } else if self.exit_armed {
+                if self.draft_stash.is_some() {
+                    fit_hint(
+                        [
+                            "ctrl+c again to quit (discards saved draft)",
+                            "ctrl+c again to quit",
+                        ],
+                        "ctrl+c again to quit",
+                    )
+                } else {
+                    "ctrl+c again to quit"
+                }
             } else if self.signed_out() {
                 "/login (ctrl+l) or /model"
             } else {
-                [
-                    "Ask OMS  ·  enter send  ·  ctrl+c quit",
-                    "Ask OMS  ·  enter send",
-                ]
-                .into_iter()
-                .find(|hint| 2 + ui::cols(hint) <= area.width as usize)
-                .unwrap_or("Ask OMS")
+                fit_hint(
+                    [
+                        "Ask OMS  ·  enter send  ·  ctrl+c quit",
+                        "Ask OMS  ·  enter send",
+                    ],
+                    "Ask OMS",
+                )
             };
             Paragraph::new(Line::from(vec![
                 caret,

@@ -47,12 +47,17 @@ def run(binary, root, fixture, fresh, baseline):
     unframed = BODY if fresh else "Here is the proposal:\n" + TAGGED + "\nPlease review."
     fixture.answers = ["<proposed_plan>Original proposal for review.</proposed_plan>", unframed, "implementation response"]
     fixture.requests = []
-    with terminal(binary, env, work, "--model", "opencode-go/" + MODEL) as (send, see, _, submit, _):
+    with terminal(binary, env, work, "--model", "opencode-go/" + MODEL) as (send, see, paste, submit, _):
         see("enter send")
         submit("/plan Discuss sentinel-79")
         see(PICKER)
         for text in ("Implement in this session", "Clear context and implement", "Stay in Plan mode"):
             see(text)
+        if not baseline:
+            # The review owns input, not the composer, reverse history, or
+            # the model filter. None of this may be included in a prompt.
+            send(b"\x12\x15isolated-plan-keys")
+            paste("isolated-plan-paste")
         send(b"\r")  # Stay (the default)
         time.sleep(.25)
         submit("Refine the fixture plan")
@@ -73,10 +78,12 @@ def run(binary, root, fixture, fresh, baseline):
         send(b"\r")
         see("implementation response")
     assert len(fixture.requests) == 3 and not fixture.answers
-    old_id, planning = fixture.requests[0]
+    old_id = fixture.requests[0][0]
     new_id, implementation = fixture.requests[-1]
     assert old_id and new_id and (old_id != new_id) == fresh
-    assert {tool.get("name") for tool in planning["tools"]} <= {"search_repo", "read_file"}
+    for _, planning in fixture.requests[:2]:
+        assert {tool.get("name") for tool in planning["tools"]} <= {"search_repo", "read_file"}
+        assert "isolated-plan-" not in json.dumps(planning["input"])
     inputs = implementation["input"]
     implementation_text = "Implement the approved plan:\n\n" + BODY
     user_content = [item["content"] for item in inputs if item.get("role") == "user"]

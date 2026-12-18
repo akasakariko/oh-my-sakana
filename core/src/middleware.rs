@@ -127,6 +127,12 @@ pub trait Middleware: Send + Sync {
         None
     }
 
+    /// Whether this middleware can safely run in an ephemeral `/btw` side
+    /// question without holding the foreground lock or calling the live LLM.
+    fn supports_side_question(&self) -> bool {
+        true
+    }
+
     /// invoke middleware for the hook point.
     fn invoke_one(
         &self,
@@ -238,6 +244,44 @@ impl MiddlewareImpl {
         match self {
             Self::Wasm(imp) => imp.invoke_one(point, context, payload, state, audit).await,
             Self::Builtin(imp) => imp.invoke_one(point, context, payload, state, audit).await,
+        }
+    }
+
+    async fn invoke_one_ephemeral(
+        &self,
+        point: &str,
+        context: &MiddlewareTurnContext<'_>,
+        payload: MiddlewareEventPayload,
+        state: &mut MiddlewareState,
+        audit: &mut MiddlewarePointAudit,
+    ) -> Result<Vec<MiddlewareAction>, String> {
+        match self {
+            Self::Wasm(imp) => {
+                imp.invoke_one_ephemeral(point, context, payload, state, audit)
+                    .await
+            }
+            Self::Builtin(imp) => {
+                if !imp.supports_side_question() {
+                    return Err(format!(
+                        "middleware '{}' cannot run in side-question mode",
+                        imp.id()
+                    ));
+                }
+                let restricted = MiddlewareTurnContext {
+                    client: std::borrow::Cow::Owned(crate::client::LlmClient::new_null()),
+                    roots: std::borrow::Cow::Borrowed(context.roots.as_ref()),
+                    session_id: context.session_id,
+                    turn_id: context.turn_id,
+                    cwd: context.cwd,
+                    is_subagent: context.is_subagent,
+                    ui_kind: context.ui_kind,
+                    compaction_count: context.compaction_count,
+                    session_title: context.session_title.clone(),
+                };
+                Ok(imp
+                    .invoke_one(point, &restricted, payload, state, audit)
+                    .await)
+            }
         }
     }
 

@@ -2,6 +2,8 @@
 //! shown in the bottom modal. The modal owns the frame and the keys; this
 //! type owns the steps, the selections, and the list rows.
 
+use std::borrow::Cow;
+
 use ratatui::text::{Line, Span};
 use sakanacode_core::{model_catalog, providers};
 
@@ -28,7 +30,7 @@ fn effort_desc(effort: Option<&str>) -> &'static str {
 
 /// The label an effort renders as (`None` is a model that offers no efforts).
 pub(super) fn effort_label(effort: Option<&str>) -> &str {
-    effort.unwrap_or("none")
+    effort.unwrap_or("provider default")
 }
 
 /// The effort rows for `model`: its own efforts, or one `None` row when it
@@ -58,82 +60,191 @@ fn listed_models(
     models
 }
 
-/// The `/model` picker state: both lists with their selections.
+/// Keep model identity stable if signing in registers another provider and
+/// formerly bare picker references get qualified. A wire ID can itself contain
+/// slashes; only the initial configured provider prefix is special.
+fn full_reference(reference: &str) -> Cow<'_, str> {
+    let reference = reference.trim();
+    match providers::selection(reference) {
+        Ok((provider, slug)) if slug == reference => Cow::Owned(format!("{}/{slug}", provider.id)),
+        _ => Cow::Borrowed(reference),
+    }
+}
+
+pub(super) fn same_model(a: &str, b: &str) -> bool {
+    a == b || full_reference(a) == full_reference(b)
+}
+
+/// One searchable row. Keep the reference used for persistence separate from
+/// the qualified name: even a single-provider setup can search `provider/slug`.
+struct ModelRow {
+    reference: String,
+    qualified: String,
+    name: String,
+    search_key: String,
+}
+
+impl ModelRow {
+    fn new(reference: String) -> Self {
+        let qualified = full_reference(&reference).into_owned();
+        let name = model_catalog::display_name(&reference).unwrap_or_default();
+        Self {
+            search_key: format!("{qualified}\n{name}").to_lowercase(),
+            reference,
+            qualified,
+            name,
+        }
+    }
+}
+
+fn choices(current_model: &str, known_models: Option<&[String]>) -> Vec<ModelRow> {
+    let ids = match known_models {
+        Some(known) if !known.is_empty() => {
+            let current = full_reference(current_model);
+            let mut listed = listed_models(
+                known,
+                |id| full_reference(id) == current,
+                model_catalog::is_preferred,
+                model_catalog::is_representative,
+            );
+            if providers::configured().len() > 1 {
+                // Stable sort retains each provider's preferred-first order.
+                listed.sort_by_key(|id| providers::selection(id).ok().map(|(p, _)| &p.id));
+            }
+            // Preserve the legacy fallback for catalogs without representatives.
+            if listed.is_empty() {
+                known.to_vec()
+            } else {
+                listed
+            }
+        }
+        _ => fallback_models(current_model, providers::configured()),
+    };
+    ids.into_iter().map(ModelRow::new).collect()
+}
+
+/// Only the bundled Sakana endpoint gets its historical static list. Other
+/// cold providers may offer the current wire ID, but never Sakana's slugs.
+fn fallback_models(current: &str, providers: &[providers::Provider]) -> Vec<String> {
+    if !matches!(providers, [only] if only == providers::bundled()) {
+        return vec![current.to_owned()];
+    }
+    let mut models: Vec<String> = FALLBACK_MODELS.iter().map(|m| (*m).to_owned()).collect();
+    if !models.iter().any(|m| m == current) {
+        models.insert(0, current.to_owned());
+    }
+    models
+}
+
+/// The filtered indices point into the full, provider-ordered list.
 pub(super) struct ModelPicker {
     step: Step,
-    models: Vec<String>,
+    models: Vec<ModelRow>,
+    visible: Vec<usize>,
+    filter: String,
     model_idx: usize,
-    /// `None` only when the model offers no efforts (no `reasoning` field sent).
     efforts: Vec<Option<String>>,
     effort_idx: usize,
 }
 
 impl ModelPicker {
-    /// A picker preselecting the live model and effort. An empty or absent
-    /// `known_models` falls back to the static pair plus the live model; a
-    /// discovered list that lacks the live model leaves it out.
     pub(super) fn new(
         current_model: &str,
         current_effort: Option<&str>,
-        known_models: Option<&[String]>,
+        known: Option<&[String]>,
     ) -> Self {
-        // A catalog refresh can qualify a previously bare model after a new
-        // provider is registered. Match the provider and full wire slug.
-        let live = providers::selection(current_model).ok();
-        let is_current = |candidate: &str| {
-            candidate == current_model
-                || live.is_some_and(|(provider, slug)| {
-                    providers::selection(candidate).is_ok_and(|(other, candidate_slug)| {
-                        provider.id == other.id && slug == candidate_slug
-                    })
-                })
-        };
-        let models = match known_models {
-            Some(known) if !known.is_empty() => {
-                let mut listed = listed_models(
-                    known,
-                    is_current,
-                    model_catalog::is_preferred,
-                    model_catalog::is_representative,
-                );
-                if providers::configured().len() > 1 {
-                    // Stable sort retains each provider's preferred-first order.
-                    listed.sort_by_key(|id| providers::selection(id).ok().map(|(p, _)| &p.id));
-                }
-                // Never an empty list: the selection indexes into it.
-                if listed.is_empty() {
-                    known.to_vec()
-                } else {
-                    listed
-                }
-            }
-            _ if providers::configured().len() > 1 => {
-                vec![current_model.to_owned()]
-            }
-            _ => {
-                let mut models: Vec<String> =
-                    FALLBACK_MODELS.iter().map(|m| (*m).to_string()).collect();
-                if !models.iter().any(|m| m == current_model) {
-                    models.insert(0, current_model.to_string());
-                }
-                models
-            }
-        };
-        let model_idx = models.iter().position(|m| is_current(m)).unwrap_or(0);
-
+        let models = choices(current_model, known);
+        let visible = (0..models.len()).collect();
+        let current = full_reference(current_model);
+        let model_idx = models
+            .iter()
+            .position(|m| m.qualified == current)
+            .unwrap_or(0);
         let efforts = effort_rows(current_model);
         let effort_idx = efforts
             .iter()
             .position(|e| e.as_deref() == current_effort)
             .unwrap_or(0);
-
         Self {
             step: Step::Model,
             models,
+            visible,
+            filter: String::new(),
             model_idx,
             efforts,
             effort_idx,
         }
+    }
+
+    fn row(&self) -> Option<&ModelRow> {
+        self.visible.get(self.model_idx).map(|&i| &self.models[i])
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.row().map(|row| row.reference.as_str())
+    }
+
+    pub(super) fn is_model_step(&self) -> bool {
+        matches!(self.step, Step::Model)
+    }
+
+    fn refilter(&mut self, selected: Option<&str>) {
+        let needle = self.filter.to_lowercase();
+        self.visible = self
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.search_key.contains(&needle))
+            .map(|(i, _)| i)
+            .collect();
+        self.model_idx = self
+            .visible
+            .iter()
+            .position(|&i| Some(self.models[i].qualified.as_str()) == selected)
+            .unwrap_or(0);
+    }
+
+    pub(super) fn edit_filter(&mut self, edit: impl FnOnce(&mut String)) {
+        if self.is_model_step() {
+            let selected = self.row().map(|row| row.qualified.clone());
+            edit(&mut self.filter);
+            self.refilter(selected.as_deref());
+        }
+    }
+
+    /// Discovery can finish while either step is open. Never silently apply
+    /// a removed model or a removed effort on the next Enter.
+    pub(super) fn refresh(&mut self, current: &str, known: &[String]) {
+        let selected = self.row().map(|row| row.qualified.clone());
+        self.models = choices(current, Some(known));
+        self.refilter(selected.as_deref());
+        if self.is_model_step() {
+            return;
+        }
+        let current = self
+            .row()
+            .filter(|row| Some(row.qualified.as_str()) == selected.as_deref())
+            .map(|row| row.reference.clone());
+        if let Some(model) = current {
+            if self.set_efforts(&model) && self.efforts.len() > 1 {
+                return;
+            }
+        }
+        self.step = Step::Model;
+    }
+
+    /// Whether the previously selected effort is still present.
+    fn set_efforts(&mut self, model: &str) -> bool {
+        let selected = self.efforts[self.effort_idx].take();
+        self.efforts = effort_rows(model);
+        let retained = self.efforts.iter().position(|e| *e == selected);
+        self.effort_idx = retained
+            .or_else(|| {
+                let default = model_catalog::default_reasoning_effort(model);
+                self.efforts.iter().position(|e| *e == default)
+            })
+            .unwrap_or(0);
+        retained.is_some()
     }
 
     /// A picker opened on the effort step for the live model, for `/effort`.
@@ -147,35 +258,29 @@ impl ModelPicker {
     /// Move the current list's selection by `delta`, wrapping.
     pub(super) fn move_sel(&mut self, delta: isize) {
         let (idx, len) = match self.step {
-            Step::Model => (&mut self.model_idx, self.models.len()),
+            Step::Model => (&mut self.model_idx, self.visible.len()),
             Step::Effort => (&mut self.effort_idx, self.efforts.len()),
         };
-        *idx = (*idx as isize + delta).rem_euclid(len as isize) as usize;
+        if len > 0 {
+            *idx = (*idx as isize + delta).rem_euclid(len as isize) as usize;
+        }
     }
 
     /// Enter: step from the model list to the effort list, then finish.
-    /// Returns the pick `(model, effort)` when the second step confirms.
+    /// With no choice of effort, confirm from the model step itself.
     pub(super) fn advance(&mut self) -> Option<(String, Option<String>)> {
         match self.step {
             Step::Model => {
-                // The picked model's efforts, keeping the selection if offered.
-                let selected = self.efforts[self.effort_idx].take();
-                let model = &self.models[self.model_idx];
-                self.efforts = effort_rows(model);
-                self.effort_idx = self
-                    .efforts
-                    .iter()
-                    .position(|e| *e == selected)
-                    .or_else(|| {
-                        let default = model_catalog::default_reasoning_effort(model);
-                        self.efforts.iter().position(|e| *e == default)
-                    })
-                    .unwrap_or(0);
+                let model = self.model()?.to_owned();
+                self.set_efforts(&model);
+                if self.efforts.len() == 1 {
+                    return Some((model, self.efforts[0].clone()));
+                }
                 self.step = Step::Effort;
                 None
             }
             Step::Effort => Some((
-                self.models[self.model_idx].clone(),
+                self.model()?.to_owned(),
                 self.efforts[self.effort_idx].clone(),
             )),
         }
@@ -184,8 +289,9 @@ impl ModelPicker {
     /// The step's name, which titles the modal.
     pub(super) fn title(&self) -> String {
         match self.step {
-            Step::Model => "Model".to_string(),
-            Step::Effort => format!("Reasoning effort for {}", self.models[self.model_idx]),
+            Step::Model if self.filter.is_empty() => "Model".to_string(),
+            Step::Model => format!("Model · filter: {}", self.filter),
+            Step::Effort => format!("Reasoning effort for {}", self.model().unwrap_or_default()),
         }
     }
 
@@ -208,16 +314,15 @@ impl ModelPicker {
     /// The current step's list, one marked row per choice.
     pub(super) fn rows(&self) -> Vec<Line<'static>> {
         let rows: Vec<(String, String)> = match self.step {
+            Step::Model if self.visible.is_empty() => {
+                return vec![Line::raw("  No matching models")]
+            }
             Step::Model => self
-                .models
+                .visible
                 .iter()
-                .map(|m| {
-                    let name = providers::selection(m)
-                        .ok()
-                        .filter(|(p, _)| p.is_chatgpt())
-                        .and_then(|(_, slug)| sakanacode_core::chatgpt::display_name(slug))
-                        .unwrap_or_default();
-                    (m.clone(), name)
+                .map(|&i| {
+                    let model = &self.models[i];
+                    (model.reference.clone(), model.name.clone())
                 })
                 .collect(),
             Step::Effort => self
@@ -262,6 +367,67 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn only_the_bundled_provider_gets_the_fugu_fallback() {
+        let sakana = providers::bundled();
+        assert_eq!(
+            fallback_models("fugu", std::slice::from_ref(sakana)),
+            ["fugu", "fugu-ultra"]
+        );
+        let mut other = sakana.clone();
+        other.id = "opencode-go".to_owned();
+        assert_eq!(fallback_models("kimi-k3", &[other]), ["kimi-k3"]);
+    }
+
+    #[test]
+    fn a_filtered_selection_survives_refresh_by_id_not_by_index() {
+        let known = ["alpha", "old-pro", "beta-pro"].map(String::from);
+        let mut picker = ModelPicker::new("alpha", None, Some(&known));
+        picker.edit_filter(|q| q.push_str("-PrO"));
+        picker.move_sel(1);
+        assert_eq!(picker.model(), Some("beta-pro"));
+        picker.refresh("alpha", &["beta-pro".into(), "new-pro".into()]);
+        assert_eq!(picker.model(), Some("beta-pro"));
+        assert_eq!(picker.selected(), 0);
+        assert_eq!(picker.rows().len(), 2);
+
+        picker.advance();
+        assert!(!picker.is_model_step());
+        picker.refresh("alpha", &["new-pro".into()]);
+        assert!(picker.is_model_step(), "removed model cannot be confirmed");
+        assert_eq!(picker.model(), Some("new-pro"));
+        assert!(picker.title().contains("-PrO"));
+        picker.edit_filter(|q| q.push('魚'));
+        picker.refresh("alpha", &["new-pro".into()]);
+        picker.move_sel(-1);
+        assert_eq!(picker.advance(), None);
+        assert!(flat(&picker.rows())[0].contains("No matching models"));
+        picker.edit_filter(|q| {
+            q.pop();
+        });
+        assert_eq!(picker.model(), Some("new-pro"));
+    }
+
+    #[test]
+    fn a_model_keeps_its_selection_when_its_reference_becomes_qualified() {
+        let live = "nested/flash";
+        let qualified = format!("{}/{live}", providers::bundled().id);
+        let other = "other-flash".to_string();
+        let mut picker = ModelPicker::new(live, None, Some(&[other.clone(), live.into()]));
+        picker.edit_filter(|q| q.push_str("FLASH"));
+        assert_eq!(picker.model(), Some(live));
+        picker.refresh(live, &[other, qualified.clone()]);
+        assert!(same_model(live, &qualified));
+        assert_eq!(picker.model(), Some(qualified.as_str()));
+
+        let mut qualified_pick =
+            ModelPicker::new(live, None, Some(&["fugu".into(), qualified.clone()]));
+        assert_eq!(qualified_pick.model(), Some(qualified.as_str()));
+        qualified_pick.edit_filter(|q| *q = qualified.to_uppercase());
+        assert_eq!(qualified_pick.model(), Some(qualified.as_str()));
+        assert_eq!(qualified_pick.rows().len(), 1);
     }
 
     #[test]

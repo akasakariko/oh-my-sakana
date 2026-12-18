@@ -75,6 +75,7 @@ class OpenAI(QuietHandler):
         if (host, self.path) == (API, "/v1/models") and self.authorized():
             return self.reply({"models": [{
                 "slug": slug, "visibility": "list",
+                "display_name": "Fixture Subscription " + slug,
                 "default_reasoning_level": "medium",
                 "supported_reasoning_levels": self.server.efforts,
             } for slug in self.server.slugs]})
@@ -450,15 +451,67 @@ def sole_provider_registration(binary, root, fixture):
         see("chatgpt/kimi-k3")
         see("opencode-go/kimi-k3")
         send(b"\r")
-        see("Reasoning effort for opencode-go/kimi-k3")
+        # The live Go row is selected despite the identical ChatGPT slug.
+        # Go advertises one verified level, which needs no second picker.
+        see("effort max (only available level)")
+        state = json.loads((cfg / "state.json").read_text())
+        assert (state["provider"], state["reasoningEffort"]) == ("builtin/opencode-go", "max")
+
+        submit("/model")
+        see("Fixture Subscription kimi-k3")
+        send(b"SUBSCRIPTION")
+        see("filter: SUBSCRIPTION")
         send(b"\r")
-        see("Model")
-        assert json.loads((cfg / "state.json").read_text())["provider"] == "builtin/opencode-go"
+        see("Reasoning effort for chatgpt/kimi-k3")
+        send(b"\x1b")
+        time.sleep(.2)
         submit("after confirming current model")
         see("state=done:app=")
         assert not fixture.posts and len(go.posts) == before + 2
         assert go.posts[-1][3] == sid and go.posts[-1][1]["model"] == "kimi-k3"
+        assert go.posts[-1][1]["reasoning"] == {"effort": "max"}
         assert "only-for-go" in json.dumps(go.posts[-1][1]["input"])
+
+
+def stale_effort_registration(binary, root, fixture):
+    work, capture, env = setup(root, fixture)
+    cfg = root / "cfg"
+    cfg.mkdir()
+    (cfg / "providers.json").write_text(json.dumps({"providers": [{"builtin": "opencode-go"}]}))
+    (cfg / "models.json").write_text(json.dumps({"providers": [{"id": "builtin/opencode-go",
+        "models": [{"id": "kimi-k3", "reasoning_efforts": ["low"]}]}]}))
+    go = fixture.go
+    env["OPENCODE_API_KEY"] = go.keys["opencode.ai"]
+    go.go_catalog_failure = 403
+    try:
+        with terminal(binary, env, work, "--model", "kimi-k3", "--effort", "max") as (send, see, paste, submit, _):
+            see("catalog unavailable")
+            submit("before qualifying the model")
+            see("state=done:app=")
+            before = len(go.posts)
+            sid = go.posts[-1][3]
+            assert "reasoning" not in go.posts[-1][1]
+            submit("/login chatgpt")
+            browser_opened(capture)
+            callback(capture, fixture)
+            see("Current model unchanged")
+            submit("/model opencode-go/kimi-k3")
+            see("unverified preference max retained")
+            path = cfg / "state.json"
+            assert json.loads(path.read_text())["reasoningEffort"] == "max"
+            submit("/model")
+            see("opencode-go/kimi-k3")
+            paste("OPENCODE-GO/KIMI")
+            see("filter: OPENCODE-GO/KIMI")
+            send(b"\r")
+            see("unverified preference max retained")
+            assert json.loads(path.read_text())["reasoningEffort"] == "max"
+            submit("after confirming the equivalent model")
+            see("state=done:app=")
+            assert not fixture.posts and len(go.posts) == before + 1 and go.posts[-1][3] == sid
+            assert "reasoning" not in go.posts[-1][1]
+    finally:
+        go.go_catalog_failure = None
 
 
 def delayed_catalog_registration(binary, root, fixture):
@@ -535,6 +588,9 @@ if __name__ == "__main__":
                 fixture.posts.clear()
                 fixture.session_ids.clear()
                 sole_provider_registration(binary, root / "sole-provider", fixture)
+                fixture.posts.clear()
+                fixture.session_ids.clear()
+                stale_effort_registration(binary, root / "stale-effort", fixture)
                 fixture.posts.clear()
                 fixture.session_ids.clear()
                 delayed_catalog_registration(binary, root / "delayed-catalog", fixture)

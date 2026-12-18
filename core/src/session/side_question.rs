@@ -204,7 +204,7 @@ pub(super) fn ask(session: &Arc<Session>, question: String) -> SideQuestion {
         let side_turn_id = format!("btw-{}", crate::transcript::new_session_id());
         let mut turn_ctx = session.middleware_turn_context(&side_turn_id);
         turn_ctx.client = std::borrow::Cow::Owned(client.clone());
-        let (mut messages, short_circuit) = tokio::select! {
+        let reduced = tokio::select! {
             biased;
             () = task_cancel.cancelled() => {
                 let _ = tx.send(SideQuestionEvent::Cancelled);
@@ -218,6 +218,13 @@ pub(super) fn ask(session: &Arc<Session>, question: String) -> SideQuestion {
             let _ = tx.send(SideQuestionEvent::Cancelled);
             return;
         }
+        let (mut messages, short_circuit) = match reduced {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = tx.send(SideQuestionEvent::Error(err));
+                return;
+            }
+        };
         if let Some(reply) = short_circuit {
             let has_tool_calls = reply
                 .tool_calls
@@ -361,6 +368,7 @@ mod tests {
 
     #[tokio::test]
     async fn side_question_sends_no_tools_and_keeps_history_and_main_usage_isolated() {
+        let _policy_read = side_policy_rwlock().read().await;
         let server = MockServer::start().await;
         let sse = concat!(
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Because \"}\n\n",
@@ -447,6 +455,7 @@ mod tests {
 
     #[tokio::test]
     async fn side_question_cancel_and_error_leave_active_turn_unaffected() {
+        let _policy_read = side_policy_rwlock().read().await;
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/responses"))
@@ -510,106 +519,176 @@ mod tests {
     const SECRET_NEEDLE: &str = "SECRET_BTW_REDACT_TOKEN_42";
     const SHORT_CIRCUIT_PROBE: &str = "btw-local-short-circuit-probe";
     const TOOL_SHORT_CIRCUIT_PROBE: &str = "btw-tool-short-circuit-probe";
+    const SLOW_SIDE_HOOK_PROBE: &str = "btw-slow-side-hook-probe";
+    const AUX_CLIENT_PROBE: &str = "btw-aux-client-probe";
+
+    fn side_policy_rwlock() -> &'static tokio::sync::RwLock<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
+    }
+
+    fn unsafe_side_policy_flag() -> &'static std::sync::atomic::AtomicBool {
+        static FLAG: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+            std::sync::OnceLock::new();
+        FLAG.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
+    }
+
+    struct SlowSideState {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    fn slow_side_state() -> &'static SlowSideState {
+        static STATE: std::sync::OnceLock<SlowSideState> = std::sync::OnceLock::new();
+        STATE.get_or_init(|| SlowSideState {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+
+    fn aux_probe_succeeded_flag() -> &'static std::sync::atomic::AtomicBool {
+        static FLAG: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+            std::sync::OnceLock::new();
+        FLAG.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn has_probe_text(payload: &crate::middleware::MiddlewareEventPayload, needle: &str) -> bool {
+        let crate::middleware::MiddlewareEventPayload::ModelBeforeCallPayload(payload) = payload
+        else {
+            return false;
+        };
+        payload
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref().is_some_and(|c| c.contains(needle)))
+    }
+
+    struct PolicyProbe;
+
+    fn policy_probe_sync_actions(
+        payload: crate::middleware::MiddlewareEventPayload,
+    ) -> Vec<crate::middleware::MiddlewareAction> {
+        let crate::middleware::MiddlewareEventPayload::ModelBeforeCallPayload(payload) = payload
+        else {
+            return Vec::new();
+        };
+        if payload.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains(SHORT_CIRCUIT_PROBE))
+        }) {
+            return vec![serde_json::from_value(json!({
+                "type": "model.short_circuit",
+                "message": { "role": "assistant", "content": "Local policy answer" }
+            }))
+            .unwrap()];
+        }
+        if payload.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains(TOOL_SHORT_CIRCUIT_PROBE))
+        }) {
+            return vec![serde_json::from_value(json!({
+                "type": "model.short_circuit",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_forbidden",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": "{}"},
+                    }],
+                }
+            }))
+            .unwrap()];
+        }
+        if payload.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains(SECRET_NEEDLE))
+        }) {
+            let redacted: Vec<Value> = payload
+                .messages
+                .into_iter()
+                .map(|mut msg| {
+                    if let Some(content) = &mut msg.content {
+                        *content = content.replace(SECRET_NEEDLE, "[REDACTED]");
+                    }
+                    serde_json::to_value(msg).unwrap()
+                })
+                .collect();
+            return vec![serde_json::from_value(json!({
+                "type": "model.request.rewrite",
+                "messages": redacted,
+            }))
+            .unwrap()];
+        }
+        Vec::new()
+    }
+
+    impl crate::middleware::Middleware for PolicyProbe {
+        fn id(&self) -> &str {
+            "@test/btw-policy-probe"
+        }
+        fn handles(&self, point: &str) -> bool {
+            point == crate::middleware::POINT_MODEL_BEFORE_CALL
+        }
+        fn priority(&self) -> i64 {
+            0
+        }
+        fn description(&self) -> &str {
+            "redacts secret tokens and handles side-question short circuits"
+        }
+        fn supports_side_question(&self) -> bool {
+            !unsafe_side_policy_flag().load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn invoke_one(
+            &self,
+            _point: &str,
+            context: &crate::middleware::MiddlewareTurnContext<'_>,
+            payload: crate::middleware::MiddlewareEventPayload,
+            _state: &mut crate::middleware::MiddlewareState,
+            _audit: &mut crate::middleware::audit::MiddlewarePointAudit,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Vec<crate::middleware::MiddlewareAction>> + Send>,
+        > {
+            use std::sync::atomic::Ordering;
+
+            if has_probe_text(&payload, SLOW_SIDE_HOOK_PROBE) {
+                let state = slow_side_state();
+                return Box::pin(async move {
+                    state.entered.notify_one();
+                    state.release.notified().await;
+                    Vec::new()
+                });
+            }
+            if has_probe_text(&payload, AUX_CLIENT_PROBE) {
+                let client = context.client.as_ref().clone();
+                let is_null = matches!(client, LlmClient::Null);
+                return Box::pin(async move {
+                    let reply = client.oneshot("sys", "aux").await;
+                    let hit_live = !is_null
+                        || reply
+                            .as_ref()
+                            .ok()
+                            .and_then(|r| r.message().content.as_deref())
+                            .is_some_and(|s| !s.is_empty());
+                    if hit_live {
+                        aux_probe_succeeded_flag().store(true, Ordering::SeqCst);
+                    }
+                    Vec::new()
+                });
+            }
+            let actions = policy_probe_sync_actions(payload);
+            Box::pin(async move { actions })
+        }
+    }
 
     fn ensure_policy_probe_registered() {
-        use std::future::Future;
-        use std::pin::Pin;
         use std::sync::Once;
-
-        use crate::middleware::audit::MiddlewarePointAudit;
-        use crate::middleware::{
-            register_builtin_middleware, Middleware, MiddlewareAction, MiddlewareEventPayload,
-            MiddlewareState, MiddlewareTurnContext, POINT_MODEL_BEFORE_CALL,
-        };
-
-        struct PolicyProbe;
-        impl Middleware for PolicyProbe {
-            fn id(&self) -> &str {
-                "@test/btw-policy-probe"
-            }
-            fn handles(&self, point: &str) -> bool {
-                point == POINT_MODEL_BEFORE_CALL
-            }
-            fn priority(&self) -> i64 {
-                0
-            }
-            fn description(&self) -> &str {
-                "redacts secret tokens and handles side-question short circuits"
-            }
-            fn invoke_one(
-                &self,
-                _point: &str,
-                _context: &MiddlewareTurnContext<'_>,
-                payload: MiddlewareEventPayload,
-                _state: &mut MiddlewareState,
-                _audit: &mut MiddlewarePointAudit,
-            ) -> Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
-                let MiddlewareEventPayload::ModelBeforeCallPayload(payload) = payload else {
-                    return Box::pin(async { Vec::new() });
-                };
-                if payload.messages.iter().any(|m| {
-                    m.content
-                        .as_deref()
-                        .is_some_and(|c| c.contains(SHORT_CIRCUIT_PROBE))
-                }) {
-                    let action: MiddlewareAction = serde_json::from_value(json!({
-                        "type": "model.short_circuit",
-                        "message": {
-                            "role": "assistant",
-                            "content": "Local policy answer",
-                        }
-                    }))
-                    .unwrap();
-                    return Box::pin(async move { vec![action] });
-                }
-                if payload.messages.iter().any(|m| {
-                    m.content
-                        .as_deref()
-                        .is_some_and(|c| c.contains(TOOL_SHORT_CIRCUIT_PROBE))
-                }) {
-                    let action: MiddlewareAction = serde_json::from_value(json!({
-                        "type": "model.short_circuit",
-                        "message": {
-                            "role": "assistant",
-                            "tool_calls": [{
-                                "id": "call_forbidden",
-                                "type": "function",
-                                "function": {"name": "bash", "arguments": "{}"},
-                            }],
-                        }
-                    }))
-                    .unwrap();
-                    return Box::pin(async move { vec![action] });
-                }
-                if payload.messages.iter().any(|m| {
-                    m.content
-                        .as_deref()
-                        .is_some_and(|c| c.contains(SECRET_NEEDLE))
-                }) {
-                    let redacted: Vec<Value> = payload
-                        .messages
-                        .into_iter()
-                        .map(|mut msg| {
-                            if let Some(content) = &mut msg.content {
-                                *content = content.replace(SECRET_NEEDLE, "[REDACTED]");
-                            }
-                            serde_json::to_value(msg).unwrap()
-                        })
-                        .collect();
-                    let action: MiddlewareAction = serde_json::from_value(json!({
-                        "type": "model.request.rewrite",
-                        "messages": redacted,
-                    }))
-                    .unwrap();
-                    return Box::pin(async move { vec![action] });
-                }
-                Box::pin(async { Vec::new() })
-            }
-        }
 
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            register_builtin_middleware(PolicyProbe).unwrap();
+            crate::middleware::register_builtin_middleware(PolicyProbe).unwrap();
         });
     }
 
@@ -618,6 +697,7 @@ mod tests {
         use crate::client::mock::{completion_response, request_has_message_containing};
         use crate::transcript::{read_records, session_file_path, Record};
 
+        let _policy_read = side_policy_rwlock().read().await;
         ensure_policy_probe_registered();
 
         let server = MockServer::start().await;
@@ -678,6 +758,7 @@ mod tests {
     async fn side_question_honors_model_before_call_short_circuit_without_calling_provider() {
         use crate::transcript::{read_records, session_file_path, Record};
 
+        let _policy_read = side_policy_rwlock().read().await;
         ensure_policy_probe_registered();
 
         let cwd = tempfile::tempdir().unwrap();
@@ -712,5 +793,155 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(tool_sc_ev, Some(SideQuestionEvent::Error(_))));
+    }
+
+    #[tokio::test]
+    async fn side_question_hook_does_not_block_foreground_invoke_lock() {
+        use crate::client::mock::completion_response;
+
+        let _policy_read = side_policy_rwlock().read().await;
+        ensure_policy_probe_registered();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("Side done"))
+            .mount(&server)
+            .await;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let session = Arc::new(Session::new(
+            "btw-lock-free",
+            Arc::new(AgentState::new(client, cwd.path())),
+        ));
+
+        let mut side = session.ask_side_question(SLOW_SIDE_HOOK_PROBE.into());
+        let state = slow_side_state();
+        tokio::time::timeout(Duration::from_secs(2), state.entered.notified())
+            .await
+            .expect("side question hook should start");
+
+        // Foreground hook on the same MiddlewareHost completes immediately while
+        // the side hook is still suspended.
+        let turn_ctx = session.middleware_turn_context("fg-turn");
+        let mut tools = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            session.middleware_host().reduce_model_request(
+                turn_ctx,
+                vec![Message::user("foreground prompt")],
+                &mut tools,
+            ),
+        )
+        .await
+        .expect("foreground hook must not stall on slow side hook");
+
+        state.release.notify_one();
+        let mut terminal = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = side.next_event().await {
+                if !matches!(ev, SideQuestionEvent::Delta(_)) {
+                    terminal = Some(ev);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(terminal, Some(SideQuestionEvent::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn side_question_hook_cannot_call_live_provider_client() {
+        use std::sync::atomic::Ordering;
+
+        use crate::client::mock::completion_response;
+
+        let _policy_read = side_policy_rwlock().read().await;
+        ensure_policy_probe_registered();
+        aux_probe_succeeded_flag().store(false, Ordering::SeqCst);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("Main answer"))
+            .mount(&server)
+            .await;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let session = Arc::new(Session::new(
+            "btw-aux-client",
+            Arc::new(AgentState::new(client, cwd.path())),
+        ));
+
+        let mut side = session.ask_side_question(AUX_CLIENT_PROBE.into());
+        let mut terminal = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = side.next_event().await {
+                if !matches!(ev, SideQuestionEvent::Delta(_)) {
+                    terminal = Some(ev);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            terminal,
+            Some(SideQuestionEvent::Done { ref text, .. }) if text == "Main answer"
+        ));
+        assert!(
+            !aux_probe_succeeded_flag().load(Ordering::SeqCst),
+            "side hook must not receive live provider client"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn side_question_fails_closed_when_policy_hook_cannot_run_in_side_context() {
+        use std::sync::atomic::Ordering;
+
+        use crate::client::mock::completion_response;
+
+        struct ResetUnsafeFlag;
+        impl Drop for ResetUnsafeFlag {
+            fn drop(&mut self) {
+                unsafe_side_policy_flag().store(false, Ordering::SeqCst);
+            }
+        }
+
+        let _policy_write = side_policy_rwlock().write().await;
+        ensure_policy_probe_registered();
+        unsafe_side_policy_flag().store(true, Ordering::SeqCst);
+        let _reset = ResetUnsafeFlag;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("Should never be reached"))
+            .mount(&server)
+            .await;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let session = Arc::new(Session::new(
+            "btw-fail-closed",
+            Arc::new(AgentState::new(client, cwd.path())),
+        ));
+
+        let mut side = session.ask_side_question("blocked?".into());
+        let ev = tokio::time::timeout(Duration::from_secs(5), side.next_event())
+            .await
+            .unwrap();
+        assert!(
+            matches!(ev, Some(SideQuestionEvent::Error(ref msg)) if msg.contains("side-question mode")),
+            "expected fail-closed error, got {ev:?}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "provider must not receive unfiltered side snapshot when policy hook cannot run"
+        );
     }
 }

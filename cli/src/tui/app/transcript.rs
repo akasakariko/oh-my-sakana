@@ -740,6 +740,9 @@ impl App {
     }
 
     pub(super) fn activity_lines(&self, width: u16) -> Vec<Line<'static>> {
+        const DRAFT_SAVED_HINT: &str = "Draft saved · ctrl+s restore";
+        const DRAFT_SWAP_HINT: &str = "Draft saved · ctrl+s again to swap";
+
         let mut out = Vec::with_capacity(usize::from(Self::ACTIVITY_ROWS));
         // Reserve the hint, fish and working line in every mode, so scrolling
         // or starting a turn never moves the composer.
@@ -753,10 +756,25 @@ impl App {
             Operation::Turn(_) => theme::brand(),
             Operation::Idle(_) => theme::brand_soft(),
         };
-        out.push(self.selection.feedback().map_or_else(
-            || self.scrollback.hint(width),
-            |text| Line::styled(text, Style::default().fg(theme::dim())).right_aligned(),
-        ));
+        let hint_line = |text: &str| {
+            Line::styled(format!("{text} "), Style::default().fg(theme::dim())).right_aligned()
+        };
+        let top_hint = if self.op.is_active() && self.swap_armed {
+            hint_line(DRAFT_SWAP_HINT)
+        } else {
+            self.selection.feedback().map_or_else(
+                || {
+                    let scroll = self.scrollback.hint(width);
+                    if self.op.is_active() && scroll.width() == 0 && self.draft_stash.is_some() {
+                        hint_line(DRAFT_SAVED_HINT)
+                    } else {
+                        scroll
+                    }
+                },
+                |text| Line::styled(text, Style::default().fg(theme::dim())).right_aligned(),
+            )
+        };
+        out.push(top_hint);
         out.push(fish::line_in(&self.swim, width, coat));
         out.push(match &self.op {
             Operation::Compact(c) => working::line(
@@ -785,12 +803,12 @@ impl App {
             // Not while a continuation or a steered message is about to
             // start a turn: Esc interrupts there.
             Operation::Idle(_) if self.clear_armed && !self.is_busy() => {
-                Line::styled("esc again to clear ", Style::default().fg(theme::dim()))
-                    .right_aligned()
+                hint_line("esc again to clear")
             }
+            Operation::Idle(_) if self.swap_armed => hint_line(DRAFT_SWAP_HINT),
             Operation::Idle(_) => match self.transient_note {
-                Some(note) => Line::styled(format!("{note} "), Style::default().fg(theme::dim()))
-                    .right_aligned(),
+                Some(note) => hint_line(note),
+                None if self.draft_stash.is_some() => hint_line(DRAFT_SAVED_HINT),
                 None => Line::raw(""),
             },
         });

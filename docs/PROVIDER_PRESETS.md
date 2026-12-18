@@ -23,7 +23,8 @@ enable them in `~/.sakana/providers.json` (or `$SAKANA_HOME/providers.json`):
 }
 ```
 
-Open `/model` to see model IDs discovered from each service. Switch in place
+Open `/model` and type any part of the display name or `provider/model` ID.
+Use Backspace to edit, Ctrl+U to clear the filter, and ↑/↓ and Enter to choose. Switch in place
 with e.g. `/model opencode-go/kimi-k3`, or use a qualified ID in a fresh
 headless run: `oms --model commandcode-goat/deepseek/deepseek-v4-flash -p 'Hello'`.
 The first slash selects the provider; the rest is the wire ID.
@@ -33,7 +34,17 @@ The first slash selects the provider; the rest is the wire ID.
   hosted web search is sent only for `deepseek-v4-pro` and only if enabled.
 - **[OpenCode Go](https://opencode.ai/docs/console/go/)**:
   the Go catalog and the OpenAI inference endpoint have different URLs. Discovery
-  selects chat entries advertising function tools; Console translates the Responses protocol. OMS identifies
+  selects chat entries advertising function tools. Effort choices come from that exact
+  model’s [Go catalog](https://opencode.ai/inference/go/v1/models)
+  (`capabilities.reasoning.effort`); reasoning support alone does not imply an
+  adjustable level. Without an explicit choice, multiple levels do not imply a
+  default: OMS leaves it to Go. No advertised levels also omits effort. When
+  the live catalog advertises only one, OMS applies it without a second picker.
+  Reselecting the model alone does not replace an unverified preference with a
+  stale cached singleton; explicitly choosing a listed level still works. A saved level
+  missing from an old catalog is checked against a fresh one. If discovery is
+  unavailable, OMS keeps the preference but omits the unverified level on requests.
+  [Console translates Responses requests](https://opencode.ai/docs/console/harnesses/codex/). OMS identifies
   itself and sends the stable conversation ID in `x-opencode-session` on inference.
   Configuration, workspace permissions, region and plan affect availability.
 - **[Command Code GOAT](https://commandcode.ai/docs/provider)**:

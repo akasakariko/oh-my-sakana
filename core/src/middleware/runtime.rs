@@ -105,7 +105,7 @@ struct StateLease<'a> {
 
 impl<'a> StateLease<'a> {
     fn take(slot: &'a Mutex<MiddlewareState>, state_file: Option<PathBuf>) -> Self {
-        let value = std::mem::take(&mut *slot.lock().expect("middleware state poisoned"));
+        let value = slot.lock().expect("middleware state poisoned").clone();
         Self {
             slot,
             state_file,
@@ -459,27 +459,22 @@ impl MiddlewareHost {
         (messages, short_circuit, audit.into_nonempty())
     }
 
-    /// Run `model.before_call` hooks against a cloned snapshot of middleware
-    /// state without mutating/persisting session state or returning transcript
-    /// audit records. Used by `/btw` side questions so message redaction and
-    /// local short-circuit replies apply without writing side data to the
-    /// main trajectory.
+    /// Run `model.before_call` hooks against a brief committed snapshot of
+    /// middleware state without acquiring the foreground `invoke_lock`, mutating
+    /// session state, granting live LLM client access, or returning transcript
+    /// audit records. Fails closed if any enabled policy hook cannot safely
+    /// run or fails in side-question mode.
     pub(crate) async fn reduce_model_request_ephemeral(
         &self,
         turn: MiddlewareTurnContext<'_>,
         mut messages: Vec<Message>,
-    ) -> (Vec<Message>, Option<Message>) {
+    ) -> Result<(Vec<Message>, Option<Message>), String> {
         let handlers = self.handlers(POINT_MODEL_BEFORE_CALL);
         if handlers.is_empty() {
-            return (messages, None);
+            return Ok((messages, None));
         }
         let mut audit = MiddlewarePointAudit::new(POINT_MODEL_BEFORE_CALL);
-        let _guard = self.invoke_lock.lock().await;
-        let mut state = self
-            .state
-            .lock()
-            .expect("middleware state poisoned")
-            .clone();
+        let mut state = self.state_snapshot();
         let mut tools = Vec::new();
         let mut short_circuit = None;
         for imp in &handlers {
@@ -488,14 +483,14 @@ impl MiddlewareHost {
                 Vec::new(),
             );
             let actions = imp
-                .invoke_one(
+                .invoke_one_ephemeral(
                     POINT_MODEL_BEFORE_CALL,
                     &turn,
                     payload,
                     &mut state,
                     &mut audit,
                 )
-                .await;
+                .await?;
             apply_model_before_actions(
                 imp.id(),
                 actions,
@@ -505,7 +500,7 @@ impl MiddlewareHost {
                 &mut audit,
             );
         }
-        (messages, short_circuit)
+        Ok((messages, short_circuit))
     }
 
     /// The audit stores each replaced reply serialized whole (`before`) —

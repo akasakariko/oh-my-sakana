@@ -178,6 +178,8 @@ pub struct App {
     prompt_mouse: prompt_mouse::PromptMouse,
     /// First composer row on screen, once the text outgrows the visible rows.
     composer_top: usize,
+    /// Session-local stashed prompt draft (`Ctrl+S`), kept out of model history.
+    draft_stash: Option<composer::Draft>,
     /// This workspace's past prompts and the `Up`/`Down` walk through them.
     history: crate::history::History,
     history_search: Option<history_search::HistorySearch>,
@@ -195,6 +197,12 @@ pub struct App {
     /// Esc on an idle draft arms a clear; a second press confirms. Any other
     /// key disarms.
     clear_armed: bool,
+    /// Ctrl+S while both a stash and a composer draft exist arms a swap; a
+    /// second Ctrl+S confirms. Any other key disarms.
+    swap_armed: bool,
+    /// Ctrl+D on an empty composer with a stashed draft arms a quit; a second
+    /// press confirms. Any other key disarms.
+    ctrl_d_armed: bool,
     /// What a command just did, shown on the words line at rest (`/copy`).
     /// Any key clears it, so it never reaches the transcript.
     transient_note: Option<&'static str>,
@@ -270,11 +278,14 @@ impl App {
             composer: Composer::new(),
             prompt_mouse: prompt_mouse::PromptMouse::default(),
             composer_top: 0,
+            draft_stash: None,
             learning: Default::default(),
             planning: None,
             should_quit: false,
             exit_armed: false,
             clear_armed: false,
+            swap_armed: false,
+            ctrl_d_armed: false,
             transient_note: None,
             palette_selected: 0,
             ext_cmds: Vec::new(),
@@ -287,7 +298,11 @@ impl App {
     }
 
     pub fn seed_catalog(&mut self) {
-        self.known_models = Some(model_catalog::choices());
+        let choices = model_catalog::choices();
+        if let Some(modal::Panel::Model(picker)) = self.modal.as_mut().map(|m| &mut m.panel) {
+            picker.refresh(&self.model, &choices);
+        }
+        self.known_models = Some(choices);
     }
 
     pub fn catalog_arrived(&mut self, provider_id: &str) {
@@ -354,8 +369,8 @@ impl App {
         (settings, warning)
     }
 
-    /// Hand over the discovered model list; an already-open picker keeps the
-    /// list it opened with. A session whose model nobody named moves to what
+    /// Reconcile the live model with its own provider before publishing the
+    /// combined catalog to the picker. An unnamed session moves to what
     /// `saved` (the saved `/model` pick) and the list give, once idle; a named
     /// model the list lacks is only noted.
     pub fn set_known_models(&mut self, models: Vec<String>, saved: Option<&str>) {
@@ -370,6 +385,16 @@ impl App {
                 self.model
             ));
         }
+        if self.model_due.is_none()
+            && models.contains(&self.model)
+            && crate::spawn::pending_effort(&self.model, self.effort.as_deref()).is_none()
+            && self
+                .effort
+                .as_ref()
+                .is_some_and(|e| !model_catalog::reasoning_efforts(&self.model).contains(e))
+        {
+            self.model_due = Some(self.model.clone());
+        }
         self.known_models = Some(models);
         self.follow_model_list();
     }
@@ -383,7 +408,7 @@ impl App {
         {
             return;
         }
-        let Some(model) = self.model_due.take().filter(|m| *m != self.model) else {
+        let Some(model) = self.model_due.take() else {
             return;
         };
         let listed = |known: &Vec<String>| known.contains(&self.model);
@@ -391,6 +416,17 @@ impl App {
             self.note(format!("· {} is no longer available", self.model));
         }
         let offered = model_catalog::reasoning_efforts(&model);
+        if model == self.model {
+            if crate::spawn::pending_effort(&model, self.effort.as_deref()).is_some() {
+                return;
+            }
+            let Some(old) = self.effort.as_ref().filter(|e| !offered.contains(*e)) else {
+                return;
+            };
+            self.note(format!(
+                "· {model} no longer advertises reasoning effort {old}"
+            ));
+        }
         let effort = self.effort.take().filter(|e| offered.contains(e));
         let effort = effort.or_else(|| model_catalog::default_reasoning_effort(&model));
         self.switch_model(model, effort);
@@ -504,6 +540,8 @@ impl App {
     pub fn rebind(&mut self, submitter: Submitter) {
         self.learning = Default::default();
         self.planning = None;
+        self.swap_armed = false;
+        self.ctrl_d_armed = false;
         self.submitter = submitter;
         self.ext_cmds.clear();
         // The new session inherits no continuation from the old one.
@@ -527,6 +565,9 @@ impl App {
     pub fn set_session_id(&mut self, id: String) {
         self.learning = Default::default();
         self.planning = None;
+        self.draft_stash = None;
+        self.swap_armed = false;
+        self.ctrl_d_armed = false;
         self.session_id = id;
         self.ext_cmds.clear();
         self.has_turns = false;

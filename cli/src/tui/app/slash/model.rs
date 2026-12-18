@@ -15,14 +15,7 @@ pub(super) fn run(app: &mut App, args: &str) {
     if !args.is_empty() {
         match sakanacode_core::providers::resolve_input(args) {
             Ok((provider, slug)) => {
-                let model = provider.reference(slug);
-                let offered = model_catalog::reasoning_efforts(&model);
-                let effort = app
-                    .effort
-                    .clone()
-                    .filter(|e| offered.contains(e))
-                    .or_else(|| model_catalog::default_reasoning_effort(&model));
-                app.apply_model_pick(model, effort);
+                app.apply_model_choice(provider.reference(slug));
             }
             Err(err) => app.note(format!("· {err}")),
         }
@@ -35,19 +28,63 @@ pub(super) fn run(app: &mut App, args: &str) {
     ))));
 }
 
+/// An omitted field leaves reasoning to the provider; it does not disable it.
+fn fixed_effort(model: &str, current: Option<&str>, offered: &[String]) -> Option<String> {
+    if offered.len() <= 1 && crate::spawn::pending_effort(model, None).is_some() {
+        return Some(current.map_or_else(
+            || "provider default (current effort options not verified)".to_owned(),
+            |level| format!("{level} (current effort options not verified)"),
+        ));
+    }
+    match offered {
+        [] => Some("provider default (no adjustable level advertised)".to_owned()),
+        [only] => Some(format!("{only} (only available level)")),
+        _ => None,
+    }
+}
+
 /// `/effort`: bare opens the picker on the effort step for the live model;
 /// `/effort <level>` applies the level without a picker.
 pub(super) fn effort(app: &mut App, args: &str) {
+    let offered = model_catalog::reasoning_efforts(&app.model);
+    let level = args.to_ascii_lowercase();
+    let requested = if args.is_empty() {
+        app.effort.as_deref()
+    } else {
+        Some(level.as_str())
+    };
+    if let Some(detail) = crate::spawn::pending_effort(&app.model, requested)
+        .filter(|_| requested.is_some() || offered.len() <= 1)
+    {
+        if args.is_empty() {
+            app.note(format!("· {} · effort {detail}", app.model));
+        } else {
+            app.note(format!("· Cannot verify reasoning effort {args} for {}; leaving the current setting unchanged", app.model));
+        }
+        return;
+    }
     if args.is_empty() {
+        if let Some(detail) = fixed_effort(&app.model, app.effort.as_deref(), &offered) {
+            if app.effort.as_ref() == offered.first()
+                || crate::spawn::pending_effort(&app.model, None).is_some()
+            {
+                app.note(format!("· {} · effort {detail}", app.model));
+            } else {
+                app.apply_model_pick(app.model.clone(), offered.first().cloned());
+            }
+            return;
+        }
         app.modal = Some(Modal::new(Panel::Model(ModelPicker::for_effort(
             &app.model,
             app.effort.as_deref(),
         ))));
         return;
     }
-    let level = args.to_ascii_lowercase();
-    let offered = model_catalog::reasoning_efforts(&app.model);
     if !offered.contains(&level) {
+        if let Some(detail) = fixed_effort(&app.model, app.effort.as_deref(), &offered) {
+            app.note(format!("· {} · effort {detail}", app.model));
+            return;
+        }
         app.note(format!(
             "· {} doesn't take reasoning effort {level} — try {}",
             app.model,
@@ -71,7 +108,7 @@ impl App {
     /// Run the session on `model` and `effort`. The client binds at session
     /// spawn, so this asks for a respawn — the same dance as a mode change.
     pub(in crate::tui::app) fn switch_model(&mut self, model: String, effort: Option<String>) {
-        if self.model != model {
+        if !picker::same_model(&self.model, &model) {
             self.measured_context = None;
         }
         self.model = model;
@@ -81,11 +118,39 @@ impl App {
         self.commit(Block::Raw(format!(
             "· Model → {} · effort {}",
             self.model,
-            picker::effort_label(self.effort.as_deref()),
+            crate::spawn::pending_effort(&self.model, self.effort.as_deref())
+                .or_else(|| fixed_effort(
+                    &self.model,
+                    self.effort.as_deref(),
+                    &model_catalog::reasoning_efforts(&self.model)
+                ))
+                .unwrap_or_else(|| picker::effort_label(self.effort.as_deref()).to_owned()),
         )));
     }
 
-    /// Apply a `/model` or `/effort` pick and save it.
+    /// Choosing a model is not an explicit effort choice. In particular,
+    /// reselecting it must not replace a pending preference with a stale
+    /// cached singleton. A different model can inherit a supported level
+    /// only when a singleton wasn't inferred from an old catalog.
+    pub(in crate::tui::app) fn apply_model_choice(&mut self, model: String) {
+        let offered = model_catalog::reasoning_efforts(&model);
+        let same = picker::same_model(&self.model, &model);
+        let effort = self
+            .effort
+            .as_ref()
+            .filter(|old| {
+                (same && crate::spawn::pending_effort(&model, Some(old)).is_some())
+                    || (offered.contains(*old)
+                        && (same
+                            || offered.len() > 1
+                            || crate::spawn::pending_effort(&model, None).is_none()))
+            })
+            .cloned()
+            .or_else(|| model_catalog::default_reasoning_effort(&model));
+        self.apply_model_pick(model, effort);
+    }
+
+    /// Apply an explicitly chosen level or the result of a model-only pick.
     pub(in crate::tui::app) fn apply_model_pick(&mut self, model: String, effort: Option<String>) {
         if sakanacode_core::providers::configured().len() > 1
             || self.provider_blocked.is_some()
@@ -93,10 +158,18 @@ impl App {
         {
             let mut next = self.client_settings();
             next.model.clone_from(&model);
-            if let Err(err) = next.client() {
+            if let Err(err) = crate::tui::client(&next) {
                 self.note(format!("· Cannot select {model}: {err}"));
                 return;
             }
+        }
+        let offered = model_catalog::reasoning_efforts(&model);
+        let pending = crate::spawn::pending_effort(&model, effort.as_deref());
+        if pending.is_none() && effort.as_ref().is_some_and(|e| !offered.contains(e)) {
+            self.note(format!(
+                "· Available reasoning efforts for {model} changed; open /model again"
+            ));
+            return;
         }
         let blocked = self.provider_blocked.is_some() || self.signed_out();
         self.provider_blocked = None;
@@ -104,6 +177,10 @@ impl App {
         self.model_named = true;
         if model != self.model || effort != self.effort || blocked {
             self.switch_model(model, effort);
+        } else if let Some(detail) =
+            pending.or_else(|| fixed_effort(&model, effort.as_deref(), &offered))
+        {
+            self.note(format!("· {model} · effort {detail}"));
         }
         // Selecting the current model is still an explicit default choice,
         // e.g. when it was initially selected by a one-run flag.

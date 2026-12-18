@@ -31,6 +31,16 @@ enum Paste {
     Image(Vec<u8>),
 }
 
+/// A stashed prompt draft preserving text, cursor, undo history, collapsed
+/// text pastes, and image attachments.
+pub(super) struct Draft {
+    text: String,
+    cursor: usize,
+    undo: Vec<(String, usize, Labels)>,
+    pastes: Vec<(String, Paste)>,
+    labels: Labels,
+}
+
 /// One editing operation on the composer. The keys that produce each one are
 /// listed in `Edit::from_key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +239,46 @@ impl Composer {
         self.labels.clear();
         self.away = None;
         self.moved();
+    }
+
+    /// Take the current non-empty draft (text, cursor, undo history, and
+    /// paste/image attachments) and clear the composer. Returns `None` when empty.
+    pub(super) fn take_draft(&mut self) -> Option<Draft> {
+        if self.is_empty() {
+            return None;
+        }
+        let draft = Draft {
+            text: std::mem::take(&mut self.text),
+            cursor: std::mem::take(&mut self.cursor),
+            undo: std::mem::take(&mut self.undo),
+            pastes: std::mem::take(&mut self.pastes),
+            labels: std::mem::take(&mut self.labels),
+        };
+        self.deselect();
+        self.away = None;
+        self.moved();
+        Some(draft)
+    }
+
+    /// Restore a previously stashed draft (text, cursor, undo history, and
+    /// attachments).
+    pub(super) fn restore_draft(&mut self, draft: Draft) {
+        self.deselect();
+        self.text = draft.text;
+        self.cursor = draft.cursor.min(self.text.len());
+        self.undo = draft.undo;
+        self.pastes = draft.pastes;
+        self.labels = draft.labels;
+        self.away = None;
+        self.moved();
+    }
+
+    /// Swap the current draft with `draft`, returning the previous buffer if
+    /// it was non-empty.
+    pub(super) fn swap_draft(&mut self, draft: Draft) -> Option<Draft> {
+        let current = self.take_draft();
+        self.restore_draft(draft);
+        current
     }
 
     /// Replace the whole buffer, cursor at the end.
@@ -1058,5 +1108,101 @@ mod tests {
         assert_eq!(shown(&c), "héllo |ünïcode");
         c.kill_to_line_end();
         assert_eq!(shown(&c), "héllo |");
+    }
+
+    #[test]
+    fn draft_stash_preserves_cursor_collapsed_pastes_and_images() {
+        let mut c = Composer::new();
+        assert!(c.take_draft().is_none());
+
+        c.insert("before ");
+        let big = format!("{}\n", ["line"; 12].join("\n"));
+        c.paste(&big);
+        c.insert(" mid ");
+        c.paste_image(vec![1, 2, 3, 4]);
+        c.insert(" after");
+        // Park cursor inside "after" rather than at the end.
+        c.move_left();
+        c.move_left();
+        let expected_shown = shown(&c);
+        let expected_expanded = c.expanded();
+
+        let stashed = c.take_draft().expect("non-empty draft stashes");
+        assert!(c.is_empty());
+        assert_eq!(c.cursor, 0);
+        assert_eq!(c.images().count(), 0);
+
+        c.insert("replacement");
+        c.move_word_left();
+        let swapped = c.swap_draft(stashed).expect("non-empty buffer swaps out");
+        assert_eq!(shown(&c), expected_shown);
+        assert_eq!(c.expanded(), expected_expanded);
+        assert_eq!(c.images().collect::<Vec<_>>(), vec![&[1, 2, 3, 4]]);
+
+        c.take_draft();
+        c.restore_draft(swapped);
+        assert_eq!(shown(&c), "|replacement");
+    }
+
+    #[test]
+    fn draft_stash_and_swap_keep_independent_undo_histories() {
+        let mut c = Composer::new();
+        for ch in "hello".chars() {
+            c.insert(&ch.to_string());
+        }
+        c.backspace();
+        assert_eq!(c.text, "hell");
+
+        // Stashing and restoring keeps the draft's own undo history intact.
+        let stashed = c.take_draft().unwrap();
+        c.restore_draft(stashed);
+        assert!(c.undo());
+        assert_eq!(c.text, "hello");
+
+        // Swapping keeps each draft's undo stack isolated to that draft.
+        let stashed = c.take_draft().unwrap();
+        for ch in "world".chars() {
+            c.insert(&ch.to_string());
+        }
+        c.backspace();
+        assert_eq!(c.text, "worl");
+
+        let second = c.swap_draft(stashed).unwrap();
+        assert_eq!(c.text, "hello");
+        assert!(c.undo());
+        assert_eq!(c.text, "");
+
+        c.take_draft();
+        c.restore_draft(second);
+        assert_eq!(c.text, "worl");
+        assert!(c.undo());
+        assert_eq!(c.text, "world");
+    }
+
+    #[test]
+    fn draft_stash_and_swap_clear_selection_before_typing() {
+        let mut c = Composer::new();
+        c.insert("alpha beta");
+        c.mouse_select(0..5, false);
+        assert_eq!(c.selection(), Some(0..5));
+
+        let stashed = c.take_draft().unwrap();
+        assert!(c.selection().is_none());
+        c.insert("new");
+        assert_eq!(c.text, "new");
+
+        c.mouse_select(0..3, false);
+        assert_eq!(c.selection(), Some(0..3));
+        let swapped = c.swap_draft(stashed).unwrap();
+        assert!(c.selection().is_none());
+        c.insert("!");
+        assert_eq!(c.text, "alpha! beta");
+
+        c.mouse_select(0..5, false);
+        c.take_draft();
+        c.restore_draft(swapped);
+        assert!(c.selection().is_none());
+        c.insert("!");
+        assert_eq!(c.text, "new!");
     }
 }

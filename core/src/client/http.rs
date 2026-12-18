@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
@@ -57,8 +57,8 @@ pub struct Client {
     metadata: BTreeMap<String, String>,
     /// Stable conversation identity for provider prompt-cache routing.
     session_id: Option<String>,
-    /// Value of the `User-Agent` header on every request.
-    client_name: HeaderValue,
+    /// Explicit name, independent of provider binding order.
+    client_name: Option<HeaderValue>,
 }
 
 impl Client {
@@ -101,19 +101,30 @@ impl Client {
             enable_web_search: true,
             metadata: BTreeMap::new(),
             session_id: None,
-            client_name: HeaderValue::from_static(DEFAULT_CLIENT_NAME),
+            client_name: None,
         }
     }
 
-    /// Name this frontend in `User-Agent`, e.g. `sakana-code-cli/1.2.3`.
+    /// Name this frontend in `User-Agent`, e.g. `my-frontend/1.2.3`.
     /// A blank or non-header-safe name keeps the current one.
     #[must_use]
     pub fn with_client_name(mut self, name: &str) -> Self {
         match HeaderValue::from_str(name.trim()) {
-            Ok(value) if !value.is_empty() => self.client_name = value,
+            Ok(value) if !value.is_empty() => self.client_name = Some(value),
             _ => {}
         }
         self
+    }
+
+    fn user_agent(&self) -> HeaderValue {
+        self.client_name.clone().unwrap_or_else(|| {
+            let fallback = if self.preset == Some(crate::providers::Preset::OpenCodeGo) {
+                concat!("oh-my-sakana/", env!("CARGO_PKG_VERSION"))
+            } else {
+                DEFAULT_CLIENT_NAME
+            };
+            HeaderValue::from_static(fallback)
+        })
     }
 
     /// Attach (or drop) the provider's `web_search` tool on every request.
@@ -145,6 +156,13 @@ impl Client {
         self
     }
 
+    fn request_effort(&self) -> Option<Cow<'_, str>> {
+        let requested = self.reasoning_effort.as_deref()?;
+        self.preset.map_or(Some(Cow::Borrowed(requested)), |p| {
+            p.request_effort(&self.model, requested)
+        })
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         Some(&self.model)
     }
@@ -152,8 +170,6 @@ impl Client {
     pub fn with_provider(mut self, provider: &crate::providers::Provider) -> Self {
         self.preset = provider.preset;
         if let Some(preset) = self.preset {
-            self.client_name =
-                HeaderValue::from_static(concat!("oh-my-sakana/", env!("CARGO_PKG_VERSION")));
             // Embedded clients may not have a parent conversation. Each bound
             // client gets its own stable fallback; sessions override it on every turn.
             if preset.session_header().is_some() && self.session_id.is_none() {
@@ -256,7 +272,7 @@ impl Client {
             "stream": true,
         });
 
-        if let Some(effort) = &self.reasoning_effort {
+        if let Some(effort) = self.request_effort() {
             body["reasoning"] = serde_json::json!({ "effort": effort });
         }
 
@@ -316,7 +332,7 @@ impl Client {
             let mut request = self
                 .http
                 .post(format!("{}/responses", self.base_url))
-                .header(USER_AGENT, &self.client_name)
+                .header(USER_AGENT, self.user_agent())
                 .json(&body);
             request = match &self.auth {
                 Auth::ChatGpt => crate::chatgpt::authorize(request).await?,
@@ -643,10 +659,10 @@ mod tests {
     #[tokio::test]
     async fn user_agent_names_the_frontend() {
         for (name, expected) in [
-            (None, DEFAULT_CLIENT_NAME),
-            (Some("sakana-code-cli/1.2.3"), "sakana-code-cli/1.2.3"),
-            (Some("  "), DEFAULT_CLIENT_NAME),
-            (Some("bad\nname"), DEFAULT_CLIENT_NAME),
+            (None, "oh-my-sakana"),
+            (Some("custom-client/1.2.3"), "custom-client/1.2.3"),
+            (Some("  "), "oh-my-sakana"),
+            (Some("bad\nname"), "oh-my-sakana"),
         ] {
             let server = MockServer::start().await;
             mount(&server, ResponseTemplate::new(500)).await;
@@ -664,6 +680,48 @@ mod tests {
                 .await;
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests[0].headers[USER_AGENT], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_binding_uses_its_identifier_unless_the_client_names_itself() {
+        let server = MockServer::start().await;
+        mount(&server, ResponseTemplate::new(500)).await;
+        let mut provider = crate::providers::bundled().clone();
+        provider.preset = Some(crate::providers::Preset::OpenCodeGo);
+        let client = Client::new(server.uri(), "", "model");
+        for bound in [
+            client.clone().with_provider(&provider),
+            client
+                .clone()
+                .with_client_name("my-client/1")
+                .with_provider(&provider),
+            client
+                .with_provider(&provider)
+                .with_client_name("my-client/1"),
+        ] {
+            let _ = bound
+                .stream(
+                    &[Message::user("hi")],
+                    &[],
+                    NullHandler,
+                    &CancellationToken::new(),
+                )
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        let expected = [
+            concat!("oh-my-sakana/", env!("CARGO_PKG_VERSION")),
+            "my-client/1",
+            "my-client/1",
+        ];
+        assert_eq!(requests.len(), expected.len());
+        for (request, expected) in requests.iter().zip(expected) {
+            assert_eq!(request.headers[USER_AGENT], expected);
+            assert_eq!(
+                request.headers["x-opencode-session"],
+                request.headers["x-session-id"]
+            );
         }
     }
 

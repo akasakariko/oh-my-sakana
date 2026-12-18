@@ -68,7 +68,7 @@ pub mod llm_api {
     pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(32);
 
     /// `User-Agent` sent when the frontend sets no client name.
-    pub const DEFAULT_CLIENT_NAME: &str = "sakana-code";
+    pub const DEFAULT_CLIENT_NAME: &str = "oh-my-sakana";
 }
 
 /// Defaults for agents, turns, and context compaction.

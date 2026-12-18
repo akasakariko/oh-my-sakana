@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use semver::Version;
@@ -99,6 +100,8 @@ use generated_bindings::{sakanacode, MiddlewareModule};
 /// Per-store host state: the WIT `host` import plus the memory limiter.
 struct HostState {
     client: LlmClient,
+    allow_llm_calls: bool,
+    blocked_llm_call: Arc<AtomicBool>,
     module_id: String,
     limits: StoreLimits,
     parameters_json: String,
@@ -141,6 +144,14 @@ impl sakanacode::middleware::host::Host for HostState {
     }
 
     async fn simple_call_llm(&mut self, system_prompt: String, user_message: String) -> String {
+        if !self.allow_llm_calls {
+            self.blocked_llm_call.store(true, Ordering::Relaxed);
+            return serde_json::json!({
+                "type": "error",
+                "reason": "LLM calls are disabled in side-question mode"
+            })
+            .to_string();
+        }
         match self.client.oneshot(&system_prompt, &user_message).await {
             Ok(reply) => {
                 serde_json::to_string(&reply).expect("Reply should always be serializable")
@@ -235,6 +246,23 @@ impl Impl {
         F: FnOnce(MiddlewareModule, Store<HostState>) -> Fut,
         Fut: Future<Output = wasmtime::Result<String>>,
     {
+        self.call_with_policy(client, roots, state, true, f)
+            .await
+            .map(|(output, _)| output)
+    }
+
+    async fn call_with_policy<F, Fut>(
+        &self,
+        client: &LlmClient,
+        roots: &[PathBuf],
+        state: Arc<Mutex<Value>>,
+        allow_llm_calls: bool,
+        f: F,
+    ) -> Result<(String, bool), InvokeError>
+    where
+        F: FnOnce(MiddlewareModule, Store<HostState>) -> Fut,
+        Fut: Future<Output = wasmtime::Result<String>>,
+    {
         let timeout_ms = self
             .manifest
             .limits()
@@ -248,10 +276,13 @@ impl Impl {
         );
         let linker = build_default_linker!(async, MiddlewareModule, self.manifest.links())
             .map_err(InvokeError::linker_error)?;
+        let blocked_llm_call = Arc::new(AtomicBool::new(false));
         let mut store = Store::new(
             &shared_engine(),
             HostState {
                 client: client.clone(),
+                allow_llm_calls,
+                blocked_llm_call: Arc::clone(&blocked_llm_call),
                 module_id: self.id().to_owned(),
                 limits,
                 parameters_json: self.parameters_json(),
@@ -261,13 +292,14 @@ impl Impl {
         );
         store.limiter(|state| &mut state.limits);
         let component = self.component.clone();
-        run_wasm_with_deadline_async(store, timeout_ms, move |mut store| async move {
+        let output = run_wasm_with_deadline_async(store, timeout_ms, move |mut store| async move {
             let instance =
                 MiddlewareModule::instantiate_async(&mut store, &component, &linker).await?;
             f(instance, store).await
         })
         .await
-        .map_err(|error| map_trap(error, timeout_ms))
+        .map_err(|error| map_trap(error, timeout_ms))?;
+        Ok((output, blocked_llm_call.load(Ordering::Relaxed)))
     }
 
     pub fn make_envelope(
@@ -351,6 +383,58 @@ impl Impl {
                 return Vec::new();
             }
         };
+        self.filter_permitted_actions(actions, audit)
+    }
+
+    pub async fn invoke_one_ephemeral(
+        &self,
+        point: &str,
+        turn_context: &MiddlewareTurnContext<'_>,
+        payload: MiddlewareEventPayload,
+        state: &mut MiddlewareState,
+        audit: &mut MiddlewarePointAudit,
+    ) -> Result<Vec<MiddlewareAction>, String> {
+        let manifest = self.manifest();
+        let module_id = manifest.name();
+        if manifest.links().wasi_http {
+            return Err(format!(
+                "middleware '{module_id}' requires HTTP access and cannot run in side-question mode"
+            ));
+        }
+        let envelope = self.make_envelope(
+            module_id,
+            point,
+            turn_context,
+            payload,
+            manifest.to_limits(),
+            state,
+        );
+        let event_json = serde_json::to_string(&envelope)
+            .expect("MiddlewareEventEnvelope must always be serializable");
+        let (actions, blocked_llm_call) = invoke_with_state(state, module_id, |working| async {
+            let (raw, blocked) = self
+                .invoke_impl_ephemeral(&turn_context.roots, &event_json, working)
+                .await?;
+            parse_response(&raw, module_id).map(|actions| (actions, blocked))
+        })
+        .await
+        .map_err(|error| {
+            format!("middleware '{module_id}' failed in side-question mode: {error}")
+        })?;
+        if blocked_llm_call {
+            return Err(format!(
+                "middleware '{module_id}' attempted a blocked LLM call in side-question mode"
+            ));
+        }
+        Ok(self.filter_permitted_actions(actions, audit))
+    }
+
+    fn filter_permitted_actions(
+        &self,
+        actions: Vec<MiddlewareAction>,
+        audit: &mut MiddlewarePointAudit,
+    ) -> Vec<MiddlewareAction> {
+        let manifest = self.manifest();
         let mut effects = Vec::new();
         for action in actions {
             if !manifest.permits(action.action_type()) {
@@ -384,6 +468,26 @@ impl Impl {
             })
             .await?;
         self.check_output_size(output)
+    }
+
+    async fn invoke_impl_ephemeral(
+        &self,
+        roots: &[PathBuf],
+        event_json: &str,
+        state: Arc<Mutex<Value>>,
+    ) -> Result<(String, bool), InvokeError> {
+        let null_client = LlmClient::new_null();
+        let (output, blocked) = self
+            .call_with_policy(
+                &null_client,
+                roots,
+                state,
+                false,
+                |instance, store| async move { instance.call_handle(store, event_json).await },
+            )
+            .await?;
+        let output = self.check_output_size(output)?;
+        Ok((output, blocked))
     }
 
     /// List the slash commands this module offers for `context`.
@@ -831,5 +935,27 @@ message = "hello"
             serde_json::json!({"blob": "x".repeat(MAX_STATE_BYTES + 1)}),
         ));
         assert_eq!(state, serde_json::json!({"count": 2}));
+    }
+
+    #[tokio::test]
+    async fn simple_call_llm_fails_closed_when_disabled_in_side_mode() {
+        use sakanacode::middleware::host::Host;
+
+        let blocked = Arc::new(AtomicBool::new(false));
+        let manifest = WasmMiddlewareManifest::from_toml_str(VALID).unwrap();
+        let mut host = HostState {
+            client: LlmClient::new_mock_error("live LLM client must not be invoked"),
+            allow_llm_calls: false,
+            blocked_llm_call: Arc::clone(&blocked),
+            module_id: manifest.name().to_owned(),
+            limits: store_limits(32),
+            parameters_json: "{}".into(),
+            state: Arc::new(Mutex::new(Value::Null)),
+            wasi_resources: WasiResources::with_preopen_roots(manifest.links(), &[]),
+        };
+        let reply = host.simple_call_llm("sys".into(), "user".into()).await;
+        let parsed: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(parsed["type"], "error");
+        assert!(blocked.load(Ordering::Relaxed));
     }
 }

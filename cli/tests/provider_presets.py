@@ -4,6 +4,7 @@ Linux/macOS: python3 cli/tests/provider_presets.py /path/to/oms
 Requires Python and openssl. The loopback fixture only speaks canned HTTPS for
 the known provider hosts. It does not forward connections or modify the system CA.
 """
+from contextlib import contextmanager
 import errno
 import fcntl
 import http.server
@@ -32,7 +33,11 @@ SERVICES = {
     "opencode.ai": ("opencode-go", "OPENCODE_API_KEY", "/inference/go/v1/models",
         "/inference/go/openai/v1/responses",
         [{"id": "kimi-k3", "type": "chat", "limit": {"context": 64000},
-          "capabilities": {"tools": {"supported": True}}},
+          "capabilities": {"tools": {"supported": True}, "reasoning": {"supported": True, "effort": ["max"]}}},
+         {"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash 1214", "type": "chat",
+          "capabilities": {"tools": {"supported": True}, "reasoning": {"supported": True, "effort": ["low", "high", "max"]}}},
+         {"id": "mimo-v2.6-flash", "type": "chat",
+          "capabilities": {"tools": {"supported": True}, "reasoning": {"supported": True}}},
          {"id": "not-a-chat-model", "type": "embedding"}]),
     "api.commandcode.ai": ("commandcode-goat", "CMD_API_KEY", "/provider/v1/models",
         "/provider/v1/responses",
@@ -78,6 +83,13 @@ class ModelAPI(QuietHandler):
 
     def do_GET(self):
         if service := self.fixture(2):
+            if service[0] == "opencode-go":
+                simulated = getattr(self.server, "go_catalog_failure", None)
+                if isinstance(simulated, int):
+                    return self.send_error(simulated)
+                if simulated == "ids":
+                    return self.body(json.dumps({"data": [{"id": m["id"]} for m in service[4]]}).encode(),
+                                     "application/json")
             self.body(json.dumps({"data": service[4]}).encode(), "application/json")
 
     def do_POST(self):
@@ -101,7 +113,10 @@ class ModelAPI(QuietHandler):
             events = [{"type": "response.output_item.done", "output_index": n, "item": i}
                       for n, i in enumerate(items)]
         else:
-            text = "answer-" + id_ if payload.get("tools") else '{"kind":"none"}'
+            # Other suites import this fixture and rely on the provider marker.
+            tag_model = id_ == "opencode-go" and getattr(self.server, "tag_go_model", False)
+            label = payload["model"] if tag_model else id_
+            text = "answer-" + label if payload.get("tools") else '{"kind":"none"}'
             events = [{"type": "response.output_text.delta", "delta": text},
                       {"type": "response.output_item.done", "output_index": 0, "item":
                        {"type": "message", "role": "assistant",
@@ -132,23 +147,12 @@ def ephemeral_tls(root, hosts=SERVICES):
     return context
 
 
-def exercise(binary, root, fixture):
-    cfg = root / "config"
-    work = root / "project"
-    cfg.mkdir()
-    work.mkdir()
-    (work / "note.txt").write_text("fixture-result")
-    (cfg / "providers.json").write_text(json.dumps(
-        {"providers": [{"builtin": s[0]} for s in SERVICES.values()]}))
-    env = {"PATH": os.defpath, "HOME": str(root), "SAKANA_HOME": str(cfg),
-           "TERM": "xterm-256color", "SAKANA_THEME": "dark",
-           "SSL_CERT_FILE": str(root / "ca.pem"),
-           "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}",
-           **{s[1]: fixture.keys[h] for h, s in SERVICES.items()}}
+@contextmanager
+def tui(binary, args, env, work, fixture):
     pid, master = pty.fork()
     if not pid:
         os.chdir(work)
-        os.execve(binary, [binary, "--model", "deepseek/deepseek-flash"], env)
+        os.execve(binary, [binary, *args], env)
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 132, 0, 0))
     screen = bytearray()
     def wait(predicate, label):
@@ -169,24 +173,8 @@ def exercise(binary, root, fixture):
         os.write(master, b"\x1b[200~" + line.encode() + b"\x1b[201~")
         time.sleep(.3)
         os.write(master, b"\r")
-    def switch(model):
-        enter("/model " + model)
-        path = cfg / "state.json"
-        wait(lambda: path.is_file() and json.loads(path.read_text()).get("provider") == "builtin/" + model.split("/")[0],
-             "switch to " + model)
-        time.sleep(.3)
     try:
-        wait(lambda: b"Ask OMS" in screen, "first paint")
-        enter("first fixture turn")
-        wait(lambda: b"answer-deepseek" in screen, "DeepSeek tool round trip")
-        switch("opencode-go/kimi-k3")
-        enter("second fixture turn")
-        wait(lambda: b"answer-opencode-go" in screen, "OpenCode Go")
-        enter("/learn fixture rule")
-        wait(lambda: b"No new reusable lesson found" in screen, "OpenCode Go auxiliary request")
-        switch("commandcode-goat/deepseek/deepseek-v4-flash")
-        enter("third fixture turn")
-        wait(lambda: b"answer-commandcode-goat" in screen, "Command Code GOAT")
+        yield screen, wait, enter, master
     finally:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -194,12 +182,77 @@ def exercise(binary, root, fixture):
             pass
         os.waitpid(pid, 0)
         os.close(master)
+
+
+def exercise(binary, root, fixture):
+    fixture.tag_go_model = True
+    cfg = root / "config"
+    work = root / "project"
+    cfg.mkdir()
+    work.mkdir()
+    (work / "note.txt").write_text("fixture-result")
+    (cfg / "providers.json").write_text(json.dumps(
+        {"providers": [{"builtin": s[0]} for s in SERVICES.values()]}))
+    env = {"PATH": os.defpath, "HOME": str(root), "SAKANA_HOME": str(cfg),
+           "TERM": "xterm-256color", "SAKANA_THEME": "dark",
+           "SSL_CERT_FILE": str(root / "ca.pem"),
+           "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}",
+           **{s[1]: fixture.keys[h] for h, s in SERVICES.items()}}
+    def switch(model):
+        enter("/model " + model)
+        path = cfg / "state.json"
+        wait(lambda: path.is_file() and json.loads(path.read_text()).get("provider") == "builtin/" + model.split("/")[0],
+             "switch to " + model)
+        time.sleep(.3)
+    def pick(query, slug, effort, arrows=b""):
+        enter("/model")
+        time.sleep(.25)
+        os.write(master, query.encode() + b"\r")
+        if arrows:
+            time.sleep(.25)
+            os.write(master, arrows + b"\r")
+        path = cfg / "state.json"
+        def saved():
+            state = json.loads(path.read_text()) if path.is_file() else {}
+            return (state.get("provider"), state.get("model"), state.get("reasoningEffort")) == (
+                "builtin/opencode-go", slug, effort)
+        wait(saved, "filter selection " + slug)
+        time.sleep(.25)
+    with tui(binary, ["--model", "deepseek/deepseek-flash"], env, work, fixture) as (screen, wait, enter, master):
+        wait(lambda: b"Ask OMS" in screen, "first paint")
+        enter("first fixture turn")
+        wait(lambda: b"answer-deepseek" in screen, "DeepSeek tool round trip")
+        # Display-name-only match; the native provider's "high" is retained as
+        # the selection, so Down chooses the gateway's final level, "max".
+        pick("1214", "deepseek-v4.1-flash", "max", b"\x1b[B")
+        saved_go_state = (cfg / "state.json").read_bytes()
+        enter("adjustable fixture turn")
+        wait(lambda: b"answer-deepseek-v4.1-flash" in screen, "adjustable Go model")
+        # A single advertised level and no advertised levels both skip step 2.
+        pick("GO/kiMi", "kimi-k3", "max")
+        enter("second fixture turn")
+        wait(lambda: b"answer-kimi-k3" in screen, "OpenCode Go")
+        enter("/learn fixture rule")
+        wait(lambda: b"No new reusable lesson found" in screen, "OpenCode Go auxiliary request")
+        pick("MiMo", "mimo-v2.6-flash", None)
+        enter("provider-default fixture turn")
+        wait(lambda: b"answer-mimo-v2.6-flash" in screen, "no effort on Go request")
+        switch("commandcode-goat/deepseek/deepseek-v4-flash")
+        enter("third fixture turn")
+        wait(lambda: b"answer-commandcode-goat" in screen, "Command Code GOAT")
+    version = subprocess.check_output([binary, "--version"], env=env, text=True).split()[1]
     posts = fixture.posts
     assert [p[1]["model"] for p in posts] == [
-        "deepseek-flash", "deepseek-flash", "kimi-k3", "kimi-k3", "deepseek/deepseek-v4-flash"]
+        "deepseek-flash", "deepseek-flash", "deepseek-v4.1-flash", "kimi-k3", "kimi-k3",
+        "mimo-v2.6-flash", "deepseek/deepseek-v4-flash"]
+    assert posts[2][1]["reasoning"] == {"effort": "max"}
+    assert posts[3][1]["reasoning"] == {"effort": "max"}
+    assert "reasoning" not in posts[5][1]
     assert len({p[2] for p in posts}) == 1 and posts[0][2], "session ID changed"
-    assert all((p[3] == p[2] and "oh-my-sakana" in p[4]) if p[0] == "opencode-go"
-               else p[3] is None for p in posts)
+    for provider, _, sid, go_sid, user_agent in posts:
+        assert go_sid == (sid if provider == "opencode-go" else None)
+        product = "oh-my-sakana" if provider == "opencode-go" else "oms-cli"
+        assert user_agent == f"{product}/{version}", (provider, user_agent)
     assert all(t["type"] != "web_search" for p in posts for t in p[1].get("tools", []))
     inputs = posts[1][1]["input"]
     assert any(i.get("type") == "reasoning" and i["id"] == "rs_fixture" for i in inputs)
@@ -214,6 +267,174 @@ def exercise(binary, root, fixture):
     assert rejected.returncode != 0 and len(posts) == count, "Messages-only model reached inference"
     assert headless("deepseek/deepseek-v4-pro").returncode == 0
     assert any(t["type"] == "web_search" for t in posts[-1][1]["tools"])
+    assert posts[-1][4] == f"oms-cli-headless/{version}", posts[-1][4]
+    # A new OMS process should keep the exact provider/effort, even when
+    # upgrading a cache that predates effort metadata. Only our HTTPS fixture
+    # can receive catalog or inference requests in either run.
+    other_provider_state = (cfg / "state.json").read_bytes()
+    (cfg / "state.json").write_bytes(saved_go_state)
+    for legacy in (False, True):
+        if legacy:
+            cache = json.loads((cfg / "models.json").read_text())
+            for provider in cache["providers"]:
+                for entry in provider["models"]:
+                    entry.pop("reasoning_efforts", None)
+            (cfg / "models.json").write_text(json.dumps(cache))
+        restarted = subprocess.run([binary, "-p", "restart fixture"], timeout=65, env=env, cwd=work, capture_output=True)
+        assert restarted.returncode == 0
+        _, _, sid, go_sid, user_agent = posts[-1]
+        assert sid and sid == go_sid and user_agent == f"oh-my-sakana/{version}"
+        assert posts[-1][1]["model"] == "deepseek-v4.1-flash" and posts[-1][1]["reasoning"] == {"effort": "max"}
+    # Existing client, fresh discovery: a revoked effort must not survive
+    # just because the model ID itself is still listed.
+    slug = "deepseek-v4.1-flash"
+    model_ref = "opencode-go/" + slug
+    old_session = posts[-1][2]
+    go_models = SERVICES["opencode.ai"][4]
+    reasoning = next(model for model in go_models if model["id"] == slug)["capabilities"]["reasoning"]
+    original_levels = reasoning["effort"]
+    try:
+        reasoning["effort"] = ["low", "high"]
+        with tui(binary, ["--model", model_ref, "--effort", "max"], env, work, fixture) as (screen, wait, enter, _):
+            wait(lambda: b"no longer advertises" in screen, "live effort reconciliation")
+            enter("after catalog refresh")
+            wait(lambda: b"answer-deepseek-v4.1-flash" in screen, "refreshed model")
+            assert posts[-1][1]["model"] == slug and "reasoning" not in posts[-1][1]
+    finally:
+        reasoning["effort"] = original_levels
+
+    # The stored conversation (not the unrelated startup provider) owns max.
+    (cfg / "state.json").write_bytes(other_provider_state)
+    (cfg / "models.json").unlink()
+    start = len(posts)
+    with tui(binary, ["resume", old_session], env, work, fixture) as (screen, wait, enter, _):
+        wait(lambda: b"Ask OMS" in screen, "cold resume")
+        enter("check restored session effort")
+        wait(lambda: len(posts) > start, "resumed Go request")
+        assert posts[-1][2] == old_session
+        assert posts[-1][1]["model"] == slug and posts[-1][1]["reasoning"] == {"effort": "max"}
+
+    # A failed metadata GET is not a failed inference endpoint. Keep this
+    # session's preference, but never send an unverified level during outage.
+    for failure in (503, 403, "ids"):
+        (cfg / "models.json").unlink(missing_ok=True)
+        fixture.go_catalog_failure = failure
+        try:
+            start = len(posts)
+            with tui(binary, ["resume", old_session], env, work, fixture) as (screen, wait, enter, _):
+                reason = b"catalog unavailable" if isinstance(failure, int) else b"catalog does not describe"
+                wait(lambda: reason in screen, "nonfatal catalog outage/partial response")
+                enter("/effort")
+                wait(lambda: b"preference max retained" in screen, "inspection keeps the pending level")
+                enter("use the available inference endpoint during outage")
+                wait(lambda: len(posts) > start, "outage-safe request")
+                assert posts[-1][2] == old_session and "reasoning" not in posts[-1][1]
+        finally:
+            fixture.go_catalog_failure = None
+
+    # Re-selecting the *model* is not an explicit choice of the single
+    # level in an old cache. Neither input path may overwrite the pending max.
+    def cache_models(home, rows):
+        (home / "models.json").write_text(json.dumps({"providers": [
+            {"id": "builtin/opencode-go", "models": [{"id": id_, "reasoning_efforts": levels}
+                                                         for id_, levels in rows]}
+        ]}))
+    for use_picker in (False, True):
+        (cfg / "state.json").write_bytes(other_provider_state)
+        cache_models(cfg, [(slug, ["low"])])
+        fixture.go_catalog_failure = 403
+        try:
+            start = len(posts)
+            with tui(binary, ["resume", old_session], env, work, fixture) as (screen, wait, enter, master):
+                wait(lambda: b"catalog unavailable" in screen, "singleton cache plus outage")
+                if use_picker:
+                    enter("/model")
+                    time.sleep(.25)
+                    os.write(master, model_ref.upper().encode() + b"\r")
+                else:
+                    enter("/model " + model_ref)
+                state = cfg / "state.json"
+                wait(lambda: json.loads(state.read_text()).get("provider") == "builtin/opencode-go",
+                     "model reselected during outage")
+                assert json.loads(state.read_text())["reasoningEffort"] == "max", "model pick overwrote pending preference"
+                enter("reselected model without choosing a level")
+                wait(lambda: len(posts) > start, "reselected model request")
+                assert posts[-1][2] == old_session and "reasoning" not in posts[-1][1]
+        finally:
+            fixture.go_catalog_failure = None
+        start = len(posts)
+        with tui(binary, ["resume", old_session], env, work, fixture) as (screen, wait, enter, _):
+            wait(lambda: b"Ask OMS" in screen, "reopen after model re-selection")
+            enter("verify pending effort survives in the conversation")
+            wait(lambda: len(posts) > start, "reopened request")
+            assert posts[-1][2] == old_session and posts[-1][1].get("reasoning") == {"effort": "max"}
+
+    # A stale negative must not erase a choice newly supported by the live
+    # gateway, either on session resume or for an explicit headless flag.
+    cache_models(cfg, [(slug, ["low", "high"])])
+    start = len(posts)
+    with tui(binary, ["resume", old_session], env, work, fixture) as (screen, wait, enter, _):
+        wait(lambda: b"Ask OMS" in screen, "restored after outage")
+        enter("confirm the saved effort after recovery")
+        wait(lambda: len(posts) > start, "recovered request")
+        assert posts[-1][2] == old_session and posts[-1][1]["reasoning"] == {"effort": "max"}
+    cache_models(cfg, [(slug, ["low", "high"])])
+    explicit = subprocess.run([binary, "--model", model_ref, "--effort", "max", "-p", "explicit after update"],
+                              timeout=65, env=env, cwd=work, capture_output=True)
+    assert explicit.returncode == 0 and posts[-1][1]["reasoning"] == {"effort": "max"}
+
+    # An empty catalog from a sole Go provider must not invent a Sakana row.
+    solo = root / "only-go"
+    solo.mkdir()
+    (solo / "providers.json").write_text(json.dumps({"providers": [{"builtin": "opencode-go"}]}))
+    original_models = go_models[:]
+    try:
+        # No --model and no state: the first listed row wins, even if the
+        # preset's own default also advertises the requested level.
+        go_models.sort(key=lambda row: row["id"] != slug)
+        solo_env = dict(env, SAKANA_HOME=str(solo))
+        for interactive in (False, True):
+            cache_models(solo, [(slug, ["low", "high"]), ("kimi-k3", ["max"])])
+            start = len(posts)
+            if interactive:
+                with tui(binary, ["--effort", "max"], solo_env, work, fixture) as (screen, wait, enter, _):
+                    wait(lambda: b"Ask OMS" in screen, "anonymous catalog selection")
+                    enter("interactive implicit model")
+                    wait(lambda: len(posts) > start, "anonymous interactive request")
+            else:
+                run = subprocess.run([binary, "--effort", "max", "-p", "headless implicit model"],
+                                     timeout=65, env=solo_env, cwd=work, capture_output=True)
+                assert run.returncode == 0 and len(posts) > start
+            assert posts[-1][1]["model"] == slug and posts[-1][1].get("reasoning") == {"effort": "max"}
+        # A stale choice may be explicitly requested: inspecting or choosing
+        # the model alone is different from deliberately choosing the level.
+        cache_models(solo, [(slug, ["low"])])
+        fixture.go_catalog_failure = 403
+        try:
+            start = len(posts)
+            with tui(binary, ["--model", slug, "--effort", "max"], solo_env, work, fixture) as (screen, wait, enter, _):
+                wait(lambda: b"catalog unavailable" in screen, "keep pending level until explicitly changed")
+                enter("/effort LOW")
+                state = solo / "state.json"
+                wait(lambda: state.is_file() and json.loads(state.read_text()).get("reasoningEffort") == "low",
+                     "explicit cached level accepted")
+                enter("apply my explicit new preference")
+                wait(lambda: len(posts) > start, "explicit choice on wire")
+                assert posts[-1][1].get("reasoning") == {"effort": "low"}
+        finally:
+            fixture.go_catalog_failure = None
+        (solo / "models.json").unlink(missing_ok=True)
+        (solo / "state.json").unlink(missing_ok=True)
+        go_models.clear()
+        with tui(binary, ["--model", "kimi-k3"], dict(env, SAKANA_HOME=str(solo)), work, fixture) as (screen, wait, enter, master):
+            wait(lambda: b"Ask OMS" in screen, "solo provider")
+            enter("/model")
+            time.sleep(.25)
+            os.write(master, b"OPENCODE-GO/FUGU-ULTRA\r")
+            wait(lambda: b"No matching models" in screen, "no phantom fallback")
+            assert not (solo / "state.json").exists()
+    finally:
+        go_models[:] = original_models
     for path in cfg.rglob("*"):
         if path.is_file():
             data = path.read_bytes()
@@ -234,4 +455,4 @@ if __name__ == "__main__":
             finally:
                 fixture.shutdown()
     print("PASS: named provider TUI switching, exact HTTPS paths, isolated keys, tool replay, "
-          "session affinity, capabilities and unsupported-model rejection")
+          "session affinity, capabilities/refresh/resume, filter and unsupported-model rejection")

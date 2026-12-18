@@ -23,6 +23,18 @@ use sakanacode_core::session::OpenSessionError;
 
 use crate::cli::PermissionMode;
 
+/// A retained preference is not necessarily the value being sent: if
+/// discovery is unavailable, the wire client safely leaves effort unspecified.
+pub(crate) fn pending_effort(model: &str, requested: Option<&str>) -> Option<String> {
+    let (provider, slug) = providers::selection(model).ok()?;
+    provider.needs_effort_catalog(slug, requested).then(|| {
+        requested.map_or_else(
+            || "provider default (no verified effort data)".to_owned(),
+            |level| format!("provider default (unverified preference {level} retained)"),
+        )
+    })
+}
+
 /// The default API needs a key. Custom endpoints may handle authentication
 /// themselves. Never forward a stored account credential to a gateway.
 pub fn model_api_key(provider: &providers::Provider) -> Result<String> {
@@ -52,7 +64,7 @@ pub struct ClientSettings {
     /// An explicit launch flag beats the effort recorded by a resumed session.
     /// Environment and saved defaults for new chats do not.
     pub resume_effort_override: Option<String>,
-    /// `None` only when the model offers none.
+    /// `None` leaves the effort to the provider.
     pub effort: Option<String>,
     pub web_search: bool,
     /// Model flags to resolve once a signed-out TUI has a provider.
@@ -95,9 +107,12 @@ impl ClientSettings {
                 restored.effort = restored.resume_effort_override.take().or_else(|| {
                     (!row.reasoning_effort.trim().is_empty()).then_some(row.reasoning_effort)
                 });
-                // ChatGPT effort levels are only authoritative after the
-                // account's live catalog has loaded, not from cached model IDs.
-                if !provider.is_chatgpt() {
+                // A cold Go catalog has no evidence about this session's own
+                // saved level yet. prepare_client fetches for the restored
+                // provider before validating; never use the launch default's list.
+                if !provider.is_chatgpt()
+                    && !provider.needs_effort_catalog(&row.model, restored.effort.as_deref())
+                {
                     restored.validate_effort();
                 }
             }
@@ -128,7 +143,7 @@ impl ClientSettings {
         self.effort = default;
     }
 
-    pub fn client(&self) -> Result<LlmClient> {
+    pub fn client(&self, frontend: &str) -> Result<LlmClient> {
         let (provider, slug) = providers::selection(&self.model)?;
         let http = if provider.is_chatgpt() {
             sakanacode_core::chatgpt::check()?;
@@ -140,7 +155,9 @@ impl ClientSettings {
                 slug,
             )
         };
+        let product = provider.user_agent_product(frontend);
         Ok(LlmClient::Http(http.with_provider(provider))
+            .with_client_name(&format!("{product}/{}", crate::update::VERSION))
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
             .with_web_search(self.web_search))
     }
