@@ -137,6 +137,7 @@ def exercise(binary, root, server, baseline):
             see("Model")
             submit("fixture turn " + provider)
             see("answer-" + provider)
+            see("state=done:app=sakana-code")
             assert server.posts[-1][0] == provider
             if i == 1:
                 submit("/login")
@@ -164,9 +165,17 @@ def exercise(binary, root, server, baseline):
         vault.write_text(original.replace(last_key, secrets.token_hex(16)))
         send(b"\x1b[Z")
         see("Permission mode")
+        count = len(server.posts)
         submit("same live account")
-        see("answer-commandcode-goat")
+        # A repaint can contain the previous answer. Require a newly
+        # authenticated request carrying this specific post-rotation prompt.
+        deadline = time.monotonic() + 15
+        while len(server.posts) == count:
+            assert time.monotonic() < deadline, "no authenticated request after credential rotation"
+            time.sleep(.05)
         assert server.posts[-1][0] == "commandcode-goat"
+        assert "same live account" in json.dumps(server.posts[-1][1]["input"])
+        see("answer-commandcode-goat")
         vault.write_text(original)
 
     # The saved provider remains routable after restarting with no env keys.
@@ -176,18 +185,93 @@ def exercise(binary, root, server, baseline):
         see("answer-commandcode-goat")
 
 
+def env_restart(binary, root, fixture, expect_missing=False):
+    # Non-default config location: no OS store or reusable file credential.
+    # One preset is explicitly activated; another key is merely present.
+    home, work, cfg = root / "env-home", root / "env-work", root / "env-config"
+    home.mkdir()
+    work.mkdir()
+    env = {"PATH": os.defpath, "HOME": str(home), "SAKANA_HOME": str(cfg),
+           "TERM": "xterm-256color", "SAKANA_THEME": "dark", "SSL_CERT_FILE": str(root / "ca.pem"),
+           "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}",
+           "DEEPSEEK_API_KEY": fixture.keys["api.deepseek.com"],
+           "OPENCODE_API_KEY": fixture.keys["opencode.ai"]}
+    if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+        env["XDG_CACHE_HOME"] = cache
+    with terminal(binary, env, work) as (send, see, _, submit, _):
+        see("Use /login")
+        submit("/login")
+        see("Sign in to OMS")
+        send(b"\x1b[B")
+        time.sleep(.1)
+        send(b"\r")
+        see("API key provider")
+        send(b"\x1b[B")
+        time.sleep(.1)
+        send(b"\r")
+        see("Use the configured environment key")
+        send(b"\r")
+        see("Use /model to select a model.")
+        submit("/model deepseek/deepseek-v4-pro")
+        see("Model")
+        submit("env-only before restart")
+        see("answer-deepseek")
+    with terminal(binary, env, work, "resume", "--last") as (_, see, _, submit, _):
+        if expect_missing:
+            see("unavailable provider or different credentials")
+            return
+        see("Resumed")
+        count = len(fixture.posts)
+        submit("env-only after restart")
+        deadline = time.monotonic() + 15
+        while len(fixture.posts) == count:
+            assert time.monotonic() < deadline, "restored environment provider did not receive the new turn"
+            time.sleep(.05)
+        assert "env-only after restart" in json.dumps(fixture.posts[-1][1]["input"])
+        see("answer-deepseek")
+    assert not (cfg / "credentials.json").exists()
+    assert (cfg / "enabled-providers" / "deepseek").read_bytes() == b""
+    assert not (cfg / "enabled-providers" / "opencode-go").exists()
+    assert not any(h == "opencode.ai:443" for h in fixture.targets)
+    for path in cfg.rglob("*"):
+        if path.is_file():
+            assert env["DEEPSEEK_API_KEY"].encode() not in path.read_bytes()
+    without_key = dict(env)
+    del without_key["DEEPSEEK_API_KEY"]
+    with terminal(binary, without_key, work, "resume", "--last") as (_, see, _, _, _):
+        see("unavailable provider or different credentials")
+
+
+class ObservedLoopback(Loopback):
+    def do_CONNECT(self):
+        self.server.targets.append(self.path)
+        super().do_CONNECT()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as fixture:
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), ObservedLoopback) as fixture:
             fixture.keys = {host: secrets.token_hex(16) for host in SERVICES}
             fixture.posts = []
+            fixture.targets = []
             fixture.tls = ephemeral_tls(root)
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             try:
                 baseline = "--baseline" in sys.argv[2:]
-                exercise(os.path.abspath(sys.argv[1]), root, fixture, baseline)
+                binary = os.path.abspath(sys.argv[1])
+                if "--env-baseline" in sys.argv[2:]:
+                    env_restart(binary, root, fixture, expect_missing=True)
+                else:
+                    exercise(binary, root, fixture, baseline)
+                    if not baseline:
+                        fixture.targets.clear()
+                        env_restart(binary, root, fixture)
             finally:
                 fixture.shutdown()
-    print("PASS: baseline opens ChatGPT directly" if baseline else
-          "PASS: API login, cancellation, no key echoes, explicit switching, three providers and restart")
+    if "--env-baseline" in sys.argv[2:]:
+        print("PASS: reproduced missing environment-provider activation on restart")
+    elif baseline:
+        print("PASS: baseline opens ChatGPT directly")
+    else:
+        print("PASS: API login, explicit switching, live key pinning, stored and environment-only resume")

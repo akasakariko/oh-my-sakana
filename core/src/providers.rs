@@ -489,11 +489,15 @@ static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
         providers.push(Provider::chatgpt());
     }
     // Restore only pinned integrations previously enabled through interactive login.
-    for p in Preset::ALL.map(Preset::provider) {
+    for preset in Preset::ALL {
+        if !api_login::enabled_at_login(preset) {
+            continue;
+        }
+        let p = preset.provider();
         if !providers
             .iter()
             .any(|other| api_login::conflicts(other, &p))
-            && p.stored_login_key().is_some()
+            && p.api_key().is_some()
         {
             providers.push(p);
         }

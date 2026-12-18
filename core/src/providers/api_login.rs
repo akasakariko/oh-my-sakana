@@ -4,6 +4,7 @@ use super::{configured, register_login, Preset, Provider};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 // Snapshot even a missing credential for this process. A login in *another*
@@ -12,6 +13,32 @@ use std::sync::{LazyLock, Mutex};
 // login updates the snapshot. This is also the memory-only fallback.
 static SESSION_KEYS: LazyLock<Mutex<BTreeMap<String, Option<String>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+// Each empty marker names only a pinned integration explicitly selected
+// through /login, independent of where its credential came from.
+fn activation_path(preset: Preset) -> Option<PathBuf> {
+    Some(
+        crate::project_config::global_config_dir()?
+            .join("enabled-providers")
+            .join(preset.id()),
+    )
+}
+
+pub(super) fn enabled_at_login(preset: Preset) -> bool {
+    activation_path(preset).is_some_and(|path| path.is_file())
+}
+
+fn remember_activation(preset: Preset) -> Result<()> {
+    let path = activation_path(preset).context("no OMS home to remember the selected provider")?;
+    std::fs::create_dir_all(path.parent().context("no activation directory")?)?;
+    // Do not truncate existing state. The credential is never written here.
+    std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .context("remember selected provider for future sessions")?;
+    Ok(())
+}
 
 pub(super) fn conflicts(a: &Provider, b: &Provider) -> bool {
     a.id == b.id
@@ -145,6 +172,9 @@ impl Provider {
                 self.api_key().is_some(),
                 "no existing credential for this provider"
             );
+        }
+        if let Some(preset) = self.preset {
+            remember_activation(preset)?;
         }
         register_login(self)
     }

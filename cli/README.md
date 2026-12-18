@@ -201,7 +201,11 @@ Existing environment keys take priority and aren't copied into storage.
 Keychain builds use the OS credential store. Default Unix builds use the
 private (0600) `~/.sakana/credentials.json`; other builds and non-default
 config locations without a keychain use process memory only. To use an API key
-across restarts there, supply the provider's environment variable.
+across restarts there, supply the provider's environment variable. OMS remembers
+only explicitly selected built-ins using empty files under
+`$SAKANA_HOME/enabled-providers/`. It never copies an environment key. Removing
+a marker disables automatic discovery of that built-in on the next start
+(unless you explicitly configure it).
 
 Login does not send a prompt or change an existing conversation's API provider.
 Use `/model` when you want to switch. Do not change credentials for an active

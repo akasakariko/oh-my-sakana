@@ -20,6 +20,8 @@ import termios
 import threading
 import time
 
+from login_picker import visible
+
 
 class Endpoint(http.server.ThreadingHTTPServer):
     def __init__(self, label, window, effort):
@@ -158,8 +160,15 @@ def exercise(binary, a, b, root):
         wait(lambda: "a" in saved_model(), "switch away from unconfigured default")
         enter("first-turn-marker")
         wait(lambda: b"answer-from-a" in screen, "first TUI answer")
+        wait(lambda: b"state=done:app=" in screen, "first turn completed")
+        before = sum(e[0] == "/responses" for e in a.events + b.events)
         enter("/login")
+        wait(lambda: visible(screen, "Sign in to OMS"), "authentication-method picker")
+        os.write(master, b"\r")
+        wait(lambda: visible(screen, "Subscription provider"), "subscription provider picker")
+        os.write(master, b"\r")
         wait(lambda: b"explicitly change this session" in screen, "provider-bound login guard")
+        assert sum(e[0] == "/responses" for e in a.events + b.events) == before
         enter("/model b/vendor/shared")
         wait(lambda: "b" in saved_model(),
              "persisted switch")

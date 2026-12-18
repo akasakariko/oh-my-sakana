@@ -26,7 +26,7 @@ impl Preset {
         Self::ALL.into_iter().find(|preset| preset.id() == name)
     }
 
-    const fn id(self) -> &'static str {
+    pub(super) const fn id(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
             Self::DeepSeek => "deepseek",
