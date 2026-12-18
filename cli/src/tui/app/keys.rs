@@ -89,6 +89,7 @@ impl App {
             CtEvent::Key(_) => {}
             // The modal and the tool view own the input while open.
             CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
+            CtEvent::Paste(s) if self.history_search.is_some() => self.paste_history_query(&s),
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
             CtEvent::Mouse(mouse) => {
                 let up = match mouse.kind {
@@ -164,6 +165,14 @@ impl App {
         // The Ctrl+O view owns the keyboard, history walk included.
         if self.tool_view.is_some() {
             self.on_tool_view_key(key);
+            return;
+        }
+
+        if self.modal.is_none()
+            && (self.history_search.is_some() || super::history_search::is_search_key(key))
+        {
+            self.on_history_search_key(key);
+            self.exit_armed = false;
             return;
         }
 
