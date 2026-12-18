@@ -101,6 +101,17 @@ impl Submitter {
     }
 }
 
+/// Context data for the currently bound model, independent of billing totals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextStatus {
+    /// Latest provider-measured prompt in this binding; zero is a valid sample.
+    pub tokens: Option<u64>,
+    /// Current catalog window, or the window reported with this sample.
+    pub window: Option<u64>,
+    /// Effective auto-compaction threshold (not a countdown from `tokens`).
+    pub compact_limit: u64,
+}
+
 /// Public conversation handle: submit `Op`s, drain `Event`s.
 ///
 /// Dropping it ends the session; [`Conversation::shutdown`] also waits for that.
@@ -350,6 +361,33 @@ impl Conversation {
         session
             .token_count
             .context_for(selected, (provider.id.as_str(), slug))
+    }
+
+    /// Limits can be known before a prompt has been measured. Never pair an
+    /// old conversation's sample or threshold with a newly selected model.
+    pub fn context_status(&self, selected: &str) -> Option<ContextStatus> {
+        let session = self.session.upgrade()?;
+        let active = session.agent_state.client().catalog_ref()?;
+        let (provider, slug) = crate::providers::selection(selected).ok()?;
+        let identity = (provider.id.as_str(), slug);
+        if active != selected && active.split_once('/') != Some(identity) {
+            return None;
+        }
+        let sample = session
+            .token_count
+            .measured_since_open
+            .load(Ordering::Acquire)
+            .then(|| session.token_count.context_for(selected, identity))
+            .flatten();
+        let current = crate::model_catalog::context_window(Some(active));
+        let window = (current > 0)
+            .then_some(current)
+            .or_else(|| sample.map(|(_, w)| w).filter(|&w| w > 0));
+        Some(ContextStatus {
+            tokens: sample.map(|(n, _)| n),
+            window,
+            compact_limit: session.compact_limit(),
+        })
     }
 
     /// Latest local progress for this submission, including between model steps.

@@ -140,6 +140,35 @@ impl App {
         cursor
     }
 
+    /// Shorten exact multiples without rounding a configured threshold.
+    fn context_label(&self, room: usize) -> Option<String> {
+        fn count(n: u64) -> String {
+            if n != 0 && n.is_multiple_of(1_000_000) {
+                format!("{}m", n / 1_000_000)
+            } else if n != 0 && n.is_multiple_of(1_000) {
+                format!("{}k", n / 1_000)
+            } else {
+                n.to_string()
+            }
+        }
+        let status = self.context_status?;
+        let percent = self.context_percent();
+        let context = match (status.tokens, status.window, percent) {
+            (Some(n), Some(w), Some(p)) => format!("Context {} / {} ({p}%) · ", count(n), count(w)),
+            (Some(n), _, _) => format!("Context {} tokens · ", count(n)),
+            (_, Some(w), _) => format!("Context window {} · ", count(w)),
+            _ => String::new(),
+        };
+        let full = format!("{context}Auto-compact at {}", count(status.compact_limit));
+        if ui::cols(&full) <= room {
+            Some(full)
+        } else {
+            percent
+                .map(|p| format!("{p}% context used"))
+                .filter(|s| ui::cols(s) <= room)
+        }
+    }
+
     /// The always-on status line under the composer: model · cwd (branch) ·
     /// permission mode.
     ///
@@ -178,10 +207,7 @@ impl App {
                 .render(area, buf);
             return;
         }
-        let context = self
-            .context_percent()
-            .map(|p| format!("{p}% context used"))
-            .filter(|s| fixed + sep + ui::cols(s) <= area.width as usize);
+        let context = self.context_label((area.width as usize).saturating_sub(fixed + sep));
         let used = context.as_ref().map_or(0, |s| sep + ui::cols(s));
         let room = (area.width as usize).saturating_sub(fixed + used + sep);
         let hints = if self.planning.is_some() {
@@ -427,8 +453,23 @@ mod tests {
         // Legacy TokenUsage can be an estimate even on an error.
         app.on_core_event(snapshot(240, 1000));
         assert!(!status(&mut app, 110).contains("context used"));
-        app.measured_context = Some((240, 1000));
-        assert!(status(&mut app, 110).contains("24% context used"));
+        let limits = super::super::ContextStatus {
+            tokens: None,
+            window: Some(1_000),
+            compact_limit: 950,
+        };
+        app.context_status = Some(limits);
+        assert!(status(&mut app, 110).contains("Context window 1k · Auto-compact at 950"));
+        app.context_status = Some(super::super::ContextStatus {
+            tokens: Some(240),
+            ..limits
+        });
+        assert!(status(&mut app, 110).contains("Context 240 / 1k (24%) · Auto-compact at 950"));
+        let fallback = status(&mut app, 54);
+        assert!(
+            fallback.contains("workspace-write · 24% context used"),
+            "{fallback}"
+        );
         let narrow = status(&mut app, 38);
         assert!(
             narrow.contains("workspace-write") && !narrow.contains("context used"),
@@ -442,19 +483,32 @@ mod tests {
             },
         ));
         assert_eq!(app.context_tokens, Some(50)); // still usable for /compact
-        assert!(!status(&mut app, 110).contains("context used"));
+        assert!(status(&mut app, 110).contains("Context window 1k · Auto-compact at 950"));
         app.model = "provider/extremely-long-model-reference-that-does-not-fit".into();
         app.effort = Some("high".into());
         app.web_search = false;
         assert!(status(&mut app, 18).contains("workspace-write"));
         app.switch_model("unknown-two".into(), None);
-        assert!(!status(&mut app, 110).contains("context used"));
+        assert!(app.context_status.is_none());
         app.on_core_event(snapshot(0, 2000));
-        app.measured_context = Some((0, 2000));
-        assert!(status(&mut app, 110).contains("0% context used"));
+        app.context_status = Some(super::super::ContextStatus {
+            tokens: Some(0),
+            window: Some(2000),
+            compact_limit: 950,
+        });
+        assert!(status(&mut app, 150).contains("Context 0 / 2k (0%) · Auto-compact at 950"));
         app.on_core_event(snapshot(37, 0));
-        app.measured_context = Some((37, 0));
-        assert!(!status(&mut app, 110).contains("context used"));
+        app.context_status = Some(super::super::ContextStatus {
+            tokens: Some(37),
+            window: None,
+            compact_limit: 950,
+        });
+        assert!(status(&mut app, 150).contains("Context 37 tokens · Auto-compact at 950"));
+        app.context_status.as_mut().unwrap().tokens = None;
+        let unknown_window = status(&mut app, 150);
+        assert!(
+            unknown_window.contains("Auto-compact at 950") && !unknown_window.contains("Context ")
+        );
     }
 
     /// `tail_height` and `render_tail_into` agree: painting into a buffer of
