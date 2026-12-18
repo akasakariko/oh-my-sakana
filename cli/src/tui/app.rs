@@ -173,6 +173,8 @@ pub struct App {
     prompt_mouse: prompt_mouse::PromptMouse,
     /// First composer row on screen, once the text outgrows the visible rows.
     composer_top: usize,
+    /// Session-local stashed prompt draft (`Ctrl+S`), kept out of model history.
+    draft_stash: Option<composer::Draft>,
     /// This workspace's past prompts and the `Up`/`Down` walk through them.
     history: crate::history::History,
     history_search: Option<history_search::HistorySearch>,
@@ -190,6 +192,12 @@ pub struct App {
     /// Esc on an idle draft arms a clear; a second press confirms. Any other
     /// key disarms.
     clear_armed: bool,
+    /// Ctrl+S while both a stash and a composer draft exist arms a swap; a
+    /// second Ctrl+S confirms. Any other key disarms.
+    swap_armed: bool,
+    /// Ctrl+D on an empty composer with a stashed draft arms a quit; a second
+    /// press confirms. Any other key disarms.
+    ctrl_d_armed: bool,
     /// What a command just did, shown on the words line at rest (`/copy`).
     /// Any key clears it, so it never reaches the transcript.
     transient_note: Option<&'static str>,
@@ -265,11 +273,14 @@ impl App {
             composer: Composer::new(),
             prompt_mouse: prompt_mouse::PromptMouse::default(),
             composer_top: 0,
+            draft_stash: None,
             learning: Default::default(),
             planning: None,
             should_quit: false,
             exit_armed: false,
             clear_armed: false,
+            swap_armed: false,
+            ctrl_d_armed: false,
             transient_note: None,
             palette_selected: 0,
             ext_cmds: Vec::new(),
@@ -473,6 +484,8 @@ impl App {
     pub fn rebind(&mut self, submitter: Submitter) {
         self.learning = Default::default();
         self.planning = None;
+        self.swap_armed = false;
+        self.ctrl_d_armed = false;
         self.submitter = submitter;
         self.ext_cmds.clear();
         // The new session inherits no continuation from the old one.
@@ -496,6 +509,9 @@ impl App {
     pub fn set_session_id(&mut self, id: String) {
         self.learning = Default::default();
         self.planning = None;
+        self.draft_stash = None;
+        self.swap_armed = false;
+        self.ctrl_d_armed = false;
         self.session_id = id;
         self.ext_cmds.clear();
         self.has_turns = false;

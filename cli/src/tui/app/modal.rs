@@ -226,6 +226,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("ctrl+a / ctrl+e", "Jump to the start / end of the line"),
     ("alt+left / right", "Move by word"),
     ("ctrl+z", "Undo the last edit"),
+    ("ctrl+s", "Stash or restore the current prompt draft"),
     ("ctrl+g", "Edit the prompt in $VISUAL or $EDITOR"),
     ("pgup / pgdn", "Scroll the conversation by half a page"),
     (

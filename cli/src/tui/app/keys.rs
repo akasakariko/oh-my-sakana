@@ -159,6 +159,8 @@ impl App {
         }
         self.history.end_walk();
         self.clear_armed = false;
+        self.swap_armed = false;
+        self.ctrl_d_armed = false;
         self.transient_note = None;
         self.palette_selected = 0;
     }
@@ -173,6 +175,8 @@ impl App {
 
         // Only the Esc that confirms a clear reads this; every key disarms.
         let clear_armed = std::mem::take(&mut self.clear_armed);
+        let swap_armed = std::mem::take(&mut self.swap_armed);
+        let ctrl_d_armed = std::mem::take(&mut self.ctrl_d_armed);
         self.transient_note = None;
 
         // The Ctrl+O view owns the keyboard, history walk included.
@@ -208,12 +212,18 @@ impl App {
             KeyCode::PageDown => self.scrollback.page(false),
             KeyCode::Home if ctrl || self.composer.is_empty() => self.scrollback.first(),
             KeyCode::End if ctrl || self.composer.is_empty() => self.scrollback.follow(),
-            _ => return self.on_composer_key(key, clear_armed),
+            _ => return self.on_composer_key(key, clear_armed, swap_armed, ctrl_d_armed),
         }
         self.exit_armed = false;
     }
 
-    fn on_composer_key(&mut self, key: KeyEvent, clear_armed: bool) {
+    fn on_composer_key(
+        &mut self,
+        key: KeyEvent,
+        clear_armed: bool,
+        swap_armed: bool,
+        ctrl_d_armed: bool,
+    ) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
         // Editing chords first; what is left below is the app's own keys.
@@ -232,7 +242,11 @@ impl App {
                 if self.is_busy() {
                     self.submitter.interrupt();
                 } else if self.composer.is_empty() {
-                    self.should_quit = true;
+                    if self.draft_stash.is_some() && !ctrl_d_armed {
+                        self.ctrl_d_armed = true;
+                    } else {
+                        self.should_quit = true;
+                    }
                 }
             }
             // The external editor on the current draft — the same
@@ -246,6 +260,9 @@ impl App {
             // Not Ctrl+Alt: Windows reports AltGr, which types text, that way.
             KeyCode::Char('o') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_tool_view()
+            }
+            KeyCode::Char('s') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.on_ctrl_s(swap_armed)
             }
             // While the slash palette is open, the arrow keys and Tab/Enter drive
             // the selection instead of the composer or a turn — unless a
@@ -350,6 +367,30 @@ impl App {
             self.should_quit = true;
         } else {
             self.exit_armed = true;
+        }
+    }
+
+    /// Ctrl+S: stash a draft onto the session, restore it into an empty
+    /// composer, or arm/confirm a swap when both exist.
+    fn on_ctrl_s(&mut self, swap_armed: bool) {
+        if self.composer.is_empty() {
+            if let Some(draft) = self.draft_stash.take() {
+                self.composer.restore_draft(draft);
+                self.composer_top = 0;
+                self.palette_selected = 0;
+            }
+            return;
+        }
+        if self.draft_stash.is_none() {
+            self.draft_stash = self.composer.take_draft();
+            self.composer_top = 0;
+            self.palette_selected = 0;
+        } else if !swap_armed {
+            self.swap_armed = true;
+        } else if let Some(stashed) = self.draft_stash.take() {
+            self.draft_stash = self.composer.swap_draft(stashed);
+            self.composer_top = 0;
+            self.palette_selected = 0;
         }
     }
 
@@ -1925,5 +1966,213 @@ mod tests {
             .blocks()
             .iter()
             .any(|b| matches!(b, Block::User(t) if t == "hello there")));
+    }
+
+    // ── Ctrl+S draft stash ──
+
+    #[tokio::test]
+    async fn ctrl_s_stashes_and_restores_text_cursor_pastes_and_images() {
+        let mut app = mk();
+        typ(&mut app, "first ");
+        let long = format!("{}\n", ["line"; 12].join("\n"));
+        app.on_term_event(CtEvent::Paste(long.clone()));
+        app.paste("", || Some(vec![9, 8, 7]));
+        typ(&mut app, " tail");
+        app.on_term_event(k(KeyCode::Left));
+        app.on_term_event(k(KeyCode::Left));
+        let expected_cursor = app.composer.cursor;
+        let expected_expanded = app.composer.expanded();
+
+        app.on_term_event(ctrl('s'));
+        assert!(app.composer.is_empty());
+        assert_eq!(app.composer.images().count(), 0);
+        assert!(app.draft_stash.is_some());
+        assert!(words_row(&mut app).ends_with("Draft saved · ctrl+s restore "));
+
+        // Running a slash command or sending another prompt keeps the stash local.
+        typ(&mut app, "quick side ask");
+        app.submit();
+        assert!(app.draft_stash.is_some());
+        assert!(app.composer.is_empty());
+
+        app.on_term_event(ctrl('s'));
+        assert!(app.draft_stash.is_none());
+        assert_eq!(app.composer.cursor, expected_cursor);
+        assert_eq!(app.composer.expanded(), expected_expanded);
+        assert_eq!(app.composer.images().collect::<Vec<_>>(), vec![&[9, 8, 7]]);
+        assert!(!words_row(&mut app).contains("Draft saved"));
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_with_both_stash_and_draft_arms_then_swaps() {
+        let mut app = mk();
+        typ(&mut app, "first draft");
+        app.on_term_event(k(KeyCode::Left));
+        let first_cursor = app.composer.cursor;
+        app.on_term_event(ctrl('s'));
+
+        typ(&mut app, "second draft");
+        app.on_term_event(k(KeyCode::Left));
+        app.on_term_event(k(KeyCode::Left));
+        let second_cursor = app.composer.cursor;
+
+        // First Ctrl+S only arms a swap so neither draft is lost.
+        app.on_term_event(ctrl('s'));
+        assert!(app.swap_armed);
+        assert_eq!(app.composer.text, "second draft");
+        assert!(words_row(&mut app).ends_with("Draft saved · ctrl+s again to swap "));
+
+        // Any other key disarms the swap prompt.
+        app.on_term_event(k(KeyCode::Right));
+        assert!(!app.swap_armed);
+        assert!(words_row(&mut app).ends_with("Draft saved · ctrl+s restore "));
+
+        // Two Ctrl+S presses swap the active draft and the stashed draft.
+        app.on_term_event(k(KeyCode::Left));
+        app.on_term_event(ctrl('s'));
+        app.on_term_event(ctrl('s'));
+        assert!(!app.swap_armed);
+        assert_eq!(app.composer.text, "first draft");
+        assert_eq!(app.composer.cursor, first_cursor);
+        assert!(app.draft_stash.is_some());
+
+        // Clear/submit and restore again to verify the swapped-out draft survived.
+        app.composer.clear_submitted();
+        app.on_term_event(ctrl('s'));
+        assert_eq!(app.composer.text, "second draft");
+        assert_eq!(app.composer.cursor, second_cursor);
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_edge_cases_and_session_lifecycle() {
+        let mut app = mk();
+        // Empty composer + no stash is a no-op.
+        app.on_term_event(ctrl('s'));
+        assert!(app.composer.is_empty());
+        assert!(app.draft_stash.is_none());
+
+        // Ctrl+Alt+S (AltGr on Windows) does not stash.
+        typ(&mut app, "keep");
+        app.on_term_event(kmod(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(
+            app.composer.text,
+            if cfg!(windows) { "keeps" } else { "keep" }
+        );
+        assert!(app.draft_stash.is_none());
+
+        // Stash stays visible during an active turn via the top activity row.
+        app.on_term_event(ctrl('s'));
+        app.op = Operation::Turn(TurnState::new("t".into()));
+        let lines = app.activity_lines(80);
+        let top: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(top.contains("Draft saved · ctrl+s restore"), "{top:?}");
+
+        // Rebinding keeps the same session's stash; switching sessions clears it.
+        let dummy = mk();
+        app.rebind(dummy.submitter.clone());
+        assert!(app.draft_stash.is_some());
+        app.set_session_id("another-session".to_string());
+        assert!(app.draft_stash.is_none());
+    }
+
+    #[tokio::test]
+    async fn ctrl_d_with_stashed_draft_requires_confirmation_before_quitting() {
+        let mut app = mk();
+        typ(&mut app, "unsaved work");
+        app.on_term_event(ctrl('s'));
+        assert!(app.composer.is_empty());
+        assert!(app.draft_stash.is_some());
+
+        // First Ctrl+D arms instead of silently discarding the stashed draft.
+        app.on_term_event(ctrl('d'));
+        assert!(!app.should_quit);
+        assert!(app.ctrl_d_armed);
+        assert!(app.draft_stash.is_some());
+        let h = app.tail_height(80, u16::MAX);
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, h));
+        app.render_tail_into(&mut buf, 0);
+        let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("ctrl+d again to quit (discards saved draft)"));
+
+        // Any other key disarms the quit confirmation.
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(!app.ctrl_d_armed);
+        assert!(!app.should_quit);
+
+        // Two consecutive Ctrl+D presses confirm quitting.
+        app.on_term_event(ctrl('d'));
+        assert!(!app.should_quit);
+        app.on_term_event(ctrl('d'));
+        assert!(app.should_quit);
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_preserves_undo_history_across_restore_and_swap() {
+        let mut app = mk();
+        typ(&mut app, "hello");
+        app.on_term_event(k(KeyCode::Backspace));
+        assert_eq!(app.composer.text, "hell");
+
+        // Stash and restore twice, then Ctrl+Z must still undo back to "hello".
+        app.on_term_event(ctrl('s'));
+        app.on_term_event(ctrl('s'));
+        app.on_term_event(ctrl('z'));
+        assert_eq!(app.composer.text, "hello");
+
+        // Swap with a second draft and verify each draft keeps its own undo stack.
+        app.on_term_event(ctrl('s'));
+        typ(&mut app, "abc");
+        app.on_term_event(k(KeyCode::Backspace));
+        assert_eq!(app.composer.text, "ab");
+
+        app.on_term_event(ctrl('s'));
+        app.on_term_event(ctrl('s'));
+        assert_eq!(app.composer.text, "hello");
+        app.on_term_event(ctrl('z'));
+        assert_eq!(app.composer.text, "");
+
+        // Swap back to the second draft (now empty -> single Ctrl+S restores it).
+        app.on_term_event(ctrl('s'));
+        assert_eq!(app.composer.text, "ab");
+        app.on_term_event(ctrl('z'));
+        assert_eq!(app.composer.text, "abc");
+    }
+
+    #[tokio::test]
+    async fn active_turn_swap_confirmation_prioritizes_over_copy_feedback() {
+        let mut app = mk();
+        app.op = Operation::Turn(TurnState::new("t".into()));
+
+        typ(&mut app, "draft a");
+        app.on_term_event(ctrl('s'));
+        typ(&mut app, "draft b");
+        app.selection.report("Copied ");
+
+        // Before swap is armed, clipboard feedback is shown on the top row.
+        let before: String = app.activity_lines(80)[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(before.contains("Copied "), "{before:?}");
+
+        // Arming swap during the 2-second copy window must show the swap hint instead.
+        app.on_term_event(ctrl('s'));
+        assert!(app.swap_armed);
+        assert!(app.selection.feedback().is_some());
+
+        let after: String = app.activity_lines(80)[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            after.contains("Draft saved · ctrl+s again to swap"),
+            "{after:?}"
+        );
+        assert!(!after.contains("Copied "), "{after:?}");
     }
 }
