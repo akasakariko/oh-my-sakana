@@ -3,9 +3,9 @@
 //! variable nor an old Sakana installation selects the source or destination.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
@@ -98,9 +98,30 @@ async fn update_from(
     let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
     // Pin both downloads to the same tag, even if another release is published.
     let url = format!("{download_root}/v{latest}/{name}");
-    eprintln!("Downloading {name}…");
+    let stderr = io::stderr();
+    let interactive = stderr.is_terminal() && std::env::var_os("CI").is_none();
+    if !interactive {
+        eprintln!("Downloading {name}…");
+    }
     let checksum = fetch(client, &format!("{url}.sha256"), CHECK_TIMEOUT, 1024).await?;
-    let archive = fetch(client, &url, DOWNLOAD_TIMEOUT, MAX_ARCHIVE).await?;
+    let archive = if interactive {
+        let mut progress = DownloadProgress::new(stderr);
+        fetch_with_progress(
+            client,
+            &url,
+            DOWNLOAD_TIMEOUT,
+            MAX_ARCHIVE,
+            |received, total, finished| {
+                progress.draw(received, total, finished, Instant::now());
+            },
+        )
+        .await?
+    } else {
+        fetch(client, &url, DOWNLOAD_TIMEOUT, MAX_ARCHIVE).await?
+    };
+    if interactive {
+        eprintln!("Verifying and installing OMS {latest}…");
+    }
     install(&exe, &installed_file, &latest, &name, &checksum, &archive)
         .await
         .with_context(|| format!("could not update {}", exe.display()))?;
@@ -117,6 +138,16 @@ async fn fetch(
     timeout: Duration,
     limit: usize,
 ) -> Result<Vec<u8>> {
+    fetch_with_progress(client, url, timeout, limit, |_, _, _| {}).await
+}
+
+async fn fetch_with_progress(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    mut progress: impl FnMut(usize, Option<u64>, bool),
+) -> Result<Vec<u8>> {
     let mut response = client
         .get(url)
         .timeout(timeout)
@@ -129,15 +160,100 @@ async fn fetch(
         "GET {url}: {}",
         response.status()
     );
+    let total = response.content_length().filter(|&n| n != 0);
     let mut bytes = Vec::new();
+    progress(0, total, false);
     while let Some(chunk) = response.chunk().await? {
         ensure!(
             chunk.len() <= limit - bytes.len(),
             "response too large: {url}"
         );
         bytes.extend_from_slice(&chunk);
+        progress(bytes.len(), total, false);
     }
+    progress(bytes.len(), total, true);
     Ok(bytes)
+}
+
+struct DownloadProgress<W: Write> {
+    output: W,
+    last_draw: Option<Instant>,
+    frame: usize,
+}
+
+impl<W: Write> DownloadProgress<W> {
+    fn new(output: W) -> Self {
+        Self {
+            output,
+            last_draw: None,
+            frame: 0,
+        }
+    }
+
+    fn draw(&mut self, received: usize, total: Option<u64>, finished: bool, now: Instant) {
+        if !finished
+            && self
+                .last_draw
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100))
+        {
+            return;
+        }
+        let received = received as u64;
+        let line = if let Some(total) = total {
+            // Don't advertise completion until the HTTP body reaches EOF.
+            let percent =
+                (received.saturating_mul(100) / total).min(if finished { 100 } else { 99 });
+            let filled = usize::try_from(percent * 16 / 100).expect("bar has 16 cells");
+            format!(
+                "Downloading OMS [{}{}] {percent:>3}%  {} / {}",
+                "█".repeat(filled),
+                "░".repeat(16 - filled),
+                format_bytes(received),
+                format_bytes(total)
+            )
+        } else {
+            let frame = ['|', '/', '-', '\\'][self.frame % 4];
+            format!("Downloading OMS {frame}  {}", format_bytes(received))
+        };
+        self.frame += 1;
+        self.last_draw = Some(now);
+        // A terminal error should not interrupt installation.
+        let _ = crossterm::execute!(
+            self.output,
+            crossterm::cursor::MoveToColumn(0),
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+            crossterm::style::Print(line)
+        );
+    }
+}
+
+impl<W: Write> Drop for DownloadProgress<W> {
+    fn drop(&mut self) {
+        if self.last_draw.is_some() {
+            let _ = crossterm::execute!(
+                self.output,
+                crossterm::cursor::MoveToColumn(0),
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine)
+            );
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        let (divisor, unit) = if bytes < 1024 * 1024 {
+            (1024, "KiB")
+        } else {
+            (1024 * 1024, "MiB")
+        };
+        format!(
+            "{}.{:01} {unit}",
+            bytes / divisor,
+            (bytes % divisor) * 10 / divisor
+        )
+    }
 }
 
 fn latest_version(bytes: &[u8]) -> Result<Version> {
@@ -525,6 +641,93 @@ mod tests {
         let mut tar = tar::Builder::new(gz);
         tar.append_data(&mut header, name, body.as_bytes()).unwrap();
         tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn archive_progress_uses_received_body_bytes_and_only_finishes_at_eof() -> Result<()> {
+        for (headers, body, limit, total, success) in [
+            ("Content-Length: 6", b"abcdef".as_slice(), 12, Some(6), true),
+            (
+                "Transfer-Encoding: chunked",
+                b"3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+                12,
+                None,
+                true,
+            ),
+            ("Content-Length: 6", b"abc", 12, Some(6), false),
+            ("Content-Length: 6", b"abcdef", 5, Some(6), false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/archive", listener.local_addr()?);
+            let client = reqwest::Client::builder().no_proxy().build()?;
+            let mut events = Vec::new();
+            let server = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                }
+                reader
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\n{headers}\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                reader.write_all(body).await.unwrap();
+            };
+            let (_, result) = tokio::join!(
+                server,
+                fetch_with_progress(&client, &url, CHECK_TIMEOUT, limit, |bytes, total, done| {
+                    events.push((bytes, total, done));
+                })
+            );
+            assert_eq!(events.first(), Some(&(0, total, false)));
+            assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+            assert_eq!(result.is_ok(), success);
+            if success {
+                assert_eq!(result?, b"abcdef");
+                assert_eq!(events.pop(), Some((6, total, true)));
+            }
+            assert!(events
+                .iter()
+                .all(|&(bytes, _, done)| !done && bytes <= limit));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refreshes_in_place_without_showing_completion_before_eof() {
+        let mut output = Vec::new();
+        let now = Instant::now();
+        {
+            let mut progress = DownloadProgress::new(&mut output);
+            progress.draw(0, Some(1024), false, now);
+            progress.draw(256, Some(1024), false, now + Duration::from_millis(10));
+            progress.draw(512, Some(1024), false, now + Duration::from_millis(200));
+            progress.draw(1024, Some(1024), false, now + Duration::from_millis(400));
+            progress.draw(1024, Some(1024), true, now + Duration::from_millis(401));
+        }
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("25%"));
+        assert!(!output.contains('\n'));
+        assert!(output.ends_with("\x1b[2K"));
+        let positions = ["  0%", " 50%", " 99%", "100%"].map(|s| output.find(s).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(output.contains("512 B / 1.0 KiB"));
+        let mut unknown = Vec::new();
+        {
+            let mut progress = DownloadProgress::new(&mut unknown);
+            progress.draw(0, None, false, now);
+            progress.draw(512, None, false, now + Duration::from_millis(200));
+        }
+        let unknown = String::from_utf8(unknown).unwrap();
+        assert!(unknown.contains("|  0 B"));
+        assert!(unknown.contains("/  512 B"));
+        assert!(!unknown.contains('%'));
+        assert!(unknown.ends_with("\x1b[2K"));
     }
 
     fn digest(name: &str, archive: &[u8]) -> Vec<u8> {
