@@ -1,0 +1,98 @@
+name: Windows MXC enforcement
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows_mxc.yml'
+      - '.cargo/config.toml'
+      - 'core/src/sandbox*'
+      - 'core/src/sandbox/**'
+      - 'core/src/policy.rs'
+      - 'core/src/tools/builtins/powershell.rs'
+      - 'core/Cargo.toml'
+      - 'core/Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  processcontainer:
+    # A Windows Server build alone cannot demonstrate Windows 11 containment.
+    runs-on: windows-11-arm
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      OMS_REQUIRE_LIVE_MXC: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Share the test target across Cargo projects
+        run: '"CARGO_TARGET_DIR=$env:RUNNER_TEMP/oms-mxc-target" >> $env:GITHUB_ENV'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> ${{ env.CARGO_TARGET_DIR }}
+      # Windows checkouts may materialize each symlink as its target's name.
+      - name: Materialize the checked-in components
+        shell: pwsh
+        run: |
+          Get-ChildItem std_modules -Directory | ForEach-Object {
+            $n = $_.Name
+            $wasm = "$($_.FullName)/$n.wasm"
+            if (Test-Path $wasm) {
+              Remove-Item "core/embedded_wasm/$n.wasm", "core/embedded_wasm/$n.toml" -Force -ErrorAction SilentlyContinue
+              Copy-Item $wasm "core/embedded_wasm/$n.wasm"
+              Copy-Item "$($_.FullName)/manifest.toml" "core/embedded_wasm/$n.toml"
+            }
+          }
+          if (!(Test-Path core/protocol -PathType Container)) {
+            Remove-Item core/protocol -Force
+            Copy-Item protocol core/protocol -Recurse
+          }
+      - name: Require live MXC and test its permission boundaries
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml --lib sandbox::windows:: -- --nocapture
+      - name: Test the PowerShell tool under restricted and explicit Full Access modes
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml --lib builtins::powershell:: -- --nocapture
+      - name: Check oms doctor using the same live backend
+        env:
+          SAKANA_BASE_URL: http://127.0.0.1:1/v1
+        run: |
+          $report = cargo run --locked --manifest-path cli/Cargo.toml -- --permission-mode read-only --deny-network doctor
+          $report
+          if ($LASTEXITCODE -ne 0 -or !(($report -join "`n").Contains("enforced by MXC ProcessContainer"))) { throw "doctor did not confirm live MXC" }
+
+  reproduce-parent:
+    if: github.event_name == 'pull_request' && github.head_ref == 'port/windows-mxc-37'
+    runs-on: windows-11-arm
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Materialize pre-MXC components
+        run: |
+          Get-ChildItem std_modules -Directory | ForEach-Object {
+            $n = $_.Name
+            if (Test-Path "$($_.FullName)/$n.wasm") {
+              Remove-Item "core/embedded_wasm/$n.wasm", "core/embedded_wasm/$n.toml" -Force -ErrorAction SilentlyContinue
+              Copy-Item "$($_.FullName)/$n.wasm" "core/embedded_wasm/$n.wasm"
+              Copy-Item "$($_.FullName)/manifest.toml" "core/embedded_wasm/$n.toml"
+            }
+          }
+          if (!(Test-Path core/protocol -PathType Container)) {
+            Remove-Item core/protocol -Force
+            Copy-Item protocol core/protocol -Recurse
+          }
+      - name: Reproduce the old restricted-mode refusal on the unchanged base
+        run: |
+          $log = cargo test --locked --manifest-path core/Cargo.toml --lib builtins::powershell::tests::confined_modes_fail_closed -- --nocapture
+          $log
+          if ($LASTEXITCODE -ne 0 -or !(($log -join "`n").Contains("1 passed"))) { throw "baseline refusal not reproduced" }

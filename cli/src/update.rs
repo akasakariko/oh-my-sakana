@@ -241,6 +241,10 @@ async fn install(
     extract(name, archive, &staged).context("invalid OMS release archive")?;
     smoke_test(&staged, version).await?;
 
+    // On Windows this handle locks a sidecar, not the executable inode.
+    #[cfg(not(unix))]
+    let _ = installed_file;
+
     // A parallel installer may have replaced the path while we downloaded.
     #[cfg(unix)]
     {

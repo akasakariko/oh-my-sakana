@@ -59,7 +59,7 @@ fn visible(name: &str) -> bool {
     !name.starts_with('.') && !name.contains([':', '\\', '\0'])
 }
 
-fn relative(path: &str) -> Result<PathBuf> {
+pub(super) fn relative(path: &str) -> Result<PathBuf> {
     ensure!(
         !path.is_empty() && path.len() <= 4096,
         "invalid project path"

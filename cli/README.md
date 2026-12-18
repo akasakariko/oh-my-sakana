@@ -43,6 +43,11 @@ Fully selected tabs in code stay tabs; selecting only some of the tab's
 display columns copies spaces. Use `/copy` for the entire last reply. Local clipboard tools confirm writes; over SSH (or
 without a local tool), OMS sends OSC 52, which your terminal must allow.
 
+You can also drag over an unsent prompt to select text. Releasing copies the
+selection when drag-to-copy is enabled; typing replaces it and Backspace
+deletes it even when automatic copying is disabled. A folded text paste
+copies its contents, not its label; attached images aren't copied as text.
+
 Set the behavior in `$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`):
 
 ```toml
@@ -154,14 +159,16 @@ directly. OMS uses a saved ChatGPT login if available or opens your browser
 for approval. If you already have a draft, press Ctrl+L to sign in
 without clearing or submitting it. Press Esc to cancel. Use `/login renew`
 to request browser approval again instead of reusing a saved sign-in.
-A fresh session on an API endpoint can also sign in with `/login` or Ctrl+L.
-If an API conversation already has messages, use a fresh session to sign in,
-then explicitly select ChatGPT with `/model` in the original conversation.
+If you sign in from an API conversation that already has messages, ChatGPT
+appears in `/model` alongside your API provider. Sign-in sends no conversation
+history and changes neither the current model nor your default for new sessions.
+Choose a ChatGPT model explicitly when you want to switch.
 After sign-in, `/effort` lists the levels offered by the selected model.
 
 To sign in from the shell, run `oms login chatgpt` and approve plan usage.
-For future runs, set `export SAKANA_PROVIDER=chatgpt` for the TUI, `exec` and
-`resume`. Use `unset SAKANA_PROVIDER` to return to your previous provider.
+Signing in from the shell or an empty conversation selects ChatGPT for new sessions. Registering an API key
+only makes that provider available: choose `/model provider/model` to switch
+and save the default. Resuming a conversation keeps its original destination.
 ChatGPT mode ignores gateway settings and uses OpenAI's public
 `/v1/models` and `/v1/responses` endpoints. Use `/model` to choose a model or
 set `SAKANA_MODEL` to an available slug.
@@ -241,8 +248,8 @@ conversation history) goes to the selected endpoint. For one headless run,
 use `oms --model local/atlas -p "hello"`. The prefix is local to OMS: even
 if providers both offer `atlas`, each receives only `atlas`, with its own
 credentials. A namespaced model such as `vendor/atlas` is written
-`work/vendor/atlas`. Unqualified names use the first provider unless
-`SAKANA_PROVIDER` selects another default. `--model` overrides
+`work/vendor/atlas`. Unqualified names use the saved provider, or the first configured provider
+if none has been selected. `SAKANA_PROVIDER` overrides it for that run. `--model` overrides
 `SAKANA_MODEL` and the saved picker choice. A catalog failure does not
 remove other providers; use an explicit model if a gateway lacks `/models`.
 With a single legacy provider and no cached catalog, slash-containing names stay literal; use a bare slug to select an unprefixed model. With a catalog, an exact suffix wins, then an exact literal model ID.

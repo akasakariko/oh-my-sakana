@@ -53,6 +53,8 @@ pub enum Block {
     },
     /// Quiet notices — compaction, session lines, a rejected submission.
     Raw(String),
+    /// Literal user-reviewable snapshot. This is not another assistant reply.
+    PlanPreview(String),
     /// Something we tell the user unasked, said once at launch.
     Notice(Notice),
     /// The note a turn stopped on short of a reply: its error, or
@@ -113,6 +115,18 @@ fn render_block(
                     markdown::preserved_rows(l, wrap_w, style)
                         .map(|row| row.gutter(gutter.clone())),
                 );
+            }
+        }
+        Block::PlanPreview(text) => {
+            let width = usize::from(width).max(1);
+            let style = Style::default().fg(theme::ink());
+            out.extend(markdown::preserved_rows(
+                "· Review the exact text to implement:",
+                width,
+                Style::default().fg(theme::dim()),
+            ));
+            for line in text.split('\n') {
+                out.extend(markdown::preserved_rows(line, width, style));
             }
         }
         Block::Assistant(text) => {
@@ -1063,6 +1077,25 @@ mod tests {
             text.contains("○ Ran  sleep 9"),
             "running row present: {text:?}"
         );
+    }
+
+    #[test]
+    fn plan_preview_preserves_literal_lines_tabs_and_wrapped_tab_fragments() {
+        let block = Block::PlanPreview("target:\n\t@echo harmless-fixture\n\n    end".into());
+        let render = |width| render_block(&block, false, width, &[], Path::new("."));
+        let rows = render(80);
+        assert_eq!(
+            flat(&rows)[2..],
+            ["target:", "        @echo harmless-fixture", "", "    end"]
+        );
+        assert_eq!(rows[3].tabs[0].cols, 0..8);
+        let narrow = render(5);
+        let fragments: Vec<_> = narrow
+            .iter()
+            .flat_map(|r| r.tabs.iter())
+            .map(|tab| (tab.cols.clone(), tab.offset, tab.width))
+            .collect();
+        assert_eq!(fragments, [(0..5, 0, 8), (0..3, 5, 8)]);
     }
 
     /// A web search paints as a tool row with no body: the action's name,

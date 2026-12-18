@@ -2,7 +2,7 @@
 
 Linux/macOS: python3 cli/tests/provider_presets.py /path/to/oms
 Requires Python and openssl. The loopback fixture only speaks canned HTTPS for
-the three known hosts. It does not forward connections or modify the system CA.
+the known provider hosts. It does not forward connections or modify the system CA.
 """
 import errno
 import fcntl
@@ -25,6 +25,8 @@ import time
 
 # host: config ID, key variable, catalog path, inference path, canned catalog
 SERVICES = {
+    "api.openai.com": ("openai", "OPENAI_API_KEY", "/v1/models", "/v1/responses",
+        [{"id": "gpt-5"}]),
     "api.deepseek.com": ("deepseek", "DEEPSEEK_API_KEY", "/models", "/responses",
         [{"id": "deepseek-flash"}, {"id": "deepseek-v4-pro"}]),
     "opencode.ai": ("opencode-go", "OPENCODE_API_KEY", "/inference/go/v1/models",
@@ -104,6 +106,9 @@ class ModelAPI(QuietHandler):
                       {"type": "response.output_item.done", "output_index": 0, "item":
                        {"type": "message", "role": "assistant",
                         "content": [{"type": "output_text", "text": text}]}}]
+        if id_ == "opencode-go":
+            events.append({"type": "response.output_item.done", "output_index": 1, "item": {
+                "type": "reasoning", "id": "opaque-go", "encrypted_content": "only-for-go"}})
         events.append({"type": "response.completed", "response": {"usage":
                       {"input_tokens": 30, "output_tokens": 7, "total_tokens": 37}}})
         wire = "".join("event: " + e["type"] + "\ndata: " + json.dumps(e) + "\n\n" for e in events)

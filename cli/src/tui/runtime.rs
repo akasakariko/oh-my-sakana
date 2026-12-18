@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use crossterm::event::Event as CtEvent;
 use sakanacode_core::client::LlmClient;
 use sakanacode_core::providers::Quota;
@@ -294,17 +294,18 @@ impl Runtime {
     }
 
     async fn chatgpt_login(&mut self, renew: bool) -> Result<String> {
-        let keeps_destination = self.app.login_keeps_destination();
-        anyhow::ensure!(
-            keeps_destination || self.convo.is_pristine(),
-            "{}",
-            super::app::LOGIN_NEEDS_FRESH
-        );
         let models = super::login::run(&mut self.guard, &mut self.term_rx, renew).await?;
-        anyhow::ensure!(
-            keeps_destination || self.convo.is_pristine(),
-            "ChatGPT sign-in saved. Use /model to explicitly change this session's provider"
-        );
+        if !self.app.login_keeps_destination() && !self.convo.is_pristine() {
+            // Register the subscription for /model and future launches. Only an
+            // explicit model selection may move an existing conversation to it.
+            self.app.seed_catalog();
+            sakanacode_core::providers::remember_chatgpt_registration().context(
+                "ChatGPT signed in, but could not save its registration for future runs",
+            )?;
+            return Ok(
+                "Signed in to ChatGPT. Current model unchanged; use /model to switch.".into(),
+            );
+        }
         let provider = sakanacode_core::providers::configured()
             .iter()
             .find(|p| p.is_chatgpt())
@@ -317,10 +318,16 @@ impl Runtime {
         self.app.restore_settings(settings);
         self.app.seed_catalog();
         self.app.rebind(self.convo.submitter());
-        Ok(warning.map_or_else(
+        let mut message = warning.map_or_else(
             || "Signed in to ChatGPT".to_owned(),
             |w| format!("Signed in to ChatGPT. {w}"),
-        ))
+        );
+        if let Err(error) = crate::prefs::select_chatgpt() {
+            message.push_str(&format!(
+                ". This run only: could not save the default: {error:#}"
+            ));
+        }
+        Ok(message)
     }
 
     async fn finish_planning(&mut self, fresh: bool) -> Result<()> {

@@ -20,9 +20,6 @@ import termios
 import threading
 import time
 
-from login_picker import visible
-
-
 class Endpoint(http.server.ThreadingHTTPServer):
     def __init__(self, label, window, effort):
         super().__init__(("127.0.0.1", 0), Handler)
@@ -161,14 +158,6 @@ def exercise(binary, a, b, root):
         enter("first-turn-marker")
         wait(lambda: b"answer-from-a" in screen, "first TUI answer")
         wait(lambda: b"state=done:app=" in screen, "first turn completed")
-        before = sum(e[0] == "/responses" for e in a.events + b.events)
-        enter("/login")
-        wait(lambda: visible(screen, "Sign in to OMS"), "authentication-method picker")
-        os.write(master, b"\r")
-        wait(lambda: visible(screen, "Subscription provider"), "subscription provider picker")
-        os.write(master, b"\r")
-        wait(lambda: b"explicitly change this session" in screen, "provider-bound login guard")
-        assert sum(e[0] == "/responses" for e in a.events + b.events) == before
         enter("/model b/vendor/shared")
         wait(lambda: "b" in saved_model(),
              "persisted switch")
@@ -286,6 +275,11 @@ def exercise(binary, a, b, root):
     assert "opaque-a" not in json.dumps(rebound[3]["input"])
     resume_turn(["resume", old_id], a, "resume-after-rebind")
     resume_turn(["--model", "b/vendor/shared", "resume", old_id], b, "explicit-new-destination")
+    # Removing the selected gateway must not silently use another destination.
+    (config / "providers.json").write_text(json.dumps({"providers": [a.config()]}))
+    missing = subprocess.run([binary, "doctor"], cwd=work, env=env, capture_output=True, timeout=30)
+    assert missing.returncode and b"saved provider is no longer configured" in missing.stderr
+    assert a.config()["base_url"].encode() in headless(["--model", "a/vendor/shared", "doctor"])
 
 
 def legacy_slug(binary, server, root):
@@ -318,11 +312,42 @@ def legacy_slug(binary, server, root):
     assert next(e for e in reversed(server.events) if e[0] == "/responses")[3]["model"] == "openrouter/free"
 
 
+def removed_provider_cold_cache(binary, server, root):
+    """An explicit provider still works when the only remaining gateway is cold."""
+    config = root / "cold-replacement"
+    config.mkdir()
+    replacement = dict(server.config(), id="local")
+    (config / "providers.json").write_text(json.dumps({"providers": [replacement]}))
+    state = config / "state.json"
+    original = json.dumps({"provider": "removed", "model": "old-model", "active": True})
+    state.write_text(original)
+    env = {"PATH": os.defpath, "HOME": str(root), "SAKANA_HOME": str(config),
+           "B_KEY": server.key}
+
+    def run(*args, **overrides):
+        return subprocess.run([binary, *args], cwd=root / "project", env=dict(env, **overrides),
+                              capture_output=True, timeout=60)
+
+    for args in (["doctor"], ["--model", "atlas", "doctor"],
+                 ["--model", "unknown/atlas", "doctor"]):
+        rejected = run(*args)
+        assert rejected.returncode and b"saved provider is no longer configured" in rejected.stderr
+    for accepted in (run("--model", "local/atlas", "doctor"),
+                     run("doctor", SAKANA_MODEL="local/atlas")):
+        assert accepted.returncode == 0, "explicit replacement rejected on a cold cache"
+        assert b"  model      atlas" in accepted.stdout
+    accepted = run("--model", "local/atlas", "-p", "cold-replacement")
+    assert accepted.returncode == 0 and b"answer-from-b" in accepted.stdout
+    assert next(e for e in reversed(server.events) if e[0] == "/responses")[3]["model"] == "atlas"
+    assert state.read_text() == original, "one-shot override rewrote the default"
+
+
 if __name__ == "__main__":
     with Endpoint("a", 16000, "low") as first, Endpoint("b", 64000, "high") as second:
         with tempfile.TemporaryDirectory() as tmp:
             binary = os.path.abspath(sys.argv[1])
             exercise(binary, first, second, pathlib.Path(tmp))
             legacy_slug(binary, second, pathlib.Path(tmp))
+            removed_provider_cold_cache(binary, second, pathlib.Path(tmp))
     print("PASS: same-session provider switch, picker, qualified headless and saved selection, "
           "independent auth, history, effort, quota, and catalog windows")

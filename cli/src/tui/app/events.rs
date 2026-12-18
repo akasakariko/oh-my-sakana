@@ -34,6 +34,9 @@ impl App {
             self.has_turns = row.is_some_and(|row| row.turns > 0);
         }
         let matches_active = self.op.matches(&ev.id);
+        if !self.accept_plan_event(&ev.msg, matches_active) {
+            return;
+        }
         match ev.msg {
             // Only the continuation's own turn closes the gap: a user message
             // queued ahead of it starts first.
@@ -82,11 +85,11 @@ impl App {
                 self.commit_searches(searches);
                 if matches_active && matches!(self.op, Operation::Turn(_)) {
                     if let Some(planning) = self.planning.as_mut() {
-                        planning.capture(&whole);
+                        *planning = super::plan::Planning::capture(&whole);
                     }
                 }
-                if let Some(plan) = self.planning.as_ref().and_then(|p| p.proposal.as_ref()) {
-                    self.last_reply = Some(plan.clone());
+                if let Some(plan) = self.planning.as_ref().and_then(super::plan::Planning::text) {
+                    self.last_reply = Some(plan.to_owned());
                 } else {
                     self.keep_reply(whole);
                 }
@@ -158,9 +161,6 @@ impl App {
                 tool,
                 args,
             } => {
-                if let Some(planning) = self.planning.as_mut() {
-                    planning.proposal = None;
-                }
                 if let Some(t) = self.op.turn_mut() {
                     t.on_tool_begin(LiveTool {
                         preview: super::transcript::activity_preview(&tool, &args, &self.cwd),

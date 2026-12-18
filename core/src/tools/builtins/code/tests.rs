@@ -17,7 +17,7 @@ fn enabled() -> ToolActivation {
     activation
 }
 
-fn agent(cwd: &Path) -> AgentState {
+pub(super) fn agent(cwd: &Path) -> AgentState {
     AgentState::new(LlmClient::new_null(), cwd)
         .with_policy(Policy::full_access())
         .with_middleware_activation_config(MiddlewareActivation {

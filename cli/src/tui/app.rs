@@ -10,12 +10,14 @@ mod chrome;
 mod clipboard;
 mod composer;
 mod events;
+mod history_search;
 mod keys;
 mod modal;
 mod modes;
 mod op;
 mod picker;
 mod plan;
+mod prompt_mouse;
 mod replay;
 mod scrollback;
 mod selection;
@@ -48,8 +50,6 @@ pub use transcript::Block;
 
 pub(super) const LOGIN_HINT: &str =
     "· Use /login or Ctrl+L to sign in with a subscription or API key.";
-pub(super) const LOGIN_NEEDS_FRESH: &str =
-    "· Sign in with ChatGPT in a fresh OMS session, then use /model to explicitly change this session's provider.";
 
 /// An in-flight tool call: recorded on `ToolCallBegin`, committed to a `Tool`
 /// block on the matching `ToolCallEnd`.
@@ -85,7 +85,7 @@ pub enum Request {
     Fork,
     /// Suspend the TUI and open `$VISUAL` / `$EDITOR` on this draft.
     Edit(String),
-    /// Authorize ChatGPT and rebind the current session.
+    /// Choose a subscription or API-key login.
     LoginPicker,
     Login {
         renew: bool,
@@ -170,12 +170,14 @@ pub struct App {
     // ── input ──
     /// The composer buffer and cursor (see [`composer::Composer`]).
     composer: Composer,
+    prompt_mouse: prompt_mouse::PromptMouse,
     /// First composer row on screen, once the text outgrows the visible rows.
     composer_top: usize,
     /// Session-local stashed prompt draft (`Ctrl+S`), kept out of model history.
     draft_stash: Option<composer::Draft>,
     /// This workspace's past prompts and the `Up`/`Down` walk through them.
     history: crate::history::History,
+    history_search: Option<history_search::HistorySearch>,
 
     /// In-memory /learn review; never part of the conversation or its transcript on disk.
     learning: slash::learn::Learning,
@@ -259,6 +261,7 @@ impl App {
             cwd_label: cwd_label(&cwd),
             recent_sessions,
             history: crate::history::History::load(&cwd),
+            history_search: None,
             cwd,
             transcript: transcript::Transcript::new(),
             scrollback: Default::default(),
@@ -268,6 +271,7 @@ impl App {
             swim: fish::Swim::default(),
             last_width: 80,
             composer: Composer::new(),
+            prompt_mouse: prompt_mouse::PromptMouse::default(),
             composer_top: 0,
             draft_stash: None,
             learning: Default::default(),
@@ -293,13 +297,21 @@ impl App {
     }
 
     pub fn catalog_arrived(&mut self, provider_id: &str) {
-        if let Ok((provider, _)) = sakanacode_core::providers::selection(&self.model) {
+        if let Ok((provider, slug)) = sakanacode_core::providers::selection(&self.model) {
             if provider.id == provider_id {
+                let current = self.model.clone();
                 let offered = model_catalog::model_ids_for(provider)
                     .into_iter()
-                    .map(|id| provider.reference(&id))
+                    .map(|id| {
+                        // The registry can grow while discovery is in flight.
+                        // Keep the live reference when this wire ID is still offered.
+                        if id == slug {
+                            current.clone()
+                        } else {
+                            provider.reference(&id)
+                        }
+                    })
                     .collect();
-                let current = self.model.clone();
                 self.set_known_models(offered, Some(&current));
             }
         }
@@ -314,10 +326,6 @@ impl App {
         self.provider_blocked.is_none()
             && sakanacode_core::providers::selection(&self.model)
                 .is_ok_and(|(provider, _)| provider.is_chatgpt())
-    }
-
-    pub(super) fn can_start_login(&self) -> bool {
-        !self.has_turns || self.login_keeps_destination()
     }
 
     pub fn signed_in_settings(
