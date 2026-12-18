@@ -7,6 +7,7 @@
 //!   - `resume [ID] [--last]`        → reopen a past session (picker with no
 //!     id); `--fork` opens a copy of it.
 //!   - `exec [PROMPT]` / `-p`        → one headless turn; stdin when piped.
+//!   - `mcp list`               → inspect server declarations without connecting.
 //!   - `module list|check`           → inspect / validate wasm middlewares.
 //!   - `module new|build`            → scaffold / build wasm plugins.
 //!   - `login chatgpt`               → authorize ChatGPT plan usage.
@@ -35,7 +36,7 @@ use clap::{Parser, Subcommand, ValueEnum};
     version = crate::update::VERSION,
     about = "Oh My Sakana — a coding agent in your terminal.",
     disable_help_subcommand = true,
-    after_help = "EXAMPLES:\n  oms                       launch the terminal UI\n  oms resume                pick a past session to reopen\n  oms resume --last         reopen the most recent session\n  oms resume \"flaky hunt\"    reopen a session by its /rename name\n  oms resume --last --fork  continue in a copy of the last session\n  oms exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | oms -p    pipe a prompt in\n  oms exec … --json          machine-readable event stream\n  oms --engine <manifest>   run on a wasm engine module\n  oms module list            middleware modules + load status\n  oms module check <path>    validate one module (middleware or engine)\n  oms module new @me/guard --kind middleware --language rust --hooks model.before_call\n  oms module build --all     rebuild configured plugin artifacts\n  oms doctor                check provider config and sandbox\n  oms update --check        check for a newer OMS release\n  oms update                install the latest OMS release\n\nPROVIDER:\n  SAKANA_PROVIDER  Provider ID for this run (overrides the saved selection)\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
+    after_help = "EXAMPLES:\n  oms                       launch the terminal UI\n  oms resume                pick a past session to reopen\n  oms resume --last         reopen the most recent session\n  oms resume \"flaky hunt\"    reopen a session by its /rename name\n  oms resume --last --fork  continue in a copy of the last session\n  oms exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | oms -p    pipe a prompt in\n  oms exec … --json          machine-readable event stream\n  oms --engine <manifest>   run on a wasm engine module\n  oms module list            middleware modules + load status\n  oms module check <path>    validate one module (middleware or engine)\n  oms module new @me/guard --kind middleware --language rust --hooks model.before_call\n  oms module build --all     rebuild configured plugin artifacts\n  oms mcp list              inspect declared MCP servers offline\n  oms doctor                check provider config and sandbox\n  oms update --check        check for a newer OMS release\n  oms update                install the latest OMS release\n\nPROVIDER:\n  SAKANA_PROVIDER  Provider ID for this run (overrides the saved selection)\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
 )]
 pub struct Cli {
     /// Override the model for this run: model ID or provider/model (over SAKANA_MODEL).
@@ -99,7 +100,7 @@ pub struct Cli {
     pub prompt: Option<String>,
 
     /// Machine-readable output: the codex-schema event stream for `exec` /
-    /// `-p`, and a JSON array for `module list`.
+    /// `-p`, and JSON for `module list` and `mcp list`.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -158,6 +159,11 @@ pub enum Command {
         #[arg(long, requires = "target")]
         fork: bool,
     },
+    /// Inspect MCP server configuration without connecting or starting processes.
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
     /// Inspect and validate the project's wasm middleware modules.
     Module {
         #[command(subcommand)]
@@ -191,6 +197,13 @@ pub enum Command {
     /// all; `cli/build.rs` decides.
     #[cfg(has_third_party_licenses)]
     ShowThirdPartyLicenses,
+}
+
+/// Offline MCP inspection.
+#[derive(Debug, Subcommand)]
+pub enum McpCmd {
+    /// Validate and list server declarations by scope; never connect or execute.
+    List,
 }
 
 /// `oms module …`: the module inspection commands.
