@@ -17,17 +17,24 @@ pub(super) struct HistorySearch {
     query: String,
     selected: Option<usize>,
     preview: Option<Preview>,
+    displayed_query: Option<DisplayedQuery>,
     #[cfg(test)]
     preview_builds: usize,
+    #[cfg(test)]
+    query_layouts: usize,
 }
 
 struct Preview {
     index: usize,
     entry: String,
-    query: String,
     width: usize,
     height: usize,
     rows: Vec<Line<'static>>,
+}
+
+struct DisplayedQuery {
+    width: usize,
+    tail: String,
 }
 
 pub(super) fn is_search_key(key: KeyEvent) -> bool {
@@ -59,6 +66,29 @@ impl HistorySearch {
         self.selected
             .and_then(|index| history.entries().get(index))
             .map(String::as_str)
+    }
+
+    fn query_changed(&mut self, history: &History) {
+        self.displayed_query = None;
+        self.preview = None;
+        self.find(history, false);
+    }
+
+    fn query_tail(&mut self, width: usize) -> &str {
+        if !self
+            .displayed_query
+            .as_ref()
+            .is_some_and(|row| row.width == width)
+        {
+            let query = ui::printable(&self.query.replace('\n', "↵"));
+            let tail = wrap_plain(&query, width).pop().unwrap_or_default();
+            self.displayed_query = Some(DisplayedQuery { width, tail });
+            #[cfg(test)]
+            {
+                self.query_layouts += 1;
+            }
+        }
+        self.displayed_query.as_ref().map_or("", |row| &row.tail)
     }
 
     fn preview_rows(&self, entry: &str, width: usize, height: usize) -> Vec<Line<'static>> {
@@ -106,14 +136,12 @@ impl HistorySearch {
             preview.index == index
                 && preview.width == width
                 && preview.height == height
-                && preview.query == self.query
                 && preview.entry == entry
         });
         if !cached {
             self.preview = Some(Preview {
                 index,
                 entry: entry.to_owned(),
-                query: self.query.clone(),
                 width,
                 height,
                 rows: self.preview_rows(entry, width, height),
@@ -137,22 +165,27 @@ impl HistorySearch {
         }
         let label = if area.width >= 12 { "History: " } else { "? " };
         let width = usize::from(area.width);
-        let query = ui::printable(&self.query.replace('\n', "↵"));
-        let query_rows = wrap_plain(&query, width.saturating_sub(label.len() + 1));
-        let query = query_rows.last().map_or("", String::as_str);
+        let query = self.query_tail(width.saturating_sub(label.len() + 1).max(1));
         let cursor = (label.len() + ui::cols(query)).min(width - 1) as u16;
-        let mut lines = vec![Line::from(vec![
+        Paragraph::new(Line::from(vec![
             Span::styled(label, Style::default().fg(theme::brand())),
             Span::raw(query),
-        ])];
-        match self.preview(history, width, usize::from(area.height - 1)) {
-            Some(rows) => lines.extend_from_slice(rows),
-            None => lines.push(Line::styled(
+        ]))
+        .render(Rect::new(area.x, area.y, area.width, 1), buf);
+        let preview_area = Rect::new(
+            area.x,
+            area.y.saturating_add(1),
+            area.width,
+            area.height - 1,
+        );
+        let preview = match self.preview(history, width, usize::from(preview_area.height)) {
+            Some(rows) => Paragraph::new(rows.to_vec()),
+            None => Paragraph::new(Line::styled(
                 "No matching prompts",
                 Style::default().fg(theme::dim()),
             )),
-        }
-        Paragraph::new(lines).render(area, buf);
+        };
+        preview.render(preview_area, buf);
         Some(Position::new(area.x + cursor, area.y))
     }
 }
@@ -168,6 +201,9 @@ impl App {
         match key.code {
             _ if is_search_key(key) => search.find(&self.history, true),
             KeyCode::Esc => self.history_search = None,
+            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                self.history_search = None;
+            }
             KeyCode::Enter if key.modifiers.is_empty() => {
                 if let Some(entry) = search.selected(&self.history) {
                     self.composer.set(entry.to_owned());
@@ -179,7 +215,7 @@ impl App {
             KeyCode::Backspace => {
                 if let Some((start, _)) = search.query.grapheme_indices(true).next_back() {
                     search.query.truncate(start);
-                    search.find(&self.history, false);
+                    search.query_changed(&self.history);
                 }
             }
             _ => {
@@ -187,7 +223,7 @@ impl App {
                     .filter(|edit| matches!(edit, Edit::Insert(c) if !c.is_control()))
                 {
                     search.query.push(c);
-                    search.find(&self.history, false);
+                    search.query_changed(&self.history);
                 }
             }
         }
@@ -198,7 +234,7 @@ impl App {
             search
                 .query
                 .push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
-            search.find(&self.history, false);
+            search.query_changed(&self.history);
         }
     }
 }
@@ -207,8 +243,9 @@ impl App {
 mod tests {
     use crossterm::event::Event;
 
-    use super::super::test_support::{ctrl, k, mk_in, turn_id, typ};
+    use super::super::test_support::{ctrl, ev, k, mk_in, turn_id, typ};
     use super::*;
+    use sakanacode_core::protocol::EventMsg;
 
     fn saved_app(entries: &[&str]) -> (App, tempfile::TempDir) {
         let workspace = tempfile::tempdir().unwrap();
@@ -228,11 +265,85 @@ mod tests {
     }
 
     fn footer_text(app: &mut App) -> String {
-        let width = 48;
+        footer_text_at_width(app, 48)
+    }
+
+    fn footer_text_at_width(app: &mut App, width: u16) -> String {
         let height = app.tail_height(width, 24);
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         assert!(app.render_tail_into(&mut buf).is_some());
         buf.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_cancels_search_before_interrupting_a_running_turn() {
+        let (mut app, _workspace) = saved_app(&["saved prompt"]);
+        app.on_core_event(ev("active", EventMsg::TurnStarted));
+        assert!(app.is_busy());
+        typ(&mut app, "préfixe");
+        app.on_term_event(k(KeyCode::Left));
+        let cursor = app.composer.cursor;
+        app.on_term_event(ctrl('r'));
+        typ(&mut app, "saved");
+        assert_eq!(selected(&app), Some("saved prompt"));
+
+        // The test app's conversation is disconnected, but submission IDs
+        // still advance for every operation sent through its submitter.
+        let submitter = app.submitter.clone();
+        let checkpoint = || {
+            submitter
+                .compact()
+                .strip_prefix("sub-")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let before = checkpoint();
+        app.on_term_event(ctrl('c'));
+        assert!(app.history_search.is_none());
+        assert_eq!(app.composer.text, "préfixe");
+        assert_eq!(app.composer.cursor, cursor);
+        let after_cancel = checkpoint();
+        assert_eq!(after_cancel, before + 1);
+
+        app.on_term_event(ctrl('c'));
+        assert_eq!(checkpoint(), after_cancel + 2);
+        assert_eq!(app.composer.text, "préfixe");
+        assert_eq!(app.composer.cursor, cursor);
+    }
+
+    #[tokio::test]
+    async fn redraw_reuses_long_no_match_query_tail_until_query_or_width_changes() {
+        let (mut app, _workspace) = saved_app(&["saved prompt"]);
+        app.on_term_event(ctrl('r'));
+        let query = format!("{}\r\n流量", "x".repeat(100_000));
+        app.on_term_event(Event::Paste(query));
+        assert_eq!(selected(&app), None);
+        let initial = footer_text(&mut app);
+        assert!(initial.contains("No matching prompts"));
+        assert!(initial.contains("↵流 量 "));
+        for _ in 0..5 {
+            assert_eq!(footer_text(&mut app), initial);
+        }
+        assert_eq!(search(&app).query_layouts, 1);
+
+        typ(&mut app, "別");
+        assert!(footer_text(&mut app).contains("量 別 "));
+        assert_eq!(search(&app).query_layouts, 2);
+        app.on_term_event(k(KeyCode::Backspace));
+        assert_eq!(footer_text(&mut app), initial);
+        assert_eq!(search(&app).query_layouts, 3);
+
+        let narrow = footer_text_at_width(&mut app, 4);
+        assert_eq!(search(&app).displayed_query.as_ref().unwrap().tail, "量");
+        assert_eq!(search(&app).query_layouts, 4);
+        assert_eq!(footer_text_at_width(&mut app, 4), narrow);
+        // Both widths leave one query column after the label and cursor.
+        footer_text_at_width(&mut app, 3);
+        assert_eq!(search(&app).query_layouts, 4);
+        assert_eq!(footer_text(&mut app), initial);
+        assert_eq!(search(&app).query_layouts, 5);
+        assert_eq!(search(&app).preview_builds, 0);
     }
 
     #[tokio::test]
