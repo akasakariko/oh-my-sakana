@@ -240,7 +240,7 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> Option<String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let head_end = find_subslice(&buf, b"\r\n\r\n");
+        let head_end = crate::sliceutils::find_subslice(&buf, b"\r\n\r\n");
         if let Some(end) = head_end {
             let head = std::str::from_utf8(&buf[..end]).ok()?;
             let content_length: usize = head
@@ -290,10 +290,6 @@ async fn respond(stream: &mut TcpStream, status: &str, console: &str, body: &str
     // Best-effort: key already accepted/rejected; never abort login over a failed write.
     let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.shutdown().await;
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn random_state() -> String {

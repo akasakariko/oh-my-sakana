@@ -91,34 +91,17 @@ fn read(path: &Path) -> BTreeMap<String, String> {
 /// Atomic replace: a 0600 temp file in the same directory, then rename
 /// over the target, so a crash never leaves a torn vault on disk.
 fn write(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
-    use std::io::Write;
-    let dir = path
-        .parent()
-        .context("credentials file has no parent dir")?;
-    std::fs::create_dir_all(dir).context("create sakanacode home dir")?;
     let body = serde_json::json!({ "version": FILE_VERSION, "credentials": map }).to_string();
     let tmp = path.with_extension("pending");
-    // A previous process may have died before rename. Under the vault lock
+    // This specific sibling is on the sandbox secret floor. Under the vault lock
     // unlink its staging entry, never reopen it with its old mode.
     if let Err(err) = std::fs::remove_file(&tmp) {
         if err.kind() != std::io::ErrorKind::NotFound {
             return Err(err).context("remove stale credentials staging file");
         }
     }
-    let mut opts = std::fs::OpenOptions::new();
-    // Never follow or reuse a pre-existing temp file with wider permissions.
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp).context("open credentials temp file")?;
-    file.write_all(body.as_bytes())
-        .context("write credentials file")?;
-    drop(file);
-    std::fs::rename(&tmp, path).context("replace credentials file")?;
-    Ok(())
+    crate::ioutils::write_atomic_private(path, &tmp, body.as_bytes())
+        .context("replace credentials file")
 }
 
 #[cfg(test)]
