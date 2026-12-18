@@ -621,6 +621,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn long_ascii_token_wraps_without_losing_text_or_adding_copy_separators() {
+        let word = "Ab3+9/cD".repeat(4_096);
+        let rows = render_rows(&word, 8);
+        assert_eq!(rows.len(), 4_096);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(plain(row), "Ab3+9/cD");
+            assert_eq!(line_width(row), 8);
+            assert_eq!(row.prefix, 0);
+            assert_eq!(row.before.separator(), if i == 0 { "\n" } else { "" });
+        }
+    }
+
+    #[test]
+    fn hard_wrapped_list_link_keeps_styles_targets_and_graphemes() {
+        let href = "https://example.org/docs";
+        let source = format!("- **[é界👩‍💻abcd]({href})** next");
+        let rows = render_rows(&source, 6);
+        let text: Vec<_> = rows.iter().map(|r| plain(r)).collect();
+        assert_eq!(text, ["• é界", "  👩‍💻ab", "  cd", "  next"]);
+        for (i, row) in rows.iter().enumerate() {
+            assert!(line_width(row) <= 6);
+            assert_eq!(row.prefix, if i == 0 { 0 } else { 2 });
+            assert_eq!(row.before.separator(), ["\n", "", "", " "][i]);
+            let span = &row.spans[1];
+            if i < 3 {
+                assert_eq!(split_link(span).1, Some(href));
+                assert!(span
+                    .style
+                    .add_modifier
+                    .contains(Modifier::BOLD | Modifier::UNDERLINED));
+            } else {
+                assert_eq!(split_link(span).1, None);
+            }
+        }
+        // An overwide first cluster must still be emitted intact.
+        assert_eq!(lines_plain(&render_markdown("👩‍💻é", 1)), ["👩‍💻", "é"]);
+    }
+
     // ── coverage extras ─────────────────────────────────────────────────────
     #[test]
     fn task_list_checkboxes() {
