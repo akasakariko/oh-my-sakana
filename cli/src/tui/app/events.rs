@@ -208,6 +208,11 @@ impl App {
                     .iter()
                     .position(|pending| pending.id == client_message_id)
                 {
+                    // A pending revision only supersedes the candidate once
+                    // the core actually consumes it, not if the user recalls it.
+                    if let Some(planning) = self.planning.as_mut() {
+                        *planning = Default::default();
+                    }
                     let pending = self.steering.remove(i);
                     self.commit(Block::User(pending.text));
                     // Its turn is accepted: busy from here, not from its

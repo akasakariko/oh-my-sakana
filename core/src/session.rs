@@ -731,7 +731,6 @@ impl Session {
         if is_input {
             self.persist_queue(&queue);
         }
-        drop(queue);
 
         if let Some(client_message_id) = queue_state_event {
             self.emit(
@@ -742,6 +741,7 @@ impl Session {
                 },
             );
         }
+        drop(queue);
     }
 
     /// Claim an acknowledged follow-up before dispatch. The queue lock also
@@ -767,7 +767,10 @@ impl Session {
             self.persist_queue(&queue),
             "could not save the updated queue"
         );
-        Ok(self.agent_state.take_steering(id).is_some())
+        // Keep queue → mailbox atomic with end-of-turn requeue.
+        let withdrawn = self.agent_state.take_steering(id).is_some();
+        drop(queue);
+        Ok(withdrawn)
     }
 
     /// Pop the next queued submission.
@@ -800,31 +803,13 @@ impl Session {
         let Op::UserInput(input) = &queue[index].op else {
             unreachable!("only user-input submissions can be promoted to steering");
         };
-        if self
-            .agent_state
-            .try_push_mail(
-                MailType::Steering {
-                    submission_id: queue[index].id.clone(),
-                    input: input.clone(),
-                },
-                Message::user_from_input(input),
-            )
-            .is_err()
-        {
+        if !self.accept_steering(event_id, &queue[index].id, input) {
             log::warn!("Instructed to use a queued message as a steering message. However, the turn is now going to finish, and no longer accept the new steering message. This message will be treated as a normal queued message.");
             return;
         }
         queue.remove(index);
         self.persist_queue(&queue);
         drop(queue);
-
-        self.emit(
-            event_id,
-            EventMsg::QueueMessageState {
-                client_message_id: client_message_id.to_owned(),
-                state: QueueMessageState::Steering,
-            },
-        );
     }
 
     /// Requeue one steering message unless the active turn has already read it.
@@ -836,7 +821,6 @@ impl Session {
         };
         queue.push(Submission::new(submission_id, input));
         self.persist_queue(&queue);
-        drop(queue);
         self.emit(
             event_id,
             EventMsg::QueueMessageState {
@@ -844,6 +828,7 @@ impl Session {
                 state: QueueMessageState::Queued,
             },
         );
+        drop(queue);
     }
 
     /// Drain all agent mail into the conversation history.
@@ -889,7 +874,6 @@ impl Session {
         if changed {
             self.persist_queue(&queue);
         }
-        drop(queue);
         for (event_id, client_message_id) in queued_ids {
             self.emit(
                 &event_id,
@@ -899,6 +883,7 @@ impl Session {
                 },
             );
         }
+        drop(queue);
     }
 
     /// Close an empty mailbox, or leave a non-empty mailbox open.
@@ -1444,26 +1429,38 @@ impl Session {
 
     /// Steer a user message into the running turn's mailbox.
     pub(crate) fn steer_user_input(&self, event_id: &str, input: &UserInputPayload) -> bool {
-        let pushed = self
-            .agent_state
-            .try_push_mail(
-                crate::agent::MailType::Steering {
-                    submission_id: event_id.to_owned(),
+        self.accept_steering(event_id, event_id, input)
+    }
+
+    /// Initial steering and later promotion publish under the mailbox lock.
+    /// A `QueueMessageState` send is nonblocking and never routes back into
+    /// an agent mailbox. No callback acquires the queue (queue → mailbox).
+    fn accept_steering(
+        &self,
+        event_id: &str,
+        submission_id: &str,
+        input: &UserInputPayload,
+    ) -> bool {
+        self.agent_state
+            .try_push_mail_then(
+                MailType::Steering {
+                    submission_id: submission_id.to_owned(),
                     input: input.clone(),
                 },
                 Message::user_from_input(input),
-            )
-            .is_ok();
-        if pushed && !input.client_message_id().is_empty() {
-            self.emit(
-                event_id,
-                EventMsg::QueueMessageState {
-                    client_message_id: input.client_message_id().to_owned(),
-                    state: QueueMessageState::Steering,
+                || {
+                    if !input.client_message_id().is_empty() {
+                        self.emit(
+                            event_id,
+                            EventMsg::QueueMessageState {
+                                client_message_id: input.client_message_id().to_owned(),
+                                state: QueueMessageState::Steering,
+                            },
+                        );
+                    }
                 },
-            );
-        }
-        pushed
+            )
+            .is_ok()
     }
 
     /// Send the current history to the model and return its reply.

@@ -522,9 +522,6 @@ impl App {
         draft: Option<super::composer::Draft>,
     ) {
         self.learning = Default::default();
-        if let Some(planning) = self.planning.as_mut() {
-            *planning = Default::default();
-        }
         if self.is_busy() {
             // A running turn reads it before its next model call; otherwise
             // the core queues it behind the work already in line. Held until
@@ -543,6 +540,9 @@ impl App {
             self.steering
                 .push(super::pending::Pending::new(client_message_id, text, draft));
             return;
+        }
+        if let Some(planning) = self.planning.as_mut() {
+            *planning = Default::default();
         }
         // The core does not echo user input back, so commit it immediately,
         // then submit and remember the id its events will carry.
