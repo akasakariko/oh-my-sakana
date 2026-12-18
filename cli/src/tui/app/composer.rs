@@ -31,6 +31,15 @@ enum Paste {
     Image(Vec<u8>),
 }
 
+/// Lossless snapshot of a composer buffer (text, cursor, collapsed pastes,
+/// and image attachments) for temporary modes like history search.
+pub(super) struct Snapshot {
+    text: String,
+    cursor: usize,
+    pastes: Vec<(String, Paste)>,
+    labels: Labels,
+}
+
 /// One editing operation on the composer. The keys that produce each one are
 /// listed in `Edit::from_key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +185,33 @@ impl Composer {
         self.undo.clear();
         self.pastes.clear();
         self.labels.clear();
+        self.away = None;
+        self.moved();
+    }
+
+    /// Take the current buffer state (text, cursor, and paste/image
+    /// attachments) and clear the composer.
+    pub(super) fn take_snapshot(&mut self) -> Snapshot {
+        let snapshot = Snapshot {
+            text: std::mem::take(&mut self.text),
+            cursor: std::mem::take(&mut self.cursor),
+            pastes: std::mem::take(&mut self.pastes),
+            labels: std::mem::take(&mut self.labels),
+        };
+        self.undo.clear();
+        self.away = None;
+        self.moved();
+        snapshot
+    }
+
+    /// Restore a previously taken snapshot verbatim (text, cursor, and
+    /// attachments).
+    pub(super) fn restore_snapshot(&mut self, snapshot: Snapshot) {
+        self.text = snapshot.text;
+        self.cursor = snapshot.cursor.min(self.text.len());
+        self.pastes = snapshot.pastes;
+        self.labels = snapshot.labels;
+        self.undo.clear();
         self.away = None;
         self.moved();
     }

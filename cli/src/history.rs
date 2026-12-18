@@ -68,6 +68,23 @@ impl History {
         &self.entries
     }
 
+    /// Matching prompts from newest to oldest, deduplicated so repeated
+    /// entries are only visited once (at their newest occurrence).
+    pub fn search_reverse(&self, query: &str) -> Vec<&str> {
+        let needle = query.to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        let mut matches = Vec::new();
+        for entry in self.entries.iter().rev() {
+            if !seen.insert(entry.as_str()) {
+                continue;
+            }
+            if needle.is_empty() || entry.to_lowercase().contains(&needle) {
+                matches.push(entry.as_str());
+            }
+        }
+        matches
+    }
+
     /// Record a submitted prompt, in memory and on disk. An immediate repeat
     /// is not recorded, as in any shell. Returns the first write failure
     /// only: a read-only workspace gets one notice, not one per prompt.
@@ -267,5 +284,42 @@ mod tests {
         h.end_walk();
         assert_eq!(h.prev("beta!"), None);
         assert_eq!(h.prev(""), Some("beta"));
+    }
+
+    #[test]
+    fn reverse_search_matches_newest_first_case_insensitively_and_dedups() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut h = History::load(ws.path());
+        h.remember("cargo test");
+        h.remember("fix the bug\nin parser.rs");
+        h.remember("cargo clippy");
+        h.remember("fix the bug\nin lexer.rs");
+        h.remember("cargo test");
+
+        // Empty query returns all distinct prompts newest-first.
+        assert_eq!(
+            h.search_reverse(""),
+            vec![
+                "cargo test",
+                "fix the bug\nin lexer.rs",
+                "cargo clippy",
+                "fix the bug\nin parser.rs",
+            ]
+        );
+
+        // Case-insensitive substring match hits multiline bodies too.
+        assert_eq!(
+            h.search_reverse("CARGO"),
+            vec!["cargo test", "cargo clippy"]
+        );
+        assert_eq!(
+            h.search_reverse("PARSER.RS"),
+            vec!["fix the bug\nin parser.rs"]
+        );
+        assert_eq!(
+            h.search_reverse("fix the bug"),
+            vec!["fix the bug\nin lexer.rs", "fix the bug\nin parser.rs"]
+        );
+        assert!(h.search_reverse("nonexistent").is_empty());
     }
 }

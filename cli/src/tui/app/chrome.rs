@@ -56,6 +56,13 @@ impl App {
         if let Some(modal) = &self.modal {
             return live + modal.lines(width, height.saturating_sub(live)).len() as u16;
         }
+        if let Some(search) = &self.history_search {
+            let base = (live + 4).min(height).max(live + 4);
+            let room = height.saturating_sub(base + 1) as usize;
+            let matches = self.history.search_reverse(&search.query);
+            let preview = search.preview_lines(&matches, width, room);
+            return base + preview.len() as u16;
+        }
         let base = (live + self.composer_height(width))
             .min(height)
             .max(live + 4);
@@ -83,6 +90,23 @@ impl App {
             Paragraph::new(live).render(chunks[0], buf);
             Paragraph::new(lines).render(chunks[1], buf);
             return None;
+        }
+        if let Some(search) = &self.history_search {
+            let available = area.height.saturating_sub(live.len() as u16 + 4) as usize;
+            let matches = self.history.search_reverse(&search.query);
+            let preview = search.preview_lines(&matches, area.width, available);
+            let chunks = Layout::vertical([
+                Constraint::Length(live.len() as u16),
+                Constraint::Length(preview.len() as u16),
+                Constraint::Min(0),    // search input box
+                Constraint::Length(1), // status line
+            ])
+            .split(area);
+            Paragraph::new(live).render(chunks[0], buf);
+            Paragraph::new(preview).render(chunks[1], buf);
+            let cursor = render_history_search_input_into(search, buf, chunks[2]);
+            self.render_status_into(buf, chunks[3]);
+            return cursor;
         }
         let palette = self.palette_lines(area.width, area.height.saturating_sub(live.len() as u16));
 
@@ -258,6 +282,73 @@ impl App {
         let (x, y) = (area.x + col, area.y + (cursor_row - top) as u16);
         (x < area.x + area.width && y < area.y + area.height).then_some(Position::new(x, y))
     }
+}
+
+/// Paint the single-line `Ctrl+R` reverse search input between top and bottom
+/// rules and return the hardware cursor position inside it.
+fn render_history_search_input_into(
+    search: &super::history_search::HistorySearch,
+    buf: &mut Buffer,
+    outer: Rect,
+) -> Option<Position> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let boxed = WidgetBlock::default()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(Style::default().fg(theme::dim()));
+    let area = boxed.inner(outer);
+    boxed.render(outer, buf);
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+
+    let prefix = "r› ";
+    let prefix_cols = ui::cols(prefix);
+    let caret = Span::styled(prefix, Style::default().fg(theme::brand()));
+    if search.query.is_empty() {
+        let hint = super::history_search::clip_to_cols(
+            "Type to filter prompt history…",
+            usize::from(area.width).saturating_sub(prefix_cols),
+        );
+        Paragraph::new(Line::from(vec![
+            caret,
+            Span::styled(hint, Style::default().fg(theme::dim())),
+        ]))
+        .render(area, buf);
+        let x = area.x + prefix_cols as u16;
+        return (x < area.x + area.width).then_some(Position::new(x, area.y));
+    }
+
+    let max_cols = usize::from(area.width)
+        .saturating_sub(prefix_cols + 1)
+        .max(1);
+    let mut start = 0usize;
+    let before = &search.query[..search.cursor];
+    if ui::cols(before) > max_cols {
+        let mut kept = 0usize;
+        start = search.cursor;
+        for g in before.graphemes(true).rev() {
+            let w = g.width();
+            if kept + w > max_cols {
+                break;
+            }
+            kept += w;
+            start -= g.len();
+        }
+    }
+    let visible = super::history_search::clip_to_cols(
+        &search.query[start..],
+        usize::from(area.width).saturating_sub(prefix_cols),
+    );
+    let cursor_cols = ui::cols(&search.query[start..search.cursor]);
+    Paragraph::new(Line::from(vec![
+        caret,
+        Span::styled(visible, Style::default().fg(theme::ink())),
+    ]))
+    .render(area, buf);
+    let x = area.x + (prefix_cols + cursor_cols) as u16;
+    (x < area.x + area.width).then_some(Position::new(x, area.y))
 }
 
 /// `dir (branch)` — the workspace name plus the git branch when there is one.

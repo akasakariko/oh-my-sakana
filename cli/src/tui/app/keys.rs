@@ -89,6 +89,7 @@ impl App {
             CtEvent::Key(_) => {}
             // The modal and the tool view own the input while open.
             CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
+            CtEvent::Paste(s) if self.history_search.is_some() => self.paste_history_search(&s),
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
             CtEvent::Mouse(mouse) => {
                 let up = match mouse.kind {
@@ -180,6 +181,14 @@ impl App {
             return;
         }
 
+        // Incremental reverse history search (`Ctrl+R`) owns input until
+        // accepted (`Enter`) or cancelled (`Esc`).
+        if self.history_search.is_some() {
+            self.on_history_search_key(key);
+            self.exit_armed = false;
+            return;
+        }
+
         // Keep plain Home/End available for editing a draft.
         match key.code {
             KeyCode::PageUp => self.scrollback.page(true),
@@ -224,6 +233,9 @@ impl App {
             // Not Ctrl+Alt: Windows reports AltGr, which types text, that way.
             KeyCode::Char('o') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_tool_view()
+            }
+            KeyCode::Char('r') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.open_history_search()
             }
             // While the slash palette is open, the arrow keys and Tab/Enter drive
             // the selection instead of the composer or a turn — unless a
@@ -545,6 +557,105 @@ impl App {
         if let Some(entry) = self.history.next() {
             self.composer.set(entry);
             self.palette_selected = 0;
+        }
+    }
+
+    /// Open `Ctrl+R` reverse history search, saving the composer draft and
+    /// cursor so `Esc` can restore them intact.
+    fn open_history_search(&mut self) {
+        self.history.end_walk();
+        let saved = self.composer.take_snapshot();
+        self.composer_top = 0;
+        self.palette_selected = 0;
+        self.history_search = Some(super::history_search::HistorySearch::new(saved));
+    }
+
+    fn paste_history_search(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let single_line = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        if let Some(search) = self.history_search.as_mut() {
+            search.insert_str(&single_line);
+        }
+    }
+
+    fn cancel_history_search(&mut self) {
+        if let Some(search) = self.history_search.take() {
+            self.composer.restore_snapshot(search.into_saved());
+            self.composer_top = 0;
+            self.palette_selected = 0;
+        }
+    }
+
+    fn step_history_search_older(&mut self) {
+        let count = self
+            .history_search
+            .as_ref()
+            .map_or(0, |s| self.history.search_reverse(&s.query).len());
+        if let Some(search) = self.history_search.as_mut() {
+            search.step_older(count);
+        }
+    }
+
+    fn on_history_search_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let altgr = cfg!(windows) && ctrl && alt;
+
+        match key.code {
+            KeyCode::Esc => self.cancel_history_search(),
+            KeyCode::Char('c' | 'g') if ctrl && !alt => self.cancel_history_search(),
+            KeyCode::Enter if !ctrl && !alt => {
+                let selected = self.history_search.as_ref().and_then(|search| {
+                    let matches = self.history.search_reverse(&search.query);
+                    search.current(&matches).map(str::to_string)
+                });
+                let Some(entry) = selected else {
+                    return;
+                };
+                self.history_search = None;
+                self.composer.clear_submitted();
+                self.composer.set(entry);
+                self.composer_top = 0;
+                self.palette_selected = 0;
+            }
+            KeyCode::Char('r') if ctrl && !alt => self.step_history_search_older(),
+            KeyCode::Up => self.step_history_search_older(),
+            KeyCode::Down => {
+                if let Some(search) = self.history_search.as_mut() {
+                    search.step_newer();
+                }
+            }
+            _ => {
+                let Some(search) = self.history_search.as_mut() else {
+                    return;
+                };
+                match key.code {
+                    KeyCode::Backspace if alt || ctrl => search.delete_word_back(),
+                    KeyCode::Char('w') if ctrl && !alt => search.delete_word_back(),
+                    KeyCode::Char('h') if ctrl && alt && !altgr => search.delete_word_back(),
+                    KeyCode::Backspace => search.backspace(),
+                    KeyCode::Delete => search.delete_forward(),
+                    KeyCode::Char('u') if ctrl && !alt => search.kill_to_start(),
+                    KeyCode::Char('k') if ctrl && !alt => search.kill_to_end(),
+                    KeyCode::Left if alt || ctrl => search.move_word_left(),
+                    KeyCode::Right if alt || ctrl => search.move_word_right(),
+                    KeyCode::Char('b') if alt && !ctrl => search.move_word_left(),
+                    KeyCode::Char('f') if alt && !ctrl => search.move_word_right(),
+                    KeyCode::Left => search.move_left(),
+                    KeyCode::Right => search.move_right(),
+                    KeyCode::Home => search.home(),
+                    KeyCode::End => search.end(),
+                    KeyCode::Char('a') if ctrl && !alt => search.home(),
+                    KeyCode::Char('e') if ctrl && !alt => search.end(),
+                    KeyCode::Char(c) if altgr || !(ctrl || alt) => {
+                        let mut buf = [0u8; 4];
+                        search.insert_str(c.encode_utf8(&mut buf));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }
@@ -1901,5 +2012,121 @@ mod tests {
             .blocks()
             .iter()
             .any(|b| matches!(b, Block::User(t) if t == "hello there")));
+    }
+
+    // ── Ctrl+R reverse prompt history search ──
+
+    #[tokio::test]
+    async fn ctrl_r_incremental_search_steps_backward_and_enter_loads_without_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = mk_in(dir.path().to_path_buf());
+        app.history.remember("cargo test --lib");
+        app.history.remember("explain auth\ncheck token refresh");
+        app.history.remember("cargo clippy --tests");
+        app.history.remember("explain auth\ncheck session store");
+
+        app.on_term_event(ctrl('r'));
+        assert!(app.history_search.is_some());
+
+        // Incremental filter hits the newest match first.
+        typ(&mut app, "auth");
+        let render_tail = |app: &mut App| -> (Vec<String>, Option<ratatui::layout::Position>) {
+            let h = app.tail_height(80, 24);
+            let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, h));
+            let cursor = app.render_tail_into(&mut buf);
+            let rows = (0..h)
+                .map(|y| {
+                    (0..80)
+                        .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
+                        .collect()
+                })
+                .collect();
+            (rows, cursor)
+        };
+
+        let (rows, cursor) = render_tail(&mut app);
+        assert!(cursor.is_some());
+        let joined = rows.join("\n");
+        assert!(joined.contains("History search (1/2)"));
+        assert!(joined.contains("check session store"));
+        assert!(joined.contains("r› auth"));
+
+        // Repeated Ctrl+R walks backward to older matches; Down steps forward.
+        app.on_term_event(ctrl('r'));
+        let (rows, _) = render_tail(&mut app);
+        let joined = rows.join("\n");
+        assert!(joined.contains("History search (2/2)"));
+        assert!(joined.contains("check token refresh"));
+
+        app.on_term_event(k(KeyCode::Down));
+        let (rows, _) = render_tail(&mut app);
+        assert!(rows.join("\n").contains("History search (1/2)"));
+
+        app.on_term_event(ctrl('r'));
+        // Enter puts the selected prompt into the composer for editing, without sending.
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(app.history_search.is_none());
+        assert!(!app.op.is_active());
+        assert_eq!(app.composer.text, "explain auth\ncheck token refresh");
+
+        // Normal Up/Down history navigation stays usable outside search.
+        app.composer.clear_submitted();
+        app.on_term_event(k(KeyCode::Up));
+        assert_eq!(app.composer.text, "explain auth\ncheck session store");
+    }
+
+    #[tokio::test]
+    async fn ctrl_r_esc_restores_draft_cursor_pastes_and_does_not_interrupt_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = mk_in(dir.path().to_path_buf());
+        app.history.remember("older command");
+
+        typ(&mut app, "my ");
+        let long = format!("{}\n", ["line"; 12].join("\n"));
+        app.on_term_event(CtEvent::Paste(long));
+        app.paste("", || Some(vec![4, 5, 6]));
+        typ(&mut app, " draft");
+        app.on_term_event(k(KeyCode::Left));
+        app.on_term_event(k(KeyCode::Left));
+        let expected_cursor = app.composer.cursor;
+        let expected_expanded = app.composer.expanded();
+
+        // Even while a turn is busy, Esc inside Ctrl+R only cancels search.
+        app.op = Operation::Turn(TurnState::new("t".into()));
+        app.on_term_event(ctrl('r'));
+        typ(&mut app, "older");
+        app.on_term_event(k(KeyCode::Esc));
+
+        assert!(app.history_search.is_none());
+        assert!(app.op.is_active());
+        assert_eq!(app.composer.cursor, expected_cursor);
+        assert_eq!(app.composer.expanded(), expected_expanded);
+        assert_eq!(app.composer.images().collect::<Vec<_>>(), vec![&[4, 5, 6]]);
+    }
+
+    #[tokio::test]
+    async fn ctrl_r_no_match_enter_is_safe_and_altgr_does_not_open_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = mk_in(dir.path().to_path_buf());
+        app.history.remember("cargo test");
+
+        // Ctrl+Alt+R (AltGr on Windows) does not open reverse search.
+        typ(&mut app, "x");
+        app.on_term_event(kmod(
+            KeyCode::Char('r'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert!(app.history_search.is_none());
+
+        // Enter with zero matches keeps search open safely without sending or clearing.
+        app.on_term_event(ctrl('r'));
+        typ(&mut app, "zzz_no_such_prompt");
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(app.history_search.is_some());
+        assert!(!app.op.is_active());
+
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(app.history_search.is_none());
+        assert_eq!(app.composer.text, if cfg!(windows) { "xr" } else { "x" });
     }
 }
