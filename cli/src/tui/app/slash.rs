@@ -276,8 +276,6 @@ fn login(app: &mut App, args: &str) {
         app.note("Usage: /login [chatgpt|renew]".into());
     } else if args.is_empty() {
         app.request = Some(Request::LoginPicker);
-    } else if !app.can_start_login() {
-        app.note(super::LOGIN_NEEDS_FRESH.into());
     } else {
         app.request = Some(Request::Login {
             renew: args == "renew",

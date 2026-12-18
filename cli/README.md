@@ -159,13 +159,14 @@ directly. OMS uses a saved ChatGPT login if available or opens your browser
 for approval. If you already have a draft, press Ctrl+L to sign in
 without clearing or submitting it. Press Esc to cancel. Use `/login renew`
 to request browser approval again instead of reusing a saved sign-in.
-A fresh session on an API endpoint can also sign in with `/login` or Ctrl+L.
-If an API conversation already has messages, use a fresh session to sign in,
-then explicitly select ChatGPT with `/model` in the original conversation.
+If you sign in from an API conversation that already has messages, ChatGPT
+appears in `/model` alongside your API provider. Sign-in sends no conversation
+history and changes neither the current model nor your default for new sessions.
+Choose a ChatGPT model explicitly when you want to switch.
 After sign-in, `/effort` lists the levels offered by the selected model.
 
 To sign in from the shell, run `oms login chatgpt` and approve plan usage.
-Successful ChatGPT sign-in selects it for new sessions. Registering an API key
+Signing in from the shell or an empty conversation selects ChatGPT for new sessions. Registering an API key
 only makes that provider available: choose `/model provider/model` to switch
 and save the default. Resuming a conversation keeps its original destination.
 ChatGPT mode ignores gateway settings and uses OpenAI's public
