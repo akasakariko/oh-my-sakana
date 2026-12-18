@@ -62,10 +62,10 @@ class OpenAI(QuietHandler):
             return self.reply({"keys": [self.server.jwk]})
         if (host, self.path) == (API, "/v1/models") and self.authorized():
             return self.reply({"models": [{
-                "slug": "fixture-model", "visibility": "list",
+                "slug": slug, "visibility": "list",
                 "default_reasoning_level": "medium",
                 "supported_reasoning_levels": self.server.efforts,
-            }]})
+            } for slug in self.server.slugs]})
         self.send_error(404)
 
     def authorized(self):
@@ -118,6 +118,13 @@ def setup(root, fixture):
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
         env["XDG_CACHE_HOME"] = cache
     return work, capture, env
+
+
+def browser_opened(capture):
+    deadline = time.monotonic() + 15
+    while not capture.exists() or not capture.read_text().endswith("\n"):
+        assert time.monotonic() < deadline, "browser did not launch"
+        time.sleep(.05)
 
 
 def callback(capture, fixture, denied=False):
@@ -312,12 +319,6 @@ def active_registration(binary, root, fixture):
     state = cfg / "state.json"
     go = fixture.go
 
-    def browser_opened():
-        deadline = time.monotonic() + 15
-        while not capture.exists() or not capture.read_text().endswith("\n"):
-            assert time.monotonic() < deadline, "browser did not launch"
-            time.sleep(.05)
-
     with terminal(binary, env, work) as (send, see, paste, submit, _):
         see("Use /login")
         submit("/login")
@@ -348,14 +349,14 @@ def active_registration(binary, root, fixture):
         send(b"\r")
         see("Subscription provider")
         send(b"\r")
-        browser_opened()
+        browser_opened(capture)
         send(b"\x1b")
         see("Sign-in cancelled")
         for denied in (True, False):
             count = len(go.posts)
             capture.unlink(missing_ok=True)
             submit("/login chatgpt")
-            browser_opened()
+            browser_opened(capture)
             callback(capture, fixture, denied)
             see("authorization denied or cancelled" if denied else "Current model unchanged")
             assert state.read_bytes() == before and not fixture.posts and len(go.posts) == count
@@ -410,6 +411,44 @@ def active_registration(binary, root, fixture):
         assert "explicitly switched" in json.dumps(fixture.posts[-1]["input"])
 
 
+def sole_provider_registration(binary, root, fixture):
+    work, capture, env = setup(root, fixture)
+    cfg = root / "cfg"
+    cfg.mkdir()
+    # With one provider at launch, the live model reference is unqualified.
+    (cfg / "providers.json").write_text(json.dumps({"providers": [{"builtin": "opencode-go"}]}))
+    go = fixture.go
+    env["OPENCODE_API_KEY"] = go.keys["opencode.ai"]
+    fixture.slugs = ["kimi-k3"]  # The other provider offers the same wire slug.
+    with terminal(binary, env, work, "--model", "kimi-k3") as (send, see, _, submit, _):
+        see("Ask OMS")
+        before = len(go.posts)
+        submit("before registering another provider")
+        see("state=done:app=")
+        assert len(go.posts) == before + 1
+        sid = go.posts[-1][3]
+        assert sid
+        submit("/login chatgpt")
+        browser_opened(capture)
+        callback(capture, fixture)
+        see("Current model unchanged")
+        assert not fixture.posts and not (cfg / "state.json").exists()
+
+        submit("/model")
+        see("chatgpt/kimi-k3")
+        see("opencode-go/kimi-k3")
+        send(b"\r")
+        see("Reasoning effort for opencode-go/kimi-k3")
+        send(b"\r")
+        see("Model")
+        assert json.loads((cfg / "state.json").read_text())["provider"] == "builtin/opencode-go"
+        submit("after confirming current model")
+        see("state=done:app=")
+        assert not fixture.posts and len(go.posts) == before + 2
+        assert go.posts[-1][3] == sid and go.posts[-1][1]["model"] == "kimi-k3"
+        assert "only-for-go" in json.dumps(go.posts[-1][1]["input"])
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -425,6 +464,7 @@ if __name__ == "__main__":
             fixture.posts = []
             fixture.session_ids = []
             fixture.efforts = ["low", "medium", "high"]
+            fixture.slugs = ["fixture-model"]
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             try:
                 binary = os.path.abspath(sys.argv[1])
@@ -436,6 +476,9 @@ if __name__ == "__main__":
                 fixture.posts.clear()
                 fixture.session_ids.clear()
                 active_registration(binary, root / "active-go", fixture)
+                fixture.posts.clear()
+                fixture.session_ids.clear()
+                sole_provider_registration(binary, root / "sole-provider", fixture)
             finally:
                 fixture.shutdown()
-    print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume and active Go registration")
+    print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume, active Go registration, and sole-provider model preselection")
