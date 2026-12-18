@@ -1,6 +1,7 @@
 //! Rewind points are log positions, not timestamps or display labels. The log
 //! retains the pre-compaction messages as well as the replacement; never offer
-//! a synthetic summary, a subagent report, or a point inside an open tool call.
+//! a synthetic summary, a middleware continuation, a subagent report, or a
+//! point inside an open tool call.
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -52,7 +53,7 @@ fn points(history: &[Record]) -> Vec<Point> {
                 }
             }
             Record::Message { ts, message } => {
-                if message.is_user_input() {
+                if message.is_human_input() {
                     number += 1;
                     let text = message.content.as_deref().unwrap_or("");
                     if pending.is_empty()
@@ -126,6 +127,27 @@ mod tests {
             [(1, "same"), (3, "same")]
         );
         assert_ne!(choices[0], choices[1]);
+        let _ = std::fs::remove_dir_all(cwd);
+    }
+
+    #[test]
+    fn rewind_skips_marked_continuations_but_keeps_unmarked_prompts() {
+        let (cwd, id) = seed(
+            "rewind_origin",
+            &[
+                message("user", "keep going"),
+                r#"{"type":"message","ts":1,"role":"user","content":"keep going","input_origin":{"by":"middleware","module_id":"@test/auto"}}"#.into(),
+                message("user", "keep going"),
+            ],
+        );
+        let choices = list(&cwd, &id).unwrap();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|p| (p.record, p.number, p.label.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, 1, "keep going"), (2, 2, "keep going")]
+        );
         let _ = std::fs::remove_dir_all(cwd);
     }
 

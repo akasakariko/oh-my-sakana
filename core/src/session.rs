@@ -2697,16 +2697,7 @@ mod tests {
             _ => Message {
                 role: role.to_owned(),
                 content: Some(content.to_owned()),
-                tool_output_attachments: Vec::new(),
-                attachments: Vec::new(),
-                tool_calls: None,
-                tool_call_id: None,
-                exit_code: None,
-                response_items: Vec::new(),
-                response_origin: None,
-                response_id: None,
-                author: None,
-                is_cmd: false,
+                ..Message::default()
             },
         }
     }
@@ -3485,10 +3476,6 @@ mod tests {
         // must still count, or a tool-heavy resume under-seeds the trigger.
         let m = Message {
             role: "assistant".to_owned(),
-            content: None,
-            tool_output_attachments: Vec::new(),
-            attachments: Vec::new(),
-            exit_code: None,
             tool_calls: Some(vec![crate::client::protocol::ToolCall {
                 id: "c1".to_owned(),
                 kind: "function".to_owned(),
@@ -3497,12 +3484,7 @@ mod tests {
                     arguments: "{\"command\":\"ls\"}".to_owned(),
                 },
             }]),
-            tool_call_id: None,
-            response_items: Vec::new(),
-            response_origin: None,
-            response_id: None,
-            author: None,
-            is_cmd: false,
+            ..Message::default()
         };
         assert!(approx_history_tokens(std::slice::from_ref(&m)) > 0);
     }

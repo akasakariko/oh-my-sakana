@@ -17,11 +17,14 @@ def exercise(binary, root, baseline):
     session = "1777777777777-abcde012"
     source = logdir / (session + ".jsonl")
     turns = [("system", "Test system prompt."), ("user", "first-turn"),
-             ("assistant", "first-answer"), ("user", "second-turn"),
+             ("assistant", "first-answer"), ("user", "continuation-fixture"),
+             ("assistant", "continued-answer"), ("user", "second-turn"),
              ("assistant", "second-answer")]
-    source.write_text("".join(json.dumps(dict(type="message", ts=i + 1, role=role,
-                                              content=text)) + "\n"
-                              for i, (role, text) in enumerate(turns)))
+    messages = [dict(type="message", ts=i + 1, role=role, content=text)
+                for i, (role, text) in enumerate(turns)]
+    provenance = dict(by="middleware", module_id="@test/auto")
+    messages[3]["input_origin"] = provenance
+    source.write_text("".join(json.dumps(msg) + "\n" for msg in messages))
     original = source.read_bytes()
     note = work / "uncommitted.txt"
     note.write_text("independent file edit")
@@ -59,6 +62,9 @@ def exercise(binary, root, baseline):
         branch = [json.loads(line) for line in forks[0].read_text().splitlines()]
         content = [r.get("content") for r in branch if r["type"] == "message"]
         assert "first-turn" in content and "first-answer" in content, content
+        assert "continued-answer" in content, content
+        kept = next(r for r in branch if r.get("content") == "continuation-fixture")
+        assert kept["input_origin"] == provenance, kept
         assert "second-turn" not in content and "second-answer" not in content, content
     assert source.read_bytes() == original
     assert note.read_text() == "independent file edit"

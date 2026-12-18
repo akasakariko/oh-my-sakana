@@ -3,7 +3,7 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use super::protocol::{ToolCall, Usage};
-use crate::protocol::{Attachment, UserInputPayload};
+use crate::protocol::{Attachment, UserInputOrigin, UserInputPayload};
 use crate::tools::media::ToolOutputAttachment;
 
 /// One message in the conversation.
@@ -55,10 +55,15 @@ pub struct Message {
     pub response_id: Option<String>,
     /// Author sub-agent id of this message.
     ///
-    /// `None` on a `user` message means that the user wrote it.
+    /// `None` means this is not a sub-agent report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub author: Option<String>,
+    /// Host provenance for automated inputs. This is transcript metadata,
+    /// not a provider item; old records without it keep the user default.
+    #[serde(default, skip_serializing_if = "UserInputOrigin::is_user")]
+    #[ts(skip)]
+    pub(crate) input_origin: UserInputOrigin,
     /// The user sent this message as a slash command (see
     /// [`UserInputPayload`]), so middleware can expand it. Kept in the
     /// transcript, so a resumed session still knows.
@@ -84,28 +89,26 @@ impl Message {
         Self::text("user", content).with_author(Some(author.into()))
     }
 
-    /// Tell whether the user wrote this message, rather than a sub-agent.
-    ///
-    /// A sub-agent's report reaches its parent model as a `user` message, so
-    /// the role alone cannot tell it apart from what the user typed.
+    /// An input in the user role, including middleware continuations but
+    /// not a sub-agent's report to its parent model.
     pub fn is_user_input(&self) -> bool {
         self.role == "user" && self.author.is_none()
+    }
+
+    /// A user prompt, not a sub-agent report or an automated continuation.
+    /// Older logs without provenance treat unmarked inputs as human.
+    pub fn is_human_input(&self) -> bool {
+        self.is_user_input() && self.input_origin.is_user()
     }
 
     pub fn user_from_input(input: &UserInputPayload) -> Self {
         Self {
             role: "user".into(),
             content: Some(input.text().to_owned()),
-            tool_output_attachments: Vec::new(),
             attachments: input.attachments().to_owned(),
-            tool_calls: None,
-            tool_call_id: None,
-            exit_code: None,
-            response_items: Vec::new(),
-            response_origin: None,
-            response_id: None,
-            author: None,
+            input_origin: input.origin().clone(),
             is_cmd: input.is_cmd(),
+            ..Self::default()
         }
     }
 
@@ -113,16 +116,8 @@ impl Message {
         Self {
             role: "tool".into(),
             content: Some(content.into()),
-            tool_output_attachments: Vec::new(),
-            attachments: Vec::new(),
-            tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
-            exit_code: None,
-            response_items: Vec::new(),
-            response_origin: None,
-            response_id: None,
-            author: None,
-            is_cmd: false,
+            ..Self::default()
         }
     }
 
@@ -130,16 +125,7 @@ impl Message {
         Self {
             role: role.into(),
             content: Some(content.into()),
-            tool_output_attachments: Vec::new(),
-            attachments: Vec::new(),
-            tool_calls: None,
-            tool_call_id: None,
-            exit_code: None,
-            response_items: Vec::new(),
-            response_origin: None,
-            response_id: None,
-            author: None,
-            is_cmd: false,
+            ..Self::default()
         }
     }
 

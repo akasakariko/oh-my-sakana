@@ -96,6 +96,10 @@ impl UserInputOrigin {
     pub const fn is_synthetic(&self) -> bool {
         matches!(self, Self::Middleware { .. })
     }
+
+    pub(crate) const fn is_user(&self) -> bool {
+        !self.is_synthetic()
+    }
 }
 
 /// `origin` is provenance, defaulting to [`UserInputOrigin::User`] so
@@ -114,7 +118,7 @@ pub struct UserInputPayload {
     // Older clients omit this field and retain their previous behavior.
     #[serde(default, skip_serializing_if = "is_false")]
     try_steering: bool,
-    #[serde(default, skip_serializing_if = "is_user_origin")]
+    #[serde(default, skip_serializing_if = "UserInputOrigin::is_user")]
     origin: UserInputOrigin,
     /// Whether this user input is a normal instruction or a command.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -148,10 +152,6 @@ impl Attachment {
     pub fn is_image(&self) -> bool {
         self.mime.starts_with("image/")
     }
-}
-
-const fn is_user_origin(origin: &UserInputOrigin) -> bool {
-    !origin.is_synthetic()
 }
 
 const fn is_false(value: &bool) -> bool {

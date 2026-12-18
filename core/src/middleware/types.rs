@@ -263,8 +263,6 @@ impl From<Message> for crate::client::message::Message {
             role: message.role,
             content: message.content,
             attachments: message.attachments,
-            tool_output_attachments: Vec::new(),
-            exit_code: None,
             tool_calls: message.tool_calls.map(|calls| {
                 calls
                     .into_iter()
@@ -280,10 +278,8 @@ impl From<Message> for crate::client::message::Message {
             }),
             tool_call_id: message.tool_call_id,
             response_items: message.response_items,
-            response_id: None,
-            response_origin: None,
-            author: None,
             is_cmd: message.is_cmd,
+            ..Self::default()
         }
     }
 }

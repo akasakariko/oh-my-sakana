@@ -115,6 +115,10 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/rename <name>` | Give the current session a memorable name for `/resume` (empty clears the name) |
 | `/exit` (alias: `/quit`) | Quit OMS |
 
+`/rewind` skips automated middleware continuations when their source was
+recorded. Older logs didn't distinguish them from human prompts, so the
+picker still shows unmarked inputs.
+
 ### Plan before coding (OMS)
 
 In the interactive CLI, enter `/plan` or start with a task, for example
