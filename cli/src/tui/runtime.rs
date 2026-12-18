@@ -101,6 +101,7 @@ impl Runtime {
             Some(until) if std::time::Instant::now() < until => Ok(()),
             _ => {
                 self.resize_hold = None;
+                self.app.sync_live_progress(&self.convo);
                 draw_frame(
                     &mut self.app,
                     &mut self.screen,

@@ -134,12 +134,17 @@ impl App {
         const HINTS: [&str; 2] = ["  shift+tab change mode", "  shift+tab"];
         let sep = dotsep.width();
         let fixed = left.iter().map(Span::width).sum::<usize>() + sep + ui::cols(mode_text);
-        if self.planning.is_some() && fixed > area.width as usize {
+        if fixed > area.width as usize {
             Paragraph::new(Span::styled(mode_text, Style::default().fg(mode_color)))
                 .render(area, buf);
             return;
         }
-        let room = (area.width as usize).saturating_sub(fixed + sep);
+        let context = self
+            .context_percent()
+            .map(|p| format!("{p}% context used"))
+            .filter(|s| fixed + sep + ui::cols(s) <= area.width as usize);
+        let used = context.as_ref().map_or(0, |s| sep + ui::cols(s));
+        let room = (area.width as usize).saturating_sub(fixed + used + sep);
         let hints = if self.planning.is_some() {
             ["  /plan · /plan cancel", "  /plan"]
         } else {
@@ -152,12 +157,15 @@ impl App {
             left.extend([dotsep.clone(), Span::styled(cwd, dim)]);
         }
         left.extend([
-            dotsep,
+            dotsep.clone(),
             Span::styled(
                 mode_text,
                 Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
             ),
         ]);
+        if let Some(context) = context {
+            left.extend([dotsep, Span::styled(context, muted)]);
+        }
         if let Some(hint) = hint {
             left.push(Span::styled(hint, dim));
         }
@@ -185,12 +193,12 @@ impl App {
                 "/login (ctrl+l) or /model"
             } else {
                 [
-                    "Ask Sakana Code  ·  enter send  ·  ctrl+c quit",
-                    "Ask Sakana Code  ·  enter send",
+                    "Ask OMS  ·  enter send  ·  ctrl+c quit",
+                    "Ask OMS  ·  enter send",
                 ]
                 .into_iter()
                 .find(|hint| 2 + ui::cols(hint) <= area.width as usize)
-                .unwrap_or("Ask Sakana Code")
+                .unwrap_or("Ask OMS")
             };
             Paragraph::new(Line::from(vec![
                 caret,
@@ -281,6 +289,68 @@ fn git_branch(cwd: &Path) -> Option<String> {
 mod tests {
     use super::super::op::{CompactState, Operation, TurnState};
     use super::super::test_support::*;
+
+    #[tokio::test]
+    async fn context_uses_latest_prompt_not_totals_and_never_displaces_mode() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        use sakanacode_core::protocol::EventMsg;
+        let mut app = mk();
+        app.model = "uncataloged-one".into();
+        let status = |app: &mut super::App, width| {
+            let h = app.tail_height(width, 24);
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
+            app.render_tail_into(&mut buf);
+            (0..width)
+                .map(|x| buf.cell((x, h - 1)).unwrap().symbol())
+                .collect::<String>()
+        };
+        assert!(!status(&mut app, 110).contains("context used"));
+        let snapshot = |n, w| {
+            ev(
+                "t",
+                EventMsg::TokenUsage {
+                    context_tokens: n,
+                    context_window: w,
+                    compact_limit: 950,
+                    last_output_tokens: 25,
+                    total_input_tokens: 2_000_000,
+                    total_output_tokens: 8000,
+                    total_cached_input_tokens: 30,
+                },
+            )
+        };
+        // Legacy TokenUsage can be an estimate even on an error.
+        app.on_core_event(snapshot(240, 1000));
+        assert!(!status(&mut app, 110).contains("context used"));
+        app.measured_context = Some((240, 1000));
+        assert!(status(&mut app, 110).contains("24% context used"));
+        let narrow = status(&mut app, 38);
+        assert!(
+            narrow.contains("workspace-write") && !narrow.contains("context used"),
+            "{narrow}"
+        );
+        app.on_core_event(ev(
+            "t",
+            EventMsg::Compacted {
+                tokens_before: 240,
+                tokens_after: 50,
+            },
+        ));
+        assert_eq!(app.context_tokens, Some(50)); // still usable for /compact
+        assert!(!status(&mut app, 110).contains("context used"));
+        app.model = "provider/extremely-long-model-reference-that-does-not-fit".into();
+        app.effort = Some("high".into());
+        app.web_search = false;
+        assert!(status(&mut app, 18).contains("workspace-write"));
+        app.switch_model("unknown-two".into(), None);
+        assert!(!status(&mut app, 110).contains("context used"));
+        app.on_core_event(snapshot(0, 2000));
+        app.measured_context = Some((0, 2000));
+        assert!(status(&mut app, 110).contains("0% context used"));
+        app.on_core_event(snapshot(37, 0));
+        app.measured_context = Some((37, 0));
+        assert!(!status(&mut app, 110).contains("context used"));
+    }
 
     /// `tail_height` and `render_tail_into` agree: painting into a buffer of
     /// exactly that height lands the status line on the BOTTOM row. Drift
@@ -401,7 +471,7 @@ mod tests {
         assert_eq!(
             rows(wide),
             (
-                "› Ask Sakana Code  ·  enter send  ·  ctrl+c quit".into(),
+                "› Ask OMS  ·  enter send  ·  ctrl+c quit".into(),
                 full_status.clone()
             )
         );
@@ -417,14 +487,16 @@ mod tests {
             status.ends_with("(feat/tui) · workspace-write"),
             "then the hint goes: {status:?}"
         );
-        let (hint, status) = rows(44);
-        assert_eq!(hint, "› Ask Sakana Code  ·  enter send");
+        let (_, status) = rows(44);
+        let (hint, _) = rows(37);
+        assert_eq!(hint, "› Ask OMS  ·  enter send");
         assert!(
             status.contains('…') && status.ends_with("71afa2 · workspace-write"),
             "{status:?}"
         );
-        let (hint, status) = rows(30);
-        assert_eq!(hint, "› Ask Sakana Code");
+        let (_, status) = rows(30);
+        let (hint, _) = rows(20);
+        assert_eq!(hint, "› Ask OMS");
         assert!(
             !status.contains("71afa2") && status.ends_with("· workspace-write"),
             "{status:?}"
@@ -465,6 +537,6 @@ mod tests {
         app.op = Operation::Compact(CompactState::new("c".into()));
         let folding = app.activity_lines(80);
         assert_eq!(folding.len(), idle_lines.len());
-        assert!(flat(folding.last().unwrap()).contains("Compacting the context"));
+        assert!(flat(folding.last().unwrap()).contains("Compacting…"));
     }
 }

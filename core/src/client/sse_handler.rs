@@ -18,6 +18,7 @@ pub struct StreamAccumulator<H> {
     usage: Option<Usage>,
     error: Option<LlmError>,
     completed: bool,
+    signaled_active: bool,
     reasoning: Vec<(String, u32, String)>,
 }
 
@@ -35,6 +36,7 @@ where
             usage: None,
             error: None,
             completed: false,
+            signaled_active: false,
             reasoning: Vec::new(),
         }
     }
@@ -54,14 +56,34 @@ where
             return false;
         };
 
-        if event.get("type").is_none() {
+        let Some(kind) = event.get("type").and_then(Value::as_str) else {
             log::warn!("legacy chat-completion event is no longer supported");
             return false;
+        };
+        let healthy = kind.starts_with("response.")
+            && !matches!(
+                kind,
+                "response.failed" | "response.incomplete" | "response.error"
+            );
+        if healthy && !self.signaled_active {
+            self.handler.on_response_active();
+            self.signaled_active = true;
         }
         if let Some(id) = event.pointer("/response/id").and_then(Value::as_str) {
             self.response_id = Some(id.to_owned());
         }
 
+        // Some providers attach cumulative usage to non-terminal response events.
+        if let Some(usage) = event
+            .pointer("/response/usage")
+            .or_else(|| event.get("usage"))
+        {
+            let input = usage.get("input_tokens").and_then(Value::as_u64);
+            let output = usage.get("output_tokens").and_then(Value::as_u64);
+            if input.is_some() || output.is_some() {
+                self.handler.on_usage_update(input, output);
+            }
+        }
         match event.get("type").and_then(Value::as_str) {
             Some("response.output_text.delta" | "response.refusal.delta") => {
                 if let Some(text) = event.get("delta").and_then(Value::as_str) {
@@ -102,6 +124,9 @@ where
                 let index = event_index(&event);
                 if let Some(item) = event.get("item") {
                     self.seed_function_call(index, item);
+                    if item["type"] == "reasoning" {
+                        self.handler.on_reasoning_state(true);
+                    }
                     if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
                         self.emit_web_search_call(&event, Some(item), "in_progress");
                     }
@@ -111,12 +136,16 @@ where
                 let acc = self.tool_calls.entry(event_index(&event)).or_default();
                 if let Some(delta) = event.get("delta").and_then(Value::as_str) {
                     acc.arguments.push_str(delta);
+                    self.handler.on_arguments_delta(delta);
                 }
             }
             Some("response.output_item.done") => {
                 let index = event_index(&event);
                 if let Some(item) = event.get("item") {
                     self.seed_function_call(index, item);
+                    if item["type"] == "reasoning" {
+                        self.handler.on_reasoning_state(false);
+                    }
                     if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
                         self.emit_web_search_call(&event, Some(item), "completed");
                     }
@@ -343,6 +372,47 @@ mod tests {
         assert_eq!(calls[0].kind, "function");
         assert_eq!(calls[0].function.name, "bash");
         assert_eq!(calls[0].function.arguments, r#"{"command":"ls"}"#);
+    }
+
+    #[test]
+    fn progress_callbacks_report_partial_usage_reasoning_and_argument_deltas() {
+        #[derive(Default)]
+        struct Recorder {
+            active: u32,
+            usage: Vec<(Option<u64>, Option<u64>)>,
+            reasoning: Vec<bool>,
+            argument_chars: usize,
+        }
+        impl LlmStreamHandler for &mut Recorder {
+            fn on_response_active(&mut self) {
+                self.active += 1;
+            }
+            fn on_usage_update(&mut self, input: Option<u64>, output: Option<u64>) {
+                self.usage.push((input, output));
+            }
+            fn on_reasoning_state(&mut self, active: bool) {
+                self.reasoning.push(active);
+            }
+            fn on_arguments_delta(&mut self, delta: &str) {
+                self.argument_chars += delta.chars().count();
+            }
+        }
+        let mut recorder = Recorder::default();
+        let mut acc = StreamAccumulator::new(&mut recorder);
+        for raw in [
+            r#"data: {"type":"response.created","response":{"usage":{"input_tokens":8}}}"#,
+            r#"data: {"type":"response.output_item.added","item":{"type":"reasoning"}}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"reasoning"}}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","delta":"テスト"}"#,
+            r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":8,"output_tokens":2,"total_tokens":10}}}"#,
+        ] {
+            acc.ingest(raw);
+        }
+        assert_eq!(acc.into_reply().usage().unwrap().completion_tokens, 2);
+        assert_eq!(recorder.usage, [(Some(8), None), (Some(8), Some(2))]);
+        assert_eq!(recorder.active, 1);
+        assert_eq!(recorder.reasoning, [true, false]);
+        assert_eq!(recorder.argument_chars, 3);
     }
 
     #[test]

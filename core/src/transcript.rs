@@ -55,6 +55,19 @@ impl std::str::FromStr for CompactionReason {
     }
 }
 
+/// A displayable context measurement. A seeded history estimate is never
+/// recorded here; the provider-qualified key prevents reusing a different
+/// model's tokenizer or window after a resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ContextObservation {
+    /// Provider-qualified catalog key, not credentials or request content.
+    pub model: String,
+    /// Latest measured prompt size, never an estimate of a replacement history.
+    pub tokens: u64,
+    /// Last known limit for this exact model. Zero means unknown.
+    pub window: u64,
+}
+
 /// One line in the transcript. Internally tagged so non-message records
 /// (compaction steps, §4) share the same append-only log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,7 +356,32 @@ impl Transcript {
     /// Best-effort: failures log to stderr. Returns whether it was written —
     /// compaction checks this to avoid desync; message appends ignore it.
     pub fn append(&self, record: &Record) -> bool {
-        let mut line = match serde_json::to_string(record) {
+        self.append_with_observation(record, None)
+    }
+
+    /// Private on-disk extension. Keep the public Record enum (and every
+    /// unannotated JSONL line) unchanged for existing callers.
+    pub(crate) fn append_with_observation(
+        &self,
+        record: &Record,
+        measurement: Option<&ContextObservation>,
+    ) -> bool {
+        #[derive(Serialize)]
+        struct Observed<'a> {
+            #[serde(flatten)]
+            record: &'a Record,
+            measurement: &'a ContextObservation,
+        }
+        let encoded = measurement.map_or_else(
+            || serde_json::to_string(record),
+            |measurement| {
+                serde_json::to_string(&Observed {
+                    record,
+                    measurement,
+                })
+            },
+        );
+        let mut line = match encoded {
             Ok(line) => line,
             Err(e) => {
                 eprintln!("sakanacode: transcript encode failed: {e}");
@@ -619,11 +657,44 @@ pub fn read_records(path: &Path) -> Result<Vec<Record>> {
     parse_records(&text)
 }
 
+/// Read the history once. Only small usage lines need their optional
+/// persistence metadata decoded; legacy or malformed optional measurements
+/// never hide otherwise readable messages.
+pub(crate) fn read_for_resume(
+    path: &Path,
+    model: Option<&str>,
+) -> Result<(Vec<Record>, Option<ContextObservation>)> {
+    #[derive(Default, Deserialize)]
+    struct Annotation {
+        #[serde(default)]
+        measurement: Option<ContextObservation>,
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read transcript {}", path.display()))?;
+    let mut latest = None;
+    let records = parse_with(&text, |record, line| {
+        if matches!(record, Record::TokenUsage { .. }) {
+            latest = serde_json::from_str::<Annotation>(line)
+                .unwrap_or_default()
+                .measurement
+                .filter(|m| Some(m.model.as_str()) == model);
+        } else if matches!(record, Record::Compaction { .. }) {
+            latest = None;
+        }
+    })?;
+    Ok((records, latest))
+}
+
 fn parse_records(text: &str) -> Result<Vec<Record>> {
+    parse_with(text, |_, _| {})
+}
+
+fn parse_with<F: FnMut(&Record, &str)>(text: &str, mut inspect: F) -> Result<Vec<Record>> {
     let mut records = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let record: Record =
             serde_json::from_str(line).with_context(|| format!("parse transcript line: {line}"))?;
+        inspect(&record, line);
         records.push(record);
     }
     Ok(records)

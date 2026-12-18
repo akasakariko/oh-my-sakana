@@ -6,10 +6,12 @@
 
 pub mod client;
 mod error;
+mod progress;
 pub mod store;
 mod trusted_repos;
 
 pub use error::{OpenSessionError, SessionError};
+pub use progress::TurnProgress;
 pub use trusted_repos::trust_signature;
 
 use std::borrow::Cow;
@@ -45,6 +47,8 @@ use crate::transcript::{CompactionReason, Record, Transcript};
 
 #[derive(Debug, Default)]
 pub struct TokenCounter {
+    // The provider-scoped display sample, independent of estimated budgeting.
+    observed_context: Mutex<Option<transcript::ContextObservation>>,
     /// context token count for the last LLM call.
     context_tokens: AtomicU64,
     /// Last measured prompt, covering the first `measured_len` history messages.
@@ -81,6 +85,17 @@ impl TokenCounter {
             .fetch_add(usage.completion_tokens, Ordering::Relaxed);
         self.total_cached_input_tokens
             .fetch_add(usage.cached_prompt_tokens, Ordering::Relaxed);
+    }
+
+    fn context_for(&self, selected: &str, provider_slug: (&str, &str)) -> Option<(u64, u64)> {
+        self.observed_context
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|sample| {
+                sample.model == selected || sample.model.split_once('/') == Some(provider_slug)
+            })
+            .map(|sample| (sample.tokens, sample.window))
     }
 
     /// Obtain the context token count of the last LLM call.
@@ -199,6 +214,7 @@ pub struct Session {
     history: Mutex<Vec<Message>>,
     /// Record of LLM token usage.
     token_count: TokenCounter,
+    live_progress: Mutex<progress::Meter>,
     /// The user's cap on the auto-compaction threshold, if any.
     compact_override: Option<u64>,
     /// Append-only on-disk log of the message history.
@@ -239,6 +255,7 @@ impl Session {
             is_subagent: false,
             history: Mutex::new(Vec::new()),
             token_count: TokenCounter::default_with_context_tokens(context_tokens),
+            live_progress: Mutex::default(),
             compact_override: auto_compact_override(),
             transcript,
             task_cancellation_token: Mutex::new(None),
@@ -276,24 +293,30 @@ impl Session {
                 })?,
             );
         let path = transcript.path();
-        let (history, queued, accepted) = match transcript::read_records(path) {
-            Ok(records) => restore(records),
-            // No file yet: a new session.
-            Err(_) if !path.exists() => (Vec::new(), Vec::new(), VecDeque::new()),
-            // Exists but unreadable (corrupt/partial write): log, don't silently drop.
-            Err(e) => {
-                eprintln!(
-                    "sakanacode: unreadable transcript {}: {e:#}; starting fresh",
-                    path.display()
-                );
-                (Vec::new(), Vec::new(), VecDeque::new())
-            }
-        };
+        let mut observation = None;
+        let (history, queued, accepted) =
+            match transcript::read_for_resume(path, agent_state.client().catalog_ref()) {
+                Ok((records, measured)) => {
+                    observation = measured;
+                    restore(records)
+                }
+                // No file yet: a new session.
+                Err(_) if !path.exists() => (Vec::new(), Vec::new(), VecDeque::new()),
+                // Exists but unreadable (corrupt/partial write): log, don't silently drop.
+                Err(e) => {
+                    eprintln!(
+                        "sakanacode: unreadable transcript {}: {e:#}; starting fresh",
+                        path.display()
+                    );
+                    (Vec::new(), Vec::new(), VecDeque::new())
+                }
+            };
         if history.is_empty() {
             // Nothing to resume: start fresh (this writes the system prompt).
             return Ok(Self::start_fresh(id, transcript, agent_state));
         }
         let session = Self::from_parts(id, transcript, history, agent_state);
+        *session.token_count.observed_context.lock().unwrap() = observation;
         session
             .agent_state
             .middleware_host()
@@ -322,6 +345,7 @@ impl Session {
             is_subagent: false,
             history: Mutex::new(history),
             token_count: TokenCounter::default_with_context_tokens(context_tokens),
+            live_progress: Mutex::default(),
             compact_override: auto_compact_override(),
             transcript,
             task_cancellation_token: Mutex::new(None),
@@ -377,6 +401,14 @@ impl Session {
             .agent_state
             .middleware_host()
             .restore_state(&self.id);
+        *session.token_count.observed_context.lock().unwrap() = self
+            .token_count
+            .observed_context
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|m| Some(m.model.as_str()) == session.agent_state.client().catalog_ref())
+            .cloned();
         *session.queue.lock().unwrap() = std::mem::take(&mut *self.queue.lock().unwrap());
         *session.accepted.lock().unwrap() = self.accepted.lock().unwrap().clone();
         session
@@ -392,7 +424,17 @@ impl Session {
     /// Append to the transcript and, once it is on the log, to the index.
     /// Returns whether it was written, like `Transcript::append`.
     fn append(&self, record: Record) -> bool {
-        let written = self.transcript.append(&record);
+        self.append_with_observation(record, None)
+    }
+
+    fn append_with_observation(
+        &self,
+        record: Record,
+        measurement: Option<&transcript::ContextObservation>,
+    ) -> bool {
+        let written = self
+            .transcript
+            .append_with_observation(&record, measurement);
         if written {
             if let Some(Err(e)) = self
                 .agent_state
@@ -837,9 +879,22 @@ impl Session {
         true
     }
 
-    /// Record the tokens the last model call reported for the history sent.
+    fn observe_context(&self, tokens: u64) {
+        if let Some(model) = self.agent_state.client().catalog_ref() {
+            *self.token_count.observed_context.lock().unwrap() =
+                Some(transcript::ContextObservation {
+                    model: model.to_owned(),
+                    tokens,
+                    window: crate::model_catalog::context_window(Some(model)),
+                });
+        }
+    }
+
+    /// Rebase budgeting after compaction. The replacement has not been sent
+    /// to the provider, so its local size estimate is not a display sample.
     pub(crate) fn set_context_tokens(&self, tokens: u64) {
         self.token_count.set_context_tokens(tokens);
+        *self.token_count.observed_context.lock().unwrap() = None;
         self.token_count
             .measure(tokens, self.history.lock().unwrap().len());
     }
@@ -851,6 +906,7 @@ impl Session {
     /// compaction summarization calls alike.
     pub(crate) fn record_usage(&self, usage: &Usage) {
         self.token_count.update(usage);
+        self.observe_context(usage.prompt_tokens);
         self.token_count
             .measure(usage.prompt_tokens, self.history.lock().unwrap().len());
     }
@@ -972,15 +1028,19 @@ impl Session {
         let total_input_tokens = self.token_count.total_input_tokens();
         let total_output_tokens = self.token_count.total_output_tokens();
         let total_cached_input_tokens = self.token_count.total_cached_input_tokens();
-        self.append(Record::token_usage(
-            context_tokens,
-            context_window,
-            compact_limit,
-            last_output_tokens,
-            total_input_tokens,
-            total_output_tokens,
-            total_cached_input_tokens,
-        ));
+        let sample = self.token_count.observed_context.lock().unwrap().clone();
+        self.append_with_observation(
+            Record::token_usage(
+                context_tokens,
+                context_window,
+                compact_limit,
+                last_output_tokens,
+                total_input_tokens,
+                total_output_tokens,
+                total_cached_input_tokens,
+            ),
+            sample.as_ref(),
+        );
         let usage_event = EventMsg::TokenUsage {
             context_tokens,
             context_window,
@@ -1479,6 +1539,10 @@ impl Session {
         let client = self.client();
         let tools = step_tools.unwrap_or_default();
         loop {
+            self.live_progress
+                .lock()
+                .unwrap()
+                .begin(id, step_tools.is_none());
             let mut handler = EventEmitter {
                 id,
                 session: self,
@@ -1490,8 +1554,31 @@ impl Session {
             };
             let err = match client.stream(messages, tools, &mut handler, cancel).await {
                 Ok(reply) => {
-                    if let Some(usage) = reply.usage() {
+                    let reported = reply.usage();
+                    if let Some(usage) = reported {
                         self.record_usage(usage);
+                    }
+                    let input = {
+                        let mut meter = self.live_progress.lock().unwrap();
+                        if let Some(usage) = reported {
+                            meter.usage(Some(usage.prompt_tokens), Some(usage.completion_tokens));
+                        }
+                        let input = meter.reported_input();
+                        meter.finish();
+                        input
+                    };
+                    if reported.is_none() {
+                        if let Some(tokens) = input {
+                            // Only the prompt is known; do not invent billing counters.
+                            self.token_count.set_context_tokens(tokens);
+                            self.token_count
+                                .measure(tokens, self.history.lock().unwrap().len());
+                            self.observe_context(tokens);
+                        } else {
+                            // A successful new prompt supersedes the previous
+                            // sample even if the provider never metered it.
+                            *self.token_count.observed_context.lock().unwrap() = None;
+                        }
                     }
                     return Ok(reply);
                 }
@@ -1775,6 +1862,30 @@ struct EventEmitter<'a> {
 }
 
 impl LlmStreamHandler for &mut EventEmitter<'_> {
+    fn on_response_active(&mut self) {
+        self.session.live_progress.lock().unwrap().active();
+    }
+
+    fn on_usage_update(&mut self, input: Option<u64>, output: Option<u64>) {
+        self.session
+            .live_progress
+            .lock()
+            .unwrap()
+            .usage(input, output);
+    }
+
+    fn on_reasoning_state(&mut self, active: bool) {
+        self.session.live_progress.lock().unwrap().reasoning(active);
+    }
+
+    fn on_arguments_delta(&mut self, delta: &str) {
+        self.session
+            .live_progress
+            .lock()
+            .unwrap()
+            .text(delta, false);
+    }
+
     fn on_response_incomplete(&mut self, response: &serde_json::Value) {
         if !self.recover_limits {
             return;
@@ -1783,12 +1894,32 @@ impl LlmStreamHandler for &mut EventEmitter<'_> {
         self.web_search |= response["output"]
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["type"] == "web_search_call"));
-        if let Some(usage) = crate::client::sse_handler::response_usage(&response["usage"]) {
-            self.session.record_usage(&usage);
+        let usage = &response["usage"];
+        if let Some(billed) = crate::client::sse_handler::response_usage(usage) {
+            self.session.record_usage(&billed);
+        }
+        // An incomplete model response is a separate, consumed model call
+        // when regenerated. Keep the sides it actually reported even when its
+        // billing object lacks total_tokens. Transport retries still discard.
+        let mut meter = self.session.live_progress.lock().unwrap();
+        let input = usage["input_tokens"].as_u64();
+        let output = usage["output_tokens"].as_u64();
+        if input.is_some() || output.is_some() {
+            meter.usage(input, output);
+        }
+        if self.output_limit || meter.has_report() {
+            // A genuine unmetered max-output call is not a free retry:
+            // its unknown input must stay unknown in the regenerated total.
+            meter.finish();
         }
     }
 
     fn on_message_delta(&mut self, content: &str) -> Result<(), anyhow::Error> {
+        self.session
+            .live_progress
+            .lock()
+            .unwrap()
+            .text(content, false);
         if self.summary {
             return Ok(());
         }
@@ -1806,6 +1937,7 @@ impl LlmStreamHandler for &mut EventEmitter<'_> {
         summary_index: u32,
         delta: &str,
     ) -> Result<(), anyhow::Error> {
+        self.session.live_progress.lock().unwrap().text(delta, true);
         if self.summary {
             return Ok(());
         }
@@ -1842,6 +1974,7 @@ impl LlmStreamHandler for &mut EventEmitter<'_> {
         Ok(())
     }
     fn on_retry(&mut self, err: &LlmError, retry_delay: Duration, max_attempts: Option<usize>) {
+        self.session.live_progress.lock().unwrap().retry();
         self.retry_count += 1;
 
         log::warn!(
@@ -2186,6 +2319,41 @@ mod tests {
     use crate::session::store::SessionStore;
     use crate::tools::registry::{root_registry, ModuleSpec};
     use crate::tools::tooldefs::{ToolImpl, ToolOutput};
+
+    #[test]
+    fn replay_context_only_restores_a_scoped_measurement_including_zero() {
+        let cwd = tempfile::tempdir().unwrap();
+        let log = Transcript::open(cwd.path(), "legacy");
+        // Compile-time coverage for users that construct the public variant.
+        let bare = Record::TokenUsage {
+            ts: 1,
+            context_tokens: 40,
+            context_window: 1000,
+            compact_limit: 850,
+            last_output_tokens: 0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cached_input_tokens: 0,
+        };
+        let known = transcript::ContextObservation {
+            model: "provider-a/shared".into(),
+            tokens: 0,
+            window: 1000,
+        };
+        let reading = |model| {
+            transcript::read_for_resume(log.path(), Some(model))
+                .unwrap()
+                .1
+        };
+        assert!(log.append(&bare));
+        assert!(reading("provider-a/shared").is_none());
+        assert!(log.append_with_observation(&bare, Some(&known)));
+        assert_eq!(reading("provider-a/shared"), Some(known));
+        assert!(reading("provider-b/shared").is_none());
+        assert_eq!(transcript::read_records(log.path()).unwrap().len(), 2);
+        assert!(log.append(&bare));
+        assert!(reading("provider-a/shared").is_none());
+    }
 
     #[tokio::test]
     async fn planning_instructions_are_request_scoped_and_fresh_execution_drops_history() {
@@ -4430,6 +4598,50 @@ mod tests {
         let aborted = rx.try_recv().expect("aborted terminal");
         assert!(matches!(aborted.msg, EventMsg::TurnAborted));
         assert_eq!(aborted.id, "sub-2");
+    }
+
+    #[test]
+    fn incomplete_usage_without_total_survives_regeneration_but_not_as_billing() {
+        let (state, _rx) = AgentState::test_default_with_event_rx(LlmClient::new_null());
+        let session = Session::new("incomplete-progress".to_owned(), state);
+        session.live_progress.lock().unwrap().begin("t", false);
+        let mut handler = EventEmitter {
+            id: "t",
+            session: &session,
+            summary: false,
+            retry_count: 0,
+            recover_limits: true,
+            output_limit: false,
+            web_search: false,
+        };
+        let response = serde_json::json!({"incomplete_details":{"reason":"max_output_tokens"},
+            "usage":{"input_tokens":100,"output_tokens":20}});
+        (&mut handler).on_response_incomplete(&response);
+        assert_eq!(session.token_count.total_input_tokens(), 0);
+        let mut progress = session.live_progress.lock().unwrap();
+        progress.begin("t", false);
+        progress.usage(Some(110), Some(10));
+        progress.finish();
+        let p = progress.for_id("t").unwrap();
+        assert_eq!(
+            (p.input_tokens, p.output_tokens, p.estimated_output),
+            (Some(210), Some(30), false)
+        );
+        drop(progress);
+        session
+            .live_progress
+            .lock()
+            .unwrap()
+            .begin("unmetered", false);
+        (&mut handler).on_response_incomplete(
+            &serde_json::json!({"incomplete_details":{"reason":"max_output_tokens"}}),
+        );
+        let mut progress = session.live_progress.lock().unwrap();
+        progress.begin("unmetered", false);
+        progress.usage(Some(110), Some(10));
+        let p = progress.for_id("unmetered").unwrap();
+        drop(progress);
+        assert_eq!((p.input_tokens, p.output_tokens), (None, None));
     }
 
     /// `record_usage` folds each completed call into the metrics: the context
