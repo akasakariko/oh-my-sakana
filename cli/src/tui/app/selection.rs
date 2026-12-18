@@ -64,6 +64,8 @@ pub(super) struct Selection {
     pub(super) rows: Vec<Rc<Row>>,
     pub(super) size: (u16, u16),
     gesture: Option<Gesture>,
+    pending_click: Option<Point>,
+    clicked_group: Option<usize>,
     feedback: Option<(Instant, &'static str)>,
 }
 
@@ -76,6 +78,11 @@ impl Selection {
     }
     pub(super) fn cancel(&mut self) {
         self.gesture = None;
+        self.pending_click = None;
+        self.clicked_group = None;
+    }
+    pub(super) fn take_clicked_group(&mut self) -> Option<usize> {
+        self.clicked_group.take()
     }
     pub(super) fn active(&self) -> bool {
         self.gesture.is_some()
@@ -97,10 +104,10 @@ impl Selection {
         let pt = (usize::from(event.row), usize::from(event.column));
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.gesture = (self.mode.enabled()
-                    && pt.0 < self.rows.len()
-                    && pt.1 < usize::from(self.size.0))
-                .then_some(Gesture {
+                self.clicked_group = None;
+                let inside = pt.0 < self.rows.len() && pt.1 < usize::from(self.size.0);
+                self.pending_click = inside.then_some(pt);
+                self.gesture = (self.mode.enabled() && inside).then_some(Gesture {
                     anchor: pt,
                     end: pt,
                     dragged: false,
@@ -108,6 +115,14 @@ impl Selection {
                 });
             }
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                if matches!(event.kind, MouseEventKind::Drag(_)) {
+                    self.pending_click = None;
+                } else {
+                    let clicked = self.pending_click.take().filter(|&down| down == pt);
+                    if clicked.is_some() && !self.gesture.as_ref().is_some_and(|g| g.dragged) {
+                        self.clicked_group = self.rows.get(pt.0).and_then(|r| r.tool_group);
+                    }
+                }
                 let last = self.rows.len().checked_sub(1)?;
                 let prev = self.gesture.as_ref()?;
                 let anchor = prev.anchor;
@@ -125,7 +140,8 @@ impl Selection {
                 });
                 if matches!(event.kind, MouseEventKind::Up(_)) {
                     let text = self.text();
-                    self.cancel();
+                    self.gesture = None;
+                    self.pending_click = None;
                     return text;
                 }
             }

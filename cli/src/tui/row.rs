@@ -67,6 +67,8 @@ pub(super) struct Row {
     pub prefix: usize,
     pub grid: Option<Box<GridLine>>,
     pub tabs: Box<[TabFragment]>,
+    /// Starting block index when this row belongs to a collapsible tool group.
+    pub tool_group: Option<usize>,
 }
 
 impl From<Line<'static>> for Row {
@@ -77,6 +79,7 @@ impl From<Line<'static>> for Row {
             prefix: 0,
             grid: None,
             tabs: Box::default(),
+            tool_group: None,
         }
     }
 }
@@ -89,12 +92,18 @@ impl Row {
             prefix,
             grid: None,
             tabs: Box::default(),
+            tool_group: None,
         }
     }
 
     pub(super) fn gutter(mut self, span: Span<'static>) -> Self {
         self.prefix += span.width();
         self.line.spans.insert(0, span);
+        self
+    }
+
+    pub(super) fn with_tool_group(mut self, group: usize) -> Self {
+        self.tool_group = Some(group);
         self
     }
 }

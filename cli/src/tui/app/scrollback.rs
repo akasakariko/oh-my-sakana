@@ -24,9 +24,14 @@ pub(super) struct Scrollback {
     jump_to_start: bool,
     height: usize,
     live_len: usize,
+    dirty: bool,
 }
 
 impl Scrollback {
+    pub(super) fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
     pub(super) fn scroll(&mut self, delta: isize) {
         self.below = self.below.saturating_add_signed(delta);
     }
@@ -82,8 +87,9 @@ impl App {
         } else {
             height.saturating_add(view.below).saturating_sub(live.len())
         };
-        let refill =
-            width != view.width || (view.older && needed > view.rows.len() + batch.lines.len());
+        let refill = std::mem::take(&mut view.dirty)
+            || width != view.width
+            || (view.older && needed > view.rows.len() + batch.lines.len());
         if refill {
             // On a width change, re-wrap from source, never from the terminal.
             // Fetch another window when paging into uncached history.

@@ -123,6 +123,8 @@ impl App {
                                     }
                                     Err(_) => "Clipboard unavailable ",
                                 });
+                            } else if let Some(group) = self.selection.take_clicked_group() {
+                                self.toggle_tool_group(group);
                             }
                         } else {
                             self.prompt_mouse.invalidate();
@@ -271,6 +273,9 @@ impl App {
             KeyCode::Char('o') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_tool_view()
             }
+            KeyCode::Char('p') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.toggle_latest_tool_group()
+            }
             KeyCode::Char('s') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.on_ctrl_s(swap_armed)
             }
@@ -348,6 +353,26 @@ impl App {
         }
         // Any key other than the arming Ctrl+C disarms the quit window.
         self.exit_armed = false;
+    }
+
+    pub(super) fn toggle_tool_group(&mut self, start: usize) {
+        if self.transcript.toggle_group(start) {
+            self.scrollback.invalidate();
+            self.selection.cancel();
+        }
+    }
+
+    fn toggle_latest_tool_group(&mut self) {
+        let target = self
+            .selection
+            .rows
+            .iter()
+            .rev()
+            .find_map(|row| row.tool_group)
+            .or_else(|| self.transcript.last_group_start());
+        if let Some(start) = target {
+            self.toggle_tool_group(start);
+        }
     }
 
     /// Apply an edit to the composer. One that changes the text restarts the

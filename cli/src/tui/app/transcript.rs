@@ -1,5 +1,6 @@
 //! The transcript: committed blocks and their rendering.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -335,33 +336,97 @@ fn render_block_tail(
     }
 }
 
-/// Whether `block` is a successful `read_file` call. Consecutive ones share
-/// a transcript row (see [`render_read_group`]).
-fn is_ok_read_file(block: &Block) -> bool {
-    matches!(
-        block,
+/// Consecutive successful calls of the same kind collapse into a compact row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupKind {
+    Read,
+    Search,
+    Edit,
+    Write,
+    ReadImage,
+    ReadSkill,
+    WebSearch,
+}
+
+fn group_kind(block: &Block) -> Option<GroupKind> {
+    match block {
         Block::Tool {
             tool,
             is_error: false,
             ..
-        } if tool == "read_file"
-    )
+        } => match tool.as_str() {
+            "read_file" => Some(GroupKind::Read),
+            "grep" | "ripgrep" | "rg" | "search" | "search_files" | "glob" | "find_files" => {
+                Some(GroupKind::Search)
+            }
+            "edit_file" | "apply_patch" => Some(GroupKind::Edit),
+            "write_file" => Some(GroupKind::Write),
+            "read_image" => Some(GroupKind::ReadImage),
+            "read_skill" => Some(GroupKind::ReadSkill),
+            _ => None,
+        },
+        Block::WebSearch { failed: false, .. } => Some(GroupKind::WebSearch),
+        _ => None,
+    }
 }
 
-/// A run of consecutive successful `read_file` blocks as one activity row:
-/// `● Read  3 files (a.rs, b.rs, c.rs)  120 lines`, or the one file a paged
-/// read went through. The files go by name, so a directory they share does
-/// not push the names off the row. No duration: parallel reads overlap, so
-/// their times do not add up.
-fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Row> {
+fn push_unique(items: &mut Vec<String>, item: String) {
+    if !items.contains(&item) {
+        items.push(item);
+    }
+}
+
+fn format_path_items(paths: &[String], noun: &str) -> String {
+    let names: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            let name = path_tail(path, 1);
+            let shared = paths
+                .iter()
+                .filter(|other| path_tail(other, 1) == name)
+                .count()
+                > 1;
+            one_line(if shared { path_tail(path, 2) } else { name })
+        })
+        .collect();
+    format!("{} {noun} ({})", paths.len(), names.join(", "))
+}
+
+fn render_group_row(
+    group: usize,
+    tool: &str,
+    input: &str,
+    input_is_path: bool,
+    result: Option<&str>,
+    width: u16,
+) -> Vec<Row> {
+    let mut out = vec![Row::from(Line::raw(""))];
+    out.extend(
+        toolcard::render(CardView {
+            tool,
+            input,
+            input_is_path,
+            result,
+            diff: None,
+            status: CardStatus::Ok,
+            duration: None,
+            width: width as usize,
+            detail: Detail::Row,
+        })
+        .into_iter()
+        .enumerate()
+        .map(|pair| tool_transcript_row(pair).with_tool_group(group)),
+    );
+    out
+}
+
+fn render_read_group(group: usize, blocks: &[Block], width: u16, cwd: &Path) -> Vec<Row> {
     let mut paths: Vec<String> = Vec::new();
     let mut outputs: Vec<&str> = Vec::new();
     for block in blocks {
         if let Block::Tool { args, output, .. } = block {
             let path = lead_path(args, cwd).unwrap_or_else(|| summarize_args("read_file", args));
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
+            push_unique(&mut paths, path);
             // The card counts the lines; an empty read adds none.
             let output = output.trim_end();
             if !output.is_empty() {
@@ -371,40 +436,166 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Row> {
     }
     let input = match paths.as_slice() {
         [path] => one_line(path),
-        _ => {
-            // Two files of one name say their directory too.
-            let names = paths.iter().map(|path| {
-                let name = path_tail(path, 1);
-                let shared = paths
-                    .iter()
-                    .filter(|other| path_tail(other, 1) == name)
-                    .count()
-                    > 1;
-                one_line(if shared { path_tail(path, 2) } else { name })
-            });
-            let names: Vec<String> = names.collect();
-            format!("{} files ({})", paths.len(), names.join(", "))
-        }
+        _ => format_path_items(&paths, "files"),
     };
     let combined = outputs.join("\n");
-    let mut out = vec![Row::from(Line::raw(""))];
-    out.extend(
-        toolcard::render(CardView {
-            tool: row_name("read_file"),
-            input: &input,
-            input_is_path: paths.len() == 1,
-            result: Some(&combined),
-            diff: None,
-            status: CardStatus::Ok,
-            duration: None,
-            width: width as usize,
-            detail: Detail::Row,
-        })
+    render_group_row(
+        group,
+        row_name("read_file"),
+        &input,
+        paths.len() == 1,
+        Some(&combined),
+        width,
+    )
+}
+
+fn search_pattern(args: &str) -> Option<String> {
+    let fields = serde_json::from_str::<Value>(args).ok()?;
+    let map = fields.as_object()?;
+    ["pattern", "query", "glob"]
         .into_iter()
-        .enumerate()
-        .map(tool_transcript_row),
-    );
-    out
+        .find_map(|key| map.get(key)?.as_str())
+        .map(one_line)
+        .filter(|value| !value.is_empty())
+}
+
+fn render_search_group(group: usize, blocks: &[Block], width: u16) -> Vec<Row> {
+    let mut patterns: Vec<String> = Vec::new();
+    let mut all_known = true;
+    for block in blocks {
+        if let Block::Tool { args, .. } = block {
+            if let Some(pattern) = search_pattern(args) {
+                push_unique(&mut patterns, pattern);
+            } else {
+                all_known = false;
+            }
+        }
+    }
+    let input = if all_known && !patterns.is_empty() {
+        format!("{} patterns ({})", blocks.len(), patterns.join(", "))
+    } else {
+        format!("{} searches", blocks.len())
+    };
+    render_group_row(group, "Searched", &input, false, None, width)
+}
+
+fn render_edit_group(group: usize, blocks: &[Block], width: u16, cwd: &Path) -> Vec<Row> {
+    let mut files: Vec<String> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut counts_known = true;
+    for block in blocks {
+        if let Block::Tool { tool, args, .. } = block {
+            if let Some(stats) = edits::stats(tool, args, Some(cwd)) {
+                for file in stats.files {
+                    push_unique(&mut files, file);
+                }
+                match stats.counts {
+                    Some((a, r)) if counts_known => {
+                        added += a;
+                        removed += r;
+                    }
+                    _ => counts_known = false,
+                }
+            } else {
+                counts_known = false;
+                if let Some(path) = lead_path(args, cwd) {
+                    push_unique(&mut files, path);
+                }
+            }
+        }
+    }
+    let counts = if counts_known {
+        format!(" (+{added} \u{2212}{removed})")
+    } else {
+        String::new()
+    };
+    let input = match files.as_slice() {
+        [] => format!("{} edits{counts}", blocks.len()),
+        [file] => format!("{}{counts}", one_line(file)),
+        _ => format!("{} files{counts}", files.len()),
+    };
+    render_group_row(group, "Edited", &input, false, None, width)
+}
+
+fn render_named_file_group(
+    group: usize,
+    tool_label: &str,
+    plural_noun: &str,
+    blocks: &[Block],
+    width: u16,
+    cwd: &Path,
+) -> Vec<Row> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut all_known = true;
+    for block in blocks {
+        if let Block::Tool { args, .. } = block {
+            if let Some(path) = lead_path(args, cwd) {
+                push_unique(&mut paths, path);
+            } else {
+                all_known = false;
+            }
+        }
+    }
+    let input = if all_known && paths.len() > 1 {
+        format_path_items(&paths, plural_noun)
+    } else if all_known && paths.len() == 1 {
+        format!("{} ({} calls)", one_line(&paths[0]), blocks.len())
+    } else {
+        format!("{} {plural_noun}", blocks.len())
+    };
+    render_group_row(group, tool_label, &input, false, None, width)
+}
+
+fn render_web_search_group(group: usize, blocks: &[Block], width: u16) -> Vec<Row> {
+    let mut queries: Vec<String> = Vec::new();
+    let mut all_queries = true;
+    for block in blocks {
+        if let Block::WebSearch { action, .. } = block {
+            let (name, input) = crate::web_search::describe(action.as_ref());
+            if name == "Web search" && !input.is_empty() {
+                push_unique(&mut queries, input);
+            } else {
+                all_queries = false;
+            }
+        }
+    }
+    let input = if all_queries && !queries.is_empty() {
+        format!("{} web queries ({})", blocks.len(), queries.join(", "))
+    } else {
+        format!("{} web searches", blocks.len())
+    };
+    render_group_row(group, "Searched", &input, false, None, width)
+}
+
+fn render_group(
+    kind: GroupKind,
+    group: usize,
+    blocks: &[Block],
+    width: u16,
+    cwd: &Path,
+) -> Vec<Row> {
+    match kind {
+        GroupKind::Read => render_read_group(group, blocks, width, cwd),
+        GroupKind::Search => render_search_group(group, blocks, width),
+        GroupKind::Edit => render_edit_group(group, blocks, width, cwd),
+        GroupKind::Write => render_named_file_group(group, "Wrote", "files", blocks, width, cwd),
+        GroupKind::ReadImage => {
+            render_named_file_group(group, "Read image", "images", blocks, width, cwd)
+        }
+        GroupKind::ReadSkill => {
+            render_named_file_group(group, "Read skill", "skills", blocks, width, cwd)
+        }
+        GroupKind::WebSearch => render_web_search_group(group, blocks, width),
+    }
+}
+
+fn tag_group(mut rows: Vec<Row>, group: usize) -> Vec<Row> {
+    // Keep the leading blank separator row untagged so clicking whitespace doesn't toggle.
+    for row in rows.iter_mut().skip(1) {
+        row.tool_group = Some(group);
+    }
+    rows
 }
 
 /// The last `parts` components of `path`: its file name, or that under its
@@ -433,6 +624,10 @@ pub(super) struct Transcript {
     /// when it ends, so this is what places a prompt among the calls in the
     /// order they started (the Ctrl+O view's order).
     started_before: Vec<usize>,
+    /// Block boundaries where a turn starts/ends so groups never span turns.
+    turn_boundaries: BTreeSet<usize>,
+    /// Collapsible groups (keyed by starting block index) expanded in place.
+    expanded_groups: BTreeSet<usize>,
     /// The first block not yet delivered to the viewport cache.
     flushed: usize,
 }
@@ -443,6 +638,8 @@ impl Transcript {
             blocks: vec![Block::Banner],
             calls_started: 0,
             started_before: vec![0],
+            turn_boundaries: BTreeSet::new(),
+            expanded_groups: BTreeSet::new(),
             flushed: 0,
         }
     }
@@ -481,7 +678,42 @@ impl Transcript {
         self.blocks.push(Block::Banner);
         self.calls_started = 0;
         self.started_before = vec![0];
+        self.turn_boundaries.clear();
+        self.expanded_groups.clear();
         self.flushed = 0;
+    }
+
+    /// Record a turn boundary at the current block offset so adjacent tool
+    /// calls across separate turns stay in separate groups.
+    pub(super) fn mark_turn_boundary(&mut self) {
+        if !self.blocks.is_empty() {
+            self.turn_boundaries.insert(self.blocks.len());
+        }
+    }
+
+    /// Toggle in-place expansion for the collapsible group starting at `start`.
+    pub(super) fn toggle_group(&mut self, start: usize) -> bool {
+        if self.group_len_from(start, self.blocks.len()) <= 1 {
+            return false;
+        }
+        if !self.expanded_groups.remove(&start) {
+            self.expanded_groups.insert(start);
+        }
+        true
+    }
+
+    /// Starting block index of the latest collapsible tool group (len > 1).
+    pub(super) fn last_group_start(&self) -> Option<usize> {
+        let mut end = self.blocks.len();
+        while end > 0 {
+            let len = self.group_len_ending_at(end).max(1);
+            let start = end - len;
+            if len > 1 {
+                return Some(start);
+            }
+            end = start;
+        }
+        None
     }
 
     /// Forget how long the calls from block `from` on took.
@@ -500,24 +732,80 @@ impl Transcript {
         &self.blocks
     }
 
-    /// Where the reads a running turn may still add to start: the trailing
-    /// successful `read_file` blocks not yet flushed. These wait in the live
-    /// region so a run of reads stays together across multiple frames.
-    fn open_reads_from(&self) -> usize {
-        let open = self.reads_ending_at(self.blocks.len());
+    /// Where the trailing collapsible tool group a running turn may still add
+    /// to starts: trailing consecutive successful `Block::Tool` calls of the
+    /// same kind not yet flushed. `WebSearch` settles out of `live_lines` on
+    /// commit and relies on `commit_joins_flushed` + `scrollback.invalidate()`
+    /// to merge consecutive searches.
+    fn open_group_from(&self) -> usize {
+        let open = self.group_len_ending_at(self.blocks.len());
+        if open == 0
+            || self
+                .blocks
+                .last()
+                .and_then(group_kind)
+                .is_none_or(|kind| kind == GroupKind::WebSearch)
+        {
+            return self.blocks.len();
+        }
         (self.blocks.len() - open).max(self.flushed)
     }
 
-    /// How many consecutive successful reads end just before block `end`.
-    fn reads_ending_at(&self, end: usize) -> usize {
-        self.blocks[..end]
-            .iter()
-            .rev()
-            .take_while(|block| is_ok_read_file(block))
-            .count()
+    /// Whether committing `next` joins a group whose previous member was
+    /// already flushed into `Scrollback`. Rewinds `flushed` to that group's
+    /// start so the caller's viewport refill re-renders the whole group cleanly.
+    pub(super) fn prepare_commit(&mut self, next: &Block) -> bool {
+        let idx = self.blocks.len();
+        if idx == 0 || self.flushed < idx || self.turn_boundaries.contains(&idx) {
+            return false;
+        }
+        let Some(kind) = group_kind(next) else {
+            return false;
+        };
+        if group_kind(&self.blocks[idx - 1]) != Some(kind) {
+            return false;
+        }
+        let group_start = idx - self.group_len_ending_at(idx);
+        self.flushed = self.flushed.min(group_start);
+        true
     }
 
-    /// Paint-ready lines for blocks `from..to`, a run of reads as one row.
+    /// Length of the collapsible same-kind group starting at `start` (at least 1).
+    fn group_len_from(&self, start: usize, limit: usize) -> usize {
+        let Some(kind) = self.blocks.get(start).and_then(group_kind) else {
+            return 1;
+        };
+        let mut end = start + 1;
+        while end < limit
+            && !self.turn_boundaries.contains(&end)
+            && group_kind(&self.blocks[end]) == Some(kind)
+        {
+            end += 1;
+        }
+        end - start
+    }
+
+    /// How many consecutive groupable calls of one kind end right before `end`.
+    fn group_len_ending_at(&self, end: usize) -> usize {
+        let Some(kind) = end
+            .checked_sub(1)
+            .and_then(|i| self.blocks.get(i))
+            .and_then(group_kind)
+        else {
+            return 0;
+        };
+        let mut start = end - 1;
+        while start > 0
+            && !self.turn_boundaries.contains(&start)
+            && group_kind(&self.blocks[start - 1]) == Some(kind)
+        {
+            start -= 1;
+        }
+        end - start
+    }
+
+    /// Paint-ready lines for blocks `from..to`, collapsing adjacent same-kind
+    /// successful calls unless that group was expanded in place.
     fn lines(
         &self,
         from: usize,
@@ -529,12 +817,23 @@ impl Transcript {
         let mut lines = Vec::new();
         let mut at = from;
         while at < to {
-            let reads = self.blocks[at..to]
-                .iter()
-                .take_while(|block| is_ok_read_file(block))
-                .count();
-            if reads > 1 {
-                lines.extend(render_read_group(&self.blocks[at..at + reads], width, cwd));
+            let len = self.group_len_from(at, to);
+            if len > 1 {
+                if self.expanded_groups.contains(&at) {
+                    for i in at..at + len {
+                        let rendered =
+                            render_block(&self.blocks[i], self.opens_reply(i), width, recent, cwd);
+                        lines.extend(tag_group(rendered, at));
+                    }
+                } else if let Some(kind) = group_kind(&self.blocks[at]) {
+                    lines.extend(render_group(
+                        kind,
+                        at,
+                        &self.blocks[at..at + len],
+                        width,
+                        cwd,
+                    ));
+                }
             } else {
                 let opens_reply = self.opens_reply(at);
                 lines.extend(render_block(
@@ -545,13 +844,13 @@ impl Transcript {
                     cwd,
                 ));
             }
-            at += reads.max(1);
+            at += len;
         }
         lines
     }
 
-    /// While a turn runs, keep the reads it may still add to in the
-    /// live region. The rest can be wrapped once and cached.
+    /// While a turn runs, keep the open trailing group in the live region.
+    /// The rest can be wrapped once and cached.
     fn unflushed_lines(
         &self,
         width: u16,
@@ -560,7 +859,7 @@ impl Transcript {
         in_turn: bool,
     ) -> FlushBatch {
         let end = if in_turn {
-            self.open_reads_from()
+            self.open_group_from()
         } else {
             self.blocks.len()
         };
@@ -590,9 +889,27 @@ impl Transcript {
         let mut count = 0;
         let mut end = self.flushed.min(self.blocks.len());
         while end > 0 {
-            let start = end - self.reads_ending_at(end).max(1);
+            let start = end - self.group_len_ending_at(end).max(1);
             let lines = if end - start > 1 {
-                render_read_group(&self.blocks[start..end], width, cwd)
+                if self.expanded_groups.contains(&start) {
+                    let mut expanded = Vec::new();
+                    for i in start..end {
+                        let rendered = render_block_tail(
+                            &self.blocks[i],
+                            self.opens_reply(i),
+                            width,
+                            max,
+                            recent,
+                            cwd,
+                        );
+                        expanded.extend(tag_group(rendered, start));
+                    }
+                    expanded
+                } else if let Some(kind) = group_kind(&self.blocks[start]) {
+                    render_group(kind, start, &self.blocks[start..end], width, cwd)
+                } else {
+                    Vec::new()
+                }
             } else {
                 render_block_tail(
                     &self.blocks[start],
@@ -651,10 +968,10 @@ impl App {
         // The in-flight reply streams under the committed blocks, so it reads
         // as one continuous document that settles into place on TurnComplete.
         if let Operation::Turn(turn) = &self.op {
-            // The reads held back from the flush: the row a next read joins.
+            // The group held back from the flush: the row a next call joins.
             let transcript = &self.transcript;
             out.extend(transcript.lines(
-                transcript.open_reads_from(),
+                transcript.open_group_from(),
                 transcript.blocks.len(),
                 width,
                 &self.recent_sessions,
@@ -1564,5 +1881,304 @@ mod tests {
         let flushed = flat(&app.take_unflushed_lines(80));
         assert_eq!(flushed[1], "● Read  2 files (a.rs, b.rs)  4 lines");
         assert!(!flat(&app.live_lines(80)).contains(&flushed[1]));
+    }
+
+    fn tool_ok(tool: &str, args: serde_json::Value, output: &str, seq: usize) -> Block {
+        Block::Tool {
+            tool: tool.into(),
+            args: args.to_string(),
+            output: output.into(),
+            is_error: false,
+            duration: None,
+            seq,
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_searches_and_edits_group_with_counts_when_known() {
+        let mut app = mk();
+        let _ = app.take_unflushed_lines(100);
+
+        app.commit(tool_ok(
+            "grep",
+            serde_json::json!({ "pattern": "alpha" }),
+            "a.rs:1",
+            0,
+        ));
+        app.commit(tool_ok(
+            "glob",
+            serde_json::json!({ "pattern": "*.rs" }),
+            "a.rs",
+            1,
+        ));
+        let lines = flat(&app.take_unflushed_lines(100));
+        assert_eq!(
+            lines.last().unwrap(),
+            "● Searched  2 patterns (alpha, *.rs)"
+        );
+
+        let cwd = app.cwd().to_owned();
+        let file = |name: &str| cwd.join(name).to_string_lossy().into_owned();
+        app.commit(tool_ok(
+            "edit_file",
+            serde_json::json!({
+                "file_path": file("src/a.rs"),
+                "old_string": "old",
+                "new_string": "new1\nnew2",
+            }),
+            "ok",
+            2,
+        ));
+        app.commit(tool_ok(
+            "apply_patch",
+            serde_json::json!({
+                "input": "*** Begin Patch\n*** Update File: src/b.rs\n@@\n-x\n-y\n+z\n*** End Patch",
+            }),
+            "ok",
+            3,
+        ));
+        app.commit(tool_ok(
+            "edit_file",
+            serde_json::json!({
+                "file_path": file("src/c.rs"),
+                "old_string": "one",
+                "new_string": "two",
+            }),
+            "ok",
+            4,
+        ));
+        let lines = flat(&app.take_unflushed_lines(100));
+        assert_eq!(lines.last().unwrap(), "● Edited  3 files (+4 \u{2212}4)");
+
+        // When replace_all is set, line counts are omitted rather than guessed.
+        app.commit(Block::User("next".into()));
+        app.commit(tool_ok(
+            "edit_file",
+            serde_json::json!({
+                "file_path": file("src/a.rs"),
+                "old_string": "a",
+                "new_string": "b",
+                "replace_all": true,
+            }),
+            "ok",
+            5,
+        ));
+        app.commit(tool_ok(
+            "edit_file",
+            serde_json::json!({
+                "file_path": file("src/b.rs"),
+                "old_string": "c",
+                "new_string": "d",
+            }),
+            "ok",
+            6,
+        ));
+        let lines = flat(&app.take_unflushed_lines(100));
+        assert_eq!(lines.last().unwrap(), "● Edited  2 files");
+
+        // Consecutive WebSearch calls also collapse across flushed boundaries.
+        app.commit(Block::User("web".into()));
+        app.commit(Block::WebSearch {
+            action: Some(serde_json::json!({"type": "search", "query": "alpha"})),
+            failed: false,
+            duration: None,
+        });
+        let _ = app.chat_rows(100, 24, |line, _| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        });
+        app.commit(Block::WebSearch {
+            action: Some(serde_json::json!({"type": "search", "query": "beta"})),
+            failed: false,
+            duration: None,
+        });
+        let rows = app.chat_rows(100, 24, |line, _| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        });
+        assert!(rows
+            .iter()
+            .any(|r| r == "● Searched  2 web queries (alpha, beta)"));
+    }
+
+    #[tokio::test]
+    async fn failures_and_turn_boundaries_break_groups_and_keep_running_calls_visible() {
+        let mut app = mk();
+        let cwd = app.cwd().to_owned();
+        let file = |name: &str| cwd.join(name).to_string_lossy().into_owned();
+        let _ = app.take_unflushed_lines(100);
+
+        // Turn 1: two reads, then TurnComplete without an assistant message.
+        app.on_core_event(ev("t1", EventMsg::TurnStarted));
+        app.commit(read(&file("a.rs"), "1", 0));
+        app.commit(read(&file("b.rs"), "1", 1));
+        app.on_core_event(ev("t1", EventMsg::TurnComplete));
+
+        // Turn 2: immediately starts with more reads — must not merge with Turn 1.
+        app.on_core_event(ev("t2", EventMsg::TurnStarted));
+        app.commit(read(&file("c.rs"), "1", 2));
+        app.commit(Block::Tool {
+            tool: "read_file".into(),
+            args: serde_json::json!({ "path": file("missing.rs") }).to_string(),
+            output: "exit code 1\nnot found".into(),
+            is_error: true,
+            duration: None,
+            seq: 3,
+        });
+        app.commit(read(&file("d.rs"), "1", 4));
+        // Still running call stays visible separately.
+        app.on_core_event(ev(
+            "t2",
+            EventMsg::ToolCallBegin {
+                call_id: "live".into(),
+                tool: "read_file".into(),
+                args: serde_json::json!({ "path": file("e.rs") }).to_string(),
+            },
+        ));
+
+        let flushed = flat(&app.take_unflushed_lines(100));
+        assert!(
+            flushed
+                .iter()
+                .any(|l| l == "● Read  2 files (a.rs, b.rs)  2 lines"),
+            "{flushed:#?}"
+        );
+        assert!(
+            flushed
+                .iter()
+                .any(|l| l.starts_with("● Read  c.rs  1 line")),
+            "{flushed:#?}"
+        );
+        assert!(
+            flushed
+                .iter()
+                .any(|l| l.contains("missing.rs") && l.contains("failed")),
+            "{flushed:#?}"
+        );
+        let live = flat(&app.live_lines(100));
+        assert!(live.iter().any(|l| l.starts_with("● Read  d.rs")));
+        assert!(live.iter().any(|l| l.contains("○ Read  e.rs")));
+    }
+
+    #[tokio::test]
+    async fn click_and_ctrl_p_toggle_group_in_place_without_changing_ctrl_o() {
+        use super::super::tool::tool_items;
+        use crossterm::event::{
+            Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+            MouseEvent, MouseEventKind,
+        };
+
+        let mut app = mk();
+        let cwd = app.cwd().to_owned();
+        let file = |name: &str| cwd.join(name).to_string_lossy().into_owned();
+        app.commit(Block::User("check edits".into()));
+        app.commit(tool_ok(
+            "edit_file",
+            serde_json::json!({
+                "file_path": file("src/one.rs"),
+                "old_string": "a",
+                "new_string": "b",
+            }),
+            "ok",
+            0,
+        ));
+        app.commit(tool_ok(
+            "edit_file",
+            serde_json::json!({
+                "file_path": file("src/two.rs"),
+                "old_string": "c",
+                "new_string": "d",
+            }),
+            "ok",
+            1,
+        ));
+
+        let rows = app.chat_rows(100, 24, |line, _| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        });
+        let summary_row = rows
+            .iter()
+            .position(|r| r == "● Edited  2 files (+2 \u{2212}2)")
+            .expect("collapsed edit group row");
+
+        // Dragging across the row does not toggle it.
+        app.on_term_event(CtEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: summary_row as u16,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_term_event(CtEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 8,
+            row: summary_row as u16,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_term_event(CtEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 8,
+            row: summary_row as u16,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let rows = app.chat_rows(100, 24, |line, _| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        });
+        assert!(rows.iter().any(|r| r == "● Edited  2 files (+2 \u{2212}2)"));
+
+        // Plain left click expands the group in place.
+        app.on_term_event(CtEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: summary_row as u16,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_term_event(CtEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 2,
+            row: summary_row as u16,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let expanded = app.chat_rows(100, 24, |line, _| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        });
+        assert!(expanded.iter().any(|r| r.contains("● Edited  src/one.rs")));
+        assert!(expanded.iter().any(|r| r.contains("● Edited  src/two.rs")));
+
+        // Ctrl+P collapses it back, and Ctrl+O still lists both original calls.
+        app.on_term_event(CtEvent::Key(KeyEvent {
+            code: KeyCode::Char('p'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::NONE,
+        }));
+        let collapsed = app.chat_rows(100, 24, |line, _| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        });
+        assert!(collapsed
+            .iter()
+            .any(|r| r == "● Edited  2 files (+2 \u{2212}2)"));
+        assert_eq!(
+            tool_items(&app.transcript, &app.op)
+                .iter()
+                .filter(|item| item.is_call())
+                .count(),
+            2
+        );
     }
 }

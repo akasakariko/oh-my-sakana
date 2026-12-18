@@ -43,6 +43,7 @@ impl App {
             EventMsg::TurnStarted
                 if self.continuation_pending.as_deref() == Some(ev.id.as_str()) =>
             {
+                self.transcript.mark_turn_boundary();
                 self.continuation_pending = None;
                 self.op = Operation::Turn(TurnState::new(ev.id.clone()));
             }
@@ -53,6 +54,7 @@ impl App {
                 // The optimistic submit already created the turn — refresh.
                 Operation::Turn(t) if t.id == ev.id => t.restart(),
                 Operation::Turn(_) | Operation::Idle(_) => {
+                    self.transcript.mark_turn_boundary();
                     self.op = Operation::Turn(TurnState::new(ev.id.clone()))
                 }
             },
@@ -321,6 +323,7 @@ impl App {
                 if matches!(how, Finish::Aborted) {
                     self.commit(Block::Stopped("· Interrupted".to_string()));
                 }
+                self.transcript.mark_turn_boundary();
             }
             // A settled compaction reports its outcome: the `Compacted`
             // notice already covers success, an error note is its own

@@ -458,6 +458,9 @@ impl App {
                 }
             }
         }
+        if self.transcript.prepare_commit(&block) {
+            self.scrollback.invalidate();
+        }
         self.transcript.commit(block);
     }
 

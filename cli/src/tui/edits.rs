@@ -37,6 +37,58 @@ pub(in crate::tui) struct EditPreview {
     pub diff: String,
 }
 
+/// Summary statistics for an edit call's arguments.
+pub(in crate::tui) struct EditStats {
+    /// File path(s) touched by the edit, relative to `cwd` when supplied.
+    pub files: Vec<String>,
+    /// `(added, removed)` line counts when exact counts are known from `args`.
+    pub counts: Option<(usize, usize)>,
+}
+
+/// Extract touched file paths and `(added, removed)` line counts when known.
+pub(in crate::tui) fn stats(tool: &str, args: &str, cwd: Option<&Path>) -> Option<EditStats> {
+    match tool {
+        "apply_patch" => {
+            let (files, diff) = parse_apply_patch(args, cwd)?;
+            Some(EditStats {
+                files,
+                counts: Some(diff_counts(&diff)),
+            })
+        }
+        "edit_file" => {
+            let value: Value = serde_json::from_str(args).ok()?;
+            let path = shown_path(value.get("file_path")?.as_str()?, cwd).to_owned();
+            let every = value
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let counts = if every {
+                None
+            } else {
+                Some(diff_counts(&edit_file(args, 0, cwd)?.diff))
+            };
+            Some(EditStats {
+                files: vec![path],
+                counts,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn diff_counts(diff: &str) -> (usize, usize) {
+    let mut added = 0;
+    let mut removed = 0;
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++ ") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("--- ") {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
 /// The preview for an edit-dialect call; `None` for every other tool.
 ///
 /// Both dialects ship as separately-activatable modules, so either may be
@@ -68,6 +120,14 @@ pub(in crate::tui) fn preview(
 /// `*** Update File:` header has no `---`/`+++` counterpart, and Add/Delete
 /// carry no `@@` at all.
 fn apply_patch(args: &str, cwd: Option<&Path>) -> Option<EditPreview> {
+    let (files, diff) = parse_apply_patch(args, cwd)?;
+    Some(EditPreview {
+        header: file_summary(&files),
+        diff,
+    })
+}
+
+fn parse_apply_patch(args: &str, cwd: Option<&Path>) -> Option<(Vec<String>, String)> {
     let value: Value = serde_json::from_str(args).ok()?;
     let input = value.get("input")?.as_str()?;
 
@@ -135,10 +195,7 @@ fn apply_patch(args: &str, cwd: Option<&Path>) -> Option<EditPreview> {
     if files.is_empty() {
         return None;
     }
-    Some(EditPreview {
-        header: file_summary(&files),
-        diff,
-    })
+    Some((files, diff))
 }
 
 /// Rewrite an `edit_file` call as unified-diff text.
@@ -461,5 +518,38 @@ mod tests {
         )
         .is_none());
         assert!(preview("edit_file", r#"{"file_path":"a.rs"}"#, EDIT_CONTEXT, None).is_none());
+    }
+
+    #[test]
+    fn stats_extracts_exact_counts_and_skips_unknown_replace_all() {
+        let patch = "*** Begin Patch\n\
+                     *** Update File: src/a.rs\n\
+                     @@\n\
+                     -old\n\
+                     +new1\n\
+                     +new2\n\
+                     *** End Patch";
+        let patch_stats = stats(
+            "apply_patch",
+            &args(serde_json::json!({ "input": patch })),
+            None,
+        )
+        .unwrap();
+        assert_eq!(patch_stats.files, vec!["src/a.rs"]);
+        assert_eq!(patch_stats.counts, Some((2, 1)));
+
+        let replace_all_stats = stats(
+            "edit_file",
+            &args(serde_json::json!({
+                "file_path": "src/b.rs",
+                "old_string": "a",
+                "new_string": "b",
+                "replace_all": true,
+            })),
+            None,
+        )
+        .unwrap();
+        assert_eq!(replace_all_stats.files, vec!["src/b.rs"]);
+        assert_eq!(replace_all_stats.counts, None);
     }
 }
