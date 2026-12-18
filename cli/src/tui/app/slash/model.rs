@@ -158,7 +158,7 @@ impl App {
         {
             let mut next = self.client_settings();
             next.model.clone_from(&model);
-            if let Err(err) = next.client() {
+            if let Err(err) = crate::tui::client(&next) {
                 self.note(format!("· Cannot select {model}: {err}"));
                 return;
             }

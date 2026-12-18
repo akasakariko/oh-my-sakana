@@ -19,7 +19,7 @@ def exercise(binary, root, port):
     config.mkdir()
     # Fixture requests read_file on "empty" and "missing". Only the former
     # exists. Its middle is deliberately longer than a screen.
-    (work / "empty").write_text("needle-42\n" + "fixture-line\n" * 45 + "final-line")
+    (work / "empty").write_text("needle-42\n" + "fixture-line\n" * 45 + "X" * 5000 + "\nfinal-line")
     (work / ".sakana").mkdir()
     (work / ".sakana/config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
     (config / "providers.json").write_text(json.dumps({"providers": [{
@@ -51,9 +51,10 @@ def exercise(binary, root, port):
         send(b"\r")  # fold the call
         time.sleep(.15)
         send(b"Y")
-        see("Copied output")
+        see("Copied available output (truncated)")
         output = (root / "clipboard").read_text()
         assert "needle-42" in output and "final-line" in output and output.count("fixture-line") == 45
+        assert "…[line truncated; 5000 bytes total]" in output and "X" * 5000 not in output
         send(b"y")
         see("Copied command")
         command = (root / "clipboard").read_text()

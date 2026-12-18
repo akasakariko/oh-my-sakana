@@ -2,6 +2,7 @@
 //! filtered list. Results, folding and screen wrapping never change the data
 //! searched or sent to the clipboard.
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use super::super::clipboard::Delivery;
 use super::super::tool::Item;
@@ -83,7 +84,9 @@ impl<'a> Item<'a> {
 
     pub(super) fn truncated(&self) -> bool {
         let Self::Tool {
-            output: Some(out), ..
+            tool,
+            output: Some(out),
+            ..
         } = self
         else {
             return false;
@@ -93,6 +96,15 @@ impl<'a> Item<'a> {
         out.starts_with("Warning: tool output truncated (original ")
             || out.ends_with("\n[truncated]")
             || out.ends_with("\n…[truncated]")
+            || (*tool == "read_file"
+                && out.starts_with("[read_file: lines ")
+                && out.lines().skip(1).any(|line| {
+                    line.strip_suffix(" bytes total]")
+                        .and_then(|s| s.rsplit_once("…[line truncated; "))
+                        .is_some_and(|(_, n)| {
+                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                        })
+                }))
     }
 
     pub(super) fn copy(
@@ -123,9 +135,61 @@ impl<'a> Item<'a> {
             }
             Ok(Delivery::Local) if output_only => "Copied output",
             Ok(Delivery::Local) => "Copied command",
+            Ok(Delivery::Terminal) if output_only && self.truncated() => {
+                "Sent available output to terminal clipboard (truncated; OSC 52)"
+            }
             Ok(Delivery::Terminal) => "Sent to terminal clipboard (OSC 52)",
             Err(_) => "Clipboard unavailable",
         }
+    }
+}
+
+/// For a given query, only a new call or the transition from running to
+/// recorded output can change whether a call matches. Never scan an
+/// unchanged output again on animation ticks or n/N navigation.
+#[derive(Default)]
+pub(super) struct Matches {
+    query: String,
+    lower: String,
+    by_call: HashMap<usize, (bool, bool)>,
+}
+
+impl Matches {
+    fn refresh(&mut self, items: &[Item], query: &str) -> bool {
+        if self.query != query {
+            self.query.clear();
+            self.query.push_str(query);
+            self.lower = query.to_lowercase();
+            self.by_call.clear();
+        }
+        if query.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        for item in items {
+            let Some(seq) = item.seq() else { continue };
+            let running = item.is_running();
+            let entry = self.by_call.entry(seq);
+            let hit = match entry {
+                std::collections::hash_map::Entry::Occupied(cached)
+                    if cached.get().0 == running =>
+                {
+                    cached.get().1
+                }
+                entry => {
+                    let hit = item.matches(&self.lower);
+                    entry.insert_entry((running, hit));
+                    hit
+                }
+            };
+            any |= hit;
+        }
+        any
+    }
+
+    fn contains(&self, item: &Item) -> bool {
+        item.seq()
+            .is_some_and(|id| self.by_call.get(&id).is_some_and(|&(_, hit)| hit))
     }
 }
 
@@ -150,14 +214,20 @@ impl ToolView {
         self.tail = false;
     }
 
-    /// Search only on explicit input, not on every animation frame. Search
+    /// Refresh the indicator without moving the reader. A result may arrive
+    /// (or leave a status filter) between any two keyboard events.
+    pub(super) fn refresh_search(&mut self, items: &[Item]) {
+        let hit = self.matches.refresh(items, &self.query);
+        self.no_match = !self.query.is_empty() && !hit;
+    }
+
+    /// Only an explicit search/navigation key changes selection. Search
     /// wraps once; include the current call when editing the query.
     pub(super) fn find(&mut self, items: &[Item], backwards: bool, include: bool) {
-        self.no_match = false;
-        if self.query.is_empty() {
+        self.refresh_search(items);
+        if self.query.is_empty() || self.no_match {
             return;
         }
-        let query = self.query.to_lowercase();
         let calls: Vec<_> = items.iter().filter(|i| i.is_call()).collect();
         let pos = calls
             .iter()
@@ -170,11 +240,10 @@ impl ToolView {
             } else {
                 pos + offset
             } % calls.len();
-            if calls[index].matches(&query) {
+            if self.matches.contains(calls[index]) {
                 self.select(calls[index].seq());
                 return;
             }
         }
-        self.no_match = true;
     }
 }

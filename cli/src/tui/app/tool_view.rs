@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::{clipboard, composer::Edit};
-use browse::Filters;
+use browse::{Filters, Matches};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
@@ -39,6 +39,9 @@ pub(super) struct ToolView {
     query: String,
     editing: bool,
     no_match: bool,
+    matches: Matches,
+    /// The selected finished call’s truncation verdict, independent of folds and width.
+    capture: Option<(usize, bool)>,
     notice: Option<(Instant, &'static str)>,
     /// Initially show the last line of the opened call.
     tail: bool,
@@ -233,6 +236,8 @@ impl App {
             query: String::new(),
             editing: false,
             no_match: false,
+            matches: Matches::default(),
+            capture: None,
             notice: None,
             tail: true,
             folded: None,
@@ -399,6 +404,7 @@ impl App {
         };
         let items = view.filters.apply(items);
         view.reconcile(&items);
+        view.refresh_search(&items);
         let mut info = Vec::new();
         if !view.filters.label().is_empty() {
             info.push(format!("Filter: {}", view.filters.label()));
@@ -413,11 +419,16 @@ impl App {
                 info.push("No match".into());
             }
         }
-        if items
-            .iter()
-            .any(|i| i.seq() == view.selected && i.truncated())
-        {
-            info.push("Recorded output truncated".into());
+        if let Some(seq) = view.selected {
+            if view.capture.map(|(id, _)| id) != Some(seq) {
+                view.capture = items
+                    .iter()
+                    .find(|i| i.seq() == Some(seq) && !i.is_running())
+                    .map(|i| (seq, i.truncated()));
+            }
+            if matches!(view.capture, Some((_, true))) {
+                info.push("Recorded output truncated".into());
+            }
         }
         if let Some((_, note)) = view
             .notice
@@ -992,7 +1003,11 @@ mod tests {
         typ(&mut app, "f");
         let rows = screen(&mut app, 90, 24).join("\n");
         assert!(rows.contains("Filter: failed") && rows.contains("diagnostic"));
-        assert!(!rows.contains("cargo clippy") && !rows.contains("cargo test"));
+        // The persistent live status below the list may name the running
+        // command. Only the call cards are filtered.
+        let cards: Vec<_> = rows.lines().filter(|line| line.contains(" Ran ")).collect();
+        assert_eq!(cards.len(), 1, "{rows}");
+        assert!(cards[0].contains("><>"), "{rows}");
         let selected = app.tool_view.as_ref().unwrap().selected;
         typ(&mut app, "r");
         begin(&mut app, "c4", "new command");
@@ -1009,6 +1024,32 @@ mod tests {
         assert!(screen(&mut app, 90, 24)
             .join("\n")
             .contains("No calls match the filters"));
+    }
+
+    #[tokio::test]
+    async fn live_match_indicator_refreshes_without_moving_selection() {
+        let mut app = running_session();
+        begin(&mut app, "c3", "still running");
+        app.on_term_event(ctrl('o'));
+        typ(&mut app, "/needle");
+        app.on_term_event(k(KeyCode::Enter));
+        let pinned = app.tool_view.as_ref().unwrap().selected;
+        assert!(screen(&mut app, 90, 24).join("\n").contains("No match"));
+        end(&mut app, "c2", "newly recorded needle");
+        let text = screen(&mut app, 90, 24).join("\n");
+        assert!(!text.contains("No match"), "{text}");
+        assert_eq!(app.tool_view.as_ref().unwrap().selected, pinned);
+        typ(&mut app, "n");
+        assert!(screen(&mut app, 90, 24)
+            .join("\n")
+            .contains("│ newly recorded needle"));
+        // The only hit disappears under the running-only filter.
+        typ(&mut app, "r");
+        assert!(screen(&mut app, 90, 24).join("\n").contains("No match"));
+        begin(&mut app, "c4", "needle in a new command");
+        assert!(!screen(&mut app, 90, 24).join("\n").contains("No match"));
+        end(&mut app, "c4", "done");
+        assert!(screen(&mut app, 90, 24).join("\n").contains("No match"));
     }
 
     #[tokio::test]
@@ -1043,6 +1084,44 @@ mod tests {
             running.copy(true, |_| panic!("no output")),
             "No recorded output yet"
         );
+    }
+
+    #[tokio::test]
+    async fn read_file_clipped_line_is_not_just_a_requested_page() {
+        let mut app = mk();
+        let page = "[read_file: lines 3-4; continue with offset 5]\n";
+        for (seq, body) in [
+            "short\nwords",
+            "short\nkept…[line truncated; 5000 bytes total]",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let output = format!("{page}{body}");
+            app.commit(Block::Tool {
+                tool: "read_file".into(),
+                args: r#"{"path":"note"}"#.into(),
+                output: output.clone(),
+                is_error: false,
+                duration: None,
+                seq,
+            });
+            app.open_tool_view();
+            app.on_term_event(k(KeyCode::Enter));
+            let text = screen(&mut app, 90, 24).join("\n");
+            assert_eq!(
+                text.contains("Recorded output truncated"),
+                seq == 1,
+                "{text}"
+            );
+            assert!(!text.contains("[read_file: lines"), "folded: {text}");
+            let items = tool_items(&app.transcript, &app.op);
+            let feedback = items.last().unwrap().copy(true, |data| {
+                assert_eq!(data, output);
+                Ok(clipboard::Delivery::Terminal)
+            });
+            assert_eq!(feedback.contains("truncated"), seq == 1);
+        }
     }
 
     /// The status row says how the latest turn ended: the reply of a
