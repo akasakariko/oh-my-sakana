@@ -172,3 +172,59 @@ fn omitted_nonportable_filename_is_not_reported_as_a_complete_clean_scan() {
     assert!(report.changes.is_empty());
     assert!(report.notice.contains("Partial"));
 }
+
+#[test]
+fn private_runtime_state_is_never_a_diff_but_project_config_is_reviewable() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir_all(root.join(".sakana/sessions")).unwrap();
+    fs::create_dir_all(root.join("custom/traces")).unwrap();
+    for name in [
+        ".sakana/sessions/note",
+        ".sakana/credentials.json",
+        "custom/traces/note",
+        ".sakana/config.toml",
+        "custom/config.toml",
+        "customized/unused",
+    ] {
+        let p = root.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "baseline\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "artificial fixture"]);
+    let private = [
+        ".sakana/sessions/note",
+        ".sakana/credentials.json",
+        "custom/traces/note",
+    ];
+    for p in private {
+        fs::write(root.join(p), "staged sample\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    for p in private {
+        fs::write(root.join(p), "working sample\n").unwrap();
+    }
+    fs::write(root.join(".sakana/history.jsonl"), "untracked sample").unwrap();
+    fs::write(root.join("custom/sessions.db-wal"), "untracked sample").unwrap();
+    for p in [
+        ".sakana/config.toml",
+        "custom/config.toml",
+        "customized/unused",
+    ] {
+        fs::write(root.join(p), "updated\n").unwrap();
+    }
+    let report = oms_worktree::read_with_home(root, Some(&root.join("custom")), &|_| true).unwrap();
+    assert_eq!(report.changes.len(), 3);
+    for p in [
+        ".sakana/config.toml",
+        "custom/config.toml",
+        "customized/unused",
+    ] {
+        assert!(report
+            .changes
+            .iter()
+            .any(|c| c.label == format!("unstaged  {p}  +1 −1")));
+    }
+}

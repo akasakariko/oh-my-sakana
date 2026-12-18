@@ -42,6 +42,7 @@ def exercise(binary, base, baseline):
         see("Working tree diff")
         see("sample.txt")
         see("untracked.txt")
+        assert not visible(stream, ".sakana/sessions")
         send(b"\r")
         see("AAAAAA")
         assert not visible(stream, "ZZZZZZ"), "second hunk must begin off screen"

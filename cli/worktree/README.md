@@ -14,6 +14,10 @@ honored, not user-global ignore files. Linked worktrees, repositories above the
 workspace, sparse/split/conflicted indexes, and submodule contents are not
 opened. Missing, special, and symlinked data are not followed outside the root.
 
+OMS session transcripts, history, credentials, logs, traces and runtime state
+are omitted, even if accidentally tracked. Ordinary project config and skills
+remain visible. The same exclusions apply to a custom OMS home in the workspace.
+
 Files are opened relative to no-follow directory handles. The UI only holds
 a bounded in-memory result. Limits include 128 changed entries, 256 KiB of
 text per input, 192 preview lines, 16,384 index entries and directory visits,

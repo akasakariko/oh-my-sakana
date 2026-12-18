@@ -53,6 +53,16 @@ struct Scan<'a> {
 }
 
 pub fn read(root: &Path, allowed: &dyn Fn(&Path) -> bool) -> Result<Report> {
+    read_with_home(root, None, allowed)
+}
+
+/// The configured OMS home may itself lie inside this workspace. Never treat
+/// its private runtime state, or the project's transcripts, as source changes.
+pub fn read_with_home(
+    root: &Path,
+    home: Option<&Path>,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Report> {
     ensure!(
         root.is_absolute() && allowed(root) && allowed(&root.join(".git")),
         "Workspace is not readable"
@@ -66,9 +76,15 @@ pub fn read(root: &Path, allowed: &dyn Fn(&Path) -> bool) -> Result<Report> {
             "Unsupported Git metadata layout"
         );
     }
+    let project_state = root.join(".sakana");
+    let permitted = |path: &Path| {
+        !runtime_artifact(&project_state, path)
+            && !home.is_some_and(|base| runtime_artifact(base, path))
+            && allowed(path)
+    };
     let mut scan = Scan {
         root,
-        allowed,
+        allowed: &permitted,
         index: BTreeMap::new(),
         store: Store::new(git),
         report: Report::default(),
@@ -98,9 +114,9 @@ pub fn read(root: &Path, allowed: &dyn Fn(&Path) -> bool) -> Result<Report> {
     scan.untracked(&dir, Path::new(""), &mut rules, 0)?;
     scan.report.changes.sort_by(|a, b| a.label.cmp(&b.label));
     scan.report.notice = if scan.partial {
-        "Partial view (limits or unreadable paths); raw bytes, no Git filters."
+        "Partial view · raw bytes · no Git filters · OMS private state excluded"
     } else {
-        "Raw file bytes · no Git filters"
+        "Raw file bytes · no Git filters · OMS private state excluded"
     }
     .into();
     Ok(scan.report)
@@ -371,4 +387,42 @@ fn rules_at(dir: &Dir, name: &str, base: &Path) -> Result<Option<Gitignore>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Compare full path components, not textual prefixes. Keep config.toml,
+/// project skills and similarly named ordinary files reviewable.
+fn runtime_artifact(base: &Path, path: &Path) -> bool {
+    let mut tail = path.components();
+    if !base.components().all(|expected| {
+        tail.next().is_some_and(|actual| {
+            actual
+                .as_os_str()
+                .eq_ignore_ascii_case(expected.as_os_str())
+        })
+    }) {
+        return false;
+    }
+    let Some(name) = tail.next() else {
+        return false;
+    };
+    [
+        "sessions",
+        "history.jsonl",
+        "traces",
+        "cli-log.txt",
+        "sessions.db",
+        "sessions.db-shm",
+        "sessions.db-wal",
+        "sessions.db-journal",
+        "credentials.json",
+        "credentials.lock",
+        "credentials.pending",
+        "trusted_repos.json",
+        "chatgpt.lock",
+        "enabled-providers",
+        "state.json",
+        "models.json",
+    ]
+    .iter()
+    .any(|artifact| name.as_os_str().eq_ignore_ascii_case(artifact))
 }
