@@ -231,6 +231,8 @@ jobs:
         directory: ${{ matrix.dir }}
 
   windows:
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
     needs: std_modules
     runs-on: windows-latest
     steps:
@@ -264,6 +266,12 @@ jobs:
           Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
           Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
         }
+        if (!(Test-Path core/protocol -PathType Container)) {
+          Remove-Item core/protocol -Force
+          Copy-Item protocol core/protocol -Recurse
+        }
+    - name: Build core
+      run: cargo build --locked --manifest-path core/Cargo.toml
     - name: Build CLI
       run: cargo build --locked --manifest-path cli/Cargo.toml
     - name: Smoke test
@@ -273,3 +281,39 @@ jobs:
       run: cargo test --locked --manifest-path cli/Cargo.toml --test session_owner
     - name: Test doctor with closed pipes and the platform shell
       run: cargo test --locked --manifest-path cli/Cargo.toml --test doctor
+    # On older Windows this is a refusal test, not a live containment pass.
+    # Each unavailable fixture prints the reason alongside its executing test.
+    - name: Identify MXC capability and run sandbox policy tests
+      run: |
+        cargo test --locked --manifest-path core/Cargo.toml --lib sandbox::windows:: -- --nocapture --test-threads=1
+    - name: Exercise restricted PowerShell or verify fail-closed refusal
+      run: |
+        cargo test --locked --manifest-path core/Cargo.toml --lib builtins::powershell:: -- --nocapture --test-threads=1
+    - name: Lint the Windows core and CLI tests
+      run: |
+        cargo clippy --locked --manifest-path core/Cargo.toml --tests -- -D warnings
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo clippy --locked --manifest-path cli/Cargo.toml --tests -- -D warnings
+    - name: Check the release SDK cannot report required telemetry
+      run: |
+        $sdk = cargo pkgid --locked --manifest-path core/Cargo.toml -p mxc-sdk
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $messages = cargo build --release --locked --manifest-path core/Cargo.toml -p mxc-sdk --lib --message-format=json
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # Use the current Cargo invocation's exact SDK package and output directory.
+        $builds = @($messages | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+          Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -ceq $sdk })
+        if (!$builds.Count) { throw "No release MXC provider build found" }
+        foreach ($build in $builds) {
+          $disabled = $false
+          foreach ($variable in $build.env) {
+            if ($variable[0] -ceq 'MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE') {
+              if ($variable[1] -cne '0') { throw "Release MXC is eligible for required collection" }
+              $disabled = $true
+            }
+          }
+          $generated = Get-Content -Raw -LiteralPath (Join-Path $build.out_dir 'provider_def.rs')
+          if (!$disabled -or !$generated.Contains("IS_UTC_ROUTED: bool = false;")) {
+            throw "Release MXC did not explicitly disable both telemetry flags"
+          }
+        }

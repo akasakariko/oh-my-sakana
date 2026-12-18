@@ -55,7 +55,7 @@ Windows では PowerShell で次のコマンドを実行します。
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 ```
 
-> Windows で OMS から PowerShell コマンドを実行するには、現在 Full Access が必要です。Read Only と Workspace Write では実行できません。
+MXC 対応ビルドでは、対応する Windows 環境で [Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc) を使って PowerShell コマンドを制限付きで実行できます。`oms doctor` で確認してください。Read Only ではワークスペースへの書き込みが禁止され、Workspace Write ではプロジェクト内への書き込みが可能ですが、保護対象のパスには書き込めません。`--deny-network` はコンテナー内でも有効です。MXC を利用できない場合は実行を拒否し、Full Access に切り替えて再試行することはありません。ローカルの `.ps1` はホストの実行ポリシーに従い、RemoteSigned より緩い設定では実行されません。
 
 [インストールスクリプト](install.sh)は、OS と CPU に合ったアーカイブをダウンロードし、SHA-256 チェックサムを検証してから `oms` を `~/.local/bin` にインストールします。インストール先を変更する場合は、事前に環境変数 `OMS_INSTALL_DIR` を設定してください。
 

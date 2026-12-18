@@ -54,7 +54,7 @@ Windows 上在 PowerShell 中运行：
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 ```
 
-> OMS 的 Windows 版目前只有在 Full Access 模式下才能执行 PowerShell 命令。只读和工作区写入模式会拒绝执行。
+支持 MXC 的构建可以在兼容的 Windows 环境中通过 [Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc) 执行受限的 PowerShell 命令。运行 `oms doctor` 检查当前设备。只读模式禁止写入工作区；工作区写入模式允许写入项目目录，但不能写入受保护的路径。`--deny-network` 在容器内同样生效。MXC 不可用时会拒绝执行，不会回退到 Full Access 重试。本地 `.ps1` 脚本遵循宿主机的执行策略，不会使用比 RemoteSigned 更宽松的设置。
 
 [安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
 
