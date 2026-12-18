@@ -19,13 +19,27 @@ use crate::constants::agent::{AUTO_COMPACT_WINDOW_PERCENT, FALLBACK_AUTO_COMPACT
 use crate::constants::path::MODELS_CACHE_FILE;
 use crate::providers;
 
-static MODELS: LazyLock<RwLock<BTreeMap<String, Vec<ModelMetadata>>>> = LazyLock::new(|| {
+struct Catalog {
+    entries: Vec<CatalogEntry>,
+    /// Only a successful discovery in this process confirms a negative.
+    live: bool,
+}
+
+static MODELS: LazyLock<RwLock<BTreeMap<String, Catalog>>> = LazyLock::new(|| {
     let cache = cache_path().map_or_default(|path| CacheFile::read(&path));
     RwLock::new(
         cache
             .providers
             .into_iter()
-            .map(|entry| (entry.id, entry.models))
+            .map(|entry| {
+                (
+                    entry.id,
+                    Catalog {
+                        entries: entry.models,
+                        live: false,
+                    },
+                )
+            })
             .collect(),
     )
 });
@@ -47,13 +61,43 @@ pub struct ModelMetadata {
     pub disabled: bool,
 }
 
-impl ModelMetadata {
+/// Internal, backward-compatible cache extension. Keep the public
+/// `ModelMetadata` (also constructed by library users) unchanged.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct CatalogEntry {
+    #[serde(flatten)]
+    pub(crate) model: ModelMetadata,
+    /// Optional human-readable catalog name, independent of the wire ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    /// Selectable levels advertised by the Go gateway for this exact model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_efforts: Option<Vec<String>>,
+}
+
+impl From<ModelMetadata> for CatalogEntry {
+    fn from(model: ModelMetadata) -> Self {
+        Self {
+            model,
+            name: None,
+            reasoning_efforts: None,
+        }
+    }
+}
+
+impl CatalogEntry {
     /// One `/models` item. Metadata stays untyped so a malformed value only
     /// drops that field instead of failing the entire listing.
     pub(crate) fn from_json_value(value: serde_json::Value) -> serde_json::Result<Self> {
         #[derive(Deserialize)]
         struct Item {
             id: String,
+            #[serde(default)]
+            name: serde_json::Value,
+            #[serde(default)]
+            display_name: serde_json::Value,
+            #[serde(default)]
+            reasoning_efforts: serde_json::Value,
             #[serde(default)]
             context_window: serde_json::Value,
             #[serde(default)]
@@ -65,12 +109,36 @@ impl ModelMetadata {
         }
 
         let item: Item = serde_json::from_value(value)?;
+        let reasoning_efforts = item.reasoning_efforts.as_array().map(|levels| {
+            let mut reasoning_efforts = Vec::new();
+            for level in levels {
+                if let Some(level) = level.as_str().map(str::trim).filter(|s| {
+                    !s.is_empty()
+                        && s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                }) {
+                    if !reasoning_efforts.iter().any(|s| s == level) {
+                        reasoning_efforts.push(level.to_owned());
+                    }
+                }
+            }
+            reasoning_efforts
+        });
         Ok(Self {
-            id: item.id.trim().to_owned(),
-            context_window: item.context_window.as_u64().filter(|&w| w > 0),
-            is_representative: item.is_representative.as_bool(),
-            is_preferred: item.is_preferred.as_bool(),
-            disabled: item.disabled.as_bool().unwrap_or_default(),
+            model: ModelMetadata {
+                id: item.id.trim().to_owned(),
+                context_window: item.context_window.as_u64().filter(|&w| w > 0),
+                is_representative: item.is_representative.as_bool(),
+                is_preferred: item.is_preferred.as_bool(),
+                disabled: item.disabled.as_bool().unwrap_or_default(),
+            },
+            name: [item.name, item.display_name]
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(str::to_owned),
+            reasoning_efforts,
         })
     }
 }
@@ -97,29 +165,38 @@ pub(crate) async fn store_fetch(
     provider: &providers::Provider,
     key: &str,
 ) -> Result<Vec<String>, LlmError> {
-    let fetched = provider.list_models(key).await?;
+    let fetched = provider.catalog_entries(key).await?;
     if provider.is_chatgpt() && fetched.is_empty() {
         return Err(LlmError::Other(
             "no models available for this ChatGPT account".into(),
         ));
     }
-    let ids = fetched.iter().map(|m| m.id.clone()).collect();
+    let ids = fetched.iter().map(|m| m.model.id.clone()).collect();
     update_provider(provider, fetched);
     Ok(ids)
 }
 
 #[cfg(test)]
 pub(crate) fn update(fetched: Vec<ModelMetadata>) {
-    update_provider(providers::active(), fetched);
+    update_provider(
+        providers::active(),
+        fetched.into_iter().map(Into::into).collect(),
+    );
 }
 
-fn update_provider(provider: &providers::Provider, fetched: Vec<ModelMetadata>) {
+fn update_provider(provider: &providers::Provider, fetched: Vec<CatalogEntry>) {
     let mut models = MODELS.write().unwrap();
     let key = provider.cache_key();
     if let Some(path) = cache_path() {
         save(&path, &key, &fetched);
     }
-    models.insert(key.into_owned(), fetched);
+    models.insert(
+        key.into_owned(),
+        Catalog {
+            entries: fetched,
+            live: true,
+        },
+    );
 }
 
 pub fn model_ids() -> Vec<String> {
@@ -132,8 +209,8 @@ pub fn model_ids_for(provider: &providers::Provider) -> Vec<String> {
         .unwrap()
         .get(provider.cache_key().as_ref())
         .into_iter()
-        .flatten()
-        .map(|m| m.id.clone())
+        .flat_map(|c| &c.entries)
+        .map(|m| m.model.id.clone())
         .collect()
 }
 
@@ -145,11 +222,23 @@ pub fn choices() -> Vec<String> {
         .collect()
 }
 
+/// The display name, when supplied by the model's own catalog.
+pub fn display_name(reference: &str) -> Option<String> {
+    let (provider, id) = providers::selection(reference).ok()?;
+    if provider.is_chatgpt() {
+        if let Some(name) = crate::chatgpt::display_name(id) {
+            return Some(name);
+        }
+    }
+    read_provider_model(provider, id, |entry| entry.name.clone())
+}
+
 pub fn reasoning_efforts(reference: &str) -> Vec<String> {
     providers::selection(reference).map_or_default(|(p, id)| p.efforts_for(id).into_owned())
 }
 
-/// The provider's default when offered, otherwise the first supported level.
+/// The provider's default, when known. Go does not declare a default among
+/// multiple levels, so omit the field until a user chooses one.
 pub fn default_reasoning_effort(model_id: &str) -> Option<String> {
     let (provider, slug) = providers::selection(model_id).ok()?;
     provider.default_effort_for(slug)
@@ -182,13 +271,50 @@ pub fn is_preferred(model_id: &str) -> bool {
 /// `model_id`'s entry, read under the lock; only what `f` returns escapes.
 fn read_model<T>(model_id: &str, f: impl FnOnce(&ModelMetadata) -> Option<T>) -> Option<T> {
     let (provider, slug) = providers::selection(model_id).ok()?;
+    read_provider_model(provider, slug, |entry| f(&entry.model))
+}
+
+pub(crate) fn read_provider_model<T>(
+    provider: &providers::Provider,
+    slug: &str,
+    f: impl FnOnce(&CatalogEntry) -> Option<T>,
+) -> Option<T> {
     MODELS
         .read()
         .unwrap()
         .get(provider.cache_key().as_ref())?
+        .entries
         .iter()
-        .find(|m| m.id == slug)
+        .find(|m| m.model.id == slug)
         .and_then(f)
+}
+
+/// A disk cache can confirm a previously listed choice but cannot rule out a
+/// newly enabled level. An exact live model record can, even with zero levels.
+/// No record for the model is not a statement about its effort.
+pub(crate) fn effort_needs_discovery(
+    provider: &providers::Provider,
+    id: &str,
+    level: Option<&str>,
+) -> bool {
+    MODELS
+        .read()
+        .unwrap()
+        .get(provider.cache_key().as_ref())
+        .is_none_or(|catalog| catalog.unverified(id, level))
+}
+
+impl Catalog {
+    fn unverified(&self, id: &str, level: Option<&str>) -> bool {
+        let levels = self
+            .entries
+            .iter()
+            .find(|e| e.model.id == id)
+            .and_then(|e| e.reasoning_efforts.as_ref());
+        levels.is_none_or(|levels| {
+            !self.live && level.is_none_or(|wanted| !levels.iter().any(|l| l == wanted))
+        })
+    }
 }
 
 /// The default auto-compaction limit for a model: a share of its window, or the
@@ -234,7 +360,7 @@ fn cache_path() -> Option<PathBuf> {
 
 /// Store `fetched` as `provider`'s list in the cache at `path`, keeping the
 /// other providers' lists.
-fn save(path: &Path, provider: &str, fetched: &[ModelMetadata]) {
+fn save(path: &Path, provider: &str, fetched: &[CatalogEntry]) {
     let mut file = CacheFile::read(path);
     file.take(provider);
     file.providers.push(CachedProvider {
@@ -255,7 +381,7 @@ struct CacheFile {
 #[derive(Deserialize, Serialize)]
 struct CachedProvider {
     id: String,
-    models: Vec<ModelMetadata>,
+    models: Vec<CatalogEntry>,
 }
 
 impl CacheFile {
@@ -271,7 +397,7 @@ impl CacheFile {
     }
 
     /// Remove and return `provider`'s models.
-    fn take(&mut self, provider: &str) -> Vec<ModelMetadata> {
+    fn take(&mut self, provider: &str) -> Vec<CatalogEntry> {
         match self.providers.iter().position(|p| p.id == provider) {
             Some(index) => self.providers.remove(index).models,
             None => Vec::new(),
@@ -295,7 +421,7 @@ mod tests {
 
     use crate::constants::agent::FALLBACK_CONTEXT_WINDOW;
 
-    fn model(id: &str) -> ModelMetadata {
+    fn model(id: &str) -> CatalogEntry {
         ModelMetadata {
             id: id.to_owned(),
             context_window: Some(1_000_000),
@@ -303,6 +429,26 @@ mod tests {
             is_preferred: None,
             disabled: false,
         }
+        .into()
+    }
+
+    #[test]
+    fn cached_absence_and_live_unsupported_are_distinct() {
+        let mut entry = model("flash");
+        entry.reasoning_efforts = Some(vec!["high".to_owned()]);
+        let mut catalog = Catalog {
+            entries: vec![entry],
+            live: false,
+        };
+        assert!(!catalog.unverified("flash", Some("high")));
+        assert!(catalog.unverified("flash", None)); // a cached singleton need not be the only level
+        assert!(catalog.unverified("flash", Some("max")));
+        catalog.live = true;
+        assert!(!catalog.unverified("flash", Some("max")));
+        assert!(catalog.unverified("unlisted", Some("max")));
+        catalog.entries[0].reasoning_efforts = Some(Vec::new());
+        assert!(!catalog.unverified("flash", None));
+        assert!(!catalog.unverified("flash", Some("max")));
     }
 
     #[test]

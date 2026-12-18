@@ -140,13 +140,19 @@ impl Modal {
         };
         let (keys, top) = match choice {
             Some((selected, enter, esc)) => {
-                let keys = ui::hints(&[("↑↓", "browse"), ("enter", enter), ("esc", esc)], width);
+                let mut hints = vec![("↑↓", "browse"), ("enter", enter), ("esc", esc)];
+                if matches!(&self.panel, Panel::Model(p) if p.is_model_step()) {
+                    hints.insert(0, ("type", "filter"));
+                    hints.push(("ctrl+u", "clear filter"));
+                }
+                let keys = ui::hints(&hints, width);
                 let room = room(&keys);
                 let top = self
                     .top
                     .get()
                     .min(selected)
-                    .max((selected + 1).saturating_sub(room));
+                    .max((selected + 1).saturating_sub(room))
+                    .min(body.len().saturating_sub(room));
                 (keys, top)
             }
             None => {
@@ -193,7 +199,7 @@ impl Modal {
 pub struct StatusInfo {
     /// Active model label.
     pub model: String,
-    /// The reasoning effort sent with requests; `None` when the model offers none.
+    /// The reasoning effort sent with requests; `None` leaves it to the provider.
     pub effort: Option<String>,
     /// Shortened session id.
     pub session: String,
@@ -387,7 +393,8 @@ fn status_lines(info: &StatusInfo, width: usize) -> Vec<Line<'static>> {
     out.extend(row("Model", info.model.clone(), value));
     out.extend(row(
         "Effort",
-        info.effort.clone().unwrap_or_else(|| "None".to_string()),
+        crate::spawn::pending_effort(&info.model, info.effort.as_deref())
+            .unwrap_or_else(|| super::picker::effort_label(info.effort.as_deref()).to_owned()),
         value,
     ));
     out.extend(row("Workspace", info.workspace.clone(), value));
@@ -557,12 +564,12 @@ mod tests {
             None,
             Some(&models),
         )));
-        let rows = flat(&modal.lines(60, 40));
+        let rows = flat(&modal.lines(90, 40));
         assert!(rows[0].starts_with("─ Model ─"));
         assert!(rows[2].contains(ui::MARKER) && rows[2].contains("model-00"));
         assert_eq!(
             rows.last().unwrap(),
-            "  ↑↓ browse · enter next · esc cancel"
+            "  type filter · ↑↓ browse · enter next · esc cancel · ctrl+u clear filter"
         );
 
         // Room for four rows: the window moves once the selection leaves it.
@@ -570,7 +577,7 @@ mod tests {
             unreachable!()
         };
         (0..5).for_each(|_| picker.move_sel(1));
-        let rows = flat(&modal.lines(60, 8));
+        let rows = flat(&modal.lines(90, 8));
         assert_eq!(rows.len(), 8);
         assert!(rows[2].contains("model-02"));
         assert!(rows[5].contains(ui::MARKER) && rows[5].contains("model-05"));

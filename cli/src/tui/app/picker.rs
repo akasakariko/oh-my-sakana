@@ -28,7 +28,7 @@ fn effort_desc(effort: Option<&str>) -> &'static str {
 
 /// The label an effort renders as (`None` is a model that offers no efforts).
 pub(super) fn effort_label(effort: Option<&str>) -> &str {
-    effort.unwrap_or("none")
+    effort.unwrap_or("provider default")
 }
 
 /// The effort rows for `model`: its own efforts, or one `None` row when it
@@ -58,75 +58,177 @@ fn listed_models(
     models
 }
 
-/// The `/model` picker state: both lists with their selections.
+/// One searchable row. Keep the reference used for persistence separate from
+/// the qualified name: even a single-provider setup can search `provider/slug`.
+struct ModelRow {
+    reference: String,
+    name: String,
+    search_key: String,
+}
+
+impl ModelRow {
+    fn new(reference: String) -> Self {
+        let selection = sakanacode_core::providers::selection(&reference).ok();
+        let name = model_catalog::display_name(&reference).unwrap_or_default();
+        let qualified =
+            selection.map_or_else(|| reference.clone(), |(p, slug)| format!("{}/{slug}", p.id));
+        Self {
+            search_key: format!("{qualified}\n{name}").to_lowercase(),
+            reference,
+            name,
+        }
+    }
+}
+
+fn choices(current_model: &str, known_models: Option<&[String]>) -> Vec<ModelRow> {
+    let ids = match known_models {
+        Some(known) if !known.is_empty() => {
+            let mut listed = listed_models(
+                known,
+                current_model,
+                model_catalog::is_preferred,
+                model_catalog::is_representative,
+            );
+            if sakanacode_core::providers::configured().len() > 1 {
+                // Stable sort retains each provider's preferred-first order.
+                listed.sort_by_key(|id| {
+                    sakanacode_core::providers::selection(id)
+                        .ok()
+                        .map(|(p, _)| &p.id)
+                });
+            }
+            // Preserve the legacy fallback for catalogs without representatives.
+            if listed.is_empty() {
+                known.to_vec()
+            } else {
+                listed
+            }
+        }
+        _ => fallback_models(current_model, sakanacode_core::providers::configured()),
+    };
+    ids.into_iter().map(ModelRow::new).collect()
+}
+
+/// Only the bundled Sakana endpoint gets its historical static list. Other
+/// cold providers may offer the current wire ID, but never Sakana's slugs.
+fn fallback_models(
+    current: &str,
+    providers: &[sakanacode_core::providers::Provider],
+) -> Vec<String> {
+    if !matches!(providers, [only] if only == sakanacode_core::providers::bundled()) {
+        return vec![current.to_owned()];
+    }
+    let mut models: Vec<String> = FALLBACK_MODELS.iter().map(|m| (*m).to_owned()).collect();
+    if !models.iter().any(|m| m == current) {
+        models.insert(0, current.to_owned());
+    }
+    models
+}
+
+/// The filtered indices point into the full, provider-ordered list.
 pub(super) struct ModelPicker {
     step: Step,
-    models: Vec<String>,
+    models: Vec<ModelRow>,
+    visible: Vec<usize>,
+    filter: String,
     model_idx: usize,
-    /// `None` only when the model offers no efforts (no `reasoning` field sent).
     efforts: Vec<Option<String>>,
     effort_idx: usize,
 }
 
 impl ModelPicker {
-    /// A picker preselecting the live model and effort. An empty or absent
-    /// `known_models` falls back to the static pair plus the live model; a
-    /// discovered list that lacks the live model leaves it out.
     pub(super) fn new(
         current_model: &str,
         current_effort: Option<&str>,
-        known_models: Option<&[String]>,
+        known: Option<&[String]>,
     ) -> Self {
-        let models = match known_models {
-            Some(known) if !known.is_empty() => {
-                let mut listed = listed_models(
-                    known,
-                    current_model,
-                    model_catalog::is_preferred,
-                    model_catalog::is_representative,
-                );
-                if sakanacode_core::providers::configured().len() > 1 {
-                    // Stable sort retains each provider's preferred-first order.
-                    listed.sort_by_key(|id| {
-                        sakanacode_core::providers::selection(id)
-                            .ok()
-                            .map(|(p, _)| &p.id)
-                    });
-                }
-                // Never an empty list: the selection indexes into it.
-                if listed.is_empty() {
-                    known.to_vec()
-                } else {
-                    listed
-                }
-            }
-            _ if sakanacode_core::providers::configured().len() > 1 => {
-                vec![current_model.to_owned()]
-            }
-            _ => {
-                let mut models: Vec<String> =
-                    FALLBACK_MODELS.iter().map(|m| (*m).to_string()).collect();
-                if !models.iter().any(|m| m == current_model) {
-                    models.insert(0, current_model.to_string());
-                }
-                models
-            }
-        };
-        let model_idx = models.iter().position(|m| m == current_model).unwrap_or(0);
-
+        let models = choices(current_model, known);
+        let visible = (0..models.len()).collect();
+        let model_idx = models
+            .iter()
+            .position(|m| m.reference == current_model)
+            .unwrap_or(0);
         let efforts = effort_rows(current_model);
         let effort_idx = efforts
             .iter()
             .position(|e| e.as_deref() == current_effort)
             .unwrap_or(0);
-
         Self {
             step: Step::Model,
             models,
+            visible,
+            filter: String::new(),
             model_idx,
             efforts,
             effort_idx,
         }
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.visible
+            .get(self.model_idx)
+            .map(|&i| self.models[i].reference.as_str())
+    }
+
+    pub(super) fn is_model_step(&self) -> bool {
+        matches!(self.step, Step::Model)
+    }
+
+    fn refilter(&mut self, selected: Option<&str>) {
+        let needle = self.filter.to_lowercase();
+        self.visible = self
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.search_key.contains(&needle))
+            .map(|(i, _)| i)
+            .collect();
+        self.model_idx = self
+            .visible
+            .iter()
+            .position(|&i| Some(self.models[i].reference.as_str()) == selected)
+            .unwrap_or(0);
+    }
+
+    pub(super) fn edit_filter(&mut self, edit: impl FnOnce(&mut String)) {
+        if self.is_model_step() {
+            let selected = self.model().map(str::to_owned);
+            edit(&mut self.filter);
+            self.refilter(selected.as_deref());
+        }
+    }
+
+    /// Discovery can finish while either step is open. Never silently apply
+    /// a removed model or a removed effort on the next Enter.
+    pub(super) fn refresh(&mut self, current: &str, known: &[String]) {
+        let selected = self.model().map(str::to_owned);
+        self.models = choices(current, Some(known));
+        self.refilter(selected.as_deref());
+        if !self.is_model_step() {
+            if self.model() == selected.as_deref() {
+                if let Some(model) = selected {
+                    self.set_efforts(&model);
+                    if self.efforts.len() > 1 {
+                        return;
+                    }
+                }
+            }
+            self.step = Step::Model;
+        }
+    }
+
+    fn set_efforts(&mut self, model: &str) {
+        let selected = self.efforts[self.effort_idx].take();
+        self.efforts = effort_rows(model);
+        self.effort_idx = self
+            .efforts
+            .iter()
+            .position(|e| *e == selected)
+            .or_else(|| {
+                let default = model_catalog::default_reasoning_effort(model);
+                self.efforts.iter().position(|e| *e == default)
+            })
+            .unwrap_or(0);
     }
 
     /// A picker opened on the effort step for the live model, for `/effort`.
@@ -140,35 +242,29 @@ impl ModelPicker {
     /// Move the current list's selection by `delta`, wrapping.
     pub(super) fn move_sel(&mut self, delta: isize) {
         let (idx, len) = match self.step {
-            Step::Model => (&mut self.model_idx, self.models.len()),
+            Step::Model => (&mut self.model_idx, self.visible.len()),
             Step::Effort => (&mut self.effort_idx, self.efforts.len()),
         };
-        *idx = (*idx as isize + delta).rem_euclid(len as isize) as usize;
+        if len > 0 {
+            *idx = (*idx as isize + delta).rem_euclid(len as isize) as usize;
+        }
     }
 
     /// Enter: step from the model list to the effort list, then finish.
-    /// Returns the pick `(model, effort)` when the second step confirms.
+    /// With no choice of effort, confirm from the model step itself.
     pub(super) fn advance(&mut self) -> Option<(String, Option<String>)> {
         match self.step {
             Step::Model => {
-                // The picked model's efforts, keeping the selection if offered.
-                let selected = self.efforts[self.effort_idx].take();
-                let model = &self.models[self.model_idx];
-                self.efforts = effort_rows(model);
-                self.effort_idx = self
-                    .efforts
-                    .iter()
-                    .position(|e| *e == selected)
-                    .or_else(|| {
-                        let default = model_catalog::default_reasoning_effort(model);
-                        self.efforts.iter().position(|e| *e == default)
-                    })
-                    .unwrap_or(0);
+                let model = self.model()?.to_owned();
+                self.set_efforts(&model);
+                if self.efforts.len() == 1 {
+                    return Some((model, self.efforts[0].clone()));
+                }
                 self.step = Step::Effort;
                 None
             }
             Step::Effort => Some((
-                self.models[self.model_idx].clone(),
+                self.model()?.to_owned(),
                 self.efforts[self.effort_idx].clone(),
             )),
         }
@@ -177,8 +273,9 @@ impl ModelPicker {
     /// The step's name, which titles the modal.
     pub(super) fn title(&self) -> String {
         match self.step {
-            Step::Model => "Model".to_string(),
-            Step::Effort => format!("Reasoning effort for {}", self.models[self.model_idx]),
+            Step::Model if self.filter.is_empty() => "Model".to_string(),
+            Step::Model => format!("Model · filter: {}", self.filter),
+            Step::Effort => format!("Reasoning effort for {}", self.model().unwrap_or_default()),
         }
     }
 
@@ -201,16 +298,15 @@ impl ModelPicker {
     /// The current step's list, one marked row per choice.
     pub(super) fn rows(&self) -> Vec<Line<'static>> {
         let rows: Vec<(String, String)> = match self.step {
+            Step::Model if self.visible.is_empty() => {
+                return vec![Line::raw("  No matching models")]
+            }
             Step::Model => self
-                .models
+                .visible
                 .iter()
-                .map(|m| {
-                    let name = sakanacode_core::providers::selection(m)
-                        .ok()
-                        .filter(|(p, _)| p.is_chatgpt())
-                        .and_then(|(_, slug)| sakanacode_core::chatgpt::display_name(slug))
-                        .unwrap_or_default();
-                    (m.clone(), name)
+                .map(|&i| {
+                    let model = &self.models[i];
+                    (model.reference.clone(), model.name.clone())
                 })
                 .collect(),
             Step::Effort => self
@@ -255,6 +351,47 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn only_the_bundled_provider_gets_the_fugu_fallback() {
+        let sakana = sakanacode_core::providers::bundled();
+        assert_eq!(
+            fallback_models("fugu", std::slice::from_ref(sakana)),
+            ["fugu", "fugu-ultra"]
+        );
+        let mut other = sakana.clone();
+        other.id = "opencode-go".to_owned();
+        assert_eq!(fallback_models("kimi-k3", &[other]), ["kimi-k3"]);
+    }
+
+    #[test]
+    fn a_filtered_selection_survives_refresh_by_id_not_by_index() {
+        let known = ["alpha", "old-pro", "beta-pro"].map(String::from);
+        let mut picker = ModelPicker::new("alpha", None, Some(&known));
+        picker.edit_filter(|q| q.push_str("-PrO"));
+        picker.move_sel(1);
+        assert_eq!(picker.model(), Some("beta-pro"));
+        picker.refresh("alpha", &["beta-pro".into(), "new-pro".into()]);
+        assert_eq!(picker.model(), Some("beta-pro"));
+        assert_eq!(picker.selected(), 0);
+        assert_eq!(picker.rows().len(), 2);
+
+        picker.advance();
+        assert!(!picker.is_model_step());
+        picker.refresh("alpha", &["new-pro".into()]);
+        assert!(picker.is_model_step(), "removed model cannot be confirmed");
+        assert_eq!(picker.model(), Some("new-pro"));
+        assert!(picker.title().contains("-PrO"));
+        picker.edit_filter(|q| q.push('魚'));
+        picker.refresh("alpha", &["new-pro".into()]);
+        picker.move_sel(-1);
+        assert_eq!(picker.advance(), None);
+        assert!(flat(&picker.rows())[0].contains("No matching models"));
+        picker.edit_filter(|q| {
+            q.pop();
+        });
+        assert_eq!(picker.model(), Some("new-pro"));
     }
 
     #[test]
