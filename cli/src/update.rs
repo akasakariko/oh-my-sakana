@@ -99,26 +99,40 @@ async fn update_from(
     // Pin both downloads to the same tag, even if another release is published.
     let url = format!("{download_root}/v{latest}/{name}");
     let stderr = io::stderr();
-    let interactive = stderr.is_terminal() && std::env::var_os("CI").is_none();
-    if !interactive {
-        eprintln!("Downloading {name}…");
-    }
-    let checksum = fetch(client, &format!("{url}.sha256"), CHECK_TIMEOUT, 1024).await?;
-    let archive = if interactive {
-        let mut progress = DownloadProgress::new(stderr);
-        fetch_with_progress(
-            client,
-            &url,
-            DOWNLOAD_TIMEOUT,
-            MAX_ARCHIVE,
-            |received, total, finished| {
-                progress.draw(received, total, finished, Instant::now());
-            },
-        )
-        .await?
+    let columns = if stderr.is_terminal()
+        && std::env::var_os("CI").is_none()
+        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
+    {
+        stderr_columns()
     } else {
-        fetch(client, &url, DOWNLOAD_TIMEOUT, MAX_ARCHIVE).await?
+        0
     };
+    let mut progress = if columns > "Fetch".len() {
+        let mut progress = DownloadProgress::new(stderr);
+        // The checksum request and archive headers might take a while even
+        // before there is anything to count. Clear the line on either error.
+        progress.waiting(columns);
+        Some(progress)
+    } else {
+        eprintln!("Downloading {name}…");
+        None
+    };
+
+    let checksum = fetch(client, &format!("{url}.sha256"), CHECK_TIMEOUT, 1024).await?;
+    let archive = fetch_with_progress(
+        client,
+        &url,
+        DOWNLOAD_TIMEOUT,
+        MAX_ARCHIVE,
+        |received, total, finished| {
+            if let Some(progress) = progress.as_mut() {
+                progress.draw(received, total, finished, stderr_columns(), Instant::now());
+            }
+        },
+    )
+    .await?;
+    let interactive = progress.is_some();
+    drop(progress);
     if interactive {
         eprintln!("Verifying and installing OMS {latest}…");
     }
@@ -175,10 +189,34 @@ async fn fetch_with_progress(
     Ok(bytes)
 }
 
+#[cfg(unix)]
+fn stderr_columns() -> usize {
+    // Use the actual output fd: stdout may be redirected, and there may be
+    // no controlling tty. A failed query (or zero columns) disables the bar.
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ writes to a live winsize and does not retain it.
+    if unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) } == 0 {
+        usize::from(size.ws_col)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(unix))]
+fn stderr_columns() -> usize {
+    crossterm::terminal::size().map_or(0, |(columns, _)| usize::from(columns))
+}
+
 struct DownloadProgress<W: Write> {
     output: W,
-    last_draw: Option<Instant>,
+    last_draw: Option<(Instant, usize)>,
     frame: usize,
+    visible: bool,
 }
 
 impl<W: Write> DownloadProgress<W> {
@@ -187,55 +225,121 @@ impl<W: Write> DownloadProgress<W> {
             output,
             last_draw: None,
             frame: 0,
+            visible: false,
         }
     }
 
-    fn draw(&mut self, received: usize, total: Option<u64>, finished: bool, now: Instant) {
-        if !finished
-            && self
-                .last_draw
-                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100))
+    fn waiting(&mut self, columns: usize) {
+        let line = ["Downloading OMS...", "Downloading...", "Fetch"]
+            .into_iter()
+            .find(|line| line.len() < columns);
+        self.write_line(line);
+    }
+
+    fn draw(
+        &mut self,
+        received: usize,
+        total: Option<u64>,
+        finished: bool,
+        columns: usize,
+        now: Instant,
+    ) {
+        // Render the first response immediately after the waiting label and
+        // re-fit whenever the terminal changes size. Only byte updates at
+        // the same width are rate limited.
+        if received != 0
+            && !finished
+            && self.last_draw.is_some_and(|(last, old_columns)| {
+                old_columns == columns && now.duration_since(last) < Duration::from_millis(100)
+            })
         {
             return;
         }
-        let received = received as u64;
-        let line = if let Some(total) = total {
-            // Don't advertise completion until the HTTP body reaches EOF.
-            let percent =
-                (received.saturating_mul(100) / total).min(if finished { 100 } else { 99 });
-            let filled = usize::try_from(percent * 16 / 100).expect("bar has 16 cells");
-            format!(
-                "Downloading OMS [{}{}] {percent:>3}%  {} / {}",
-                "█".repeat(filled),
-                "░".repeat(16 - filled),
-                format_bytes(received),
-                format_bytes(total)
-            )
-        } else {
-            let frame = ['|', '/', '-', '\\'][self.frame % 4];
-            format!("Downloading OMS {frame}  {}", format_bytes(received))
-        };
-        self.frame += 1;
-        self.last_draw = Some(now);
-        // A terminal error should not interrupt installation.
-        let _ = crossterm::execute!(
-            self.output,
-            crossterm::cursor::MoveToColumn(0),
-            crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
-            crossterm::style::Print(line)
-        );
+        let line = download_line(received as u64, total, finished, self.frame, columns);
+        self.frame = self.frame.wrapping_add(1);
+        self.last_draw = Some((now, columns));
+        self.write_line(line.as_deref());
     }
-}
 
-impl<W: Write> Drop for DownloadProgress<W> {
-    fn drop(&mut self) {
-        if self.last_draw.is_some() {
+    fn write_line(&mut self, line: Option<&str>) {
+        if let Some(line) = line {
+            self.visible = true;
+            // A terminal error should not interrupt installation. Leave the
+            // cursor at the start of the status row, including between frames.
+            let _ = crossterm::execute!(
+                self.output,
+                crossterm::cursor::MoveToColumn(0),
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+                crossterm::style::Print(line),
+                crossterm::cursor::MoveToColumn(0)
+            );
+        } else {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.visible {
+            self.visible = false;
             let _ = crossterm::execute!(
                 self.output,
                 crossterm::cursor::MoveToColumn(0),
                 crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine)
             );
         }
+    }
+}
+
+impl<W: Write> Drop for DownloadProgress<W> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn download_line(
+    received: u64,
+    total: Option<u64>,
+    finished: bool,
+    frame: usize,
+    columns: usize,
+) -> Option<String> {
+    // Leave the last column empty so the row cannot enter a pending wrap.
+    let width = columns.saturating_sub(1);
+    let bytes = format_bytes(received);
+    if let Some(total) = total {
+        // Don't advertise completion until the HTTP body reaches EOF.
+        let percent = (received.saturating_mul(100) / total).min(if finished { 100 } else { 99 });
+        let total = format_bytes(total);
+        let prefix = "Downloading OMS [";
+        let suffix = format!("] {percent:>3}%  {bytes} / {total}");
+        // The block glyphs may be two cells in terminals with wide ambiguous
+        // characters; budget conservatively before falling back to ASCII.
+        let bars = (width.saturating_sub(prefix.len() + suffix.len()) / 2).min(16);
+        if bars >= 4 {
+            let filled = percent as usize * bars / 100;
+            return Some(format!(
+                "{prefix}{}{}{suffix}",
+                "█".repeat(filled),
+                "░".repeat(bars - filled)
+            ));
+        }
+        [
+            format!("Downloading OMS {percent}% {bytes} / {total}"),
+            format!("{percent}% {bytes} / {total}"),
+            format!("{percent}% {bytes}"),
+            format!("{percent}%"),
+        ]
+        .into_iter()
+        .find(|line| line.len() <= width)
+    } else {
+        let frame = ['|', '/', '-', '\\'][frame % 4];
+        [
+            format!("Downloading OMS {frame}  {bytes}"),
+            format!("{frame} {bytes}"),
+            frame.to_string(),
+        ]
+        .into_iter()
+        .find(|line| line.len() <= width)
     }
 }
 
@@ -704,11 +808,17 @@ mod tests {
         let now = Instant::now();
         {
             let mut progress = DownloadProgress::new(&mut output);
-            progress.draw(0, Some(1024), false, now);
-            progress.draw(256, Some(1024), false, now + Duration::from_millis(10));
-            progress.draw(512, Some(1024), false, now + Duration::from_millis(200));
-            progress.draw(1024, Some(1024), false, now + Duration::from_millis(400));
-            progress.draw(1024, Some(1024), true, now + Duration::from_millis(401));
+            progress.draw(0, Some(1024), false, 80, now);
+            progress.draw(256, Some(1024), false, 80, now + Duration::from_millis(10));
+            progress.draw(512, Some(1024), false, 80, now + Duration::from_millis(200));
+            progress.draw(
+                1024,
+                Some(1024),
+                false,
+                80,
+                now + Duration::from_millis(400),
+            );
+            progress.draw(1024, Some(1024), true, 80, now + Duration::from_millis(401));
         }
         let output = String::from_utf8(output).unwrap();
         assert!(!output.contains("25%"));
@@ -720,14 +830,66 @@ mod tests {
         let mut unknown = Vec::new();
         {
             let mut progress = DownloadProgress::new(&mut unknown);
-            progress.draw(0, None, false, now);
-            progress.draw(512, None, false, now + Duration::from_millis(200));
+            progress.draw(0, None, false, 80, now);
+            progress.draw(512, None, false, 80, now + Duration::from_millis(200));
         }
         let unknown = String::from_utf8(unknown).unwrap();
         assert!(unknown.contains("|  0 B"));
         assert!(unknown.contains("/  512 B"));
         assert!(!unknown.contains('%'));
         assert!(unknown.ends_with("\x1b[2K"));
+    }
+
+    #[test]
+    fn progress_frames_fit_a_single_row_even_with_wide_bar_glyphs() {
+        use unicode_width::UnicodeWidthStr;
+
+        for columns in 0..=100 {
+            for (bytes, total) in [(0, Some(1500)), (750, Some(1500)), (1024, None)] {
+                if let Some(line) = download_line(bytes, total, false, 0, columns) {
+                    assert!(line.width_cjk() < columns, "{columns}: {line:?}");
+                }
+            }
+        }
+        assert_eq!(
+            download_line(512, Some(1024), false, 0, 24).as_deref(),
+            Some("50% 512 B / 1.0 KiB")
+        );
+        assert_eq!(
+            download_line(1024, Some(1024), true, 0, 6).as_deref(),
+            Some("100%")
+        );
+        assert_eq!(
+            download_line(1024, None, false, 1, 12).as_deref(),
+            Some("/ 1.0 KiB")
+        );
+        assert!(download_line(0, Some(1024), false, 0, 0).is_none());
+    }
+
+    #[test]
+    fn waiting_and_resized_progress_rows_are_cleared_on_drop() {
+        let mut waiting = Vec::new();
+        {
+            let mut progress = DownloadProgress::new(&mut waiting);
+            progress.waiting(12);
+        }
+        let waiting = String::from_utf8(waiting).unwrap();
+        assert!(waiting.contains("Fetch"));
+        assert!(waiting.ends_with("\x1b[2K"));
+
+        let now = Instant::now();
+        let mut output = Vec::new();
+        {
+            let mut progress = DownloadProgress::new(&mut output);
+            progress.waiting(80);
+            progress.draw(0, Some(1024), false, 80, now);
+            progress.draw(512, Some(1024), false, 24, now);
+        }
+        let output = String::from_utf8(output).unwrap();
+        let positions =
+            ["Downloading OMS...", "  0%", "50% 512 B / 1.0 KiB"].map(|s| output.find(s).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(output.ends_with("\x1b[2K"));
     }
 
     fn digest(name: &str, archive: &[u8]) -> Vec<u8> {
