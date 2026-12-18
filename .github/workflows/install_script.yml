@@ -163,6 +163,15 @@ jobs:
 
           $server = Start-Process python -ArgumentList '-m','http.server',"$port",'--bind','127.0.0.1','--directory',$web -PassThru -WindowStyle Hidden
           try {
+            foreach ($attempt in 1..50) {
+              try {
+                Invoke-WebRequest -Uri "$url/latest" -UseBasicParsing | Out-Null
+                break
+              } catch {
+                if ($attempt -eq 50) { throw }
+                Start-Sleep -Milliseconds 200
+              }
+            }
             $installer = Join-Path $work 'install.ps1'
             $script = (Get-Content -Raw install.ps1).Replace(
               'https://github.com/$repo/releases/latest/download', "$url/install")
