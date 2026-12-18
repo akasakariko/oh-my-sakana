@@ -88,6 +88,10 @@ impl Meter {
         self.thinking = active;
     }
 
+    pub(super) fn has_report(&self) -> bool {
+        self.current.input.is_some() || self.current.output.is_some()
+    }
+
     /// Last input side actually reported by this attempt, including zero.
     pub(super) fn reported_input(&self) -> Option<u64> {
         self.current.input

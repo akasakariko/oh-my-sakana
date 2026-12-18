@@ -294,23 +294,23 @@ impl Session {
             );
         let path = transcript.path();
         let mut observation = None;
-        let (history, queued, accepted) = match transcript::read_records(path) {
-            Ok(records) => {
-                observation =
-                    Self::restore_observation(&records, agent_state.client().catalog_ref());
-                restore(records)
-            }
-            // No file yet: a new session.
-            Err(_) if !path.exists() => (Vec::new(), Vec::new(), VecDeque::new()),
-            // Exists but unreadable (corrupt/partial write): log, don't silently drop.
-            Err(e) => {
-                eprintln!(
-                    "sakanacode: unreadable transcript {}: {e:#}; starting fresh",
-                    path.display()
-                );
-                (Vec::new(), Vec::new(), VecDeque::new())
-            }
-        };
+        let (history, queued, accepted) =
+            match transcript::read_for_resume(path, agent_state.client().catalog_ref()) {
+                Ok((records, measured)) => {
+                    observation = measured;
+                    restore(records)
+                }
+                // No file yet: a new session.
+                Err(_) if !path.exists() => (Vec::new(), Vec::new(), VecDeque::new()),
+                // Exists but unreadable (corrupt/partial write): log, don't silently drop.
+                Err(e) => {
+                    eprintln!(
+                        "sakanacode: unreadable transcript {}: {e:#}; starting fresh",
+                        path.display()
+                    );
+                    (Vec::new(), Vec::new(), VecDeque::new())
+                }
+            };
         if history.is_empty() {
             // Nothing to resume: start fresh (this writes the system prompt).
             return Ok(Self::start_fresh(id, transcript, agent_state));
@@ -329,30 +329,6 @@ impl Session {
             .collect();
         *session.accepted.lock().unwrap() = accepted;
         Ok(session)
-    }
-
-    fn restore_observation(
-        records: &[Record],
-        model: Option<&str>,
-    ) -> Option<transcript::ContextObservation> {
-        // Never search past a newer, unattributed sample or compaction.
-        for record in records.iter().rev() {
-            match record {
-                Record::TokenUsage { measurement, .. } => {
-                    return measurement
-                        .as_ref()
-                        .filter(|m| Some(m.model.as_str()) == model)
-                        .cloned()
-                }
-                Record::Compaction { .. } => return None,
-                Record::Message { .. }
-                | Record::Middleware { .. }
-                | Record::Queue { .. }
-                | Record::Accepted { .. }
-                | Record::TurnFailed { .. } => {}
-            }
-        }
-        None
     }
 
     /// Shared constructor. Seeds `context_tokens` from the history so the trigger
@@ -448,7 +424,17 @@ impl Session {
     /// Append to the transcript and, once it is on the log, to the index.
     /// Returns whether it was written, like `Transcript::append`.
     fn append(&self, record: Record) -> bool {
-        let written = self.transcript.append(&record);
+        self.append_with_observation(record, None)
+    }
+
+    fn append_with_observation(
+        &self,
+        record: Record,
+        measurement: Option<&transcript::ContextObservation>,
+    ) -> bool {
+        let written = self
+            .transcript
+            .append_with_observation(&record, measurement);
         if written {
             if let Some(Err(e)) = self
                 .agent_state
@@ -1042,7 +1028,8 @@ impl Session {
         let total_input_tokens = self.token_count.total_input_tokens();
         let total_output_tokens = self.token_count.total_output_tokens();
         let total_cached_input_tokens = self.token_count.total_cached_input_tokens();
-        self.append(
+        let sample = self.token_count.observed_context.lock().unwrap().clone();
+        self.append_with_observation(
             Record::token_usage(
                 context_tokens,
                 context_window,
@@ -1051,8 +1038,8 @@ impl Session {
                 total_input_tokens,
                 total_output_tokens,
                 total_cached_input_tokens,
-            )
-            .with_measurement(self.token_count.observed_context.lock().unwrap().clone()),
+            ),
+            sample.as_ref(),
         );
         let usage_event = EventMsg::TokenUsage {
             context_tokens,
@@ -1907,10 +1894,22 @@ impl LlmStreamHandler for &mut EventEmitter<'_> {
         self.web_search |= response["output"]
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["type"] == "web_search_call"));
-        if let Some(usage) = crate::client::sse_handler::response_usage(&response["usage"]) {
-            self.session.record_usage(&usage);
-            let mut meter = self.session.live_progress.lock().unwrap();
-            meter.usage(Some(usage.prompt_tokens), Some(usage.completion_tokens));
+        let usage = &response["usage"];
+        if let Some(billed) = crate::client::sse_handler::response_usage(usage) {
+            self.session.record_usage(&billed);
+        }
+        // An incomplete model response is a separate, consumed model call
+        // when regenerated. Keep the sides it actually reported even when its
+        // billing object lacks total_tokens. Transport retries still discard.
+        let mut meter = self.session.live_progress.lock().unwrap();
+        let input = usage["input_tokens"].as_u64();
+        let output = usage["output_tokens"].as_u64();
+        if input.is_some() || output.is_some() {
+            meter.usage(input, output);
+        }
+        if self.output_limit || meter.has_report() {
+            // A genuine unmetered max-output call is not a free retry:
+            // its unknown input must stay unknown in the regenerated total.
             meter.finish();
         }
     }
@@ -2323,35 +2322,37 @@ mod tests {
 
     #[test]
     fn replay_context_only_restores_a_scoped_measurement_including_zero() {
-        let bare = Record::token_usage(40, 1000, 850, 0, 0, 0, 0);
+        let cwd = tempfile::tempdir().unwrap();
+        let log = Transcript::open(cwd.path(), "legacy");
+        // Compile-time coverage for users that construct the public variant.
+        let bare = Record::TokenUsage {
+            ts: 1,
+            context_tokens: 40,
+            context_window: 1000,
+            compact_limit: 850,
+            last_output_tokens: 0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cached_input_tokens: 0,
+        };
         let known = transcript::ContextObservation {
             model: "provider-a/shared".into(),
             tokens: 0,
             window: 1000,
         };
-        let actual = bare.clone().with_measurement(Some(known.clone()));
-        // Roundtrip the real JSONL shape. Old records without the optional
-        // field remain valid for audit/budgeting but cannot identify a model.
-        let roundtrip = |record: &Record| {
-            serde_json::from_slice::<Record>(&serde_json::to_vec(record).unwrap()).unwrap()
+        let reading = |model| {
+            transcript::read_for_resume(log.path(), Some(model))
+                .unwrap()
+                .1
         };
-        assert_eq!(
-            Session::restore_observation(&[roundtrip(&bare)], Some("provider-a/shared")),
-            None
-        );
-        let records = [roundtrip(&actual)];
-        assert_eq!(
-            Session::restore_observation(&records, Some("provider-a/shared")),
-            Some(known)
-        );
-        assert_eq!(
-            Session::restore_observation(&records, Some("provider-b/shared")),
-            None
-        );
-        assert_eq!(
-            Session::restore_observation(&[actual, bare], Some("provider-a/shared")),
-            None
-        );
+        assert!(log.append(&bare));
+        assert!(reading("provider-a/shared").is_none());
+        assert!(log.append_with_observation(&bare, Some(&known)));
+        assert_eq!(reading("provider-a/shared"), Some(known));
+        assert!(reading("provider-b/shared").is_none());
+        assert_eq!(transcript::read_records(log.path()).unwrap().len(), 2);
+        assert!(log.append(&bare));
+        assert!(reading("provider-a/shared").is_none());
     }
 
     #[tokio::test]
@@ -4597,6 +4598,50 @@ mod tests {
         let aborted = rx.try_recv().expect("aborted terminal");
         assert!(matches!(aborted.msg, EventMsg::TurnAborted));
         assert_eq!(aborted.id, "sub-2");
+    }
+
+    #[test]
+    fn incomplete_usage_without_total_survives_regeneration_but_not_as_billing() {
+        let (state, _rx) = AgentState::test_default_with_event_rx(LlmClient::new_null());
+        let session = Session::new("incomplete-progress".to_owned(), state);
+        session.live_progress.lock().unwrap().begin("t", false);
+        let mut handler = EventEmitter {
+            id: "t",
+            session: &session,
+            summary: false,
+            retry_count: 0,
+            recover_limits: true,
+            output_limit: false,
+            web_search: false,
+        };
+        let response = serde_json::json!({"incomplete_details":{"reason":"max_output_tokens"},
+            "usage":{"input_tokens":100,"output_tokens":20}});
+        (&mut handler).on_response_incomplete(&response);
+        assert_eq!(session.token_count.total_input_tokens(), 0);
+        let mut progress = session.live_progress.lock().unwrap();
+        progress.begin("t", false);
+        progress.usage(Some(110), Some(10));
+        progress.finish();
+        let p = progress.for_id("t").unwrap();
+        assert_eq!(
+            (p.input_tokens, p.output_tokens, p.estimated_output),
+            (Some(210), Some(30), false)
+        );
+        drop(progress);
+        session
+            .live_progress
+            .lock()
+            .unwrap()
+            .begin("unmetered", false);
+        (&mut handler).on_response_incomplete(
+            &serde_json::json!({"incomplete_details":{"reason":"max_output_tokens"}}),
+        );
+        let mut progress = session.live_progress.lock().unwrap();
+        progress.begin("unmetered", false);
+        progress.usage(Some(110), Some(10));
+        let p = progress.for_id("unmetered").unwrap();
+        drop(progress);
+        assert_eq!((p.input_tokens, p.output_tokens), (None, None));
     }
 
     /// `record_usage` folds each completed call into the metrics: the context

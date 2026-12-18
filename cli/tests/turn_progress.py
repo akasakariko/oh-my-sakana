@@ -31,6 +31,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if self.path != "/responses":
             return self.send_error(404)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.server.phase == "reject":
+            return self.send_error(400, "local fixture rejection")
         if self.server.phase == "retry":
             self.server.phase = "healthy"
             return self.send_error(503)
@@ -45,6 +47,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
 
         gates = self.server.gates
+        if self.server.phase == "longhistory":
+            send("response.output_text.delta", delta="large restored context " * 400)
+            send("response.completed", response={"usage": {"input_tokens":300,"output_tokens":2000,"total_tokens":2300}})
+            return
         if self.server.phase in ("compact", "compactmetered", "postcompact"):
             n = 2300 if self.server.phase == "compactmetered" else 3000
             response = {} if self.server.phase == "compact" else {
@@ -131,35 +137,64 @@ def exercise(binary, root, server):
             return re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", pending).decode(errors="replace")
 
         def force_footer(columns):
+            # Discard already queued animation/output before asking for a
+            # full repaint. Inspect the status after the latest composer, not
+            # a transient Compacting… label in the transcript or earlier frames.
+            while select.select([fd], [], [], 0)[0]:
+                os.read(fd, 65536)
             pending.clear()
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
             text = collect(0.8)
             assert "Ask OMS" in text, "PTY did not repaint the footer"
-            return text
+            return text.rsplit("Ask OMS", 1)[1]
+
+        def wait_hidden_footer(columns):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                text = force_footer(columns)
+                if "context used" not in text:
+                    return
+                columns = 120 if columns != 120 else 124
+            raise AssertionError(f"unknown context remained in the settled footer: {text[-500:]}")
 
         wait_for("Ask OMS")
+        log = next((work / ".sakana/sessions").glob("*.jsonl"))
+
+        def usage_rows():
+            # Do not parse a still-being-appended final line.
+            return [r for r in map(json.loads, log.read_bytes().split(b"\n")[:-1])
+                    if r["type"] == "token_usage"]
+
+        def wait_usage(after, check):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                for r in usage_rows()[after:]:
+                    if check(r):
+                        return r
+                time.sleep(0.025)
+            raise AssertionError(f"matching settled usage after index {after} was not recorded")
+
         enter("First call, no usage")
         wait_for("unmeteredanswer")
-        collect(0.4)
+        wait_usage(0, lambda r: "measurement" not in r)
         assert "context used" not in force_footer(119), "history seed displayed as measured tokens"
         server.phase = "zero"
+        mark = len(usage_rows())
         enter("observed zero")
         wait_for("0% context used")
-        collect(0.25)
+        wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 0)
         server.phase = "inputonly"
+        mark = len(usage_rows())
         enter("no output or total usage")
         wait_for("12% context used")
-        collect(0.25)
-        log = next((work / ".sakana/sessions").glob("*.jsonl"))
-        last = [r for r in map(json.loads, log.read_text().splitlines()) if r["type"] == "token_usage"][-1]
-        assert last["measurement"]["tokens"] == 1200 and last["total_output_tokens"] == 0
+        last = wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 1200)
+        assert last["total_output_tokens"] == 0
         server.phase = "unmetered"
+        mark = len(usage_rows())
         enter("a materially different accepted prompt " * 10)
         wait_for("unmeteredanswer")
-        collect(0.4)
+        wait_usage(mark, lambda r: "measurement" not in r)
         assert "context used" not in force_footer(122), "an unmetered prompt reused an older input measurement"
-        usages = [r for r in map(json.loads, log.read_text().splitlines()) if r["type"] == "token_usage"]
-        assert "measurement" not in usages[-1]
         server.phase = "retry"
         enter("inspect note.txt")
         wait_for("Retrying…")
@@ -192,7 +227,8 @@ def exercise(binary, root, server):
     # resume must recover its token sample; a different model must hide it.
     logs = list((work / ".sakana/sessions").glob("*.jsonl"))
     assert len(logs) == 1, logs
-    for model, visible, compact in [("local", True, False), ("second", False, False), ("local", True, True)]:
+    for model, percent, mode in [("local", 24, "resume"), ("second", None, "cross"),
+                                 ("local", 24, "compact"), ("local", 3, "budget")]:
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(work)
@@ -202,22 +238,41 @@ def exercise(binary, root, server):
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
             wait_for("Ask OMS")
             text = force_footer(118)
-            assert ("24% context used" in text) == visible, (model, text[-700:])
-            if not visible:
+            if percent is None:
                 assert "context used" not in text
-            if compact:
+            else:
+                assert f"{percent}% context used" in text, (model, text[-700:])
+            if mode == "compact":
                 for i, kind in enumerate(("compact", "compactmetered")):
                     server.phase = kind
+                    mark = len(usage_rows())
                     enter("/compact")
                     wait_for("Compacted ")
-                    collect(0.3)
-                    assert "context used" not in force_footer(121 + i), "estimated compacted history shown as measured"
-                    usages = [r for r in map(json.loads, logs[0].read_text().splitlines()) if r["type"] == "token_usage"]
-                    assert "measurement" not in usages[-1], "compaction estimate persisted as a measurement"
+                    wait_usage(mark, lambda r: "measurement" not in r)
+                    wait_hidden_footer(121 + i)
                     server.phase = "postcompact"
+                    mark = len(usage_rows())
                     enter("next measured turn")
                     wait_for("30% context used")
-                    collect(0.3)
+                    wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 3000)
+                server.phase = "longhistory"
+                mark = len(usage_rows())
+                enter("prepare a longer response")
+                wait_for("3% context used")
+                wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 300)
+            if mode == "budget":
+                # The resumed model's previous measured prompt is small; the
+                # core's current budget includes the intervening large reply.
+                server.phase = "reject"
+                mark = len(usage_rows())
+                enter("a rejected request")
+                wait_usage(mark, lambda r: r["context_tokens"] > 1024
+                           and r.get("measurement", {}).get("tokens") == 300)
+                server.phase = "compact"
+                mark = len(usage_rows())
+                enter("/compact")
+                wait_for("Compacted ")
+                wait_usage(mark, lambda r: "measurement" not in r)
         finally:
             try:
                 os.kill(pid, signal.SIGKILL)
@@ -236,4 +291,4 @@ if __name__ == "__main__":
             exercise(str(Path(sys.argv[1]).resolve()), Path(tmp), server)
         finally:
             server.shutdown()
-    print("PASS: live turn totals, retry reasoning, unmetered footer, model switching, restart/resume and compaction remeasurement")
+    print("PASS: live turn totals, retry reasoning, unmetered footer, model switching, restart/resume, compaction remeasurement and independent budgets")

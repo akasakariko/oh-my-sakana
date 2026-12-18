@@ -531,9 +531,6 @@ impl App {
     /// Poll the foreground turn only; replayed and stale submissions cannot leak usage.
     pub fn sync_live_progress(&mut self, convo: &sakanacode_core::session::client::Conversation) {
         self.measured_context = convo.measured_context(&self.model);
-        if let Some((tokens, _)) = self.measured_context {
-            self.context_tokens = Some(tokens);
-        }
         match &mut self.op {
             op::Operation::Turn(t) => {
                 if let Some(p) = convo.turn_progress(&t.id) {
