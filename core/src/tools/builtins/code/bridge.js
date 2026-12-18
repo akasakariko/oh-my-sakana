@@ -61,9 +61,15 @@ const bridge = (() => {
         output += separator + clipped;
     }
     return Object.freeze({
-        async start(fn) {
+        async start(fn, editing) {
             try {
                 const value = await fn(tools, text);
+                if (editing) {
+                    if (typeof value?.path !== "string" || typeof value?.content !== "string")
+                        throw new TypeError("code_edit must return {path,content}");
+                    result = {write: value};
+                    return;
+                }
                 if (value !== undefined) text(value);
                 result = {output, truncated};
             } catch (error) {

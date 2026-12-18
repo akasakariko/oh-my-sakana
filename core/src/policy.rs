@@ -272,6 +272,28 @@ impl Policy {
             .with_context(|| format!("Failed to write file {}", path.display()))
     }
 
+    /// Intersect the session's lexical and resolved write checks with an
+    /// independently confined project write, even for a full-access session.
+    pub(crate) fn fixed_project_write(
+        &self,
+        cwd: &Path,
+        rel: &Path,
+        content: &[u8],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            rel.file_name().is_some()
+                && rel
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "expected a relative project file"
+        );
+        let project = resolve_symlinks(cwd).context("project directory unavailable")?;
+        let actual = project.join(rel);
+        let (root, sub) = self.locate_write(&cwd.join(rel), false)?;
+        anyhow::ensure!(root.join(sub) == actual, "redirected write target");
+        Self::workspace_write([project]).confined_write_nofollow(&actual, content)
+    }
+
     /// Apply a reviewed, fixed-path edit. Unlike ordinary file-tool writes,
     /// neither a redirected parent nor a symlinked leaf is an acceptable
     /// substitute for the path the user reviewed.
