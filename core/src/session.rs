@@ -1190,7 +1190,7 @@ impl Session {
 
     // BELOW ARE UTILITY FUNCTION FOR ENGINE IMPLEMENTATION
 
-    fn middleware_turn_context<'a>(&'a self, id: &'a str) -> MiddlewareTurnContext<'a> {
+    pub(crate) fn middleware_turn_context<'a>(&'a self, id: &'a str) -> MiddlewareTurnContext<'a> {
         tool_context(&self.agent_state, self.id(), id, self.is_subagent)
     }
 

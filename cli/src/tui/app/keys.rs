@@ -362,8 +362,8 @@ impl App {
             // Never persist learning inputs or single-use approval IDs. When
             // signed out, the composer is the only copy of a rejected /learn.
             let learning = name == "learn";
-            // Even a mistaken /login <key> must not reach prompt history.
-            if !learning && name != "login" {
+            // Never persist learning inputs, credentials, or ephemeral `/btw` side questions.
+            if !learning && name != "login" && name != "btw" {
                 self.remember(&text);
             }
             if !learning || !self.signed_out() {

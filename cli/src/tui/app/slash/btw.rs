@@ -271,4 +271,28 @@ mod tests {
         assert!(matches!(app.op, Operation::Turn(ref t) if t.id == "turn-1"));
         assert_eq!(app.transcript.blocks().len(), blocks_before);
     }
+
+    #[tokio::test]
+    async fn btw_is_excluded_from_persistent_prompt_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = mk_in(tmp.path().to_path_buf());
+
+        typ(&mut app, "/btw secret side question");
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(
+            app.take_request(),
+            Some(Request::Btw("secret side question".into()))
+        );
+
+        assert_eq!(app.history.prev(""), None);
+        let reloaded = crate::history::History::load(tmp.path());
+        assert!(
+            reloaded
+                .entries()
+                .iter()
+                .all(|entry| !entry.contains("/btw")),
+            "unexpected /btw entry persisted in prompt history: {:?}",
+            reloaded.entries()
+        );
+    }
 }

@@ -459,6 +459,55 @@ impl MiddlewareHost {
         (messages, short_circuit, audit.into_nonempty())
     }
 
+    /// Run `model.before_call` hooks against a cloned snapshot of middleware
+    /// state without mutating/persisting session state or returning transcript
+    /// audit records. Used by `/btw` side questions so message redaction and
+    /// local short-circuit replies apply without writing side data to the
+    /// main trajectory.
+    pub(crate) async fn reduce_model_request_ephemeral(
+        &self,
+        turn: MiddlewareTurnContext<'_>,
+        mut messages: Vec<Message>,
+    ) -> (Vec<Message>, Option<Message>) {
+        let handlers = self.handlers(POINT_MODEL_BEFORE_CALL);
+        if handlers.is_empty() {
+            return (messages, None);
+        }
+        let mut audit = MiddlewarePointAudit::new(POINT_MODEL_BEFORE_CALL);
+        let _guard = self.invoke_lock.lock().await;
+        let mut state = self
+            .state
+            .lock()
+            .expect("middleware state poisoned")
+            .clone();
+        let mut tools = Vec::new();
+        let mut short_circuit = None;
+        for imp in &handlers {
+            let payload = MiddlewareEventPayload::model_before_call(
+                messages.iter().map(Into::into).collect(),
+                Vec::new(),
+            );
+            let actions = imp
+                .invoke_one(
+                    POINT_MODEL_BEFORE_CALL,
+                    &turn,
+                    payload,
+                    &mut state,
+                    &mut audit,
+                )
+                .await;
+            apply_model_before_actions(
+                imp.id(),
+                actions,
+                &mut messages,
+                &mut tools,
+                &mut short_circuit,
+                &mut audit,
+            );
+        }
+        (messages, short_circuit)
+    }
+
     /// The audit stores each replaced reply serialized whole (`before`) —
     /// including its `tool_calls`, so a rewrite that tampers with tool
     /// invocations leaves a trace.

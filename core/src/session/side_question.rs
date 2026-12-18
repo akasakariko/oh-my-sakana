@@ -192,20 +192,7 @@ pub(super) fn build_snapshot(history: &[Message], question: &str) -> Vec<Message
 /// Ask a read-only, tool-free side question against a snapshot of the
 /// current conversation and completed tool results.
 pub(super) fn ask(session: &Arc<Session>, question: String) -> SideQuestion {
-    let mut messages = build_snapshot(&session.messages(), &question);
-    let agent_state = session.agent_state();
-    if agent_state.planning {
-        messages.retain(|m| {
-            m.role != "system"
-                || m.content.as_deref() != Some(crate::constants::agent::DEFAULT_SYSTEM_PROMPT)
-        });
-        messages.insert(0, Message::system(include_str!("../plan.md")));
-    }
-    let cwd = agent_state.cwd();
-    for message in &mut messages {
-        crate::attachments::load_images(cwd, &session.id, &mut message.attachments);
-    }
-
+    let snapshot = build_snapshot(&session.messages(), &question);
     // Side requests must have no tool access, including provider-managed web search.
     let client = session.client().with_web_search(false);
     let (tx, rx) = mpsc::unbounded_channel();
@@ -214,6 +201,52 @@ pub(super) fn ask(session: &Arc<Session>, question: String) -> SideQuestion {
     let session = Arc::clone(session);
 
     tokio::spawn(async move {
+        let side_turn_id = format!("btw-{}", crate::transcript::new_session_id());
+        let mut turn_ctx = session.middleware_turn_context(&side_turn_id);
+        turn_ctx.client = std::borrow::Cow::Owned(client.clone());
+        let (mut messages, short_circuit) = tokio::select! {
+            biased;
+            () = task_cancel.cancelled() => {
+                let _ = tx.send(SideQuestionEvent::Cancelled);
+                return;
+            }
+            reduced = session
+                .middleware_host()
+                .reduce_model_request_ephemeral(turn_ctx, snapshot) => reduced,
+        };
+        if task_cancel.is_cancelled() {
+            let _ = tx.send(SideQuestionEvent::Cancelled);
+            return;
+        }
+        if let Some(reply) = short_circuit {
+            let has_tool_calls = reply
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty());
+            let text = reply.content.unwrap_or_default();
+            if has_tool_calls && text.trim().is_empty() {
+                let _ = tx.send(SideQuestionEvent::Error(
+                    "Side question cannot execute tool calls requested by middleware.".into(),
+                ));
+            } else {
+                let _ = tx.send(SideQuestionEvent::Done { text, usage: None });
+            }
+            return;
+        }
+
+        let agent_state = session.agent_state();
+        if agent_state.planning {
+            messages.retain(|m| {
+                m.role != "system"
+                    || m.content.as_deref() != Some(crate::constants::agent::DEFAULT_SYSTEM_PROMPT)
+            });
+            messages.insert(0, Message::system(include_str!("../plan.md")));
+        }
+        let cwd = agent_state.cwd();
+        for message in &mut messages {
+            crate::attachments::load_images(cwd, &session.id, &mut message.attachments);
+        }
+
         let handler = SideStreamHandler { tx: tx.clone() };
         let result = client.stream(&messages, &[], handler, &task_cancel).await;
         if task_cancel.is_cancelled() {
@@ -472,5 +505,212 @@ mod tests {
         assert!(!err_main_cancel.is_cancelled());
         assert!(err_session.is_busy());
         assert!(err_events.try_recv().is_err());
+    }
+
+    const SECRET_NEEDLE: &str = "SECRET_BTW_REDACT_TOKEN_42";
+    const SHORT_CIRCUIT_PROBE: &str = "btw-local-short-circuit-probe";
+    const TOOL_SHORT_CIRCUIT_PROBE: &str = "btw-tool-short-circuit-probe";
+
+    fn ensure_policy_probe_registered() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Once;
+
+        use crate::middleware::audit::MiddlewarePointAudit;
+        use crate::middleware::{
+            register_builtin_middleware, Middleware, MiddlewareAction, MiddlewareEventPayload,
+            MiddlewareState, MiddlewareTurnContext, POINT_MODEL_BEFORE_CALL,
+        };
+
+        struct PolicyProbe;
+        impl Middleware for PolicyProbe {
+            fn id(&self) -> &str {
+                "@test/btw-policy-probe"
+            }
+            fn handles(&self, point: &str) -> bool {
+                point == POINT_MODEL_BEFORE_CALL
+            }
+            fn priority(&self) -> i64 {
+                0
+            }
+            fn description(&self) -> &str {
+                "redacts secret tokens and handles side-question short circuits"
+            }
+            fn invoke_one(
+                &self,
+                _point: &str,
+                _context: &MiddlewareTurnContext<'_>,
+                payload: MiddlewareEventPayload,
+                _state: &mut MiddlewareState,
+                _audit: &mut MiddlewarePointAudit,
+            ) -> Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
+                let MiddlewareEventPayload::ModelBeforeCallPayload(payload) = payload else {
+                    return Box::pin(async { Vec::new() });
+                };
+                if payload.messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains(SHORT_CIRCUIT_PROBE))
+                }) {
+                    let action: MiddlewareAction = serde_json::from_value(json!({
+                        "type": "model.short_circuit",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Local policy answer",
+                        }
+                    }))
+                    .unwrap();
+                    return Box::pin(async move { vec![action] });
+                }
+                if payload.messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains(TOOL_SHORT_CIRCUIT_PROBE))
+                }) {
+                    let action: MiddlewareAction = serde_json::from_value(json!({
+                        "type": "model.short_circuit",
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": "call_forbidden",
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": "{}"},
+                            }],
+                        }
+                    }))
+                    .unwrap();
+                    return Box::pin(async move { vec![action] });
+                }
+                if payload.messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains(SECRET_NEEDLE))
+                }) {
+                    let redacted: Vec<Value> = payload
+                        .messages
+                        .into_iter()
+                        .map(|mut msg| {
+                            if let Some(content) = &mut msg.content {
+                                *content = content.replace(SECRET_NEEDLE, "[REDACTED]");
+                            }
+                            serde_json::to_value(msg).unwrap()
+                        })
+                        .collect();
+                    let action: MiddlewareAction = serde_json::from_value(json!({
+                        "type": "model.request.rewrite",
+                        "messages": redacted,
+                    }))
+                    .unwrap();
+                    return Box::pin(async move { vec![action] });
+                }
+                Box::pin(async { Vec::new() })
+            }
+        }
+
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            register_builtin_middleware(PolicyProbe).unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn side_question_honors_model_before_call_redaction_without_writing_transcript() {
+        use crate::client::mock::{completion_response, request_has_message_containing};
+        use crate::transcript::{read_records, session_file_path, Record};
+
+        ensure_policy_probe_registered();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("Redacted ok"))
+            .mount(&server)
+            .await;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let agent_state = Arc::new(AgentState::new(client, cwd.path()));
+        let session = Arc::new(Session::new("btw-policy-redact", agent_state));
+        session.record(Message::user(format!("context with {SECRET_NEEDLE}")));
+
+        let mut side = session.ask_side_question(format!("inspect {SECRET_NEEDLE}"));
+        let mut terminal = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = side.next_event().await {
+                if !matches!(ev, SideQuestionEvent::Delta(_)) {
+                    terminal = Some(ev);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            terminal,
+            Some(SideQuestionEvent::Done { ref text, .. }) if text == "Redacted ok"
+        ));
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(request_has_message_containing(
+            &requests[0],
+            "user",
+            "[REDACTED]"
+        ));
+        assert!(!request_has_message_containing(
+            &requests[0],
+            "user",
+            SECRET_NEEDLE
+        ));
+        let body: Value = requests[0].body_json().unwrap();
+        assert!(body.get("tools").is_none());
+
+        let records = read_records(&session_file_path(cwd.path(), "btw-policy-redact")).unwrap();
+        assert!(
+            records
+                .iter()
+                .all(|r| !matches!(r, Record::Middleware { .. })),
+            "side question policy must not write middleware audits into the main transcript"
+        );
+    }
+
+    #[tokio::test]
+    async fn side_question_honors_model_before_call_short_circuit_without_calling_provider() {
+        use crate::transcript::{read_records, session_file_path, Record};
+
+        ensure_policy_probe_registered();
+
+        let cwd = tempfile::tempdir().unwrap();
+        let no_call_agent = Arc::new(AgentState::new(
+            LlmClient::new_mock_error("provider must not be called"),
+            cwd.path(),
+        ));
+        let sc_session = Arc::new(Session::new("btw-policy-sc", no_call_agent));
+        let mut sc_side = sc_session.ask_side_question(SHORT_CIRCUIT_PROBE.into());
+        let sc_ev = tokio::time::timeout(Duration::from_secs(5), sc_side.next_event())
+            .await
+            .unwrap();
+        assert_eq!(
+            sc_ev,
+            Some(SideQuestionEvent::Done {
+                text: "Local policy answer".into(),
+                usage: None,
+            })
+        );
+        assert_eq!(
+            sc_session.side_question_usage(),
+            SideQuestionUsage::default()
+        );
+        let sc_records = read_records(&session_file_path(cwd.path(), "btw-policy-sc")).unwrap();
+        assert!(sc_records
+            .iter()
+            .all(|r| !matches!(r, Record::Middleware { .. })));
+
+        // Tool-calling short-circuit fails cleanly instead of executing or sending tools.
+        let mut tool_sc_side = sc_session.ask_side_question(TOOL_SHORT_CIRCUIT_PROBE.into());
+        let tool_sc_ev = tokio::time::timeout(Duration::from_secs(5), tool_sc_side.next_event())
+            .await
+            .unwrap();
+        assert!(matches!(tool_sc_ev, Some(SideQuestionEvent::Error(_))));
     }
 }
