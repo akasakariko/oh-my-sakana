@@ -204,11 +204,12 @@ where
                     return Ok(Err(err));
                 }
 
+                let wait = crate::local_trace::Span::start(crate::local_trace::Kind::RetryWait);
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         return Err(TimeoutOrCancelled::Cancelled);
                     }
-                    _ = tokio::time::sleep(delay) => {}
+                    _ = tokio::time::sleep(delay) => wait.finish(crate::local_trace::Outcome::Ok),
                 }
             }
             Err(err) => return Ok(Err(err)),

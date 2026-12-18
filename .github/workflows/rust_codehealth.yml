@@ -174,6 +174,7 @@ jobs:
       run: |
         python3 cli/tests/headless_resume.py cli/target/debug/oms
         python3 cli/tests/headless_tool_status.py cli/target/debug/oms
+        python3 cli/tests/local_trace.py cli/target/debug/oms
         python3 cli/tests/provider_switch.py cli/target/debug/oms
         python3 cli/tests/turn_progress.py cli/target/debug/oms
         python3 cli/tests/prompt_selection.py cli/target/debug/oms

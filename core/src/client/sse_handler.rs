@@ -81,6 +81,14 @@ where
             let input = usage.get("input_tokens").and_then(Value::as_u64);
             let output = usage.get("output_tokens").and_then(Value::as_u64);
             if input.is_some() || output.is_some() {
+                // Live snapshots may be partial; a trace is used to compare
+                // completed request totals, not extrapolate from progress.
+                if matches!(
+                    kind,
+                    "response.completed" | "response.incomplete" | "response.failed"
+                ) {
+                    crate::local_trace::reported(input, output);
+                }
                 self.handler.on_usage_update(input, output);
             }
         }

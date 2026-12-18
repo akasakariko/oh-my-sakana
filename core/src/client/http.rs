@@ -340,12 +340,23 @@ impl Client {
                 Auth::ApiKey(_) => request,
             };
             let request = self.with_session_headers(request);
-            let resp = match check_timeout_and_cancel(
-                || request.send(),
+            crate::local_trace::model_request(
                 &cancel,
-                RESPONSE_HEADERS_TIMEOUT,
+                self.send_response(request, handler, &cancel),
             )
             .await
+        })
+    }
+
+    async fn send_response<H: LlmStreamHandler>(
+        &self,
+        request: reqwest::RequestBuilder,
+        handler: H,
+        cancel: &CancellationToken,
+    ) -> Result<Reply, LlmError> {
+        let resp =
+            match check_timeout_and_cancel(|| request.send(), cancel, RESPONSE_HEADERS_TIMEOUT)
+                .await
             {
                 Err(TimeoutOrCancelled::Cancelled) => {
                     return Ok(Reply::cancelled_empty());
@@ -362,63 +373,61 @@ impl Client {
                 Ok(Ok(resp)) => resp,
             };
 
-            let status = resp.status();
-            if !status.is_success() {
-                let retry_after = parse_retry_after(resp.headers());
-                let body = resp.text().await.unwrap_or_default();
-                return Err(LlmError::from_http_status(
-                    status.as_u16(),
-                    body,
-                    retry_after,
-                ));
-            }
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LlmError::from_http_status(
+                status.as_u16(),
+                body,
+                retry_after,
+            ));
+        }
 
-            let mut lines = FramedRead::new(
-                StreamReader::new(resp.bytes_stream().map_err(std::io::Error::other)),
-                LinesCodec::new(),
-            );
-            // Buffer raw bytes; a multi-byte char can split across chunks, so only
-            // decode complete lines (which always end on a byte boundary at `\n`).
-            let mut acc = StreamAccumulator::new(handler);
+        let mut lines = FramedRead::new(
+            StreamReader::new(resp.bytes_stream().map_err(std::io::Error::other)),
+            LinesCodec::new(),
+        );
+        // Buffer raw bytes; a multi-byte char can split across chunks, so only
+        // decode complete lines (which always end on a byte boundary at `\n`).
+        let mut acc = StreamAccumulator::new(handler);
 
-            loop {
-                let line =
-                    match check_timeout_and_cancel(|| lines.next(), &cancel, STREAM_IDLE_TIMEOUT)
-                        .await
-                    {
-                        Err(TimeoutOrCancelled::Cancelled) => {
-                            break;
-                        }
-                        Err(TimeoutOrCancelled::Timeout) => {
-                            return Err(LlmError::Timeout {
-                                waited_event_id: "next_token".to_owned(),
-                                waited_time_millis: STREAM_IDLE_TIMEOUT.as_millis(),
-                            });
-                        }
-                        Ok(None) => {
-                            break;
-                        }
-                        Ok(Some(line_or_error)) => {
-                            line_or_error.map_err(|e| LlmError::Stream(e.to_string()))?
-                        }
-                    };
-                if acc.ingest(&line) {
+        loop {
+            let line = match check_timeout_and_cancel(|| lines.next(), cancel, STREAM_IDLE_TIMEOUT)
+                .await
+            {
+                Err(TimeoutOrCancelled::Cancelled) => {
                     break;
                 }
+                Err(TimeoutOrCancelled::Timeout) => {
+                    return Err(LlmError::Timeout {
+                        waited_event_id: "next_token".to_owned(),
+                        waited_time_millis: STREAM_IDLE_TIMEOUT.as_millis(),
+                    });
+                }
+                Ok(None) => {
+                    break;
+                }
+                Ok(Some(line_or_error)) => {
+                    line_or_error.map_err(|e| LlmError::Stream(e.to_string()))?
+                }
+            };
+            if acc.ingest(&line) {
+                break;
             }
+        }
 
-            if let Some(error) = acc.take_error() {
-                return Err(error);
-            }
-            // A connection closed cleanly before the terminal event is a
-            // truncated response, not a success — unless we cut it ourselves.
-            if !acc.is_complete() && !cancel.is_cancelled() {
-                return Err(LlmError::Stream(
-                    "stream ended before the response completed".to_owned(),
-                ));
-            }
-            Ok(acc.into_reply().with_origin(self.response_origin()))
-        })
+        if let Some(error) = acc.take_error() {
+            return Err(error);
+        }
+        // A connection closed cleanly before the terminal event is a
+        // truncated response, not a success — unless we cut it ourselves.
+        if !acc.is_complete() && !cancel.is_cancelled() {
+            return Err(LlmError::Stream(
+                "stream ended before the response completed".to_owned(),
+            ));
+        }
+        Ok(acc.into_reply().with_origin(self.response_origin()))
     }
 }
 
