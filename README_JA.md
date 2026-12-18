@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="#インストール">インストール</a> · <a href="#ドキュメント">ドキュメント</a> · <a href="core/README.md">コアライブラリ</a> · <a href="cli/README.md">CLI</a>
+  <a href="#クイックスタート">クイックスタート</a> · <a href="#インストール">インストール</a> · <a href="#ドキュメント">ドキュメント</a> · <a href="core/README.md">コアライブラリ</a> · <a href="cli/README.md">CLI</a>
 </p>
 
 Oh My Sakana は、ターミナルで使える拡張可能なコーディングエージェントです。プロジェクトのディレクトリで `oms` を起動して対話したり、スクリプトからタスクを実行したりできます。
@@ -18,19 +18,44 @@ OMS は Rust 製のコアライブラリ `sakanacode-core` を使用していま
   <img src="assets/cli.png" alt="Three.js で操作可能なリアルな魚の群れを 3D で作成するよう依頼しているターミナル画面" width="640" />
 </p>
 
+## 主な機能
+
+- **実装前に計画を確認。** `/plan` でファイルを変更せずに作業計画を立て、確認後に現在のセッションか新しいセッションで実装を始められます。
+- **目標に沿って作業を継続。** `/goal` で「指定したテストをすべて通す」などの目標を設定します。目標はセッションに保存され、後から再開できます。
+- **プロジェクトのルールを管理。** `/init` で `AGENTS.md` を生成し、`/learn` で提案されたルールやスキルを確認してから保存できます。
+- **用途に合わせて実行。** `/model` でプロバイダーを切り替えたり、スクリプトで JSONL イベントを受け取ったり、WebAssembly モジュールで機能を拡張したりできます。
+
+## クイックスタート
+
+[インストール](#インストール)後、プロジェクトのディレクトリで `oms` を実行します。ChatGPT を使う場合は `/login` と入力し、ブラウザーでログインします。API キーを使う場合は[プロバイダー](#プロバイダー)を参照してください。対話画面で次の例を試せます。
+
+```text
+/plan パーサーのテストを探し、空入力に対する回帰テストを提案して。
+```
+
+計画を確認してから実装に進めます。計画モードを終了するには `/plan cancel` を使います。
+
 ## インストール
 
 これまで `sakana` で OMS を起動していた場合は、スクリプト内のコマンドを `oms` に変更してください。インストーラーは既存の `sakana` コマンドを変更しません。`~/.sakana` のデータと `SAKANA_*` の環境変数は引き続き使えます。
 
-### ビルド済みバイナリを使う（macOS・Linux）
+### ビルド済みバイナリを使う（macOS・Linux・Windows）
 
-Apple シリコン搭載 Mac、Intel 搭載 Mac、ARM64 または x86_64 の Linux では、Rust をインストールせずに[最新のリリース](https://github.com/akasakariko/oh-my-sakana/releases/latest)を利用できます。
+Apple シリコン搭載 Mac、Intel 搭載 Mac、ARM64 または x86_64 の Linux、x86_64 の Windows では、Rust をインストールせずに[最新のリリース](https://github.com/akasakariko/oh-my-sakana/releases/latest)を利用できます。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 oms --version
 ```
+
+Windows では PowerShell で次のコマンドを実行します。
+
+```powershell
+irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
+```
+
+MXC 対応ビルドでは、対応する Windows 環境で [Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc) を使って PowerShell コマンドを制限付きで実行できます。`oms doctor` で確認してください。Read Only ではワークスペースへの書き込みが禁止され、Workspace Write ではプロジェクト内への書き込みが可能ですが、保護対象のパスには書き込めません。`--deny-network` はコンテナー内でも有効です。MXC を利用できない場合は実行を拒否し、Full Access に切り替えて再試行することはありません。ローカルの `.ps1` はホストの実行ポリシーに従い、RemoteSigned より緩い設定では実行されません。
 
 [インストールスクリプト](install.sh)は、OS と CPU に合ったアーカイブをダウンロードし、SHA-256 チェックサムを検証してから `oms` を `~/.local/bin` にインストールします。インストール先を変更する場合は、事前に環境変数 `OMS_INSTALL_DIR` を設定してください。
 
@@ -39,7 +64,7 @@ oms update --check  # インストール済みのバージョンと最新の安�
 oms update          # 新しい安定版がある場合のみ更新
 ```
 
-更新時はアーカイブの SHA-256 チェックサムを検証してから、実行中の `oms` をアトミックに置き換えます。インストール先を変更していても同様です。v0.2.2 以前をお使いの場合は、この機能を含むバージョンのリリース後に一度だけインストールスクリプトを再実行してください。
+更新時はアーカイブの SHA-256 チェックサムを検証してから、実行中の `oms` をアトミックに置き換えます。インストール先を変更していても同様です。v0.2.2 以前をお使いの場合は、更新機能を利用するために一度だけインストールスクリプトを再実行してください。
 
 上記の `export` は現在のシェルでのみ有効です。新しいターミナルでも `oms` を使えるようにするには、シェルの起動ファイルでインストール先を `PATH` に追加してください。
 
@@ -57,7 +82,22 @@ Cargo の既定のインストール先は `~/.cargo/bin` です。複数の `om
 
 リポジトリをクローン済みの場合は、ルートディレクトリで `cargo install --path cli --locked` を実行することもできます。詳しくは [CLI のビルド手順](cli/README.md#build)をご覧ください。
 
-## 設定
+## プロバイダー
+
+| プロバイダー | 認証方法 |
+| --- | --- |
+| ChatGPT Plus / Pro | `/login` |
+| DeepSeek | `DEEPSEEK_API_KEY` |
+| OpenCode Go | `OPENCODE_API_KEY` |
+| Command Code GOAT | `CMD_API_KEY` |
+| Sakana API | `SAKANA_API_KEY` |
+| 独自の Responses API | `SAKANA_BASE_URL` と必要に応じて `SAKANA_API_KEY` |
+
+プロバイダー設定ファイルがない場合は、シェルで対応する API キーを設定してからプリセットを選択します。次の例では DeepSeek を使います。
+
+```sh
+SAKANA_PROVIDER=deepseek oms --model deepseek-flash
+```
 
 ### ChatGPT Plus または Pro
 
@@ -98,6 +138,53 @@ oms exec "このプロジェクトを説明して"   # タスクを一度実行�
 
 対話モードは全画面表示です。ホイールや `Page Up` / `Page Down` で会話をスクロールし、`Ctrl+End` で最新のメッセージに戻れます。 返答の一部をドラッグしてマウスを離すと、その範囲をコピーできます。直前の返答全体をコピーするには `/copy` を使います。
 対話中に `/help` と入力すると、コマンドとキーボードショートカットを確認できます。
+
+## 対話コマンド
+
+| コマンド | 操作 |
+| --- | --- |
+| `/login` | ChatGPT にログイン |
+| `/model` | プロバイダーとモデルを選択 |
+| `/effort` | 推論の強度を変更 |
+| `/plan [task]` | 編集前に計画を作成 |
+| `/goal [objective]` | 目標を設定・確認。`pause`、`resume`、`clear` で一時停止・再開・解除 |
+| `/init` | `AGENTS.md` がなければ作成 |
+| `/learn` | ルールやスキルの提案を確認 |
+| `/compact` | 会話の文脈を要約 |
+| `/resume` | 過去のセッションを再開 |
+| `/fork` | 現在のセッションを複製して続行 |
+| `/usage` | 利用枠を確認 |
+| `/help` | コマンドとショートカットを表示 |
+
+## キーボードショートカット
+
+| キー | 操作 |
+| --- | --- |
+| `Shift+Tab` | 権限モードを切り替え |
+| `Ctrl+J` | 改行を挿入 |
+| `Ctrl+G` | 外部エディターで下書きを編集 |
+| `Ctrl+O` | ツールの呼び出しと出力を確認 |
+| `Ctrl+L` | 下書きを残して ChatGPT にログイン |
+| `Esc` | 実行中のターンを中断 |
+
+## スクリプトでの実行
+
+対話画面を開かずに実行できます。次の例では、JSONL イベントをログに書き出し、最後の回答を別のファイルに保存します。
+
+```sh
+oms exec "テストのディレクトリ構成を説明して" --json -o summary.md > events.jsonl
+```
+
+## 拡張機能と Code Mode
+
+`oms module list` でミドルウェアの読み込み状況を確認できます。モデルが JavaScript で複数の読み取り専用クエリをまとめて実行できるようにするには、**ユーザー設定**（`~/.sakana/config.toml` または `$SAKANA_HOME/config.toml`）で [Code Mode](docs/USER_GUIDE.md#read-only-code-mode-opt-in) を有効にし、新しいセッションを開始します。
+
+```toml
+[runtime.tool_activation.modules]
+"@std/codemode" = true
+```
+
+有効にすると、モデルは `/plan` 以外で `code` ツールを使えます。`/code` コマンドはありません。
 
 ## ドキュメント
 

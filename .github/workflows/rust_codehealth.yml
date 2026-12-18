@@ -162,12 +162,17 @@ jobs:
         args: --verbose
         directory: ${{ matrix.dir }}
 
-    - name: Exercise provider switching through the CLI and terminal
+    - name: Exercise the headless CLI and terminal
       if: matrix.dir == 'cli'
       run: |
+        python3 cli/tests/headless_tool_status.py cli/target/debug/oms
         python3 cli/tests/provider_switch.py cli/target/debug/oms
         python3 cli/tests/provider_presets.py cli/target/debug/oms
         python3 cli/tests/login_smoke.py cli/target/debug/oms
+
+    - name: Exercise headless limit recovery against a local Responses server
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/headless_limits.py cli/target/debug/oms
 
   lints:
     needs: std_modules
@@ -289,14 +294,24 @@ jobs:
         cargo clippy --locked --manifest-path cli/Cargo.toml --tests -- -D warnings
     - name: Check the release SDK cannot report required telemetry
       run: |
-        cargo build --release --locked --manifest-path core/Cargo.toml -p mxc-sdk --lib
+        $sdk = cargo pkgid --locked --manifest-path core/Cargo.toml -p mxc-sdk
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $providers = @(Get-ChildItem "$env:CARGO_TARGET_DIR/release/build/mxc-sdk-*/out/provider_def.rs")
-        if (!$providers.Count) { throw "No release MXC provider build found" }
-        foreach ($provider in $providers) {
-          $generated = Get-Content -Raw $provider
-          $output = Get-Content -Raw (Join-Path $provider.Directory.Parent.FullName "output")
-          if (!$generated.Contains("IS_UTC_ROUTED: bool = false;") -or !$output.Contains("MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE=0")) {
+        $messages = cargo build --release --locked --manifest-path core/Cargo.toml -p mxc-sdk --lib --message-format=json
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # Use the current Cargo invocation's exact SDK package and output directory.
+        $builds = @($messages | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+          Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -ceq $sdk })
+        if (!$builds.Count) { throw "No release MXC provider build found" }
+        foreach ($build in $builds) {
+          $disabled = $false
+          foreach ($variable in $build.env) {
+            if ($variable[0] -ceq 'MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE') {
+              if ($variable[1] -cne '0') { throw "Release MXC is eligible for required collection" }
+              $disabled = $true
+            }
+          }
+          $generated = Get-Content -Raw -LiteralPath (Join-Path $build.out_dir 'provider_def.rs')
+          if (!$disabled -or !$generated.Contains("IS_UTC_ROUTED: bool = false;")) {
             throw "Release MXC did not explicitly disable both telemetry flags"
           }
         }
