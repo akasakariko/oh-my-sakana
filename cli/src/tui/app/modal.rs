@@ -26,6 +26,7 @@ pub(super) enum Panel {
     /// `/usage`; `None` until the provider answers.
     Usage(Option<Quota>),
     Diff(super::diff::Viewer),
+    Rewind(super::rewind::Picker),
     /// `/status`, with the facts captured when the command ran.
     Status(StatusInfo),
     /// `/help`.
@@ -91,6 +92,7 @@ impl Modal {
     fn title(&self) -> String {
         match &self.panel {
             Panel::Diff(_) => "Working tree diff".into(),
+            Panel::Rewind(_) => "Rewind conversation".into(),
             Panel::Usage(_) => "Usage".to_string(),
             Panel::Status(_) => "Status".to_string(),
             Panel::Help(_) => "Help".to_string(),
@@ -108,7 +110,7 @@ impl Modal {
             ))]
         };
         match &self.panel {
-            Panel::Diff(_) => unreachable!("diff renders only its viewport"),
+            Panel::Diff(_) | Panel::Rewind(_) => unreachable!("panel renders only its viewport"),
             Panel::Usage(None) => quiet("Checking usage…"),
             // Core reports a provider without a quota API and a failed query
             // alike as an empty quota, so one line covers both.
@@ -134,6 +136,9 @@ impl Modal {
         let width = width as usize;
         if let Panel::Diff(viewer) = &self.panel {
             return viewer.lines(width, max_rows as usize);
+        }
+        if let Panel::Rewind(picker) = &self.panel {
+            return picker.lines(width, max_rows as usize);
         }
         let body = self.body(width);
         // The rule and a blank row above the body, a blank row below it.

@@ -110,6 +110,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/edit [seed]` | Edit the current prompt draft in `$VISUAL` or `$EDITOR` |
 | `/clear` | Clear the terminal screen and start a fresh chat session |
 | `/resume` | Open the session picker to switch to a past session in this workspace |
+| `/rewind` | Fork the conversation **before** the selected prompt and enter a different one. Double Esc on an empty, idle composer opens the same picker. The original remains in `/resume`. Project files and shell side effects are not restored. Prompts inside a pending tool call cannot be used as branch points; transcripts over 32 MiB are not opened by the picker. |
 | `/fork` | Copy the current session into a new one and continue there; the original stays in `/resume` |
 | `/rename <name>` | Give the current session a memorable name for `/resume` (empty clears the name) |
 | `/exit` (alias: `/quit`) | Quit OMS |

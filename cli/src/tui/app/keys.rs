@@ -174,6 +174,7 @@ impl App {
         }
         self.history.end_walk();
         self.clear_armed = false;
+        self.rewind_armed = None;
         self.swap_armed = false;
         self.ctrl_d_armed = false;
         self.transient_note = None;
@@ -193,6 +194,11 @@ impl App {
         let swap_armed = std::mem::take(&mut self.swap_armed);
         let ctrl_d_armed = std::mem::take(&mut self.ctrl_d_armed);
         self.transient_note = None;
+
+        if self.rewind_shortcut(key) {
+            self.exit_armed = false;
+            return;
+        }
 
         // The Ctrl+O view owns the keyboard, history walk included.
         if self.tool_view.is_some() {
@@ -586,6 +592,14 @@ impl App {
         let Some(modal) = self.modal.as_mut() else {
             return;
         };
+        if let Panel::Rewind(picker) = &mut modal.panel {
+            let (close, request) = picker.key(key);
+            if close {
+                self.modal = None;
+                self.request = request;
+            }
+            return;
+        }
         let mut close = false;
         let mut pick = None;
         let mut model_only = false;
