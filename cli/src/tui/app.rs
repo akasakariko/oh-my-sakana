@@ -283,13 +283,21 @@ impl App {
     }
 
     pub fn catalog_arrived(&mut self, provider_id: &str) {
-        if let Ok((provider, _)) = sakanacode_core::providers::selection(&self.model) {
+        if let Ok((provider, slug)) = sakanacode_core::providers::selection(&self.model) {
             if provider.id == provider_id {
+                let current = self.model.clone();
                 let offered = model_catalog::model_ids_for(provider)
                     .into_iter()
-                    .map(|id| provider.reference(&id))
+                    .map(|id| {
+                        // The registry can grow while discovery is in flight.
+                        // Keep the live reference when this wire ID is still offered.
+                        if id == slug {
+                            current.clone()
+                        } else {
+                            provider.reference(&id)
+                        }
+                    })
                     .collect();
-                let current = self.model.clone();
                 self.set_known_models(offered, Some(&current));
             }
         }

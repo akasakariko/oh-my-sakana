@@ -42,9 +42,21 @@ class Proxy(QuietHandler):
         self.end_headers()
         with self.server.tls.wrap_socket(self.connection, server_side=True) as sock:
             if self.path == "opencode.ai:443":
-                ModelAPI(sock, self.client_address, self.server.go)
+                GoAPI(sock, self.client_address, self.server.go)
             else:
                 OpenAI(sock, self.client_address, self.server)
+
+
+class GoAPI(ModelAPI):
+    def do_GET(self):
+        if self.server.release_catalog is None:
+            return super().do_GET()
+        if service := self.fixture(2):
+            self.server.catalog_requested.set()
+            if not self.server.release_catalog.wait(timeout=60):
+                return self.send_error(504)
+            models = [dict(service[4][0], id="other-chat"), *service[4]]
+            self.body(json.dumps({"data": models}).encode(), "application/json")
 
 
 class OpenAI(QuietHandler):
@@ -449,12 +461,56 @@ def sole_provider_registration(binary, root, fixture):
         assert "only-for-go" in json.dumps(go.posts[-1][1]["input"])
 
 
+def delayed_catalog_registration(binary, root, fixture):
+    work, capture, env = setup(root, fixture)
+    cfg = root / "cfg"
+    go = fixture.go
+    env["SAKANA_PROVIDER"] = "opencode-go"
+    env["OPENCODE_API_KEY"] = go.keys["opencode.ai"]
+    go.catalog_requested = threading.Event()
+    go.release_catalog = threading.Event()
+    try:
+        with terminal(binary, env, work) as (send, see, _, submit, _):
+            see("Ask OMS")
+            assert go.catalog_requested.wait(15)
+            before = len(go.posts)
+            submit("before delayed catalog")
+            see("state=done:app=")
+            assert len(go.posts) == before + 1
+            assert go.posts[-1][1]["model"] == "kimi-k3"
+            sid = go.posts[-1][3]
+
+            submit("/login chatgpt")
+            browser_opened(capture)
+            callback(capture, fixture)
+            see("Current model unchanged")
+            go.release_catalog.set()
+            deadline = time.monotonic() + 15
+            catalog = cfg / "models.json"
+            while "other-chat" not in catalog.read_text():
+                assert time.monotonic() < deadline, "Go catalog did not arrive"
+                time.sleep(.05)
+            # Opening and cancelling the picker confirms the catalog reached the
+            # UI. Nothing is selected; the next prompt must keep the live model.
+            submit("/model")
+            see("opencode-go/other-chat")
+            send(b"\x1b")
+            time.sleep(.2)
+            submit("after delayed catalog")
+            see("state=done:app=")
+            assert len(go.posts) == before + 2 and go.posts[-1][3] == sid
+            assert go.posts[-1][1]["model"] == "kimi-k3"
+            assert not fixture.posts and not (cfg / "state.json").exists()
+    finally:
+        go.release_catalog.set()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as fixture:
             fixture.tls = ephemeral_tls(root, [AUTH, API, "opencode.ai"])
-            fixture.go = SimpleNamespace(keys={"opencode.ai": "go-fixture-key"}, posts=[])
+            fixture.go = SimpleNamespace(keys={"opencode.ai": "go-fixture-key"}, posts=[], release_catalog=None)
             fixture.signing_key = root / "leaf.key"
             modulus = subprocess.check_output(
                 ["openssl", "rsa", "-in", fixture.signing_key, "-modulus", "-noout"],
@@ -479,6 +535,9 @@ if __name__ == "__main__":
                 fixture.posts.clear()
                 fixture.session_ids.clear()
                 sole_provider_registration(binary, root / "sole-provider", fixture)
+                fixture.posts.clear()
+                fixture.session_ids.clear()
+                delayed_catalog_registration(binary, root / "delayed-catalog", fixture)
             finally:
                 fixture.shutdown()
-    print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume, active Go registration, and sole-provider model preselection")
+    print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume, active Go registration, model preselection, and delayed catalog discovery")
