@@ -249,7 +249,13 @@ def exercise(binary, root, fixture):
     assert posts[3][1]["reasoning"] == {"effort": "max"}
     assert "reasoning" not in posts[5][1]
     assert len({p[2] for p in posts}) == 1 and posts[0][2], "session ID changed"
-    for provider, _, sid, go_sid, user_agent in posts:
+    for provider, payload, sid, go_sid, user_agent in posts:
+        if payload.get("tools"):  # the agent's turns, not /learn's auxiliary call
+            prompt = next(i["content"] for i in payload["input"] if i.get("role") in ("system", "developer"))
+            assert "You are Oh My Sakana (OMS), a coding agent" in prompt
+            active = next(line for line in prompt.splitlines() if line.startswith("Active model: "))
+            model = active.removeprefix("Active model: ").removesuffix(".").split(" (reasoning effort: ", 1)[0]
+            assert model == payload["model"], (model, payload["model"])
         assert go_sid == (sid if provider == "opencode-go" else None)
         product = "oh-my-sakana" if provider == "opencode-go" else "oms-cli"
         assert user_agent == f"{product}/{version}", (provider, user_agent)

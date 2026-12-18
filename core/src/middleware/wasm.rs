@@ -656,6 +656,83 @@ mod tests {
     use crate::wasm_runtime::ManifestLoadError;
 
     #[tokio::test]
+    async fn base_prompt_identifies_the_agent_separately_from_the_current_model() {
+        let embedded = crate::std_modules::MIDDLEWARE
+            .iter()
+            .find(|module| module.locator() == "embedded:base_system_prompt.wasm")
+            .unwrap();
+        let mut module = Impl::embedded(embedded.manifest().unwrap(), embedded.wasm()).unwrap();
+        // Render the shipped component and template against the real v0 event shape.
+        let mut event: Value = serde_json::from_str(include_str!(
+            "../../protocol/testdata/valid/middleware/v0/events/model-before-call.json"
+        ))
+        .unwrap();
+        event["runtime"]["is_subagent"] = Value::Bool(false);
+
+        async fn render(module: &Impl, event: &Value) -> String {
+            let raw = module
+                .invoke_impl(
+                    &LlmClient::new_null(),
+                    &[],
+                    &event.to_string(),
+                    Arc::new(Mutex::new(Value::Null)),
+                )
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(reply["actions"][0]["type"], "model.system.replace");
+            reply["actions"][0]["content"].as_str().unwrap().to_owned()
+        }
+
+        let identity = "You are Oh My Sakana (OMS), a coding agent";
+        let first = render(&module, &event).await;
+        assert!(first.starts_with(identity));
+        assert!(first.contains("Active model: gpt-example (reasoning effort: high)."));
+
+        // A switch may produce a new model ID with no catalog metadata.
+        event["runtime"]["active_model"] = Value::from("other/model");
+        event["runtime"]
+            .as_object_mut()
+            .unwrap()
+            .remove("active_model_metadata");
+        event["runtime"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reasoning_effort");
+        let switched = render(&module, &event).await;
+        assert!(switched.starts_with(identity));
+        assert!(switched.contains("Active model: other/model."));
+        assert!(!switched.contains("gpt-example"));
+        assert!(switched.contains("do not infer it from a model ID"));
+
+        event["runtime"]
+            .as_object_mut()
+            .unwrap()
+            .remove("active_model");
+        let unknown = render(&module, &event).await;
+        assert!(unknown.starts_with(identity));
+        assert!(unknown.contains("Active model: unknown."));
+        assert!(!unknown.contains("other/model"));
+
+        event["runtime"]["is_subagent"] = Value::Bool(true);
+        event["payload"]["messages"][0]["content"] = Value::from("You are the review agent.");
+        let subagent = render(&module, &event).await;
+        assert!(subagent.starts_with("You are the review agent."));
+        assert!(!subagent.contains("Oh My Sakana"));
+        assert!(!subagent.contains("Active model: unknown."));
+
+        module.set_parameter_overrides(&BTreeMap::from([(
+            "template".to_owned(),
+            toml::Value::String("Custom prompt for {{ project_name }}.".to_owned()),
+        )]));
+        event["runtime"]["is_subagent"] = Value::Bool(false);
+        assert_eq!(
+            render(&module, &event).await,
+            "Custom prompt for sakanacode."
+        );
+    }
+
+    #[tokio::test]
     async fn abandoned_invocation_does_not_change_committed_state() {
         let mut state = MiddlewareState::from([("test".to_owned(), Value::from(7))]);
         {
