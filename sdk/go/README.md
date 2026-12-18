@@ -1,12 +1,14 @@
-# Sakana Code Go SDK
+# OMS Go SDK
 
 This module contains generated protocol DTOs plus runtime and dispatch helpers
 for Go plugins. Plugin logic stays ordinary, testable Go; a small canonical-ABI
 shim in the plugin's `main` package only connects TinyGo exports to the SDK.
 
-The SDK currently runs from a Sakana Code source checkout rather than a published Go
-module. Add it to an in-tree plugin with a local replacement whose relative
-path matches the plugin's location:
+Use the SDK from an [OMS checkout](../../README.md). The module path in
+[`go.mod`](go.mod) is still `github.com/SakanaAI/sakanacode/sdk/go`.
+Keep that path in imports. The `replace` directive below points Go at the
+local OMS source for a plugin two directories below the repository root.
+Adjust the relative path if you put the plugin elsewhere.
 
 ```mod
 module sakanacode.plugin/example
@@ -66,7 +68,7 @@ func invoke(toolName, argsJSON string) tool.Response {
 	if toolName != "hello" {
 		return tool.Errorf("unknown tool: %s", toolName)
 	}
-	return tool.Text("hello from Sakana Code")
+	return tool.Text("hello from OMS")
 }
 
 func main() {}
@@ -94,7 +96,7 @@ and its ABI shim for a complete implementation.
 ## Test plugin logic natively
 
 Native builds replace Wasm host imports with test functions, so handler tests
-need neither TinyGo nor a running Sakana Code host:
+need neither TinyGo nor a running OMS host:
 
 ```go
 package main
@@ -130,13 +132,13 @@ functions in each SDK package may be replaced by a test and restored with
 `t.Cleanup`.
 
 TinyGo builds select real host imports through the `tinygo.wasm` build tag.
-This is intentionally not the standard `wasm` tag: TinyGo's Sakana Code targets keep
+This is intentionally not the standard `wasm` tag: OMS targets for TinyGo keep
 `GOOS=linux` and advertise Wasm through the custom tag.
 
 ## Build the component
 
 The SDK supplies protocol and dispatch code; the CLI supplies the matching ABI
-shim, manifest, and build configuration. From the Sakana Code repository root:
+shim, manifest, and build configuration. From the OMS repository root:
 
 ```sh
 cargo run --manifest-path cli/Cargo.toml -- \
@@ -153,7 +155,7 @@ cargo run --manifest-path cli/Cargo.toml -- \
 ## Packages
 
 - `protocol`: checked-in DTOs generated from the language-neutral JSON Schemas
-  in the repository's [`protocol/`](../../protocol) directory.
+  in the repository's [`protocol/`](../../protocol/README.md) directory.
 - `middleware`: typed events and actions, dispatch, and middleware host calls.
 - `tool`: typed responses, dispatch, and host logging.
 - `tool/wasihttp`: an opt-in `net/http` client for outgoing GET requests. The

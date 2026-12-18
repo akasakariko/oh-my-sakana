@@ -1,6 +1,6 @@
 # AGENTS.md loader middleware
 
-A Sakana Code WASM middleware (Rust) that appends the project's `AGENTS.md` to the
+An OMS WebAssembly middleware (Rust) that appends the project's `AGENTS.md` to the
 base system prompt **before every model call**.
 
 ## What it does
@@ -22,11 +22,13 @@ Requires [`cargo component`](https://github.com/bytecodealliance/cargo-component
 Build through the manifest-driven CLI from the repository root:
 
 ```sh
-cargo install cargo-component
+cargo install cargo-component --locked
+rustup target add wasm32-wasip1
 oms module build std_modules/agents_md_loader/manifest.toml
 ```
 
 This produces `agents_md_loader.wasm` next to `manifest.toml`.
+[Rebuild the OMS CLI](../../core/README.md#embedded-modules) to embed the updated component.
 
 ## Enable in a project
 

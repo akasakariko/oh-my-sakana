@@ -1,6 +1,6 @@
 # Tool-output limit middleware
 
-A Sakana Code WASM middleware (Rust) that shortens an oversized tool result
+An OMS WebAssembly middleware (Rust) that shortens an oversized tool result
 before it reaches the model.
 
 ## What it does
