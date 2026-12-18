@@ -198,7 +198,7 @@ impl App {
         let area = boxed.inner(outer);
         boxed.render(outer, buf);
 
-        if let Some(search) = &self.history_search {
+        if let Some(search) = &mut self.history_search {
             return search.render(&self.history, buf, area);
         }
 

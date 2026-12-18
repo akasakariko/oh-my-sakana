@@ -16,6 +16,18 @@ use crate::history::History;
 pub(super) struct HistorySearch {
     query: String,
     selected: Option<usize>,
+    preview: Option<Preview>,
+    #[cfg(test)]
+    preview_builds: usize,
+}
+
+struct Preview {
+    index: usize,
+    entry: String,
+    query: String,
+    width: usize,
+    height: usize,
+    rows: Vec<Line<'static>>,
 }
 
 pub(super) fn is_search_key(key: KeyEvent) -> bool {
@@ -28,7 +40,7 @@ impl HistorySearch {
     fn find(&mut self, history: &History, older: bool) {
         let entries = history.entries();
         let end = if older {
-            self.selected.unwrap_or(entries.len())
+            self.selected.unwrap_or(entries.len()).min(entries.len())
         } else {
             entries.len()
         };
@@ -38,13 +50,18 @@ impl HistorySearch {
         if found.is_some() || !older {
             self.selected = found;
         }
+        if self.selected.is_none() {
+            self.preview = None;
+        }
     }
 
     fn selected<'a>(&self, history: &'a History) -> Option<&'a str> {
-        self.selected.map(|index| history.entries()[index].as_str())
+        self.selected
+            .and_then(|index| history.entries().get(index))
+            .map(String::as_str)
     }
 
-    fn preview(&self, entry: &str, width: usize, height: usize) -> Vec<Line<'static>> {
+    fn preview_rows(&self, entry: &str, width: usize, height: usize) -> Vec<Line<'static>> {
         if height == 0 {
             return Vec::new();
         }
@@ -75,8 +92,42 @@ impl HistorySearch {
         rows.into_iter().skip(start).take(height).collect()
     }
 
+    fn preview(
+        &mut self,
+        history: &History,
+        width: usize,
+        height: usize,
+    ) -> Option<&[Line<'static>]> {
+        let Some((index, entry)) = self.selected.zip(self.selected(history)) else {
+            self.preview = None;
+            return None;
+        };
+        let cached = self.preview.as_ref().is_some_and(|preview| {
+            preview.index == index
+                && preview.width == width
+                && preview.height == height
+                && preview.query == self.query
+                && preview.entry == entry
+        });
+        if !cached {
+            self.preview = Some(Preview {
+                index,
+                entry: entry.to_owned(),
+                query: self.query.clone(),
+                width,
+                height,
+                rows: self.preview_rows(entry, width, height),
+            });
+            #[cfg(test)]
+            {
+                self.preview_builds += 1;
+            }
+        }
+        self.preview.as_ref().map(|preview| preview.rows.as_slice())
+    }
+
     pub(super) fn render(
-        &self,
+        &mut self,
         history: &History,
         buf: &mut Buffer,
         area: Rect,
@@ -94,8 +145,8 @@ impl HistorySearch {
             Span::styled(label, Style::default().fg(theme::brand())),
             Span::raw(query),
         ])];
-        match self.selected(history) {
-            Some(entry) => lines.extend(self.preview(entry, width, usize::from(area.height - 1))),
+        match self.preview(history, width, usize::from(area.height - 1)) {
+            Some(rows) => lines.extend_from_slice(rows),
             None => lines.push(Line::styled(
                 "No matching prompts",
                 Style::default().fg(theme::dim()),
@@ -182,6 +233,75 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         assert!(app.render_tail_into(&mut buf).is_some());
         buf.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[tokio::test]
+    async fn redraw_reuses_long_preview_until_selection_or_query_changes() {
+        let log = "build output line\n".repeat(6_000);
+        let old = format!("Older build\n{log}result: token one");
+        let new = format!("Newer build\n{log}result: token two");
+        let (mut app, _workspace) = saved_app(&[&old, &new]);
+        app.on_term_event(ctrl('r'));
+        let initial = footer_text(&mut app);
+        assert!(initial.contains("Newer build"));
+        for _ in 0..5 {
+            assert_eq!(footer_text(&mut app), initial);
+        }
+        assert_eq!(search(&app).preview_builds, 1);
+
+        // A new query moves the preview while keeping the selected entry.
+        app.on_term_event(Event::Paste("token".into()));
+        assert_eq!(selected(&app), Some(new.as_str()));
+        assert!(footer_text(&mut app).contains("token two"));
+        assert_eq!(search(&app).preview_builds, 2);
+
+        app.on_term_event(ctrl('r'));
+        assert!(footer_text(&mut app).contains("token one"));
+        assert_eq!(search(&app).preview_builds, 3);
+        app.on_term_event(ctrl('r')); // Already at the oldest match.
+        assert!(footer_text(&mut app).contains("token one"));
+        assert_eq!(search(&app).preview_builds, 3);
+
+        typ(&mut app, " missing");
+        assert!(footer_text(&mut app).contains("No matching prompts"));
+        assert!(search(&app).preview.is_none());
+        assert_eq!(search(&app).preview_builds, 3);
+        app.on_term_event(k(KeyCode::Esc));
+        app.on_term_event(ctrl('r'));
+        assert!(search(&app).preview.is_none());
+        assert!(footer_text(&mut app).contains("Newer build"));
+        assert_eq!(search(&app).preview_builds, 1);
+    }
+
+    #[tokio::test]
+    async fn preview_refreshes_for_width_height_and_changed_history_content() {
+        let entry = "abcdefghij\nsecond line\nthird line\nfourth line";
+        let (mut app, workspace) = saved_app(&[entry]);
+        app.on_term_event(ctrl('r'));
+        let mut search = app.history_search.take().unwrap();
+
+        let rows = search.preview(&app.history, 10, 3).unwrap();
+        assert_eq!(rows[0], Line::raw("abcdefghij"));
+        assert_eq!(search.preview_builds, 1);
+        let rows = search.preview(&app.history, 5, 3).unwrap();
+        assert_eq!(rows[0], Line::raw("abcde"));
+        assert_eq!(search.preview_builds, 2);
+        let rows = search.preview(&app.history, 5, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(search.preview_builds, 3);
+        assert!(search.preview(&app.history, 5, 1).is_some());
+        assert_eq!(search.preview_builds, 3);
+
+        // A reloaded history may have a different prompt at the same index.
+        std::fs::write(
+            workspace.path().join(".sakana/history.jsonl"),
+            "\"replacement\"\n",
+        )
+        .unwrap();
+        let reloaded = History::load(workspace.path());
+        let rows = search.preview(&reloaded, 5, 1).unwrap();
+        assert_eq!(rows[0], Line::raw("repla"));
+        assert_eq!(search.preview_builds, 4);
     }
 
     #[tokio::test]
