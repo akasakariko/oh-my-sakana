@@ -1,5 +1,8 @@
 //! Keep the browser fallback URL on a temporary screen, out of chat history.
 
+mod picker;
+pub(super) use picker::{api_key, choose, Target};
+
 use std::future::Future;
 
 use anyhow::{Context, Result};
@@ -68,7 +71,7 @@ fn saved_models(
     }
 }
 
-async fn wait<T>(
+pub(super) async fn wait<T>(
     guard: &mut TerminalGuard,
     input: &mut mpsc::UnboundedReceiver<Event>,
     message: &str,

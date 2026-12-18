@@ -85,6 +85,18 @@ fn validate(what: &str, part: &str, allow_separator: bool) -> Result<()> {
     Ok(())
 }
 
+// Host-owned entries have no slash. Module-qualified names *always*
+// contain one, even for a module whose name resembles a built-in provider.
+pub(crate) fn provider_key(slot: &str) -> Option<String> {
+    validate("provider slot", slot, false).ok()?;
+    store::get(slot)
+}
+
+pub(crate) fn set_provider_key(slot: &str, key: &str) -> Result<KeyStore> {
+    validate("provider slot", slot, false)?;
+    store::set(slot, key)
+}
+
 // ---- The system (sakana) API key ---------------------------------------
 // One well-known tenant of the vault: namespace `system`, key `api_key`.
 

@@ -41,11 +41,18 @@ To install or update from source:
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-With no provider configured, open `oms` and type `/login` to sign in with ChatGPT.
+Open `oms` and type `/login`. Choose **Subscription → ChatGPT** for browser
+sign-in, or **API key → provider** to enter a masked key. OpenAI API, DeepSeek,
+OpenCode Go, Command Code GOAT and your configured endpoints appear in the menu.
+Check the endpoint shown before entering a key. API login fetches only model
+metadata. Use `/model` to explicitly select the destination for your next turn.
 If you have a draft, press Ctrl+L to sign in without clearing or submitting it.
 Use `/login renew` to open the browser even when a saved sign-in is available.
 For future runs and headless use, see the [sign-in instructions](../cli/README.md#auth--environment).
-For API key providers, the CLI reads the key from the environment. Set
+An environment key takes precedence. Otherwise the picker tells you where the
+key will be kept: the OS store on keychain-enabled builds, an owner-only (0600)
+vault in the default Unix config directory, or memory for this process. Keys
+are not stored in `providers.json`, prompt history, or model preferences. Set
 `SAKANA_API_KEY` for the default Sakana API. For a local Responses API server, use its base URL and
 model ID. Supply a key only if that server requires one.
 
@@ -84,7 +91,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
-| `/login` | Sign in with ChatGPT for this session |
+| `/login` | Choose subscription or API-key sign-in |
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
 | `/effort [level]` | Choose a reasoning effort supported by the current model |

@@ -217,7 +217,8 @@ impl Runtime {
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
             Request::Edit(seed) => self.edit(&seed)?,
-            Request::Login { renew } => self.login(renew).await,
+            Request::LoginPicker => self.login(None).await,
+            Request::Login { renew } => self.login(Some(renew)).await,
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
@@ -230,50 +231,95 @@ impl Runtime {
         Ok(())
     }
 
-    async fn login(&mut self, renew: bool) {
-        // The index may be missing a recorded turn. Trust the core's live
-        // conversation before changing a destination without an explicit /model.
-        let keeps_destination = self.app.login_keeps_destination();
-        if !keeps_destination && !self.convo.is_pristine() {
-            self.app.note(super::app::LOGIN_NEEDS_FRESH.into());
-            return;
-        }
-        // The composer stays outside the browser flow; no draft can reach the agent.
+    async fn login(&mut self, direct: Option<bool>) {
+        use super::login::{api_key, choose, Target};
+        use sakanacode_core::{model_catalog, providers};
         let result = async {
-            let models = super::login::run(&mut self.guard, &mut self.term_rx, renew).await?;
-            anyhow::ensure!(
-                keeps_destination || self.convo.is_pristine(),
-                "ChatGPT sign-in saved. Use /model to explicitly change this session's provider"
-            );
-            let provider = sakanacode_core::providers::configured()
-                .iter()
-                .find(|p| p.is_chatgpt())
-                .ok_or_else(|| anyhow::anyhow!("ChatGPT is not registered"))?;
-            let (settings, warning) = self.app.signed_in_settings(provider, &models);
-            let agent = self.agent_state_for(super::client(&settings)?);
-            // Hand off the live writer and history before publishing new app settings.
-            self.convo.rebind_agent(agent).await?;
-            self.quota_rx = None;
-            self.app.restore_settings(settings);
-            self.app.seed_catalog();
-            self.app.rebind(self.convo.submitter());
-            Ok::<_, anyhow::Error>(warning)
+            let target = match direct {
+                Some(_) => Target::ChatGpt,
+                None => choose(&mut self.guard, &mut self.term_rx).await?,
+            };
+            match target {
+                Target::ChatGpt => self.chatgpt_login(direct.unwrap_or(false)).await,
+                Target::Api(provider) => {
+                    // A respawn (e.g. permission mode) must not bind this history
+                    // to a replacement key for the same provider behind /model.
+                    anyhow::ensure!(
+                        self.convo.is_pristine()
+                            || providers::selection(&self.app.client_settings().model)
+                                .is_ok_and(|(current, _)| current.id != provider.id),
+                        "Open a fresh OMS session to change this provider's credentials"
+                    );
+                    let same_provider = providers::selection(&self.app.client_settings().model)
+                        .is_ok_and(|(current, _)| current.id == provider.id);
+                    let stored = api_key(&mut self.guard, &mut self.term_rx, &provider).await?;
+                    if same_provider || self.app.signed_out() {
+                        self.app.provider_blocked =
+                            Some("Use /model to select a model before sending a prompt.".into());
+                    }
+                    // Only a catalog GET, never an inference call. Don't print
+                    // provider-supplied error bodies next to credential prompts.
+                    let fetched = super::login::wait(
+                        &mut self.guard,
+                        &mut self.term_rx,
+                        "Loading provider models · esc skip",
+                        async {
+                            model_catalog::refresh_provider(&provider)
+                                .await
+                                .map_err(anyhow::Error::from)
+                        },
+                    )
+                    .await;
+                    self.app.seed_catalog();
+                    let detail = if matches!(fetched, Ok(Some(ref ids)) if !ids.is_empty()) {
+                        "Use /model to select a model."
+                    } else {
+                        "Catalog unavailable. Use /model provider/model with a known model ID."
+                    };
+                    Ok(format!("{stored} for {}. {detail}", provider.id))
+                }
+            }
         }
         .await;
         self.screen.reset();
         match result {
-            Ok(warning) => {
-                self.app.note("· Signed in to ChatGPT".into());
-                if let Some(message) = warning {
-                    self.app.note(format!("· {message}"));
-                }
-            }
+            Ok(message) => self.app.note(format!("· {message}")),
             Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
         }
-        // A browser-screen Enter must not become a submission in the composer.
+        // Confirmation on the temporary screen must not submit the composer.
         self.input.pause();
         while self.term_rx.try_recv().is_ok() {}
         self.input.resume();
+    }
+
+    async fn chatgpt_login(&mut self, renew: bool) -> Result<String> {
+        let keeps_destination = self.app.login_keeps_destination();
+        anyhow::ensure!(
+            keeps_destination || self.convo.is_pristine(),
+            "{}",
+            super::app::LOGIN_NEEDS_FRESH
+        );
+        let models = super::login::run(&mut self.guard, &mut self.term_rx, renew).await?;
+        anyhow::ensure!(
+            keeps_destination || self.convo.is_pristine(),
+            "ChatGPT sign-in saved. Use /model to explicitly change this session's provider"
+        );
+        let provider = sakanacode_core::providers::configured()
+            .iter()
+            .find(|p| p.is_chatgpt())
+            .ok_or_else(|| anyhow::anyhow!("ChatGPT is not registered"))?;
+        let (settings, warning) = self.app.signed_in_settings(provider, &models);
+        let agent = self.agent_state_for(super::client(&settings)?);
+        // Hand off the live writer and history before publishing new app settings.
+        self.convo.rebind_agent(agent).await?;
+        self.quota_rx = None;
+        self.app.restore_settings(settings);
+        self.app.seed_catalog();
+        self.app.rebind(self.convo.submitter());
+        Ok(warning.map_or_else(
+            || "Signed in to ChatGPT".to_owned(),
+            |w| format!("Signed in to ChatGPT. {w}"),
+        ))
     }
 
     async fn finish_planning(&mut self, fresh: bool) -> Result<()> {

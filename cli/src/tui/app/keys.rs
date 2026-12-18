@@ -218,9 +218,7 @@ impl App {
             // composer.
             KeyCode::Char('g') if ctrl => self.request_edit(),
             // Login runs outside the composer; never turn a draft into a command.
-            KeyCode::Char('l')
-                if key.modifiers == KeyModifiers::CONTROL && self.can_start_login() =>
-            {
+            KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
                 self.run_slash("login", "");
             }
             // Not Ctrl+Alt: Windows reports AltGr, which types text, that way.
@@ -355,7 +353,8 @@ impl App {
             // Never persist learning inputs or single-use approval IDs. When
             // signed out, the composer is the only copy of a rejected /learn.
             let learning = name == "learn";
-            if !learning {
+            // Even a mistaken /login <key> must not reach prompt history.
+            if !learning && name != "login" {
                 self.remember(&text);
             }
             if !learning || !self.signed_out() {
@@ -1254,7 +1253,7 @@ mod tests {
 
         app.composer.set("/login".into());
         app.submit();
-        assert_eq!(app.take_request(), Some(Request::Login { renew: false }));
+        assert_eq!(app.take_request(), Some(Request::LoginPicker));
         assert!(!app.should_quit);
 
         app.composer.set("/logout".into());
@@ -1286,7 +1285,7 @@ mod tests {
             "a prompt does not start sign-in"
         );
         app.on_term_event(ctrl('l'));
-        assert_eq!(app.take_request(), Some(Request::Login { renew: false }));
+        assert_eq!(app.take_request(), Some(Request::LoginPicker));
         assert!(!app.op.is_active(), "login does not send a turn");
         assert_eq!(app.composer.text, displayed);
         assert_eq!(app.composer.cursor, cursor);

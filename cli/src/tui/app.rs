@@ -47,7 +47,7 @@ use modal::Modal;
 pub use transcript::Block;
 
 pub(super) const LOGIN_HINT: &str =
-    "· Use /login or Ctrl+L to sign in with ChatGPT, or restart with SAKANA_BASE_URL or SAKANA_API_KEY set.";
+    "· Use /login or Ctrl+L to sign in with a subscription or API key.";
 pub(super) const LOGIN_NEEDS_FRESH: &str =
     "· Sign in with ChatGPT in a fresh OMS session, then use /model to explicitly change this session's provider.";
 
@@ -71,7 +71,10 @@ pub enum Request {
     /// Bind the read-only planner before submitting any inline task.
     StartPlan(String),
     /// Restore normal tool permissions and run the explicitly selected plan.
-    Implement { plan: String, fresh: bool },
+    Implement {
+        plan: String,
+        fresh: bool,
+    },
     /// Start a new chat (`/clear`).
     Clear,
     /// Run the session selector, which takes the whole screen.
@@ -81,7 +84,10 @@ pub enum Request {
     /// Suspend the TUI and open `$VISUAL` / `$EDITOR` on this draft.
     Edit(String),
     /// Authorize ChatGPT and rebind the current session.
-    Login { renew: bool },
+    LoginPicker,
+    Login {
+        renew: bool,
+    },
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }
