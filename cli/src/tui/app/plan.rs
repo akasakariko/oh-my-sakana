@@ -2,6 +2,7 @@
 //! an explicit choice on a completed proposal can start implementation.
 
 use ratatui::text::{Line, Span};
+use sakanacode_core::protocol::EventMsg;
 
 use super::super::ui;
 use super::modal::{Modal, Panel};
@@ -9,20 +10,60 @@ use super::op::Finish;
 use super::{App, Request};
 
 #[derive(Default)]
-pub(super) struct Planning {
-    pub(super) proposal: Option<String>,
+pub(super) enum Planning {
+    #[default]
+    Waiting,
+    Tagged(String),
+    // Never auto-open for ordinary prose, which may just be a question.
+    Manual(String),
+    Malformed,
 }
 
 impl Planning {
-    pub(super) fn capture(&mut self, text: &str) {
-        // Only the latest complete model message counts, never a delta,
-        // tool result, or an older proposal followed by a clarification.
-        self.proposal = proposal(text).map(str::to_owned);
+    pub(super) fn capture(text: &str) -> Self {
+        let text = text.trim();
+        if text.is_empty() {
+            return Self::Waiting;
+        }
+        if let Some(body) = proposal(text) {
+            return Self::Tagged(body.to_owned());
+        }
+        // One intact block with surrounding prose can be reviewed explicitly.
+        // Do not choose between alternatives, repair partial tags, or treat the
+        // surrounding commentary as part of the plan.
+        if let Some((before, rest)) = text.split_once(OPEN) {
+            if let Some((body, after)) = rest.split_once(CLOSE) {
+                if !body.trim().is_empty() && [before, body, after].iter().all(|s| !has_marker(s)) {
+                    return Self::Manual(body.trim().to_owned());
+                }
+            }
+        }
+        if has_marker(text) {
+            Self::Malformed
+        } else {
+            Self::Manual(text.to_owned())
+        }
+    }
+
+    pub(super) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Tagged(text) | Self::Manual(text) => Some(text),
+            Self::Waiting | Self::Malformed => None,
+        }
     }
 }
 
 const OPEN: &str = "<proposed_plan>";
 const CLOSE: &str = "</proposed_plan>";
+const MANUAL: &str =
+    "· No standalone proposal. Use /plan to review the candidate text, or keep discussing.";
+const MALFORMED: &str = "· Expected one nonempty <proposed_plan> block. Use /plan reformat to request a complete proposal.";
+const REFORMAT: &str = "Restate the proposed plan as one complete, self-contained <proposed_plan> block with no surrounding prose. If a decision is still needed, ask instead. Do not implement anything.";
+
+fn has_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<proposed_plan") || lower.contains("</proposed_plan")
+}
 
 /// A streamed plan may cross multiple committed paragraph boundaries.
 /// Strip framing only for display; approval always parses the whole message.
@@ -34,7 +75,7 @@ pub(super) fn display(text: &str) -> &str {
 
 fn proposal(text: &str) -> Option<&str> {
     let body = text.trim().strip_prefix(OPEN)?.strip_suffix(CLOSE)?.trim();
-    (!body.is_empty() && !body.contains(OPEN) && !body.contains(CLOSE)).then_some(body)
+    (!body.is_empty() && !has_marker(body)).then_some(body)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +124,7 @@ pub(super) fn run(app: &mut App, args: &str) {
             app.request = Some(Request::Restart);
             app.note("· Left Plan mode without implementing.".into());
         }
+        (true, "reformat") => app.send_prompt(REFORMAT.into(), Default::default()),
         (true, "") => app.review_plan(),
         (true, task) => app.send_prompt(task.into(), Default::default()),
     }
@@ -98,41 +140,92 @@ impl App {
         }
     }
 
+    /// A new turn/attempt/segment invalidates an earlier candidate. A stream
+    /// without its final message is still displayed, but never approved.
+    pub(super) fn accept_plan_event(&mut self, msg: &EventMsg, matches_active: bool) -> bool {
+        let Some(planning) = &mut self.planning else {
+            return true;
+        };
+        if matches!(
+            msg,
+            EventMsg::AgentMessageDelta { .. } | EventMsg::AgentMessage { .. }
+        ) && !(matches_active && matches!(self.op, super::op::Operation::Turn(_)))
+        {
+            return false;
+        }
+        if matches!(msg, EventMsg::TurnStarted)
+            || (matches_active
+                && matches!(
+                    msg,
+                    EventMsg::AgentMessageDelta { .. }
+                        | EventMsg::ToolCallBegin { .. }
+                        | EventMsg::StreamRetry { .. }
+                ))
+        {
+            *planning = Planning::Waiting;
+            if matches!(self.modal.as_ref().map(|m| &m.panel), Some(Panel::Plan(..))) {
+                self.modal = None;
+            }
+        }
+        true
+    }
+
     pub(super) fn finish_plan(&mut self, how: Finish) {
         if !matches!(how, Finish::Complete) || self.is_busy() {
             if let Some(planning) = &mut self.planning {
-                planning.proposal = None;
+                *planning = Planning::Waiting;
             }
             return;
         }
-        if self.planning.as_ref().is_some_and(|p| p.proposal.is_some()) {
-            // Don't take over the keyboard in the middle of a draft or popup.
-            if self.composer.is_empty() && self.modal.is_none() && self.tool_view.is_none() {
-                self.review_plan();
-            } else {
-                self.note("· Plan ready. Use /plan to review it.".into());
+        match self.planning {
+            Some(Planning::Tagged(_)) => {
+                // Don't take over the keyboard in the middle of a draft or popup.
+                if self.composer.is_empty()
+                    && self.modal.is_none()
+                    && self.tool_view.is_none()
+                    && self.history_search.is_none()
+                {
+                    self.review_plan();
+                } else {
+                    self.note("· Plan ready. Use /plan to review it.".into());
+                }
             }
+            Some(Planning::Manual(_)) => self.note(MANUAL.into()),
+            Some(Planning::Malformed | Planning::Waiting) => self.note(MALFORMED.into()),
+            None => {}
         }
     }
 
     fn review_plan(&mut self) {
-        if self.planning.as_ref().is_some_and(|p| p.proposal.is_some()) {
-            // A stray Enter while waiting for the model must never execute.
-            self.modal = Some(Modal::new(Panel::Plan(Decision::Discuss)));
-        } else {
-            self.note("· Still planning. Describe a task or ask for a complete proposal.".into());
-        }
-    }
-
-    pub(super) fn choose_plan(&mut self, choice: Decision) {
-        if choice == Decision::Discuss || self.is_busy() {
-            return;
-        }
-        let Some(plan) = self.planning.as_mut().and_then(|p| p.proposal.take()) else {
+        let Some(candidate) = self.planning.as_ref() else {
             return;
         };
+        let Some(plan) = candidate.text().map(str::to_owned) else {
+            self.note(if matches!(candidate, Planning::Malformed) {
+                MALFORMED.into()
+            } else {
+                "· Still planning. Describe a task or use /plan reformat to request a complete proposal.".into()
+            });
+            return;
+        };
+        if matches!(candidate, Planning::Manual(_)) {
+            self.scrollback.follow();
+            self.note(format!("· Review the exact text to implement:\n{plan}"));
+        }
+        // Bind the picker to what the user reviewed, never a later response.
+        self.modal = Some(Modal::new(Panel::Plan(Decision::Discuss, plan)));
+    }
+
+    pub(super) fn choose_plan(&mut self, choice: Decision, snapshot: String) {
+        if choice == Decision::Discuss
+            || self.is_busy()
+            || self.planning.as_ref().and_then(Planning::text) != Some(&snapshot)
+        {
+            return;
+        }
+        self.planning = Some(Planning::Waiting);
         self.request = Some(Request::Implement {
-            plan,
+            plan: snapshot,
             fresh: choice == Decision::Fresh,
         });
     }
@@ -141,7 +234,7 @@ impl App {
     /// but require another explicit choice. Never claim it was saved.
     pub(in crate::tui) fn implementation_blocked(&mut self, plan: String, error: &anyhow::Error) {
         if let Some(planning) = &mut self.planning {
-            planning.proposal = Some(plan);
+            *planning = Planning::Tagged(plan);
         }
         self.note(format!("· Implementation did not start: {error:#}. Still in Plan mode. Review with /plan or save the proposal with /copy."));
     }
@@ -169,7 +262,6 @@ mod tests {
     use crate::cli::PermissionMode;
     use crate::tui::app::{test_support::*, Block};
     use crossterm::event::KeyCode;
-    use sakanacode_core::protocol::EventMsg;
 
     fn answer(app: &mut App, text: &str, end: EventMsg) {
         let id = turn_id(app).unwrap();
@@ -201,6 +293,135 @@ mod tests {
         );
     }
 
+    #[test]
+    fn malformed_or_multiple_blocks_never_become_manual_candidates() {
+        for text in [
+            "<proposed_plan>A",
+            "</proposed_plan>",
+            "<proposed_plan>  </proposed_plan>",
+            "<proposed_plan>A</proposed_plan> or <proposed_plan>B</proposed_plan>",
+            "before <proposed_plan>A<proposed_plan>B</proposed_plan></proposed_plan>",
+            "<proposed_plan>A</proposed_plan> after </PROPOSED_PLAN>",
+        ] {
+            assert!(
+                matches!(Planning::capture(text), Planning::Malformed),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_review_previews_the_exact_candidate_and_needs_a_choice() {
+        for reply in [
+            "do this",
+            "before <proposed_plan>do this</proposed_plan> after",
+        ] {
+            let mut app = mk();
+            app.start_planning("inspect".into());
+            answer(&mut app, reply, EventMsg::TurnComplete);
+            assert!(app.modal.is_none());
+            assert!(matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t == MANUAL));
+            app.run_slash("plan", "");
+            assert!(
+                matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.ends_with("\ndo this"))
+            );
+            app.on_term_event(k(KeyCode::Enter));
+            assert_eq!(app.take_request(), None);
+            app.run_slash("plan", "");
+            app.on_term_event(k(KeyCode::Down));
+            app.on_term_event(k(KeyCode::Enter));
+            assert_eq!(
+                app.take_request(),
+                Some(Request::Implement {
+                    plan: "do this".into(),
+                    fresh: false
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reformat_is_a_planning_turn_not_an_implementation() {
+        let mut app = mk();
+        app.start_planning("inspect".into());
+        answer(
+            &mut app,
+            "<proposed_plan>unfinished",
+            EventMsg::TurnComplete,
+        );
+        app.run_slash("plan", "");
+        assert!(app.modal.is_none());
+        app.run_slash("plan", "reformat");
+        assert!(app.is_busy() && app.planning.is_some());
+        assert!(app.take_request().is_none());
+        assert!(matches!(app.transcript.blocks().last(), Some(Block::User(t)) if t == REFORMAT));
+    }
+
+    #[tokio::test]
+    async fn a_new_turn_or_unsettled_stream_cannot_approve_the_previous_snapshot() {
+        let mut app = mk();
+        app.start_planning("inspect".into());
+        answer(
+            &mut app,
+            "<proposed_plan>old</proposed_plan>",
+            EventMsg::TurnComplete,
+        );
+        assert!(app.modal.is_some());
+        app.on_core_event(ev("next", EventMsg::TurnStarted));
+        assert!(app.modal.is_none());
+        app.on_core_event(ev(
+            "old",
+            EventMsg::AgentMessage {
+                text: "late".into(),
+                response_id: None,
+            },
+        ));
+        app.on_core_event(ev(
+            "next",
+            EventMsg::AgentMessageDelta {
+                delta: "<proposed_plan>unfinished stream</proposed_plan>".into(),
+            },
+        ));
+        app.on_core_event(ev("next", EventMsg::TurnComplete));
+        app.run_slash("plan", "");
+        assert!(app.modal.is_none());
+        app.choose_plan(Decision::Here, "old".into());
+        assert!(app.take_request().is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_revision_discards_the_old_plan_and_a_draft_defers_the_picker() {
+        let mut app = mk();
+        app.start_planning("inspect".into());
+        app.send_prompt("revise".into(), Default::default());
+        answer(
+            &mut app,
+            "<proposed_plan>old</proposed_plan>",
+            EventMsg::TurnComplete,
+        );
+        assert!(app.modal.is_none() && app.planning.as_ref().unwrap().text().is_none());
+        let (queue_id, _) = app.steering[0].clone();
+        app.on_core_event(ev(
+            "next",
+            EventMsg::QueueMessageState {
+                client_message_id: queue_id,
+                state: sakanacode_core::protocol::QueueMessageState::Submitted,
+            },
+        ));
+        app.on_core_event(ev("next", EventMsg::TurnStarted));
+        app.composer.set("unsent".into());
+        answer(
+            &mut app,
+            "<proposed_plan>new</proposed_plan>",
+            EventMsg::TurnComplete,
+        );
+        assert!(app.modal.is_none());
+        assert_eq!(app.planning.as_ref().unwrap().text(), Some("new"));
+        assert!(
+            matches!(app.transcript.blocks().last(), Some(Block::Raw(t)) if t.contains("Plan ready"))
+        );
+    }
+
     #[tokio::test]
     async fn streamed_plan_hides_delimiters_and_waits_for_the_final_message() {
         let mut app = mk();
@@ -211,9 +432,12 @@ mod tests {
             let delta = String::from_utf8(part.to_vec()).unwrap();
             app.on_core_event(ev(&id, EventMsg::AgentMessageDelta { delta }));
         }
-        assert!(app.planning.as_ref().unwrap().proposal.is_none());
+        assert!(app.planning.as_ref().unwrap().text().is_none());
         answer(&mut app, text, EventMsg::TurnComplete);
-        assert_eq!(app.planning.as_ref().unwrap().proposal, app.last_reply);
+        assert_eq!(
+            app.planning.as_ref().unwrap().text(),
+            app.last_reply.as_deref()
+        );
         assert_eq!(
             app.last_reply.as_deref(),
             Some("# Fix\n\nFirst step\n\nLast step")
@@ -237,7 +461,17 @@ mod tests {
         );
         assert!(!app.is_busy());
         app.start_planning(String::new());
-        app.on_term_event(k(KeyCode::BackTab));
+        for _ in 0..4 {
+            app.on_term_event(k(KeyCode::BackTab));
+        }
+        assert_eq!(
+            app.transcript
+                .blocks()
+                .iter()
+                .filter(|b| matches!(b, Block::Raw(note) if note.contains("Planning is read-only")))
+                .count(),
+            1
+        );
         for cmd in [
             "init", "learn", "edit", "clear", "resume", "fork", "goal", "model",
         ] {
@@ -270,14 +504,15 @@ mod tests {
         app.run_slash("plan", "refine");
         answer(&mut app, "Which approach?", EventMsg::TurnComplete);
         app.run_slash("plan", "");
-        assert!(app.modal.is_none());
+        assert!(app.modal.is_some()); // Explicit review of the question, not the old plan.
+        app.on_term_event(k(KeyCode::Esc));
         app.run_slash("plan", "try again");
         answer(
             &mut app,
             "<proposed_plan>v2</proposed_plan>",
             EventMsg::TurnAborted,
         );
-        app.choose_plan(Decision::Here);
+        app.choose_plan(Decision::Here, "reviewed".into());
         assert!(app.modal.is_none());
         assert_eq!(app.take_request(), None);
     }
@@ -345,7 +580,7 @@ mod tests {
                     fresh
                 })
             );
-            app.choose_plan(Decision::Here);
+            app.choose_plan(Decision::Here, "reviewed".into());
             assert_eq!(app.take_request(), None, "consume approval only once");
             app.rebind(app.submitter.clone());
             app.implement_plan("reviewed".into(), fresh);

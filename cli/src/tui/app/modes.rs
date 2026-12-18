@@ -10,9 +10,11 @@ impl App {
     /// keypress away (it is reachable only via `--yolo` / `--permission-mode`).
     pub(super) fn cycle_mode(&mut self) {
         if self.planning.is_some() {
-            self.note(
-                "· Planning is read-only. Use /plan cancel to leave without executing.".into(),
-            );
+            const HINT: &str =
+                "· Planning is read-only. Use /plan to review, or /plan cancel to leave.";
+            if !matches!(self.transcript.blocks().last(), Some(Block::Raw(note)) if note == HINT) {
+                self.note(HINT.into());
+            }
             return;
         }
         let next = match self.mode {

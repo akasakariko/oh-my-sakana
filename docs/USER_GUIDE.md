@@ -130,6 +130,12 @@ After a complete proposal, use ↑/↓ and Enter to choose:
   plan to a new chat in the same project. The old chat remains in `/resume`.
 - **Stay in Plan mode** (default, also Esc) lets you ask for changes.
 
+If the planner sends ordinary text instead of a standalone proposal, OMS stays
+read-only. Type `/plan` to preview exactly what would be implemented. For a
+single block with surrounding commentary, only the block is offered. Empty,
+broken or multiple blocks can't be approved; use `/plan reformat` to ask
+the planner to restate one complete proposal.
+
 Use Page Up/Page Down to review a long proposal. Type `/plan` to reopen the
 choices or `/plan cancel` to leave without running anything. Implementation
 restores the permissions you started with, including read-only restrictions.
