@@ -56,6 +56,7 @@ tempfile = "3"
 ignore = "0.4"
 cap-std = "3"
 cap-fs-ext = "3"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
