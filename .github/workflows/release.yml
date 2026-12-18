@@ -174,3 +174,34 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Oh My Sakana $VERSION" \
             --notes "$notes"
+
+  # Dry runs only: prove the release job's token can create a tag ref, the
+  # step that failed with 403 in v0.2.7, without publishing anything. Uses
+  # a throwaway tag that is deleted again in the same step; a read-only
+  # check cannot prove ref creation works.
+  dry-run-checks:
+    if: ${{ inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Verify the token can create and delete a tag ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="oms-dry-run-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cleanup() {
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" \
+              >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" --jq .ref
+          cleanup
+          trap - EXIT
+          if gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" >/dev/null 2>&1; then
+            echo "throwaway tag $tag still exists after cleanup" >&2
+            exit 1
+          fi
+          echo "tag ref creation verified with a throwaway tag, now deleted"

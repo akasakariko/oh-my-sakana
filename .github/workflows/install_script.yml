@@ -74,3 +74,138 @@ jobs:
         run: |
           $null = [scriptblock]::Create((Get-Content -Raw install.ps1))
           Write-Host 'install.ps1 parses'
+
+  windows-e2e:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: "-C linker=rust-lld"
+      NO_PROXY: "127.0.0.1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+          shared-key: release-x86_64-pc-windows-msvc
+          cache-bin: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Same embedded_wasm fixup as the release and Windows CI jobs.
+      - name: Copy embedded std modules
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+          Get-ChildItem std_modules -Directory | Where-Object {
+            Test-Path "$($_.FullName)/manifest.toml"
+          } | ForEach-Object {
+            $name = $_.Name
+            Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+            Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+            Copy-Item "std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+            Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+          }
+      # Mirror cli/update_e2e.py on Windows: real stamped binaries, only the
+      # old build and a copy of install.ps1 point at a loopback server.
+      # Covers install.ps1, `oms update --check`, a checksum-refused update
+      # that must leave the old binary in place, and a successful update.
+      - name: Exercise install.ps1 and oms update end to end
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'oms-windows-e2e'
+          $web = Join-Path $work 'web'
+          $port = 8765
+          $url = "http://127.0.0.1:$port"
+          New-Item -ItemType Directory -Force "$web/download/v0.0.11", "$web/install" | Out-Null
+
+          function Build-Oms($version) {
+            $env:OMS_RELEASE_TAG = "v$version"
+            cargo build --release --locked --manifest-path cli/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $version" }
+            $exe = 'cli/target/release/oms.exe'
+            $got = (& $exe --version).Trim()
+            if ($got -ne "oms $version") { throw "expected 'oms $version', got '$got'" }
+            return $exe
+          }
+          function Package-Oms($exe, $dest) {
+            $stage = Join-Path $work 'stage'
+            New-Item -ItemType Directory -Force $stage | Out-Null
+            Copy-Item $exe "$stage/oms.exe" -Force
+            Compress-Archive -Path "$stage/oms.exe" -DestinationPath "$dest/oms-windows-x86_64.zip" -Force
+            $hash = (Get-FileHash "$dest/oms-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+            Set-Content -Encoding ascii "$dest/oms-windows-x86_64.zip.sha256" "$hash  oms-windows-x86_64.zip"
+          }
+
+          Package-Oms (Build-Oms '0.0.11') "$web/download/v0.0.11"
+
+          $updater = 'cli/src/update.rs'
+          $source = Get-Content -Raw $updater
+          foreach ($pair in @(
+            @('https://api.github.com/repos/akasakariko/oh-my-sakana/releases/latest', "$url/latest"),
+            @('https://github.com/akasakariko/oh-my-sakana/releases/download', "$url/download"),
+            @('.https_only(true)', '.https_only(false)'))) {
+            if (($source.Split($pair[0]).Count - 1) -ne 1) { throw "fixture substitution not unique: $($pair[0])" }
+            $source = $source.Replace($pair[0], $pair[1])
+          }
+          Set-Content -Encoding utf8 $updater $source
+          try {
+            Package-Oms (Build-Oms '0.0.10') "$web/install"
+          } finally {
+            git checkout -- $updater
+          }
+          Set-Content -Encoding ascii "$web/latest" '{"tag_name":"v0.0.11","draft":false,"prerelease":false}'
+
+          $server = Start-Process python -ArgumentList '-m','http.server',"$port",'--bind','127.0.0.1','--directory',$web -PassThru -WindowStyle Hidden
+          try {
+            foreach ($attempt in 1..50) {
+              try {
+                Invoke-WebRequest -Uri "$url/latest" -UseBasicParsing | Out-Null
+                break
+              } catch {
+                if ($attempt -eq 50) { throw }
+                Start-Sleep -Milliseconds 200
+              }
+            }
+            $installer = Join-Path $work 'install.ps1'
+            $script = (Get-Content -Raw install.ps1).Replace(
+              'https://github.com/$repo/releases/latest/download', "$url/install")
+            if ($script -notlike "*$url/install*") { throw 'installer substitution failed' }
+            Set-Content -Encoding utf8 $installer $script
+            $binDir = Join-Path $work 'bin'
+            $env:OMS_INSTALL_DIR = $binDir
+            & pwsh -NoProfile -File $installer
+            if ($LASTEXITCODE -ne 0) { throw 'install.ps1 failed' }
+            $oms = Join-Path $binDir 'oms.exe'
+            if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'installed version is not 0.0.10' }
+
+            $checked = (& $oms update --check | Out-String)
+            if ($checked -notmatch 'Latest:\s+OMS 0\.0\.11') { throw "update --check unexpected: $checked" }
+
+            $checksum = "$web/download/v0.0.11/oms-windows-x86_64.zip.sha256"
+            $good = Get-Content -Raw $checksum
+            Set-Content -Encoding ascii $checksum ("$('0' * 64)  oms-windows-x86_64.zip")
+            & $oms update
+            if ($LASTEXITCODE -eq 0) { throw 'update accepted a bad checksum' }
+            if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'refused update changed the binary' }
+            Set-Content -Encoding ascii $checksum $good
+
+            & $oms update
+            if ($LASTEXITCODE -ne 0) { throw 'oms update failed' }
+            if ((& $oms --version).Trim() -ne 'oms 0.0.11') { throw 'updated version is not 0.0.11' }
+            # By design the renamed running exe stays as .old until the
+            # next install/update cleans it up; it must be the old binary.
+            if (Test-Path "$oms.old") {
+              $oldCopy = Join-Path $work 'oms-old.exe'
+              Copy-Item "$oms.old" $oldCopy -Force
+              if ((& $oldCopy --version).Trim() -ne 'oms 0.0.10') { throw 'oms.exe.old is not the old binary' }
+            }
+            Write-Host 'install.ps1 and oms update end to end passed'
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
