@@ -6,6 +6,7 @@
 //! This hub owns the parse and palette; a built-in with its own logic has a
 //! file under `slash/`.
 
+pub(super) mod btw;
 mod compact;
 mod copy;
 mod init;
@@ -206,6 +207,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: rename::run,
     },
     SlashCmd {
+        name: "btw",
+        aliases: &[],
+        desc: "Ask a side question without interrupting the active turn",
+        needs_idle: false,
+        run: btw::run,
+    },
+    SlashCmd {
         name: "exit",
         aliases: &["quit"],
         desc: "Quit Oh My Sakana",
@@ -233,7 +241,7 @@ impl App {
         if self.signed_out()
             && matches!(
                 cmd.name,
-                "usage" | "effort" | "plan" | "init" | "learn" | "compact"
+                "btw" | "usage" | "effort" | "plan" | "init" | "learn" | "compact"
             )
         {
             self.note(super::LOGIN_HINT.into());
@@ -244,7 +252,10 @@ impl App {
             return;
         }
         if self.planning.is_some()
-            && !matches!(cmd.name, "plan" | "help" | "status" | "copy" | "exit")
+            && !matches!(
+                cmd.name,
+                "btw" | "plan" | "help" | "status" | "copy" | "exit"
+            )
         {
             self.note(format!(
                 "· /{name} is unavailable in Plan mode. Use /plan cancel first."

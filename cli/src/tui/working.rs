@@ -32,7 +32,7 @@ pub(super) fn fmt_elapsed(secs: u64) -> String {
     }
 }
 
-fn count(n: u64) -> String {
+pub(super) fn token_count(n: u64) -> String {
     if n < 1000 {
         return n.to_string();
     }
@@ -47,11 +47,11 @@ fn count(n: u64) -> String {
 fn counts(p: TurnProgress) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(n) = p.input_tokens {
-        parts.push(format!("↑ {}", count(n)));
+        parts.push(format!("↑ {}", token_count(n)));
     }
     if let Some(n) = p.output_tokens {
         let approx = if p.estimated_output { "~" } else { "" };
-        parts.push(format!("↓ {approx}{}", count(n)));
+        parts.push(format!("↓ {approx}{}", token_count(n)));
     }
     (!parts.is_empty()).then(|| format!("{} tokens", parts.join(" ")))
 }

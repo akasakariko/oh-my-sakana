@@ -12,7 +12,7 @@ use sakanacode_core::client::LlmClient;
 use sakanacode_core::providers::Quota;
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
-use sakanacode_core::session::OpenSessionError;
+use sakanacode_core::session::{OpenSessionError, SideQuestion, SideQuestionEvent};
 use tokio::sync::{mpsc, oneshot};
 
 use super::app::{App, Block, Request};
@@ -39,6 +39,8 @@ struct Runtime {
     models_rx: Option<mpsc::UnboundedReceiver<String>>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
+    /// The in-flight `/btw` side question, if any. Dropping cancels only it.
+    btw: Option<SideQuestion>,
     tick: tokio::time::Interval,
     /// Interactive drag-resize delivers a burst of Resize events, and every
     /// intermediate width would rewrap the transcript. Hold repaints
@@ -152,6 +154,11 @@ impl Runtime {
                     self.app.show_usage(quota);
                 }
             },
+            btw_ev = async { self.btw.as_mut().expect("guarded").next_event().await },
+                if self.btw.is_some() =>
+            {
+                self.fold_btw_event(btw_ev);
+            },
             continued = async { self.continued_rx.as_mut().expect("guarded").recv().await },
                 if self.continued_rx.is_some() => match continued {
                 // Whatever the terminal holds now, it may not be ours.
@@ -160,7 +167,33 @@ impl Runtime {
             },
             _ = self.tick.tick() => self.app.on_tick(),
         }
+        self.drain_btw_events();
         self.drain_core_events().await
+    }
+
+    fn fold_btw_event(&mut self, event: Option<SideQuestionEvent>) {
+        match event {
+            Some(ev) => {
+                let terminal = !matches!(ev, SideQuestionEvent::Delta(_));
+                self.app.on_btw_event(ev);
+                if terminal {
+                    self.btw = None;
+                }
+            }
+            None => self.btw = None,
+        }
+    }
+
+    fn drain_btw_events(&mut self) {
+        for _ in 0..64 {
+            let Some(handle) = self.btw.as_mut() else {
+                break;
+            };
+            let Some(ev) = handle.try_next_event() else {
+                break;
+            };
+            self.fold_btw_event(Some(ev));
+        }
     }
 
     /// Each `next_event()` poll acts as a try-recv — the ready() arm wins as
@@ -188,10 +221,12 @@ impl Runtime {
             // conversation, keeping the session id so the transcript context
             // carries over.
             Request::Restart => {
+                self.btw = None;
                 self.quota_rx = None;
                 self.respawn_with(self.client()?).await;
             }
             Request::StartPlan(task) => {
+                self.btw = None;
                 let planner =
                     sakanacode_core::agent::AgentState::planner(self.client()?, &self.cwd)
                         .with_ui_kind(&sakanacode_core::agent::UiKind::Cli)
@@ -204,6 +239,7 @@ impl Runtime {
                 self.app.start_planning(task);
             }
             Request::Implement { plan, fresh } => {
+                self.btw = None;
                 if let Err(error) = self.finish_planning(fresh).await {
                     self.app.implementation_blocked(plan, &error);
                 } else {
@@ -227,6 +263,18 @@ impl Runtime {
                         sakanacode_core::providers::selection(&self.app.client_settings().model)?;
                     self.quota_rx = Some(super::spawn_quota_query(provider));
                 }
+            }
+            Request::Btw(question) => {
+                self.btw = None;
+                match self.convo.ask_side_question(question) {
+                    Some(handle) => self.btw = Some(handle),
+                    None => self
+                        .app
+                        .on_btw_event(SideQuestionEvent::Error("The session has ended.".into())),
+                }
+            }
+            Request::CancelBtw => {
+                self.btw = None;
             }
         }
         Ok(())
@@ -312,6 +360,7 @@ impl Runtime {
         let (settings, warning) = self.app.signed_in_settings(provider, &models);
         let agent = self.agent_state_for(super::client(&settings)?);
         // Hand off the live writer and history before publishing new app settings.
+        self.btw = None;
         self.convo.rebind_agent(agent).await?;
         self.quota_rx = None;
         self.app.restore_settings(settings);
@@ -351,6 +400,7 @@ impl Runtime {
     /// The app already reset the transcript. The next frame replaces the
     /// previous chat in place, without clearing the shell's own scrollback.
     fn clear(&mut self) -> Result<()> {
+        self.btw = None;
         self.convo = self.spawn(self.client()?);
         self.app.set_session_id(self.convo.session_id().to_string());
         self.app.rebind(self.convo.submitter());
@@ -426,6 +476,7 @@ impl Runtime {
                 match opened {
                     Ok((mut settings, convo, unknown)) => {
                         std::mem::replace(&mut self.convo, convo).shutdown().await;
+                        self.btw = None;
                         self.quota_rx = None;
                         let warning = settings.startup_warning.take();
                         self.app.restore_settings(settings);
@@ -457,6 +508,7 @@ impl Runtime {
         match forked {
             Ok(convo) => {
                 std::mem::replace(&mut self.convo, convo).shutdown().await;
+                self.btw = None;
                 self.app.rebind(self.convo.submitter());
                 self.app
                     .show_forked_session(self.convo.session_id().to_string());
@@ -808,6 +860,7 @@ pub(super) async fn run(
         term_rx,
         models_rx,
         quota_rx: None,
+        btw: None,
         tick: tokio::time::interval(Duration::from_millis(90)),
         resize_hold: None,
         program: std::env::current_exe().ok(),

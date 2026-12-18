@@ -7,11 +7,13 @@
 pub mod client;
 mod error;
 mod progress;
+mod side_question;
 pub mod store;
 mod trusted_repos;
 
 pub use error::{OpenSessionError, SessionError};
 pub use progress::TurnProgress;
+pub use side_question::{SideQuestion, SideQuestionEvent, SideQuestionUsage};
 pub use trusted_repos::trust_signature;
 
 use std::borrow::Cow;
@@ -214,6 +216,8 @@ pub struct Session {
     history: Mutex<Vec<Message>>,
     /// Record of LLM token usage.
     token_count: TokenCounter,
+    /// Separate usage accumulator for `/btw` side questions.
+    side_usage: side_question::SideUsageCounter,
     live_progress: Mutex<progress::Meter>,
     /// The user's cap on the auto-compaction threshold, if any.
     compact_override: Option<u64>,
@@ -255,6 +259,7 @@ impl Session {
             is_subagent: false,
             history: Mutex::new(Vec::new()),
             token_count: TokenCounter::default_with_context_tokens(context_tokens),
+            side_usage: side_question::SideUsageCounter::default(),
             live_progress: Mutex::default(),
             compact_override: auto_compact_override(),
             transcript,
@@ -345,6 +350,7 @@ impl Session {
             is_subagent: false,
             history: Mutex::new(history),
             token_count: TokenCounter::default_with_context_tokens(context_tokens),
+            side_usage: side_question::SideUsageCounter::default(),
             live_progress: Mutex::default(),
             compact_override: auto_compact_override(),
             transcript,
@@ -397,6 +403,10 @@ impl Session {
             self.history.lock().unwrap().clone(),
             agent_state,
         );
+        let session = Self {
+            side_usage: side_question::SideUsageCounter::from_snapshot(self.side_usage.snapshot()),
+            ..session
+        };
         session
             .agent_state
             .middleware_host()
@@ -534,6 +544,14 @@ impl Session {
     /// too; the lock is released before any `.await`.
     pub(crate) fn messages(&self) -> Vec<Message> {
         self.history.lock().unwrap().clone()
+    }
+
+    pub(crate) fn ask_side_question(self: &Arc<Self>, question: String) -> SideQuestion {
+        side_question::ask(self, question)
+    }
+
+    pub(crate) fn side_question_usage(&self) -> SideQuestionUsage {
+        self.side_usage.snapshot()
     }
 
     pub(crate) fn last_agent_message(&self) -> Option<String> {

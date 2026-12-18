@@ -33,6 +33,8 @@ pub(super) enum Panel {
     Model(ModelPicker),
     /// Keep the proposal visible above these choices.
     Plan(super::plan::Decision),
+    /// `/btw`: transient side-question overlay without disturbing the active turn.
+    Btw(super::slash::btw::BtwState),
 }
 
 /// How often an open `/usage` panel asks the provider again.
@@ -94,6 +96,7 @@ impl Modal {
             Panel::Help(_) => "Help".to_string(),
             Panel::Model(picker) => picker.title(),
             Panel::Plan(_) => "Implement this plan?".into(),
+            Panel::Btw(_) => "Side question (/btw)".into(),
         }
     }
 
@@ -122,6 +125,7 @@ impl Modal {
             Panel::Help(commands) => help_lines(width, commands),
             Panel::Model(picker) => picker.rows(),
             Panel::Plan(decision) => decision.rows(),
+            Panel::Btw(state) => super::slash::btw::lines(state, width),
         }
     }
 
@@ -150,9 +154,13 @@ impl Modal {
                 (keys, top)
             }
             None => {
-                let mut keys = ui::hints(&[("esc", "close")], width);
+                let esc_verb = match &self.panel {
+                    Panel::Btw(state) if state.is_streaming() => "cancel",
+                    _ => "close",
+                };
+                let mut keys = ui::hints(&[("esc", esc_verb)], width);
                 if body.len() > room(&keys) {
-                    keys = ui::hints(&[("↑↓", "scroll"), ("esc", "close")], width);
+                    keys = ui::hints(&[("↑↓", "scroll"), ("esc", esc_verb)], width);
                 }
                 let top = self.top.get().min(body.len().saturating_sub(room(&keys)));
                 (keys, top)

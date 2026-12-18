@@ -36,6 +36,7 @@ use sakanacode_core::model_catalog;
 use sakanacode_core::providers::Quota;
 use sakanacode_core::session::client::Submitter;
 use sakanacode_core::session::store::SessionStore;
+use sakanacode_core::session::SideQuestionEvent;
 
 use super::fish;
 use super::session_picker;
@@ -93,6 +94,10 @@ pub enum Request {
     },
     /// Fetch the quota for the `/usage` panel.
     Usage,
+    /// Run a `/btw` side question against a snapshot of the conversation.
+    Btw(String),
+    /// Cancel an in-flight `/btw` side question after its overlay is dismissed.
+    CancelBtw,
 }
 
 /// The TUI state: composer, transcript, and the live turn.
@@ -401,6 +406,32 @@ impl App {
     pub fn show_usage(&mut self, quota: Quota) {
         if let Some(modal) = &mut self.modal {
             modal.usage_arrived(quota);
+        }
+    }
+
+    /// Fold an event from the active `/btw` side question if its overlay is still open.
+    pub fn on_btw_event(&mut self, event: SideQuestionEvent) {
+        let Some(modal) = &mut self.modal else {
+            return;
+        };
+        let modal::Panel::Btw(state) = &mut modal.panel else {
+            return;
+        };
+        match event {
+            SideQuestionEvent::Delta(delta) => state.answer.push_str(&delta),
+            SideQuestionEvent::Done { text, usage } => {
+                if !text.is_empty() {
+                    state.answer = text;
+                }
+                state.status = slash::btw::BtwStatus::Done;
+                state.usage = usage;
+            }
+            SideQuestionEvent::Cancelled => {
+                self.modal = None;
+            }
+            SideQuestionEvent::Error(message) => {
+                state.status = slash::btw::BtwStatus::Error(message);
+            }
         }
     }
 

@@ -15,7 +15,7 @@ use super::composer::Edit;
 use super::modal::Panel;
 use super::op::{Operation, TurnState};
 use super::slash;
-use super::{App, Block};
+use super::{App, Block, Request};
 
 impl Edit {
     /// The editing keymap: every chord that edits the composer, and nothing
@@ -471,9 +471,21 @@ impl App {
             return;
         };
         let mut close = false;
+        let mut cancel_btw = false;
         let mut pick = None;
         let mut decision = None;
         match (&mut modal.panel, code) {
+            (Panel::Btw(state), KeyCode::Esc) => {
+                close = true;
+                cancel_btw = state.is_streaming();
+            }
+            (Panel::Btw(state), KeyCode::Char('c')) if ctrl => {
+                close = true;
+                cancel_btw = state.is_streaming();
+            }
+            (Panel::Btw(state), KeyCode::Enter) => {
+                close = !state.is_streaming();
+            }
             (_, KeyCode::Esc) => close = true,
             (_, KeyCode::Char('c')) if ctrl => close = true,
             (Panel::Plan(choice), KeyCode::Up) => choice.move_by(-1),
@@ -497,6 +509,9 @@ impl App {
         }
         if close || pick.is_some() || decision.is_some() {
             self.modal = None;
+        }
+        if cancel_btw {
+            self.request = Some(Request::CancelBtw);
         }
         if let Some(choice) = decision {
             self.choose_plan(choice);

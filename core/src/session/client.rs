@@ -346,6 +346,21 @@ impl Conversation {
             .for_id(id)
     }
 
+    /// Ask a read-only, tool-free side question (`/btw`) against a snapshot of
+    /// the current conversation without interrupting or steering any active turn.
+    pub fn ask_side_question<S: Into<String>>(&self, question: S) -> Option<super::SideQuestion> {
+        let session = self.session.upgrade()?;
+        Some(session.ask_side_question(question.into()))
+    }
+
+    /// Cumulative provider token usage recorded for `/btw` side questions in
+    /// this session, kept separate from the main conversation counters.
+    pub fn side_question_usage(&self) -> super::SideQuestionUsage {
+        self.session
+            .upgrade()
+            .map_or_default(|s| s.side_question_usage())
+    }
+
     /// Await the next event, or `None` once the session is gone.
     pub async fn next_event(&mut self) -> Option<Event> {
         self.rx_event.recv().await
