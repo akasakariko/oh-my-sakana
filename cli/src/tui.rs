@@ -39,9 +39,8 @@ use crate::spawn::ClientSettings;
 /// The client a TUI session runs on.
 fn client(settings: &ClientSettings) -> Result<LlmClient> {
     Ok(settings
-        .client()?
+        .client("oms-cli")?
         .with_metadata([("client", "Oh My Sakana")])
-        .with_client_name(&format!("oh-my-sakana/{}", crate::update::VERSION))
         .with_retry())
 }
 

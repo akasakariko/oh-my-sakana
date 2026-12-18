@@ -240,6 +240,7 @@ def exercise(binary, root, fixture):
         switch("commandcode-goat/deepseek/deepseek-v4-flash")
         enter("third fixture turn")
         wait(lambda: b"answer-commandcode-goat" in screen, "Command Code GOAT")
+    version = subprocess.check_output([binary, "--version"], env=env, text=True).split()[1]
     posts = fixture.posts
     assert [p[1]["model"] for p in posts] == [
         "deepseek-flash", "deepseek-flash", "deepseek-v4.1-flash", "kimi-k3", "kimi-k3",
@@ -248,8 +249,10 @@ def exercise(binary, root, fixture):
     assert posts[3][1]["reasoning"] == {"effort": "max"}
     assert "reasoning" not in posts[5][1]
     assert len({p[2] for p in posts}) == 1 and posts[0][2], "session ID changed"
-    assert all((p[3] == p[2] and "oh-my-sakana" in p[4]) if p[0] == "opencode-go"
-               else p[3] is None for p in posts)
+    for provider, _, sid, go_sid, user_agent in posts:
+        assert go_sid == (sid if provider == "opencode-go" else None)
+        product = "oh-my-sakana" if provider == "opencode-go" else "oms-cli"
+        assert user_agent == f"{product}/{version}", (provider, user_agent)
     assert all(t["type"] != "web_search" for p in posts for t in p[1].get("tools", []))
     inputs = posts[1][1]["input"]
     assert any(i.get("type") == "reasoning" and i["id"] == "rs_fixture" for i in inputs)
@@ -264,6 +267,7 @@ def exercise(binary, root, fixture):
     assert rejected.returncode != 0 and len(posts) == count, "Messages-only model reached inference"
     assert headless("deepseek/deepseek-v4-pro").returncode == 0
     assert any(t["type"] == "web_search" for t in posts[-1][1]["tools"])
+    assert posts[-1][4] == f"oms-cli-headless/{version}", posts[-1][4]
     # A new OMS process should keep the exact provider/effort, even when
     # upgrading a cache that predates effort metadata. Only our HTTPS fixture
     # can receive catalog or inference requests in either run.
@@ -278,6 +282,8 @@ def exercise(binary, root, fixture):
             (cfg / "models.json").write_text(json.dumps(cache))
         restarted = subprocess.run([binary, "-p", "restart fixture"], timeout=65, env=env, cwd=work, capture_output=True)
         assert restarted.returncode == 0
+        _, _, sid, go_sid, user_agent = posts[-1]
+        assert sid and sid == go_sid and user_agent == f"oh-my-sakana/{version}"
         assert posts[-1][1]["model"] == "deepseek-v4.1-flash" and posts[-1][1]["reasoning"] == {"effort": "max"}
     # Existing client, fresh discovery: a revoked effort must not survive
     # just because the model ID itself is still listed.

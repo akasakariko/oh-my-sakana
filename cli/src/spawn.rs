@@ -143,7 +143,7 @@ impl ClientSettings {
         self.effort = default;
     }
 
-    pub fn client(&self) -> Result<LlmClient> {
+    pub fn client(&self, frontend: &str) -> Result<LlmClient> {
         let (provider, slug) = providers::selection(&self.model)?;
         let http = if provider.is_chatgpt() {
             sakanacode_core::chatgpt::check()?;
@@ -155,7 +155,9 @@ impl ClientSettings {
                 slug,
             )
         };
+        let product = provider.user_agent_product(frontend);
         Ok(LlmClient::Http(http.with_provider(provider))
+            .with_client_name(&format!("{product}/{}", crate::update::VERSION))
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
             .with_web_search(self.web_search))
     }
