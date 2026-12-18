@@ -251,7 +251,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
         "up / ctrl+x",
         "Edit (empty draft) / withdraw newest pending message",
     ),
-    ("ctrl+t", "Show or hide the approved plan checklist"),
+    ("ctrl+t", "Show or hide the current task checklist"),
     ("esc", "Stop the response; twice to clear what you typed"),
     ("ctrl+c", "Stop, clear, then quit"),
 ];

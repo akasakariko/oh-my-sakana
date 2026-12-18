@@ -8,6 +8,7 @@ use super::ToolCapability;
 
 use crate::client::protocol::ToolSpec;
 use crate::project_config::{ToolActivation, ToolServiceActivation};
+use crate::session::task_checklist::TASKS_MODULE;
 
 /// Metadata of a tool module: identity, what a settings card shows, and
 /// default activation.
@@ -68,6 +69,7 @@ impl Registered {
     /// call this tool.
     fn is_enabled(&self, activation: &ToolActivation, services: &ToolServiceActivation) -> bool {
         !activation.tool_disabled(self.spec.name())
+            && (self.module.id != TASKS_MODULE || activation.task_checklist)
             && activation.module_enabled(&self.module.id, self.module.default_enabled)
             && self.tool_impl.is_offered(services)
     }
