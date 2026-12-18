@@ -48,7 +48,7 @@ use super::Warning;
 mod shell;
 use crate::policy::{name_folded, Hidden, Policy};
 use crate::providers;
-pub(crate) use shell::powershell_prefix;
+pub use shell::powershell_prefix;
 
 /// Why shell commands are refused here; `None` where every rule holds.
 pub fn warning(policy: &Policy) -> Option<Warning> {

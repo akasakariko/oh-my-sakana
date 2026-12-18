@@ -272,7 +272,7 @@ mod tests {
             }
             // No MXC here: refused, as `confined_modes_run_sandboxed_or_fail_closed` checks.
             Err(error) => {
-                assert_unavailable(&error, &Policy::workspace_write([ws.path().to_owned()]))
+                assert_unavailable(&error, &Policy::workspace_write([ws.path().to_owned()]));
             }
         }
     }

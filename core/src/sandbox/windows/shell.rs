@@ -12,7 +12,7 @@ use winreg::{RegKey, HKEY};
 
 /// Use the Windows installation's executable, not one found via the working
 /// directory or PATH. No user command is ever run to discover the policy.
-pub(crate) fn powershell_prefix() -> anyhow::Result<String> {
+pub fn powershell_prefix() -> anyhow::Result<String> {
     const CAPACITY: u32 = 512;
     let mut buf = [0u16; CAPACITY as usize];
     // SAFETY: buf is writable for exactly the supplied capacity.
