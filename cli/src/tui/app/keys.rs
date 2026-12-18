@@ -146,6 +146,7 @@ impl App {
         self.history.end_walk();
         self.clear_armed = false;
         self.swap_armed = false;
+        self.ctrl_d_armed = false;
         self.transient_note = None;
         self.palette_selected = 0;
     }
@@ -161,6 +162,7 @@ impl App {
         // Only the Esc that confirms a clear reads this; every key disarms.
         let clear_armed = std::mem::take(&mut self.clear_armed);
         let swap_armed = std::mem::take(&mut self.swap_armed);
+        let ctrl_d_armed = std::mem::take(&mut self.ctrl_d_armed);
         self.transient_note = None;
 
         // The Ctrl+O view owns the keyboard, history walk included.
@@ -188,12 +190,18 @@ impl App {
             KeyCode::PageDown => self.scrollback.page(false),
             KeyCode::Home if ctrl || self.composer.is_empty() => self.scrollback.first(),
             KeyCode::End if ctrl || self.composer.is_empty() => self.scrollback.follow(),
-            _ => return self.on_composer_key(key, clear_armed, swap_armed),
+            _ => return self.on_composer_key(key, clear_armed, swap_armed, ctrl_d_armed),
         }
         self.exit_armed = false;
     }
 
-    fn on_composer_key(&mut self, key: KeyEvent, clear_armed: bool, swap_armed: bool) {
+    fn on_composer_key(
+        &mut self,
+        key: KeyEvent,
+        clear_armed: bool,
+        swap_armed: bool,
+        ctrl_d_armed: bool,
+    ) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
         // Editing chords first; what is left below is the app's own keys.
@@ -212,7 +220,11 @@ impl App {
                 if self.is_busy() {
                     self.submitter.interrupt();
                 } else if self.composer.is_empty() {
-                    self.should_quit = true;
+                    if self.draft_stash.is_some() && !ctrl_d_armed {
+                        self.ctrl_d_armed = true;
+                    } else {
+                        self.should_quit = true;
+                    }
                 }
             }
             // The external editor on the current draft — the same
@@ -2038,5 +2050,68 @@ mod tests {
         assert!(app.draft_stash.is_some());
         app.set_session_id("another-session".to_string());
         assert!(app.draft_stash.is_none());
+    }
+
+    #[tokio::test]
+    async fn ctrl_d_with_stashed_draft_requires_confirmation_before_quitting() {
+        let mut app = mk();
+        typ(&mut app, "unsaved work");
+        app.on_term_event(ctrl('s'));
+        assert!(app.composer.is_empty());
+        assert!(app.draft_stash.is_some());
+
+        // First Ctrl+D arms instead of silently discarding the stashed draft.
+        app.on_term_event(ctrl('d'));
+        assert!(!app.should_quit);
+        assert!(app.ctrl_d_armed);
+        assert!(app.draft_stash.is_some());
+        let h = app.tail_height(80, u16::MAX);
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, h));
+        app.render_tail_into(&mut buf);
+        let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("ctrl+d again to quit (discards saved draft)"));
+
+        // Any other key disarms the quit confirmation.
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(!app.ctrl_d_armed);
+        assert!(!app.should_quit);
+
+        // Two consecutive Ctrl+D presses confirm quitting.
+        app.on_term_event(ctrl('d'));
+        assert!(!app.should_quit);
+        app.on_term_event(ctrl('d'));
+        assert!(app.should_quit);
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_preserves_undo_history_across_restore_and_swap() {
+        let mut app = mk();
+        typ(&mut app, "hello");
+        app.on_term_event(k(KeyCode::Backspace));
+        assert_eq!(app.composer.text, "hell");
+
+        // Stash and restore twice, then Ctrl+Z must still undo back to "hello".
+        app.on_term_event(ctrl('s'));
+        app.on_term_event(ctrl('s'));
+        app.on_term_event(ctrl('z'));
+        assert_eq!(app.composer.text, "hello");
+
+        // Swap with a second draft and verify each draft keeps its own undo stack.
+        app.on_term_event(ctrl('s'));
+        typ(&mut app, "abc");
+        app.on_term_event(k(KeyCode::Backspace));
+        assert_eq!(app.composer.text, "ab");
+
+        app.on_term_event(ctrl('s'));
+        app.on_term_event(ctrl('s'));
+        assert_eq!(app.composer.text, "hello");
+        app.on_term_event(ctrl('z'));
+        assert_eq!(app.composer.text, "");
+
+        // Swap back to the second draft (now empty -> single Ctrl+S restores it).
+        app.on_term_event(ctrl('s'));
+        assert_eq!(app.composer.text, "ab");
+        app.on_term_event(ctrl('z'));
+        assert_eq!(app.composer.text, "abc");
     }
 }

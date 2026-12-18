@@ -31,11 +31,12 @@ enum Paste {
     Image(Vec<u8>),
 }
 
-/// A stashed prompt draft preserving text, cursor, collapsed text pastes,
-/// and image attachments.
+/// A stashed prompt draft preserving text, cursor, undo history, collapsed
+/// text pastes, and image attachments.
 pub(super) struct Draft {
     text: String,
     cursor: usize,
+    undo: Vec<(String, usize, Labels)>,
     pastes: Vec<(String, Paste)>,
     labels: Labels,
 }
@@ -189,8 +190,8 @@ impl Composer {
         self.moved();
     }
 
-    /// Take the current non-empty draft (text, cursor, and paste/image
-    /// attachments) and clear the composer. Returns `None` when empty.
+    /// Take the current non-empty draft (text, cursor, undo history, and
+    /// paste/image attachments) and clear the composer. Returns `None` when empty.
     pub(super) fn take_draft(&mut self) -> Option<Draft> {
         if self.is_empty() {
             return None;
@@ -198,22 +199,23 @@ impl Composer {
         let draft = Draft {
             text: std::mem::take(&mut self.text),
             cursor: std::mem::take(&mut self.cursor),
+            undo: std::mem::take(&mut self.undo),
             pastes: std::mem::take(&mut self.pastes),
             labels: std::mem::take(&mut self.labels),
         };
-        self.undo.clear();
         self.away = None;
         self.moved();
         Some(draft)
     }
 
-    /// Restore a previously stashed draft (text, cursor, and attachments).
+    /// Restore a previously stashed draft (text, cursor, undo history, and
+    /// attachments).
     pub(super) fn restore_draft(&mut self, draft: Draft) {
         self.text = draft.text;
         self.cursor = draft.cursor.min(self.text.len());
+        self.undo = draft.undo;
         self.pastes = draft.pastes;
         self.labels = draft.labels;
-        self.undo.clear();
         self.away = None;
         self.moved();
     }
@@ -1047,5 +1049,40 @@ mod tests {
         c.take_draft();
         c.restore_draft(swapped);
         assert_eq!(shown(&c), "|replacement");
+    }
+
+    #[test]
+    fn draft_stash_and_swap_keep_independent_undo_histories() {
+        let mut c = Composer::new();
+        for ch in "hello".chars() {
+            c.insert(&ch.to_string());
+        }
+        c.backspace();
+        assert_eq!(c.text, "hell");
+
+        // Stashing and restoring keeps the draft's own undo history intact.
+        let stashed = c.take_draft().unwrap();
+        c.restore_draft(stashed);
+        assert!(c.undo());
+        assert_eq!(c.text, "hello");
+
+        // Swapping keeps each draft's undo stack isolated to that draft.
+        let stashed = c.take_draft().unwrap();
+        for ch in "world".chars() {
+            c.insert(&ch.to_string());
+        }
+        c.backspace();
+        assert_eq!(c.text, "worl");
+
+        let second = c.swap_draft(stashed).unwrap();
+        assert_eq!(c.text, "hello");
+        assert!(c.undo());
+        assert_eq!(c.text, "");
+
+        c.take_draft();
+        c.restore_draft(second);
+        assert_eq!(c.text, "worl");
+        assert!(c.undo());
+        assert_eq!(c.text, "world");
     }
 }
