@@ -6,12 +6,14 @@
 
 pub mod client;
 mod error;
+mod headless;
 mod progress;
 mod side_question;
 pub mod store;
 mod trusted_repos;
 
 pub use error::{OpenSessionError, SessionError};
+pub use headless::{HeadlessResume, SessionSidecars};
 pub use progress::TurnProgress;
 pub use side_question::{SideQuestion, SideQuestionEvent, SideQuestionUsage};
 pub use trusted_repos::trust_signature;
@@ -320,12 +322,32 @@ impl Session {
             // Nothing to resume: start fresh (this writes the system prompt).
             return Ok(Self::start_fresh(id, transcript, agent_state));
         }
+        Ok(Self::resume_parts(
+            id,
+            transcript,
+            agent_state,
+            (history, queued, accepted),
+            observation,
+            None,
+        ))
+    }
+
+    fn resume_parts(
+        id: String,
+        transcript: Arc<Transcript>,
+        agent_state: Arc<AgentState>,
+        (history, queued, accepted): (Vec<Message>, Vec<UserInputPayload>, VecDeque<String>),
+        observation: Option<transcript::ContextObservation>,
+        state: Option<(SessionSidecars, crate::middleware::MiddlewareState)>,
+    ) -> Self {
         let session = Self::from_parts(id, transcript, history, agent_state);
         *session.token_count.observed_context.lock().unwrap() = observation;
-        session
-            .agent_state
-            .middleware_host()
-            .restore_state(&session.id);
+        let middleware = session.agent_state.middleware_host();
+        if let Some((files, state)) = state {
+            middleware.install_headless_state(files, state);
+        } else {
+            middleware.restore_state(&session.id);
+        }
         // Restored input waits for `RunQueue` or the next input, never runs by itself.
         *session.queue.lock().unwrap() = queued
             .into_iter()
@@ -333,7 +355,7 @@ impl Session {
             .map(|(index, input)| Submission::new(format!("resumed-{index}"), input))
             .collect();
         *session.accepted.lock().unwrap() = accepted;
-        Ok(session)
+        session
     }
 
     /// Shared constructor. Seeds `context_tokens` from the history so the trigger

@@ -21,8 +21,14 @@ impl EventLog {
             .append(true)
             .open(&path)
             .ok();
+        Self::from_file(transcript, file)
+    }
+
+    pub fn from_file(transcript: &Path, file: Option<std::fs::File>) -> Self {
         Self {
-            path: file.is_some().then_some(path),
+            path: file
+                .is_some()
+                .then(|| transcript.with_extension("events.jsonl")),
             file,
         }
     }

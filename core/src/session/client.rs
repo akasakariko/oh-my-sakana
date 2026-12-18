@@ -191,6 +191,22 @@ impl Conversation {
         Ok(Self::launch(session, engine, rx_event))
     }
 
+    /// Continue a single script-provided turn in an existing, indexed session.
+    /// Unlike interactive recovery, never create or reset a transcript, change
+    /// destinations, or dispatch another pending input on behalf of a script.
+    ///
+    /// # Errors
+    /// Fails if the project is untrusted, the writer cannot be acquired, or
+    /// the saved session cannot safely be resumed unchanged.
+    pub fn resume_headless(
+        saved: super::HeadlessResume,
+        agent_state: AgentState,
+    ) -> anyhow::Result<Self> {
+        let (agent, engine, rx) = Self::prepare_agent(agent_state)?;
+        let session = saved.into_session(agent)?;
+        Ok(Self::launch(session, engine, rx))
+    }
+
     /// Switch an idle conversation to a new agent in the same workspace.
     /// The frontend must hold off submissions until the switch completes.
     /// Plan mode has its own checked handoff in [`Self::finish_planning`].

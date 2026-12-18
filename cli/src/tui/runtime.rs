@@ -650,48 +650,7 @@ impl Runtime {
 const LEGACY_DESTINATION: &str = "This legacy conversation has no recorded provider. Use /model provider/model to choose where its history may be sent.";
 
 async fn prepare_client(settings: &mut ClientSettings, fresh: bool) -> Result<LlmClient> {
-    use sakanacode_core::{chatgpt, model_catalog, providers};
-
-    let (provider, slug) = providers::selection(&settings.model)?;
-    if provider.is_chatgpt() {
-        chatgpt::check()?;
-        let ids = model_catalog::refresh_provider(provider).await?;
-        if !ids.iter().any(|id| id == slug) {
-            // Never change the saved model on resume, or a model explicitly
-            // chosen to rebind an existing session.
-            anyhow::ensure!(fresh, "ChatGPT account does not offer {slug}");
-            let id = ids
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("no models available for this ChatGPT account"))?;
-            if settings.model_named {
-                settings.startup_warning = Some(format!("{slug} is not available for this ChatGPT account. Using {id}; run /model to choose another"));
-            }
-            settings.model = provider.reference(id);
-        }
-        settings.validate_effort();
-    } else if settings.effort.is_some()
-        && provider.needs_effort_catalog(slug, settings.effort.as_deref())
-    {
-        // Startup and in-session resume can target a different provider from
-        // the global preferences. Only load the restored destination's catalog.
-        spawn::model_api_key(provider)?;
-        let fetched = model_catalog::refresh_provider(provider).await.is_ok();
-        if fetched && !provider.needs_effort_catalog(slug, settings.effort.as_deref()) {
-            settings.validate_effort();
-        } else {
-            // Keep the saved selection on the session. While it is unverified
-            // the wire guard omits it; a later successful discovery can restore it.
-            let reason = if fetched {
-                "catalog does not describe this model’s effort"
-            } else {
-                "catalog unavailable"
-            };
-            settings.startup_warning = Some(format!(
-                "{} {reason}; using the provider default and retaining the requested effort",
-                provider.id
-            ));
-        }
-    }
+    settings.prepare_destination(fresh).await?;
     let client = super::client(settings)?;
     settings.pending_login = None;
     Ok(client)

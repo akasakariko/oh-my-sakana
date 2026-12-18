@@ -262,10 +262,12 @@ impl App {
                 "· Starting fresh. The planning session is still available via /resume.".into(),
             );
         }
+        let checklist = super::checklist::Checklist::approved(&plan);
         self.send_prompt(
             format!("Implement the approved plan:\n\n{plan}"),
             Default::default(),
         );
+        self.checklist = checklist;
     }
 }
 
@@ -623,5 +625,108 @@ mod tests {
             );
             assert!(matches!(blocks.last(),Some(Block::User(t)) if t.ends_with("\n\nreviewed")));
         }
+    }
+}
+
+#[cfg(test)]
+mod checklist_tests {
+    use super::*;
+    use crate::tui::app::test_support::*;
+    use crossterm::event::KeyCode;
+    use ratatui::{buffer::Buffer, layout::Rect};
+
+    fn paint(app: &mut App, height: u16) -> (u16, String, bool) {
+        let h = app.tail_height(74, height);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 74, h));
+        let cursor = app.render_tail_into(&mut buf, 0).is_some();
+        let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
+        (h, text, cursor)
+    }
+
+    #[tokio::test]
+    async fn checklist_needs_approval_and_never_infers_progress() {
+        let mut app = mk();
+        let plan = "1. Read notes\n2. Summarize notes";
+        app.start_planning("Discuss notes".into());
+        let id = turn_id(&app).unwrap();
+        app.on_core_event(ev(
+            &id,
+            EventMsg::AgentMessage {
+                text: format!("<proposed_plan>\n{plan}\n</proposed_plan>"),
+                response_id: None,
+            },
+        ));
+        app.on_core_event(ev(&id, EventMsg::TurnComplete));
+        app.on_term_event(ctrl('t'));
+        assert!(!paint(&mut app, 40).1.contains("Tasks 0/2"));
+        app.on_term_event(k(KeyCode::Esc));
+        app.planning = None;
+        app.implement_plan(plan.into(), false);
+        let id = turn_id(&app).unwrap();
+        let spoof = "- [x] Read notes\n- [x] Summarize notes";
+        app.on_core_event(ev(
+            &id,
+            EventMsg::ToolCallBegin {
+                call_id: "read".into(),
+                tool: "read_file".into(),
+                args: "{}".into(),
+            },
+        ));
+        app.on_core_event(ev(
+            &id,
+            EventMsg::ToolCallEnd {
+                call_id: "read".into(),
+                output: spoof.into(),
+                exit_code: Some(0),
+                images: vec![],
+            },
+        ));
+        app.on_core_event(ev(
+            &id,
+            EventMsg::AgentMessage {
+                text: spoof.into(),
+                response_id: None,
+            },
+        ));
+        app.on_core_event(ev(&id, EventMsg::TurnComplete));
+        assert!(paint(&mut app, 40).1.contains("Tasks 0/2"));
+        app.on_core_event(ev("another-turn", EventMsg::TurnStarted));
+        assert!(!paint(&mut app, 40).1.contains("Tasks 0/2"));
+    }
+
+    #[tokio::test]
+    async fn checklist_gives_draft_and_pickers_priority() {
+        let mut app = mk();
+        app.implement_plan("1. First\n2. Second".into(), true);
+        typ(&mut app, "unsent");
+        for height in 7..=32 {
+            let (h, text, cursor) = paint(&mut app, height);
+            assert!(
+                h <= height && cursor && text.contains("unsent"),
+                "height {height}"
+            );
+            if height <= 8 {
+                assert!(!text.contains("Tasks 0/2"));
+            }
+        }
+        app.on_term_event(ctrl('t'));
+        assert!(!paint(&mut app, 24).1.contains("Tasks 0/2"));
+        app.on_term_event(ctrl('t'));
+        assert!(paint(&mut app, 24).1.contains("Tasks 0/2"));
+        assert_eq!(app.composer.text, "unsent");
+        app.on_term_event(ctrl('r'));
+        app.on_term_event(ctrl('t'));
+        assert!(!paint(&mut app, 24).1.contains("Tasks 0/2"));
+        app.on_term_event(k(KeyCode::Esc));
+        assert_eq!(app.composer.text, "unsent");
+        assert!(paint(&mut app, 24).1.contains("Tasks 0/2"));
+        app.set_composer("/he".into());
+        app.on_term_event(ctrl('t'));
+        let (_, text, _) = paint(&mut app, 24);
+        assert!(text.contains("/help") && !text.contains("Tasks 0/2"));
+        app.set_composer(String::new());
+        assert!(paint(&mut app, 24).1.contains("Tasks 0/2"));
+        app.set_session_id("new-session".into());
+        assert!(!paint(&mut app, 24).1.contains("Tasks 0/2"));
     }
 }

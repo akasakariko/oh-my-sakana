@@ -6,12 +6,14 @@
 //! folding in `events`, painting in `transcript`/`chrome`, permission modes
 //! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`.
 
+mod checklist;
 mod chrome;
 mod clipboard;
 mod composer;
 mod events;
 mod history_search;
 mod keys;
+mod mentions;
 mod modal;
 mod modes;
 mod op;
@@ -175,6 +177,7 @@ pub struct App {
     // ── input ──
     /// The composer buffer and cursor (see [`composer::Composer`]).
     composer: Composer,
+    mentions: mentions::Mentions,
     prompt_mouse: prompt_mouse::PromptMouse,
     /// First composer row on screen, once the text outgrows the visible rows.
     composer_top: usize,
@@ -188,6 +191,7 @@ pub struct App {
     learning: slash::learn::Learning,
     /// Present only while bound to the read-only planner.
     planning: Option<plan::Planning>,
+    checklist: checklist::Checklist,
 
     // ── lifecycle ──
     pub should_quit: bool,
@@ -276,11 +280,13 @@ impl App {
             swim: fish::Swim::default(),
             last_width: 80,
             composer: Composer::new(),
+            mentions: Default::default(),
             prompt_mouse: prompt_mouse::PromptMouse::default(),
             composer_top: 0,
             draft_stash: None,
             learning: Default::default(),
             planning: None,
+            checklist: Default::default(),
             should_quit: false,
             exit_armed: false,
             clear_armed: false,
@@ -495,6 +501,7 @@ impl App {
     /// Drop the transcript back to just the banner (`/clear`).
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
+        self.checklist = Default::default();
         self.context_tokens = None;
         self.measured_context = None;
         self.scrollback = Default::default();
@@ -540,6 +547,7 @@ impl App {
     pub fn rebind(&mut self, submitter: Submitter) {
         self.learning = Default::default();
         self.planning = None;
+        self.checklist = Default::default();
         self.swap_armed = false;
         self.ctrl_d_armed = false;
         self.submitter = submitter;
@@ -565,6 +573,7 @@ impl App {
     pub fn set_session_id(&mut self, id: String) {
         self.learning = Default::default();
         self.planning = None;
+        self.checklist = Default::default();
         self.draft_stash = None;
         self.swap_armed = false;
         self.ctrl_d_armed = false;
@@ -604,6 +613,7 @@ impl App {
     /// an operation runs, the swimming fish.
     pub fn on_tick(&mut self) {
         slash::learn::poll(self);
+        self.sync_mentions();
         self.anim_frame = self.anim_frame.wrapping_add(1);
         self.swim
             .tick(self.op.is_active(), fish::roam_bound(self.last_width));
