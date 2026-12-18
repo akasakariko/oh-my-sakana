@@ -323,11 +323,42 @@ def legacy_slug(binary, server, root):
     assert next(e for e in reversed(server.events) if e[0] == "/responses")[3]["model"] == "openrouter/free"
 
 
+def removed_provider_cold_cache(binary, server, root):
+    """An explicit provider still works when the only remaining gateway is cold."""
+    config = root / "cold-replacement"
+    config.mkdir()
+    replacement = dict(server.config(), id="local")
+    (config / "providers.json").write_text(json.dumps({"providers": [replacement]}))
+    state = config / "state.json"
+    original = json.dumps({"provider": "removed", "model": "old-model", "active": True})
+    state.write_text(original)
+    env = {"PATH": os.defpath, "HOME": str(root), "SAKANA_HOME": str(config),
+           "B_KEY": server.key}
+
+    def run(*args, **overrides):
+        return subprocess.run([binary, *args], cwd=root / "project", env=dict(env, **overrides),
+                              capture_output=True, timeout=60)
+
+    for args in (["doctor"], ["--model", "atlas", "doctor"],
+                 ["--model", "unknown/atlas", "doctor"]):
+        rejected = run(*args)
+        assert rejected.returncode and b"saved provider is no longer configured" in rejected.stderr
+    for accepted in (run("--model", "local/atlas", "doctor"),
+                     run("doctor", SAKANA_MODEL="local/atlas")):
+        assert accepted.returncode == 0, "explicit replacement rejected on a cold cache"
+        assert b"  model      atlas" in accepted.stdout
+    accepted = run("--model", "local/atlas", "-p", "cold-replacement")
+    assert accepted.returncode == 0 and b"answer-from-b" in accepted.stdout
+    assert next(e for e in reversed(server.events) if e[0] == "/responses")[3]["model"] == "atlas"
+    assert state.read_text() == original, "one-shot override rewrote the default"
+
+
 if __name__ == "__main__":
     with Endpoint("a", 16000, "low") as first, Endpoint("b", 64000, "high") as second:
         with tempfile.TemporaryDirectory() as tmp:
             binary = os.path.abspath(sys.argv[1])
             exercise(binary, first, second, pathlib.Path(tmp))
             legacy_slug(binary, second, pathlib.Path(tmp))
+            removed_provider_cold_cache(binary, second, pathlib.Path(tmp))
     print("PASS: same-session provider switch, picker, qualified headless and saved selection, "
           "independent auth, history, effort, quota, and catalog windows")
