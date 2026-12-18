@@ -224,7 +224,7 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
 | `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Open the current draft in `$VISUAL` or `$EDITOR` |
-| `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
+| `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor backward / forward by word |
 | Mouse wheel / `Page Up` / `Page Down` | Scroll through the conversation |

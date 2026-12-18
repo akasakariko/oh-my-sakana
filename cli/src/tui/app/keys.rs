@@ -99,7 +99,7 @@ impl App {
             CtEvent::Key(k) if k.kind == KeyEventKind::Press => self.on_key(control_key(k)),
             CtEvent::Key(_) => {}
             // The modal and the tool view own the input while open.
-            CtEvent::Paste(_) if self.tool_view.is_some() => {}
+            CtEvent::Paste(s) if self.tool_view.is_some() => self.paste_tool_query(&s),
             CtEvent::Paste(text) if self.modal.is_some() => {
                 if let Some(Panel::Model(picker)) = self.modal.as_mut().map(|m| &mut m.panel) {
                     picker.edit_filter(|query| {

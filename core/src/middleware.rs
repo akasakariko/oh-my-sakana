@@ -269,7 +269,7 @@ impl MiddlewareImpl {
                 }
                 let restricted = MiddlewareTurnContext {
                     client: std::borrow::Cow::Owned(crate::client::LlmClient::new_null()),
-                    roots: std::borrow::Cow::Borrowed(context.roots.as_ref()),
+                    roots: std::borrow::Cow::Borrowed(&[]),
                     session_id: context.session_id,
                     turn_id: context.turn_id,
                     cwd: context.cwd,

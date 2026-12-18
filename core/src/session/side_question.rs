@@ -664,9 +664,11 @@ mod tests {
             if has_probe_text(&payload, AUX_CLIENT_PROBE) {
                 let client = context.client.as_ref().clone();
                 let is_null = matches!(client, LlmClient::Null);
+                let has_roots = !context.roots.is_empty();
                 return Box::pin(async move {
                     let reply = client.oneshot("sys", "aux").await;
                     let hit_live = !is_null
+                        || has_roots
                         || reply
                             .as_ref()
                             .ok()

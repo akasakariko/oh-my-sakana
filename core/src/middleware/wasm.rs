@@ -246,17 +246,24 @@ impl Impl {
         F: FnOnce(MiddlewareModule, Store<HostState>) -> Fut,
         Fut: Future<Output = wasmtime::Result<String>>,
     {
-        self.call_with_policy(client, roots, state, true, f)
-            .await
-            .map(|(output, _)| output)
+        self.call_with_policy(
+            WasmCallPolicy {
+                client,
+                roots,
+                links: self.manifest.links(),
+                allow_llm_calls: true,
+            },
+            state,
+            f,
+        )
+        .await
+        .map(|(output, _)| output)
     }
 
     async fn call_with_policy<F, Fut>(
         &self,
-        client: &LlmClient,
-        roots: &[PathBuf],
+        policy: WasmCallPolicy<'_>,
         state: Arc<Mutex<Value>>,
-        allow_llm_calls: bool,
         f: F,
     ) -> Result<(String, bool), InvokeError>
     where
@@ -274,20 +281,20 @@ impl Impl {
                 .memory_mb
                 .unwrap_or(DEFAULT_MEMORY_MB),
         );
-        let linker = build_default_linker!(async, MiddlewareModule, self.manifest.links())
+        let linker = build_default_linker!(async, MiddlewareModule, policy.links)
             .map_err(InvokeError::linker_error)?;
         let blocked_llm_call = Arc::new(AtomicBool::new(false));
         let mut store = Store::new(
             &shared_engine(),
             HostState {
-                client: client.clone(),
-                allow_llm_calls,
+                client: policy.client.clone(),
+                allow_llm_calls: policy.allow_llm_calls,
                 blocked_llm_call: Arc::clone(&blocked_llm_call),
                 module_id: self.id().to_owned(),
                 limits,
                 parameters_json: self.parameters_json(),
                 state,
-                wasi_resources: WasiResources::with_preopen_roots(self.manifest.links(), roots),
+                wasi_resources: WasiResources::with_preopen_roots(policy.links, policy.roots),
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -396,11 +403,9 @@ impl Impl {
     ) -> Result<Vec<MiddlewareAction>, String> {
         let manifest = self.manifest();
         let module_id = manifest.name();
-        if manifest.links().wasi_http {
-            return Err(format!(
-                "middleware '{module_id}' requires HTTP access and cannot run in side-question mode"
-            ));
-        }
+        let links = ephemeral_links(manifest.links()).map_err(|cap| {
+            format!("middleware '{module_id}' requires {cap} access and cannot run in side-question mode")
+        })?;
         let envelope = self.make_envelope(
             module_id,
             point,
@@ -413,7 +418,7 @@ impl Impl {
             .expect("MiddlewareEventEnvelope must always be serializable");
         let (actions, blocked_llm_call) = invoke_with_state(state, module_id, |working| async {
             let (raw, blocked) = self
-                .invoke_impl_ephemeral(&turn_context.roots, &event_json, working)
+                .invoke_impl_ephemeral(&links, &event_json, working)
                 .await?;
             parse_response(&raw, module_id).map(|actions| (actions, blocked))
         })
@@ -472,17 +477,20 @@ impl Impl {
 
     async fn invoke_impl_ephemeral(
         &self,
-        roots: &[PathBuf],
+        links: &crate::wasm_runtime::WasmLinkConfig,
         event_json: &str,
         state: Arc<Mutex<Value>>,
     ) -> Result<(String, bool), InvokeError> {
         let null_client = LlmClient::new_null();
         let (output, blocked) = self
             .call_with_policy(
-                &null_client,
-                roots,
+                WasmCallPolicy {
+                    client: &null_client,
+                    roots: &[],
+                    links,
+                    allow_llm_calls: false,
+                },
                 state,
-                false,
                 |instance, store| async move { instance.call_handle(store, event_json).await },
             )
             .await?;
@@ -563,6 +571,29 @@ impl Impl {
         .join()
         .map_err(|_| ModuleLoadError::link("link.verify_panicked", "verification panicked"))?
     }
+}
+
+struct WasmCallPolicy<'a> {
+    client: &'a LlmClient,
+    roots: &'a [PathBuf],
+    links: &'a crate::wasm_runtime::WasmLinkConfig,
+    allow_llm_calls: bool,
+}
+
+fn ephemeral_links(
+    links: &crate::wasm_runtime::WasmLinkConfig,
+) -> Result<crate::wasm_runtime::WasmLinkConfig, &'static str> {
+    if links.wasi_http {
+        return Err("HTTP");
+    }
+    if links.wasi_network {
+        return Err("network/socket");
+    }
+    Ok(crate::wasm_runtime::WasmLinkConfig {
+        wasi: links.wasi,
+        wasi_network: false,
+        wasi_http: false,
+    })
 }
 
 fn write_state(state: &mut Value, value: Value) -> bool {
@@ -957,5 +988,30 @@ message = "hello"
         let parsed: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(parsed["type"], "error");
         assert!(blocked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn ephemeral_links_rejects_network_and_http_without_changing_foreground_links() {
+        let http_manifest = WasmMiddlewareManifest::from_toml_str(&format!(
+            "{VALID}\n[links]\nwasi = true\nwasi_http = true\n"
+        ))
+        .unwrap();
+        assert_eq!(ephemeral_links(http_manifest.links()), Err("HTTP"));
+        assert!(http_manifest.links().wasi_http);
+
+        let net_manifest = WasmMiddlewareManifest::from_toml_str(&format!(
+            "{VALID}\n[links]\nwasi = true\nwasi_network = true\n"
+        ))
+        .unwrap();
+        assert_eq!(ephemeral_links(net_manifest.links()), Err("network/socket"));
+        assert!(net_manifest.links().wasi_network);
+
+        let wasi_only =
+            WasmMiddlewareManifest::from_toml_str(&format!("{VALID}\n[links]\nwasi = true\n"))
+                .unwrap();
+        let stripped = ephemeral_links(wasi_only.links()).unwrap();
+        assert!(stripped.wasi);
+        assert!(!stripped.wasi_network);
+        assert!(!stripped.wasi_http);
     }
 }
