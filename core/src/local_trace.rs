@@ -9,6 +9,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+mod otlp;
+
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +44,9 @@ struct Record {
     start_us: u64,
     duration_us: u64,
     outcome: Outcome,
+    // Used only by the local OTLP encoder. The compact JSONL schema is unchanged.
+    #[serde(skip)]
+    turn_unix_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,12 +58,25 @@ enum Entry {
     Flush(SyncSender<()>),
 }
 
-static WRITER: OnceLock<Option<SyncSender<Entry>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+enum Format {
+    Compact,
+    Otlp,
+}
 
-fn start_writer() -> Option<SyncSender<Entry>> {
-    if std::env::var_os("OMS_LOCAL_TRACE").as_deref() != Some("1".as_ref()) {
-        return None;
-    }
+struct Sink {
+    tx: SyncSender<Entry>,
+    format: Format,
+}
+
+static WRITER: OnceLock<Option<Sink>> = OnceLock::new();
+
+fn start_writer() -> Option<Sink> {
+    let format = match std::env::var("OMS_LOCAL_TRACE").ok()?.as_str() {
+        "1" => Format::Compact,
+        "otlp" => Format::Otlp,
+        _ => return None,
+    };
     let dir = crate::project_config::global_config_dir()?.join("traces");
     if !dir.is_absolute() {
         return None;
@@ -67,13 +85,18 @@ fn start_writer() -> Option<SyncSender<Entry>> {
     std::thread::Builder::new()
         .name("oms-local-trace".into())
         .spawn(move || {
-            let _ = write_file(dir, &rx);
+            let _ = write_file(dir, &rx, format);
         })
         .ok()?;
-    Some(tx)
+    Some(Sink { tx, format })
 }
 
-fn write_file(dir: PathBuf, rx: &Receiver<Entry>) -> io::Result<()> {
+fn write_file(dir: PathBuf, rx: &Receiver<Entry>, format: Format) -> io::Result<()> {
+    let dir = match format {
+        Format::Compact => dir,
+        // Keep the original summary tool's traces/*.jsonl glob working.
+        Format::Otlp => dir.join("otlp"),
+    };
     std::fs::create_dir_all(&dir)?;
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -83,11 +106,22 @@ fn write_file(dir: PathBuf, rx: &Receiver<Entry>) -> io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(dir.join(format!("{}.jsonl", uuid::Uuid::new_v4())))?;
+    let mut otlp = match format {
+        Format::Compact => None,
+        Format::Otlp => Some(otlp::Encoder::new()),
+    };
     let mut bytes = 0;
     while let Ok(entry) = rx.recv() {
         match entry {
             Entry::Record(record) => {
-                let mut line = serde_json::to_vec(&record)?;
+                let mut line = match otlp.as_mut() {
+                    None => serde_json::to_vec(&record)?,
+                    Some(encoder) => match encoder.encode(&record)? {
+                        Some(line) => line,
+                        // A clock outside OTLP's range must never abort a turn.
+                        None => continue,
+                    },
+                };
                 line.push(b'\n');
                 bytes += line.len();
                 if bytes > 8 * 1024 * 1024 {
@@ -108,7 +142,7 @@ fn write_file(dir: PathBuf, rx: &Receiver<Entry>) -> io::Result<()> {
 pub fn flush_local_trace() {
     if let Some(Some(writer)) = WRITER.get() {
         let (tx, rx) = mpsc::sync_channel(1);
-        if writer.try_send(Entry::Flush(tx)).is_ok() {
+        if writer.tx.try_send(Entry::Flush(tx)).is_ok() {
             let _ = rx.recv_timeout(Duration::from_millis(100));
         }
     }
@@ -125,6 +159,7 @@ struct Context {
     turn: u64,
     seq: Cell<u64>,
     start: Instant,
+    turn_unix_ns: Option<u64>,
     // Match terminals in memory only. Never passed to the sink.
     submission: String,
 }
@@ -141,11 +176,15 @@ pub async fn scope<F: Future>(session: u64, id: &str, task: F) -> F::Output {
     };
     TURN.scope(
         Context {
-            writer: writer.clone(),
+            writer: writer.tx.clone(),
             session,
             turn: next_id(),
             seq: Cell::new(0),
             start: Instant::now(),
+            turn_unix_ns: match writer.format {
+                Format::Compact => None,
+                Format::Otlp => otlp::now_unix_ns(),
+            },
             submission: id.into(),
         },
         task,
@@ -192,6 +231,7 @@ impl Span {
                         seq,
                         kind,
                         outcome: Outcome::Cancelled,
+                        turn_unix_ns: ctx.turn_unix_ns,
                         start_us: micros(start.duration_since(ctx.start)),
                         duration_us: 0,
                         input_tokens: None,
@@ -288,6 +328,7 @@ fn test_context(writer: SyncSender<Entry>) -> Context {
         turn: 9,
         seq: Cell::new(0),
         start: Instant::now(),
+        turn_unix_ns: None,
         submission: "private-submission".into(),
     }
 }

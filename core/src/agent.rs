@@ -221,6 +221,7 @@ pub struct AgentState {
     client: LlmClient,
     /// System prompts
     system_prompts: Arc<[Message]>,
+    uses_default_system_prompt: bool,
     /// Selects an isolated registry, not a deny list of known write tools.
     pub(crate) planning: bool,
     /// Which tool modules of the shared registry this agent may see and call.
@@ -271,6 +272,7 @@ impl AgentState {
             agent_id: generate_random_agent_id(basename),
             client: self.client.clone(),
             system_prompts: Arc::clone(&self.system_prompts),
+            uses_default_system_prompt: self.uses_default_system_prompt,
             planning: self.planning,
             tool_activation: self.tool_activation.clone(),
             tool_services: self.tool_services.clone(),
@@ -305,6 +307,7 @@ impl AgentState {
             agent_id: generate_random_agent_id("root"),
             client,
             system_prompts: Arc::from([Message::system(DEFAULT_SYSTEM_PROMPT)]),
+            uses_default_system_prompt: true,
             planning: false,
             tool_activation: ToolActivation::default(),
             tool_services: ToolServiceActivation::default(),
@@ -350,6 +353,7 @@ impl AgentState {
                 agent_id: generate_random_agent_id("test"),
                 client,
                 system_prompts: Arc::from(vec![Message::system(DEFAULT_SYSTEM_PROMPT)]),
+                uses_default_system_prompt: true,
                 planning: false,
                 tool_activation: ToolActivation::default(),
                 tool_services: ToolServiceActivation::default(),
@@ -388,6 +392,7 @@ impl AgentState {
                 agent_id: generate_random_agent_id("test"),
                 client,
                 system_prompts: Arc::from(vec![Message::system(DEFAULT_SYSTEM_PROMPT)]),
+                uses_default_system_prompt: true,
                 planning: false,
                 tool_activation: ToolActivation::default(),
                 tool_services: ToolServiceActivation::default(),
@@ -524,7 +529,12 @@ impl AgentState {
         M: AsRef<[Message]>,
     {
         self.system_prompts = Arc::from(prompts.as_ref());
+        self.uses_default_system_prompt = false;
         self
+    }
+
+    pub(crate) const fn uses_default_system_prompt(&self) -> bool {
+        self.uses_default_system_prompt
     }
 
     pub fn system_prompts(&self) -> &[Message] {
