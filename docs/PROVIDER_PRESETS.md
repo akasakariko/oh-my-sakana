@@ -174,3 +174,26 @@ Sources: [Z.AI standard API](https://docs.z.ai/api-reference/introduction),
 [streamed function calls](https://docs.z.ai/guides/tools/stream-tool),
 [preserved thinking](https://docs.z.ai/guides/capabilities/thinking-mode),
 [Z.AI Coding Plan supported tools](https://docs.z.ai/devpack/tool/others).
+
+### OpenRouter
+
+Choose **/login → API key → OpenRouter API**. Paste your OpenRouter key or
+confirm `OPENROUTER_API_KEY`. Logging in does not switch an existing session.
+Use `/model` to search by name or ID, or select
+`/model openrouter/openai/gpt-4o-mini`. Only the first `openrouter/` identifies
+the OMS provider: the complete `openai/gpt-4o-mini` slug goes on the wire.
+The selected provider and slug are remembered across restarts.
+
+For a fresh headless run, with `OPENROUTER_API_KEY` set:
+
+```sh
+SAKANA_PROVIDER=openrouter oms --model openrouter/openai/gpt-4o-mini -p 'Summarize this project'
+```
+
+OMS uses OpenRouter's [account-filtered catalog](https://openrouter.ai/docs/api/api-reference/models/list-models-filtered-by-user-provider-preferences-privacy-settings-and-guardrails).
+Only text-in/text-out models advertising both function tools and the
+[Responses endpoint](https://openrouter.ai/docs/api_reference/responses/overview)
+are eligible. OMS does not infer reasoning levels from a generic “reasoning”
+flag. Each new process verifies the chosen model for the current key before
+sending a prompt. An unavailable catalog or unsupported model is an error, not
+a reason to drop tools, switch models, or use another provider's credentials.

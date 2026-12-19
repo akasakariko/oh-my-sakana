@@ -172,21 +172,49 @@ pub(crate) async fn store_fetch(
         ));
     }
     let ids = fetched.iter().map(|m| m.model.id.clone()).collect();
-    update_provider(provider, fetched);
+    update_provider(catalog_key(provider, Some(key)), fetched);
     Ok(ids)
 }
 
 #[cfg(test)]
 pub(crate) fn update(fetched: Vec<ModelMetadata>) {
     update_provider(
-        providers::active(),
+        catalog_key(providers::active(), None),
         fetched.into_iter().map(Into::into).collect(),
     );
 }
 
-fn update_provider(provider: &providers::Provider, fetched: Vec<CatalogEntry>) {
+// OpenRouter's /models/user can expose private models and reflects key-specific
+// guardrails. Keep both disk picker data and live validation account-scoped.
+fn catalog_key<'a>(
+    provider: &'a providers::Provider,
+    key: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    if provider.preset == Some(providers::Preset::OpenRouter) {
+        std::borrow::Cow::Owned(key.map_or_else(
+            || provider.session_key(),
+            |k| provider.session_key_for(&provider.resolved_base_url(), Some(k)),
+        ))
+    } else {
+        provider.cache_key()
+    }
+}
+
+pub(crate) fn live_model_for_key(
+    provider: &providers::Provider,
+    key: &str,
+    model: &str,
+) -> Option<bool> {
+    MODELS
+        .read()
+        .unwrap()
+        .get(catalog_key(provider, Some(key)).as_ref())
+        .filter(|catalog| catalog.live)
+        .map(|catalog| catalog.entries.iter().any(|entry| entry.model.id == model))
+}
+
+fn update_provider(key: std::borrow::Cow<'_, str>, fetched: Vec<CatalogEntry>) {
     let mut models = MODELS.write().unwrap();
-    let key = provider.cache_key();
     if let Some(path) = cache_path() {
         save(&path, &key, &fetched);
     }
@@ -207,7 +235,7 @@ pub fn model_ids_for(provider: &providers::Provider) -> Vec<String> {
     MODELS
         .read()
         .unwrap()
-        .get(provider.cache_key().as_ref())
+        .get(catalog_key(provider, None).as_ref())
         .into_iter()
         .flat_map(|c| &c.entries)
         .map(|m| m.model.id.clone())
@@ -282,7 +310,7 @@ pub(crate) fn read_provider_model<T>(
     MODELS
         .read()
         .unwrap()
-        .get(provider.cache_key().as_ref())?
+        .get(catalog_key(provider, None).as_ref())?
         .entries
         .iter()
         .find(|m| m.model.id == slug)
@@ -300,7 +328,7 @@ pub(crate) fn effort_needs_discovery(
     MODELS
         .read()
         .unwrap()
-        .get(provider.cache_key().as_ref())
+        .get(catalog_key(provider, None).as_ref())
         .is_none_or(|catalog| catalog.unverified(id, level))
 }
 

@@ -35,6 +35,7 @@ pub(in crate::tui) async fn choose(
                 "builtin/moonshot-cn" => "Kimi / Moonshot China (pay-as-you-go)",
                 "builtin/glm" => "GLM / Z.AI International (standard API)",
                 "builtin/glm-cn" => "GLM / Zhipu China (standard API)",
+                "builtin/openrouter" => "OpenRouter API",
                 "builtin/openai" => "OpenAI API",
                 "builtin/deepseek" => "DeepSeek",
                 "builtin/vercel-token-pass" => "Vercel Token Pass",

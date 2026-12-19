@@ -169,6 +169,10 @@ jobs:
         args: --verbose
         directory: ${{ matrix.dir }}
 
+    - name: Exercise OpenRouter account catalog, slash IDs and streamed function tools
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/openrouter_provider.py cli/target/debug/oms
+
     - name: Exercise GLM standard regional Chat Completions and indexed tool replay
       if: matrix.dir == 'cli'
       run: python3 cli/tests/glm_provider.py cli/target/debug/oms

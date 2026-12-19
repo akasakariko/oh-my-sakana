@@ -317,6 +317,10 @@ impl Client {
             "stream": true,
         });
 
+        if self.preset == Some(crate::providers::Preset::OpenRouter) {
+            // Do not let a fallback backend for this slug discard function tools.
+            body["provider"] = serde_json::json!({ "require_parameters": true });
+        }
         if let Some(effort) = self.request_effort() {
             body["reasoning"] = serde_json::json!({ "effort": effort });
         }
