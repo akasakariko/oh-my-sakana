@@ -16,7 +16,7 @@ mod trusted_repos;
 pub use error::{OpenSessionError, SessionError};
 pub use headless::{HeadlessResume, SessionSidecars};
 pub use progress::TurnProgress;
-pub use shell_jobs::ShellJob;
+pub use shell_jobs::{RecentShellJob, ShellJob, ShellJobOutcome, ShellJobsSnapshot};
 pub use trusted_repos::trust_signature;
 
 use std::borrow::Cow;
@@ -175,17 +175,25 @@ pub(crate) struct ToolTurn {
     pub(crate) is_subagent: bool,
     shell_jobs: Arc<shell_jobs::ShellJobs>,
     shell_job_id: Option<u64>,
+    pub(crate) shell_observation: Option<Arc<shell_jobs::NativeObservation>>,
     transcript: Arc<Transcript>,
 }
 
 impl ToolTurn {
-    fn new(session: &Session, id: &str, call_id: &str, shell_job_id: Option<u64>) -> Self {
+    fn new(
+        session: &Session,
+        id: &str,
+        call_id: &str,
+        shell_job_id: Option<u64>,
+        shell_observation: Option<Arc<shell_jobs::NativeObservation>>,
+    ) -> Self {
         Self {
             id: id.to_owned(),
             call_id: call_id.to_owned(),
             is_subagent: session.is_subagent,
             shell_jobs: Arc::clone(&session.shell_jobs),
             shell_job_id,
+            shell_observation,
             transcript: Arc::clone(&session.transcript),
         }
     }
@@ -1893,6 +1901,10 @@ impl Session {
             call.function.name
         );
         let mut details = self.emit_tool_begin(id, &call);
+        let shell_observation = details
+            .shell_job_id
+            .map(|id| Arc::new(shell_jobs::NativeObservation::new(&self.shell_jobs, id)));
+        let mut shell_settlement = None;
 
         // Every result meets the hard limit once before it reaches events, the
         // transcript, or model history; one oversized result must never
@@ -1910,17 +1922,33 @@ impl Session {
                     &call.function.arguments,
                     cancel,
                     &self.id,
-                    Some(ToolTurn::new(self, id, &call.id, details.shell_job_id)),
+                    Some(ToolTurn::new(
+                        self,
+                        id,
+                        &call.id,
+                        details.shell_job_id,
+                        shell_observation.clone(),
+                    )),
                 )
                 .await
             {
-                Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
+                Ok(r) => {
+                    shell_settlement = Some(shell_jobs::Settlement::Returned);
+                    (r.output, r.exit_code, r.used, r.images, true)
+                }
                 Err(e) => {
                     // A concurrent interrupt does not change what caused an
                     // independent error. Record the reason before middleware
                     // can rewrite the tool's textual result.
                     let cancelled = e.is::<ToolCancelled>();
                     details.interruption = cancelled.then_some(ToolInterruption::Cancelled);
+                    shell_settlement = Some(if cancelled {
+                        shell_jobs::Settlement::Cancelled
+                    } else if e.is::<crate::tools::builtins::CommandTimeout>() {
+                        shell_jobs::Settlement::TimedOut
+                    } else {
+                        shell_jobs::Settlement::Failed
+                    });
                     let output = e
                         .downcast_ref::<crate::tools::builtins::CommandTimeout>()
                         .map_or_else(
@@ -1983,6 +2011,18 @@ impl Session {
             (output, exit_code, media)
         };
 
+        // At the normal post-filter result boundary, keep only typed native
+        // metadata. Output and the legacy generic failure code stay out.
+        if let (Some(job), Some(observation), Some(settlement)) =
+            (details.shell_job_id, shell_observation, shell_settlement)
+        {
+            let shell = if call.function.name == "bash" {
+                "bash"
+            } else {
+                "powershell"
+            };
+            self.shell_jobs.finish(job, shell, &observation, settlement);
+        }
         self.emit_and_record_tool_result(id, call.id, &output, exit_code, details, media);
         Ok((output, exit_code, details.interruption))
     }

@@ -483,6 +483,15 @@ impl Conversation {
             .map_or_else(Vec::new, |s| s.shell_jobs.list())
     }
 
+    /// Active and recent native jobs for this live binding, under one snapshot.
+    pub fn shell_jobs_snapshot(&self) -> super::ShellJobsSnapshot {
+        self.session
+            .upgrade()
+            .map_or_else(super::ShellJobsSnapshot::default, |s| {
+                s.shell_jobs.snapshot()
+            })
+    }
+
     /// Ask this exact shell call to stop; the rest of its turn is not interrupted.
     /// False means that the id is stale or is not owned by this binding.
     pub fn stop_shell_job(&self, id: u64) -> bool {

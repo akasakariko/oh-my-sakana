@@ -59,7 +59,8 @@ define_tool!(
     },
     required = ["command"],
     spec_fn = powershell_spec,
-    async fn powershell(args, cwd, policy, cancel) {
+    async fn powershell(args, cwd, policy, cancel, turn) {
+        let observation = turn.as_ref().and_then(|v| v.shell_observation.as_deref());
         if cancel.is_cancelled() { anyhow::bail!(ToolCancelled("cancelled")); }
         let workdir = args
             .workdir
@@ -78,6 +79,7 @@ define_tool!(
             std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
         let started = std::time::Instant::now();
 
+        let observed_exit;
         let (stdout, stderr, code) = if policy.is_unrestricted() {
             let mut cmd = sandbox::command(&policy, &workdir, "powershell.exe")?;
             cmd.args(flags)
@@ -90,12 +92,20 @@ define_tool!(
             use std::os::windows::process::CommandExt as _;
             cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             let mut child = cmd.spawn().context("spawn powershell.exe")?;
+            if let Some(observation) = observation {
+                observation.started();
+            }
             // Dropped on cancel or timeout: kills everything the script started.
             let tree = ProcessTree::of(&child);
             let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-            let wait = async { Ok(child.wait().await?.code().unwrap_or(-1)) };
+            let mut native_code = None;
+            let wait = async {
+                native_code = child.wait().await?.code();
+                Ok(native_code.unwrap_or(-1))
+            };
             let ran = collect(stdout, stderr, wait, &cancel, timeout).await?;
             tree.release();
+            observed_exit = native_code;
             ran
         } else {
             // The sandbox (MXC) starts the process itself; dropped on cancel or
@@ -103,9 +113,17 @@ define_tool!(
             // merely because powershell.exe is available on the host.
             let line = format!("{} -EncodedCommand {encoded}", sandbox::powershell_prefix()?);
             let mut child = sandbox::spawn(&policy, dirs::home_dir().as_deref(), &workdir, &line)?;
+            if let Some(observation) = observation {
+                observation.started();
+            }
             let (stdout, stderr) = (child.take_stdout(), child.take_stderr());
-            collect(stdout, stderr, child.wait(), &cancel, timeout).await?
+            let ran = collect(stdout, stderr, child.wait(), &cancel, timeout).await?;
+            observed_exit = Some(ran.2);
+            ran
         };
+        if let Some(observation) = observation {
+            observation.exited(observed_exit);
+        }
         Ok(ToolOutput {
             // Keep the same transcript header as bash for replay and the UI.
             output: format!(

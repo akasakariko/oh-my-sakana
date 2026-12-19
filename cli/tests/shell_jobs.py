@@ -87,6 +87,16 @@ def check(binary, root, port):
             see("fixture turn continued")
             submit("/jobs")
             see("No foreground shell jobs running.")
+
+            def recent_rows(data):
+                plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
+                compact = b"".join(plain.split())
+                return all(row.encode() in compact for row in (
+                    f'#{ids["alpha"]}cancelledbash',
+                    f'#{ids["beta"]}completed(exit0)bash',
+                ))
+
+            see("both finished shell job IDs and outcomes", matches=recent_rows)
             submit("/jobs stop " + ids["alpha"])
             see("is not running in this session")
     log, = (work / ".sakana/sessions").glob("*.jsonl")
