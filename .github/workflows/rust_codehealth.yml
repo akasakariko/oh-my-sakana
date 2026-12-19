@@ -169,6 +169,10 @@ jobs:
         args: --verbose
         directory: ${{ matrix.dir }}
 
+    - name: Exercise MiniMax billing isolation, streaming and tool replay
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/minimax_provider.py cli/target/debug/oms
+
     - name: Exercise the headless CLI and terminal
       if: matrix.dir == 'cli'
       run: |
