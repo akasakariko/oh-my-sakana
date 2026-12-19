@@ -2548,6 +2548,7 @@ dependencies = [
  "gix-zlib",
  "ignore",
  "libc",
+ "rustix 1.1.4",
  "similar",
 ]
 

@@ -705,7 +705,7 @@ fn git_clean_crlf_checkout_is_a_raw_worktree_change() {
 fn tracked_parent_is_resolved_again_after_directory_replacement() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("repo");
-    let nested = root.join("nested");
+    let nested = root.join("outer").join("nested");
     fs::create_dir_all(&nested).unwrap();
     git(&root, &["init", "-q"]);
     fs::write(nested.join("a.txt"), b"unchanged\n").unwrap();
@@ -731,14 +731,17 @@ fn tracked_parent_is_resolved_again_after_directory_replacement() {
     .unwrap();
     assert!(replaced.get() && !report.partial);
     assert_eq!(report.changes.len(), 1);
-    assert_eq!(report.changes[0].label, "unstaged  nested/b.txt  +1 −1");
+    assert_eq!(
+        report.changes[0].label,
+        "unstaged  outer/nested/b.txt  +1 −1"
+    );
 }
 
 #[test]
 fn tracked_parent_lookup_retries_a_missing_directory_for_the_next_file() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("repo");
-    let nested = root.join("nested");
+    let nested = root.join("outer").join("nested");
     fs::create_dir_all(&nested).unwrap();
     git(&root, &["init", "-q"]);
     fs::write(nested.join("a.txt"), b"first\n").unwrap();
@@ -760,7 +763,7 @@ fn tracked_parent_lookup_retries_a_missing_directory_for_the_next_file() {
     assert_eq!(report.changes.len(), 1);
     assert_eq!(
         report.changes[0].label,
-        "unstaged  nested/a.txt  +0 −1  · deleted file"
+        "unstaged  outer/nested/a.txt  +0 −1  · deleted file"
     );
 }
 
@@ -806,4 +809,34 @@ fn raw_worktree_detects_same_length_and_mode_edits() {
         chmod_report.changes[0].label,
         "unstaged  nested/dir/mode_only.sh  · mode 100644 → 100755"
     );
+}
+
+#[test]
+fn tracked_read_scratch_handles_short_empty_and_unavailable_neighbors() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("nested").join("data");
+    fs::create_dir_all(&dir).unwrap();
+    git(root, &["init", "-q"]);
+    fs::write(dir.join("a-large"), vec![b'x'; 100_000]).unwrap();
+    fs::write(dir.join("b-short"), "before\n").unwrap();
+    fs::write(dir.join("c-empty"), "").unwrap();
+    fs::write(dir.join("d-unavailable"), "original\n").unwrap();
+    fs::write(dir.join("e-after"), "last\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "ordinary varied file sizes"]);
+
+    fs::write(dir.join("b-short"), "b\n").unwrap();
+    fs::write(dir.join("d-unavailable"), vec![b'x'; 256 * 1024 + 1]).unwrap();
+    fs::write(dir.join("e-after"), "").unwrap();
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(report.partial);
+    let labels: Vec<_> = report.changes.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, [
+        "unreviewed  nested/data/d-unavailable  · working file unavailable; change not determined",
+        "unstaged  nested/data/b-short  +1 −1",
+        "unstaged  nested/data/e-after  +0 −1",
+    ]);
+    assert!(report.changes[1].lines.iter().any(|line| line == "+b"));
+    assert!(report.changes[2].lines.iter().any(|line| line == "-last"));
 }

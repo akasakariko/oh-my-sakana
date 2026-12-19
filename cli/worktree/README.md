@@ -27,8 +27,12 @@ to a custom OMS home in the workspace, including historical paths and reserved
 staging names. The custom home spelling and its on-disk location are both
 considered when deciding what to exclude.
 
-Files are opened relative to no-follow directory handles. The UI only holds
-a bounded in-memory result. Limits include 128 changed entries, 256 KiB of
+Each permitted tracked file is read from the anchored workspace root. Git
+index stat data is not evidence of raw-byte equality, and parent handles are
+not reused across files. On Linux with `openat2`, a nested parent can be
+resolved in one no-symlinks lookup; the portable walk opens each component
+without following links. Both paths use the same checks on the opened file.
+The UI only holds a bounded in-memory result. Limits include 128 changed entries, 256 KiB of
 text per input, 192 preview lines, 16,384 index entries and directory visits,
 64 MiB of packed data, and an eight-second scan budget. A limited scan is
 marked partial. A tracked working file too large to compare is listed as
