@@ -58,6 +58,11 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub(crate) response_origin: Option<String>,
+    /// Native GLM thinking state. Only its originating account/model may replay
+    /// it; never lower this field into Responses items or visible text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub(crate) glm_reasoning_content: Option<String>,
     /// The provider's id for the response this assistant message came from.
     /// Feedback rates the last one in a turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
