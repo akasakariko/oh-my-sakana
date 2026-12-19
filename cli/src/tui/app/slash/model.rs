@@ -153,6 +153,12 @@ impl App {
 
     /// Apply an explicitly chosen level or the result of a model-only pick.
     pub(in crate::tui::app) fn apply_model_pick(&mut self, model: String, effort: Option<String>) {
+        if sakanacode_core::providers::selection(&model)
+            .is_ok_and(|(p, slug)| p.excludes_model(slug))
+        {
+            self.note(format!("· Cannot select {model}: it is not in this key's tool-capable Responses catalog. Choose another model from /model."));
+            return;
+        }
         if sakanacode_core::providers::configured().len() > 1
             || self.provider_blocked.is_some()
             || self.signed_out()

@@ -52,6 +52,21 @@ pub fn model_api_key(provider: &providers::Provider) -> Result<String> {
     Ok(key)
 }
 
+/// An explicit level is part of the request, not a preference to normalize.
+pub(crate) async fn require_catalog_effort(
+    provider: &providers::Provider,
+    slug: &str,
+    level: &str,
+) -> Result<()> {
+    model_api_key(provider)?;
+    sakanacode_core::model_catalog::refresh_provider(provider).await?;
+    anyhow::ensure!(
+        provider.efforts_for(slug).iter().any(|s| s == level),
+        "OpenRouter model {slug} does not advertise reasoning effort {level}; choose a supported effort or omit --effort."
+    );
+    Ok(())
+}
+
 /// Session settings applied to the active provider.
 #[derive(Clone, Debug)]
 pub struct ClientSettings {
@@ -114,7 +129,7 @@ impl ClientSettings {
                 restored.model_named = true;
                 restored.pending_login = None;
                 restored.startup_warning = None;
-                restored.effort = restored.resume_effort_override.take().or_else(|| {
+                restored.effort = restored.resume_effort_override.clone().or_else(|| {
                     (!row.reasoning_effort.trim().is_empty()).then_some(row.reasoning_effort)
                 });
                 // A cold Go catalog has no evidence about this session's own
@@ -158,6 +173,27 @@ impl ClientSettings {
         use sakanacode_core::{chatgpt, model_catalog, providers};
 
         let (provider, slug) = providers::selection(&self.model)?;
+        if provider.requires_live_model_catalog() {
+            // Resolve a resume's recorded destination before validating its
+            // flag. A fresh launch may also explicitly configure effort in env;
+            // another session's environment default must never govern a resume.
+            let env_level = if fresh {
+                std::env::var("SAKANA_REASONING_EFFORT").ok()
+            } else {
+                None
+            };
+            if let Some(level) = self
+                .resume_effort_override
+                .as_deref()
+                .or(env_level.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                require_catalog_effort(provider, slug, level).await?;
+                self.effort = Some(level.to_owned());
+                return Ok(());
+            }
+        }
         if provider.is_chatgpt() {
             chatgpt::check()?;
             let ids = model_catalog::refresh_provider(provider).await?;

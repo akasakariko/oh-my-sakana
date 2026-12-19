@@ -4,6 +4,7 @@
 mod glm;
 mod minimax;
 mod moonshot;
+mod openrouter;
 mod vercel;
 
 use minimax::Profile;
@@ -25,10 +26,11 @@ pub enum Preset {
     OpenCodeGo,
     CommandCodeGoat,
     VercelTokenPass,
+    OpenRouter,
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::OpenAi,
         Self::DeepSeek,
         Self::OpenCodeGo,
@@ -42,6 +44,7 @@ impl Preset {
         Self::MoonshotChina,
         Self::Glm,
         Self::GlmChina,
+        Self::OpenRouter,
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -59,6 +62,7 @@ impl Preset {
             Self::DeepSeek => "deepseek",
             Self::OpenCodeGo => "opencode-go",
             Self::CommandCodeGoat => "commandcode-goat",
+            Self::OpenRouter => "openrouter",
             Self::VercelTokenPass => "vercel-token-pass",
         }
     }
@@ -76,6 +80,7 @@ impl Preset {
             Self::DeepSeek => "builtin/deepseek",
             Self::OpenCodeGo => "builtin/opencode-go",
             Self::CommandCodeGoat => "builtin/commandcode-goat",
+            Self::OpenRouter => "builtin/openrouter",
             Self::VercelTokenPass => "builtin/vercel-token-pass",
         }
     }
@@ -95,6 +100,7 @@ impl Preset {
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             Self::OpenCodeGo => "OPENCODE_API_KEY",
             Self::CommandCodeGoat => "CMD_API_KEY",
+            Self::OpenRouter => "OPENROUTER_API_KEY",
             Self::VercelTokenPass => "AI_GATEWAY_API_KEY",
         }
     }
@@ -110,6 +116,7 @@ impl Preset {
             Self::DeepSeek => "https://api.deepseek.com",
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
             Self::CommandCodeGoat => "https://api.commandcode.ai/provider/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
             Self::VercelTokenPass => "https://ai-gateway.vercel.sh/v1",
         }
     }
@@ -123,6 +130,7 @@ impl Preset {
             Self::DeepSeek => "deepseek-flash",
             Self::OpenCodeGo => "kimi-k3",
             Self::CommandCodeGoat => "deepseek/deepseek-v4-flash",
+            Self::OpenRouter => "openai/gpt-4o-mini",
             Self::VercelTokenPass => "zai/glm-5.3",
         }
     }
@@ -143,6 +151,7 @@ impl Preset {
                 | Self::OpenAi
                 | Self::OpenCodeGo
                 | Self::CommandCodeGoat
+                | Self::OpenRouter
                 | Self::VercelTokenPass => Vec::new(),
             },
             model_override: Default::default(),
@@ -165,6 +174,7 @@ impl Preset {
             | Self::DeepSeek
             | Self::OpenCodeGo
             | Self::CommandCodeGoat
+            | Self::OpenRouter
             | Self::VercelTokenPass => None,
         }
     }
@@ -178,6 +188,7 @@ impl Preset {
             | Self::DeepSeek
             | Self::OpenCodeGo
             | Self::CommandCodeGoat
+            | Self::OpenRouter
             | Self::VercelTokenPass => return None,
         };
         Some(if models.contains(&model) {
@@ -189,6 +200,7 @@ impl Preset {
 
     pub(super) const fn models_url_override(self) -> Option<&'static str> {
         match self {
+            Self::OpenRouter => Some("https://openrouter.ai/api/v1/models/user"),
             Self::OpenCodeGo => Some("https://opencode.ai/inference/go/v1/models"),
             Self::MiniMax(_)
             | Self::Moonshot
@@ -211,6 +223,7 @@ impl Preset {
             | Self::MoonshotChina
             | Self::Glm
             | Self::GlmChina => return false, // uses its offline catalog
+            Self::OpenRouter => return openrouter::normalize(item),
             Self::VercelTokenPass => return item["id"].as_str().is_some_and(vercel::featured),
             Self::OpenCodeGo => {
                 if item["type"] != "chat"
@@ -307,6 +320,7 @@ impl Preset {
             | Self::DeepSeek
             | Self::OpenCodeGo
             | Self::CommandCodeGoat
+            | Self::OpenRouter
             | Self::VercelTokenPass => Ok(()),
         }
     }
@@ -314,7 +328,12 @@ impl Preset {
     pub(crate) const fn supports_tool_choice_none(self) -> bool {
         !matches!(
             self,
-            Self::MiniMax(_) | Self::Moonshot | Self::MoonshotChina | Self::Glm | Self::GlmChina
+            Self::MiniMax(_)
+                | Self::Moonshot
+                | Self::MoonshotChina
+                | Self::Glm
+                | Self::GlmChina
+                | Self::OpenRouter
         )
     }
 
@@ -335,6 +354,7 @@ impl Preset {
             | Self::OpenAi
             | Self::DeepSeek
             | Self::CommandCodeGoat
+            | Self::OpenRouter
             | Self::VercelTokenPass => None,
         }
     }
@@ -352,7 +372,15 @@ impl Preset {
         }
     }
 
-    pub(crate) async fn validate_model(self, model: &str, key: &str) -> Result<(), LlmError> {
+    pub(crate) async fn validate_model(
+        self,
+        model: &str,
+        key: &str,
+        effort: Option<&str>,
+    ) -> Result<(), LlmError> {
+        if self == Self::OpenRouter {
+            return openrouter::validate_model(&self.provider(), model, key, effort).await;
+        }
         if self.is_glm() {
             return if glm::MODELS.contains(&model) {
                 Ok(())
@@ -412,6 +440,12 @@ mod tests {
     #[test]
     fn opt_in_pins_authenticated_endpoints() {
         for (preset, url, catalog_url, key) in [
+            (
+                Preset::OpenRouter,
+                "https://openrouter.ai/api/v1",
+                "https://openrouter.ai/api/v1/models/user",
+                "OPENROUTER_API_KEY",
+            ),
             (
                 Preset::Glm,
                 "https://api.z.ai/api/paas/v4",
