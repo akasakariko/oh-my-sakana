@@ -31,7 +31,7 @@ impl BuiltinModule for ShellModule {
     fn tools(&self) -> Vec<(ToolSpec, Arc<ToolImpl>, Vec<ToolCapability>)> {
         vec![(
             bash_spec(),
-            ToolImpl::from_async_fn(bash),
+            ToolImpl::from_async_fn(|args| crate::session::shell_jobs::track(args, "bash", bash)),
             vec![ToolCapability::ProcessExec],
         )]
     }

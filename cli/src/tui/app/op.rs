@@ -166,10 +166,14 @@ impl TurnState {
 
     /// A tool ended; returns it for the transcript commit. The working line
     /// follows whatever is still in flight automatically.
-    pub(super) fn on_tool_end(&mut self, call_id: &str) -> Option<LiveTool> {
+    pub(super) fn on_tool_end(
+        &mut self,
+        call_id: &str,
+        shell_job_id: Option<u64>,
+    ) -> Option<LiveTool> {
         self.tools
             .iter()
-            .position(|t| t.call_id == call_id)
+            .position(|t| t.shell_job_id == shell_job_id && t.call_id == call_id)
             .map(|pos| {
                 let tool = self.tools.remove(pos);
                 if let Some(cache) = self.edit_rows.get_mut() {
@@ -269,5 +273,51 @@ impl Operation {
             Operation::Turn(t) => Some(t.started),
             Operation::Compact(c) => Some(c.started),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_provider_ids_keep_shell_identity_and_edit_cache_independent() {
+        let mut turn = TurnState::new("turn".to_owned());
+        let tool = |call_id: &str, seq, shell_job_id| LiveTool {
+            preview: None,
+            call_id: call_id.to_owned(),
+            shell_job_id,
+            tool: if shell_job_id.is_some() {
+                "bash"
+            } else {
+                "edit_file"
+            }
+            .to_owned(),
+            args: "{}".to_owned(),
+            seq,
+            started: Instant::now(),
+        };
+        turn.on_tool_begin(tool("duplicate", 10, None));
+        turn.on_tool_begin(tool("duplicate", 11, Some(1)));
+        turn.on_tool_begin(tool("duplicate", 12, Some(2)));
+        turn.on_tool_begin(tool("other", 13, None));
+        let mut cache = Box::<EditRows>::default();
+        cache.insert(10, (80, vec![ratatui::text::Line::raw("edit one")]));
+        cache.insert(13, (80, vec![ratatui::text::Line::raw("edit two")]));
+        *turn.edit_rows.get_mut() = Some(cache);
+
+        assert!(turn.on_tool_end("duplicate", Some(3)).is_none());
+        assert_eq!(turn.on_tool_end("duplicate", Some(2)).unwrap().seq, 12);
+        assert_eq!(turn.edit_rows.get_mut().as_ref().unwrap().len(), 2);
+
+        assert_eq!(turn.on_tool_end("duplicate", None).unwrap().seq, 10);
+        let cache = turn.edit_rows.get_mut().as_ref().unwrap();
+        assert!(!cache.contains_key(&10));
+        assert!(cache.contains_key(&13));
+        assert_eq!(turn.on_tool_end("duplicate", Some(1)).unwrap().seq, 11);
+
+        turn.restart();
+        assert!(turn.edit_rows.get_mut().is_none());
+        assert!(turn.tools.is_empty());
     }
 }

@@ -288,3 +288,86 @@ fn symlinked_leaves_and_parents_are_never_followed() {
     assert!(review(&root, &policy, skill("verify")).is_err());
     assert_eq!(fs::read_to_string(file).unwrap(), "old");
 }
+
+#[test]
+fn checkpoint_preview_distinguishes_current_changed_missing_and_unreadable() {
+    let (_temp, root, policy) = workspace();
+    let path = root.join("AGENTS.md");
+    let old = b"Uncommitted prose\r\n- Use old\r\n";
+    fs::write(&path, old).unwrap();
+    let proposal = review(&root, &policy, rule("Use new", Some("- Use old")))
+        .unwrap()
+        .unwrap();
+    let code = id(&proposal, &policy);
+    let checkpoint = proposal
+        .approve_with_checkpoint(&code, &policy)
+        .unwrap()
+        .unwrap();
+
+    let preview = checkpoint.preview(&root, &policy);
+    assert!(preview.contains("AGENTS.md") && preview.contains("Current bytes match"));
+    assert!(preview.contains(&format!("Reviewed base: {} bytes", old.len())));
+    assert!(preview.contains("-- Use old\n+- Use new"));
+    assert!(!preview.contains("Uncommitted prose")); // unrelated lines are not printed
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        b"Uncommitted prose\r\n- Use new\r\n"
+    );
+
+    fs::write(&path, b"independent text").unwrap();
+    let changed = checkpoint.preview(&root, &policy);
+    assert!(changed.contains("Current bytes differ") && !changed.contains("independent text"));
+    assert_eq!(fs::read(&path).unwrap(), b"independent text");
+
+    for hidden in [
+        checkpoint.preview(&root, &Policy::strict()),
+        checkpoint.preview(&root.join("other"), &policy),
+    ] {
+        assert!(hidden.contains("unavailable") && !hidden.contains("Use new"));
+    }
+    fs::write(&path, [0xff]).unwrap();
+    assert!(checkpoint
+        .preview(&root, &policy)
+        .contains("Cannot safely compare"));
+    assert_eq!(fs::read(&path).unwrap(), [0xff]);
+    fs::remove_file(&path).unwrap();
+    assert!(checkpoint
+        .preview(&root, &policy)
+        .contains("target is now missing"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn checkpoint_capture_requires_success_and_distinguishes_absence_from_empty() {
+    let (_temp, root, policy) = workspace();
+    let path = root.join("AGENTS.md");
+    let proposal = || {
+        review(&root, &policy, rule("Use new", None))
+            .unwrap()
+            .unwrap()
+    };
+    assert!(proposal()
+        .approve_with_checkpoint("wrong", &policy)
+        .is_err());
+    assert!(!path.exists());
+    let p = proposal();
+    let code = id(&p, &policy);
+    fs::write(&path, b"unsaved independent edit").unwrap();
+    assert!(p.approve_with_checkpoint(&code, &policy).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"unsaved independent edit");
+
+    for (create, expected) in [(true, "did not exist"), (false, "0 bytes")] {
+        if create {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(&path, b"").unwrap();
+        }
+        let p = proposal();
+        let code = id(&p, &policy);
+        let recorded = p.approve_with_checkpoint(&code, &policy).unwrap().unwrap();
+        assert!(recorded
+            .preview(&root, &policy)
+            .contains(&format!("Reviewed base: {expected};")));
+        assert_eq!(fs::read(&path).unwrap(), b"- Use new\n");
+    }
+}

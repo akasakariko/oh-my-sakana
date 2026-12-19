@@ -196,15 +196,17 @@ impl Scope {
         let scope = if self.global { "global (~)" } else { "project" };
         let action = if before.is_some() { "Update" } else { "Create" };
         let summary = format!(
-            "learning_proposal.md | {kind} | {scope}\nWhy: {reason}\n{action} {}\n{diff}",
+            "learning_proposal.md | {kind} | {scope}\nWhy: {reason}\n{action} {}",
             rel.display()
         );
         Ok(Some(Proposal {
-            path: self.root.join(rel),
+            path: self.root.join(&rel),
+            relative: rel,
             global: self.global,
             before,
             after,
             summary,
+            diff,
             id: format!("{:08x}", rand::random::<u32>()),
             lesson,
         }))
@@ -267,10 +269,12 @@ fn change(
 /// A single proposed, immutable edit, never serialized into session history.
 pub struct Proposal {
     path: PathBuf,
+    relative: PathBuf,
     global: bool,
     before: Option<String>,
     after: String,
     summary: String,
+    diff: String,
     id: String,
     pub(super) lesson: Lesson,
 }
@@ -288,14 +292,38 @@ impl Proposal {
                 .to_owned()
         };
         format!(
-            "{}{next}\nRevise: /learn revise <feedback> | Discard: /learn reject",
-            self.summary
+            "{}\n{}{next}\nRevise: /learn revise <feedback> | Discard: /learn reject",
+            self.summary, self.diff
         )
     }
 
     /// Consume the draft, rechecking the *current* policy and the exact base
     /// text. Nothing the model returns can trigger this call.
     pub fn approve(self, id: &str, policy: &Policy) -> Result<()> {
+        self.apply(id, policy)
+    }
+
+    /// Use exactly the same approval gate, then retain the already reviewed
+    /// images in memory. Never checkpoint global files or failed writes.
+    pub fn approve_with_checkpoint(
+        self,
+        id: &str,
+        policy: &Policy,
+    ) -> Result<Option<ProjectCheckpoint>> {
+        self.apply(id, policy)?;
+        if self.global {
+            return Ok(None);
+        }
+        Ok(Some(ProjectCheckpoint {
+            path: self.path,
+            relative: self.relative,
+            before: self.before,
+            after: self.after,
+            diff: self.diff,
+        }))
+    }
+
+    fn apply(&self, id: &str, policy: &Policy) -> Result<()> {
         ensure!(
             id == self.id,
             "Approval ID does not match; request a new proposal."
@@ -311,5 +339,77 @@ impl Proposal {
         policy
             .confined_write_nofollow(&self.path, self.after.as_bytes())
             .map_err(|_| anyhow::anyhow!("The approved edit could not be safely applied."))
+    }
+}
+
+/// An approved local /learn edit. Checkpoint capture adds no provider
+/// request or persisted record. There is no restore API.
+pub struct ProjectCheckpoint {
+    path: PathBuf,
+    relative: PathBuf,
+    before: Option<String>,
+    after: String,
+    diff: String,
+}
+
+impl ProjectCheckpoint {
+    /// Report byte equality, not authorship, metadata changes or whether
+    /// intermediate changes occurred. Never print newly encountered content.
+    pub fn preview(&self, cwd: &Path, policy: &Policy) -> String {
+        if cwd.join(&self.relative) != self.path || !policy.check_read(&self.path) {
+            return "Checkpoint unavailable in this workspace or permission mode.".into();
+        }
+
+        let status = match read(policy, &self.path) {
+            Ok(Some(current)) if current == self.after => "Current bytes match the approved edit.",
+            Ok(Some(_)) => "Current bytes differ from the approved edit; leave them untouched.",
+            Ok(None) => "The target is now missing.",
+            Err(_) => {
+                return "Cannot safely compare the checkpoint target; nothing was changed.".into()
+            }
+        };
+        let original = self.before.as_ref().map_or_else(
+            || "did not exist".to_owned(),
+            |text| format!("{} bytes", text.len()),
+        );
+        format!(
+            "Last approved project /learn edit: {}\n{status}\nReviewed base: {original}; written: {} bytes.\nRecorded change (read only):\n{}",
+            self.relative.display(), self.after.len(), self.diff.trim_end_matches('\n')
+        )
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_scope_tests {
+    use super::*;
+
+    #[test]
+    fn an_approved_global_lesson_is_never_checkpointed() {
+        // A throwaway scope, never the real home directory.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let policy = Policy::full_access();
+        let proposal = Scope {
+            root: root.clone(),
+            global: true,
+        }
+        .review(
+            &policy,
+            Lesson::Skill {
+                name: "test-guide".into(),
+                description: "Review the test steps".into(),
+                reason: "Keep the steps consistent".into(),
+                text: "Use the example runner".into(),
+                replace: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let code = proposal.id.clone();
+        assert!(proposal
+            .approve_with_checkpoint(&code, &policy)
+            .unwrap()
+            .is_none());
+        assert!(root.join(".agents/skills/test-guide/SKILL.md").is_file());
     }
 }

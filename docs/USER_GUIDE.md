@@ -98,6 +98,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
+| `/jobs`, `/jobs stop ID` | List active foreground Bash/PowerShell calls in this session, or request cancellation of one without interrupting its turn or siblings. The ID is local, not an OS PID. Up to 64 may run concurrently in this foreground session. Jobs disappear when the shell call finishes; normal results stay in the tool card. This does not run commands in the background. |
 | `/login` | Choose subscription or API-key sign-in |
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
@@ -112,6 +113,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/clear` | Clear the terminal screen and start a fresh chat session |
 | `/resume` | Open the session picker to switch to a past session in this workspace |
 | `/rewind` | Fork the conversation **before** the selected prompt and enter a different one. Double Esc on an empty, idle composer opens the same picker. The original remains in `/resume`. Project files and shell side effects are not restored. Prompts inside a pending tool call cannot be used as branch points; transcripts over 32 MiB are not opened by the picker. |
+| `/rewind files [on\|off]` | Inspect the last approved project `/learn` edit without restoring anything. Capture is off until enabled. |
 | `/fork` | Copy the current session into a new one and continue there; the original stays in `/resume` |
 | `/rename <name>` | Give the current session a memorable name for `/resume` (empty clears the name) |
 | `/exit` (alias: `/quit`) | Quit OMS |
@@ -120,6 +122,20 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 recorded. Older logs didn't distinguish them from human prompts, so the
 picker still shows unmarked inputs. After a crash, a missing tool result
 remains an unknown outcome; rewinding does not rerun that tool.
+
+To check a project rule or skill after approving a `/learn` proposal, first run
+`/rewind files on`. After approval, `/rewind files` shows the reviewed change
+and whether the current file still matches the bytes OMS wrote. If someone
+has since edited or removed the file, the preview leaves it alone and never
+prints their new text. It compares content, not permissions or file identity.
+
+Only the **latest successful project** `/learn approve` is captured. Its bounded
+reviewed base (including uncommitted text) and approved result stay in memory
+for this TUI binding; there is no checkpoint file. `/rewind files off`, a
+session switch, a model/permission rebind, or exit discards it. The preview is
+not tied to a selected prompt; it cannot restore files. Ordinary file tools,
+shell commands, global lessons, and edits made before enabling capture have no
+checkpoint here.
 
 ### Plan before coding (OMS)
 
