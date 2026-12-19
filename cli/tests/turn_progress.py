@@ -64,8 +64,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             send("response.output_text.delta", delta="Partial usage fixture.")
             send("response.completed", response={"usage": {"input_tokens": n}})
             return
-        if self.server.phase == "unmetered":
-            send("response.output_text.delta", delta="unmeteredanswer")
+        if self.server.phase in ("unmetered", "unmetered_reset"):
+            # A repaint can include old replies. Give the later turn its own
+            # marker so the driver cannot accept the first turn's transcript.
+            reply = "unmeteredanswer" if self.server.phase == "unmetered" else "freshunmeteredreply"
+            send("response.output_text.delta", delta=reply)
             send("response.completed", response={})
             return
         if any(i.get("type") == "function_call_output" for i in body["input"]):
@@ -176,7 +179,10 @@ def exercise(binary, root, server):
                 for r in usage_rows()[after:]:
                     if check(r):
                         return r
-                time.sleep(0.025)
+                # Keep servicing the terminal while waiting on the session log.
+                # Retain redraws for the next assertion rather than discarding them.
+                if select.select([fd], [], [], 0.025)[0]:
+                    pending.extend(os.read(fd, 65536))
             raise AssertionError(f"matching settled usage after index {after} was not recorded")
 
         expect_limits_only(119)  # override capped by the active model, before any request
@@ -195,10 +201,10 @@ def exercise(binary, root, server):
         wait_for("Context 1200 / 10k (12%) · Auto-compact at 8500")
         last = wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 1200)
         assert last["total_output_tokens"] == 0
-        server.phase = "unmetered"
+        server.phase = "unmetered_reset"
         mark = len(usage_rows())
         enter("a materially different accepted prompt " * 10)
-        wait_for("unmeteredanswer")
+        wait_for("freshunmeteredreply")
         wait_usage(mark, lambda r: "measurement" not in r)
         expect_limits_only(122)
         server.phase = "retry"
