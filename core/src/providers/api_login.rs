@@ -148,6 +148,13 @@ impl Provider {
             api_login_choices().contains(self),
             "provider not available for login"
         );
+        if let Some(Preset::MiniMax(profile)) = self.preset {
+            let existing = key.is_none().then(|| self.api_key()).flatten();
+            profile.validate_key(
+                key.or(existing.as_deref())
+                    .context("missing MiniMax credential")?,
+            )?;
+        }
         let slot = self
             .login_slot()
             .context("unsupported API-key destination")?;

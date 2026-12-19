@@ -289,7 +289,7 @@ impl Client {
     /// Build request payload JSON.
     fn build_request_payload(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
         let origin = self.response_origin();
-        let input: Vec<Value> = messages
+        let mut input: Vec<Value> = messages
             .iter()
             .flat_map(|m| {
                 if origin.is_some() && origin != m.response_origin && !m.response_items.is_empty() {
@@ -299,6 +299,9 @@ impl Client {
                 }
             })
             .collect();
+        if let Some(preset) = self.preset {
+            preset.prepare_input(&mut input);
+        }
         let mut body = serde_json::json!({
             "model": self.model,
             "input": input,
@@ -339,6 +342,14 @@ impl Client {
         body
     }
 
+    fn can_prepare_summary(&self) -> bool {
+        matches!(self.auth, Auth::ApiKey(_))
+            && !self.web_search()
+            && self
+                .preset
+                .is_none_or(crate::providers::Preset::supports_tool_choice_none)
+    }
+
     /// Match the *actual* previously posted request, including provider-specific
     /// lowering, opaque-item filtering, effort and complete tool schemas.
     pub(super) fn for_summary(
@@ -348,8 +359,7 @@ impl Client {
         tools: &[ToolSpec],
         batch: &[Message],
     ) -> Option<Self> {
-        if !matches!(self.auth, Auth::ApiKey(_))
-            || self.web_search()
+        if !self.can_prepare_summary()
             || self.response_origin().as_ref() != Some(&prefix.origin)
             || self.session_id.as_ref() != Some(&prefix.session)
         {
@@ -423,8 +433,7 @@ impl Client {
             )
             .await?;
             if self.summary_body.is_none()
-                && !self.web_search()
-                && matches!(self.auth, Auth::ApiKey(_))
+                && self.can_prepare_summary()
                 && reply
                     .message()
                     .tool_calls
@@ -570,6 +579,62 @@ mod tests {
     use super::*;
     use crate::client::NullHandler;
     use crate::retry::MaybeRetryable;
+
+    #[test]
+    fn minimax_tool_replay_accepts_only_documented_reasoning_input() {
+        let provider = crate::providers::api_login_choices()
+            .into_iter()
+            .find(|p| p.cache_key() == "builtin/minimax")
+            .unwrap();
+        let client = Client::new(provider.resolved_base_url(), "sk-api-fixture", "MiniMax-M4")
+            .with_provider(&provider);
+        let mut response = Message::assistant("").with_response_items([
+            serde_json::json!({"type":"reasoning", "content":[{"type":"reasoning_text","text":"raw-only"}], "summary":[]}),
+            serde_json::json!({"type":"reasoning", "summary":[{"type":"summary_text","text":"actual summary"}]}),
+            serde_json::json!({"type":"function_call","call_id":"fc1","name":"read_file","arguments":"{}"}),
+        ]);
+        response.response_origin = client.response_origin();
+        let body =
+            client.build_request_payload(&[response, Message::tool_result("fc1", "done")], &[]);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            input.len(),
+            3,
+            "output-only reasoning must not be submitted as input"
+        );
+        assert_eq!(
+            input[0],
+            serde_json::json!({"type":"reasoning","summary":[{"type":"summary_text","text":"actual summary"}]})
+        );
+        assert_eq!(input[1]["call_id"], "fc1");
+        assert_eq!(input[2]["call_id"], "fc1");
+    }
+
+    #[test]
+    fn minimax_compaction_does_not_prepare_unsupported_tool_choice_none() {
+        let provider = crate::providers::api_login_choices()
+            .into_iter()
+            .find(|p| p.cache_key() == "builtin/minimax")
+            .unwrap();
+        let client = Client::new(provider.resolved_base_url(), "sk-api-fixture", "MiniMax-M4")
+            .with_provider(&provider)
+            .with_session_id("session");
+        let messages = [Message::user("fixture")];
+        let tools = [ToolSpec::function(
+            "read".into(),
+            "read".into(),
+            serde_json::json!({"type":"object"}),
+        )
+        .unwrap()];
+        let prefix = PreparedPrefix {
+            origin: client.response_origin().unwrap(),
+            session: "session".into(),
+            body: client.build_request_payload(&messages, &tools),
+        };
+        let fallback = client.build_request_payload(&messages, &[]);
+        assert!(fallback.get("tools").is_none() && fallback.get("tool_choice").is_none());
+        assert!(client.for_summary(prefix, &messages, &tools, &[]).is_none());
+    }
 
     #[test]
     fn prepared_prefix_requires_the_same_transport_and_live_input() {

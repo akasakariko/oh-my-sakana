@@ -55,12 +55,12 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
 
 class Loopback(QuietHandler):
     def do_CONNECT(self):
-        if self.path not in {host + ":443" for host in SERVICES}:
+        if self.path not in {host + ":443" for host in getattr(self.server, "hosts", SERVICES)}:
             return self.send_error(403)
         self.send_response_only(200, "Connection Established")
         self.end_headers()
         with self.server.tls.wrap_socket(self.connection, server_side=True) as sock:
-            ModelAPI(sock, self.client_address, self.server)
+            getattr(self.server, "model_api", ModelAPI)(sock, self.client_address, self.server)
 
 
 class ModelAPI(QuietHandler):
