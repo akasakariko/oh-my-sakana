@@ -14,7 +14,6 @@ import http.server
 import json
 import os
 import pty
-import re
 import select
 from pathlib import Path
 import shutil
@@ -112,38 +111,26 @@ def update_pty(binary, args, env, cwd, label, columns, deadline):
         checkpoint(f"{label}: child reaped")
 
 
-class PickerGrid:
-    """Project OMS's synchronized, absolute row writes into the current PTY grid.
+def complete_paint(stream, offset, labels):
+    """Whether one synchronized inline frame after `offset` repainted `labels`.
 
-    A height reduction can discard alternate-buffer rows; enlarging the
-    terminal is not a repaint. Unlike a grep of stdout, a discarded version
-    label cannot count as visible until OMS sends that row again. This only
-    interprets the absolute whole-row writes used by OMS, not arbitrary ANSI.
+    A terminal resize can discard rows; enlarging the terminal is not a
+    repaint. The inline renderer writes the whole live tail as one
+    synchronized frame on a size change (see Screen::draw's full repaint).
+    Require every label in rows of the same complete frame after `offset`, so
+    an earlier stdout copy cannot count as the current offer.
     """
-    BEGIN = b"\x1b[?2026h"
-    END = b"\x1b[?2026l"
-    ROW = re.compile(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;1H\x1b\[2K|$)", re.S)
-
-    def __init__(self, height):
-        self.rows = [b""] * height
-        self.offset = 0
-
-    def resize(self, height):
-        self.rows = (self.rows + [b""] * height)[:height]
-
-    def read(self, stream):
-        while (start := stream.find(self.BEGIN, self.offset)) >= 0:
-            end = stream.find(self.END, start + len(self.BEGIN))
-            if end < 0:
-                return
-            for match in self.ROW.finditer(stream, start + len(self.BEGIN), end):
-                row = int(match[1]) - 1
-                if 0 <= row < len(self.rows):
-                    self.rows[row] = match[2]
-            self.offset = end + len(self.END)
-
-    def has(self, label):
-        return any(visible(row, label) for row in self.rows)
+    begin = b"\x1b[?2026h"
+    end = b"\x1b[?2026l"
+    while (start := stream.find(begin, offset)) >= 0:
+        stop = stream.find(end, start + len(begin))
+        if stop < 0:
+            return False
+        rows = stream[start + len(begin):stop].split(b"\r\n")
+        if all(any(visible(row, label) for row in rows) for label in labels):
+            return True
+        offset = stop + len(end)
+    return False
 
 
 class Proxy(QuietHandler):
@@ -395,15 +382,13 @@ def exercise(binary, source, root, server, deadline):
         wait(lambda: visible(screen, "Skip this version"), "offer before resize")
         os.write(master, b"\x1b[A")
         wait(lambda: visible(screen, "><> Update now"), "Update now selection repainted")
-        grid = PickerGrid(33)
-        grid.offset = len(screen)
+        mark = len(screen)
         resized(master, 33, 124)
         title = f"OMS update: {version} → {server.version}"
 
         def selection_visible():
-            grid.read(screen)
-            return all(grid.has(label) for label in
-                       (title, "><> Update now", "Skip for now", "Skip this version"))
+            return complete_paint(screen, mark, (title, "><> Update now",
+                                                 "Skip for now", "Skip this version"))
 
         wait(selection_visible, "current version and selection in the resized viewport")
         assert server.requests[count:] == [(HOSTS[0], LATEST)]
@@ -412,33 +397,27 @@ def exercise(binary, source, root, server, deadline):
         assert server.requests[count + 1] == (HOSTS[0], LATEST)
         assert server.requests[count + 2][1].endswith(".sha256")
 
-    # A round trip can end with the same rows/columns and logical selection
-    # while the physical alternate buffer has lost them. Verify what's on the
-    # current grid: an earlier stdout copy of the title cannot authorize Enter.
+    # A round trip can discard rows; restoring the dimensions is not a
+    # repaint. Verify a complete synchronized frame after each change: an
+    # earlier stdout copy of the title cannot authorize Enter.
     count = len(server.requests)
     with geometry("same-size round trips preserve the complete grid") as (screen, wait, _, master):
-        grid = PickerGrid(36)
         title = f"OMS update: {version} → {server.version}"
-
-        def selected_on_grid():
-            grid.read(screen)
-            labels = (title, "><> Update now", "Skip for now", "Skip this version")
-            return all(grid.has(label) for label in labels)
+        labels = (title, "><> Update now", "Skip for now", "Skip this version")
 
         wait(lambda: visible(screen, "Skip this version"), "first update frame")
         os.write(master, b"\x1b[A")
-        wait(selected_on_grid, "original current grid has title and Update now selection")
+        wait(lambda: visible(screen, "><> Update now"), "Update now selection repainted")
         for _ in range(2):
-            grid.resize(12)
+            mark = len(screen)
             resized(master, 12, 132)
-            assert not grid.has(title), "fixture did not clip the update title"
-            time.sleep(.025)
-            grid.resize(36)
+            wait(lambda: complete_paint(screen, mark, labels), "complete frame after shrinking")
+            mark = len(screen)
             resized(master, 36, 132)
+            wait(lambda: complete_paint(screen, mark, labels), "complete frame after restoring")
             settle = time.monotonic() + .3
             wait(lambda: time.monotonic() >= settle, "same-size round trip settled")
             assert server.requests[count:] == [(HOSTS[0], LATEST)], "clipped frame confirmed"
-            assert selected_on_grid(), "same-size resize did not restore the whole current offer"
         os.write(master, b"\r")
         wait(lambda: visible(screen, "Continuing with OMS"), "fully repainted confirmation")
         assert server.requests[count + 1] == (HOSTS[0], LATEST)

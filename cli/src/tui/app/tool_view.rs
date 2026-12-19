@@ -1,8 +1,8 @@
 //! The Ctrl+O tool call view: the session's tool calls on the alternate
 //! screen, the selected one open with its whole input and result.
 //!
-//! The session keeps running while this view replaces chat in the same
-//! screen. Closing it returns to the previous scroll position.
+//! The session keeps running while this view temporarily borrows the alternate
+//! screen. Closing it returns to the inline chat on the main screen.
 //!
 //! The list ([`super::tool`]) is read from the transcript and the running turn
 //! on every frame, so a resumed session lists what the live one did. The view

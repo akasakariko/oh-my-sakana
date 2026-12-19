@@ -85,10 +85,11 @@ oms resume --last --fork   # Continue in a copy of a session (by name, ID, or --
 
 Session transcripts are stored in `~/.sakana/sessions/` by default. Run `oms resume` in the same project to reopen a session.
 
-Interactive sessions use the terminal’s alternate screen. The prompt and status
-stay at the bottom. Scroll up to read earlier messages without being pulled
-back as new text arrives. Press `Ctrl+End` to follow the latest output again.
-Quitting restores the shell without clearing its scrollback.
+Interactive sessions run inline on the main terminal screen without mouse
+capture. Finalized messages flow into your terminal's native scrollback so you
+can scroll, search, and copy text natively; the prompt and status stay updated
+at the bottom and are cleared cleanly on exit. Temporary overlays such as
+`Ctrl+O`, `/resume`, and `/login` borrow the alternate screen while open.
 
 ### Slash Commands
 
@@ -184,7 +185,7 @@ single block with surrounding commentary, only the block is offered. Empty,
 broken or multiple blocks can't be approved; use `/plan reformat` to ask
 the planner to restate one complete proposal.
 
-Use Page Up/Page Down to review a long proposal. Type `/plan` to reopen the
+Scroll with your terminal's native scrollback to review a long proposal. Type `/plan` to reopen the
 choices or `/plan cancel` to leave without running anything. Implementation
 restores the permissions you started with, including read-only restrictions.
 If OMS cannot verify the saved discussion, neither implementation choice
@@ -289,9 +290,7 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor backward / forward by word |
-| Mouse wheel / `Page Up` / `Page Down` | Scroll through the conversation |
-| `Ctrl+Home` / `Ctrl+End` | Jump to the first / latest message (also `Home` / `End` with an empty prompt) |
-| `Ctrl+A` / `Ctrl+E` (or `Home` / `End` while editing) | Jump to the start / end of the line |
+| `Ctrl+A` / `Ctrl+E` (or `Home` / `End`) | Jump to the start / end of the line |
 | `Ctrl+W` / `Alt+Backspace` | Delete word before cursor |
 | `Ctrl+U` / `Ctrl+K` | Delete to start / end of line |
 | `Esc` | Interrupt a running turn, close an open modal panel, or press twice to clear the composer draft |

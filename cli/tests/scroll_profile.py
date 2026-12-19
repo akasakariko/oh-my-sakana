@@ -1,4 +1,4 @@
-"""Profile real OMS scrolling in a disposable PTY; no real model or terminal GUI."""
+"""Profile real OMS inline rendering & native scrollback in a disposable PTY."""
 import argparse
 import contextlib
 import fcntl
@@ -11,7 +11,6 @@ from pathlib import Path
 import pty
 import re
 import select
-import signal
 import statistics
 import struct
 import subprocess
@@ -21,13 +20,17 @@ import threading
 import time
 
 from headless_tool_status import Fixture
+from pty_cleanup import close_pty_child
 
 BEGIN, END = b"\x1b[?2026h", b"\x1b[?2026l"
-UP, DOWN = b"\x1b[<64;8;5M", b"\x1b[<65;8;5M"
+ALT_ENTER, ALT_LEAVE = b"\x1b[?1049h", b"\x1b[?1049l"
+HARD_CLEAR = b"\x1b[3J"
+MOUSE_MODES = (b"\x1b[?1000h", b"\x1b[?1002h", b"\x1b[?1003h", b"\x1b[?1006h")
+CHAT_FORBIDDEN = (ALT_ENTER, *MOUSE_MODES)
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
-PAINTED_ROW = re.compile(rb"\x1b\[[0-9]+;1H\x1b\[2K")
 EDIT_TAGS = (b"-DIFF_REMOVED", b"+DIFF_ADDED")
 PTY_COLUMNS = 110
+RESIZE_COLUMNS = 96
 
 
 def rgb_background(sgr):
@@ -47,11 +50,12 @@ def rgb_background(sgr):
     return None
 
 
-def painted_edit_rows(frame):
+def painted_edit_rows(frame, width):
     bodies = [tag[1:] for tag in EDIT_TAGS]
     if not any(body in frame for body in bodies):
         return
-    for row in PAINTED_ROW.split(frame)[1:]:
+    for segment in frame.split(b"\r\n"):
+        row = segment.rsplit(b"\r", 1)[-1]
         if not any(body in row for body in bodies):
             continue
         text, fills = bytearray(), set()
@@ -68,7 +72,7 @@ def painted_edit_rows(frame):
             fills.add(bg)
         # The fixture's rail and code are single-column glyphs. Require the
         # marker and code plus every trailing cell to share the row color.
-        if len(text.decode()) != PTY_COLUMNS or not text.endswith(b" ") or len(fills) != 1:
+        if len(text.decode()) != width or not text.endswith(b" ") or len(fills) != 1:
             continue
         fill = fills.pop()
         if fill is not None:
@@ -101,8 +105,8 @@ class ScrollFixture(Fixture):
             events = [call("edit_file", {"file_path": "note.txt", "old_string": "DIFF_REMOVED",
                                          "new_string": "DIFF_ADDED"}, "edit")]
         else:
-            # The last few sections are separated by real tool cards, so
-            # both traversal distances actually paint the colored edit.
+            # Separate the last few sections with real tool cards so both the
+            # flushed scrollback and resize replay paint the colored edit.
             events = [{"type": "response.output_text.delta", "delta": corpus(0, 474)},
                       call("read_file", {"path": "note.txt"}, "read")]
         events.append({"type": "response.completed", "response": {}})
@@ -114,23 +118,25 @@ class Frames:
     def __init__(self, fd):
         self.fd = fd
         self.buffer = bytearray()
+        self.raw = bytearray()
         self.arrived = 0
+        self.width = PTY_COLUMNS
         self.diff_backgrounds = {}
 
     def until(self, predicate, timeout=15):
         seen = []
-        last_hint = None
         until = time.monotonic() + timeout
         while True:
             end = self.buffer.find(END)
             if end < 0:
                 left = until - time.monotonic()
                 if left <= 0 or not select.select([self.fd], [], [], left)[0]:
-                    raise AssertionError(f"missing expected frame after {len(seen)} frames; last offset: {last_hint}")
+                    raise AssertionError(f"missing expected frame after {len(seen)} frames")
                 chunk = os.read(self.fd, 65536)
                 if not chunk:
                     raise AssertionError("unexpected PTY EOF")
                 self.arrived = time.perf_counter_ns()
+                self.raw.extend(chunk)
                 self.buffer.extend(chunk)
                 continue
             start = self.buffer.find(BEGIN, 0, end)
@@ -139,17 +145,20 @@ class Frames:
             if frame:
                 seen.append((self.arrived, len(frame)))
                 if len(self.diff_backgrounds) < len(EDIT_TAGS):
-                    self.diff_backgrounds.update(painted_edit_rows(frame))
+                    self.diff_backgrounds.update(painted_edit_rows(frame, self.width))
                 plain = CSI.sub(b"", frame)
-                hints = re.findall(rb"([0-9]+) below", plain)
-                if hints:
-                    last_hint = hints[-1]
                 if predicate(plain):
                     return seen
 
     def send(self, data):
         start = time.perf_counter_ns()
         os.write(self.fd, data)
+        return start
+
+    def resize(self, rows, cols):
+        self.width = cols
+        start = time.perf_counter_ns()
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         return start
 
 
@@ -177,17 +186,16 @@ def cli(binary, root, port):
         and "tool output:" in e["item"].get("aggregated_output", "") for e in events
     ), "fixture did not exercise the read tool"
     assert "DIFF_ADDED" in (work / "note.txt").read_text(), "edit fixture did not succeed"
+    launched = time.perf_counter_ns()
     pid, fd = pty.fork()
     if not pid:
         os.chdir(work)
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, PTY_COLUMNS, 0, 0))
         os.execve(binary, [binary, "--no-web-search", "resume", "--last"], env)
     try:
-        yield Frames(fd)
+        yield Frames(fd), launched
     finally:
-        os.kill(pid, signal.SIGTERM)
-        os.waitpid(pid, 0)
-        os.close(fd)
+        close_pty_child(pid, fd)
 
 
 def ms(v):
@@ -199,117 +207,86 @@ def percentiles(values):
     return [statistics.median(values), values[math.ceil(len(values) * .95) - 1]]
 
 
-def exercise(frames, step):
-    frames.until(lambda plain: b"END-OF-SCROLL-FIXTURE" in plain, 120)
+def assert_absent(stream, forbidden, label):
+    for seq in forbidden:
+        assert seq not in stream, f"unexpected escape {seq!r} during {label}"
 
-    def below(n):
-        return lambda plain: re.search(rb"(?<![0-9])" + str(n).encode() + rb" below", plain)
 
-    # Isolated gestures: each sample starts after the previous paint.
-    laps, frame_sizes = [], []
-    for i in range(1, 31):
-        start = frames.send(UP)
-        seq = frames.until(below(i * step))
-        laps.append(seq[-1][0] - start)
-        frame_sizes.append(seq[-1][1])
-    pos = 30 * step
-    # One second of sustained high-resolution wheel input (120 reports/s).
-    # The writer does not wait for a draw. Handles coalesced reports; do not
-    # treat the child's output as proof a GUI compositor presented the frame.
-    count, sent, ack = 120, [], []
-    def paced_input():
-        deadline = time.perf_counter()
-        for _ in range(count):
-            time.sleep(max(0., deadline - time.perf_counter()))
-            sent.append(time.perf_counter_ns())
-            os.write(frames.fd, UP)
-            deadline += 1 / 120
+def exercise(frames, launched):
+    ready = frames.until(lambda plain: b"END-OF-SCROLL-FIXTURE" in plain, 120)
+    resume_ms = ms(ready[-1][0] - launched)
+    resume_bytes = len(frames.raw)
+    assert_absent(frames.raw, CHAT_FORBIDDEN, "inline chat resume")
 
-    writer = threading.Thread(target=paced_input)
-    writer.start()
-    def reached(plain):
-        hints = re.findall(rb"([0-9]+) below", plain)
-        if hints:
-            n = int(hints[-1])
-            if pos < n <= pos + count * step:
-                ack.extend([frames.arrived] * ((n - pos) // step - len(ack)))
-        return len(ack) == count
-
-    try:
-        steady = frames.until(reached)
-    finally:
-        writer.join()
-    steady_latency = [a - t for a, t in zip(ack, sent)]
-    steady_intervals = [b[0] - a[0] for a, b in zip(steady, steady[1:])]
-    pos += count * step
-    # A burst, abrupt reversal and a typed key follow the same queue. Check
-    # exact final distance in *each direction*, not just a zero-net total.
-    def bursts(start_row, *, equal_distance=False):
-        elapsed, sizes, gaps, row = [], [], [], start_row
-        for amount, direction in [(48, 1), (24, -1), (36, 1), (48, -1)]:
-            # Same reports compares identical input; matching rows
-            # isolates batching from the change to the per-report distance.
-            reports = amount // step if equal_distance else amount
-            start = frames.send((UP if direction == 1 else DOWN) * reports)
-            row += reports * direction * step
-            seq = frames.until(below(row))
-            elapsed.append(ms(seq[-1][0] - start))
-            sizes.extend(n for _, n in seq)
-            gaps.extend(b[0] - a[0] for a, b in zip(seq, seq[1:]))
-        return row, elapsed, sizes, gaps
-
-    pos, burst, all_frames, gaps = bursts(pos)
-    draft = "Ω".encode()  # unique to the input field, never in the fixture
-    start = frames.send(UP * 35 + DOWN * 30 + draft)
-    last_offset, saw_peak = pos, False
-    def reversed_then_key(plain):
-        nonlocal last_offset, saw_peak
-        for n in re.findall(rb"([0-9]+) below", plain):
-            last_offset = int(n)
-            saw_peak |= last_offset == pos + 35 * step
-        if draft in plain:
-            assert saw_peak and last_offset == pos + 5 * step, (
-                "key overtook the reversal or final scroll position was lost", saw_peak, last_offset
-            )
-            return True
-        return False
-
-    seq = frames.until(reversed_then_key)
-    key_ms = ms(seq[-1][0] - start)
-    # Ctrl+End with a nonempty draft returns to the actual latest row.
-    frames.send(b"\x1b[1;5F")
-    frames.until(lambda plain: b"END-OF-SCROLL-FIXTURE" in plain)
-    frames.send(b"!")
-    frames.until(lambda plain: draft + b"!" in plain)
-    _, _, equal_sizes, _ = bursts(0, equal_distance=True)
     removed = frames.diff_backgrounds.get(b"-DIFF_REMOVED")
     added = frames.diff_backgrounds.get(b"+DIFF_ADDED")
     assert (removed and removed[0] > max(removed[1], removed[2])
             and added and added[1] > max(added[0], added[2])), (
         f"missing full-width red removal or green addition: {frames.diff_backgrounds!r}"
     )
-    return dict(isolated_input_to_draw_ms=[ms(x) for x in percentiles(laps)],
-                isolated_bytes_per_frame=percentiles(frame_sizes),
-                sustained_input_to_draw_ms=[ms(x) for x in percentiles(steady_latency)],
-                sustained_frame_interval_ms=[ms(x) for x in percentiles(steady_intervals)] if steady_intervals else [],
-                sustained_bytes_per_frame=percentiles([n for _, n in steady]),
-                sustained_frames=len(steady), burst_total_ms=burst,
-                burst_frames=len(all_frames), burst_bytes=sum(all_frames),
-                burst_bytes_per_frame=percentiles(all_frames),
-                burst_frame_interval_ms=[ms(x) for x in percentiles(gaps)] if gaps else [],
-                reversal_through_key_ms=key_ms, equal_distance_frames=len(equal_sizes),
-                equal_distance_bytes=sum(equal_sizes))
+
+    # Isolated typing updates only the live tail, never re-flushing scrollback.
+    draft = bytearray("Ω".encode())
+    frames.send(bytes(draft))
+    frames.until(lambda plain: bytes(draft) in plain)
+    laps, frame_sizes = [], []
+    for i in range(30):
+        ch = bytes([ord("a") + (i % 26)])
+        draft.extend(ch)
+        expected = bytes(draft)
+        start = frames.send(ch)
+        seq = frames.until(lambda plain, target=expected: target in plain)
+        laps.append(seq[-1][0] - start)
+        frame_sizes.append(seq[-1][1])
+    assert_absent(frames.raw, CHAT_FORBIDDEN, "inline chat typing")
+
+    # Width change hard-clears scrollback and replays the transcript at the new width.
+    before_resize = len(frames.raw)
+    frames.diff_backgrounds.clear()
+    resize_start = frames.resize(36, RESIZE_COLUMNS)
+    reflow = frames.until(lambda plain: b"END-OF-SCROLL-FIXTURE" in plain, 30)
+    reflow_ms = ms(reflow[-1][0] - resize_start)
+    reflow_bytes = len(frames.raw) - before_resize
+    assert HARD_CLEAR in frames.raw[before_resize:], "width change did not hard-clear scrollback before replay"
+    assert_absent(frames.raw, CHAT_FORBIDDEN, "inline resize reflow")
+    removed = frames.diff_backgrounds.get(b"-DIFF_REMOVED")
+    added = frames.diff_backgrounds.get(b"+DIFF_ADDED")
+    assert (removed and removed[0] > max(removed[1], removed[2])
+            and added and added[1] > max(added[0], added[2])), (
+        f"missing colored edit diff after resize reflow: {frames.diff_backgrounds!r}"
+    )
+
+    # Ctrl+O temporarily borrows the alternate screen (still with no mouse capture),
+    # then Escape returns cleanly to the inline main-screen tail.
+    before_alt = len(frames.raw)
+    alt_start = frames.send(b"\x0f")
+    frames.until(lambda plain: b"Toolcalls" in b"".join(plain.split()))
+    assert ALT_ENTER in frames.raw[before_alt:], "Ctrl+O did not enter alternate screen"
+    frames.send(b"\x1b")
+    returned = frames.until(lambda plain, target=bytes(draft): target in plain)
+    ctrl_o_ms = ms(returned[-1][0] - alt_start)
+    assert ALT_LEAVE in frames.raw[before_alt:], "closing Ctrl+O did not leave alternate screen"
+    assert_absent(frames.raw, MOUSE_MODES, "entire session including Ctrl+O")
+
+    return dict(
+        resume_to_ready_ms=resume_ms,
+        resume_bytes=resume_bytes,
+        typing_input_to_draw_ms=[ms(x) for x in percentiles(laps)],
+        typing_bytes_per_frame=percentiles(frame_sizes),
+        resize_reflow_ms=reflow_ms,
+        resize_reflow_bytes=reflow_bytes,
+        ctrl_o_roundtrip_ms=ctrl_o_ms,
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda x: str(Path(x).resolve()))
-    parser.add_argument("--step", type=int, choices=(1, 3), default=1, help="expected transcript rows per wheel report (older OMS: 3)")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), ScrollFixture) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            with cli(args.binary, Path(tmp), server.server_port) as f:
-                print(json.dumps(exercise(f, args.step), indent=2))
+            with cli(args.binary, Path(tmp), server.server_port) as (f, launched):
+                print(json.dumps(exercise(f, launched), indent=2))
         finally:
             server.shutdown()

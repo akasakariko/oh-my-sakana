@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from unittest.mock import patch
 
 from login_picker import terminal, visible
@@ -17,6 +18,113 @@ MODEL = "deepseek-v4.1-flash"
 BODY = "1. Adjust the example heading.\n\nMakefile:\n\t@echo harmless-fixture\n\n2. Check the heading in the fixture."
 TAGGED = "<proposed_plan>\n" + BODY + "\n</proposed_plan>"
 PICKER = "Implement this plan?"
+
+
+class InlineGrid:
+    """Track OMS's relative cursor writes on the main terminal screen."""
+    _TOKEN = re.compile(
+        rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b[@-Z\\^_]"
+    )
+
+    def __init__(self, rows, columns):
+        self.rows = [dict() for _ in range(rows)]
+        self.height = rows
+        self.width = columns
+        self.r = 0
+        self.c = 0
+        self._pending = bytearray()
+
+    def feed(self, data):
+        buf = self._pending + data
+        self._pending.clear()
+        pos = 0
+        n = len(buf)
+        while pos < n:
+            esc = buf.find(b"\x1b", pos)
+            if esc < 0:
+                self._write_text(buf[pos:])
+                break
+            if esc > pos:
+                self._write_text(buf[pos:esc])
+            m = self._TOKEN.match(buf, esc)
+            if not m:
+                limit = 65536 if buf[esc:esc + 2] == b"\x1b]" else 64
+                if n - esc < limit:
+                    self._pending.extend(buf[esc:])
+                    break
+                pos = esc + 1
+                continue
+            if m.group(3):
+                params, final = m.group(1), m.group(3)
+                if final in (b"H", b"f"):
+                    parts = params.split(b";") if params else []
+                    self.r = (int(parts[0]) if parts and parts[0].isdigit() else 1) - 1
+                    self.c = (int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1) - 1
+                elif final in (b"A", b"B", b"C", b"D"):
+                    count = int(params) if params.isdigit() else 1
+                    if final == b"A":
+                        self.r = max(0, self.r - count)
+                    elif final == b"B":
+                        self.r = min(self.height - 1, self.r + count)
+                    elif final == b"C":
+                        self.c = min(self.width - 1, self.c + count)
+                    else:
+                        self.c = max(0, self.c - count)
+                elif final == b"J":
+                    if params == b"2":
+                        for row in self.rows:
+                            row.clear()
+                    elif params in (b"", b"0"):
+                        self.rows[self.r] = {col: ch for col, ch in self.rows[self.r].items()
+                                              if col < self.c}
+                        for row in self.rows[self.r + 1:]:
+                            row.clear()
+                elif final == b"K":
+                    if params == b"2":
+                        self.rows[self.r].clear()
+                    elif params in (b"", b"0"):
+                        self.rows[self.r] = {col: ch for col, ch in self.rows[self.r].items()
+                                             if col < self.c}
+            pos = m.end()
+
+    def _write_text(self, chunk):
+        end = len(chunk)
+        for back in range(1, min(4, end) + 1):
+            b = chunk[end - back]
+            if b < 0x80:
+                break
+            if b >= 0xC0:
+                expected = 2 if b < 0xE0 else (3 if b < 0xF0 else 4)
+                if back < expected:
+                    self._pending.extend(chunk[end - back:])
+                    chunk = chunk[:end - back]
+                break
+        for ch in chunk.decode("utf-8", errors="ignore"):
+            if ch == "\r":
+                self.c = 0
+            elif ch == "\n":
+                if self.r + 1 < self.height:
+                    self.r += 1
+                else:
+                    self.rows.pop(0)
+                    self.rows.append({})
+            elif ch >= " ":
+                row = self.rows[self.r]
+                row[self.c] = ch
+                width = 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
+                if width == 2:
+                    row[self.c + 1] = ""
+                self.c += width
+
+    def lines(self):
+        out = []
+        for row in self.rows:
+            if not row:
+                out.append("")
+                continue
+            end = max(row)
+            out.append("".join(row.get(col, " ") for col in range(end + 1)).strip())
+        return out
 
 
 def respond(handler):
@@ -196,32 +304,36 @@ def exercise_reopen(binary, root, fixture):
     calls = [{"id": f"check{i}", "steps": report} for i, report in enumerate(reports)]
     fixture.answers = [calls[0], *zip(gates, [*calls[1:], "Reopen fixture finished."])]
     fixture.requests = []
-    row_write = re.compile(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|\x1b\[\?2026l)", re.S)
-    ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
     try:
         with terminal(binary, env, work, "--model", "opencode-go/" + MODEL, columns=62) as (
-                _send, see, _paste, submit, _stream):
+                _send, see, _paste, submit, stream):
             see("enter send")
             submit("Show the fixture checklist and revisit the implementation during review.")
-            at = None
+            grid = InlineGrid(36, 62)
+            fed = 0
+            rule = "─" * 62
             for i, marks in enumerate(("✓✓✓✓✓●", "✓✓●✓✓○", "✓✓●✓○○", "✓✓✓✓●○", "✓✓✓✓✓●", "✓✓✓✓✓✓")):
                 count = f"{marks.count('✓')}/6 steps"
                 activity = labels[marks.index("●")] if "●" in marks else "All steps complete"
                 def drawn(data):
-                    nonlocal at
-                    rows = {int(n): ansi.sub(b"", content).decode(errors="replace").strip()
-                            for n, content in row_write.findall(data)}
-                    headers = [n for n, text in rows.items()
+                    nonlocal fed
+                    grid.feed(bytes(stream[fed:]))
+                    fed = len(stream)
+                    rows = grid.lines()
+                    headers = [n for n, text in enumerate(rows)
                                if re.fullmatch(re.escape(count + " · " + activity) + r"\s+\d+(?:m \d+)?s", text)]
                     if len(headers) != 1:
                         return False
                     n, = headers
                     expected = [f"{mark} {label}" for mark, label in zip(marks, labels)]
-                    if [rows.get(n + k + 1) for k in range(6)] != expected:
+                    if [rows[n + k + 1] if n + k + 1 < len(rows) else None
+                            for k in range(6)] != expected:
                         return False
-                    assert at is None or n == at, "checklist moved during a status-only update"
-                    assert all(list(rows.values()).count(row) == 1 for row in expected)
-                    at = n
+                    # The checklist stays directly above the composer rule
+                    # while transcript growth may scroll the tail down.
+                    if n + 7 >= len(rows) or rows[n + 7] != rule:
+                        return False
+                    assert all(rows.count(row) == 1 for row in expected)
                     return True
                 see(f"current ordered {count} ({activity})", matches=drawn, timeout=45)
                 gates[i].set()

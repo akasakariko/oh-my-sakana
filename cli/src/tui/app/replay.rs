@@ -519,7 +519,7 @@ mod tests {
         let width = 120;
         let tail = app.tail_height(width, height);
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, tail));
-        app.render_tail_into(&mut buf, i32::from(height - tail));
+        app.render_tail_into(&mut buf, height);
         let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
         assert!(
             !text.contains("3400 in") && !text.contains("10 out"),

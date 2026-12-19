@@ -130,6 +130,9 @@ def exercise(binary, root, server):
             raise AssertionError(f"missing {text!r}: {clean[-750:]}")
 
         def enter(text):
+            while select.select([fd], [], [], 0)[0]:
+                os.read(fd, 65536)
+            pending.clear()
             os.write(fd, b"\x1b[200~" + text.encode() + b"\x1b[201~")
             time.sleep(0.25)
             os.write(fd, b"\r")
@@ -176,13 +179,13 @@ def exercise(binary, root, server):
         def wait_usage(after, check):
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
-                for r in usage_rows()[after:]:
-                    if check(r):
-                        return r
                 # Keep servicing the terminal while waiting on the session log.
                 # Retain redraws for the next assertion rather than discarding them.
                 if select.select([fd], [], [], 0.025)[0]:
                     pending.extend(os.read(fd, 65536))
+                for r in usage_rows()[after:]:
+                    if check(r):
+                        return r
             raise AssertionError(f"matching settled usage after index {after} was not recorded")
 
         expect_limits_only(119)  # override capped by the active model, before any request

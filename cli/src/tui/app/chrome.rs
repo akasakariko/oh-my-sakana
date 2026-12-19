@@ -1,6 +1,7 @@
-//! Frame layout and painting: transcript area, palette, composer, status.
+//! Frame layout and painting: live tail, palette, composer, status.
 //!
-//! The composer, palette and activity stay pinned under the scrollable chat.
+//! Committed transcript blocks flush once into the terminal's native
+//! scrollback; this module lays out the live tail repainted under them.
 
 mod footer;
 mod git_branch;
@@ -63,18 +64,30 @@ impl App {
 
     pub(super) const ACTIVITY_ROWS: u16 = 3;
 
-    /// The footer reserves three rows for activity, then the composer
-    /// and status or an open modal. Keep a transcript row above the palette.
+    /// Rows the inline tail occupies at `width`: live region (in-flight tools,
+    /// windowed streamed text, activity), palette/checklist/pending, composer,
+    /// and footer — or live region and modal while one is open. Keep at least
+    /// one transcript row visible above the palette.
     pub(in crate::tui) fn tail_height(&self, width: u16, height: u16) -> u16 {
-        let live = Self::ACTIVITY_ROWS;
+        let live = self.live_lines_capped(width, Self::LIVE_TEXT_ROWS).len() as u16;
         if let Some(modal) = &self.modal {
-            return live + modal.lines(width, height.saturating_sub(live)).len() as u16;
+            // Keep active keyboard-owning modals usable even during tall turns
+            // or on very short terminals; `Screen::clip_rows` clips the top of
+            // `live` so the modal remains visible at the bottom.
+            let modal_budget = height
+                .saturating_sub(live)
+                .max(height / 2)
+                .max(height.min(6));
+            return live.saturating_add(modal.lines(width, modal_budget).len() as u16);
         }
         let footer = Footer::for_height(height);
-        let base = (live + self.composer_height(width) + footer.height())
+        let min_tail = live.saturating_add(3).saturating_add(footer.height());
+        let base = live
+            .saturating_add(self.composer_height(width))
+            .saturating_add(footer.height())
             .min(height)
-            .max(live + 4);
-        let room = height.saturating_sub(base + 1) as usize;
+            .max(min_tail);
+        let room = height.saturating_sub(base.saturating_add(1)) as usize;
         let matches = if self.history_search.is_some() {
             0
         } else if self.mentions.height() != 0 {
@@ -92,32 +105,37 @@ impl App {
         base + extra as u16
     }
 
-    /// Paint the pinned footer (activity, palette, composer, status)
-    /// into `buf`, which must be sized `width x tail_height(width, height)`.
+    /// Paint the inline tail (live region, palette/checklist/pending, composer,
+    /// footer) into `buf`, which must be sized `width x tail_height(width, screen_height)`.
     /// The composer takes the rows the other parts leave. Returns the
     /// composer's cursor position within the buffer, when visible.
     pub(in crate::tui) fn render_tail_into(
         &mut self,
         buf: &mut Buffer,
-        screen_offset: i32,
+        screen_height: u16,
     ) -> Option<Position> {
         let area = buf.area;
-        // Signed origin accounts for the top clipped off extremely short terminals.
-        let screen_height =
-            (i32::from(area.height) + screen_offset).clamp(0, i32::from(u16::MAX)) as u16;
         let footer = Footer::for_height(screen_height);
         self.last_width = area.width;
 
-        let live = self.activity_lines(area.width);
+        let live = self.live_lines_capped(area.width, Self::LIVE_TEXT_ROWS);
+        // Paint each live line with its own line style so full-width row
+        // backgrounds (e.g. inline edit diffs) fill trailing cells too.
+        let paint_live = |lines: Vec<Line<'static>>, rect: Rect, buf: &mut Buffer| {
+            for (i, line) in lines.into_iter().take(usize::from(rect.height)).enumerate() {
+                let row = Rect::new(rect.x, rect.y + i as u16, rect.width, 1);
+                let style = line.style;
+                Paragraph::new(line).style(style).render(row, buf);
+            }
+        };
         // The modal stands in for the palette, the composer and the status
         // line; with no composer on screen there is no cursor to place.
         if let Some(modal) = &self.modal {
-            self.prompt_mouse.invalidate();
             let chunks =
                 Layout::vertical([Constraint::Length(live.len() as u16), Constraint::Min(0)])
                     .split(area);
             let lines = modal.lines(area.width, chunks[1].height);
-            Paragraph::new(live).render(chunks[0], buf);
+            paint_live(live, chunks[0], buf);
             Paragraph::new(lines).render(chunks[1], buf);
             return None;
         }
@@ -149,14 +167,9 @@ impl App {
         ])
         .split(area);
 
-        Paragraph::new(live).render(chunks[0], buf);
+        paint_live(live, chunks[0], buf);
         Paragraph::new(above).render(chunks[1], buf);
-        let cursor = self.render_composer_into(
-            buf,
-            chunks[2],
-            screen_offset,
-            matches!(footer, Footer::Compact),
-        );
+        let cursor = self.render_composer_into(buf, chunks[2], matches!(footer, Footer::Compact));
         self.render_footer_into(buf, chunks[3], footer);
         cursor
     }
@@ -199,7 +212,6 @@ impl App {
         &mut self,
         buf: &mut Buffer,
         outer: Rect,
-        screen_offset: i32,
         compact: bool,
     ) -> Option<Position> {
         let mut boxed = WidgetBlock::default()
@@ -213,17 +225,14 @@ impl App {
 
         if let Some(search) = &mut self.history_search {
             // The visible editor is the history query, not the draft.
-            self.prompt_mouse.invalidate();
             return search.render(&self.history, buf, area);
         }
 
         let caret = Span::styled("› ", Style::default().fg(theme::brand()));
         if area.is_empty() {
-            self.prompt_mouse.invalidate();
             return None;
         }
         if self.composer.is_empty() {
-            self.prompt_mouse.invalidate();
             // Short screens have no dedicated shortcut row. Keep explicit
             // sign-in and destructive-action notices visible on those screens.
             let hint = if compact {
@@ -236,7 +245,7 @@ impl App {
                 Span::styled(hint.unwrap_or("Ask OMS"), Style::default().fg(theme::dim())),
             ]))
             .render(area, buf);
-            return Some(Position::new(area.x + 2, area.y));
+            return (area.x + 2 < area.x + area.width).then_some(Position::new(area.x + 2, area.y));
         }
 
         // Scroll only as far as it takes to keep the cursor's row in view.
@@ -249,7 +258,6 @@ impl App {
             .max((cursor_row + 1).saturating_sub(visible))
             .min(rows.len().saturating_sub(visible));
         self.composer_top = top;
-        self.prompt_mouse.frame(area, screen_offset, &rows, top);
 
         // The first row carries the caret; the rest indent to match.
         let ink = Style::default().fg(theme::ink());
@@ -280,28 +288,6 @@ impl App {
             })
             .collect();
         Paragraph::new(lines).render(area, buf);
-
-        // Paint only glyph cells of the draft, never the two-column marker.
-        // A selected explicit newline gets one highlighted trailing cell;
-        // a soft wrap is not a character and adds nothing to the selection.
-        if let Some(selected) = self.composer.selection() {
-            for (dy, row) in rows.iter().skip(top).take(visible).enumerate() {
-                let start = selected.start.max(row.start);
-                let end = selected.end.min(row.end);
-                if start > end {
-                    continue;
-                }
-                let col = |i| 2 + super::composer::cols(&self.composer.text[row.start..i]);
-                let newline =
-                    selected.contains(&row.end) && self.composer.text[row.end..].starts_with('\n');
-                for x in col(start)..(col(end) + usize::from(newline)).min(usize::from(area.width))
-                {
-                    if let Some(cell) = buf.cell_mut((area.x + x as u16, area.y + dy as u16)) {
-                        cell.modifier.insert(Modifier::REVERSED);
-                    }
-                }
-            }
-        }
 
         // Real terminal cursor at the composer offset (caret and continuation
         // indent are both 2 columns, so the base column is constant). The
@@ -340,7 +326,7 @@ mod tests {
         let status = |app: &mut super::App, width| {
             let h = app.tail_height(width, 24);
             let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
-            app.render_tail_into(&mut buf, i32::from(24 - h));
+            app.render_tail_into(&mut buf, 24);
             (0..width)
                 .map(|x| buf.cell((x, h - 1)).unwrap().symbol())
                 .collect::<String>()
@@ -428,7 +414,7 @@ mod tests {
         let mut app = mk();
         let h = app.tail_height(80, u16::MAX);
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, h));
-        app.render_tail_into(&mut buf, i32::from(u16::MAX - h));
+        app.render_tail_into(&mut buf, u16::MAX);
         let row = |y: u16| -> String {
             (0..80)
                 .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
@@ -455,10 +441,7 @@ mod tests {
             let h = app.tail_height(80, 12);
             assert!(h < 12, "leave a transcript row visible");
             let mut buf = Buffer::empty(Rect::new(0, 0, 80, h));
-            assert!(
-                app.render_tail_into(&mut buf, i32::from(12 - h)).is_some(),
-                "input cursor"
-            );
+            assert!(app.render_tail_into(&mut buf, 12).is_some(), "input cursor");
             let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
             assert!(text.contains(command), "selected command: {command}");
             app.on_term_event(k(KeyCode::Up));
@@ -479,7 +462,7 @@ mod tests {
             assert!(h <= height, "the tail fits the terminal");
             let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 30, h));
             let cursor = app
-                .render_tail_into(&mut buf, i32::from(height) - i32::from(h))
+                .render_tail_into(&mut buf, height)
                 .expect("cursor stays on screen");
             let rows = (0..h)
                 .map(|y| {
@@ -533,7 +516,7 @@ mod tests {
             let h = app.tail_height(width, 24);
             let mut buf =
                 ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, h));
-            app.render_tail_into(&mut buf, i32::from(24 - h));
+            app.render_tail_into(&mut buf, 24);
             let row = |y: u16| -> String {
                 (0..width)
                     .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
@@ -590,9 +573,7 @@ mod tests {
         let paint = |app: &mut super::App, width, height| {
             let h = app.tail_height(width, height);
             let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
-            let cursor = app
-                .render_tail_into(&mut buf, i32::from(height - h))
-                .unwrap();
+            let cursor = app.render_tail_into(&mut buf, height).unwrap();
             let rows = (0..h)
                 .map(|y| {
                     (0..width)
@@ -671,5 +652,166 @@ mod tests {
         let folding = app.activity_lines(80);
         assert_eq!(folding.len(), idle_lines.len());
         assert!(flat(folding.last().unwrap()).contains("Compacting…"));
+    }
+
+    /// On tall terminals using `Footer::Split`, a tall live region during a
+    /// turn must never crush the composer below one visible input row or shrink
+    /// the split footer.
+    #[tokio::test]
+    async fn tall_live_region_keeps_composer_and_split_footer_visible() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        use sakanacode_core::protocol::EventMsg;
+
+        for height in [26u16, 40] {
+            let mut app = mk();
+            app.on_core_event(ev("t", EventMsg::TurnStarted));
+            for i in 0..12 {
+                app.on_core_event(ev(
+                    "t",
+                    EventMsg::ToolCallBegin {
+                        call_id: format!("c{i}"),
+                        tool: "bash".into(),
+                        args: format!(r#"{{"command":"echo {i}"}}"#),
+                    },
+                ));
+            }
+            app.on_core_event(ev(
+                "t",
+                EventMsg::AgentMessageDelta {
+                    delta: (0..20)
+                        .map(|i| format!("stream line {i}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                },
+            ));
+            let width = 80u16;
+            let live_len = app
+                .live_lines_capped(width, super::App::LIVE_TEXT_ROWS)
+                .len() as u16;
+            assert!(
+                live_len >= height - 5,
+                "need tall live region: {live_len} vs {height}"
+            );
+
+            let h = app.tail_height(width, height);
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
+            let cursor = app
+                .render_tail_into(&mut buf, height)
+                .expect("composer must retain a visible cursor row");
+            assert!(
+                cursor.x < width && cursor.y < h,
+                "cursor in bounds: {cursor:?} in {width}x{h}"
+            );
+            let rows: Vec<String> = (0..h)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
+                        .collect()
+                })
+                .collect();
+            assert!(
+                rows[cursor.y as usize].contains("Ask OMS"),
+                "composer prompt visible at cursor row: {:?}",
+                rows[cursor.y as usize]
+            );
+            assert!(
+                rows.iter().any(|r| r.contains("ctrl+c interrupt")),
+                "split footer shortcuts remain visible: {rows:?}"
+            );
+        }
+    }
+
+    /// Modals opened during a tall active turn or on a very short terminal
+    /// must keep a usable row budget rather than collapsing to 0–1 lines.
+    #[tokio::test]
+    async fn modals_stay_visible_during_tall_turns_and_on_short_terminals() {
+        use super::super::modal::{Modal, Panel};
+        use ratatui::{buffer::Buffer, layout::Rect};
+        use sakanacode_core::protocol::EventMsg;
+
+        // `/help` opened during a tall active turn (`live >= height`).
+        let mut app = mk();
+        app.on_core_event(ev("t", EventMsg::TurnStarted));
+        for i in 0..10 {
+            app.on_core_event(ev(
+                "t",
+                EventMsg::ToolCallBegin {
+                    call_id: format!("c{i}"),
+                    tool: "bash".into(),
+                    args: format!(r#"{{"command":"echo {i}"}}"#),
+                },
+            ));
+        }
+        app.on_core_event(ev(
+            "t",
+            EventMsg::AgentMessageDelta {
+                delta: (0..15)
+                    .map(|i| format!("stream {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+        ));
+        app.modal = Some(Modal::new(Panel::Help(Vec::new())));
+        let (width, height) = (80u16, 24u16);
+        let live_len = app
+            .live_lines_capped(width, super::App::LIVE_TEXT_ROWS)
+            .len() as u16;
+        assert!(live_len >= height, "need live >= height: {live_len}");
+        let h = app.tail_height(width, height);
+        assert!(
+            h.saturating_sub(live_len) >= height / 2,
+            "modal gets at least half the viewport: total={h}, live={live_len}"
+        );
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
+        app.render_tail_into(&mut buf, height);
+        let modal_rows: Vec<String> = (live_len..h)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            modal_rows.iter().any(|r| r.contains("/help")),
+            "help body visible: {modal_rows:?}"
+        );
+
+        // `/rewind` on very short terminals (`height = 3..=6`).
+        let ws = tempfile::tempdir().unwrap();
+        let mut short = mk_in(ws.path().to_owned());
+        let path = sakanacode_core::transcript::session_file_path(&short.cwd, &short.session_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "{\"type\":\"message\",\"ts\":1,\"role\":\"user\",\"content\":\"first prompt\"}\n",
+        )
+        .unwrap();
+        short.has_turns = true;
+        short.run_slash("rewind", "");
+        assert!(short.modal.is_some(), "rewind modal opened");
+        for height in 3u16..=6 {
+            let live_len = short
+                .live_lines_capped(width, super::App::LIVE_TEXT_ROWS)
+                .len() as u16;
+            let h = short.tail_height(width, height);
+            let modal_h = h.saturating_sub(live_len);
+            assert!(
+                modal_h >= height.min(3),
+                "height={height} modal_h={modal_h}"
+            );
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
+            short.render_tail_into(&mut buf, height);
+            let modal_rows: Vec<String> = (live_len..h)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
+                        .collect()
+                })
+                .collect();
+            assert!(
+                modal_rows.iter().any(|r| r.contains("Rewind")),
+                "rewind modal visible at height={height}: {modal_rows:?}"
+            );
+        }
     }
 }

@@ -161,7 +161,7 @@ oms resume --last                # Resume the latest session
 oms exec "Explain this project"  # Run one task and exit
 ```
 
-Interactive sessions run fullscreen. Scroll with the mouse wheel or `Page Up` / `Page Down`, and press `Ctrl+End` to follow new messages. Drag over part of a reply and release to copy it; `/copy` still copies the whole last reply.
+Interactive sessions run inline in the terminal's native scrollback (no alternate screen or mouse capture), so scrolling, searching, and text selection work natively in your terminal; `/copy` copies the whole last reply.
 Enter `/help` in an interactive session to see commands and shortcuts.
 
 ## Interactive commands

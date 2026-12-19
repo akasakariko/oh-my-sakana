@@ -275,11 +275,6 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("ctrl+s", "Stash or restore the current prompt draft"),
     ("f4", "Review local changes without clearing the draft"),
     ("ctrl+g", "Edit the prompt in $VISUAL or $EDITOR"),
-    ("pgup / pgdn", "Scroll the conversation by half a page"),
-    (
-        "ctrl+home / end",
-        "Jump to the first row / follow live output",
-    ),
     ("ctrl+o", "Show every tool call in full"),
     (
         "up / ctrl+x",

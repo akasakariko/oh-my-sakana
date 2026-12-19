@@ -6,9 +6,6 @@
 //! anyone types are one burst, and a burst that reads as a paste is handed
 //! on as a single `Paste` event — the same event a bracketed paste produces.
 
-mod queue;
-pub(super) use queue::TerminalEvents;
-
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -108,14 +105,9 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
             let Ok(ev) = event::read() else {
                 break;
             };
-            // Mouse capture also produces pointer motion on some terminals.
-            // Never schedule a full redraw just because the pointer moved.
-            if matches!(&ev, CtEvent::Mouse(m) if !matches!(m.kind,
-                event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown
-                | event::MouseEventKind::Down(event::MouseButton::Left)
-                | event::MouseEventKind::Drag(event::MouseButton::Left)
-                | event::MouseEventKind::Up(event::MouseButton::Left)))
-            {
+            // Mouse capture is disabled; ignore any stray mouse reports so
+            // they never trigger redundant repaints.
+            if matches!(&ev, CtEvent::Mouse(_)) {
                 continue;
             }
             // Keys right behind a paste are the rest of it, arriving late.
