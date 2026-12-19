@@ -644,6 +644,7 @@ fn runtime_artifact_name(name: &OsStr) -> bool {
         "chatgpt.lock",
         "enabled-providers",
         "state.json",
+        "skipped-release",
         "models.json",
     ]
     .iter()

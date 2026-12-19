@@ -88,13 +88,14 @@ class Router(ModelAPI):
         self.body("".join("data: " + json.dumps(e) + "\n\n" for e in events).encode(), "text/event-stream")
 
 
-def wait_pref(see, cfg, slug):
+def wait_pref(see, cfg, slug, *, effort=None):
     path = cfg / "state.json"
     def saved(_):
         if not path.is_file():
             return False
         prefs = json.loads(path.read_text())
-        return (prefs.get("provider"), prefs.get("model")) == ("builtin/openrouter", slug)
+        return ((prefs.get("provider"), prefs.get("model")) == ("builtin/openrouter", slug)
+                and (effort is None or prefs.get("reasoningEffort") == effort))
     see("saved " + slug, timeout=20, matches=saved)
 
 
@@ -103,11 +104,53 @@ def regressions(binary, root, work, env, isolated, run, server):
     server.offline, server.review_cases = False, True
     server.efforts.clear()
     failures = []
+    # A launch flag is not a stale preference. An interactive request must
+    # not silently pay for a different effort, including the model default.
+    flag_env = dict(isolated, SAKANA_HOME=str(root / "interactive-flag"))
+    try:
+        for level in ("high", "medium"):
+            server.posts.clear()
+            server.efforts.clear()
+            with terminal(binary, flag_env, work, "--model", "openrouter/" + CHOSEN,
+                          "--effort", level) as (_, see, _, submit, stream):
+                rejected = "does not advertise reasoning effort " + level
+                see("interactive effort decision", timeout=30,
+                    matches=lambda f: visible(f, rejected) or visible(f, "Ask OMS"))
+                submit("interactive launch effort fixture")
+                see("request result or rejection", timeout=30,
+                    matches=lambda f: visible(f, rejected) or visible(f, "fixture complete"))
+                if level == "high":
+                    assert server.efforts == ["high"], server.efforts
+                else:
+                    assert not server.posts and visible(stream, rejected), (
+                        f"explicit interactive {level} sent {server.posts} with efforts {server.efforts}")
+    except AssertionError as exc:
+        failures.append(f"interactive launch effort: {exc}")
+    try:
+        saved = run(flag_env, "--model", "openrouter/" + CHOSEN, "--effort", "high")
+        assert saved.returncode == 0, saved.stdout[-360:]
+        sid, = [event["thread_id"] for line in saved.stdout.splitlines()
+                if (event := json.loads(line))["type"] == "thread.started"]
+        for level in ("low", "medium"):
+            server.posts.clear()
+            server.efforts.clear()
+            resumed = subprocess.run([binary, "--json", "--effort", level, "exec", "--resume", sid,
+                                      "explicit resume effort fixture"], env=flag_env, cwd=work,
+                                     timeout=45, capture_output=True)
+            if level == "low":
+                assert resumed.returncode == 0 and server.efforts == ["low"], (resumed.stdout[-360:], server.efforts)
+            else:
+                assert resumed.returncode != 0 and not server.posts and b"reasoning effort medium" in (
+                    resumed.stdout + resumed.stderr), f"explicit resume {level} sent {server.posts} with efforts {server.efforts}"
+    except AssertionError as exc:
+        failures.append(f"resumed launch effort: {exc}")
+    server.posts.clear()
+    server.efforts.clear()
     # All regression checks run on the same executable even if the other fails.
     try:
         effort_env = dict(isolated, SAKANA_HOME=str(root / "effort"))
         effort_run = run(effort_env, "--model", "openrouter/" + CHOSEN, "--effort", "high")
-        assert effort_run.returncode == 0 and server.efforts == ["high"], server.efforts
+        assert effort_run.returncode == 0 and server.efforts == ["high"], ("headless", server.efforts)
         server.posts.clear()
         for model_id, effort in [(CHOSEN, "medium"), (DEFAULT, "high")]:
             rejected = run(effort_env, "--model", "openrouter/" + model_id, "--effort", effort)
@@ -120,14 +163,15 @@ def regressions(binary, root, work, env, isolated, run, server):
             see("account model discovery", timeout=25,
                 matches=lambda _: catalog.is_file() and CHOSEN in catalog.read_text())
             submit("/effort")
-            see("Reasoning effort")
-            send(b"\x1b")
-            submit("/effort high")
-            see("high")
+            see("Reasoning effort for")
+            send(b"\x1b[B")  # the published order is max, high, low
+            time.sleep(.1)
+            send(b"\r")
+            wait_pref(see, Path(env["SAKANA_HOME"]), CHOSEN, effort="high")
             submit("effort fixture")
             see("fixture complete")
             see("state=done:app=sakana-code")
-            assert server.efforts[-1] == "high", server.efforts
+            assert server.efforts[-1] == "high", ("picker", server.efforts)
             submit("/model openrouter/" + DEFAULT)
             wait_pref(see, Path(env["SAKANA_HOME"]), DEFAULT)
             submit("no-effort fixture")

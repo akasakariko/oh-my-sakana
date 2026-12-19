@@ -24,16 +24,11 @@ mod toolcard;
 mod ui;
 mod working;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-
 use anyhow::Result;
 use sakanacode_core::client::LlmClient;
 use sakanacode_core::providers::{self, Quota};
-use sakanacode_core::session::store::SessionStore;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::cli::PermissionMode;
 use crate::spawn::ClientSettings;
 
 /// The client a TUI session runs on.
@@ -111,16 +106,12 @@ pub enum Resume {
     Pick,
 }
 
-/// Launch the TUI in `cwd`: spawn the conversation, then run the input +
-/// core event loop until the user quits.
-pub async fn run(
-    cwd: PathBuf,
-    mode: PermissionMode,
-    allow_network: bool,
-    client: ClientSettings,
-    engine: Option<String>,
-    resume: Resume,
-    store: Arc<SessionStore>,
-) -> Result<()> {
-    runtime::run(cwd, mode, allow_network, client, engine, resume, store).await
+/// Flags for this interactive launch. JSON output must not run an update check
+/// even if requested on a terminal without a subcommand.
+pub(crate) struct Launch {
+    pub resume: Resume,
+    pub allow_network: bool,
+    pub json: bool,
 }
+
+pub(crate) use runtime::run;

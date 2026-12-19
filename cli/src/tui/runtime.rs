@@ -40,6 +40,8 @@ struct Runtime {
     term_rx: TerminalEvents,
     /// Model discovery's one answer; `None` once it has arrived or failed.
     models_rx: Option<mpsc::UnboundedReceiver<String>>,
+    startup_update: Option<oneshot::Receiver<semver::Version>>,
+    painted_update: Option<UpdatePaint>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     tick: tokio::time::Interval,
@@ -95,6 +97,61 @@ enum Flow {
     Quit,
 }
 
+/// Actual visible picker state, not merely what the App intends to draw.
+#[derive(Clone, Copy)]
+struct UpdatePaint {
+    size: (u16, u16),
+    selection: usize,
+}
+
+impl UpdatePaint {
+    fn is_current(
+        self,
+        size: Option<(u16, u16)>,
+        selection: Option<usize>,
+        resize_pending: bool,
+    ) -> bool {
+        !resize_pending && size == Some(self.size) && selection == Some(self.selection)
+    }
+
+    /// Until the first frame, the update is invisible and ordinary input must
+    /// still go to chat. After a picker has been shown, navigation against a
+    /// stale frame is ignored, not retargeted to chat. Escape may always
+    /// dismiss the picker; ordinary typing and paste still dismiss and pass.
+    fn intercept(
+        painted: Option<Self>,
+        app: &mut App,
+        event: &CtEvent,
+        resize_pending: bool,
+        read_size: impl FnOnce() -> Option<(u16, u16)>,
+    ) -> bool {
+        let Some(painted) = painted else {
+            if matches!(
+                event,
+                CtEvent::Key(_) | CtEvent::Paste(_) | CtEvent::Mouse(_)
+            ) {
+                app.dismiss_update_offer();
+            }
+            return false;
+        };
+        let Some(navigation) = App::update_navigation(event) else {
+            return false;
+        };
+        // Check actual geometry, not just the cached Resize event: a terminal
+        // can already have clipped or reflowed before that event reaches us.
+        let size = read_size();
+        if painted.is_current(size, app.update_selection(), resize_pending) {
+            return false;
+        }
+        if navigation == crossterm::event::KeyCode::Esc || size.is_none() {
+            app.dismiss_update_offer();
+        } else if let Some(size) = size {
+            app.check_update_viewport(size);
+        }
+        true
+    }
+}
+
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
@@ -110,7 +167,12 @@ impl Runtime {
                     &mut self.screen,
                     &mut std::io::stdout().lock(),
                     self.size,
-                )
+                )?;
+                self.painted_update = self.app.update_selection().map(|selection| UpdatePaint {
+                    size: self.size,
+                    selection,
+                });
+                Ok(())
             }
         }
     }
@@ -118,6 +180,7 @@ impl Runtime {
     fn refresh_size(&mut self) {
         if let Ok(size) = crossterm::terminal::size() {
             self.size = size;
+            self.app.check_update_viewport(size);
         }
     }
 
@@ -148,20 +211,44 @@ impl Runtime {
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
+                    // Once the user starts working, a late network response must
+                    // never take input away (including after their turn finishes).
+                    if matches!(ev, CtEvent::Key(_) | CtEvent::Paste(_) | CtEvent::Mouse(_)) {
+                        self.startup_update = None;
+                    }
                     // Middleware publishes commands asynchronously after the session
                     // starts. Refresh before handling input so a completed list is
                     // available to both the palette and command dispatch.
                     self.app.set_ext_cmds(self.convo.ext_cmds());
                     if let CtEvent::Resize(w, h) = ev {
+                        if self.startup_update.is_some()
+                            || self.painted_update.is_some()
+                            || self.app.update_selection().is_some()
+                        {
+                            // A terminal can discard alternate-buffer rows
+                            // during a resize burst, even when the final size
+                            // matches the last paint. Re-send the whole frame
+                            // after the debounce before witnessing consent.
+                            self.screen.reset();
+                        }
                         self.size = (w, h);
+                        self.app.check_update_viewport(self.size);
                         self.resize_hold =
                             Some(std::time::Instant::now() + Self::RESIZE_HOLD);
                     }
-                    if let Some(wheel) = self.app.transcript_wheel(&ev) {
-                        let steps = self.term_rx.wheel_steps(wheel);
-                        self.app.on_term_event_with_steps(ev, steps);
-                    } else {
-                        self.app.on_term_event(ev);
+                    if !UpdatePaint::intercept(
+                        self.painted_update,
+                        &mut self.app,
+                        &ev,
+                        self.resize_hold.is_some(),
+                        || crossterm::terminal::size().ok(),
+                    ) {
+                        if let Some(wheel) = self.app.transcript_wheel(&ev) {
+                            let steps = self.term_rx.wheel_steps(wheel);
+                            self.app.on_term_event_with_steps(ev, steps);
+                        } else {
+                            self.app.on_term_event(ev);
+                        }
                     }
                 }
                 None => return Flow::Quit, // input thread ended
@@ -180,6 +267,13 @@ impl Runtime {
                     self.app.catalog_arrived(&changed);
                 } else {
                     self.models_rx = None;
+                }
+            },
+            version = async { self.startup_update.as_mut().expect("guarded").await },
+                if self.startup_update.is_some() => {
+                self.startup_update = None;
+                if let Ok(version) = version {
+                    self.app.offer_update(version, self.size);
                 }
             },
             quota = async { self.quota_rx.as_mut().expect("guarded").await },
@@ -272,6 +366,20 @@ impl Runtime {
             Request::WithdrawPending { id, edit } => {
                 let result = self.convo.withdraw_pending(&id);
                 self.app.pending_result(&id, edit, result);
+            }
+            Request::Update(version) => {
+                // Manual update owns stdout/stderr for download progress. Resume
+                // this same session regardless of the install outcome.
+                self.input.pause();
+                super::terminal::restore();
+                let result = crate::update::install_confirmed(&version).await;
+                let resumed = self.guard.resume();
+                self.input.resume();
+                resumed?;
+                self.screen.reset();
+                self.refresh_size();
+                self.app
+                    .note(crate::update::install_notice(&version, result));
             }
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
@@ -705,15 +813,19 @@ async fn prepare_client(settings: &mut ClientSettings, fresh: bool) -> Result<Ll
 
 /// The session event loop. Chat, tool details and the in-session picker
 /// share one alternate screen, including while a response is streaming.
-pub(super) async fn run(
+pub(crate) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
-    allow_network: bool,
     settings: ClientSettings,
     engine: Option<String>,
-    resume: super::Resume,
+    launch: super::Launch,
     store: Arc<SessionStore>,
 ) -> Result<()> {
+    let super::Launch {
+        resume,
+        allow_network,
+        json,
+    } = launch;
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     let middleware_notes = super::middleware_notes(&cwd);
@@ -894,6 +1006,8 @@ pub(super) async fn run(
         input,
         term_rx,
         models_rx,
+        startup_update: crate::update::check_at_launch(allow_network && !json),
+        painted_update: None,
         quota_rx: None,
         tick,
         resize_hold: None,
@@ -924,6 +1038,110 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_last_painted_selection_and_geometry_can_confirm_an_update() {
+        let size = (120, 40);
+        let old = UpdatePaint { size, selection: 1 };
+        assert!(old.is_current(Some(size), Some(1), false));
+        assert!(!old.is_current(Some(size), Some(0), false));
+        assert!(!old.is_current(Some(size), Some(1), true));
+        assert!(!old.is_current(Some((121, 40)), Some(1), false));
+        assert!(!old.is_current(Some(size), None, false));
+        assert!(!old.is_current(None, Some(1), false));
+        let painted = UpdatePaint { size, selection: 0 };
+        assert!(painted.is_current(Some(size), Some(0), false));
+    }
+
+    /// Drive the same guard used by pump() and, when forwarded, the real
+    /// App key handler. Resize delivery/flush order is injected, not timed.
+    fn update_key(
+        app: &mut App,
+        painted: Option<UpdatePaint>,
+        size: (u16, u16),
+        resize_pending: bool,
+        key: crossterm::event::KeyCode,
+    ) {
+        let event = super::super::app::test_support::k(key);
+        if !UpdatePaint::intercept(painted, app, &event, resize_pending, || Some(size)) {
+            app.on_term_event(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_consent_rejects_keys_before_the_first_paint() {
+        use super::super::app::test_support::{mk_in, turn_id};
+        use crossterm::event::KeyCode;
+
+        let size = (124, 33);
+        let version = semver::Version::new(1, 2, 3);
+        // Positive control: the earlier runtime checked only physical
+        // dimensions, then passed the very same keys to the real App. The
+        // same selection must be accepted on that path before we test the fix.
+        let before = tempfile::tempdir().unwrap();
+        let mut viewport_only = mk_in(before.path().to_path_buf());
+        viewport_only.offer_update(version.clone(), size);
+        for key in [KeyCode::Up, KeyCode::Enter] {
+            viewport_only.check_update_viewport(size);
+            viewport_only.on_term_event(super::super::app::test_support::k(key));
+        }
+        assert_eq!(
+            viewport_only.take_request(),
+            Some(Request::Update(version.clone()))
+        );
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut app = mk_in(workspace.path().to_path_buf());
+        // Metadata finished while a still-fitting resize holds draw().
+        app.offer_update(version, size);
+        assert_eq!(app.update_selection(), Some(1));
+        update_key(&mut app, None, size, true, KeyCode::Up);
+        update_key(&mut app, None, size, true, KeyCode::Enter);
+        assert_eq!(
+            app.take_request(),
+            None,
+            "keys approved an unpainted update"
+        );
+        assert_eq!(
+            app.update_selection(),
+            None,
+            "an invisible prompt took the keys"
+        );
+        assert!(turn_id(&app).is_none(), "empty chat submitted a turn");
+    }
+
+    #[tokio::test]
+    async fn update_consent_waits_for_the_current_geometry_and_painted_selection() {
+        use super::super::app::test_support::{mk_in, turn_id};
+        use crossterm::event::KeyCode;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut app = mk_in(workspace.path().to_path_buf());
+        let version = semver::Version::new(1, 2, 3);
+        let size = (125, 34);
+        let resized = (124, 33);
+        app.offer_update(version.clone(), size);
+        let skip = UpdatePaint { size, selection: 1 };
+        update_key(&mut app, Some(skip), size, false, KeyCode::Up);
+        assert_eq!(app.update_selection(), Some(0));
+        // Enter preceded the changed selection's paint.
+        update_key(&mut app, Some(skip), size, false, KeyCode::Enter);
+        assert_eq!(app.take_request(), None);
+        // Update now was painted, but the terminal shrank and then returned
+        // to size before the resize hold released. Neither frame can confirm.
+        let old = UpdatePaint { size, selection: 0 };
+        update_key(&mut app, Some(old), resized, true, KeyCode::Enter);
+        update_key(&mut app, Some(old), size, true, KeyCode::Enter);
+        assert_eq!(app.take_request(), None);
+        assert!(turn_id(&app).is_none(), "stale menu key leaked to chat");
+        assert_eq!(app.update_selection(), Some(0));
+        let new = UpdatePaint {
+            size: resized,
+            selection: 0,
+        };
+        update_key(&mut app, Some(new), resized, false, KeyCode::Enter);
+        assert_eq!(app.take_request(), Some(Request::Update(version)));
+    }
 
     /// Re-picking the session already running is a no-op, not a replay.
     #[test]
