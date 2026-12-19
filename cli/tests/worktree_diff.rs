@@ -97,6 +97,78 @@ fn local_fixture_compares_both_sides_of_index_and_untracked_without_writes() {
 }
 
 #[test]
+fn intent_to_add_keeps_working_additions_separate_from_staged_contents() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("mixed"), "base\n").unwrap();
+    fs::write(root.join("restored"), "previous\n").unwrap();
+    git(root, &["add", "mixed", "restored"]);
+    git(root, &["commit", "-qm", "baseline"]);
+    fs::write(root.join("mixed"), "staged\n").unwrap();
+    git(root, &["add", "mixed"]);
+    fs::write(root.join("mixed"), "working\n").unwrap();
+    git(root, &["rm", "--cached", "restored"]);
+    for (name, content) in [
+        ("empty", ""),
+        ("draft", "line one\nline two\n"),
+        ("missing", "temporary\n"),
+        ("other", "untracked\n"),
+        ("hidden", "excluded by the read policy\n"),
+    ] {
+        fs::write(root.join(name), content).unwrap();
+    }
+    git(
+        root,
+        &[
+            "add", "-N", "empty", "draft", "missing", "restored", "hidden",
+        ],
+    );
+    fs::remove_file(root.join("missing")).unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let report = oms_worktree::read(root, &|p| !p.ends_with("hidden")).unwrap();
+    assert!(!report.partial);
+    let labels: Vec<_> = report.changes.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "staged  mixed  +1 −1",
+            "staged  restored  +0 −1  · deleted file",
+            "unstaged  draft  +2 −0  · intent to add",
+            "unstaged  empty  +0 −0  · intent to add",
+            "unstaged  missing  · intent to add; no working file at path",
+            "unstaged  mixed  +1 −1",
+            "unstaged  restored  +1 −0  · intent to add",
+            "untracked  other  +1 −0",
+        ]
+    );
+    let draft = report
+        .changes
+        .iter()
+        .find(|c| c.label.contains("  draft  "))
+        .unwrap();
+    assert!(draft.lines.iter().any(|line| line == "+line two"));
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert!(!root.join(".git/index.lock").exists());
+}
+
+#[test]
+fn oversized_intent_to_add_is_not_a_clean_file_or_a_staged_addition() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("large"), vec![b'x'; 300 * 1024]).unwrap();
+    git(root, &["add", "-N", "large"]);
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(report.partial);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(
+        report.changes[0].label,
+        "unreviewed  large  · intent to add; working file unavailable"
+    );
+}
+
+#[test]
 fn non_git_and_subdirectory_do_not_discover_parent_repositories() {
     let temp = tempdir().unwrap();
     assert!(oms_worktree::read(temp.path(), &|_| true).is_err());
