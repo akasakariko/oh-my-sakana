@@ -1573,8 +1573,8 @@ mod tests {
         let first = tmp.path().join("first");
         let second = tmp.path().join("second");
         let workspace = tmp.path().join("workspace");
-        std::fs::create_dir(&first).unwrap();
-        std::fs::create_dir(&second).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
         symlink(&first, &workspace).unwrap();
         let policy = Policy::new(ReadMode::Workspace, WriteMode::Denied, [workspace.clone()]);
         let check = policy.resolved_read_check();
