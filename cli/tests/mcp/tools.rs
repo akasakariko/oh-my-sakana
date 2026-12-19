@@ -69,11 +69,45 @@ impl LocalServer {
 impl Drop for LocalServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.worker.take().unwrap().join().unwrap();
+        if let Err(failure) = self.worker.take().unwrap().join() {
+            // Keep the original assertion failure if the test is already
+            // unwinding. Otherwise fail the test with the worker's panic.
+            if !thread::panicking() {
+                std::panic::resume_unwind(failure);
+            }
+        }
     }
 }
 
+#[test]
+fn fixture_drop_reports_worker_panic_without_replacing_an_existing_panic() {
+    let server_with_panicking_worker = || LocalServer {
+        port: 0,
+        requests: Default::default(),
+        stop: Default::default(),
+        worker: Some(thread::spawn(|| panic!("fixture worker failure"))),
+    };
+
+    let failure = std::panic::catch_unwind(|| drop(server_with_panicking_worker())).unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<&str>(),
+        Some(&"fixture worker failure")
+    );
+    let failure = std::panic::catch_unwind(|| {
+        let _server = server_with_panicking_worker();
+        panic!("test assertion failure");
+    })
+    .unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<&str>(),
+        Some(&"test assertion failure")
+    );
+}
+
 fn respond(mut stream: TcpStream, reply: Reply, requests: &Mutex<Vec<Request>>) {
+    // Accepted sockets can inherit O_NONBLOCK (e.g. on macOS). The
+    // listener still polls, but this connection uses bounded blocking I/O.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
