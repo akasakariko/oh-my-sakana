@@ -60,16 +60,8 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      # Known failure found by this job's first run (PR #114): 15 of 17
-      # worktree_diff integration tests fail on macOS with
-      # `oms_worktree::read` returning "Not a directory (os error 20)" for a
-      # tempdir fixture, while they pass on Ubuntu. That is a product/test
-      # bug to fix separately, not a CI problem, so exclude that one test
-      # binary here and keep everything else. Remove the filter when fixed.
       - name: Run CLI tests
-        run: >-
-          cargo nextest run --locked --manifest-path cli/Cargo.toml
-          -E 'not binary(worktree_diff)'
+        run: cargo nextest run --locked --manifest-path cli/Cargo.toml
       - name: Build CLI binary for the headless exercises
         run: cargo build --locked --manifest-path cli/Cargo.toml
       # Headless exercises against the native macOS binary. Only the

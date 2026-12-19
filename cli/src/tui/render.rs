@@ -6,6 +6,7 @@ mod esc;
 mod screen;
 
 use std::io::Write;
+use std::rc::Rc;
 
 use anyhow::Result;
 use ratatui::buffer::Buffer;
@@ -15,12 +16,8 @@ use super::app::App;
 use ansi::{line_to_ansi, row_to_ansi};
 pub(super) use screen::Screen;
 
-pub(super) fn draw_frame(app: &mut App, screen: &mut Screen, w: &mut impl Write) -> Result<()> {
-    draw_frame_at(app, screen, w, crossterm::terminal::size()?)
-}
-
-/// Size is injected so tests can drive the real frame without a terminal.
-fn draw_frame_at(
+/// Size is injected so callers can pass cached resize dimensions or test without a tty.
+pub(super) fn draw_frame_at(
     app: &mut App,
     screen: &mut Screen,
     w: &mut impl Write,
@@ -34,15 +31,20 @@ fn draw_frame_at(
         let area = Rect::new(0, 0, width, height);
         let mut buf = Buffer::empty(area);
         app.render_tool_view(area, &mut buf);
-        let rows = (0..height).map(|y| row_to_ansi(&buf, y, &[])).collect();
+        let rows = (0..height)
+            .map(|y| Rc::from(row_to_ansi(&buf, y, &[])))
+            .collect();
         return Ok(screen.draw(w, width, rows, None)?);
     }
     let footer = app.tail_height(width, height);
     let chat = height.saturating_sub(footer);
-    let mut rows = app.chat_rows(width, chat, |line, selected| {
+    let mut rows = app.chat_ansi_rows(width, chat, |line, selected| {
         line_to_ansi(line, width, selected)
     });
-    rows.resize_with(usize::from(chat), String::new);
+    if rows.len() < usize::from(chat) {
+        let empty: Rc<str> = Rc::from("");
+        rows.resize_with(usize::from(chat), || Rc::clone(&empty));
+    }
     let mut buf = Buffer::empty(Rect::new(0, 0, width, footer));
     // A very short terminal may not even fit the footer. Keep its bottom
     // rows and never place the cursor outside the physical screen.
@@ -51,7 +53,7 @@ fn draw_frame_at(
         .render_tail_into(&mut buf, i32::from(chat) - i32::from(clipped))
         .filter(|p| p.x < width && (clipped..footer).contains(&p.y))
         .map(|p| Position::new(p.x, chat + (p.y - clipped)));
-    rows.extend((clipped..footer).map(|y| row_to_ansi(&buf, y, &[])));
+    rows.extend((clipped..footer).map(|y| Rc::from(row_to_ansi(&buf, y, &[]))));
     Ok(screen.draw(w, width, rows, cursor)?)
 }
 

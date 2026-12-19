@@ -6,7 +6,7 @@ import re
 import sys
 import tempfile
 
-from login_picker import terminal
+from login_picker import see_notice_expire, terminal
 
 
 def mouse(code, x, y, release=False):
@@ -45,6 +45,7 @@ def exercise(binary, root, disabled):
         expected = base64.b64encode("日👩‍💻END\nsecond".encode())
         if not disabled:
             see(expected.decode())
+            see_notice_expire(see, "Sent to terminal clipboard (OSC 52)")
 
         # The first edit must act on the same selection after release.
         send(b"\x7f" if disabled else b"!")

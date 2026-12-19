@@ -1,7 +1,7 @@
 //! Display-column-aware wrapping: styled inline spans and plain text.
 
 use crate::tui::row::{Join, Row, TabFragment};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -48,15 +48,6 @@ pub(super) fn wrap_inline(
         style: Style,
         href: Option<&'a str>,
     }
-    impl Tok<'_> {
-        fn span(&self, text: &str) -> Span<'static> {
-            let content = match self.href {
-                Some(href) => format!("\n{href}\n{text}"),
-                None => text.to_owned(),
-            };
-            Span::styled(content, self.style)
-        }
-    }
     let mut tokens: Vec<Tok> = Vec::new();
     for sp in spans {
         let style = span_style(sp);
@@ -100,9 +91,31 @@ pub(super) fn wrap_inline(
     let mut lines = Vec::new();
     let mut before = Join::Newline;
     let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut cur_href: Option<&str> = None;
     let mut cur_w = 0usize;
     let mut started = false;
-    let mut pending_space = None;
+    let mut pending_space: Option<&Tok<'_>> = None;
+
+    fn push_piece<'a>(
+        cur: &mut Vec<Span<'static>>,
+        cur_href: &mut Option<&'a str>,
+        style: Style,
+        href: Option<&'a str>,
+        text: &str,
+    ) {
+        if *cur_href == href {
+            if let Some(last) = cur.last_mut().filter(|last| last.style == style) {
+                last.content.to_mut().push_str(text);
+                return;
+            }
+        }
+        let content = match href {
+            Some(href) => format!("\n{href}\n{text}"),
+            None => text.to_owned(),
+        };
+        cur.push(Span::styled(content, style));
+        *cur_href = href;
+    }
 
     let avail = |started: bool| -> usize {
         let lead = if started { cont.width } else { first.width };
@@ -119,6 +132,7 @@ pub(super) fn wrap_inline(
                 before,
                 if started { cont.width } else { 0 },
             ));
+            cur_href = None;
             cur_w = 0;
             started = true;
         }};
@@ -151,14 +165,22 @@ pub(super) fn wrap_inline(
             let wlen = if ascii { word.len() } else { cw(word) };
             if wlen <= room || (cur_w == 0 && wlen <= max) {
                 if let Some(gap) = pending_space {
-                    cur.push(if gap.href.is_some() && gap.href == tok.href {
-                        gap.span(" ")
+                    let carry_style = (gap.href.is_some() && gap.href == tok.href)
+                        || (gap.href.is_none()
+                            && tok.href.is_none()
+                            && gap.style == tok.style
+                            && gap.style.bg.is_none()
+                            && !gap.style.add_modifier.intersects(
+                                Modifier::UNDERLINED | Modifier::REVERSED | Modifier::CROSSED_OUT,
+                            ));
+                    if carry_style {
+                        push_piece(&mut cur, &mut cur_href, gap.style, gap.href, " ");
                     } else {
-                        Span::raw(" ")
-                    });
+                        push_piece(&mut cur, &mut cur_href, Style::default(), None, " ");
+                    }
                     cur_w += 1;
                 }
-                cur.push(tok.span(word));
+                push_piece(&mut cur, &mut cur_href, tok.style, tok.href, word);
                 cur_w += wlen;
                 pending_space = None;
                 break;
@@ -169,7 +191,7 @@ pub(super) fn wrap_inline(
                 } else {
                     split_at_cols(word, max)
                 };
-                cur.push(tok.span(chunk));
+                push_piece(&mut cur, &mut cur_href, tok.style, tok.href, chunk);
                 word = rest;
                 push_line!();
                 before = Join::Tight;
