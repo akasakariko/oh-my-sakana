@@ -111,7 +111,7 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         name: "jobs",
         aliases: &[],
-        desc: "List foreground shell jobs; /jobs stop ID stops only that command",
+        desc: "List foreground shells; /jobs status ID or /jobs stop ID",
         needs_idle: false,
         run: jobs::run,
     },

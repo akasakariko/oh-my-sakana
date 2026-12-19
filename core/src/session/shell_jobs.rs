@@ -1,8 +1,8 @@
-//! Control handles for in-flight native shell calls. No new workers, process
-//! handles, command arguments or output are kept here. The normal shell future
-//! owns its child, deadline, output filters and process-tree cleanup.
+//! Control handles for in-flight native shell calls and their bounded status.
+//! No new workers, process handles, command arguments or output are kept here.
+//! The normal shell future owns its child, deadline, filters and cleanup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ToolCancelled;
+use crate::tools::builtins::{CommandTimeout, NativeShellOutput};
 use crate::tools::tooldefs::{ToolArgs, ToolOutput};
 
 const MAX_ACTIVE: usize = 64;
+const MAX_RECENT: usize = 64;
 const STOPPED: &str = "shell command stopped by user; do not restart it without a new request";
 // A stale TUI id cannot hit a new binding or a different session in this process.
 static LAST_ID: Mutex<u64> = Mutex::new(0);
@@ -25,23 +27,63 @@ pub(super) fn next_id() -> Option<u64> {
     Some(*last)
 }
 
-/// A currently executing shell call, without its arguments or output.
+/// An admitted foreground shell invocation, which may still be starting.
+/// Contains neither arguments nor output.
 #[derive(Clone, Debug)]
 pub struct ShellJob {
     pub id: u64,
     pub shell: &'static str,
+    /// Time since registration, not process start.
     pub elapsed: Duration,
+    /// Cancellation was requested; this is not a terminal outcome.
     pub stopping: bool,
 }
 
-struct Running {
+/// Status of one native foreground call in this session. No command or result text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellJobStatus {
+    /// The tool invocation is active; this does not confirm a shell spawned.
+    Active,
+    /// Cancellation was requested, but no terminal outcome was observed yet.
+    StopRequested,
+    /// The monitored process returned this code. That process may be a sandbox
+    /// launcher rather than the shell itself.
+    ProcessStatus(i32),
+    /// The monitored process returned no numeric exit code.
+    NoExitCode,
+    /// The invocation failed without a confirmed process status.
+    InvocationFailed,
+    Cancelled,
+    TimedOut,
+}
+
+impl ShellJobStatus {
+    fn observed(result: &anyhow::Result<NativeShellOutput>) -> Self {
+        match result {
+            // Do not classify the legacy ToolOutput sentinel as an OS result.
+            Ok(output) => output.code.map_or(Self::NoExitCode, Self::ProcessStatus),
+            Err(e) if e.is::<ToolCancelled>() => Self::Cancelled,
+            Err(e) if e.is::<CommandTimeout>() => Self::TimedOut,
+            Err(_) => Self::InvocationFailed,
+        }
+    }
+}
+
+struct Active {
     shell: &'static str,
-    started: Instant,
+    registered: Instant,
     cancel: CancellationToken,
 }
 
 #[derive(Default)]
-pub(super) struct ShellJobs(Mutex<BTreeMap<u64, Running>>);
+struct State {
+    active: BTreeMap<u64, Active>,
+    // FIFO by completion, not start ID. Terminal entries never retain a handle.
+    recent: VecDeque<(u64, ShellJobStatus)>,
+}
+
+#[derive(Default)]
+pub(super) struct ShellJobs(Mutex<State>);
 
 impl ShellJobs {
     fn start(
@@ -50,7 +92,8 @@ impl ShellJobs {
         id: u64,
         cancel: &CancellationToken,
     ) -> anyhow::Result<Lease> {
-        let mut active = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        let active = &mut state.active;
         anyhow::ensure!(
             active.len() < MAX_ACTIVE,
             "at most {MAX_ACTIVE} shell jobs may run at once"
@@ -58,16 +101,17 @@ impl ShellJobs {
         anyhow::ensure!(!active.contains_key(&id), "shell job is already registered");
         active.insert(
             id,
-            Running {
+            Active {
                 shell,
-                started: Instant::now(),
+                registered: Instant::now(),
                 cancel: cancel.clone(),
             },
         );
-        drop(active);
+        drop(state);
         Ok(Lease {
             owner: Arc::clone(self),
             id,
+            terminal: None,
         })
     }
 
@@ -75,20 +119,43 @@ impl ShellJobs {
         self.0
             .lock()
             .unwrap()
+            .active
             .iter()
             .map(|(&id, job)| ShellJob {
                 id,
                 shell: job.shell,
-                elapsed: job.started.elapsed(),
+                elapsed: job.registered.elapsed(),
                 stopping: job.cancel.is_cancelled(),
             })
             .collect()
     }
 
+    pub(super) fn status(&self, id: u64) -> Option<ShellJobStatus> {
+        let state = self.0.lock().unwrap();
+        if let Some(job) = state.active.get(&id) {
+            return Some(if job.cancel.is_cancelled() {
+                ShellJobStatus::StopRequested
+            } else {
+                ShellJobStatus::Active
+            });
+        }
+        state
+            .recent
+            .iter()
+            .find(|(seen, _)| *seen == id)
+            .map(|(_, status)| *status)
+    }
+
     pub(super) fn stop(&self, id: u64) -> bool {
         // Don't wake the shell while holding the registry lock; it releases
         // its lease as soon as its cancellation is acknowledged.
-        let cancel = self.0.lock().unwrap().get(&id).map(|j| j.cancel.clone());
+        let cancel = self
+            .0
+            .lock()
+            .unwrap()
+            .active
+            .get(&id)
+            .map(|j| j.cancel.clone());
         let Some(cancel) = cancel else {
             return false;
         };
@@ -100,11 +167,21 @@ impl ShellJobs {
 struct Lease {
     owner: Arc<ShellJobs>,
     id: u64,
+    terminal: Option<ShellJobStatus>,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.owner.0.lock().unwrap().remove(&self.id);
+        let mut state = self.owner.0.lock().unwrap();
+        state.active.remove(&self.id);
+        // If the foreground future was dropped, no native result was observed.
+        // A requested stop alone is not proof the operation ended as cancelled.
+        if let Some(status) = self.terminal {
+            if state.recent.len() == MAX_RECENT {
+                state.recent.pop_front();
+            }
+            state.recent.push_back((self.id, status));
+        }
     }
 }
 
@@ -118,27 +195,25 @@ pub async fn track<R, F>(
 ) -> anyhow::Result<ToolOutput>
 where
     R: FnOnce(ToolArgs) -> F,
-    F: Future<Output = anyhow::Result<ToolOutput>>,
+    F: Future<Output = anyhow::Result<NativeShellOutput>>,
 {
     let Some((turn, id)) = args
         .turn
         .as_ref()
         .and_then(|t| t.shell_job_id.map(|id| (t, id)))
     else {
-        return run(args).await;
+        return run(args).await.map(|output| output.tool);
     };
     let parent = args.cancel.clone();
     let child = parent.child_token();
-    let _lease = turn.shell_jobs.start(name, id, &child)?;
+    let mut lease = turn.shell_jobs.start(name, id, &child)?;
     args.cancel = child.clone();
-    if child.is_cancelled() {
-        anyhow::bail!(ToolCancelled(if parent.is_cancelled() {
-            "cancelled"
-        } else {
-            STOPPED
-        }));
-    }
-    let result = run(args).await;
+    let result = if child.is_cancelled() {
+        Err(ToolCancelled("cancelled").into())
+    } else {
+        run(args).await
+    };
+    lease.terminal = Some(ShellJobStatus::observed(&result));
     if result
         .as_ref()
         .is_err_and(anyhow::Error::is::<ToolCancelled>)
@@ -147,7 +222,7 @@ where
     {
         anyhow::bail!(ToolCancelled(STOPPED));
     }
-    result
+    result.map(|output| output.tool)
 }
 
 #[cfg(test)]
@@ -183,6 +258,84 @@ mod tests {
         assert!(b.is_cancelled());
         drop(b_lease);
         assert!(owner.list().is_empty());
+    }
+
+    #[test]
+    fn status_is_local_and_eviction_uses_completion_order() {
+        let owner = Arc::new(ShellJobs::default());
+        let other = ShellJobs::default();
+        let token = CancellationToken::new();
+        // The first ID to start finishes last and must not be evicted first.
+        let early = next_id().unwrap();
+        let mut slow = owner.start("bash", early, &token).unwrap();
+        let first = next_id().unwrap();
+        let mut lease = owner.start("bash", first, &token).unwrap();
+        lease.terminal = Some(ShellJobStatus::ProcessStatus(7));
+        drop(lease);
+        assert_eq!(owner.status(first), Some(ShellJobStatus::ProcessStatus(7)));
+        assert_eq!(other.status(first), None);
+        assert!(!owner.stop(first));
+
+        for _ in 1..MAX_RECENT {
+            let mut done = owner.start("bash", next_id().unwrap(), &token).unwrap();
+            done.terminal = Some(ShellJobStatus::ProcessStatus(0));
+        }
+        assert_eq!(owner.status(first), Some(ShellJobStatus::ProcessStatus(7)));
+        assert_eq!(owner.status(early), Some(ShellJobStatus::Active));
+        assert!(owner.stop(early));
+        assert_eq!(owner.status(early), Some(ShellJobStatus::StopRequested));
+        // The native result, not the racing stop request, is authoritative.
+        slow.terminal = Some(ShellJobStatus::ProcessStatus(0));
+        drop(slow);
+        assert_eq!(owner.status(first), None);
+        assert_eq!(owner.status(early), Some(ShellJobStatus::ProcessStatus(0)));
+        assert!(owner.list().is_empty());
+
+        let dropped = next_id().unwrap();
+        let unfinished = owner
+            .start("bash", dropped, &CancellationToken::new())
+            .unwrap();
+        assert!(owner.stop(dropped));
+        drop(unfinished);
+        assert_eq!(owner.status(dropped), None);
+        assert_eq!(owner.0.lock().unwrap().recent.len(), MAX_RECENT);
+    }
+
+    #[test]
+    fn status_does_not_parse_command_output_or_error_messages() {
+        let mut tool = ToolOutput::text("cancelled; command timed out after 1 ms");
+        tool.exit_code = Some(7);
+        let output = NativeShellOutput {
+            code: Some(7),
+            tool,
+        };
+        assert_eq!(
+            ShellJobStatus::observed(&Ok(output)),
+            ShellJobStatus::ProcessStatus(7)
+        );
+        let looks_typed = anyhow::anyhow!("cancelled; command timed out after 1 ms");
+        assert_eq!(
+            ShellJobStatus::observed(&Err(looks_typed)),
+            ShellJobStatus::InvocationFailed
+        );
+        let typed = anyhow::Error::new(ToolCancelled("fixture")).context("stopping");
+        assert_eq!(
+            ShellJobStatus::observed(&Err(typed)),
+            ShellJobStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn status_distinguishes_a_real_minus_one_from_unavailable_code() {
+        for (code, expected) in [
+            (Some(-1), ShellJobStatus::ProcessStatus(-1)),
+            (None, ShellJobStatus::NoExitCode),
+        ] {
+            let mut tool = ToolOutput::text("exit code -1");
+            tool.exit_code = Some(-1);
+            let result = NativeShellOutput { code, tool };
+            assert_eq!(ShellJobStatus::observed(&Ok(result)), expected);
+        }
     }
 
     #[test]

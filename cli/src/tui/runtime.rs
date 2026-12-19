@@ -390,11 +390,14 @@ impl Runtime {
             Request::Login { renew } => self.login(Some(renew)).await,
             // A second `/usage` while one is in flight is answered by the first.
             Request::ShellJobs(None) => self.app.show_shell_jobs(&self.convo.shell_jobs()),
+            Request::ShellJobStatus(id) => self
+                .app
+                .show_shell_job_status(id, self.convo.shell_job_status(id)),
             Request::ShellJobs(Some(id)) => {
                 self.app.note(if self.convo.stop_shell_job(id) {
                     format!("Stop requested for shell job #{id}.")
                 } else {
-                    format!("Shell job #{id} is not running in this session.")
+                    format!("Shell job #{id} is not active in this session.")
                 });
             }
             Request::Usage => {

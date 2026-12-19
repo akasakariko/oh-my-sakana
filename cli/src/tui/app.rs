@@ -109,6 +109,8 @@ pub enum Request {
     },
     /// Inspect native foreground shells, or stop exactly one without cancelling the turn.
     ShellJobs(Option<u64>),
+    /// Query a single local job without affecting it.
+    ShellJobStatus(u64),
     /// Install only the stable release selected in the launch prompt.
     Update(semver::Version),
     /// Fetch the quota for the `/usage` panel.
