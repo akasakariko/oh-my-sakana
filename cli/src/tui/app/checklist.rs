@@ -87,7 +87,7 @@ fn item<'a>(line: &'a str, first: &Event<'_>) -> Option<(State, &'a str)> {
 #[derive(Default)]
 pub(super) struct Checklist {
     steps: Vec<(State, String)>,
-    hidden: bool,
+    collapsed: bool,
     live: bool,
     done: usize,
     active: Option<usize>,
@@ -168,18 +168,20 @@ impl Checklist {
             .into_iter()
             .map(|step| (step.status, step.label))
             .collect();
-        // `hidden` is the user's choice for this turn, including after a refresh.
+        // `collapsed` is the user's choice for this turn, including after a refresh.
     }
 
     pub(super) fn toggle(&mut self) {
         if !self.steps.is_empty() {
-            self.hidden = !self.hidden;
+            self.collapsed = !self.collapsed;
         }
     }
 
     pub(super) fn rows(&self, room: usize) -> usize {
-        if self.hidden || self.steps.is_empty() {
+        if self.steps.is_empty() {
             0
+        } else if self.collapsed {
+            room.min(1)
         } else {
             room.min(6).min(self.steps.len() + 1)
         }
@@ -190,10 +192,12 @@ impl Checklist {
         if rows == 0 {
             return vec![];
         }
-        let visible = rows - 1;
         let total = self.steps.len();
+        let visible = rows - 1;
         let start = self.active.unwrap_or(0).min(total.saturating_sub(visible));
-        let source = if self.live {
+        let source = if self.collapsed {
+            "collapsed"
+        } else if self.live {
             "agent update"
         } else {
             "approved plan"
@@ -238,7 +242,10 @@ mod tests {
         }
         assert!(rows[2].style.add_modifier.contains(Modifier::BOLD));
         list.toggle();
-        assert_eq!(list.rows(12), 0);
+        assert_eq!(list.rows(0), 0);
+        let collapsed = list.lines(12);
+        assert_eq!(collapsed.len(), 1);
+        assert!(collapsed[0].to_string().contains("Tasks 1/5 · collapsed"));
         list.toggle();
         assert_eq!(list.lines(2)[1].to_string().trim(), "[>] Active");
     }
