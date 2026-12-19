@@ -191,6 +191,17 @@ def sakana_login(binary, root, fixture):
         assert not visible(stream, fixture.keys[SAKANA])
         assert not visible(stream, "rejected-fixture-key")
 
+        # A valid replacement also needs a writable activation marker.
+        send(b"\x1b")
+        see("Sign-in cancelled")
+        marker = vault.parent / "enabled-providers" / "sakana-ai"
+        marker.unlink()
+        marker.mkdir()
+        fixture.keys[SAKANA] = "replacement-fixture-key"
+        authorize(fixture.keys[SAKANA])
+        see("Browser sign-in failed")
+        assert vault.read_bytes() == saved
+
 
 def exercise(binary, root, fixture, gateway=None):
     work, capture, env = setup(root, fixture)

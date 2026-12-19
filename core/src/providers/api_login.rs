@@ -181,21 +181,24 @@ impl Provider {
                 "configured environment key takes precedence"
             );
             validate_key(key)?;
-            if persist_keys() {
-                crate::credentials::set_provider_key(&slot, key)?;
-            }
-            SESSION_KEYS
-                .lock()
-                .map_err(|_| anyhow::anyhow!("credential store unavailable"))?
-                .insert(slot, Some(key.to_owned()));
         } else {
             ensure!(
                 self.api_key().is_some(),
                 "no existing credential for this provider"
             );
         }
+        // A failed activation must leave both the saved and live key intact.
         if let Some(preset) = self.preset {
             remember_activation(preset.id())?;
+        }
+        if let Some(key) = key {
+            let mut keys = SESSION_KEYS
+                .lock()
+                .map_err(|_| anyhow::anyhow!("credential store unavailable"))?;
+            if persist_keys() {
+                crate::credentials::set_provider_key(&slot, key)?;
+            }
+            keys.insert(slot, Some(key.to_owned()));
         }
         register_login(self)
     }
