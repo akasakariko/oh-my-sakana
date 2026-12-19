@@ -722,16 +722,17 @@ pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
     let reference = reference.trim();
     anyhow::ensure!(!reference.is_empty(), "empty model name");
     if let Some((prefix, slug)) = reference.split_once('/') {
-        if prefix == Preset::OpenRouter.id() {
-            anyhow::ensure!(
-                configured().iter().any(Provider::requires_live_model_catalog),
-                "OpenRouter is not enabled; choose /login → OpenRouter API or set SAKANA_PROVIDER=openrouter. For a literal gateway model ID, qualify it with that gateway's provider ID."
-            );
-        }
         if let Some(provider) = configured().iter().find(|p| p.id == prefix) {
             anyhow::ensure!(!slug.is_empty(), "missing model name after {prefix}/");
             return Ok((provider, slug));
         }
+        // A configured ID (including a pre-existing custom "openrouter" alias)
+        // is an explicit destination. Only an unmatched prefix could otherwise
+        // fall through to an unrelated singleton as a literal wire slug.
+        anyhow::ensure!(
+            prefix != Preset::OpenRouter.id(),
+            "OpenRouter is not enabled; choose /login → OpenRouter API or set SAKANA_PROVIDER=openrouter. For a literal gateway model ID, qualify it with that gateway's provider ID."
+        );
         anyhow::ensure!(
             configured().len() == 1,
             "unknown provider {prefix}; use provider/model (including the full model slug)"
@@ -746,7 +747,7 @@ pub fn resolve_input(reference: &str) -> anyhow::Result<(&'static Provider, &str
     let (provider, slug) = selection(reference)?;
     let text = reference.trim();
     if slug != text {
-        if slug.starts_with("openrouter/") && !provider.requires_live_model_catalog() {
+        if slug.starts_with("openrouter/") && provider.id != Preset::OpenRouter.id() {
             // Explicit generic/openrouter/author/model forces this gateway;
             // do not reattach the already-consumed generic provider prefix.
             return Ok((provider, slug));

@@ -181,9 +181,12 @@ Choose **/login → API key → OpenRouter API**. Paste your OpenRouter key or
 confirm `OPENROUTER_API_KEY`. Logging in does not switch an existing session.
 Use `/model` to search by name or ID, or select
 `/model openrouter/openai/gpt-4o-mini`. Only the first `openrouter/` identifies
-the OMS provider. Without an enabled OpenRouter profile this prefix is rejected,
-not sent to an unrelated account. Use `my-gateway/openrouter/author/model`
-for a literal model ID on a separately named custom gateway. With OpenRouter, the complete `openai/gpt-4o-mini` slug goes on the wire.
+the OMS provider. A custom gateway already configured with the exact ID
+`openrouter` keeps that name and its own endpoint, credentials, and model
+rules. If no provider has that ID, OMS rejects the prefix rather than sending
+the request to an unrelated account. Use `my-gateway/openrouter/author/model`
+for a literal model ID on a separately named custom gateway. With the built-in
+profile, the complete `openai/gpt-4o-mini` slug goes on the wire.
 The selected provider and slug are remembered across restarts.
 
 For a fresh headless run, with `OPENROUTER_API_KEY` set:

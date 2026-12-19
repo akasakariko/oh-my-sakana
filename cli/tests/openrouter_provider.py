@@ -227,6 +227,9 @@ def regressions(binary, root, work, env, isolated, run, server):
             self.send_error(404)
 
         def do_POST(self):
+            if expected := getattr(self.server, "expected_auth", None):
+                if self.headers.get("Authorization") != expected:
+                    return self.send_error(401, "wrong fixture credential")
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.server.requests.append(("POST", payload["model"]))
             data = b'data: {"type":"response.output_text.delta","delta":"generic explicit"}\n\ndata: {"type":"response.completed","response":{}}\n\n'
@@ -253,6 +256,24 @@ def regressions(binary, root, work, env, isolated, run, server):
                 assert wrong.returncode != 0 and not other.requests, f"wrong destination: {other.requests}"
             right = run(generic_env, "--model", "generic/" + slug)
             assert right.returncode == 0 and ("POST", slug) in other.requests, other.requests
+            # An explicitly configured provider named "openrouter" is not the
+            # unrelated singleton case. It keeps its URL, key and literal IDs
+            # even with another default gateway and a built-in key available.
+            with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Other) as alias:
+                alias.requests = []
+                alias.expected_auth = "Bearer legacy-alias-test"
+                threading.Thread(target=alias.serve_forever, daemon=True).start()
+                config["providers"].append(dict(config["providers"][0], id="openrouter",
+                    base_url=f"http://127.0.0.1:{alias.server_port}", env_keys={"api_key": "LEGACY_ALIAS_KEY"}))
+                (cold / "providers.json").write_text(json.dumps(config))
+                other.requests.clear()
+                before = (server.gets, list(server.posts))
+                named = run(dict(generic_env, LEGACY_ALIAS_KEY="legacy-alias-test"), "--model",
+                            "openrouter/openrouter/free")
+                assert named.returncode == 0 and ("POST", "openrouter/free") in alias.requests, (
+                    named.stderr[-360:], alias.requests)
+                assert not other.requests and (server.gets, server.posts) == before, "wrong endpoint for alias"
+                alias.shutdown()
             other.shutdown()
     except AssertionError as exc:
         failures.append(f"cold OpenRouter namespace: {exc}")
