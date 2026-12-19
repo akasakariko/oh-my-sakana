@@ -1,6 +1,7 @@
-//! Opt-in, pinned integrations for coding providers that speak Responses.
+//! Opt-in, pinned integrations for coding coding providers.
 //! Keep routing quirks here: no CLI switch should guess a provider from a model name.
 
+mod glm;
 mod minimax;
 mod moonshot;
 mod vercel;
@@ -18,6 +19,8 @@ pub enum Preset {
     MiniMax(Profile),
     Moonshot,
     MoonshotChina,
+    Glm,
+    GlmChina,
     DeepSeek,
     OpenCodeGo,
     CommandCodeGoat,
@@ -25,7 +28,7 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 13] = [
         Self::OpenAi,
         Self::DeepSeek,
         Self::OpenCodeGo,
@@ -37,6 +40,8 @@ impl Preset {
         Self::MiniMax(Profile::ChinaPlan),
         Self::Moonshot,
         Self::MoonshotChina,
+        Self::Glm,
+        Self::GlmChina,
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -49,6 +54,8 @@ impl Preset {
             Self::MiniMax(profile) => profile.id(),
             Self::Moonshot => "moonshot",
             Self::MoonshotChina => "moonshot-cn",
+            Self::Glm => "glm",
+            Self::GlmChina => "glm-cn",
             Self::DeepSeek => "deepseek",
             Self::OpenCodeGo => "opencode-go",
             Self::CommandCodeGoat => "commandcode-goat",
@@ -64,6 +71,8 @@ impl Preset {
             Self::MiniMax(profile) => profile.namespace(),
             Self::Moonshot => "builtin/moonshot",
             Self::MoonshotChina => "builtin/moonshot-cn",
+            Self::Glm => "builtin/glm",
+            Self::GlmChina => "builtin/glm-cn",
             Self::DeepSeek => "builtin/deepseek",
             Self::OpenCodeGo => "builtin/opencode-go",
             Self::CommandCodeGoat => "builtin/commandcode-goat",
@@ -81,6 +90,8 @@ impl Preset {
             Self::MiniMax(profile) => profile.key_env(),
             Self::Moonshot => "MOONSHOT_API_KEY",
             Self::MoonshotChina => "MOONSHOT_CN_API_KEY",
+            Self::Glm => "ZAI_API_KEY",
+            Self::GlmChina => "ZHIPU_API_KEY",
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             Self::OpenCodeGo => "OPENCODE_API_KEY",
             Self::CommandCodeGoat => "CMD_API_KEY",
@@ -94,6 +105,8 @@ impl Preset {
             Self::MiniMax(profile) => profile.base_url(),
             Self::Moonshot => "https://api.moonshot.ai/v1",
             Self::MoonshotChina => "https://api.moonshot.cn/v1",
+            Self::Glm => "https://api.z.ai/api/paas/v4",
+            Self::GlmChina => "https://open.bigmodel.cn/api/paas/v4",
             Self::DeepSeek => "https://api.deepseek.com",
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
             Self::CommandCodeGoat => "https://api.commandcode.ai/provider/v1",
@@ -106,6 +119,7 @@ impl Preset {
             Self::OpenAi => "gpt-5",
             Self::MiniMax(_) => minimax::MODELS[0],
             Self::Moonshot | Self::MoonshotChina => moonshot::MODELS[0],
+            Self::Glm | Self::GlmChina => glm::MODELS[0],
             Self::DeepSeek => "deepseek-flash",
             Self::OpenCodeGo => "kimi-k3",
             Self::CommandCodeGoat => "deepseek/deepseek-v4-flash",
@@ -124,6 +138,8 @@ impl Preset {
                 Self::MiniMax(_)
                 | Self::Moonshot
                 | Self::MoonshotChina
+                | Self::Glm
+                | Self::GlmChina
                 | Self::OpenAi
                 | Self::OpenCodeGo
                 | Self::CommandCodeGoat
@@ -144,6 +160,7 @@ impl Preset {
         match self {
             Self::MiniMax(_) => Some(minimax::catalog()),
             Self::Moonshot | Self::MoonshotChina => Some(moonshot::catalog()),
+            Self::Glm | Self::GlmChina => Some(glm::catalog()),
             Self::OpenAi
             | Self::DeepSeek
             | Self::OpenCodeGo
@@ -156,6 +173,7 @@ impl Preset {
         let (models, efforts): (&[&str], &[&str]) = match self {
             Self::MiniMax(_) => (&minimax::MODELS, &minimax::EFFORTS),
             Self::Moonshot | Self::MoonshotChina => (&moonshot::MODELS, &moonshot::EFFORTS),
+            Self::Glm | Self::GlmChina => (&glm::MODELS, &glm::EFFORTS),
             Self::OpenAi
             | Self::DeepSeek
             | Self::OpenCodeGo
@@ -175,6 +193,8 @@ impl Preset {
             Self::MiniMax(_)
             | Self::Moonshot
             | Self::MoonshotChina
+            | Self::Glm
+            | Self::GlmChina
             | Self::OpenAi
             | Self::DeepSeek
             | Self::CommandCodeGoat
@@ -186,7 +206,11 @@ impl Preset {
     pub(super) fn normalize_model(self, item: &mut Value) -> bool {
         let window = match self {
             Self::OpenAi | Self::DeepSeek => return true,
-            Self::MiniMax(_) | Self::Moonshot | Self::MoonshotChina => return false, // uses its offline catalog
+            Self::MiniMax(_)
+            | Self::Moonshot
+            | Self::MoonshotChina
+            | Self::Glm
+            | Self::GlmChina => return false, // uses its offline catalog
             Self::VercelTokenPass => return item["id"].as_str().is_some_and(vercel::featured),
             Self::OpenCodeGo => {
                 if item["type"] != "chat"
@@ -235,6 +259,9 @@ impl Preset {
         if matches!(self, Self::MiniMax(_)) && !minimax::EFFORTS.contains(&requested) {
             return None;
         }
+        if self.is_glm() && !glm::EFFORTS.contains(&requested) {
+            return None;
+        }
         if self.is_moonshot() && !moonshot::EFFORTS.contains(&requested) {
             return None;
         }
@@ -262,6 +289,10 @@ impl Preset {
         }
     }
 
+    pub(crate) const fn is_glm(self) -> bool {
+        matches!(self, Self::Glm | Self::GlmChina)
+    }
+
     pub(crate) const fn is_moonshot(self) -> bool {
         matches!(self, Self::Moonshot | Self::MoonshotChina)
     }
@@ -270,7 +301,9 @@ impl Preset {
         match self {
             Self::MiniMax(profile) => profile.validate_key(key),
             Self::Moonshot | Self::MoonshotChina => moonshot::validate_key(key),
-            Self::OpenAi
+            Self::Glm
+            | Self::GlmChina
+            | Self::OpenAi
             | Self::DeepSeek
             | Self::OpenCodeGo
             | Self::CommandCodeGoat
@@ -281,7 +314,7 @@ impl Preset {
     pub(crate) const fn supports_tool_choice_none(self) -> bool {
         !matches!(
             self,
-            Self::MiniMax(_) | Self::Moonshot | Self::MoonshotChina
+            Self::MiniMax(_) | Self::Moonshot | Self::MoonshotChina | Self::Glm | Self::GlmChina
         )
     }
 
@@ -297,6 +330,8 @@ impl Preset {
             Self::MiniMax(_)
             | Self::Moonshot
             | Self::MoonshotChina
+            | Self::Glm
+            | Self::GlmChina
             | Self::OpenAi
             | Self::DeepSeek
             | Self::CommandCodeGoat
@@ -318,6 +353,13 @@ impl Preset {
     }
 
     pub(crate) async fn validate_model(self, model: &str, key: &str) -> Result<(), LlmError> {
+        if self.is_glm() {
+            return if glm::MODELS.contains(&model) {
+                Ok(())
+            } else {
+                Err(LlmError::Other(format!("GLM model {model} is not in the supported function-tool catalog; choose a model from /model.")))
+            };
+        }
         if self.is_moonshot() {
             moonshot::validate_key(key)?;
             return if moonshot::MODELS.contains(&model) {
@@ -370,6 +412,18 @@ mod tests {
     #[test]
     fn opt_in_pins_authenticated_endpoints() {
         for (preset, url, catalog_url, key) in [
+            (
+                Preset::Glm,
+                "https://api.z.ai/api/paas/v4",
+                "https://api.z.ai/api/paas/v4/models",
+                "ZAI_API_KEY",
+            ),
+            (
+                Preset::GlmChina,
+                "https://open.bigmodel.cn/api/paas/v4",
+                "https://open.bigmodel.cn/api/paas/v4/models",
+                "ZHIPU_API_KEY",
+            ),
             (
                 Preset::Moonshot,
                 "https://api.moonshot.ai/v1",

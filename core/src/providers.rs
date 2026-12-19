@@ -265,7 +265,13 @@ impl Provider {
             crate::chatgpt::default_effort(model_id)
         } else if matches!(
             self.preset,
-            Some(Preset::MiniMax(_) | Preset::Moonshot | Preset::MoonshotChina)
+            Some(
+                Preset::MiniMax(_)
+                    | Preset::Moonshot
+                    | Preset::MoonshotChina
+                    | Preset::Glm
+                    | Preset::GlmChina
+            )
         ) {
             self.efforts_for(model_id).last().cloned()
         } else if self.preset == Some(Preset::OpenCodeGo) {
