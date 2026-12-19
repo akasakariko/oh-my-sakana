@@ -329,12 +329,14 @@ def exercise(binary, source, root, server, deadline):
     def hold_resize(master):
         stop = threading.Event()
         started = threading.Event()
+        completed = [0]
 
         def burst():
             index = 0
             while not stop.is_set():
                 resized(master, 33 + index % 2, 124 + index % 2)
                 index += 1
+                completed[0] = index
                 if index == 6:
                     started.set()
                 stop.wait(.02)
@@ -343,7 +345,7 @@ def exercise(binary, source, root, server, deadline):
         worker.start()
         try:
             assert started.wait(remaining(deadline, 2, "start resize burst")), "resize burst failed to start"
-            yield
+            yield completed
         finally:
             stop.set()
             worker.join(2)
@@ -377,9 +379,40 @@ def exercise(binary, source, root, server, deadline):
     with geometry("resized terminal accepts input before held metadata") as (screen, wait, _, master):
         wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
              "first frame with metadata blocked")
-        with hold_resize(master):
-            os.write(master, b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~")
-        wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+        group = b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~"
+        before = len(screen)
+        with hold_resize(master) as completed:
+            written = os.write(master, group)
+        try:
+            wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+        except AssertionError:
+            # Temporary diagnostic: log fixed synthetic marker counts, never raw
+            # terminal output. A post-failure probe cannot rescue this case.
+            def snapshot(phase, start):
+                data = screen[start:]
+                win = fcntl.ioctl(master, termios.TIOCGWINSZ, bytes(8))
+                rows, cols, _, _ = struct.unpack("HHHH", win)
+                frames = (data.count(PickerGrid.BEGIN), data.count(PickerGrid.END))
+                marks = {m: visible(data, m) for m in
+                         ("draft-", "after-resize", "draft-after-resize", "oms-diag-probe", "Skip this version")}
+                checkpoint(f"resize draft diagnostic {phase}: input={written}/{len(group)} "
+                           f"resizes={completed[0]} size={rows}x{cols} bytes={len(data)} "
+                           f"frames={frames} released={server.wait.is_set()} markers={marks}")
+
+            try:
+                snapshot("before probe", before)
+                offset = len(screen)
+                probe = b"\x1b[200~oms-diag-probe\x1b[201~"
+                count_written = os.write(master, probe)
+                checkpoint(f"resize draft diagnostic probe input={count_written}/{len(probe)}")
+                try:
+                    wait(lambda: visible(screen[offset:], "oms-diag-probe"), "post-failure probe", timeout=.6)
+                except AssertionError:
+                    pass
+                snapshot("after probe", offset)
+            except Exception as diag_error:
+                checkpoint(f"resize draft diagnostic unavailable: {type(diag_error).__name__}")
+            raise
         server.wait.set()
         read_through = time.monotonic() + 3.2
         wait(lambda: time.monotonic() >= read_through, "read after the held metadata was released")
