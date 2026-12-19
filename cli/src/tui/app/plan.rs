@@ -760,7 +760,9 @@ mod checklist_tests {
         assert!(paint(&mut app, 40).1.contains("approved plan"));
         app.on_term_event(ctrl('t'));
         app.on_task_checklist_update(&id, update("Finished step"));
-        assert!(!paint(&mut app, 40).1.contains("Tasks 1/1"));
+        let collapsed = paint(&mut app, 40).1;
+        assert!(collapsed.contains("Tasks 1/1 · collapsed"));
+        assert!(!collapsed.contains("Finished step"));
         app.on_term_event(ctrl('t'));
         let text = paint(&mut app, 40).1;
         assert!(
@@ -791,7 +793,7 @@ mod checklist_tests {
             }
         }
         app.on_term_event(ctrl('t'));
-        assert!(!paint(&mut app, 24).1.contains("Tasks 0/2"));
+        assert!(paint(&mut app, 24).1.contains("Tasks 0/2 · collapsed"));
         app.on_term_event(ctrl('t'));
         assert!(paint(&mut app, 24).1.contains("Tasks 0/2"));
         assert_eq!(app.composer.text, "unsent");
