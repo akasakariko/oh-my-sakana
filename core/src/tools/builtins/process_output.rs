@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::error::ToolCancelled;
+use crate::tools::tooldefs::ToolOutput;
 
 #[derive(Debug, Default)]
 pub(super) struct CappedCapture {
@@ -45,6 +46,39 @@ impl CappedCapture {
             self.total += n as u64;
             let room = CAPTURE_MAX_BYTES.saturating_sub(self.kept.len());
             self.kept.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
+}
+
+/// Keeps the OS exit result distinct from the legacy result's sentinel.
+#[derive(Debug)]
+pub struct NativeShellOutput {
+    pub(crate) code: Option<i32>,
+    pub(crate) tool: ToolOutput,
+}
+
+impl NativeShellOutput {
+    pub(super) fn from_capture(
+        code: Option<i32>,
+        elapsed: Duration,
+        stdout: CappedCapture,
+        stderr: CappedCapture,
+    ) -> Self {
+        // Preserve the result shape and transcript header used by both shells.
+        let wire_code = code.unwrap_or(-1);
+        Self {
+            code,
+            tool: ToolOutput {
+                output: format!(
+                    "exit code {wire_code}\nelapsed {:.1}s\n{}{}",
+                    elapsed.as_secs_f64(),
+                    stdout.render("stdout"),
+                    stderr.render("stderr"),
+                ),
+                exit_code: Some(wire_code),
+                used: Vec::new(),
+                images: Vec::new(),
+            },
         }
     }
 }
@@ -119,11 +153,11 @@ pub(super) async fn collect<O, E, W>(
     wait: W,
     cancel: &CancellationToken,
     timeout: Duration,
-) -> anyhow::Result<(CappedCapture, CappedCapture, i32)>
+) -> anyhow::Result<(CappedCapture, CappedCapture, Option<i32>)>
 where
     O: AsyncRead + Unpin,
     E: AsyncRead + Unpin,
-    W: Future<Output = std::io::Result<i32>>,
+    W: Future<Output = std::io::Result<Option<i32>>>,
 {
     let mut out = CappedCapture::default();
     let mut err = CappedCapture::default();
@@ -163,6 +197,21 @@ where
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncWriteExt};
+
+    #[test]
+    fn real_negative_exit_and_unavailable_code_keep_distinct_provenance() {
+        for code in [Some(-1), None] {
+            let result = NativeShellOutput::from_capture(
+                code,
+                Duration::ZERO,
+                CappedCapture::default(),
+                CappedCapture::default(),
+            );
+            assert_eq!(result.code, code);
+            assert_eq!(result.tool.exit_code, Some(-1));
+            assert!(result.tool.output.starts_with("exit code -1\n"));
+        }
+    }
 
     #[test]
     fn timeout_preview_uses_the_spare_share_and_respects_utf8_byte_limits() {
