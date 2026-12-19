@@ -17,6 +17,7 @@ use sakanacode_core::session::OpenSessionError;
 use tokio::sync::{mpsc, oneshot};
 
 use super::app::{App, Block, Request};
+use super::input::TerminalEvents;
 use super::notice::Notice;
 use super::program_resume;
 use super::progress;
@@ -35,7 +36,7 @@ struct Runtime {
     screen: Screen,
     guard: TerminalGuard,
     input: super::input::InputHandle,
-    term_rx: mpsc::UnboundedReceiver<CtEvent>,
+    term_rx: TerminalEvents,
     /// Model discovery's one answer; `None` once it has arrived or failed.
     models_rx: Option<mpsc::UnboundedReceiver<String>>,
     /// The answer to a `/usage` in flight.
@@ -138,7 +139,12 @@ impl Runtime {
                         self.resize_hold =
                             Some(std::time::Instant::now() + Self::RESIZE_HOLD);
                     }
-                    self.app.on_term_event(ev);
+                    if let Some(wheel) = self.app.transcript_wheel(&ev) {
+                        let steps = self.term_rx.wheel_steps(wheel);
+                        self.app.on_term_event_with_steps(ev, steps);
+                    } else {
+                        self.app.on_term_event(ev);
+                    }
                 }
                 None => return Flow::Quit, // input thread ended
             },
@@ -665,7 +671,8 @@ pub(super) async fn run(
     let middleware_notes = super::middleware_notes(&cwd);
     let workspace_label = super::app::workspace_label(&cwd);
 
-    let (term_tx, mut term_rx) = mpsc::unbounded_channel::<CtEvent>();
+    let (term_tx, term_rx) = mpsc::unbounded_channel::<CtEvent>();
+    let mut term_rx = TerminalEvents::new(term_rx);
     let mut input: Option<super::input::InputHandle> = None;
 
     // `resume` with no id: the selector runs BEFORE anything is spawned, on

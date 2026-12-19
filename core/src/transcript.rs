@@ -910,9 +910,10 @@ fn conversation_marks(records: &[Record]) -> Vec<(usize, u64, EventMsg)> {
     marks
 }
 
-/// Log positions and one-based ordinals of user prompts that can be forked
-/// before, without splitting a recorded call/output pair. Include raw prompts
-/// from before compaction, not the synthetic messages in replacements.
+/// Log positions and one-based ordinals of rewindable prompts.
+///
+/// Never split a recorded call/output pair. Include raw prompts from before
+/// compaction, not the synthetic messages in replacements.
 pub fn rewind_prompt_positions(records: &[Record]) -> Vec<(usize, usize)> {
     let mut positions = Vec::new();
     let mut number = 0;
@@ -1750,5 +1751,64 @@ mod tests {
         assert_ne!(a, b);
         // Millis prefix keeps ids lexicographically time-ordered.
         assert!(a.len() >= 13 && a.contains('-'));
+    }
+    /// A transcript as an older release wrote it: messages carry only the
+    /// fields that existed then (no `response_origin`, no
+    /// `tool_interruption`), and a token-usage line has just
+    /// `context_tokens`. Upgrading must replay the whole history, fold the
+    /// compaction, and default the fields added since.
+    #[test]
+    fn legacy_transcript_lines_still_replay() {
+        let cwd = tempfile::tempdir().unwrap();
+        let path = session_file_path(cwd.path(), "legacy");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"message\",\"ts\":1000,\"role\":\"system\",\"content\":\"be helpful\"}\n",
+                "{\"type\":\"message\",\"ts\":1001,\"role\":\"user\",\"content\":\"fix the bug\"}\n",
+                "{\"type\":\"message\",\"ts\":1002,\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}\n",
+                "{\"type\":\"message\",\"ts\":1003,\"role\":\"tool\",\"content\":\"file body\",\"tool_call_id\":\"call_1\"}\n",
+                "{\"type\":\"token_usage\",\"ts\":1004,\"context_tokens\":4200}\n",
+                "{\"type\":\"compaction\",\"ts\":1005,\"summary\":\"fixed it\",\"replacement\":[{\"role\":\"user\",\"content\":\"summary: fixed it\"}],\"reason\":\"tokens\",\"tokens_before\":9000,\"tokens_after\":120,\"compaction_version\":1}\n",
+                "{\"type\":\"message\",\"ts\":1006,\"role\":\"user\",\"content\":\"and the tests?\"}\n",
+                "{\"type\":\"accepted\",\"ts\":1007,\"client_message_id\":\"m-1\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let records = read_records(&path).unwrap();
+        assert_eq!(records.len(), 8);
+        let usage = records.iter().find_map(|r| {
+            if let Record::TokenUsage {
+                context_tokens,
+                context_window,
+                total_input_tokens,
+                ..
+            } = r
+            {
+                Some((*context_tokens, *context_window, *total_input_tokens))
+            } else {
+                None
+            }
+        });
+        assert_eq!(usage, Some((4200, 0, 0)), "fields added later default");
+
+        let messages = read_messages(&path).unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[1].content.as_deref(), Some("fix the bug"));
+        assert_eq!(
+            messages[2].tool_calls.as_ref().unwrap()[0].function.name,
+            "read_file"
+        );
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("call_1"));
+
+        // Resume folds at the compaction: replacement + what came after.
+        let resumed = crate::session::rebuild(records);
+        let texts: Vec<_> = resumed
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert_eq!(texts, ["summary: fixed it", "and the tests?"]);
     }
 }

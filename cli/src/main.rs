@@ -20,6 +20,7 @@ mod headless;
 mod history;
 mod licenses;
 mod logger;
+mod mcp;
 mod module;
 mod prefs;
 mod sessions;
@@ -64,8 +65,17 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    // Neither installation command needs a model provider, credentials or a log.
+    // These local commands need no model provider, credentials, or session log.
     match args.command {
+        Some(Command::Mcp {
+            cmd: cli::McpCmd::List,
+        }) => {
+            let cwd = match args.cwd {
+                Some(cwd) => cwd,
+                None => std::env::current_dir()?,
+            };
+            return mcp::list(global_config_path().as_deref(), &cwd, args.json);
+        }
         Some(Command::Update { check }) => return runtime.block_on(update::update(check)),
         Some(Command::Install) => {
             println!("Install OMS with:\n  {}", update::INSTALL_HINT);
@@ -203,7 +213,9 @@ async fn run(args: Cli) -> Result<()> {
             }
             doctor::run(&cwd, mode, allow_network, &client, engine.as_deref()).await
         }
-        Some(Command::Update { .. } | Command::Install) => unreachable!("handled in main"),
+        Some(Command::Update { .. } | Command::Install | Command::Mcp { .. }) => {
+            unreachable!("handled in main")
+        }
         Some(Command::ShowLicense) => licenses::print().map_err(Into::into),
         #[cfg(has_third_party_licenses)]
         Some(Command::ShowThirdPartyLicenses) => licenses::show(),

@@ -30,6 +30,22 @@ def exercise(binary, root, baseline):
     messages[2]["response_items"] = [dict(
         type="function_call", call_id=crashed, name="read_file", arguments="{}"
     )]
+    # The host records a tool image in a user-role carrier after its result.
+    # Both a human-entered copy of the label and an image-only human prompt
+    # must still be offered. Forking at the next prompt must keep the carrier.
+    label = "(image from the previous tool call)"
+    call = "read_image_1"
+    meta = dict(mime="image/png", encodedBytes=4, decodedBytes=3,
+                width=1, height=1, sha256="1" * 64)
+    carrier = dict(role="user", content=label, tool_output_attachments=[
+        dict(call_id=call, meta=meta)])
+    attachment = dict(name="photo.png", mime="image/png", size=3, sha256="2" * 64)
+    media_turn = [dict(role="assistant", response_items=[dict(type="function_call",
+                      call_id=call, name="read_image", arguments="{}")]),
+                  dict(role="tool", tool_call_id=call, content="Image read."),
+                  carrier, dict(role="user", content=label),
+                  dict(role="user", content="", attachments=[attachment])]
+    messages[5:5] = [dict(type="message", ts=5, **message) for message in media_turn]
     source.write_text("".join(json.dumps(msg) + "\n" for msg in messages))
     original = source.read_bytes()
     note = work / "uncommitted.txt"
@@ -45,7 +61,9 @@ def exercise(binary, root, baseline):
             see("Unknown command /rewind")
             return
         see("Rewind conversation")
-        see("2: second-turn")
+        see("4: second-turn")
+        see("3: [attached file]")
+        see(f"2: {label}")
         send(b"\x1b")
         time.sleep(.25)
         assert len(list(logdir.glob("*.jsonl"))) == 1, "dismiss must not fork"
@@ -69,6 +87,9 @@ def exercise(binary, root, baseline):
         content = [r.get("content") for r in branch if r["type"] == "message"]
         assert "first-turn" in content and "first-answer" in content, content
         assert "continued-answer" in content, content
+        assert [r["tool_output_attachments"] for r in branch
+                if r.get("tool_output_attachments")] == [carrier["tool_output_attachments"]]
+        assert content.count(label) == 2 and any(r.get("attachments") == [attachment] for r in branch)
         kept = next(r for r in branch if r.get("content") == "continuation-fixture")
         assert kept["input_origin"] == provenance, kept
         assert messages[2]["response_items"] in [r.get("response_items") for r in branch]

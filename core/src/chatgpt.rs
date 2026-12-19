@@ -381,4 +381,23 @@ mod tests {
             server.reset().await;
         }
     }
+    /// A registration blob stored by an older release must still load
+    /// after an upgrade — losing it would silently log the user out.
+    /// Unknown fields are tolerated so a downgrade/upgrade round trip
+    /// does not brick the login either.
+    #[test]
+    fn legacy_registration_blob_still_loads() {
+        let blob = r#"{"client_id":"issued","subject":"user-1","tokens":{"access_token":"a","refresh_token":"r","id_token":"i","expires_at":2000000000,"refresh_expires_at":2002592000,"scope":"chatgpt.tokens.use.direct"},"future_field":true}"#;
+        let registration: Registration = serde_json::from_str(blob).unwrap();
+        assert_eq!(registration.client_id, "issued");
+        assert_eq!(registration.subject, "user-1");
+        let tokens = registration.tokens.unwrap();
+        assert_eq!(tokens.refresh_token, "r");
+        assert_eq!(tokens.expires_at, 2_000_000_000);
+
+        let signed_out: Registration =
+            serde_json::from_str(r#"{"client_id":"issued","subject":"user-1","tokens":null}"#)
+                .unwrap();
+        assert!(signed_out.tokens.is_none());
+    }
 }

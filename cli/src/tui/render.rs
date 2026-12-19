@@ -662,6 +662,7 @@ mod tests {
         app.on_term_event(wheel(MouseEventKind::ScrollUp));
         frame(&mut app, &mut screen, &mut term);
         assert_ne!(term.rows[0], bottom);
+        assert!(term.everything().contains("1 below"));
         assert!(term.everything().contains("Ctrl+End"));
         app.on_term_event(wheel(MouseEventKind::ScrollDown));
         frame(&mut app, &mut screen, &mut term);

@@ -7,7 +7,7 @@ use crate::protocol::{Attachment, UserInputOrigin, UserInputPayload};
 use crate::tools::media::ToolOutputAttachment;
 
 /// A function call or its output in the same representation used on the wire.
-pub(crate) enum ToolExchange<'a> {
+pub enum ToolExchange<'a> {
     Call(&'a str),
     Output(&'a str),
 }
@@ -105,10 +105,11 @@ impl Message {
         self.role == "user" && self.author.is_none()
     }
 
-    /// A user prompt, not a sub-agent report or an automated continuation.
-    /// Older logs without provenance treat unmarked inputs as human.
+    /// A human prompt, not a continuation, sub-agent report, or tool image.
     pub(crate) fn is_human_input(&self) -> bool {
-        self.is_user_input() && self.input_origin.is_user()
+        self.is_user_input()
+            && self.input_origin.is_user()
+            && self.tool_output_attachments.is_empty()
     }
 
     pub fn user_from_input(input: &UserInputPayload) -> Self {

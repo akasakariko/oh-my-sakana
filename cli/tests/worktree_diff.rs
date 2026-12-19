@@ -1,8 +1,8 @@
 use std::{fs, path::Path, process::Command};
 use tempfile::tempdir;
 
-fn git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git")
+fn git_output(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
         .current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_DEFAULT_HASH", "sha1")
@@ -20,7 +20,11 @@ fn git(cwd: &Path, args: &[&str]) {
         ])
         .args(args)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let out = git_output(cwd, args);
     assert!(
         out.status.success(),
         "{:?}: {}",
@@ -446,5 +450,182 @@ fn case_distinct_sibling_is_not_the_custom_home() {
     assert_eq!(
         report.changes[0].label,
         "untracked  Custom/state.json  +1 −0"
+    );
+}
+
+#[test]
+fn normal_merge_conflicts_are_distinct_from_unaffected_worktree_changes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-qb", "original"]);
+    for name in ["both", "removed", "denied", "staged", "unstaged"] {
+        fs::write(root.join(name), "base\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+    git(root, &["checkout", "-qb", "incoming"]);
+    for name in ["both", "denied", "added"] {
+        fs::write(root.join(name), "incoming\n").unwrap();
+    }
+    fs::remove_file(root.join("removed")).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "incoming"]);
+    git(root, &["checkout", "-q", "original"]);
+    for name in ["both", "removed", "denied", "added"] {
+        fs::write(root.join(name), "local\n").unwrap();
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "local"]);
+    assert_eq!(
+        git_output(root, &["merge", "--no-edit", "incoming"])
+            .status
+            .code(),
+        Some(1)
+    );
+    for name in ["staged", "unstaged", "untracked"] {
+        fs::write(root.join(name), "changed\n").unwrap();
+    }
+    git(root, &["add", "staged"]);
+
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let contents = fs::read(root.join("both")).unwrap();
+    let report = oms_worktree::read(root, &|p| !p.ends_with("denied")).unwrap();
+    let labels: Vec<_> = report
+        .changes
+        .iter()
+        .map(|change| change.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "conflicted  added  · index stages: ours, theirs",
+            "conflicted  both  · index stages: base, ours, theirs",
+            "conflicted  removed  · index stages: base, ours",
+            "staged  staged  +1 −1",
+            "unstaged  unstaged  +1 −1",
+            "untracked  untracked  +1 −0",
+        ]
+    );
+    assert!(!report.partial);
+    assert_eq!(
+        report.changes[1].lines,
+        ["index stages: base, ours, theirs"]
+    );
+    assert_eq!(fs::read(root.join("both")).unwrap(), contents);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert!(!root.join(".git/index.lock").exists());
+
+    // A later scan after the user resolves a path should show a normal diff.
+    fs::write(root.join("both"), "resolved\n").unwrap();
+    git(root, &["add", "both"]);
+    let report = oms_worktree::read(root, &|p| !p.ends_with("denied")).unwrap();
+    assert!(report
+        .changes
+        .iter()
+        .any(|c| c.label == "staged  both  +1 −1"));
+    assert!(!report
+        .changes
+        .iter()
+        .any(|c| c.label.starts_with("conflicted  both ")));
+}
+
+#[test]
+fn directory_replacing_an_unresolved_file_has_a_partial_untracked_view() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let part = root.join("part");
+    git(root, &["init", "-qb", "original"]);
+    fs::write(&part, "base\n").unwrap();
+    git(root, &["add", "part"]);
+    git(root, &["commit", "-qm", "base"]);
+    git(root, &["checkout", "-qb", "incoming"]);
+    fs::write(&part, "incoming\n").unwrap();
+    git(root, &["commit", "-qam", "incoming"]);
+    git(root, &["checkout", "-q", "original"]);
+    fs::write(&part, "local\n").unwrap();
+    git(root, &["commit", "-qam", "local"]);
+    assert_eq!(
+        git_output(root, &["merge", "--no-edit", "incoming"])
+            .status
+            .code(),
+        Some(1)
+    );
+    fs::remove_file(&part).unwrap();
+    fs::create_dir(&part).unwrap();
+    let note = part.join("human-note.txt");
+    fs::write(&note, "note in the replacement directory\n").unwrap();
+    fs::write(root.join("outside"), "reviewable\n").unwrap();
+    let status = git_output(root, &["status", "--porcelain", "--untracked-files=all"]);
+    assert!(status.status.success());
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(status.lines().any(|line| line == "UU part"));
+    assert!(status.lines().any(|line| line == "?? part/human-note.txt"));
+
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let report = oms_worktree::read(root, &|path| {
+        assert!(!path.starts_with(&part) || path == part, "entered conflict");
+        true
+    })
+    .unwrap();
+    assert!(report.partial);
+    assert!(report.notice.starts_with("Partial view"));
+    let labels: Vec<_> = report
+        .changes
+        .iter()
+        .map(|change| change.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "conflicted  part  · index stages: base, ours, theirs",
+            "untracked  outside  +1 −0",
+        ]
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        fs::read_to_string(&note).unwrap(),
+        "note in the replacement directory\n"
+    );
+    assert!(!root.join(".git/index.lock").exists());
+}
+
+#[test]
+fn unmerged_ignore_rules_withhold_only_the_affected_untracked_subtree() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    let rules = root.join("sub/.gitignore");
+    git(root, &["init", "-qb", "original"]);
+    fs::write(&rules, "base.tmp\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+    git(root, &["checkout", "-qb", "incoming"]);
+    fs::write(&rules, "incoming.tmp\n").unwrap();
+    git(root, &["commit", "-qam", "incoming"]);
+    git(root, &["checkout", "-q", "original"]);
+    fs::write(&rules, "local.tmp\n").unwrap();
+    git(root, &["commit", "-qam", "local"]);
+    assert_eq!(
+        git_output(root, &["merge", "--no-edit", "incoming"])
+            .status
+            .code(),
+        Some(1)
+    );
+    fs::write(root.join("sub/draft"), "in conflicted subtree\n").unwrap();
+    fs::write(root.join("outside"), "reviewable\n").unwrap();
+
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(report.partial);
+    let labels: Vec<_> = report
+        .changes
+        .iter()
+        .map(|change| change.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "conflicted  sub/.gitignore  · index stages: base, ours, theirs",
+            "untracked  outside  +1 −0",
+        ]
     );
 }

@@ -6,6 +6,9 @@
 //! anyone types are one burst, and a burst that reads as a paste is handed
 //! on as a single `Paste` event — the same event a bracketed paste produces.
 
+mod queue;
+pub(super) use queue::TerminalEvents;
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
