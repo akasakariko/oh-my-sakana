@@ -12,6 +12,8 @@ Closes #
 
 ## Type of change
 
+- [ ] New feature or enhancement
+- [ ] Performance improvement
 - [ ] Bug fix
 - [ ] Documentation
 - [ ] Refactoring or build/CI changes with no user-visible impact
@@ -29,10 +31,11 @@ Closes #
 - [ ] macOS (Intel)
 - [ ] Linux (x86_64)
 - [ ] Linux (aarch64)
+- [ ] Windows
 
 ## Checklist
 
-- [ ] This PR does not add a new feature.
+- [ ] This PR matches the scope of the linked issue.
 - [ ] If this PR adds third-party code or assets, their source, version, license, and required notices are documented.
 - [ ] No secrets, credentials, or private data are included.
 - [ ] I agree to license my contribution under the [Apache License 2.0](LICENSE).
