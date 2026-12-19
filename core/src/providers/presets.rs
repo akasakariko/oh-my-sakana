@@ -2,6 +2,7 @@
 //! Keep routing quirks here: no CLI switch should guess a provider from a model name.
 
 mod minimax;
+mod moonshot;
 mod vercel;
 
 use minimax::Profile;
@@ -15,6 +16,8 @@ use crate::client::LlmError;
 pub enum Preset {
     OpenAi,
     MiniMax(Profile),
+    Moonshot,
+    MoonshotChina,
     DeepSeek,
     OpenCodeGo,
     CommandCodeGoat,
@@ -22,7 +25,7 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::OpenAi,
         Self::DeepSeek,
         Self::OpenCodeGo,
@@ -32,6 +35,8 @@ impl Preset {
         Self::MiniMax(Profile::China),
         Self::MiniMax(Profile::InternationalPlan),
         Self::MiniMax(Profile::ChinaPlan),
+        Self::Moonshot,
+        Self::MoonshotChina,
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -42,6 +47,8 @@ impl Preset {
         match self {
             Self::OpenAi => "openai",
             Self::MiniMax(profile) => profile.id(),
+            Self::Moonshot => "moonshot",
+            Self::MoonshotChina => "moonshot-cn",
             Self::DeepSeek => "deepseek",
             Self::OpenCodeGo => "opencode-go",
             Self::CommandCodeGoat => "commandcode-goat",
@@ -55,6 +62,8 @@ impl Preset {
         match self {
             Self::OpenAi => "builtin/openai",
             Self::MiniMax(profile) => profile.namespace(),
+            Self::Moonshot => "builtin/moonshot",
+            Self::MoonshotChina => "builtin/moonshot-cn",
             Self::DeepSeek => "builtin/deepseek",
             Self::OpenCodeGo => "builtin/opencode-go",
             Self::CommandCodeGoat => "builtin/commandcode-goat",
@@ -70,6 +79,8 @@ impl Preset {
         match self {
             Self::OpenAi => "OPENAI_API_KEY",
             Self::MiniMax(profile) => profile.key_env(),
+            Self::Moonshot => "MOONSHOT_API_KEY",
+            Self::MoonshotChina => "MOONSHOT_CN_API_KEY",
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             Self::OpenCodeGo => "OPENCODE_API_KEY",
             Self::CommandCodeGoat => "CMD_API_KEY",
@@ -81,6 +92,8 @@ impl Preset {
         match self {
             Self::OpenAi => "https://api.openai.com/v1",
             Self::MiniMax(profile) => profile.base_url(),
+            Self::Moonshot => "https://api.moonshot.ai/v1",
+            Self::MoonshotChina => "https://api.moonshot.cn/v1",
             Self::DeepSeek => "https://api.deepseek.com",
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
             Self::CommandCodeGoat => "https://api.commandcode.ai/provider/v1",
@@ -92,6 +105,7 @@ impl Preset {
         match self {
             Self::OpenAi => "gpt-5",
             Self::MiniMax(_) => minimax::MODELS[0],
+            Self::Moonshot | Self::MoonshotChina => moonshot::MODELS[0],
             Self::DeepSeek => "deepseek-flash",
             Self::OpenCodeGo => "kimi-k3",
             Self::CommandCodeGoat => "deepseek/deepseek-v4-flash",
@@ -108,6 +122,8 @@ impl Preset {
             reasoning_efforts: match self {
                 Self::DeepSeek => vec!["high".into(), "low".into(), "max".into(), "none".into()],
                 Self::MiniMax(_)
+                | Self::Moonshot
+                | Self::MoonshotChina
                 | Self::OpenAi
                 | Self::OpenCodeGo
                 | Self::CommandCodeGoat
@@ -125,16 +141,23 @@ impl Preset {
     }
 
     pub(super) fn offline_catalog(self) -> Option<Vec<crate::model_catalog::CatalogEntry>> {
-        matches!(self, Self::MiniMax(_)).then(minimax::catalog)
+        match self {
+            Self::MiniMax(_) => Some(minimax::catalog()),
+            Self::Moonshot | Self::MoonshotChina => Some(moonshot::catalog()),
+            _ => None,
+        }
     }
 
-    pub(super) fn minimax_efforts(self, model: &str) -> Option<Vec<String>> {
-        matches!(self, Self::MiniMax(_)).then(|| {
-            if minimax::MODELS.contains(&model) {
-                minimax::EFFORTS.map(str::to_owned).to_vec()
-            } else {
-                Vec::new()
-            }
+    pub(super) fn offline_efforts(self, model: &str) -> Option<Vec<String>> {
+        let (models, efforts): (&[&str], &[&str]) = match self {
+            Self::MiniMax(_) => (&minimax::MODELS, &minimax::EFFORTS),
+            Self::Moonshot | Self::MoonshotChina => (&moonshot::MODELS, &moonshot::EFFORTS),
+            _ => return None,
+        };
+        Some(if models.contains(&model) {
+            efforts.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            Vec::new()
         })
     }
 
@@ -142,6 +165,8 @@ impl Preset {
         match self {
             Self::OpenCodeGo => Some("https://opencode.ai/inference/go/v1/models"),
             Self::MiniMax(_)
+            | Self::Moonshot
+            | Self::MoonshotChina
             | Self::OpenAi
             | Self::DeepSeek
             | Self::CommandCodeGoat
@@ -153,7 +178,7 @@ impl Preset {
     pub(super) fn normalize_model(self, item: &mut Value) -> bool {
         let window = match self {
             Self::OpenAi | Self::DeepSeek => return true,
-            Self::MiniMax(_) => return false, // uses its offline catalog
+            Self::MiniMax(_) | Self::Moonshot | Self::MoonshotChina => return false, // uses its offline catalog
             Self::VercelTokenPass => return item["id"].as_str().is_some_and(vercel::featured),
             Self::OpenCodeGo => {
                 if item["type"] != "chat"
@@ -202,6 +227,9 @@ impl Preset {
         if matches!(self, Self::MiniMax(_)) && !minimax::EFFORTS.contains(&requested) {
             return None;
         }
+        if self.is_moonshot() && !moonshot::EFFORTS.contains(&requested) {
+            return None;
+        }
         if self == Self::OpenCodeGo {
             let provider = self.provider();
             if provider.needs_effort_catalog(model, Some(requested)) {
@@ -221,11 +249,28 @@ impl Preset {
     pub(crate) fn prepare_input(self, input: &mut Vec<Value>) {
         if matches!(self, Self::MiniMax(_)) {
             minimax::prepare_input(input);
+        } else if self.is_moonshot() {
+            moonshot::prepare_input(input);
+        }
+    }
+
+    pub(crate) const fn is_moonshot(self) -> bool {
+        matches!(self, Self::Moonshot | Self::MoonshotChina)
+    }
+
+    pub(super) fn validate_login_key(self, key: &str) -> Result<(), LlmError> {
+        match self {
+            Self::MiniMax(profile) => profile.validate_key(key),
+            Self::Moonshot | Self::MoonshotChina => moonshot::validate_key(key),
+            _ => Ok(()),
         }
     }
 
     pub(crate) const fn supports_tool_choice_none(self) -> bool {
-        !matches!(self, Self::MiniMax(_))
+        !matches!(
+            self,
+            Self::MiniMax(_) | Self::Moonshot | Self::MoonshotChina
+        )
     }
 
     pub(crate) fn supports_web_search(self, model: &str) -> bool {
@@ -238,6 +283,8 @@ impl Preset {
         match self {
             Self::OpenCodeGo => Some("x-opencode-session"),
             Self::MiniMax(_)
+            | Self::Moonshot
+            | Self::MoonshotChina
             | Self::OpenAi
             | Self::DeepSeek
             | Self::CommandCodeGoat
@@ -259,6 +306,14 @@ impl Preset {
     }
 
     pub(crate) async fn validate_model(self, model: &str, key: &str) -> Result<(), LlmError> {
+        if self.is_moonshot() {
+            moonshot::validate_key(key)?;
+            return if moonshot::MODELS.contains(&model) {
+                Ok(())
+            } else {
+                Err(LlmError::Other(format!("Moonshot model {model} is not in the supported Responses function-tool catalog; choose a model from /model.")))
+            };
+        }
         if let Self::MiniMax(profile) = self {
             profile.validate_key(key)?;
             return if minimax::MODELS.contains(&model) {
@@ -303,6 +358,18 @@ mod tests {
     #[test]
     fn opt_in_pins_authenticated_endpoints() {
         for (preset, url, catalog_url, key) in [
+            (
+                Preset::Moonshot,
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/models",
+                "MOONSHOT_API_KEY",
+            ),
+            (
+                Preset::MoonshotChina,
+                "https://api.moonshot.cn/v1",
+                "https://api.moonshot.cn/v1/models",
+                "MOONSHOT_CN_API_KEY",
+            ),
             (
                 Preset::OpenAi,
                 "https://api.openai.com/v1",
