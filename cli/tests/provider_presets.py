@@ -39,6 +39,8 @@ SERVICES = {
          {"id": "mimo-v2.6-flash", "type": "chat",
           "capabilities": {"tools": {"supported": True}, "reasoning": {"supported": True}}},
          {"id": "not-a-chat-model", "type": "embedding"}]),
+    "ai-gateway.vercel.sh": ("vercel-token-pass", "AI_GATEWAY_API_KEY", "/v1/models", "/v1/responses",
+        [{"id": "zai/glm-5.3"}, {"id": "moonshotai/kimi-k3.1-pro"}, {"id": "zai/glm-5.3-fast"}]),
     "api.commandcode.ai": ("commandcode-goat", "CMD_API_KEY", "/provider/v1/models",
         "/provider/v1/responses",
         [{"id": "deepseek/deepseek-v4-flash", "supported_endpoints": ["/responses"]},
@@ -68,7 +70,7 @@ class ModelAPI(QuietHandler):
         if not service or self.path != service[want]:
             self.send_error(404)
             return None
-        expected = None if service[0] == "commandcode-goat" and want == 2 else "Bearer " + self.server.keys[host]
+        expected = None if service[0] in ("commandcode-goat", "vercel-token-pass") and want == 2 else "Bearer " + self.server.keys[host]
         if self.headers.get("Authorization") != expected:
             self.send_error(401)
             return None
@@ -102,7 +104,18 @@ class ModelAPI(QuietHandler):
         go_sid = self.headers.get("x-opencode-session")
         self.server.posts.append((id_, payload, sid, go_sid, self.headers.get("User-Agent", "")))
         # Exercise an entire local-tool round trip before the first final response.
-        if (id_ == "deepseek" and payload["model"] == "deepseek-flash"
+        if id_ == "vercel-token-pass" and getattr(self.server, "pass_error", None):
+            status, error_type, message = self.server.pass_error
+            data = json.dumps({"error": {"type": error_type, "message": message}}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            if status == 429:
+                self.send_header("Retry-After", "137")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if (id_ in ("deepseek", "vercel-token-pass") and payload["model"] in ("deepseek-flash", "zai/glm-5.3")
                 and not any(i.get("call_id") == "call_fixture" for i in payload["input"])):
             items = [
                 {"type": "reasoning", "id": "rs_fixture", "summary": [], "content":
@@ -274,6 +287,30 @@ def exercise(binary, root, fixture):
     assert headless("deepseek/deepseek-v4-pro").returncode == 0
     assert any(t["type"] == "web_search" for t in posts[-1][1]["tools"])
     assert posts[-1][4] == f"oms-cli-headless/{version}", posts[-1][4]
+    token_pass = "vercel-token-pass/zai/glm-5.3"
+    begin = len(posts)
+    assert headless(token_pass).returncode == 0
+    assert len(posts) == begin + 2, "expected one Vercel tool call and one follow-up"
+    assert all(p[0] == "vercel-token-pass" and p[1]["model"] == "zai/glm-5.3" and p[1]["stream"]
+               for p in posts[begin:])
+    assert any(i.get("type") == "function_call_output" and i["call_id"] == "call_fixture"
+               and "fixture-result" in i["output"] for i in posts[-1][1]["input"])
+    begin = len(posts)
+    assert headless(token_pass + "-fast").returncode != 0 and len(posts) == begin
+    for status, kind, message, advice in [
+        (429, "rate_limit_exceeded", "Your Vercel Token Pass 5-hour limit is used up.", b"137 seconds"),
+        (403, "no_providers_available",
+         "All candidates rejected: Your Vercel Token Pass credits are used up until your next billing cycle. See team billing.",
+         b"monthly allowance exhausted"),
+    ]:
+        begin = len(posts)
+        fixture.pass_error = (status, kind, message)
+        try:
+            failed = headless(token_pass)
+        finally:
+            fixture.pass_error = None
+        assert failed.returncode != 0 and advice in failed.stderr + failed.stdout
+        assert [p[0] for p in posts[begin:]] == ["vercel-token-pass"], "retried a fixed allowance"
     # A new OMS process should keep the exact provider/effort, even when
     # upgrading a cache that predates effort metadata. Only our HTTPS fixture
     # can receive catalog or inference requests in either run.

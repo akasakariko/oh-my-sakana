@@ -129,7 +129,7 @@ def exercise(binary, root, server, baseline):
             time.sleep(.08)
             send(b"\r")
             see("API key provider")
-            for label in ("OpenAI API", "DeepSeek", "OpenCode Go", "Command Code GOAT"):
+            for label in ("OpenAI API", "DeepSeek", "OpenCode Go", "Vercel Token Pass", "Command Code GOAT"):
                 see(label)
             for _ in range(index):
                 send(b"\x1b[B")
@@ -154,13 +154,26 @@ def exercise(binary, root, server, baseline):
             see("Sign in to OMS")
             choose_api(i)
             see("API key (hidden)")
+            if provider == "vercel-token-pass":
+                see("Restrict to Token Pass only")
+                see("paid AI Gateway credits")
             paste(server.keys[host])
             send(b"\r")
             see("Use /model to select a model.")
             assert len(server.posts) == count, "login submitted a turn"
             assert (state.read_bytes() if state.exists() else None) == before, "registration selected a default"
             model = catalog[0]["id"]
-            submit("/model " + provider + "/" + model)
+            if provider == "vercel-token-pass":
+                catalog_state = json.loads((cfg / "models.json").read_text())["providers"]
+                entries = next(p["models"] for p in catalog_state if p["id"] == "builtin/vercel-token-pass")
+                assert {entry["id"] for entry in entries} == {"zai/glm-5.3", "moonshotai/kimi-k3.1-pro"}
+                submit("/model")
+                see("moonshotai/kimi-k3.1-pro")
+                send(model.encode())
+                time.sleep(.1)
+                send(b"\r")
+            else:
+                submit("/model " + provider + "/" + model)
             see("Model")
             submit("fixture turn " + provider)
             see("answer-" + provider)
@@ -172,6 +185,15 @@ def exercise(binary, root, server, baseline):
                 ready("answer-" + provider)
                 assert server.posts[-1][0] == provider
                 assert "fixture turn" not in json.dumps(server.posts[-1][1]["input"])
+            if provider == "vercel-token-pass":
+                count = len(server.posts)
+                server.pass_error = (429, "rate_limit_exceeded", "Your Vercel Token Pass 5-hour limit is used up.")
+                try:
+                    submit("blocked fixture turn")
+                    see("Vercel Token Pass 5-hour limit reached. Retry in 137 seconds.")
+                finally:
+                    server.pass_error = None
+                assert [post[0] for post in server.posts[count:]] == [provider]
             if i == 1:
                 submit("/login")
                 see("Sign in to OMS")
