@@ -9,6 +9,7 @@
 mod compact;
 mod copy;
 mod init;
+mod jobs;
 pub(super) mod learn;
 mod model;
 mod rename;
@@ -106,6 +107,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         desc: "Show the session, model, workspace, and permissions",
         needs_idle: false,
         run: status,
+    },
+    SlashCmd {
+        name: "jobs",
+        aliases: &[],
+        desc: "List foreground shell jobs; /jobs stop ID stops only that command",
+        needs_idle: false,
+        run: jobs::run,
     },
     SlashCmd {
         name: "diff",
@@ -242,7 +250,15 @@ impl App {
         if let Some(message) = &self.provider_blocked {
             if !matches!(
                 cmd.name,
-                "login" | "model" | "resume" | "rewind" | "help" | "status" | "diff" | "exit"
+                "login"
+                    | "model"
+                    | "resume"
+                    | "rewind"
+                    | "help"
+                    | "status"
+                    | "jobs"
+                    | "diff"
+                    | "exit"
             ) {
                 self.note(format!("· {message}"));
                 return;
@@ -264,7 +280,7 @@ impl App {
         if self.planning.is_some()
             && !matches!(
                 cmd.name,
-                "plan" | "help" | "status" | "diff" | "copy" | "exit"
+                "plan" | "help" | "status" | "jobs" | "diff" | "copy" | "exit"
             )
         {
             self.note(format!(

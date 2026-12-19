@@ -182,6 +182,7 @@ jobs:
         python3 cli/tests/prompt_selection.py cli/target/debug/oms
         python3 cli/tests/scroll_profile.py cli/target/debug/oms
         python3 cli/tests/tool_view.py cli/target/debug/oms
+        python3 cli/tests/shell_jobs.py cli/target/debug/oms
         python3 cli/tests/worktree_diff.py cli/target/debug/oms
         python3 cli/tests/rewind.py cli/target/debug/oms
         python3 cli/tests/file_mentions.py cli/target/debug/oms
