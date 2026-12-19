@@ -54,9 +54,19 @@ class GlmAPI(ModelAPI):
             assert any(m["role"] == "system" for m in body["messages"])
             self.server.posts.append((region, body))
             tools = [m for m in body["messages"] if m["role"] == "tool"]
-            if tools:
+            length_case = any(m.get("content") == "GLM length fixture" for m in body["messages"])
+            if length_case:
+                assert not tools and not any(m.get("tool_calls") for m in body["messages"])
+                if body["messages"][-1]["content"] == "GLM length fixture":
+                    events = [chunk({"tool_calls":[{"id":"discard-me", "index":0, "type":"function",
+                                    "function":{"name":"read_file", "arguments":'{"path":'}}]}, "length")]
+                else:
+                    assert "shorter complete answer" in body["messages"][-1]["content"]
+                    events = [chunk({"content":"shorter answer"}, "stop")]
+            elif tools:
                 reply, = [m for m in body["messages"] if m.get("tool_calls")]
-                assert reply == {"role":"assistant", "content":None, "reasoning_content":"opaque fixture", "tool_calls":calls}
+                assert isinstance(reply["content"], str), "GLM assistant request content must be a string"
+                assert reply == {"role":"assistant", "content":"", "reasoning_content":"opaque fixture", "tool_calls":calls}
                 by_id = {m["tool_call_id"]: m["content"] for m in tools}
                 assert len(tools) == 2 and "glm-first-fixture" in by_id["call-a"] and "glm-second-fixture" in by_id["call-b"]
                 events = [chunk({"content":"fixture "}), chunk({"content":"answer"}, "stop")]
@@ -86,9 +96,28 @@ def exercise(binary, root, server):
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
         env["XDG_CACHE_HOME"] = cache
 
-    def run(environment, *args):
-        return subprocess.run([binary, *args, "--json", "-p", "Read note.txt."],
+    def run(environment, *args, prompt="Read note.txt."):
+        return subprocess.run([binary, *args, "--json", "-p", prompt],
                               env=environment, cwd=work, timeout=60, capture_output=True)
+
+    # A capped first attempt still consumed tokens. Neither its partial call
+    # nor its ID may escape, and only one shorter generation should follow.
+    recovery = run(dict(env, SAKANA_PROVIDER="glm", SAKANA_HOME=str(root / "recovery")),
+                   prompt="GLM length fixture")
+    events = [json.loads(l) for l in recovery.stdout.splitlines()]
+    types = [e["type"] for e in events]
+    recovery_error = None
+    try:
+        assert recovery.returncode == 0 and types[-1] == "turn.completed", (types, server.errors, recovery.stderr)
+        assert types.count("turn.retrying") == 1 and "item.started" not in types, types
+        assert [region for region, _ in server.posts] == ["glm", "glm"]
+        assert b"discard-me" not in recovery.stdout
+        billed = events[-1]["usage"]
+        assert (billed["input_tokens"], billed["cached_input_tokens"], billed["output_tokens"]) == (62, 18, 12)
+    except AssertionError as exc:
+        recovery_error = f"GLM length recovery failed: {exc}; POST count {len(server.posts)}"
+        print(recovery_error, file=sys.stderr, flush=True)
+    server.posts.clear()
 
     for n, (region, (host, _, _)) in enumerate(REGIONS.items()):
         with terminal(binary, env, work) as (send, see, _, submit, _):
@@ -136,6 +165,7 @@ def exercise(binary, root, server):
         ]:
             assert failed.returncode != 0 and b"fake-coding-plan-key" not in failed.stdout + failed.stderr
         assert len(server.targets) == attempts and not server.errors
+    assert not recovery_error, recovery_error
     assert set(server.targets) <= {h + ":443" for h, _, _ in REGIONS.values()}
     for path in cfg.rglob("*"):
         if path.is_file():
