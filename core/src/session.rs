@@ -16,7 +16,7 @@ mod trusted_repos;
 pub use error::{OpenSessionError, SessionError};
 pub use headless::{HeadlessResume, SessionSidecars};
 pub use progress::TurnProgress;
-pub use shell_jobs::ShellJob;
+pub use shell_jobs::{ShellJob, ShellJobStatus};
 pub use trusted_repos::trust_signature;
 
 use std::borrow::Cow;
@@ -3170,6 +3170,10 @@ mod tests {
 
         assert_eq!(output, "error: cancelled");
         assert_eq!(exit_code, None);
+        assert_eq!(
+            session.shell_jobs.status(job_id),
+            Some(ShellJobStatus::Cancelled)
+        );
         let events = std::iter::from_fn(|| event_rx.try_recv().ok())
             .map(|(event, details)| (event.msg, details.interruption, details.shell_job_id))
             .collect::<Vec<_>>();
@@ -3205,6 +3209,46 @@ mod tests {
                 Some(ToolInterruption::Cancelled)
             ) if call_id == "call_1"
         )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_job_status_observes_the_native_timeout() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (state, _) = AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let state = Arc::into_inner(state)
+            .unwrap()
+            .with_event_sender(crate::agent::EventSender::Frontend(tx));
+        let session = Session::new("status".to_owned(), Arc::new(state));
+        let call = ToolCall {
+            id: "wait".to_owned(),
+            kind: "function".to_owned(),
+            function: FunctionCall {
+                name: "bash".to_owned(),
+                arguments: r#"{"command":"exec sleep 60","timeout_ms":0}"#.to_owned(),
+            },
+        };
+        let (_, code) = tokio::time::timeout(
+            Duration::from_secs(10),
+            session.call_tool("t", call, &CancellationToken::new()),
+        )
+        .await
+        .expect("the native timeout should settle the foreground job")
+        .unwrap();
+        assert_eq!(code, Some(FAILURE_EXIT_CODE));
+        let id = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|(event, details)| {
+                matches!(event.msg, EventMsg::ToolCallEnd { .. })
+                    .then_some(details.shell_job_id)
+                    .flatten()
+            })
+            .expect("live native shell ID");
+        assert_eq!(
+            session.shell_jobs.status(id),
+            Some(ShellJobStatus::TimedOut)
+        );
+        assert!(session.shell_jobs.list().is_empty());
     }
 
     /// The host's note about an attachment it dropped is its own edit of the

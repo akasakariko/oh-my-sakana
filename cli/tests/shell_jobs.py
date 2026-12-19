@@ -70,14 +70,18 @@ def check(binary, root, port):
             def rows(data):
                 plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
                 compact = b"".join(plain.split())
-                for match in re.finditer(rb"#(\d+)running\d+sflock-x(alpha|beta)\.lease", compact):
+                for match in re.finditer(rb"#(\d+)active\d+sflock-x(alpha|beta)\.lease", compact):
                     ids[match[2].decode()] = match[1].decode()
                 return set(ids) == {"alpha", "beta"}
 
             see("both owned shell job IDs", matches=rows)
             assert ids["alpha"] != ids["beta"]
+            submit("/jobs status 999999")
+            see("No known status for shell job #999999")
+            submit("/jobs status #" + ids["beta"])
+            see("Shell job #" + ids["beta"] + ": active (shell start not confirmed).")
             submit("/jobs stop 999999")
-            see("is not running in this session")
+            see("is not active in this session")
             assert held(a) and held(b)
             submit("/jobs stop #" + ids["alpha"])
             see("Stop requested for shell job #" + ids["alpha"])
@@ -86,9 +90,13 @@ def check(binary, root, port):
             fcntl.flock(b_gate, fcntl.LOCK_UN)
             see("fixture turn continued")
             submit("/jobs")
-            see("No foreground shell jobs running.")
+            see("No active foreground shell calls.")
+            submit("/jobs status " + ids["alpha"])
+            see("Shell job #" + ids["alpha"] + ": invocation cancelled.")
+            submit("/jobs status " + ids["beta"])
+            see("Shell job #" + ids["beta"] + ": process or launcher reported code 0.")
             submit("/jobs stop " + ids["alpha"])
-            see("is not running in this session")
+            see("is not active in this session")
     log, = (work / ".sakana/sessions").glob("*.jsonl")
     tools = {r["tool_call_id"]: r for r in map(json.loads, log.read_text().splitlines())
              if r.get("role") == "tool"}
