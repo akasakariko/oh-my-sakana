@@ -3,6 +3,7 @@
 //! no IO and no session — so the schema is testable (and reusable by a
 //! future batch surface) without running a turn.
 
+use sakanacode_core::protocol::ToolInterruption;
 use serde_json::{json, Value};
 
 use crate::web_search::{describe, Search};
@@ -25,6 +26,7 @@ pub enum CommandPhase<'a> {
     Finished {
         output: &'a str,
         exit_code: Option<i32>,
+        interruption: Option<ToolInterruption>,
     },
 }
 
@@ -32,8 +34,15 @@ pub enum CommandPhase<'a> {
 pub fn command_execution(id: &str, tool: &str, args: &str, phase: CommandPhase<'_>) -> Value {
     let (output, exit_code, status) = match phase {
         CommandPhase::Started => ("", None, "in_progress"),
-        CommandPhase::Finished { output, exit_code } => {
-            let failed = exit_code.is_some_and(|code| code != 0);
+        CommandPhase::Finished {
+            output,
+            exit_code,
+            interruption,
+        } => {
+            // An acknowledged interruption has no process exit code. A
+            // successful tool may also return no exit code, so use the host
+            // signal rather than guessing from the output or turn status.
+            let failed = interruption.is_some() || exit_code.is_some_and(|code| code != 0);
             (
                 output,
                 exit_code,
@@ -178,6 +187,7 @@ mod tests {
             CommandPhase::Finished {
                 output: "ok",
                 exit_code: Some(0),
+                interruption: None,
             },
         );
         assert_eq!(done["id"], "item_0");
@@ -189,6 +199,7 @@ mod tests {
             CommandPhase::Finished {
                 output: "boom",
                 exit_code: Some(2),
+                interruption: None,
             },
         );
         assert_eq!(failed["id"], "item_1");

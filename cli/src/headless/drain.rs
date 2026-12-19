@@ -6,10 +6,10 @@
 
 use std::collections::HashMap;
 
-use sakanacode_core::protocol::{Event, EventMsg};
+use sakanacode_core::protocol::{Event, EventMsg, ToolInterruption};
 use sakanacode_core::session::client::Conversation;
 use serde_json::{json, Value};
-use tokio::io::{AsyncWriteExt, Stdout};
+use tokio::io::{AsyncWrite, AsyncWriteExt, Stdout};
 
 use super::event_log::EventLog;
 use super::schema::{
@@ -32,14 +32,21 @@ pub async fn drain_turn(
     out: &mut Stdout,
     log: &mut EventLog,
 ) -> (i32, String, Metrics) {
-    drain_events(async || convo.next_event().await, sub_id, opts, out, log).await
+    drain_events(
+        async || convo.next_event_with_interruption().await,
+        sub_id,
+        opts,
+        out,
+        log,
+    )
+    .await
 }
 
 async fn drain_events(
-    mut next_event: impl std::ops::AsyncFnMut() -> Option<Event>,
+    mut next_event: impl std::ops::AsyncFnMut() -> Option<(Event, Option<ToolInterruption>)>,
     sub_id: &str,
     opts: &Options,
-    out: &mut Stdout,
+    out: &mut (impl AsyncWrite + Unpin),
     log: &mut EventLog,
 ) -> (i32, String, Metrics) {
     let mut exit_code = 0;
@@ -64,7 +71,7 @@ async fn drain_events(
     // The continuation the host announced, until it starts or is dropped.
     let mut awaiting_continuation: Option<String> = None;
 
-    while let Some(ev) = next_event().await {
+    while let Some((ev, interruption)) = next_event().await {
         log.append(&ev);
         // The host abandoned the continuation it announced: the run is over.
         if let EventMsg::AutoContinuationDropped {
@@ -177,7 +184,7 @@ async fn drain_events(
                         .unwrap_or_else(|| (items.next(), String::new(), String::new()));
                     Some(json!({
                         "type": "item.completed",
-                        "item": command_execution(&id, &tool, &args, CommandPhase::Finished { output, exit_code: *code }),
+                        "item": command_execution(&id, &tool, &args, CommandPhase::Finished { output, exit_code: *code, interruption }),
                     }))
                 }
                 // Informational: the core is retrying a transient API failure.
@@ -336,7 +343,12 @@ async fn drain_events(
 
 /// Emit the run's one terminal: a JSON line under `--json`, else a stderr
 /// note. For the chain-settling paths, which end the run outside the match.
-async fn emit_terminal(out: &mut Stdout, opts: &Options, line: Value, note: &str) {
+async fn emit_terminal(
+    out: &mut (impl AsyncWrite + Unpin),
+    opts: &Options,
+    line: Value,
+    note: &str,
+) {
     if opts.json {
         let _ = out.write_all(line.to_string().as_bytes()).await;
         let _ = out.write_all(b"\n").await;
@@ -386,7 +398,7 @@ fn with_breaks(mut text: String, breaks: &[usize]) -> String {
 /// Report settled web searches: codex `web_search` items under `--json`,
 /// else notes on stderr.
 async fn report_searches(
-    out: &mut Stdout,
+    out: &mut (impl AsyncWrite + Unpin),
     opts: &Options,
     items: &mut ItemIds,
     searches: Vec<Search>,
@@ -409,7 +421,7 @@ async fn report_searches(
 }
 
 /// Terminate the stdout payload with a trailing newline.
-async fn finish_line(out: &mut Stdout) {
+async fn finish_line(out: &mut (impl AsyncWrite + Unpin)) {
     let _ = out.write_all(b"\n").await;
     let _ = out.flush().await;
 }
@@ -417,6 +429,89 @@ async fn finish_line(out: &mut Stdout) {
 #[cfg(test)]
 mod tests {
     use super::{with_breaks, without_pragmas};
+
+    #[tokio::test]
+    async fn headless_json_distinguishes_cancelled_and_empty_tools() {
+        use super::{drain_events, Event, EventLog, EventMsg, Options, ToolInterruption};
+        use serde_json::Value;
+
+        let opts = Options {
+            json: true,
+            output_last_message: None,
+            store: std::sync::Arc::new(sakanacode_core::session::store::SessionStore::in_memory()),
+            resume: None,
+        };
+        let event = |msg| Event {
+            id: "turn".into(),
+            sender_id: "agent".into(),
+            msg,
+        };
+        let mut events = vec![(event(EventMsg::TurnStarted), None)];
+        for (call_id, tool, output, exit_code, interruption) in [
+            ("empty", "tool", "", None, None),
+            ("success", "bash", "build passed", Some(0), None),
+            ("failure", "bash", "build failed", Some(2), None),
+            (
+                "cancelled",
+                "bash",
+                "build cancelled",
+                None,
+                Some(ToolInterruption::Cancelled),
+            ),
+        ] {
+            events.push((
+                event(EventMsg::ToolCallBegin {
+                    call_id: call_id.into(),
+                    tool: tool.into(),
+                    args: "{}".into(),
+                }),
+                None,
+            ));
+            events.push((
+                event(EventMsg::ToolCallEnd {
+                    call_id: call_id.into(),
+                    output: output.into(),
+                    exit_code,
+                    images: Vec::new(),
+                }),
+                interruption,
+            ));
+        }
+        events.push((event(EventMsg::TurnAborted), None));
+
+        let mut events = events.into_iter();
+        let mut stdout = Vec::new();
+        let mut log = EventLog::from_file(std::path::Path::new("unused"), None);
+        let (exit, _, _) =
+            drain_events(async || events.next(), "turn", &opts, &mut stdout, &mut log).await;
+
+        assert_eq!(exit, 130);
+        let lines: Vec<Value> = std::str::from_utf8(&stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines[0]["type"], "turn.started");
+        assert_eq!(lines[9]["type"], "turn.failed");
+        assert_eq!(lines[9]["error"]["message"], "interrupted");
+        for (pair, status, output, code) in [
+            (1, "completed", "", None),
+            (3, "completed", "build passed", Some(0)),
+            (5, "failed", "build failed", Some(2)),
+            (7, "failed", "build cancelled", None),
+        ] {
+            let start = &lines[pair];
+            let end = &lines[pair + 1];
+            assert_eq!(start["type"], "item.started");
+            assert_eq!(start["item"]["status"], "in_progress");
+            assert_eq!(end["type"], "item.completed");
+            assert_eq!(start["item"]["id"], end["item"]["id"]);
+            assert_eq!(end["item"]["aggregated_output"], output);
+            assert_eq!(end["item"]["exit_code"], serde_json::json!(code));
+            assert_eq!(end["item"]["status"], status, "{output}");
+        }
+    }
 
     #[tokio::test]
     async fn a_closed_stream_flushes_the_last_delta_before_returning_failure() {
@@ -438,7 +533,7 @@ mod tests {
             },
         });
         let (exit, _, _) = drain_events(
-            async || events.take(),
+            async || events.take().map(|event| (event, None)),
             "turn",
             &opts,
             &mut tokio::io::stdout(),
