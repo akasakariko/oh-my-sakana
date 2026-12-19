@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 from threading import Thread
 
@@ -89,7 +90,12 @@ def exercise(work, web, port, stem, asset, requests):
         )
 
     newer = web / "download" / f"v{NEW}"
-    package(build(ROOT / "cli/Cargo.toml", NEW), newer)
+    candidate = build(ROOT / "cli/Cargo.toml", NEW)
+    # This is the unchanged, release-stamped CLI. The startup fixture serves
+    # only metadata and errors over loopback TLS, never an executable.
+    subprocess.run([sys.executable, ROOT / "cli/tests/startup_update.py", candidate],
+                   cwd=ROOT, check=True, timeout=180)
+    package(candidate, newer)
 
     # An isolated copy lets us test the public binary's exact CLI/update path
     # without adding a configurable feed to the real updater.

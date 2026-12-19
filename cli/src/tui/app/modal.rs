@@ -33,6 +33,10 @@ pub(super) enum Panel {
     Help(Vec<ExtCmd>),
     /// `/model` and `/effort`: choose a model and effort.
     Model(ModelPicker),
+    Update {
+        version: semver::Version,
+        selected: usize,
+    },
     /// Keep the proposal visible above these choices.
     Plan(super::plan::Decision, String),
 }
@@ -91,6 +95,9 @@ impl Modal {
 
     fn title(&self) -> String {
         match &self.panel {
+            Panel::Update { version, .. } => {
+                format!("OMS update: {} → {version}", crate::update::VERSION)
+            }
             Panel::Diff(_) => "Working tree diff".into(),
             Panel::Rewind(_) => "Rewind conversation".into(),
             Panel::Usage(_) => "Usage".to_string(),
@@ -111,6 +118,16 @@ impl Modal {
         };
         match &self.panel {
             Panel::Diff(_) | Panel::Rewind(_) => unreachable!("panel renders only its viewport"),
+            Panel::Update { selected, .. } => ["Update now", "Skip for now", "Skip this version"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    Line::from(vec![
+                        ui::marker(index == *selected),
+                        Span::styled(label, ui::name_style(index == *selected)),
+                    ])
+                })
+                .collect(),
             Panel::Usage(None) => quiet("Checking usage…"),
             // Core reports a provider without a quota API and a failed query
             // alike as an empty quota, so one line covers both.
@@ -145,6 +162,7 @@ impl Modal {
         let room = |keys: &[Line]| (max_rows as usize).saturating_sub(3 + keys.len()).max(1);
         // A list follows its selection instead of scrolling by hand.
         let choice = match &self.panel {
+            Panel::Update { selected, .. } => Some((*selected, "select", "skip for now")),
             Panel::Model(picker) => Some((picker.selected(), picker.enter_verb(), "cancel")),
             Panel::Plan(decision, _) => Some((decision.index(), "select", "keep planning")),
             _ => None,

@@ -287,6 +287,13 @@ Built-in [DeepSeek, OpenCode Go and Command Code GOAT](../docs/PROVIDER_PRESETS.
 
 ## Updates
 
+On an interactive release build, OMS checks its GitHub Releases metadata in the
+background. Choose **Update now** to run the manual updater, **Skip for now**
+(or Esc) to continue, or **Skip this version** to remember only the offered
+release across workspaces. Typing before the check finishes takes precedence.
+There is no startup check for source builds, headless/JSON output, non-terminal
+input/output or `--deny-network`.
+
 For a [prebuilt installation](../README.md#install), run `oms update --check`
 to compare versions without downloading the archive. Run `oms update` to
 install a newer stable release. OMS verifies the archive checksum and

@@ -57,6 +57,14 @@ impl App {
             let row = self.store.get(&self.session_id).ok().flatten();
             self.has_turns = row.is_some_and(|row| row.turns > 0);
         }
+        if matches!(ev.msg, EventMsg::TurnStarted)
+            && matches!(
+                self.modal.as_ref().map(|m| &m.panel),
+                Some(super::modal::Panel::Update { .. })
+            )
+        {
+            self.modal = None;
+        }
         let matches_active = self.op.matches(&ev.id);
         // A queued prompt or continuation can start without send_prompt.
         if matches!(ev.msg, EventMsg::TurnStarted)

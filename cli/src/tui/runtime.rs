@@ -40,6 +40,7 @@ struct Runtime {
     term_rx: TerminalEvents,
     /// Model discovery's one answer; `None` once it has arrived or failed.
     models_rx: Option<mpsc::UnboundedReceiver<String>>,
+    startup_update: Option<oneshot::Receiver<semver::Version>>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     tick: tokio::time::Interval,
@@ -148,6 +149,11 @@ impl Runtime {
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
+                    // Once the user starts working, a late network response must
+                    // never take input away (including after their turn finishes).
+                    if matches!(ev, CtEvent::Key(_) | CtEvent::Paste(_) | CtEvent::Mouse(_)) {
+                        self.startup_update = None;
+                    }
                     // Middleware publishes commands asynchronously after the session
                     // starts. Refresh before handling input so a completed list is
                     // available to both the palette and command dispatch.
@@ -180,6 +186,13 @@ impl Runtime {
                     self.app.catalog_arrived(&changed);
                 } else {
                     self.models_rx = None;
+                }
+            },
+            version = async { self.startup_update.as_mut().expect("guarded").await },
+                if self.startup_update.is_some() => {
+                self.startup_update = None;
+                if let Ok(version) = version {
+                    self.app.offer_update(version);
                 }
             },
             quota = async { self.quota_rx.as_mut().expect("guarded").await },
@@ -272,6 +285,20 @@ impl Runtime {
             Request::WithdrawPending { id, edit } => {
                 let result = self.convo.withdraw_pending(&id);
                 self.app.pending_result(&id, edit, result);
+            }
+            Request::Update(version) => {
+                // Manual update owns stdout/stderr for download progress. Resume
+                // this same session regardless of the install outcome.
+                self.input.pause();
+                super::terminal::restore();
+                let result = crate::update::install_confirmed(&version).await;
+                let resumed = self.guard.resume();
+                self.input.resume();
+                resumed?;
+                self.screen.reset();
+                self.refresh_size();
+                self.app
+                    .note(crate::update::install_notice(&version, result));
             }
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
@@ -705,15 +732,19 @@ async fn prepare_client(settings: &mut ClientSettings, fresh: bool) -> Result<Ll
 
 /// The session event loop. Chat, tool details and the in-session picker
 /// share one alternate screen, including while a response is streaming.
-pub(super) async fn run(
+pub(crate) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
-    allow_network: bool,
     settings: ClientSettings,
     engine: Option<String>,
-    resume: super::Resume,
+    launch: super::Launch,
     store: Arc<SessionStore>,
 ) -> Result<()> {
+    let super::Launch {
+        resume,
+        allow_network,
+        json,
+    } = launch;
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     let middleware_notes = super::middleware_notes(&cwd);
@@ -894,6 +925,7 @@ pub(super) async fn run(
         input,
         term_rx,
         models_rx,
+        startup_update: crate::update::check_at_launch(allow_network && !json),
         quota_rx: None,
         tick,
         resize_hold: None,

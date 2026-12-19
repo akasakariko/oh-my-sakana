@@ -1,0 +1,197 @@
+"""Launch a release-stamped OMS in real PTYs against a metadata-only HTTPS fixture.
+
+OMS_RELEASE_TAG=v1.0.0 cargo build --manifest-path cli/Cargo.toml --locked
+python3 cli/tests/startup_update.py cli/target/debug/oms
+
+The proxy only serves two pinned GitHub hosts on loopback; it never forwards
+requests or serves executable bytes. Use a second source binary as --source
+to also verify its offline startup. No changes to the system CA or user HOME.
+"""
+import argparse
+import contextlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+
+from login_picker import terminal, visible
+from provider_presets import ephemeral_tls, QuietHandler
+
+HOSTS = ("api.github.com", "github.com")
+LATEST = "/repos/akasakariko/oh-my-sakana/releases/latest"
+
+
+class Proxy(QuietHandler):
+    def do_CONNECT(self):
+        if self.path not in [host + ":443" for host in HOSTS]:
+            return self.send_error(403)
+        self.send_response_only(200, "Connection Established")
+        self.end_headers()
+        # Starting a draft cancels discovery, including during its TLS handshake.
+        try:
+            sock = self.server.tls.wrap_socket(self.connection, server_side=True)
+        except (ssl.SSLEOFError, ConnectionResetError):
+            return
+        with sock:
+            Metadata(sock, self.client_address, self.server)
+
+
+class Metadata(QuietHandler):
+    def do_GET(self):
+        host = self.headers["Host"].removesuffix(":443")
+        self.server.requests.append((host, self.path))
+        if host != HOSTS[0] or self.path != LATEST:
+            return self.send_error(503)  # checksum fails, never serve an archive
+        version = self.server.version
+        if self.server.wait:
+            self.server.wait.wait(6)
+        if not version:
+            return self.send_error(503)
+        body = json.dumps({"tag_name": "v" + version, "draft": False, "prerelease": False}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        with contextlib.suppress(ConnectionError):
+            self.wfile.write(body)
+
+
+def exercise(binary, source, root, server):
+    binary = os.path.abspath(binary)
+    version = subprocess.check_output([binary, "--version"], text=True).split()[1]
+    # A private copy named oms: even an unexpected installer cannot touch the
+    # input binary. Only the installed patch/version comes from the program.
+    exe = root / "oms"
+    shutil.copyfile(binary, exe)
+    exe.chmod(0o700)
+    newer = str(int(version.split(".")[0]) + 1) + ".0.0"
+    next_version = newer[:-1] + "1"
+    server.version = newer
+    server.wait = None
+    server.requests = []
+    home = root / "home"
+    home.mkdir()
+    work = [root / "workspace-a", root / "workspace-b"]
+    for path in work:
+        path.mkdir()
+    env = {"PATH": os.defpath, "HOME": str(home), "SAKANA_HOME": str(home / ".sakana"),
+           "TERM": "xterm-256color", "SAKANA_THEME": "dark",
+           "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}",
+           "SSL_CERT_FILE": str(root / "ca.pem")}
+    if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+        env["XDG_CACHE_HOME"] = cache
+    skip = home / ".sakana" / "skipped-release"
+
+    def launch(*args, idx=0, program=exe):
+        return terminal(str(program), env, work[idx], *args)
+
+    def offer(see):
+        see(f"OMS update: {version} → {server.version}", timeout=8)
+        for label in ("Update now", "Skip for now", "Skip this version"):
+            see(label, timeout=2)
+
+    def quiet(see, stream, duration=.6):
+        deadline = time.monotonic() + duration
+        see("quiet startup", timeout=duration+3, matches=lambda _: time.monotonic() >= deadline)
+        assert not visible(stream, "Skip this version")
+
+    for key in (b"\r", b"\x1b"):
+        with launch() as (send, see, paste, _, _stream):
+            offer(see)
+            send(key)
+            paste("still editing")
+            see("still editing")
+            assert not skip.exists()
+    with launch() as (send, see, _, _submit, _stream):
+        offer(see)
+        send(b"\x1b[B")
+        time.sleep(.08)
+        send(b"\r")
+        deadline = time.monotonic() + 3
+        while not skip.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert skip.read_text().strip() == newer
+    with launch(idx=1) as (_, see, _, _submit, stream):
+        see("Use /login")
+        quiet(see, stream)
+    check = subprocess.run([exe, "update", "--check"], env=env, cwd=work[1],
+                           capture_output=True, check=True, timeout=10)
+    assert f"Run `oms update` to install {newer}".encode() in check.stdout
+    assert all(req == (HOSTS[0], LATEST) for req in server.requests)
+    manual = subprocess.run([exe, "update"], env=env, cwd=work[1], capture_output=True, timeout=10)
+    assert manual.returncode != 0 and server.requests[-1][1].endswith(".sha256")
+    server.requests.clear()
+    server.version = next_version
+    with launch(idx=1) as (send, see, paste, _, _stream):
+        offer(see)
+        send(b"\x1b[A")
+        time.sleep(.08)
+        send(b"\r")
+        see("Update failed:", timeout=8)
+        see("Continuing with OMS " + version)
+        paste("working after failure")
+        see("working after failure")
+        assert server.requests[-1][1].endswith(".sha256")
+    # If another release wins the race, explicit consent does not transfer to it.
+    server.requests.clear()
+    with launch() as (send, see, _, _submit, _stream):
+        offer(see)
+        server.version = next_version[:-1] + "2"
+        send(b"\x1b[A")
+        time.sleep(.08)
+        send(b"\r")
+        see("Latest release changed")
+        assert server.requests == [(HOSTS[0], LATEST)] * 2
+
+    for result in (version, None):
+        server.version = result
+        with launch() as (_, see, _, _submit, stream):
+            see("Use /login")
+            quiet(see, stream)
+    server.version = newer[:-1] + "3"
+    server.wait = threading.Event()
+    with launch() as (send, see, paste, _, stream):
+        see("Use /login")
+        paste("my unsent draft")
+        see("my unsent draft")
+        server.wait.set()
+        quiet(see, stream)
+        send(b"!")
+        see("my unsent draft!")
+    server.wait = None
+    for args, program in [(("--deny-network",), exe), (("--json",), exe)] + (
+            [((), os.path.abspath(source))] if source else []):
+        count = len(server.requests)
+        with launch(*args, program=program) as (_, see, _, _submit, stream):
+            see("Use /login")
+            quiet(see, stream)
+        assert len(server.requests) == count
+    for args in (["install"], ["--version"], ["-p", "fixture", "--json"], []):
+        count = len(server.requests)
+        proc = subprocess.run([exe, *args], env=env, cwd=work[1], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        assert b"Skip this version" not in proc.stdout + proc.stderr and len(server.requests) == count
+    assert skip.read_text().strip() == newer
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("--source")
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+            server.tls = ephemeral_tls(root, HOSTS)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                exercise(options.binary, options.source, root, server)
+            finally:
+                server.shutdown()
+    print("Interactive update prompt, restart/skip, pinning and fail-quiet checks passed.")

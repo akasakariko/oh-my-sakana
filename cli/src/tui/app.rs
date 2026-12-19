@@ -108,6 +108,8 @@ pub enum Request {
     },
     /// Inspect native foreground shells, or stop exactly one without cancelling the turn.
     ShellJobs(Option<u64>),
+    /// Install only the stable release selected in the launch prompt.
+    Update(semver::Version),
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }
@@ -460,6 +462,22 @@ impl App {
     /// The live permission mode (read by `tui::run` on a restart).
     pub fn mode(&self) -> PermissionMode {
         self.mode
+    }
+
+    /// Never displace a draft, another panel, or a turn.
+    pub(super) fn offer_update(&mut self, version: semver::Version) {
+        if !self.is_busy()
+            && self.modal.is_none()
+            && self.composer.is_empty()
+            && self.composer.images().next().is_none()
+            && self.history_search.is_none()
+            && self.tool_view.is_none()
+        {
+            self.modal = Some(Modal::new(modal::Panel::Update {
+                version,
+                selected: 1,
+            }));
+        }
     }
 
     /// What the app asked `tui::run` to do since the last call, if anything.
