@@ -84,7 +84,8 @@ def check(binary, root, port):
                     proc.kill()
 
     events = [json.loads(line) for line in stdout.splitlines()]
-    assert events[-1] == {"type": "turn.failed", "error": {"message": "interrupted"}}, events
+    assert events[-1]["type"] == "turn.failed", events
+    assert events[-1]["error"]["message"] == "interrupted", events
     records = map(json.loads, Path(events[0]["transcript"]).read_text().splitlines())
     result, = [r for r in records if r.get("role") == "tool" and r.get("tool_call_id") == "build"]
     assert result.get("tool_interruption") == "cancelled" and result.get("exit_code") is None, result

@@ -32,6 +32,8 @@ mod tasks;
 #[cfg(test)]
 mod testing;
 
+pub(crate) use process_output::CommandTimeout;
+
 use std::sync::Arc;
 
 use super::registry::{ModuleSpec, ToolRegistry};

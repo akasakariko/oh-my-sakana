@@ -1898,6 +1898,7 @@ impl Session {
             cap_tool_output(&mut output, max_bytes);
             (output, exit_code, Vec::new())
         } else {
+            let mut prior_edits = Vec::new();
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
                 .dispatch_in_turn(
@@ -1916,8 +1917,20 @@ impl Session {
                     // can rewrite the tool's textual result.
                     let cancelled = e.is::<ToolCancelled>();
                     interruption = cancelled.then_some(ToolInterruption::Cancelled);
+                    let output = e
+                        .downcast_ref::<crate::tools::builtins::CommandTimeout>()
+                        .map_or_else(
+                            || format!("error: {e:#}"),
+                            |timeout| {
+                                let (output, clipped) = timeout.render("error: ", max_bytes);
+                                if clipped {
+                                    prior_edits.push(ToolResultEdit::TRUNCATED);
+                                }
+                                output
+                            },
+                        );
                     (
-                        format!("error: {e:#}"),
+                        output,
                         (!cancelled).then_some(FAILURE_EXIT_CODE),
                         Vec::new(),
                         Vec::new(),
@@ -1932,7 +1945,9 @@ impl Session {
             // The attachment is gone before any handler runs, so the log starts
             // with it. Its note is appended after the handlers that may change
             // the result, where none can erase it.
-            let dropped = image_notice.is_some();
+            if image_notice.is_some() {
+                prior_edits.push(ToolResultEdit::ATTACHMENT_DROPPED);
+            }
             let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
             // The host's own edits run inside the pass: after the handlers
             // that may change the result and before those that cannot, so the
@@ -1947,7 +1962,7 @@ impl Session {
                     success,
                     &used,
                     crate::middleware::runtime::ToolResultTarget::Model,
-                    Vec::from_iter(dropped.then_some(ToolResultEdit::ATTACHMENT_DROPPED)),
+                    prior_edits,
                     |output| {
                         let mut edits = Vec::new();
                         output.push_str(image_notice.as_deref().unwrap_or_default());
