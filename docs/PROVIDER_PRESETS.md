@@ -9,6 +9,10 @@ browser sign-ins. No additional proxy, SDK, or API key in a config file is neede
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
 | `opencode-go` | `OPENCODE_API_KEY` | `kimi-k3` |
 | `commandcode-goat` | `CMD_API_KEY` | `deepseek/deepseek-v4-flash` |
+| `minimax` | `MINIMAX_API_KEY` | `MiniMax-M4` |
+| `minimax-cn` | `MINIMAX_CN_API_KEY` | `MiniMax-M4` |
+| `minimax-plan` | `MINIMAX_PLAN_KEY` | `MiniMax-M4` |
+| `minimax-cn-plan` | `MINIMAX_CN_PLAN_KEY` | `MiniMax-M4` |
 
 With no providers file, set the API key in your environment, then run e.g.
 `SAKANA_PROVIDER=deepseek oms --model deepseek-flash`. To use more than one,
@@ -68,3 +72,34 @@ The first slash selects the provider; the rest is the wire ID.
 
 Builtin destinations and credential sources are pinned. To target a self-hosted
 gateway, define a separate custom provider with its own URL and key variable.
+
+## MiniMax: choose the region and billing product
+
+Run `/login`, then choose **API key → MiniMax International / China (pay-as-you-go)**
+for a standard API key or **Subscription → MiniMax International / China (M Plan)**
+for a regional M Plan key. The latter uses a masked key, not browser sign-in.
+Then use `/model` to search, or select e.g. `/model minimax-cn-plan/MiniMax-M4`.
+Each choice has a separate saved credential, model selection namespace, and
+environment variable. MiniMax’s [international](https://platform.minimax.io/docs/m-plan/minimax-cli)
+and [China](https://platform.minimax.cn/docs/m-plan/minimax-cli) guides distinguish
+standard keys (`sk-api-…`) from subscription keys (`sk-cp-…`). OMS refuses unknown
+or mismatched key formats locally; key format does not identify the region. It
+never retries with a standard key or switches regions. MiniMax can use purchased
+credit packs after the plan allowance is spent. Check your regional console
+to confirm your account’s entitlement and billing.
+
+Without a providers file, for example, export `MINIMAX_CN_PLAN_KEY` and run:
+
+```sh
+SAKANA_PROVIDER=minimax-cn-plan oms --model minimax-cn-plan/MiniMax-M3.1-Flash -p 'Hello'
+```
+
+OMS uses the [international](https://platform.minimax.io/docs/api-reference/responses-create)
+or [China](https://platform.minimax.cn/docs/api-reference/responses-create) Responses API.
+The picker lists a bundled, tool-capable subset (`MiniMax-M4` and `MiniMax-M3.1-Flash`)
+rather than assuming the service implements model discovery. Both support streaming
+function calls and low/medium/high/xhigh/max reasoning; neither supports “none”.
+The optional US hosting endpoint, other models and hosted tools are not included.
+MiniMax documents third-party subscription use for both
+[international](https://platform.minimax.io/docs/m-plan/other-tools) and
+[China](https://platform.minimax.cn/docs/m-plan/other-tools) accounts.
