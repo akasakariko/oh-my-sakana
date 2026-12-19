@@ -9,7 +9,7 @@ import threading
 import time
 
 from headless_tool_status import Fixture
-from login_picker import terminal
+from login_picker import see_notice_expire, terminal
 
 
 def exercise(binary, root, port):
@@ -59,6 +59,7 @@ def exercise(binary, root, port):
         see("Copied command")
         command = (root / "clipboard").read_text()
         assert "read_file" in command and '"empty"' in command and "fixture-line" not in command
+        see_notice_expire(see, "Copied command")
         send(b"\x1b")  # clear committed search
         time.sleep(.2)
         send(b"f")

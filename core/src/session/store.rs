@@ -51,8 +51,15 @@ ALTER TABLE sessions ADD COLUMN name_is_manual INTEGER NOT NULL DEFAULT 0;
 UPDATE sessions SET name_is_manual = 1 WHERE name IS NOT NULL;
 "#;
 
-const SELECT_SESSION: &str = "SELECT id, project, ui_kind, title, name, model, reasoning_effort, \
-                              turns, created_at, updated_at, name_is_manual, provider FROM sessions";
+const SELECT_SESSION_BY_ID: &str = "SELECT id, project, ui_kind, title, name, model, reasoning_effort, \
+                                    turns, created_at, updated_at, name_is_manual, provider FROM sessions \
+                                    WHERE id = ?1";
+const SELECT_SESSIONS_BY_PROJECT: &str = "SELECT id, project, ui_kind, title, name, model, reasoning_effort, \
+                                          turns, created_at, updated_at, name_is_manual, provider FROM sessions \
+                                          WHERE project = ?1 ORDER BY updated_at DESC, id DESC";
+const SELECT_ALL_SESSIONS: &str = "SELECT id, project, ui_kind, title, name, model, reasoning_effort, \
+                                   turns, created_at, updated_at, name_is_manual, provider FROM sessions \
+                                   ORDER BY updated_at DESC, id DESC";
 
 /// One session, as the index knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +116,9 @@ impl SessionStore {
             .with_context(|| format!("open session store {}", path.display()))?;
         // WAL cannot be set inside a transaction, and each migration runs in one.
         conn.pragma_update(None, "journal_mode", "WAL").ok();
+        conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        conn.pragma_update(None, "temp_store", "MEMORY").ok();
+        conn.pragma_update(None, "cache_size", -16_000i64).ok();
         conn.busy_timeout(BUSY_TIMEOUT)?;
         Self::prepared(conn)
     }
@@ -169,7 +179,7 @@ impl SessionStore {
         let created = transcript::id_millis(id).unwrap_or_else(transcript::now_millis);
         let ui_kind = (!matches!(ui_kind, UiKind::Unknown)).then(|| ui_kind.to_string());
         self.with_conn(|conn| {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO sessions
                    (id, project, ui_kind, model, reasoning_effort, created_at, updated_at, provider)
                  VALUES (?1, ?2, ?3, COALESCE(?4, ''), COALESCE(?5, ''), ?6, ?6, ?7)
@@ -179,8 +189,16 @@ impl SessionStore {
                    provider = CASE WHEN ?4 IS NOT NULL THEN ?7 ELSE provider END,
                    model = COALESCE(?4, model),
                    reasoning_effort = CASE WHEN ?7 IS NOT NULL THEN COALESCE(?5, '') ELSE COALESCE(?5, reasoning_effort) END",
-                params![id, project_key(project), ui_kind, model, effort, created, provider],
-            )?;
+            )?
+            .execute(params![
+                id,
+                project_key(project),
+                ui_kind,
+                model,
+                effort,
+                created,
+                provider
+            ])?;
             Ok(())
         })
     }
@@ -204,14 +222,14 @@ impl SessionStore {
             | Record::TokenUsage { .. } => (0, String::new()),
         };
         self.with_conn(|conn| {
-            conn.execute(
+            conn.prepare_cached(
                 "UPDATE sessions SET
                    updated_at = ?2,
                    turns = turns + ?3,
                    title = CASE WHEN title = '' THEN ?4 ELSE title END
                  WHERE id = ?1",
-                params![id, record.ts(), turn, title],
-            )?;
+            )?
+            .execute(params![id, record.ts(), turn, title])?;
             Ok(())
         })
     }
@@ -220,12 +238,12 @@ impl SessionStore {
     pub fn rename(&self, id: &str, name: &str) -> Result<()> {
         let name = name.trim();
         self.with_conn(|conn| {
-            conn.execute(
+            conn.prepare_cached(
                 "UPDATE sessions SET name = ?2,
                    name_is_manual = ?2 IS NOT NULL
                  WHERE id = ?1",
-                params![id, (!name.is_empty()).then_some(name)],
-            )?;
+            )?
+            .execute(params![id, (!name.is_empty()).then_some(name)])?;
             Ok(())
         })
     }
@@ -241,17 +259,27 @@ impl SessionStore {
             return Ok(false);
         }
         self.with_conn(|conn| {
-            Ok(conn.execute(
-                "UPDATE sessions SET name = ?2 WHERE id = ?1 AND name_is_manual = 0
-                 AND name IS NOT ?2",
-                params![id, title],
-            )? > 0)
+            Ok(conn
+                .prepare_cached(
+                    "UPDATE sessions SET name = ?2 WHERE id = ?1 AND name_is_manual = 0
+                     AND name IS NOT ?2",
+                )?
+                .execute(params![id, title])?
+                > 0)
+        })
+    }
+
+    pub(crate) fn label(&self, id: &str) -> Result<Option<String>> {
+        self.with_conn(|conn| {
+            conn.prepare_cached("SELECT COALESCE(name, title) FROM sessions WHERE id = ?1")?
+                .query_row([id], |r| r.get(0))
+                .optional()
         })
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRow>> {
         self.with_conn(|conn| {
-            conn.prepare(&format!("{SELECT_SESSION} WHERE id = ?1"))?
+            conn.prepare_cached(SELECT_SESSION_BY_ID)?
                 .query_row([id], session_row)
                 .optional()
         })
@@ -259,20 +287,23 @@ impl SessionStore {
 
     /// Sessions of `project`, or of every project, newest activity first.
     pub fn list(&self, project: Option<&Path>) -> Result<Vec<SessionRow>> {
-        self.with_conn(|conn| {
-            conn.prepare(&format!(
-                "{SELECT_SESSION} WHERE ?1 IS NULL OR project = ?1
-                 ORDER BY updated_at DESC, id DESC"
-            ))?
-            .query_map([project.map(project_key)], session_row)?
-            .collect()
+        self.with_conn(|conn| match project {
+            Some(project) => conn
+                .prepare_cached(SELECT_SESSIONS_BY_PROJECT)?
+                .query_map([project_key(project)], session_row)?
+                .collect(),
+            None => conn
+                .prepare_cached(SELECT_ALL_SESSIONS)?
+                .query_map([], session_row)?
+                .collect(),
         })
     }
 
     /// Drop the row. The transcript is the caller's to remove.
     pub fn delete(&self, id: &str) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+            conn.prepare_cached("DELETE FROM sessions WHERE id = ?1")?
+                .execute([id])?;
             Ok(())
         })
     }
@@ -287,35 +318,39 @@ impl SessionStore {
         };
         let key = project_key(project);
         let known: HashSet<String> = self.with_conn(|conn| {
-            conn.prepare("SELECT id FROM sessions WHERE project = ?1")?
+            conn.prepare_cached("SELECT id FROM sessions WHERE project = ?1")?
                 .query_map([&key], |r| r.get(0))?
                 .collect()
         })?;
-        for path in entries.flatten().map(|entry| entry.path()) {
-            if path.extension().is_none_or(|ext| ext != "jsonl") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            // Headless exec writes <id>.events.jsonl beside the transcript for metrics.
-            if id.ends_with(".events") || known.contains(id) {
-                continue;
-            }
-            let Some(summary) = transcript::summarize(&path) else {
-                continue;
-            };
-            let name = std::fs::read_to_string(path.with_extension(NAME_SIDECAR))
-                .ok()
-                .map(|name| name.trim().to_owned())
-                .filter(|name| !name.is_empty());
-            self.with_conn(|conn| {
-                conn.execute(
+        let pending: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "jsonl")
+                    && path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|id| !id.ends_with(".events") && !known.contains(id))
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let rows = summarize_for_backfill(&pending);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
                     "INSERT INTO sessions
                        (id, project, title, name, name_is_manual, turns, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?4 IS NOT NULL, ?5, ?6, ?7)
                      ON CONFLICT(id) DO UPDATE SET project = excluded.project",
-                    params![
+                )?;
+                for (summary, name) in &rows {
+                    stmt.execute(params![
                         summary.id,
                         key,
                         summary.title,
@@ -323,13 +358,58 @@ impl SessionStore {
                         summary.turns as u64,
                         summary.created_ms,
                         summary.updated_ms,
-                    ],
-                )?;
-                Ok(())
-            })?;
-        }
-        Ok(())
+                    ])?;
+                }
+            }
+            tx.commit()
+        })
     }
+}
+
+fn summarize_one_for_backfill(
+    path: &Path,
+) -> Option<(transcript::TranscriptSummary, Option<String>)> {
+    let summary = transcript::summarize(path)?;
+    let name = std::fs::read_to_string(path.with_extension(NAME_SIDECAR))
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    Some((summary, name))
+}
+
+fn summarize_for_backfill(
+    paths: &[PathBuf],
+) -> Vec<(transcript::TranscriptSummary, Option<String>)> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(paths.len());
+    if paths.len() < 4 || workers <= 1 {
+        return paths
+            .iter()
+            .filter_map(|path| summarize_one_for_backfill(path))
+            .collect();
+    }
+    let chunk_size = paths.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|path| summarize_one_for_backfill(path))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(paths.len());
+        for handle in handles {
+            if let Ok(mut part) = handle.join() {
+                out.append(&mut part);
+            }
+        }
+        out
+    })
 }
 
 /// One spelling per directory, so `-C .`, a symlink and the absolute path

@@ -2,6 +2,8 @@
 //!
 //! The composer, palette and activity stay pinned under the scrollable chat.
 
+mod git_branch;
+
 use std::ops::Range;
 use std::path::Path;
 
@@ -397,23 +399,10 @@ pub(super) fn cwd_label(cwd: &Path) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.display().to_string());
-    match git_branch(cwd) {
+    match git_branch::git_branch(cwd) {
         Some(branch) => format!("{name} ({branch})"),
         None => name,
     }
-}
-
-fn git_branch(cwd: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!branch.is_empty()).then_some(branch)
 }
 
 #[cfg(test)]

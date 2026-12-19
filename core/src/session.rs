@@ -209,8 +209,8 @@ pub(crate) fn tool_context<'a>(
         compaction_count: agent.middleware_host().compaction_count(),
         session_title: agent
             .session_store()
-            .and_then(|store| store.get(session_id).ok().flatten())
-            .map_or_default(|row| row.label().to_owned()),
+            .and_then(|store| store.label(session_id).ok().flatten())
+            .unwrap_or_default(),
     }
 }
 
