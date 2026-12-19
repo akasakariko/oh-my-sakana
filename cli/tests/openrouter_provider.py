@@ -37,13 +37,18 @@ class Router(ModelAPI):
         rows = [model(DEFAULT, "Default"), model("fixture/no-tools", "No tools", tools=False),
                 model("fixture/chat-only", "Chat only", endpoint="chat/completions"),
                 model("fixture/vector", "Vector only", output="embeddings")]
-        if key == "Bearer " + KEY:
-            rows.append(model(CHOSEN, "Harbor Coding"))
+        if key == "Bearer " + KEY and not self.server.withdrawn:
+            choice = model(CHOSEN, "Harbor Coding")
+            if self.server.review_cases:
+                choice["reasoning"] = {"mandatory": True, "supported_efforts": ["max", "high", "low"],
+                                       "default_effort": "max"}
+            rows.append(choice)
         self.body(json.dumps({"data": rows}).encode(), "application/json")
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.posts.append(payload.get("model"))
+        self.server.efforts.append(payload.get("reasoning", {}).get("effort"))
         calls = [{"type": "function_call", "id": f"fc_{i}", "call_id": f"call_{i}",
                   "name": "read_file", "arguments": json.dumps({"path": f"part{i}.txt"})}
                  for i in range(2)]
@@ -51,14 +56,16 @@ class Router(ModelAPI):
             assert self.path == "/api/v1/responses" and self.headers["Authorization"] == "Bearer " + KEY
             assert payload["model"] in (DEFAULT, CHOSEN) and payload["stream"]
             assert payload["provider"] == {"require_parameters": True}
-            assert not {"models", "previous_response_id", "reasoning"} & payload.keys()
+            assert not {"models", "previous_response_id"} & payload.keys()
             assert not payload.get("store")
             assert all(t["type"] == "function" for t in payload["tools"])
             assert any(t["name"] == "read_file" for t in payload["tools"])
             items = payload["input"]
             results = {i["call_id"]: i["output"] for i in items if i.get("type") == "function_call_output"}
             events = []
-            if not results:
+            if self.server.review_cases:
+                events.append({"type": "response.output_text.delta", "delta": "fixture complete"})
+            elif not results:
                 for index in (1, 0):
                     events.append({"type": "response.output_item.added", "output_index": index,
                                    "item": dict(calls[index], arguments="")})
@@ -146,6 +153,106 @@ def exercise(binary, root, server):
                       OPENAI_API_KEY="unrelated-test-key"))
     assert failed.returncode != 0 and not server.posts and server.gets == n
     assert not server.errors, server.errors
+    server.offline, server.review_cases = False, True
+    server.efforts.clear()
+    failures = []
+    # Both regression checks run on the same executable even if the other fails.
+    try:
+        effort_env = dict(isolated, SAKANA_HOME=str(root / "effort"))
+        effort_run = run(effort_env, "--model", "openrouter/" + CHOSEN, "--effort", "high")
+        assert effort_run.returncode == 0 and server.efforts == ["high"], server.efforts
+        server.posts.clear()
+        for model_id, effort in [(CHOSEN, "medium"), (DEFAULT, "high")]:
+            rejected = run(effort_env, "--model", "openrouter/" + model_id, "--effort", effort)
+            assert rejected.returncode != 0 and b"effort" in rejected.stdout + rejected.stderr and not server.posts
+        # TUI shows only the exact slug's declared levels and persists the choice.
+        with terminal(binary, env, work) as (send, see, _, submit, _):
+            see("Ask OMS")
+            submit("/effort high")
+            see("high")
+            submit("effort fixture")
+            see("fixture complete")
+            assert server.efforts[-1] == "high", server.efforts
+            submit("/model openrouter/" + DEFAULT)
+            see("Model")
+            submit("no-effort fixture")
+            see("fixture complete")
+            assert server.posts[-1] == DEFAULT and server.efforts[-1] is None
+            submit("/model openrouter/" + CHOSEN)
+            see("Model")
+            submit("default-effort fixture")
+            see("fixture complete")
+            assert server.posts[-1] == CHOSEN and server.efforts[-1] == "max"
+    except AssertionError as exc:
+        failures.append(f"published exact effort: {exc}")
+    server.posts.clear()
+    server.withdrawn = True
+    # The earlier ordinary /model selection in state.json is the only startup
+    # hint. The replacement happens to be available to the very same account.
+    try:
+        n = server.gets
+        with terminal(binary, env, work) as (send, see, _, submit, _):
+            see("Ask OMS")
+            deadline = time.monotonic() + 15
+            while server.gets == n and time.monotonic() < deadline:
+                time.sleep(.05)
+            assert server.gets > n, "restart did not discover the new catalog"
+            time.sleep(.45)
+            submit("do not substitute a different model")
+            see("reselection or unexpected answer", timeout=30,
+                matches=lambda frame: visible(frame, "fixture complete") or visible(frame, "/model"))
+            time.sleep(.15)
+            assert not server.posts, f"sent the saved choice's prompt to {server.posts}"
+            # A blocked submit may leave the draft in the composer.
+            send(b"\x15")
+            submit("/model openrouter/" + DEFAULT)
+            see("Model")
+            submit("explicit replacement")
+            see("fixture complete")
+            assert server.posts == [DEFAULT]
+    except AssertionError as exc:
+        failures.append(f"withdrawn saved selection: {exc}; POSTs={server.posts}")
+    # In a cold generic-only installation a fully qualified OpenRouter ID
+    # must not become a literal slug (and send the prompt to the wrong account).
+    class Other(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            self.server.requests.append(("GET", self.path))
+            self.send_error(404)
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.requests.append(("POST", payload["model"]))
+            data = b'data: {"type":"response.output_text.delta","delta":"generic explicit"}\n\ndata: {"type":"response.completed","response":{}}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    try:
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Other) as other:
+            other.requests = []
+            threading.Thread(target=other.serve_forever, daemon=True).start()
+            cold = root / "generic-only"
+            cold.mkdir()
+            config = {"providers": [{"id": "generic", "base_url": f"http://127.0.0.1:{other.server_port}",
+                                     "reasoning_efforts": [], "env_keys": {"api_key": "GENERIC_TEST_KEY"}}]}
+            (cold / "providers.json").write_text(json.dumps(config))
+            generic_env = dict(env, SAKANA_HOME=str(cold), GENERIC_TEST_KEY="generic-only-test")
+            slug = "openrouter/" + CHOSEN
+            for change in ({}, {"OPENROUTER_API_KEY": ""}, {"SAKANA_PROVIDER": "openrouter"},
+                           {"SAKANA_PROVIDER": "generic"}):
+                wrong = run(dict(generic_env, **change), "--model", slug)
+                assert wrong.returncode != 0 and not other.requests, f"wrong destination: {other.requests}"
+            right = run(generic_env, "--model", "generic/" + slug)
+            assert right.returncode == 0 and ("POST", slug) in other.requests, other.requests
+            other.shutdown()
+    except AssertionError as exc:
+        failures.append(f"cold OpenRouter namespace: {exc}")
+    assert not failures, "; ".join(failures)
     for path in (home / ".sakana").rglob("*"):
         if path.is_file():
             assert KEY.encode() not in path.read_bytes()
@@ -157,7 +264,8 @@ if __name__ == "__main__":
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as server:
             server.hosts, server.model_api = {HOST}, Router
             server.tls = ephemeral_tls(root, server.hosts)
-            server.errors, server.posts, server.gets, server.offline = [], [], 0, False
+            server.errors, server.posts, server.efforts, server.gets = [], [], [], 0
+            server.offline = server.withdrawn = server.review_cases = False
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 exercise(os.path.abspath(sys.argv[1]), root, server)
