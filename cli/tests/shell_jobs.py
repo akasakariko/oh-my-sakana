@@ -65,17 +65,21 @@ def check(binary, root, port):
             submit("run the two disposable builds")
             until(lambda: held(a) and held(b), "two shells must acquire their own lease", 80)
             submit("/jobs")
-            ids = {}
+            ids, processes = {}, {}
 
             def rows(data):
                 plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
                 compact = b"".join(plain.split())
-                for match in re.finditer(rb"#(\d+)running\d+sflock-x(alpha|beta)\.lease", compact):
-                    ids[match[2].decode()] = match[1].decode()
+                row = rb"#(\d+)(running|launcheractive\(shellunconfirmed\))\d+sflock-x(alpha|beta)\.lease"
+                for match in re.finditer(row, compact):
+                    name = match[3].decode()
+                    ids[name] = match[1].decode()
+                    processes[name] = match[2]
                 return set(ids) == {"alpha", "beta"}
 
             see("both owned shell job IDs", matches=rows)
             assert ids["alpha"] != ids["beta"]
+            assert processes["alpha"] == processes["beta"]
             submit("/jobs stop 999999")
             see("is not running in this session")
             assert held(a) and held(b)
@@ -87,6 +91,22 @@ def check(binary, root, port):
             see("fixture turn continued")
             submit("/jobs")
             see("No foreground shell jobs running.")
+
+            def recent_rows(data):
+                plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
+                compact = b"".join(plain.split())
+                # workspace-write can select either a direct Landlock child or
+                # an outer bwrap process. Its exit must match what was observed.
+                if processes["beta"] == b"running":
+                    stopped, done = "cancelled", "completed(exit0)"
+                else:
+                    stopped, done = "cancelled(shellunconfirmed)", "launcherexit0(shellunconfirmed)"
+                return all(row.encode() in compact for row in (
+                    f'#{ids["alpha"]}{stopped}bash',
+                    f'#{ids["beta"]}{done}bash',
+                ))
+
+            see("both finished shell job IDs and outcomes", matches=recent_rows)
             submit("/jobs stop " + ids["alpha"])
             see("is not running in this session")
     log, = (work / ".sakana/sessions").glob("*.jsonl")

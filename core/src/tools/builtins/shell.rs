@@ -53,7 +53,8 @@ define_tool!(
     },
     required = ["command"],
     spec_fn = bash_spec,
-    async fn bash(args, cwd, policy, cancel) {
+    async fn bash(args, cwd, policy, cancel, turn) {
+        let observation = turn.as_ref().and_then(|v| v.shell_observation.as_deref());
         let workdir = args
             .workdir
             .map_or_else(|| cwd.clone(), |w| cwd.join(&w).clean());
@@ -61,8 +62,8 @@ define_tool!(
         let started = std::time::Instant::now();
         // kill_on_drop: if cancel wins the select, the run future drops the child
         // and the OS process is killed instead of leaking past the interrupt.
-        let mut child = sandbox::command(&policy, &workdir, "bash")?
-            .arg("-c")
+        let mut cmd = sandbox::command(&policy, &workdir, "bash")?;
+        let mut child = cmd.arg("-c")
             .arg(&args.command)
             .current_dir(&workdir)
             .stdout(Stdio::piped())
@@ -70,6 +71,9 @@ define_tool!(
             .kill_on_drop(true)
             .spawn()
             .context("spawn bash")?;
+        if let Some(observation) = observation {
+            observation.started_command(&cmd, "bash");
+        }
         // So is everything bash started: the sandbox makes bash lead its own
         // process group, killed whole when `tree` drops.
         let tree = ProcessTree::of(&child);
@@ -82,9 +86,16 @@ define_tool!(
             std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let wait = async { child.wait().await.map(|s| s.code().unwrap_or(-1)) };
+        let mut observed_exit = None;
+        let wait = async {
+            observed_exit = child.wait().await?.code();
+            Ok(observed_exit.unwrap_or(-1))
+        };
         let (stdout, stderr, code) = collect(stdout, stderr, wait, &cancel, timeout).await?;
         tree.release();
+        if let Some(observation) = observation {
+            observation.exited(observed_exit);
+        }
         Ok(ToolOutput {
             // Line 1 must stay `exit code N`: cli's transcript replay parses it.
             // Line 2 is `elapsed N.Ns`, timed from spawn so sandbox setup counts.

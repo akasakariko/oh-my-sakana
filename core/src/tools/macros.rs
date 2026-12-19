@@ -11,7 +11,7 @@
 macro_rules! define_tool_impl {
     (
         { $($field:ident : $ty:ty),* $(,)? },
-        $vis:vis async fn $name:ident($args:ident, $cwd:ident, $policy:ident, $cancel:ident)
+        $vis:vis async fn $name:ident($args:ident, $cwd:ident, $policy:ident, $cancel:ident $(, $turn:ident)?)
         $body:block
     ) => {
         $vis async fn $name(
@@ -28,6 +28,7 @@ macro_rules! define_tool_impl {
                 cwd: $cwd,
                 policy: $policy,
                 cancel: $cancel,
+                $(turn: $turn,)?
                 ..
             } = tool_args;
             let $args: Args = serde_json::from_value(args_value)?;
@@ -35,8 +36,9 @@ macro_rules! define_tool_impl {
             (move |$args: Args,
                    $cwd: std::path::PathBuf,
                    $policy: $crate::policy::Policy,
-                   $cancel: tokio_util::sync::CancellationToken| async move $body)(
-                $args, $cwd, $policy, $cancel,
+                   $cancel: tokio_util::sync::CancellationToken
+                   $(, $turn: Option<$crate::session::ToolTurn>)?| async move $body)(
+                $args, $cwd, $policy, $cancel $(, $turn)?,
             )
             .await
         }
@@ -54,12 +56,12 @@ macro_rules! define_tool {
         args = { $($field:ident : $ty:ty => ( type = $json_ty:literal, description = $field_desc:literal )),* $(,)? },
         required = [$($required:literal),* $(,)?],
         spec_fn = $spec_fn_name:ident,
-        $vis:vis async fn $name:ident($args:ident, $cwd:ident, $policy:ident, $cancel:ident)
+        $vis:vis async fn $name:ident($args:ident, $cwd:ident, $policy:ident, $cancel:ident $(, $turn:ident)?)
         $body:block
     ) => {
         $crate::tools::macros::define_tool_impl!(
             { $($field: $ty),* },
-            $vis async fn $name($args, $cwd, $policy, $cancel) $body
+            $vis async fn $name($args, $cwd, $policy, $cancel $(, $turn)?) $body
         );
 
         $vis fn $spec_fn_name() -> $crate::client::protocol::ToolSpec {
