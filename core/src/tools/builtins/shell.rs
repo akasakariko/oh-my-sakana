@@ -6,11 +6,9 @@ use std::sync::Arc;
 use anyhow::Context;
 use path_clean::PathClean;
 
-use super::process_output::read_capped;
+use super::process_output::collect;
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
-use crate::constants::tool::CAPTURE_MAX_BYTES;
-use crate::error::ToolCancelled;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
@@ -50,7 +48,7 @@ define_tool!(
         ),
         timeout_ms: Option<u64> => (
             type = "integer",
-            description = "Time limit in milliseconds (default 600000, i.e. 10 min; max 1800000, i.e. 30 min). On expiry the command is killed and reported as timed out."
+            description = "Time limit in milliseconds (default 600000, i.e. 10 min; max 1800000, i.e. 30 min). On expiry the command is killed; the timeout error includes bounded stdout and stderr captured so far."
         ),
     },
     required = ["command"],
@@ -82,29 +80,11 @@ define_tool!(
         // in-band as the tool result, so the model can adapt and continue.
         let timeout =
             std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
-        let run = async {
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let (stdout, stderr) = tokio::join!(
-                read_capped(stdout, CAPTURE_MAX_BYTES),
-                read_capped(stderr, CAPTURE_MAX_BYTES),
-            );
-            anyhow::Ok((
-                stdout.context("read stdout")?,
-                stderr.context("read stderr")?,
-                child.wait().await.context("bash")?,
-            ))
-        };
-        let (stdout, stderr, status) = tokio::select! {
-            _ = cancel.cancelled() => anyhow::bail!(ToolCancelled("cancelled")),
-            res = tokio::time::timeout(timeout, run) => match res {
-                Ok(r) => r?,
-                // kill_on_drop reaps the child as the run future drops.
-                Err(_) => anyhow::bail!("command timed out after {}s", timeout.as_secs()),
-            },
-        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let wait = async { child.wait().await.map(|s| s.code().unwrap_or(-1)) };
+        let (stdout, stderr, code) = collect(stdout, stderr, wait, &cancel, timeout).await?;
         tree.release();
-        let code = status.code().unwrap_or(-1);
         Ok(ToolOutput {
             // Line 1 must stay `exit code N`: cli's transcript replay parses it.
             // Line 2 is `elapsed N.Ns`, timed from spawn so sandbox setup counts.
@@ -132,6 +112,7 @@ mod tests {
 
     use crate::agent::AgentState;
     use crate::client::LlmClient;
+    use crate::constants::tool::CAPTURE_MAX_BYTES;
     use crate::process_tree::testing::{is_running, stops_running};
 
     #[tokio::test]
@@ -324,7 +305,11 @@ mod tests {
     async fn bash_timeout_kills_what_the_command_started() {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("pid");
-        let args = background_sleep(&pidfile, "", 2_000);
+        let args = background_sleep(
+            &pidfile,
+            "; printf 'compile status'; printf 'compiler warning' >&2",
+            2_000,
+        );
         let err = bash(tool_args(
             &args,
             &cwd(),
@@ -335,6 +320,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{err:#}").contains("timed out after"), "{err:#}");
+        assert!(err.to_string().contains("stdout:\ncompile status"));
+        assert!(err.to_string().contains("stderr:\ncompiler warning"));
         let pid = read_pid(&pidfile).await;
         assert!(
             stops_running(pid),

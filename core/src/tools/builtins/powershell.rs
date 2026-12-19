@@ -9,10 +9,9 @@ use anyhow::Context;
 use base64::Engine as _;
 use path_clean::PathClean;
 
-use super::process_output::{read_capped, CappedCapture};
+use super::process_output::collect;
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
-use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::error::ToolCancelled;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
@@ -53,7 +52,7 @@ define_tool!(
         ),
         timeout_ms: Option<u64> => (
             type = "integer",
-            description = "Time limit in milliseconds (default 600000; max 1800000). On expiry the shell process is killed."
+            description = "Time limit in milliseconds (default 600000; max 1800000). On expiry the shell process is killed; the timeout error includes bounded stdout and stderr captured so far."
         ),
     },
     required = ["command"],
@@ -120,40 +119,6 @@ define_tool!(
     }
 );
 
-/// Both outputs, capped, and the exit code from `wait`; an error on cancel
-/// or timeout, leaving the caller to drop (and so kill) the process.
-async fn collect<O, E>(
-    stdout: Option<O>,
-    stderr: Option<E>,
-    wait: impl std::future::Future<Output = std::io::Result<i32>>,
-    cancel: &tokio_util::sync::CancellationToken,
-    timeout: std::time::Duration,
-) -> anyhow::Result<(CappedCapture, CappedCapture, i32)>
-where
-    O: tokio::io::AsyncRead + Unpin,
-    E: tokio::io::AsyncRead + Unpin,
-{
-    let run = async {
-        let (stdout, stderr, code) = tokio::join!(
-            read_capped(stdout, CAPTURE_MAX_BYTES),
-            read_capped(stderr, CAPTURE_MAX_BYTES),
-            wait,
-        );
-        anyhow::Ok((
-            stdout.context("read stdout")?,
-            stderr.context("read stderr")?,
-            code.context("powershell.exe")?,
-        ))
-    };
-    tokio::select! {
-        _ = cancel.cancelled() => anyhow::bail!(ToolCancelled("cancelled")),
-        res = tokio::time::timeout(timeout, run) => match res {
-            Ok(r) => r,
-            Err(_) => anyhow::bail!("command timed out after {}s", timeout.as_secs()),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::testing::{cwd, nocancel, nopolicy, tool_args};
@@ -161,6 +126,7 @@ mod tests {
 
     use crate::agent::AgentState;
     use crate::client::LlmClient;
+    use crate::constants::tool::CAPTURE_MAX_BYTES;
     use crate::policy::Policy;
     use tokio_util::sync::CancellationToken;
 
@@ -336,16 +302,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_stops_a_running_command() {
+    async fn timeout_keeps_output_from_a_running_command() {
         let result = powershell(tool_args(
-            r#"{"command":"Start-Sleep -Seconds 30","timeout_ms":200}"#,
+            r#"{"command":"[Console]::Out.Write('compile status'); [Console]::Error.Write('compiler warning'); Start-Sleep -Seconds 30","timeout_ms":5000}"#,
             &cwd(),
             &nopolicy(),
             &nocancel(),
             AgentState::test_default(LlmClient::new_null()),
         ))
         .await;
-        assert!(result.unwrap_err().to_string().contains("timed out"));
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains("stdout:\ncompile status"), "{message}");
+        assert!(message.contains("stderr:\ncompiler warning"), "{message}");
     }
 
     #[tokio::test]
