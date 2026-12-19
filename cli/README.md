@@ -104,7 +104,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
 | `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
-| `Ctrl+T` | Show or hide the accepted `/plan` checklist above the composer. Its count is a snapshot of the reviewed plan, not an estimate from tool activity. |
+| `Ctrl+T` | Collapse or expand the current task checklist above the composer. Its count reflects explicit step states, including reopened work, not an estimate from tool activity. |
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor by word |
@@ -286,6 +286,16 @@ reasoning and opaque provider output items do not.
 Built-in [DeepSeek, OpenCode Go and Command Code GOAT](../docs/PROVIDER_PRESETS.md) presets use those services' official Responses routes. Models available only through other protocols are not offered by these presets.
 
 ## Updates
+
+On an interactive release build, OMS checks its GitHub Releases metadata in the
+background. Choose **Update now** to run the manual updater, **Skip for now**
+(or Esc) to continue, or **Skip this version** to remember only the offered
+release across workspaces. Typing before the check finishes takes precedence.
+If the full offer no longer fits after a resize, OMS skips it for this launch.
+Navigation and confirmation wait for the picker to repaint after a resize;
+if the offer hasn't displayed at all, keys still go to the chat composer.
+There is no startup check for source builds, headless/JSON output, non-terminal
+input/output or `--deny-network`.
 
 For a [prebuilt installation](../README.md#install), run `oms update --check`
 to compare versions without downloading the archive. Run `oms update` to

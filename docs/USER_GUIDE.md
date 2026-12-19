@@ -98,7 +98,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
-| `/jobs`, `/jobs stop ID` | List active foreground Bash/PowerShell calls in this session, or request cancellation of one without interrupting its turn or siblings. The ID is local, not an OS PID. Up to 64 may run concurrently in this foreground session. Jobs disappear when the shell call finishes; normal results stay in the tool card. This does not run commands in the background. |
+| `/jobs`, `/jobs status ID`, `/jobs stop ID` | List active foreground Bash/PowerShell calls, check one by ID, or request its cancellation without interrupting its turn or siblings. The ID is local, not an OS PID. See [foreground shell jobs](#foreground-shell-jobs). |
 | `/login` | Choose subscription or API-key sign-in |
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
@@ -137,6 +137,31 @@ not tied to a selected prompt; it cannot restore files. Ordinary file tools,
 shell commands, global lessons, and edits made before enabling capture have no
 checkpoint here.
 
+### Foreground shell jobs
+
+`/jobs` lists up to 64 admitted foreground calls in the live session. An
+active entry means OMS is handling the invocation, not that the shell process
+has started. `/jobs stop ID` requests cancellation; it does not confirm a
+cancelled outcome.
+
+`/jobs status ID` can query the last 64 observed outcomes after they leave the
+active list. A numeric status comes from the monitored process, which can be
+the sandbox launcher rather than the shell. A returned status does not prove
+that the shell started or exited. A process can also return no exit code, or
+the invocation can report failure, cancellation, or timeout. An evicted ID
+or an invocation dropped before reporting an outcome has no known status.
+
+Job status belongs to the current live agent binding, not the saved
+conversation. Rebuilding that binding, such as by changing the model or
+permission mode or by signing in when it switches the active agent, clears
+the history even if the conversation stays open with the same ID. Resuming a
+conversation does not restore its job status. A missing record does not tell
+you how that call ended. IDs can repeat after OMS restarts; use only IDs from
+the current live binding.
+
+The status history contains no command text or output. Normal results stay in
+the tool card. This does not run commands in the background.
+
 ### Plan before coding (OMS)
 
 In the interactive CLI, enter `/plan` or start with a task, for example
@@ -173,10 +198,13 @@ checklist before starting, or when a simple request grows. Its first
 `update_tasks` report appears above the prompt automatically; quick questions
 need no list. An approved list in `/plan` can also start a checklist. Press
 **Ctrl+T** to collapse it to a progress count or expand it again. New reports
-replace the displayed steps without expanding a collapsed list or changing
-the approved instructions. `[>]` marks the active step, `[x]` completed, `[!]` failed,
-`[-]` skipped, and `[ ]` pending. Only completed steps count towards the
-header. Progress is agent-reported, never inferred from command output. The
+leave a collapsed list collapsed and never change the approved instructions.
+The header shows the current completed/total count, the reported active step,
+and elapsed turn time while the turn is running. A green ✓ marks a completed
+row, yellow ● the active row, and muted ○ a pending row (! failed, – skipped).
+If review uncovers more work, the agent can reopen just the affected rows in
+place. Reopening a completed step immediately reduces the count; unrelated
+steps keep their order and status. Progress is agent-reported, never inferred from command output. The
 next turn starts without the previous checklist.
 
 ### Project instructions (OMS)
@@ -269,6 +297,11 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Esc` | Interrupt a running turn, close an open modal panel, or press twice to clear the composer draft |
 | `Ctrl+C` | Interrupt a running turn, clear non-empty input, or press twice on empty input to quit |
 | `Ctrl+D` | Interrupt a running turn, or quit immediately when composer is empty |
+
+Tool call rows start with a right-facing `><>`. If the card has fewer than
+40 columns available, or the console needs a compact marker, it shows `◆`
+instead. The tool name stays in the same column as a call changes state;
+failed and cancelled calls are labeled even without color.
 
 ### Permission Modes & Sandboxing
 

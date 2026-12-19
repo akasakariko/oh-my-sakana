@@ -97,6 +97,52 @@ fn local_fixture_compares_both_sides_of_index_and_untracked_without_writes() {
 }
 
 #[test]
+fn staged_path_merge_matches_git_order_before_the_row_limit() {
+    for count in [8, 180] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-q"]);
+        for i in 0..count {
+            if i % 4 != 0 {
+                fs::write(root.join(format!("f{i:03}")), "before\n").unwrap();
+            }
+        }
+        fs::write(root.join("z-tail"), "before\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "baseline"]);
+        for i in 0..count {
+            let path = root.join(format!("f{i:03}"));
+            match i % 4 {
+                0 | 2 => fs::write(path, "after\n").unwrap(),
+                1 => fs::remove_file(path).unwrap(),
+                _ => {}
+            }
+        }
+        fs::write(root.join("a-first"), "new\n").unwrap();
+        fs::remove_file(root.join("z-tail")).unwrap();
+        git(root, &["add", "-A"]);
+        let git_diff = git_output(root, &["diff", "--cached", "--no-renames", "--name-only"]);
+        assert!(git_diff.status.success());
+        let names = std::str::from_utf8(&git_diff.stdout).unwrap();
+        let report = oms_worktree::read(root, &|_| true).unwrap();
+        assert_eq!(report.partial, names.lines().count() > 128);
+        let paths: Vec<_> = report
+            .changes
+            .iter()
+            .map(|c| {
+                c.label
+                    .strip_prefix("staged  ")
+                    .unwrap()
+                    .split("  ")
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(paths, names.lines().take(128).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn intent_to_add_keeps_working_additions_separate_from_staged_contents() {
     let temp = tempdir().unwrap();
     let root = temp.path();

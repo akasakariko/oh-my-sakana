@@ -138,3 +138,69 @@ Sources: [international API](https://platform.kimi.ai/docs/api/responses),
 [Chinese direct setup](https://platform.kimi.com/docs/guide/codex-kimi.md),
 [Kimi Code models and endpoints](https://www.kimi.com/code/docs/en/kimi-code/models.html),
 [membership use guidelines](https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html).
+
+## GLM-5.4 (standard metered API)
+
+Choose **API key** in `/login`, then the region that issued your **Standard
+API** key. These profiles never select a region by model name, inspect generic
+OpenAI credentials, or attempt another endpoint after a billing/auth error.
+
+| Provider | Environment key | Pinned Chat Completions endpoint |
+| --- | --- | --- |
+| `glm` (Z.AI International) | `ZAI_API_KEY` | `https://api.z.ai/api/paas/v4/chat/completions` |
+| `glm-cn` (Zhipu China) | `ZHIPU_API_KEY` | `https://open.bigmodel.cn/api/paas/v4/chat/completions` |
+
+Select `/model glm/glm-5.4` or `/model glm-cn/glm-5.4`. The profile
+selection persists just like the other API profiles. For headless use, with
+the corresponding region's key already exported:
+
+```sh
+SAKANA_PROVIDER=glm oms --model glm/glm-5.4 --effort high -p 'Review my changes'
+# Mainland: SAKANA_PROVIDER=glm-cn and --model glm-cn/glm-5.4
+```
+
+The initial offline catalog intentionally contains only GLM-5.4. It supports
+streaming, retained same-account/model thinking for tool turns, function
+calls, and low/high/max effort. An incomplete output-limit attempt can retry
+once with a shorter request; any reported tokens from both attempts are counted.
+An unreported counter is not estimated; the existing headless totals may show
+zero for missing or incomplete usage. This integration **does not use a GLM Coding
+Plan**. OMS doesn't try a subscription endpoint or fall back between products.
+Standard API billing applies (including any provider-managed API bundles).
+
+Sources: [Z.AI standard API](https://docs.z.ai/api-reference/introduction),
+[Zhipu standard API and key types](https://docs.bigmodel.cn/cn/api/introduction),
+[Chat Completions](https://docs.z.ai/api-reference/llm/chat-completion),
+[streamed function calls](https://docs.z.ai/guides/tools/stream-tool),
+[preserved thinking](https://docs.z.ai/guides/capabilities/thinking-mode),
+[Z.AI Coding Plan supported tools](https://docs.z.ai/devpack/tool/others).
+
+### OpenRouter
+
+Choose **/login → API key → OpenRouter API**. Paste your OpenRouter key or
+confirm `OPENROUTER_API_KEY`. Logging in does not switch an existing session.
+Use `/model` to search by name or ID, or select
+`/model openrouter/openai/gpt-4o-mini`. Only the first `openrouter/` identifies
+the OMS provider. A custom gateway already configured with the exact ID
+`openrouter` keeps that name and its own endpoint, credentials, and model
+rules. If no provider has that ID, OMS rejects the prefix rather than sending
+the request to an unrelated account. Use `my-gateway/openrouter/author/model`
+for a literal model ID on a separately named custom gateway. With the built-in
+profile, the complete `openai/gpt-4o-mini` slug goes on the wire.
+The selected provider and slug are remembered across restarts.
+
+For a fresh headless run, with `OPENROUTER_API_KEY` set:
+
+```sh
+SAKANA_PROVIDER=openrouter oms --model openrouter/openai/gpt-4o-mini -p 'Summarize this project'
+```
+
+OMS uses OpenRouter's [account-filtered catalog](https://openrouter.ai/docs/api/api-reference/models/list-models-filtered-by-user-provider-preferences-privacy-settings-and-guardrails).
+Only text-in/text-out models advertising both function tools and the
+[Responses endpoint](https://openrouter.ai/docs/api_reference/responses/overview)
+are eligible. OMS uses per-model effort levels and defaults only when the account
+catalog explicitly publishes them; a generic “reasoning” flag is insufficient.
+If a saved model disappears, OMS keeps its identity and prompts you to use
+`/model`. An explicit `--effort` that is not offered fails before inference. Each new process verifies the chosen model for the current key before
+sending a prompt. An unavailable catalog or unsupported model is an error, not
+a reason to drop tools, switch models, or use another provider's credentials.

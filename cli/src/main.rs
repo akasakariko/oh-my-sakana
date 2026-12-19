@@ -243,17 +243,32 @@ async fn run(args: Cli) -> Result<()> {
                 tui::Resume::Session(id) if fork => tui::Resume::Fork(id),
                 resume => resume,
             };
-            tui::run(cwd, mode, allow_network, client, engine, resume, store).await
+            tui::run(
+                cwd,
+                mode,
+                client,
+                engine,
+                tui::Launch {
+                    resume,
+                    allow_network,
+                    json: args.json,
+                },
+                store,
+            )
+            .await
         }
         // Default: the interactive terminal UI (chat), on a new session.
         None => {
             tui::run(
                 cwd,
                 mode,
-                allow_network,
                 client,
                 engine,
-                tui::Resume::Fresh,
+                tui::Launch {
+                    resume: tui::Resume::Fresh,
+                    allow_network,
+                    json: args.json,
+                },
                 open_store(args.json),
             )
             .await
@@ -310,6 +325,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         .model
         .filter(|m| !selected.is_chatgpt() || listed.is_empty() || listed.contains(m));
     let has_saved = saved_model.is_some();
+    let pinned_saved = saved.active && has_saved && selected.requires_live_model_catalog();
     let (mut model, model_named) = select_model(
         [
             explicit.map(|(p, slug)| p.reference(slug)),
@@ -327,7 +343,15 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
     // preset default. Always check the level against the actual destination.
     // Interactive launch does its synchronous retry after resolving the session.
     let (target, slug) = providers::selection(&model)?;
-    if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
+    let strict_effort = efforts[..2]
+        .iter()
+        .filter_map(Option::as_deref)
+        .map(str::trim)
+        .find(|level| !level.is_empty())
+        .filter(|_| !interactive && target.requires_live_model_catalog());
+    if let Some(level) = strict_effort {
+        spawn::require_catalog_effort(target, slug, level).await?;
+    } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
         && requested.is_some()
         && target.needs_effort_catalog(slug, requested)
         && spawn::model_api_key(target).is_ok()
@@ -340,9 +364,16 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         }
     }
     let (mut effort, mut warning) = resolve_effort(&model, requested);
-    if interactive && selected.is_chatgpt() {
-        // The account's live catalog is fetched only after choosing the
-        // destination in Runtime. Don't drop an effort while it is still cold.
+    if interactive
+        && (selected.is_chatgpt()
+            || selected.requires_live_model_catalog()
+                && efforts[..2]
+                    .iter()
+                    .flatten()
+                    .any(|level| !level.trim().is_empty()))
+    {
+        // Validate the actual interactive destination in prepare_destination,
+        // after resolving a resume. Do not downgrade a cold explicit flag.
         effort = requested.map(str::to_owned);
         warning = None;
     }
@@ -361,7 +392,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         };
     Ok(spawn::ClientSettings {
         model,
-        model_named,
+        model_named: model_named || pinned_saved,
         resume_override: args.model.as_deref().is_some_and(|m| !m.trim().is_empty()),
         resume_effort_override: args.effort.clone().filter(|e| !e.trim().is_empty()),
         effort,

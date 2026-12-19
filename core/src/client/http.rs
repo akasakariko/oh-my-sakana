@@ -289,6 +289,15 @@ impl Client {
     /// Build request payload JSON.
     fn build_request_payload(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
         let origin = self.response_origin();
+        if self.preset.is_some_and(crate::providers::Preset::is_glm) {
+            return super::glm::request(
+                &self.model,
+                messages,
+                tools,
+                origin.as_deref(),
+                self.request_effort().as_deref(),
+            );
+        }
         let mut input: Vec<Value> = messages
             .iter()
             .flat_map(|m| {
@@ -308,6 +317,10 @@ impl Client {
             "stream": true,
         });
 
+        if self.preset == Some(crate::providers::Preset::OpenRouter) {
+            // Do not let a fallback backend for this slug discard function tools.
+            body["provider"] = serde_json::json!({ "require_parameters": true });
+        }
         if let Some(effort) = self.request_effort() {
             body["reasoning"] = serde_json::json!({ "effort": effort });
         }
@@ -413,16 +426,21 @@ impl Client {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(Reply::cancelled_empty()),
-                    result = preset.validate_model(&self.model, key) => result?,
+                    result = preset.validate_model(&self.model, key, self.reasoning_effort.as_deref()) => result?,
                 }
             }
             let body = self.summary_body.as_ref().map_or_else(
                 || Cow::Owned(self.build_request_payload(&messages, &tools)),
                 |summary| Cow::Borrowed(&summary.body),
             );
+            let path = if self.preset.is_some_and(crate::providers::Preset::is_glm) {
+                "chat/completions"
+            } else {
+                "responses"
+            };
             let mut request = self
                 .http
-                .post(format!("{}/responses", self.base_url))
+                .post(format!("{}/{path}", self.base_url))
                 .header(USER_AGENT, self.user_agent())
                 .json(body.as_ref());
             request = match &self.auth {
@@ -499,13 +517,45 @@ impl Client {
             ));
         }
 
+        if self.preset.is_some_and(crate::providers::Preset::is_glm) {
+            let mut acc = super::glm::Accumulator::new(handler);
+            let result = self.read_lines(resp, cancel, |line| acc.ingest(line)).await;
+            acc.end_thinking();
+            result?;
+            if cancel.is_cancelled() {
+                return Ok(Reply::cancelled_empty());
+            }
+            return Ok(acc.finish()?.with_origin(self.response_origin()));
+        }
+        let mut acc = StreamAccumulator::new(handler);
+        self.read_lines(resp, cancel, |line| Ok(acc.ingest(line)))
+            .await?;
+        if let Some(error) = acc.take_error() {
+            return Err(error);
+        }
+        // A connection closed cleanly before the terminal event is a
+        // truncated response, not a success — unless we cut it ourselves.
+        if !acc.is_complete() && !cancel.is_cancelled() {
+            return Err(LlmError::Stream(
+                "stream ended before the response completed".to_owned(),
+            ));
+        }
+        Ok(acc.into_reply().with_origin(self.response_origin()))
+    }
+
+    async fn read_lines<F>(
+        &self,
+        resp: reqwest::Response,
+        cancel: &CancellationToken,
+        mut ingest: F,
+    ) -> Result<(), LlmError>
+    where
+        F: FnMut(&str) -> Result<bool, LlmError> + Send,
+    {
         let mut lines = FramedRead::new(
             StreamReader::new(resp.bytes_stream().map_err(std::io::Error::other)),
             LinesCodec::new(),
         );
-        // Buffer raw bytes; a multi-byte char can split across chunks, so only
-        // decode complete lines (which always end on a byte boundary at `\n`).
-        let mut acc = StreamAccumulator::new(handler);
 
         loop {
             let line =
@@ -528,22 +578,12 @@ impl Client {
                         line_or_error.map_err(|e| LlmError::Stream(e.to_string()))?
                     }
                 };
-            if acc.ingest(&line) {
+            if ingest(&line)? {
                 break;
             }
         }
 
-        if let Some(error) = acc.take_error() {
-            return Err(error);
-        }
-        // A connection closed cleanly before the terminal event is a
-        // truncated response, not a success — unless we cut it ourselves.
-        if !acc.is_complete() && !cancel.is_cancelled() {
-            return Err(LlmError::Stream(
-                "stream ended before the response completed".to_owned(),
-            ));
-        }
-        Ok(acc.into_reply().with_origin(self.response_origin()))
+        Ok(())
     }
 }
 

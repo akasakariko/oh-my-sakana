@@ -1,7 +1,7 @@
 //! The tool activity row.
 //!
 //! A compact, frameless renderer for a single tool invocation: one header line
-//! carrying the head-up status fish, the tool name, the
+//! carrying the right-facing status fish, the tool name, the
 //! summarized input, and the dim facts with their units (line count,
 //! duration) — then
 //! the result folded underneath behind a `│` rail in the marker column. The
@@ -125,8 +125,13 @@ fn pulse(frame: u64) -> ratatui::style::Color {
 
 /// The immutable running edit body is cached; animate only its status mark.
 pub(in crate::tui) fn repaint_pulse(header: &mut Line<'_>, frame: u64) {
-    let marker = theme::call_marker();
-    if let Some(mark) = header.spans.iter_mut().find(|s| s.content == marker) {
+    // Ctrl+O may prepend its selection indicator. It has a margin and a gap,
+    // so it is not the standalone status span.
+    if let Some(mark) = header
+        .spans
+        .iter_mut()
+        .find(|s| matches!(s.content.as_ref(), glyph::FISH | glyph::COMPACT_CALL))
+    {
         mark.style = mark.style.fg(pulse(frame));
     }
 }
@@ -169,6 +174,7 @@ fn parse_elapsed(line: &str) -> Option<Duration> {
 /// Render the activity row(s). Returns one `Line` per visual row.
 pub fn render(view: CardView) -> Vec<Line<'static>> {
     let width = view.width;
+    let marker = theme::call_marker(width);
     let mut out: Vec<Line<'static>> = Vec::new();
 
     // ── header: status mark + tool + input + dim facts ──
@@ -176,17 +182,17 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
         view.status,
         CardStatus::Error | CardStatus::Cancelled | CardStatus::OutcomeUnknown
     );
-    // Keep the marker to one column so the rail and tool name never shift.
+    // Keep the chosen gutter across states, even while the approval mark is blank.
     // Running pulses gently in cyan, waiting for approval blinks slowly in
     // amber, and completed calls stay still (green/red/gray).
-    let mark_glyph = theme::call_marker();
+    let mark_glyph = marker.symbol;
     let (mark, mark_color, text_color) = match view.status {
         CardStatus::Running(f) => (mark_glyph, pulse(f), theme::ink()),
         CardStatus::WaitingForApproval(f) => {
             let glyph = if (f / BLINK_TICKS).is_multiple_of(2) {
                 mark_glyph
             } else {
-                " "
+                marker.blank
             };
             (glyph, theme::warn(), theme::ink())
         }
@@ -334,14 +340,17 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
         return out;
     }
 
+    // Body text lines up with the tool name, and the rail sits under the
+    // fish's head. Budget the inset before wrapping or clipping any body.
+    let body_width = width.saturating_sub(marker.indent.len());
     // ── the whole input, under the tool name ──
     let whole = view.input.trim_end();
     if open && !whole.is_empty() {
         for l in whole.split('\n') {
-            for row in markdown::wrap_words(&ui::printable(l), width.saturating_sub(2)) {
+            for row in markdown::wrap_words(&ui::printable(l), body_width) {
                 out.push(clip_row(
                     vec![
-                        Span::raw("  "),
+                        Span::raw(marker.indent),
                         Span::styled(row, Style::default().fg(theme::ink())),
                     ],
                     width,
@@ -355,20 +364,20 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // is the result as the model read it, so nothing is taken from it.
     let lines = if open { &lines[..] } else { &output[..] };
     if let Some(edit) = edit {
-        out.extend(diff::body(edit, width, view.detail));
+        out.extend(diff::body(edit, width, view.detail, marker));
         if !open || lines.is_empty() {
             return out;
         }
-        out.push(clip_row(
-            vec![Span::styled(format!("{} ", glyph::V), dim)],
-            width,
-        ));
+        out.push(clip_row(vec![Span::styled(marker.rail, dim)], width));
     }
     if lines.is_empty() && open && view.result.is_none() {
-        out.push(Line::from(Span::styled(
-            format!("{} output arrives when the call ends", glyph::V),
-            dim,
-        )));
+        out.push(clip_row(
+            vec![Span::styled(
+                format!("{}output arrives when the call ends", marker.rail),
+                dim,
+            )],
+            width,
+        ));
     }
     if folded || lines.is_empty() {
         return out;
@@ -411,7 +420,7 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
             ui::printable(raw)
         };
         let pieces = if open {
-            markdown::wrap_words(&text, width.saturating_sub(2))
+            markdown::wrap_words(&text, body_width)
         } else {
             vec![text]
         };
@@ -421,7 +430,7 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     }
 
     for row in rows {
-        let mut full = vec![Span::styled(format!("{} ", glyph::V), dim)];
+        let mut full = vec![Span::styled(marker.rail, dim)];
         full.extend(row);
         out.push(clip_row(full, width));
     }
@@ -580,7 +589,7 @@ mod tests {
         let lines = render(ok_card("cargo build", Some(""), 80));
         assert_eq!(lines.len(), 1);
         let head = plain(&lines[0]);
-        assert_eq!(head, "ᛟ bash  cargo build  1.2s");
+        assert_eq!(head, "><> bash  cargo build  1.2s");
         // A settled call says it passed: the bold tool label stays ink while
         // the input summary recedes to muted.
         assert_eq!(lines[0].spans[0].style.fg, Some(theme::success()));
@@ -611,8 +620,8 @@ mod tests {
     fn output_rows_hang_off_the_rail() {
         let lines = render(ok_card("ls", Some("one\ntwo"), 80));
         assert_eq!(lines.len(), 3);
-        assert_eq!(plain(&lines[1]), "│ one");
-        assert_eq!(plain(&lines[2]), "│ two");
+        assert_eq!(plain(&lines[1]), "  │ one");
+        assert_eq!(plain(&lines[2]), "  │ two");
     }
 
     // Plain output keeps its last lines, under an honest note of the rest.
@@ -626,7 +635,7 @@ mod tests {
         // header + note + capped body
         assert_eq!(lines.len(), 2 + RESULT_CAP_PLAIN);
         assert!(plain(&lines[1]).contains("+6 earlier lines"));
-        assert_eq!(plain(lines.last().unwrap()), "│ l9");
+        assert_eq!(plain(lines.last().unwrap()), "  │ l9");
     }
 
     // A file read is content, not a report: the header counts it and no
@@ -638,7 +647,7 @@ mod tests {
             ..ok_card("src/a.rs", Some("one\ntwo\nthree"), 80)
         });
         assert_eq!(lines.len(), 1);
-        assert_eq!(plain(&lines[0]), "ᛟ read_file  src/a.rs  3 lines  1.2s");
+        assert_eq!(plain(&lines[0]), "><> read_file  src/a.rs  3 lines  1.2s");
     }
 
     // The count is of file lines: a partial read's notice is not one, an
@@ -655,62 +664,65 @@ mod tests {
         };
         assert_eq!(
             head("read_file", "[read_file: lines 2-3; end of file]\nb\nc"),
-            "ᛟ read_file  f  2 lines  1.2s"
+            "><> read_file  f  2 lines  1.2s"
         );
         assert_eq!(
             head("read_file", "[read_file: offset 9 is past the end]"),
-            "ᛟ read_file  f  1.2s"
+            "><> read_file  f  1.2s"
         );
         assert_eq!(
             head("read_image", "Image: /tmp/a.png"),
-            "ᛟ read_image  f  1.2s"
+            "><> read_image  f  1.2s"
         );
         assert_eq!(
             head("read_file", "@@ -1 +1 @@\n-old\n+new"),
-            "ᛟ read_file  f  3 lines  1.2s"
+            "><> read_file  f  3 lines  1.2s"
         );
     }
 
     #[test]
-    fn running_pulses_cyan_and_approval_blinks_amber_in_one_column() {
-        let head = |status| {
-            render(CardView {
-                tool: "bash",
-                input: "sleep 5",
-                input_is_path: false,
-                result: None,
-                diff: None,
-                status,
-                duration: None,
-                width: 80,
-                detail: Detail::Row,
-            })
-        };
-        let running = head(CardStatus::Running(0));
-        assert_eq!(running.len(), 1);
-        assert_eq!(plain(&running[0]), "ᛟ bash  sleep 5");
-        assert_eq!(running[0].spans[0].style.fg, Some(theme::running()));
-        assert_eq!(
-            head(CardStatus::Running(PULSE_TICKS))[0].spans[0].style.fg,
-            Some(theme::running_soft())
-        );
+    fn running_pulses_cyan_and_approval_blinks_amber_without_shifting() {
+        for (width, symbol, blank) in [(39, "◆", " "), (40, "><>", "   ")] {
+            let head = |status| {
+                render(CardView {
+                    tool: "bash",
+                    input: "sleep 5",
+                    input_is_path: false,
+                    result: None,
+                    diff: None,
+                    status,
+                    duration: None,
+                    width,
+                    detail: Detail::Row,
+                })
+            };
+            let running = head(CardStatus::Running(0));
+            assert_eq!(running.len(), 1);
+            assert_eq!(plain(&running[0]), format!("{symbol} bash  sleep 5"));
+            assert_eq!(running[0].spans[0].style.fg, Some(theme::running()));
+            assert_eq!(
+                head(CardStatus::Running(PULSE_TICKS))[0].spans[0].style.fg,
+                Some(theme::running_soft())
+            );
 
-        let visible = head(CardStatus::WaitingForApproval(0));
-        let hidden = head(CardStatus::WaitingForApproval(BLINK_TICKS));
-        assert_eq!(plain(&visible[0]), "ᛟ bash  waiting for approval  sleep 5");
-        assert_eq!(plain(&hidden[0]), "  bash  waiting for approval  sleep 5");
-        assert_eq!(visible[0].spans[0].style.fg, Some(theme::warn()));
-        assert_eq!(
-            (
-                hidden[0].spans[0].content.as_ref(),
-                hidden[0].spans[0].width()
-            ),
-            (" ", 1)
-        );
+            let visible = head(CardStatus::WaitingForApproval(0));
+            let hidden = head(CardStatus::WaitingForApproval(BLINK_TICKS));
+            assert_eq!(
+                plain(&visible[0]),
+                format!("{symbol} bash  waiting for approval  sleep 5")
+            );
+            assert_eq!(
+                plain(&hidden[0]),
+                format!("{blank} bash  waiting for approval  sleep 5")
+            );
+            assert_eq!(visible[0].spans[0].style.fg, Some(theme::warn()));
+            assert_eq!(visible[0].spans[0].width(), hidden[0].spans[0].width());
+            assert_eq!(visible[0].spans[1..], hidden[0].spans[1..]);
+        }
     }
 
     #[test]
-    fn tool_markers_share_one_column_and_keep_final_outcomes_distinct() {
+    fn tool_markers_use_a_stable_gutter_and_keep_final_outcomes_distinct() {
         for (tool, status, color, label) in [
             ("Read", CardStatus::Ok, theme::success(), ""),
             ("Read image", CardStatus::Ok, theme::success(), ""),
@@ -727,7 +739,7 @@ mod tests {
                 "outcome unknown",
             ),
         ] {
-            for width in [12, 30] {
+            for width in [12, 30, 39, 40, 80] {
                 let lines = render(CardView {
                     tool,
                     status,
@@ -737,14 +749,14 @@ mod tests {
                 let head = &lines[0];
                 assert_eq!(
                     (head.spans[0].content.as_ref(), head.spans[0].width()),
-                    ("ᛟ", 1)
+                    if width < 40 { ("◆", 1) } else { ("><>", 3) }
                 );
                 assert_eq!(head.spans[0].style.fg, Some(color));
-                if label.len() + 2 <= width {
+                if label.len() + theme::call_marker(width).blank.len() + 1 <= width {
                     assert!(plain(head).contains(label), "{}", plain(head));
                 }
                 for line in lines.iter().skip(1) {
-                    assert!(plain(line).starts_with("│ "));
+                    assert!(plain(line).starts_with(if width < 40 { "│ " } else { "  │ " }));
                 }
                 assert!(lines.iter().all(|line| display_width_of(line) <= width));
             }
@@ -765,10 +777,10 @@ mod tests {
             detail: Detail::Row,
         });
         // The fish is red; the exit code says it failed without color, once.
-        assert_eq!(plain(&lines[0]), "ᛟ bash  exit code 3  exit 3  <0.1s");
+        assert_eq!(plain(&lines[0]), "><> bash  exit code 3  exit 3  <0.1s");
         assert_eq!(lines[0].spans[0].style.fg, Some(theme::error()));
         assert_eq!(lines.len(), 2);
-        assert_eq!(plain(&lines[1]), "│ boom");
+        assert_eq!(plain(&lines[1]), "  │ boom");
         // The failure's output is printed at full brightness.
         assert_eq!(lines[1].spans[1].style.fg, Some(theme::ink()));
     }
@@ -790,7 +802,7 @@ mod tests {
         });
         assert_eq!(lines.len(), 1);
         let head = plain(&lines[0]);
-        assert!(head.starts_with("ᛟ bash  exit code 101  xxx"), "{head}");
+        assert!(head.starts_with("><> bash  exit code 101  xxx"), "{head}");
         assert!(head.ends_with("…  <0.1s"), "{head}");
     }
 
@@ -822,7 +834,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             plain(deleted),
-            "│ -fn old() {}",
+            "  │ -fn old() {}",
             "V4A anchors are not ranges"
         );
         assert_ne!(deleted.style.bg, added.style.bg);
@@ -890,7 +902,7 @@ mod tests {
         });
         assert_eq!(
             flat(&lines),
-            "ᛟ bash  a.rs  +2 −2  1.2s\n│ 1 -a=1\n│ 1 +a=3\n│ 2  anchor\n│ 3 -b=2\n│ 3 +b=4"
+            "><> bash  a.rs  +2 −2  1.2s\n  │ 1 -a=1\n  │ 1 +a=3\n  │ 2  anchor\n  │ 3 -b=2\n  │ 3 +b=4"
         );
         assert_eq!(lines[3].style.bg, None);
     }
@@ -904,7 +916,7 @@ mod tests {
         });
         assert_eq!(
             flat(&lines),
-            "ᛟ bash  a.rs  +2 −2  1.2s\n│ -oldA\n│ +newA\n│ @@\n│ -oldB\n│ +newB"
+            "><> bash  a.rs  +2 −2  1.2s\n  │ -oldA\n  │ +newA\n  │ @@\n  │ -oldB\n  │ +newB"
         );
     }
 
@@ -918,7 +930,7 @@ mod tests {
             diff: Some(&edit),
             ..ok_card("a.rs", None, 80)
         });
-        assert_eq!(flat(&lines), "ᛟ bash  a.rs  +1 −1  1.2s\n│ 1  fn demo() {\n│ 2 -    let x = OLD;\n│ 2 +    let x = NEW;\n│ 3  }");
+        assert_eq!(flat(&lines), "><> bash  a.rs  +1 −1  1.2s\n  │ 1  fn demo() {\n  │ 2 -    let x = OLD;\n  │ 2 +    let x = NEW;\n  │ 3  }");
     }
 
     #[test]
@@ -939,8 +951,8 @@ mod tests {
         assert_eq!(
             (names(&edit), names(&apply)),
             (
-                "ᛟ bash  a.rs  fragment +0 −1  1.2s".into(),
-                "ᛟ bash  a.rs  1 payload line  1.2s".into()
+                "><> bash  a.rs  fragment +0 −1  1.2s".into(),
+                "><> bash  a.rs  1 payload line  1.2s".into()
             )
         );
     }
@@ -955,7 +967,7 @@ mod tests {
             duration: Some(ms(999_000)),
             ..ok_card("very/long/directory/main.rs", None, 23)
         });
-        assert_eq!(plain(&lines[0]), "ᛟ Edited  …/main.rs");
+        assert_eq!(plain(&lines[0]), "◆ Edited  …/main.rs");
     }
 
     /// The shell tool's exit code and timing are for the model; the row says
@@ -966,12 +978,12 @@ mod tests {
         let lines = render(ok_card("ls", Some("exit code 0\nelapsed 0.1s\na\nb"), 80));
         assert_eq!(
             flat(&lines),
-            "ᛟ bash  ls  1.2s\n│ a\n│ b",
+            "><> bash  ls  1.2s\n  │ a\n  │ b",
             "a pass says no exit code"
         );
         // Nothing but the preamble: no body at all.
         let lines = render(ok_card("true", Some("exit code 0\nelapsed 0.0s\n"), 80));
-        assert_eq!(flat(&lines), "ᛟ bash  true  1.2s");
+        assert_eq!(flat(&lines), "><> bash  true  1.2s");
 
         // A replayed call has no measured time; the tool's own stands in.
         let replayed = |result, status| {
@@ -984,11 +996,11 @@ mod tests {
         };
         assert_eq!(
             replayed("exit code 0\nelapsed 12.3s\ndone", CardStatus::Ok),
-            "ᛟ bash  make  12.3s\n│ done"
+            "><> bash  make  12.3s\n  │ done"
         );
         assert_eq!(
             replayed("exit code 2\nelapsed 0.4s\nboom", CardStatus::Error),
-            "ᛟ bash  exit code 2  make  0.4s\n│ boom"
+            "><> bash  exit code 2  make  0.4s\n  │ boom"
         );
     }
 
@@ -1003,7 +1015,7 @@ mod tests {
         });
         assert_eq!(
             flat(&lines),
-            "ᛟ bash  exit code 1  make  1.2s\n│ note: output shortened\n│ boom"
+            "><> bash  exit code 1  make  1.2s\n  │ note: output shortened\n  │ boom"
         );
     }
 
@@ -1016,7 +1028,7 @@ mod tests {
             tool: "read_file",
             ..ok_card("run.log", Some("make\nexit code 1\nelapsed 2.0s\nboom"), 80)
         });
-        assert_eq!(plain(&lines[0]), "ᛟ read_file  run.log  4 lines  1.2s");
+        assert_eq!(plain(&lines[0]), "><> read_file  run.log  4 lines  1.2s");
     }
 
     #[test]
@@ -1024,7 +1036,7 @@ mod tests {
         let lines = render(ok_card("make", Some("Build log\nexit code 1"), 80));
         assert_eq!(
             flat(&lines),
-            "ᛟ bash  make  1.2s\n│ Build log\n│ exit code 1"
+            "><> bash  make  1.2s\n  │ Build log\n  │ exit code 1"
         );
     }
 
@@ -1038,7 +1050,7 @@ mod tests {
         assert_eq!(plain(&lines[1]), format!("│     15  {}", "x".repeat(20)));
 
         let lines = render(ok_card("curl", Some(" 10%\r 50%\r100%\r\nsaved"), 30));
-        assert_eq!(flat(&lines), "ᛟ bash  curl  1.2s\n│ 100%\n│ saved");
+        assert_eq!(flat(&lines), "◆ bash  curl  1.2s\n│ 100%\n│ saved");
     }
 
     /// A diff a command printed is output like any other: the short tail, no
@@ -1053,9 +1065,9 @@ mod tests {
         assert_eq!(lines.len(), 1 + 1 + RESULT_CAP_PLAIN);
         assert_eq!(
             plain(&lines[1]),
-            "│ … +27 earlier lines · ctrl+o to view all"
+            "  │ … +27 earlier lines · ctrl+o to view all"
         );
-        assert_eq!(plain(&lines[4]), "│ +line 29");
+        assert_eq!(plain(&lines[4]), "  │ +line 29");
         assert_eq!(lines[4].spans[1].style.fg, Some(theme::muted()));
     }
 
@@ -1087,7 +1099,7 @@ mod tests {
         );
         // The skipped note leads the body, behind the rail.
         assert!(plain(&lines[1]).contains("earlier lines"), "{body}");
-        assert!(plain(&lines[1]).starts_with(glyph::V));
+        assert!(plain(&lines[1]).starts_with("  │ "));
     }
 
     /// A successful call keeps its tail too: a test run or build prints its
@@ -1101,8 +1113,8 @@ mod tests {
         let lines = render(ok_card("ls", Some(&out), 80));
         let body = flat(&lines[1..]);
         assert!(plain(&lines[1]).contains("+17 earlier lines"), "{body}");
-        assert_eq!(plain(&lines[2]), "│ line 18");
-        assert_eq!(plain(lines.last().unwrap()), "│ line 20");
+        assert_eq!(plain(&lines[2]), "  │ line 18");
+        assert_eq!(plain(lines.last().unwrap()), "  │ line 20");
     }
 
     /// Every windowed body names the way to the rest.
@@ -1153,7 +1165,7 @@ mod tests {
         let body = flat(&lines);
         assert!(body.contains("not found"), "{body}");
         assert!(!body.contains("+new"), "{body}");
-        assert_eq!(plain(&lines[0]), "ᛟ edit_file  failed  src/a.rs  <0.1s");
+        assert_eq!(plain(&lines[0]), "><> edit_file  failed  src/a.rs  <0.1s");
     }
 
     /// Done and failed share the fish and differ in its color, which NO_COLOR
@@ -1177,18 +1189,18 @@ mod tests {
                 })[0],
             )
         };
-        assert_eq!(card("bash", "", CardStatus::Ok), "ᛟ bash  x");
+        assert_eq!(card("bash", "", CardStatus::Ok), "><> bash  x");
         assert_eq!(
             card("bash", "exit code 2\nboom", CardStatus::Error),
-            "ᛟ bash  exit code 2  x"
+            "><> bash  exit code 2  x"
         );
         assert_eq!(
             card("bash", "timed out after 120s", CardStatus::Error),
-            "ᛟ bash  failed  x"
+            "><> bash  failed  x"
         );
         assert_eq!(
             card("read_file", "no such file", CardStatus::Error),
-            "ᛟ read_file  failed  x"
+            "><> read_file  failed  x"
         );
         let word = render(CardView {
             tool: "read_file",
@@ -1222,7 +1234,7 @@ mod tests {
     // boundary is engineered at exactly column 20.)
     #[test]
     fn wide_glyph_never_split_at_clip_boundary() {
-        // Header prefix "ᛟ bash  " is 8 columns, leaving 12 for the input:
+        // Compact header prefix "◆ bash  " is 8 columns, leaving 12 for the input:
         // 10 'a's and a 2-wide 面 would need 13 with the ellipsis, so the 面
         // is dropped whole, not mangled.
         let input = format!("{}面面", "a".repeat(10));
@@ -1256,9 +1268,9 @@ mod tests {
             detail: Detail::Open,
             ..ok_card(&command, Some(&out), 40)
         });
-        assert_eq!(plain(&lines[0]), "ᛟ bash  1.2s", "no clipped input");
+        assert_eq!(plain(&lines[0]), "><> bash  1.2s", "no clipped input");
         let text = flat(&lines);
-        assert!(text.contains("x".repeat(38).as_str()), "{text}");
+        assert!(text.contains("x".repeat(36).as_str()), "{text}");
         assert!(text.contains("  --nocapture"), "{text}");
         assert!(
             text.contains("line 1 y") && text.contains("line 40"),
@@ -1281,7 +1293,7 @@ mod tests {
         });
         assert_eq!(
             flat(&read),
-            "ᛟ read_file  2 lines  1.2s\n  src/a.rs\n│ one\n│ two"
+            "><> read_file  2 lines  1.2s\n    src/a.rs\n  │ one\n  │ two"
         );
 
         let running = render(CardView {
@@ -1291,7 +1303,7 @@ mod tests {
         });
         assert_eq!(
             flat(&running),
-            "ᛟ bash  1.2s\n  sleep 5\n│ output arrives when the call ends"
+            "><> bash  1.2s\n    sleep 5\n  │ output arrives when the call ends"
         );
     }
 
@@ -1308,12 +1320,15 @@ mod tests {
                 ..ok_card("make", Some(out), 80)
             }))
         };
-        assert_eq!(card(Detail::Row), "ᛟ bash  exit code 1  make  2.5s\n│ boom");
+        assert_eq!(
+            card(Detail::Row),
+            "><> bash  exit code 1  make  2.5s\n  │ boom"
+        );
         assert_eq!(
             card(Detail::Open),
             format!(
-                "ᛟ bash  exit code 1  2.5s\n  make\n│ {}",
-                out.replace('\n', "\n│ ")
+                "><> bash  exit code 1  2.5s\n    make\n  │ {}",
+                out.replace('\n', "\n  │ ")
             )
         );
     }
@@ -1367,7 +1382,7 @@ mod tests {
         };
         let open = edit(Detail::Open);
         assert!(
-            open.ends_with("│ +new\n│ \n│ Edited a.rs\n│ [note: a.rs was not read first]"),
+            open.ends_with("  │ +new\n  │ \n  │ Edited a.rs\n  │ [note: a.rs was not read first]"),
             "{open}"
         );
         assert!(!edit(Detail::Row).contains("Edited a.rs"));
@@ -1389,7 +1404,7 @@ mod tests {
         };
         let open = edit(Detail::Open);
         assert!(
-            open.ends_with("│ +new\n│ \n│ old_string not found"),
+            open.ends_with("  │ +new\n  │ \n  │ old_string not found"),
             "{open}"
         );
         let row = edit(Detail::Row);

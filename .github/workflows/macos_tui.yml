@@ -64,15 +64,7 @@ jobs:
         run: cargo nextest run --locked --manifest-path cli/Cargo.toml
       - name: Build CLI binary for the headless exercises
         run: cargo build --locked --manifest-path cli/Cargo.toml
-      # Headless exercises against the native macOS binary. Only the
-      # non-PTY ones run for now: the PTY TUI exercises (provider_switch,
-      # turn_progress, and by extension the rest of that family) hang past
-      # a 240s timeout on the macOS runner while the whole set takes ~2.5
-      # min on Ubuntu (PR #114). Whether the TUI is slow or stuck on macOS
-      # needs its own investigation; until then this job covers the native
-      # build, the full unit/integration suite above, and these exercises.
-      # Each script gets a marker and a hard timeout so a future hang
-      # fails in minutes and names the script.
+      # Bound each native exercise individually so a timeout identifies the script.
       - name: Exercise the headless CLI
         run: |
           for script in headless_resume headless_tool_status local_trace; do
@@ -83,3 +75,11 @@ jobs:
           done
       - name: Exercise headless limit recovery against a local Responses server
         run: perl -e 'alarm shift; exec @ARGV' 240 python3 -u cli/tests/headless_limits.py cli/target/debug/oms
+      - name: Exercise provider switching and turn progress in a native PTY
+        run: |
+          for script in provider_switch turn_progress; do
+            echo "::group::$script"
+            perl -e 'alarm shift; exec @ARGV' 240 \
+              python3 -u "cli/tests/$script.py" cli/target/debug/oms
+            echo "::endgroup::"
+          done

@@ -8,15 +8,26 @@
 //!
 //! [`ToolSpec`]: crate::client::protocol::ToolSpec
 
+// Native adapters can return an internal result with provenance; builtin
+// tools otherwise keep the existing ToolOutput return type.
+macro_rules! native_result_type {
+    () => {
+        $crate::tools::tooldefs::ToolOutput
+    };
+    ($result:ty) => {
+        $result
+    };
+}
+
 macro_rules! define_tool_impl {
     (
         { $($field:ident : $ty:ty),* $(,)? },
-        $vis:vis async fn $name:ident($args:ident, $cwd:ident, $policy:ident, $cancel:ident)
+        $vis:vis async fn $name:ident($args:ident, $cwd:ident, $policy:ident, $cancel:ident) $(-> $result:ty)?
         $body:block
     ) => {
         $vis async fn $name(
             tool_args: $crate::tools::tooldefs::ToolArgs,
-        ) -> anyhow::Result<$crate::tools::tooldefs::ToolOutput>
+        ) -> anyhow::Result<$crate::tools::macros::native_result_type!($($result)?)>
         {
             #[derive(serde::Deserialize)]
             struct Args {
@@ -54,12 +65,12 @@ macro_rules! define_tool {
         args = { $($field:ident : $ty:ty => ( type = $json_ty:literal, description = $field_desc:literal )),* $(,)? },
         required = [$($required:literal),* $(,)?],
         spec_fn = $spec_fn_name:ident,
-        $vis:vis async fn $name:ident($args:ident, $cwd:ident, $policy:ident, $cancel:ident)
+        $vis:vis async fn $name:ident($args:ident, $cwd:ident, $policy:ident, $cancel:ident) $(-> $result:ty)?
         $body:block
     ) => {
         $crate::tools::macros::define_tool_impl!(
             { $($field: $ty),* },
-            $vis async fn $name($args, $cwd, $policy, $cancel) $body
+            $vis async fn $name($args, $cwd, $policy, $cancel) $(-> $result)? $body
         );
 
         $vis fn $spec_fn_name() -> $crate::client::protocol::ToolSpec {
@@ -86,3 +97,4 @@ macro_rules! define_tool {
 
 pub(crate) use define_tool;
 pub(crate) use define_tool_impl;
+pub(crate) use native_result_type;

@@ -165,7 +165,7 @@ fn render_block(
                 )
                 .into_iter()
                 .enumerate()
-                .map(tool_transcript_row),
+                .map(|row| tool_transcript_row(row, width)),
             );
         }
         Block::WebSearch {
@@ -203,9 +203,26 @@ fn render_block(
 }
 
 /// A folded tool header is one clipped row; each output row after it
-/// starts with the two display columns reserved for the vertical rail.
-fn tool_transcript_row((i, line): (usize, Line<'static>)) -> Row {
-    Row::new(line, Join::Newline, if i == 0 { 0 } else { 2 })
+/// starts with a display-only gutter. Do not include it when copying text.
+fn tool_transcript_row((i, line): (usize, Line<'static>), width: u16) -> Row {
+    let width = usize::from(width);
+    let marker = theme::call_marker(width);
+    let prefix = if i == 0 {
+        0
+    } else if width >= 4 {
+        marker.indent.len()
+    } else {
+        // Tiny inline diffs drop the rail to show code. Plain output and
+        // file headers still have a rail (possibly clipped to just "│").
+        line.spans.first().map_or(0, |s| {
+            if s.content.starts_with(marker.rail) || (width == 1 && s.content == "│") {
+                marker.indent.len().min(width)
+            } else {
+                0
+            }
+        })
+    };
+    Row::new(line, Join::Newline, prefix)
 }
 
 /// A provider web search as an activity row: the action's name and input.
@@ -355,7 +372,7 @@ fn is_ok_read_file(block: &Block) -> bool {
 }
 
 /// A run of consecutive successful `read_file` blocks as one activity row:
-/// `ᛟ Read  3 files (a.rs, b.rs, c.rs)  120 lines`, or the one file a paged
+/// `><> Read  3 files (a.rs, b.rs, c.rs)  120 lines`, or the one file a paged
 /// read went through. The files go by name, so a directory they share does
 /// not push the names off the row. No duration: parallel reads overlap, so
 /// their times do not add up.
@@ -408,7 +425,7 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Row> {
         })
         .into_iter()
         .enumerate()
-        .map(tool_transcript_row),
+        .map(|row| tool_transcript_row(row, width)),
     );
     out
 }
@@ -694,7 +711,11 @@ impl App {
                 } else {
                     build()
                 };
-                out.extend(rows.into_iter().enumerate().map(tool_transcript_row));
+                out.extend(
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|row| tool_transcript_row(row, width)),
+                );
             }
             for search in turn.searches.live() {
                 out.push(Line::raw("").into());
@@ -997,6 +1018,26 @@ mod tests {
     use sakanacode_core::protocol::EventMsg;
 
     #[test]
+    fn copied_tool_rows_skip_only_the_gutter_that_was_painted() {
+        for (width, text, prefix) in [
+            (80, "  │ payload", 4),
+            (39, "│ payload", 2),
+            (3, "│ x", 2),
+            (1, "│", 1),
+            (3, "+ab", 0),
+        ] {
+            assert_eq!(
+                tool_transcript_row((1, Line::raw(text)), width).prefix,
+                prefix
+            );
+        }
+        assert_eq!(
+            tool_transcript_row((0, Line::raw("><> Read")), 80).prefix,
+            0
+        );
+    }
+
+    #[test]
     fn short_id_keeps_the_distinguishing_half() {
         // Two sessions from the same minute differ only in the suffix.
         assert_eq!(short_id("1786500123456-a7c3f10e"), "a7c3f10e");
@@ -1042,7 +1083,7 @@ mod tests {
                     + "\n"
             })
             .collect();
-        assert!(text.contains("ᛟ Ran  ls"), "header row: {text:?}");
+        assert!(text.contains("><> Ran  ls"), "header row: {text:?}");
         assert!(text.contains("│ a"), "the rail folds the output");
         assert!(!text.contains('╭'), "no box frame");
     }
@@ -1072,7 +1113,7 @@ mod tests {
             })
             .collect();
         assert!(
-            text.contains("ᛟ Ran  sleep 9"),
+            text.contains("><> Ran  sleep 9"),
             "running row present: {text:?}"
         );
     }
@@ -1111,21 +1152,21 @@ mod tests {
         let search = serde_json::json!({"type": "search", "queries": ["fugu", "sakana ai"]});
         assert_eq!(
             row(search.clone(), false, 80),
-            ["", "ᛟ Web search  fugu · sakana ai  1.8s"]
+            ["", "><> Web search  fugu · sakana ai  1.8s"]
         );
         assert_eq!(
             row(search.clone(), true, 80),
-            ["", "ᛟ Web search  failed  fugu · sakana ai  1.8s"]
+            ["", "><> Web search  failed  fugu · sakana ai  1.8s"]
         );
         // A long input gives way to the duration, never the other way.
         assert_eq!(
             row(search, false, 30),
-            ["", "ᛟ Web search  fugu · sa…  1.8s"]
+            ["", "◆ Web search  fugu · sa…  1.8s"]
         );
         let page = serde_json::json!({"type": "open_page", "url": "https://sakana.ai/fugu"});
         assert_eq!(
             row(page, false, 80),
-            ["", "ᛟ Open page  https://sakana.ai/fugu  1.8s"]
+            ["", "><> Open page  https://sakana.ai/fugu  1.8s"]
         );
     }
 
@@ -1198,7 +1239,7 @@ mod tests {
         }
         assert!(open.iter().any(|row| row.ends_with("-old")), "{open:#?}");
         assert!(open.iter().any(|row| row.ends_with("+new")), "{open:#?}");
-        assert_eq!(open.last().unwrap(), "│ old_string not found");
+        assert_eq!(open.last().unwrap(), "  │ old_string not found");
     }
 
     /// A sub-agent call reads as the agent it is about, not as raw JSON.
@@ -1350,7 +1391,7 @@ mod tests {
         // (The settled tool row leads with a dot too; it is not a reply.)
         let replies = replay
             .iter()
-            .filter(|r| r.starts_with('●') && !r.starts_with("ᛟ Ran"));
+            .filter(|r| r.starts_with('●') && !r.starts_with("><> Ran"));
         assert_eq!(replies.count(), 2);
     }
 
@@ -1459,24 +1500,24 @@ mod tests {
         let inside = r#"{"path":"/home/user/PerceptLens/.worktrees/gl-improvement/.scratch/ly-nine/experiment.py"}"#;
         assert_eq!(
             card("read_file", inside, 80, Detail::Row),
-            "ᛟ Read  .scratch/ly-nine/experiment.py"
+            "><> Read  .scratch/ly-nine/experiment.py"
         );
         // Outside the workspace the path stays absolute, cut once.
         let outside = r#"{"path":"/home/user/work/alpha/src/components/widgets/panels/settings/advanced/network/proxy/configuration_form.rs"}"#;
         assert_eq!(
             card("read_file", outside, 60, Detail::Row),
-            "ᛟ Read  …/advanced/network/proxy/configuration_form.rs"
+            "><> Read  …/advanced/network/proxy/configuration_form.rs"
         );
         let windows =
             r#"{"path":"C:\\Users\\dev\\alpha\\src\\components\\very_long_component_name.rs"}"#;
         assert_eq!(
             card("read_file", windows, 50, Detail::Row),
-            "ᛟ Read  …\\components\\very_long_component_name.rs"
+            "><> Read  …\\components\\very_long_component_name.rs"
         );
 
         let edit = r#"{"file_path":"/home/user/PerceptLens/.worktrees/gl-improvement/src/main.rs","old_string":"a","new_string":"b"}"#;
         assert!(card("edit_file", edit, 80, Detail::Row)
-            .starts_with("ᛟ Edited  src/main.rs  fragment +1 −1\n"));
+            .starts_with("><> Edited  src/main.rs  fragment +1 −1\n"));
         assert!(card("edit_file", edit, 80, Detail::Open)
             .contains("/home/user/PerceptLens/.worktrees/gl-improvement/src/main.rs"));
         // What the header says after the path stays after the cut.
@@ -1505,7 +1546,7 @@ mod tests {
         );
         assert_eq!(
             flat(&rows),
-            ["ᛟ fetch  https://docs.rs/tokio/latest/tokio/sync/…"]
+            ["><> fetch  https://docs.rs/tokio/latest/tokio/syn…"]
         );
     }
 
@@ -1532,7 +1573,7 @@ mod tests {
         ));
         assert_eq!(
             flat(&app.take_unflushed_lines(80)),
-            ["", "ᛟ Read  2 files (a.rs, b.rs)  5 lines"]
+            ["", "><> Read  2 files (a.rs, b.rs)  5 lines"]
         );
         let items = tool_items(&app.transcript, &app.op);
         assert_eq!(items.iter().filter(|item| item.is_call()).count(), 2);
@@ -1546,7 +1587,7 @@ mod tests {
         ));
         app.commit(read(&a, "[read_file: lines 3-3; end of file]\nthree", 3));
         let flushed = flat(&app.take_unflushed_lines(80));
-        assert_eq!(flushed.last().unwrap(), "ᛟ Read  src/a.rs  3 lines");
+        assert_eq!(flushed.last().unwrap(), "><> Read  src/a.rs  3 lines");
 
         // Files of one name say their directory, and names that differ only
         // in their spaces are still two files.
@@ -1557,7 +1598,7 @@ mod tests {
         let flushed = flat(&app.take_unflushed_lines(80));
         assert_eq!(
             flushed.last().unwrap(),
-            "ᛟ Read  4 files (tui/mod.rs, app/mod.rs, a b.rs, a b.rs)  4 lines"
+            "><> Read  4 files (tui/mod.rs, app/mod.rs, a b.rs, a b.rs)  4 lines"
         );
     }
 
@@ -1594,17 +1635,17 @@ mod tests {
         read_file(&mut app, "c1", &a);
         assert!(app.take_unflushed_lines(80).is_empty());
         let live = flat(&app.live_lines(80));
-        assert!(live[1].starts_with("ᛟ Read  a.rs  2 lines"), "{live:#?}");
+        assert!(live[1].starts_with("><> Read  a.rs  2 lines"), "{live:#?}");
 
         read_file(&mut app, "c2", &b);
         assert!(app.take_unflushed_lines(80).is_empty());
         let live = flat(&app.live_lines(80));
-        assert_eq!(live[1], "ᛟ Read  2 files (a.rs, b.rs)  4 lines");
+        assert_eq!(live[1], "><> Read  2 files (a.rs, b.rs)  4 lines");
 
         // Anything else ends the run, and the row flushes ahead of it.
         app.commit(Block::Raw("note".into()));
         let flushed = flat(&app.take_unflushed_lines(80));
-        assert_eq!(flushed[1], "ᛟ Read  2 files (a.rs, b.rs)  4 lines");
+        assert_eq!(flushed[1], "><> Read  2 files (a.rs, b.rs)  4 lines");
         assert!(!flat(&app.live_lines(80)).contains(&flushed[1]));
     }
 }

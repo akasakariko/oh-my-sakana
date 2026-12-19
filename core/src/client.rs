@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod error;
+mod glm;
 pub(crate) mod http;
 pub(crate) mod message;
 #[cfg(test)]

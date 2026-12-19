@@ -82,7 +82,7 @@ const PLAIN: Palette = Palette {
 };
 
 static PALETTE: OnceLock<&'static Palette> = OnceLock::new();
-static CALL_GLYPH: OnceLock<&'static str> = OnceLock::new();
+static PREFERRED_CALL_MARKER: OnceLock<CallMarker> = OnceLock::new();
 
 /// Choose the palette for this run: none under `NO_COLOR`, else
 /// `SAKANA_THEME` (`dark` / `light`) when set, else the terminal's own
@@ -106,24 +106,52 @@ pub fn init() {
     ) || std::env::var("TERM").is_ok_and(|term| term.ends_with("-direct"));
     let _ = DIFF_RGB.set(rgb);
     let _ = PALETTE.set(palette);
-    let _ = CALL_GLYPH.set(call_marker_for(
+    let _ = PREFERRED_CALL_MARKER.set(call_marker_for(
         |key| std::env::var(key).ok(),
         cfg!(windows),
     ));
 }
 
-/// The tool-call gutter glyph for this terminal: the upright fish by default,
-/// or the solid diamond on minimal consoles where fallback fonts lack Runic.
-pub fn call_marker() -> &'static str {
-    CALL_GLYPH.get().copied().unwrap_or(glyph::CALL)
+/// All phases of a tool call share the same gutter. The blank phase and
+/// the rail below the mark are measured in display columns, not UTF-8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CallMarker {
+    pub symbol: &'static str,
+    pub blank: &'static str,
+    pub rail: &'static str,
+    pub indent: &'static str,
 }
 
-fn call_marker_for(env: impl Fn(&str) -> Option<String>, windows: bool) -> &'static str {
+const FISH_MARKER: CallMarker = CallMarker {
+    symbol: glyph::FISH,
+    blank: "   ",
+    rail: "  │ ",
+    indent: "    ",
+};
+const COMPACT_MARKER: CallMarker = CallMarker {
+    symbol: glyph::COMPACT_CALL,
+    blank: " ",
+    rail: "│ ",
+    indent: "  ",
+};
+
+/// A 40-column card fits the fish, a tool name and "waiting for approval".
+/// Below that, prefer two extra columns for the diagnostic. Re-evaluate on
+/// every layout; only the terminal's compatibility preference is cached.
+pub(super) fn call_marker(card_width: usize) -> CallMarker {
+    if card_width < 40 {
+        COMPACT_MARKER
+    } else {
+        PREFERRED_CALL_MARKER.get().copied().unwrap_or(FISH_MARKER)
+    }
+}
+
+fn call_marker_for(env: impl Fn(&str) -> Option<String>, windows: bool) -> CallMarker {
     if matches!(
         env("TERM").as_deref(),
         Some("dumb" | "linux" | "vt100" | "vt220" | "cons25" | "ansi")
     ) {
-        return glyph::CALL_FALLBACK;
+        return COMPACT_MARKER;
     }
     if windows
         && env("WT_SESSION").is_none()
@@ -131,9 +159,9 @@ fn call_marker_for(env: impl Fn(&str) -> Option<String>, windows: bool) -> &'sta
         && env("TERM").is_none()
         && env("ConEmuANSI").as_deref() != Some("ON")
     {
-        return glyph::CALL_FALLBACK;
+        return COMPACT_MARKER;
     }
-    glyph::CALL
+    FISH_MARKER
 }
 
 /// Whether this run paints no color: a non-empty `NO_COLOR`, or a dumb
@@ -230,12 +258,8 @@ pub mod glyph {
     pub const LEAD: &str = "…";
     /// Reply marker: the first row of an assistant message.
     pub const REPLY: &str = "●";
-    /// Head-up Sakana fish status marker (diamond head on top, forked tail
-    /// pointing down, thin outline, single terminal column).
-    pub const CALL: &str = "ᛟ";
-    /// Solid single-column diamond fallback for minimal consoles where the
-    /// upright fish glyph cannot render reliably.
-    pub const CALL_FALLBACK: &str = "◆";
+    /// One-column tool status marker for compact cards or minimal terminals.
+    pub const COMPACT_CALL: &str = "◆";
     /// Something is weaker than asked for, and still runs.
     pub const WARN: &str = "▲";
     pub const FAIL: &str = "✗";
@@ -385,11 +409,16 @@ mod tests {
     fn marks_differ() {
         use unicode_width::UnicodeWidthStr;
 
-        assert_ne!(glyph::CALL, glyph::FAIL);
-        assert_ne!(glyph::REPLY, glyph::CALL);
-        assert_ne!(glyph::CALL, glyph::CALL_FALLBACK);
-        assert_eq!(glyph::CALL.width(), 1);
-        assert_eq!(glyph::CALL_FALLBACK.width(), 1);
+        assert_ne!(FISH_MARKER.symbol, glyph::FAIL);
+        assert_ne!(glyph::REPLY, FISH_MARKER.symbol);
+        assert_ne!(FISH_MARKER.symbol, COMPACT_MARKER.symbol);
+        assert_eq!(FISH_MARKER.symbol.width(), 3);
+        assert_eq!(COMPACT_MARKER.symbol.width(), 1);
+        for marker in [FISH_MARKER, COMPACT_MARKER] {
+            assert_eq!(marker.blank.width(), marker.symbol.width());
+            assert_eq!(marker.indent.width(), marker.symbol.width() + 1);
+            assert_eq!(marker.rail.width(), marker.indent.width());
+        }
 
         let env = |vars: &'static [(&'static str, &'static str)]| {
             move |key: &str| {
@@ -400,21 +429,21 @@ mod tests {
         };
         assert_eq!(
             call_marker_for(env(&[("TERM", "xterm-256color")]), false),
-            glyph::CALL
+            FISH_MARKER
         );
         assert_eq!(
             call_marker_for(env(&[("WT_SESSION", "1")]), true),
-            glyph::CALL
+            FISH_MARKER
         );
         assert_eq!(
             call_marker_for(env(&[("TERM", "dumb")]), false),
-            glyph::CALL_FALLBACK
+            COMPACT_MARKER
         );
         assert_eq!(
             call_marker_for(env(&[("TERM", "linux")]), false),
-            glyph::CALL_FALLBACK
+            COMPACT_MARKER
         );
-        assert_eq!(call_marker_for(env(&[]), true), glyph::CALL_FALLBACK);
+        assert_eq!(call_marker_for(env(&[]), true), COMPACT_MARKER);
     }
 
     #[test]

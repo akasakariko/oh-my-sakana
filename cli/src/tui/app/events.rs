@@ -57,6 +57,14 @@ impl App {
             let row = self.store.get(&self.session_id).ok().flatten();
             self.has_turns = row.is_some_and(|row| row.turns > 0);
         }
+        if matches!(ev.msg, EventMsg::TurnStarted)
+            && matches!(
+                self.modal.as_ref().map(|m| &m.panel),
+                Some(super::modal::Panel::Update { .. })
+            )
+        {
+            self.modal = None;
+        }
         let matches_active = self.op.matches(&ev.id);
         // A queued prompt or continuation can start without send_prompt.
         if matches!(ev.msg, EventMsg::TurnStarted)
@@ -448,15 +456,15 @@ mod tests {
             // not borrow the preview of the command already on screen.
             app.show_shell_jobs(&[job(2)]);
             assert!(matches!(app.transcript.blocks().last(),
-                Some(Block::Raw(line)) if line == "#2  running 0s  bash"));
+                Some(Block::Raw(line)) if line == "#2  active 0s  bash"));
 
             app.on_core_event_with_details(began("printf beta"), details(2));
             app.show_shell_jobs(&[job(1), job(2)]);
             let blocks = app.transcript.blocks();
             assert!(matches!(&blocks[blocks.len() - 2], Block::Raw(line)
-                if line == "#1  running 0s  printf alpha"));
+                if line == "#1  active 0s  printf alpha"));
             assert!(matches!(blocks.last(), Some(Block::Raw(line))
-                if line == "#2  running 0s  printf beta"));
+                if line == "#2  active 0s  printf beta"));
 
             // The second native call finished first despite the same/empty
             // wire ID: only its card is removed from the live state.
@@ -476,7 +484,33 @@ mod tests {
                 Some(Block::Tool { args, output, .. }) if args.contains("printf beta") && output.ends_with("beta")));
             app.show_shell_jobs(&[job(1)]);
             assert!(matches!(app.transcript.blocks().last(),
-                Some(Block::Raw(line)) if line == "#1  running 0s  printf alpha"));
+                Some(Block::Raw(line)) if line == "#1  active 0s  printf alpha"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_job_status_does_not_claim_the_shell_started_or_exited() {
+        use sakanacode_core::session::ShellJobStatus as Status;
+        let mut app = mk();
+        for (status, text) in [
+            (
+                Some(Status::Active),
+                "Shell job #7: active (shell start not confirmed).",
+            ),
+            (
+                Some(Status::ProcessStatus(-1)),
+                "Shell job #7: process or launcher reported code -1.",
+            ),
+            (
+                Some(Status::NoExitCode),
+                "Shell job #7: process or launcher returned no exit code.",
+            ),
+            (None, "No known status for shell job #7 in this session."),
+        ] {
+            app.show_shell_job_status(7, status);
+            assert!(
+                matches!(app.transcript.blocks().last(), Some(Block::Raw(line)) if line == text)
+            );
         }
     }
 
@@ -582,7 +616,7 @@ mod tests {
             Some(Block::Assistant(t)) if t == "Searching."
         ));
         let live = live_text(&app);
-        assert!(live.contains("ᛟ Web search"), "running row: {live:?}");
+        assert!(live.contains("><> Web search"), "running row: {live:?}");
         assert!(
             live.contains("Searching the web…"),
             "working line: {live:?}"
@@ -592,7 +626,7 @@ mod tests {
         // what it looked for, but no longer reads as searching.
         app.on_core_event(ev(&id, search("ws_1", "completed", None)));
         let live = live_text(&app);
-        assert!(live.contains("ᛟ Web search") && live.contains("Working…"));
+        assert!(live.contains("><> Web search") && live.contains("Working…"));
         let action = serde_json::json!({"type": "search", "query": "michael telloyan"});
         app.on_core_event(ev(&id, search("ws_1", "completed", Some(action.clone()))));
         // Repeated after the item, it adds nothing.
@@ -632,7 +666,7 @@ mod tests {
         app.on_term_event(k(KeyCode::Enter));
         let id = turn_id(&app).expect("turn id tracked");
         app.on_core_event(ev(&id, search("ws_1", "completed", None)));
-        assert!(live_text(&app).contains("ᛟ Web search"));
+        assert!(live_text(&app).contains("><> Web search"));
         app.on_core_event(ev(&id, delta("Answer.")));
         assert!(matches!(
             app.transcript.blocks().last(),

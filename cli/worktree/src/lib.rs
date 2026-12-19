@@ -240,20 +240,27 @@ impl Scan<'_> {
         }
     }
     fn staged(&mut self, head: &BTreeMap<String, Entry>) -> Result<()> {
+        // Both maps use Git path strings in the same order. Walk HEAD alongside
+        // the index, rather than looking up every clean path in both trees.
+        let mut previous = head.iter().peekable();
         let mut names = Vec::new();
         for (name, idx) in &self.index {
-            if head.get(name).copied() != idx.staged() {
+            while let Some((removed, _)) = previous.next_if(|(p, _)| *p < name) {
+                names.push(removed.clone());
+            }
+            let before = previous.next_if(|(p, _)| *p == name).map(|(_, e)| *e);
+            if before != idx.staged() {
                 names.push(name.clone());
             }
         }
-        for name in head.keys() {
-            if !self.index.contains_key(name) {
-                names.push(name.clone());
-            }
+        names.extend(previous.map(|(removed, _)| removed.clone()));
+        // A conflicted path may also be present in HEAD; process it only once
+        // and in the same lexical order before applying the report budget.
+        if !self.conflicts.is_empty() {
+            names.extend(self.conflicts.keys().cloned());
+            names.sort_unstable();
+            names.dedup();
         }
-        names.extend(self.conflicts.keys().cloned());
-        names.sort();
-        names.dedup();
         for n in names {
             if !self.room() {
                 break;
@@ -644,6 +651,7 @@ fn runtime_artifact_name(name: &OsStr) -> bool {
         "chatgpt.lock",
         "enabled-providers",
         "state.json",
+        "skipped-release",
         "models.json",
     ]
     .iter()

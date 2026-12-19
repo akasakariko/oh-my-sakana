@@ -11,7 +11,12 @@ use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-pub(super) fn body(edit: &EditPreview, width: usize, detail: Detail) -> Vec<Line<'static>> {
+pub(super) fn body(
+    edit: &EditPreview,
+    width: usize,
+    detail: Detail,
+    marker: theme::CallMarker,
+) -> Vec<Line<'static>> {
     let open = matches!(detail, Detail::Open);
     let limit = if open { usize::MAX } else { RESULT_CAP_DIFF };
     let mut out = Vec::new();
@@ -25,7 +30,7 @@ pub(super) fn body(edit: &EditPreview, width: usize, detail: Detail) -> Vec<Line
     for (at, file) in edit.files.iter().enumerate() {
         if headers > 0 && at < limit {
             let name = file.name();
-            let available = width.saturating_sub(4 + file.op.len());
+            let available = width.saturating_sub(marker.indent.len() + 2 + file.op.len());
             let stats = format!("  {}", file.stats());
             let stats = if stats.width() + edit_filename_room(&name) <= available {
                 stats.as_str()
@@ -35,7 +40,7 @@ pub(super) fn body(edit: &EditPreview, width: usize, detail: Detail) -> Vec<Line
             let path = clip_path(&name, available.saturating_sub(stats.width()).max(1));
             out.push(clip_row(
                 vec![Span::styled(
-                    format!("{} {} {path}{stats}", glyph::V, file.op),
+                    format!("{}{} {path}{stats}", marker.rail, file.op),
                     Style::default().fg(theme::muted()),
                 )],
                 width,
@@ -58,7 +63,7 @@ pub(super) fn body(edit: &EditPreview, width: usize, detail: Detail) -> Vec<Line
                 .map_or(0, |v| v.to_string().len());
             let lang = Language::from(file.moved.as_deref().unwrap_or(&file.path));
             for row in visible {
-                paint(row, lang, width, gutter, open, &mut out);
+                paint(row, lang, width, gutter, open, marker.rail, &mut out);
             }
         }
         skipped += file.rows.len() - keep;
@@ -67,8 +72,8 @@ pub(super) fn body(edit: &EditPreview, width: usize, detail: Detail) -> Vec<Line
         out.push(clip_row(
             vec![Span::styled(
                 format!(
-                    "{} {} +{skipped} more {} · ctrl+o to view all",
-                    glyph::V,
+                    "{}{} +{skipped} more {} · ctrl+o to view all",
+                    marker.rail,
                     glyph::LEAD,
                     super::plural(skipped)
                 ),
@@ -86,10 +91,11 @@ fn paint(
     width: usize,
     gutter: usize,
     open: bool,
+    rail: &'static str,
     out: &mut Vec<Line<'static>>,
 ) {
     let dim = Style::default().fg(theme::dim());
-    let rail = if width >= 4 { "│ " } else { "" };
+    let rail = if width >= 4 { rail } else { "" };
     let gutter = if width >= rail.width() + gutter + 6 {
         gutter
     } else {
