@@ -1895,17 +1895,18 @@ impl Session {
                     // can rewrite the tool's textual result.
                     let cancelled = e.is::<ToolCancelled>();
                     interruption = cancelled.then_some(ToolInterruption::Cancelled);
-                    let output = if let Some(timeout) =
-                        e.downcast_ref::<crate::tools::builtins::CommandTimeout>()
-                    {
-                        let (output, clipped) = timeout.render("error: ", max_bytes);
-                        if clipped {
-                            prior_edits.push(ToolResultEdit::TRUNCATED);
-                        }
-                        output
-                    } else {
-                        format!("error: {e:#}")
-                    };
+                    let output = e
+                        .downcast_ref::<crate::tools::builtins::CommandTimeout>()
+                        .map_or_else(
+                            || format!("error: {e:#}"),
+                            |timeout| {
+                                let (output, clipped) = timeout.render("error: ", max_bytes);
+                                if clipped {
+                                    prior_edits.push(ToolResultEdit::TRUNCATED);
+                                }
+                                output
+                            },
+                        );
                     (
                         output,
                         (!cancelled).then_some(FAILURE_EXIT_CODE),

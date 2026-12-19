@@ -52,7 +52,7 @@ impl CappedCapture {
 /// A timeout stays structured until the session knows the active model's
 /// result limit: clipping one concatenated blob can hide an entire stream.
 #[derive(Debug)]
-pub(crate) struct CommandTimeout {
+pub struct CommandTimeout {
     timeout: Duration,
     out: CappedCapture,
     err: CappedCapture,
