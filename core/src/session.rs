@@ -16,7 +16,9 @@ mod trusted_repos;
 pub use error::{OpenSessionError, SessionError};
 pub use headless::{HeadlessResume, SessionSidecars};
 pub use progress::TurnProgress;
-pub use shell_jobs::{RecentShellJob, ShellJob, ShellJobOutcome, ShellJobsSnapshot};
+pub use shell_jobs::{
+    RecentShellJob, ShellJob, ShellJobOutcome, ShellJobProcess, ShellJobsSnapshot,
+};
 pub use trusted_repos::trust_signature;
 
 use std::borrow::Cow;
@@ -1937,33 +1939,13 @@ impl Session {
                     (r.output, r.exit_code, r.used, r.images, true)
                 }
                 Err(e) => {
-                    // A concurrent interrupt does not change what caused an
-                    // independent error. Record the reason before middleware
-                    // can rewrite the tool's textual result.
-                    let cancelled = e.is::<ToolCancelled>();
-                    details.interruption = cancelled.then_some(ToolInterruption::Cancelled);
-                    shell_settlement = Some(if cancelled {
-                        shell_jobs::Settlement::Cancelled
-                    } else if e.is::<crate::tools::builtins::CommandTimeout>() {
-                        shell_jobs::Settlement::TimedOut
-                    } else {
-                        shell_jobs::Settlement::Failed
-                    });
-                    let output = e
-                        .downcast_ref::<crate::tools::builtins::CommandTimeout>()
-                        .map_or_else(
-                            || format!("error: {e:#}"),
-                            |timeout| {
-                                let (output, clipped) = timeout.render("error: ", max_bytes);
-                                if clipped {
-                                    prior_edits.push(ToolResultEdit::TRUNCATED);
-                                }
-                                output
-                            },
-                        );
+                    let (settlement, interruption, output) =
+                        tool_dispatch_error(&e, max_bytes, &mut prior_edits);
+                    shell_settlement = Some(settlement);
+                    details.interruption = interruption;
                     (
                         output,
-                        (!cancelled).then_some(FAILURE_EXIT_CODE),
+                        interruption.is_none().then_some(FAILURE_EXIT_CODE),
                         Vec::new(),
                         Vec::new(),
                         false,
@@ -2013,15 +1995,8 @@ impl Session {
 
         // At the normal post-filter result boundary, keep only typed native
         // metadata. Output and the legacy generic failure code stay out.
-        if let (Some(job), Some(observation), Some(settlement)) =
-            (details.shell_job_id, shell_observation, shell_settlement)
-        {
-            let shell = if call.function.name == "bash" {
-                "bash"
-            } else {
-                "powershell"
-            };
-            self.shell_jobs.finish(job, shell, &observation, settlement);
+        if let Some((observation, settlement)) = shell_observation.zip(shell_settlement) {
+            observation.finish(&self.shell_jobs, &call.function.name, settlement);
         }
         self.emit_and_record_tool_result(id, call.id, &output, exit_code, details, media);
         Ok((output, exit_code, details.interruption))
@@ -2463,6 +2438,33 @@ fn auto_continuation_limit() -> u32 {
 /// post-compaction trigger until the next API call reports usage.
 pub(crate) const fn approx_token_count(text: &str) -> u64 {
     (text.len() as u64).div_ceil(4)
+}
+
+/// Preserve the dispatch cause before middleware can rewrite the result.
+fn tool_dispatch_error(
+    error: &anyhow::Error,
+    max_bytes: usize,
+    prior_edits: &mut Vec<&'static str>,
+) -> (shell_jobs::Settlement, Option<ToolInterruption>, String) {
+    if error.is::<ToolCancelled>() {
+        return (
+            shell_jobs::Settlement::Cancelled,
+            Some(ToolInterruption::Cancelled),
+            format!("error: {error:#}"),
+        );
+    }
+    if let Some(timeout) = error.downcast_ref::<crate::tools::builtins::CommandTimeout>() {
+        let (output, clipped) = timeout.render("error: ", max_bytes);
+        if clipped {
+            prior_edits.push(ToolResultEdit::TRUNCATED);
+        }
+        return (shell_jobs::Settlement::TimedOut, None, output);
+    }
+    (
+        shell_jobs::Settlement::Failed,
+        None,
+        format!("error: {error:#}"),
+    )
 }
 
 /// Cut `output` to `max_bytes`, keeping both ends under a header that says so:

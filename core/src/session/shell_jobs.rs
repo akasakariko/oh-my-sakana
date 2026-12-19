@@ -33,8 +33,16 @@ pub struct ShellJob {
     pub id: u64,
     pub shell: &'static str,
     pub elapsed: Duration,
-    pub started: bool,
+    pub process: Option<ShellJobProcess>,
     pub stopping: bool,
+}
+
+/// Which executable the native API actually acknowledged. A launcher's
+/// lifetime and exit code do not establish that the inner shell ran.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellJobProcess {
+    Shell,
+    Launcher,
 }
 
 /// A native result is published only after the originating call's filters.
@@ -50,6 +58,8 @@ pub enum ShellJobOutcome {
 pub struct RecentShellJob {
     pub id: u64,
     pub shell: &'static str,
+    pub process: ShellJobProcess,
+    /// Outcome of the job; an exit code belongs to `process`.
     pub outcome: ShellJobOutcome,
 }
 
@@ -61,7 +71,7 @@ pub struct ShellJobsSnapshot {
 
 /// Per-invocation metadata only. Shared with the existing native lease so it
 /// can outlive that lease until the result filters finish. It stores no output.
-pub(crate) struct NativeObservation {
+pub struct NativeObservation {
     owner: Weak<ShellJobs>,
     id: u64,
     state: Mutex<Observed>,
@@ -69,7 +79,7 @@ pub(crate) struct NativeObservation {
 
 #[derive(Clone, Copy, Default)]
 struct Observed {
-    started: Option<Instant>,
+    started: Option<(Instant, ShellJobProcess)>,
     exit_code: Option<i32>,
     settled: bool,
 }
@@ -83,15 +93,37 @@ impl NativeObservation {
         }
     }
 
+    pub(super) fn finish(&self, owner: &ShellJobs, shell: &str, settlement: Settlement) {
+        let name = match shell {
+            "bash" => "bash",
+            "powershell" => "powershell",
+            _ => return,
+        };
+        owner.finish(self.id, name, self, settlement);
+    }
+
     fn belongs_to(&self, owner: &ShellJobs, id: u64) -> bool {
         self.id == id && std::ptr::eq(self.owner.as_ptr(), owner)
     }
 
-    pub(crate) fn started(&self) {
-        self.state.lock().unwrap().started = Some(Instant::now());
+    // Inspect the executable of the very command we spawned, not policy,
+    // its arguments, or a guessed list of launcher names. Linux's direct
+    // Landlock path and its bwrap path can use the same policy.
+    pub fn started_command(&self, command: &tokio::process::Command, shell: &str) {
+        self.started(
+            if command.as_std().get_program() == std::ffi::OsStr::new(shell) {
+                ShellJobProcess::Shell
+            } else {
+                ShellJobProcess::Launcher
+            },
+        );
     }
 
-    pub(crate) fn exited(&self, exit_code: Option<i32>) {
+    pub fn started(&self, process: ShellJobProcess) {
+        self.state.lock().unwrap().started = Some((Instant::now(), process));
+    }
+
+    pub fn exited(&self, exit_code: Option<i32>) {
         self.state.lock().unwrap().exit_code = exit_code;
     }
 }
@@ -194,25 +226,39 @@ impl ShellJobs {
             return;
         }
         let mut state = self.0.lock().unwrap();
-        let mut observed = observation.state.lock().unwrap();
-        // A correlation ID, admitted lease, plugin result or failed spawn
-        // is not evidence that a native executable actually started.
-        if observed.started.is_none() || observed.settled || state.active.contains_key(&id) {
+        if state.active.contains_key(&id) {
             return;
         }
-        observed.settled = true;
+        let (process, exit_code) = {
+            let mut observed = observation.state.lock().unwrap();
+            // Admission or a plugin result is not an observed process.
+            let Some((_, process)) = observed.started else {
+                return;
+            };
+            if observed.settled {
+                return;
+            }
+            observed.settled = true;
+            (process, observed.exit_code)
+        };
         let outcome = match settlement {
-            Settlement::Returned => observed
-                .exit_code
-                .map_or(ShellJobOutcome::Failed, ShellJobOutcome::Exited),
+            Settlement::Returned => {
+                exit_code.map_or(ShellJobOutcome::Failed, ShellJobOutcome::Exited)
+            }
             Settlement::Failed => ShellJobOutcome::Failed,
             Settlement::TimedOut => ShellJobOutcome::TimedOut,
             Settlement::Cancelled => ShellJobOutcome::Cancelled,
         };
         prune_recent(&mut state.recent, now);
-        state
-            .recent
-            .push_front((now, RecentShellJob { id, shell, outcome }));
+        state.recent.push_front((
+            now,
+            RecentShellJob {
+                id,
+                shell,
+                process,
+                outcome,
+            },
+        ));
         state.recent.truncate(MAX_RECENT);
     }
 
@@ -246,8 +292,8 @@ fn active_rows(active: &BTreeMap<u64, Running>) -> Vec<ShellJob> {
             ShellJob {
                 id,
                 shell: job.shell,
-                elapsed: started.unwrap_or(job.admitted).elapsed(),
-                started: started.is_some(),
+                elapsed: started.map_or(job.admitted, |(when, _)| when).elapsed(),
+                process: started.map(|(_, process)| process),
                 stopping: job.cancel.is_cancelled(),
             }
         })
@@ -370,9 +416,9 @@ mod tests {
     fn lease_is_starting_until_the_native_runner_confirms_start() {
         let owner = Arc::new(ShellJobs::default());
         let (lease, observation) = admit(&owner, &CancellationToken::new());
-        assert!(!owner.list()[0].started);
-        observation.started();
-        assert!(owner.list()[0].started);
+        assert_eq!(owner.list()[0].process, None);
+        observation.started(ShellJobProcess::Shell);
+        assert_eq!(owner.list()[0].process, Some(ShellJobProcess::Shell));
         let id = lease.id;
         observation.exited(Some(0));
         drop(lease);
@@ -384,6 +430,30 @@ mod tests {
             ShellJobOutcome::Exited(0)
         );
         assert!(!owner.stop(id));
+    }
+
+    #[test]
+    fn observed_exit_belongs_to_the_spawned_process_not_the_requested_shell() {
+        let owner = Arc::new(ShellJobs::default());
+        for (program, process) in [
+            ("bash", ShellJobProcess::Shell),
+            ("fixture-launcher", ShellJobProcess::Launcher),
+        ] {
+            let (lease, observation) = admit(&owner, &CancellationToken::new());
+            // Only a synthetic launch observation; no sandbox or child needed.
+            let command = tokio::process::Command::new(program);
+            observation.started_command(&command, "bash");
+            assert_eq!(owner.list()[0].process, Some(process));
+            observation.exited(Some(2));
+            let id = lease.id;
+            drop(lease);
+            owner.finish(id, "bash", &observation, Settlement::Returned);
+            let job = owner.snapshot().recent[0];
+            assert_eq!(
+                (job.process, job.outcome),
+                (process, ShellJobOutcome::Exited(2))
+            );
+        }
     }
 
     #[test]
@@ -402,7 +472,7 @@ mod tests {
             (Settlement::Cancelled, None, ShellJobOutcome::Cancelled),
         ] {
             let (lease, observation) = admit(&owner, &CancellationToken::new());
-            observation.started();
+            observation.started(ShellJobProcess::Shell);
             observation.exited(observed_code);
             let id = lease.id;
             owner.finish(id, "bash", &observation, settlement);
@@ -414,6 +484,7 @@ mod tests {
                 RecentShellJob {
                     id,
                     shell: "bash",
+                    process: ShellJobProcess::Shell,
                     outcome
                 }
             );
@@ -429,7 +500,7 @@ mod tests {
         let mut ids = Vec::new();
         for _ in 0..MAX_RECENT + 2 {
             let (lease, observation) = admit(&owner, &token);
-            observation.started();
+            observation.started(ShellJobProcess::Shell);
             observation.exited(Some(0));
             let id = lease.id;
             drop(lease);

@@ -414,8 +414,47 @@ mod tests {
     // ── core-event folding ──
 
     #[tokio::test]
+    async fn shell_job_rows_distinguish_an_unconfirmed_inner_shell() {
+        use sakanacode_core::session::{
+            RecentShellJob, ShellJob, ShellJobOutcome, ShellJobProcess, ShellJobsSnapshot,
+        };
+        for shell in ["bash", "powershell"] {
+            for (process, active, recent) in [
+                (ShellJobProcess::Shell, "running", "failed (exit 2)"),
+                (
+                    ShellJobProcess::Launcher,
+                    "launcher active (shell unconfirmed)",
+                    "launcher exit 2 (shell unconfirmed)",
+                ),
+            ] {
+                let mut app = mk();
+                app.show_shell_jobs(&ShellJobsSnapshot {
+                    active: vec![ShellJob {
+                        id: 1,
+                        shell,
+                        process: Some(process),
+                        elapsed: std::time::Duration::ZERO,
+                        stopping: false,
+                    }],
+                    recent: vec![RecentShellJob {
+                        id: 2,
+                        shell,
+                        process,
+                        outcome: ShellJobOutcome::Exited(2),
+                    }],
+                });
+                let blocks = app.transcript.blocks();
+                assert!(blocks.iter().any(|block| matches!(block, Block::Raw(line) if line == &format!("#1  {active} 0s  {shell}"))));
+                assert!(
+                    matches!(blocks.last(), Some(Block::Raw(line)) if line == &format!("#2  {recent}  {shell}"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn shell_job_cards_do_not_follow_duplicated_or_missing_provider_ids() {
-        use sakanacode_core::session::ShellJob;
+        use sakanacode_core::session::{ShellJob, ShellJobProcess, ShellJobsSnapshot};
         use std::time::Duration;
 
         for call_id in ["same-provider-id", ""] {
@@ -426,6 +465,7 @@ mod tests {
                 id,
                 shell: "bash",
                 elapsed: Duration::ZERO,
+                process: Some(ShellJobProcess::Shell),
                 stopping: false,
             };
             let began = |command| {
@@ -446,12 +486,18 @@ mod tests {
             app.on_core_event_with_details(began("printf alpha"), details(1));
             // A newly admitted job's begin event is still queued. It must
             // not borrow the preview of the command already on screen.
-            app.show_shell_jobs(&[job(2)]);
+            app.show_shell_jobs(&ShellJobsSnapshot {
+                active: vec![job(2)],
+                recent: vec![],
+            });
             assert!(matches!(app.transcript.blocks().last(),
                 Some(Block::Raw(line)) if line == "#2  running 0s  bash"));
 
             app.on_core_event_with_details(began("printf beta"), details(2));
-            app.show_shell_jobs(&[job(1), job(2)]);
+            app.show_shell_jobs(&ShellJobsSnapshot {
+                active: vec![job(1), job(2)],
+                recent: vec![],
+            });
             let blocks = app.transcript.blocks();
             assert!(matches!(&blocks[blocks.len() - 2], Block::Raw(line)
                 if line == "#1  running 0s  printf alpha"));
@@ -474,7 +520,10 @@ mod tests {
             );
             assert!(matches!(app.transcript.blocks().last(),
                 Some(Block::Tool { args, output, .. }) if args.contains("printf beta") && output.ends_with("beta")));
-            app.show_shell_jobs(&[job(1)]);
+            app.show_shell_jobs(&ShellJobsSnapshot {
+                active: vec![job(1)],
+                recent: vec![],
+            });
             assert!(matches!(app.transcript.blocks().last(),
                 Some(Block::Raw(line)) if line == "#1  running 0s  printf alpha"));
         }

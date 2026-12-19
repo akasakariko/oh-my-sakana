@@ -93,7 +93,7 @@ define_tool!(
             cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             let mut child = cmd.spawn().context("spawn powershell.exe")?;
             if let Some(observation) = observation {
-                observation.started();
+                observation.started_command(&cmd, "powershell.exe");
             }
             // Dropped on cancel or timeout: kills everything the script started.
             let tree = ProcessTree::of(&child);
@@ -114,7 +114,8 @@ define_tool!(
             let line = format!("{} -EncodedCommand {encoded}", sandbox::powershell_prefix()?);
             let mut child = sandbox::spawn(&policy, dirs::home_dir().as_deref(), &workdir, &line)?;
             if let Some(observation) = observation {
-                observation.started();
+                // A container launch alone does not attest the inner shell.
+                observation.started(crate::session::ShellJobProcess::Launcher);
             }
             let (stdout, stderr) = (child.take_stdout(), child.take_stderr());
             let ran = collect(stdout, stderr, child.wait(), &cancel, timeout).await?;

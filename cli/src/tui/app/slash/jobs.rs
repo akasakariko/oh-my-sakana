@@ -1,6 +1,6 @@
 //! Local, session-only status and control for native shell calls.
 
-use sakanacode_core::session::{ShellJobOutcome, ShellJobsSnapshot};
+use sakanacode_core::session::{ShellJobOutcome, ShellJobProcess, ShellJobsSnapshot};
 
 use super::{App, Request};
 use crate::tui::app::op::Operation;
@@ -29,8 +29,7 @@ impl App {
     pub fn show_shell_jobs(&mut self, jobs: &ShellJobsSnapshot) {
         if jobs.active.is_empty() {
             self.note("No foreground shell jobs running.".into());
-        }
-        if !jobs.active.is_empty() {
+        } else {
             self.note("Foreground shell jobs (/jobs stop ID):".into());
         }
         for job in &jobs.active {
@@ -45,11 +44,13 @@ impl App {
             }
             .and_then(|tool| tool.preview.as_deref())
             .unwrap_or(job.shell);
-            let state = match (job.started, job.stopping) {
-                (false, false) => "starting",
-                (false, true) => "stopping before start",
-                (true, false) => "running",
-                (true, true) => "stopping",
+            let state = match (job.process, job.stopping) {
+                (None, false) => "starting",
+                (None, true) => "stopping before start",
+                (Some(ShellJobProcess::Launcher), false) => "launcher active (shell unconfirmed)",
+                (Some(ShellJobProcess::Launcher), true) => "stopping launcher (shell unconfirmed)",
+                (Some(ShellJobProcess::Shell), false) => "running",
+                (Some(ShellJobProcess::Shell), true) => "stopping",
             };
             let line = format!("#{}  {state} {}s  {preview}", job.id, job.elapsed.as_secs());
             self.note(line);
@@ -58,13 +59,19 @@ impl App {
             self.note("Recent shell jobs (this session):".into());
         }
         for job in &jobs.recent {
-            let status = match job.outcome {
+            let mut status = match job.outcome {
+                ShellJobOutcome::Exited(code) if job.process == ShellJobProcess::Launcher => {
+                    format!("launcher exit {code}")
+                }
                 ShellJobOutcome::Exited(0) => "completed (exit 0)".into(),
                 ShellJobOutcome::Exited(code) => format!("failed (exit {code})"),
                 ShellJobOutcome::Failed => "failed".into(),
                 ShellJobOutcome::TimedOut => "timed out".into(),
                 ShellJobOutcome::Cancelled => "cancelled".into(),
             };
+            if job.process == ShellJobProcess::Launcher {
+                status.push_str(" (shell unconfirmed)");
+            }
             self.note(format!("#{}  {status}  {}", job.id, job.shell));
         }
     }

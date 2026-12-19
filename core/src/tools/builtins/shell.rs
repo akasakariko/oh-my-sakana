@@ -62,8 +62,8 @@ define_tool!(
         let started = std::time::Instant::now();
         // kill_on_drop: if cancel wins the select, the run future drops the child
         // and the OS process is killed instead of leaking past the interrupt.
-        let mut child = sandbox::command(&policy, &workdir, "bash")?
-            .arg("-c")
+        let mut cmd = sandbox::command(&policy, &workdir, "bash")?;
+        let mut child = cmd.arg("-c")
             .arg(&args.command)
             .current_dir(&workdir)
             .stdout(Stdio::piped())
@@ -72,7 +72,7 @@ define_tool!(
             .spawn()
             .context("spawn bash")?;
         if let Some(observation) = observation {
-            observation.started();
+            observation.started_command(&cmd, "bash");
         }
         // So is everything bash started: the sandbox makes bash lead its own
         // process group, killed whole when `tree` drops.
