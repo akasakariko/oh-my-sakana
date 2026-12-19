@@ -103,7 +103,9 @@ pub async fn saved_session(
         model: provider.reference(&row.model),
         model_named: true,
         resume_override: false,
-        resume_effort_override: None,
+        // Keep explicit intent separate from the stored effort while
+        // prepare_destination validates this session's own account and model.
+        resume_effort_override: args.effort.clone().filter(|e| !e.trim().is_empty()),
         effort: args
             .effort
             .clone()

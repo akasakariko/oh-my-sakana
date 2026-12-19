@@ -350,10 +350,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         .find(|level| !level.is_empty())
         .filter(|_| !interactive && target.requires_live_model_catalog());
     if let Some(level) = strict_effort {
-        spawn::model_api_key(target)?;
-        model_catalog::refresh_provider(target).await?;
-        anyhow::ensure!(target.efforts_for(slug).iter().any(|s| s == level),
-            "OpenRouter model {slug} does not advertise reasoning effort {level}; choose a supported effort or omit --effort.");
+        spawn::require_catalog_effort(target, slug, level).await?;
     } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
         && requested.is_some()
         && target.needs_effort_catalog(slug, requested)
@@ -367,9 +364,16 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         }
     }
     let (mut effort, mut warning) = resolve_effort(&model, requested);
-    if interactive && selected.is_chatgpt() {
-        // The account's live catalog is fetched only after choosing the
-        // destination in Runtime. Don't drop an effort while it is still cold.
+    if interactive
+        && (selected.is_chatgpt()
+            || selected.requires_live_model_catalog()
+                && efforts[..2]
+                    .iter()
+                    .flatten()
+                    .any(|level| !level.trim().is_empty()))
+    {
+        // Validate the actual interactive destination in prepare_destination,
+        // after resolving a resume. Do not downgrade a cold explicit flag.
         effort = requested.map(str::to_owned);
         warning = None;
     }
