@@ -139,15 +139,22 @@ def exercise_checkpoint(binary, root):
         fixture.proposals = 0
         thread = threading.Thread(target=fixture.serve_forever, daemon=True)
         thread.start()
-        (cfg / "providers.json").write_text(json.dumps({"providers": [
-            {"id": "fixture", "base_url": f"http://127.0.0.1:{fixture.server_port}"}]}))
+        (cfg / "providers.json").write_text(json.dumps({"providers": [{
+            "id": "fixture",
+            "base_url": f"http://127.0.0.1:{fixture.server_port}",
+            "reasoning_efforts": [],
+        }]}))
         env = dict(HOME=str(root), PATH=os.defpath, TERM="xterm-256color", SAKANA_HOME=str(cfg),
                    SAKANA_MODEL="local", SAKANA_PROVIDER="fixture", SAKANA_THEME="dark")
         if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
             env["XDG_CACHE_HOME"] = cache
         try:
-            with terminal(binary, env, work, "--no-web-search") as (_, see, _, submit, _):
-                see("enter send")
+            with terminal(binary, env, work, "--no-web-search") as (_, see, _, submit, stream):
+                try:
+                    see("enter send", timeout=60)
+                except (AssertionError, OSError) as err:
+                    details = bytes(stream[-3000:]).decode(errors="replace")
+                    raise AssertionError(f"Checkpoint fixture did not start: {details!r}") from err
                 path = work / "AGENTS.md"
                 path.write_bytes(b"Uncommitted note\r\n- Run the old suite\r\n")
                 submit("/rewind files on")
@@ -185,4 +192,4 @@ if __name__ == "__main__":
         exercise(binary, Path(base), "--baseline" in sys.argv)
         if "--baseline" not in sys.argv:
             exercise_checkpoint(binary, Path(base))
-    print("Conversation-only rewind PTY passed")
+    print("Rewind PTY passed")
