@@ -183,6 +183,7 @@ impl App {
             return;
         }
         let blocked = self.provider_blocked.is_some() || self.signed_out();
+        self.missing_ollama_model = None;
         self.provider_blocked = None;
         self.pending_login = None;
         self.model_named = true;

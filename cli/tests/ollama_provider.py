@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -52,12 +53,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if self.path != "/api/tags" or self.headers.get("Authorization") or self.server.other:
             self.server.errors.append(f"unexpected GET {self.path}")
             return self.json_response({"error": "unexpected GET"}, 400)
-        models = [*CAPABILITIES, CLOUD]
+        models = [] if self.server.discovery_only else [*CAPABILITIES, CLOUD]
         if self.server.discovery_alias:
             models.append(self.server.discovery_alias)
         rows = [{"name": name, "model": name, "size": 1234} for name in models]
-        rows.append({"name": REMOTE, "model": REMOTE, "size": 1234,
-                     "remote_model": "another/model:latest", "remote_host": "https://example.invalid"})
+        if not self.server.discovery_only:
+            rows.append({"name": REMOTE, "model": REMOTE, "size": 1234,
+                         "remote_model": "another/model:latest", "remote_host": "https://example.invalid"})
         self.json_response({"models": rows})
 
     def do_CONNECT(self):
@@ -166,6 +168,7 @@ def serve(*, other=False):
         server.other = other
         server.seed_resume_fixture = False
         server.discovery_alias = None
+        server.discovery_only = False
         server.requests, server.errors, server.shows, server.posts = [], [], [], []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -264,6 +267,55 @@ def resumed_ollama_picker(binary, env, work, cfg, server, session):
             server.shows, server.posts)
     finally:
         server.discovery_alias = None
+
+
+def recover_empty_ollama(binary, env, work, cfg, server, session):
+    installed = "owner/new-install:q4"
+    db = (cfg / "sessions.db").as_uri() + "?mode=ro"
+    activation = cfg / "enabled-providers" / "ollama"
+    old_host = activation.read_bytes()
+
+    def binding():
+        with contextlib.closing(sqlite3.connect(db, uri=True)) as conn:
+            row = conn.execute("SELECT provider, turns FROM sessions WHERE id = ?", (session,)).fetchone()
+        return row
+
+    before = binding()
+    assert before and before[0].startswith("builtin/ollama@"), before
+    server.discovery_only = True
+    observed = len(server.requests)
+    try:
+        with terminal(binary, env, work, "resume", session) as (send, see, paste, submit, _):
+            see("Resumed", timeout=25)
+            see("no longer available", timeout=25)
+            assert any(r[:2] == ("GET", "/api/tags") for r in server.requests[observed:])
+            submit("Do not send this while the recorded model is unavailable.")
+            see("no longer available", timeout=25)
+            assert not server.posts and binding() == before, (server.posts, binding())
+            send(b"\x15")  # discard the blocked draft before opening the picker
+            before_picker = len(server.requests)
+            server.discovery_alias = installed
+            submit("/model")
+            see(installed, timeout=25)
+            assert any(r[:2] == ("GET", "/api/tags") for r in server.requests[before_picker:])
+            assert installed in server.shows and not server.posts, (server.shows, server.posts)
+            paste(installed)
+            see("filter: " + installed, timeout=25)
+            send(b"\r")
+            state = cfg / "state.json"
+
+            def selected(_):
+                prefs = json.loads(state.read_text())
+                return (prefs.get("provider"), prefs.get("model")) == ("builtin/ollama", installed)
+
+            see("explicitly selected new Ollama model", timeout=25, matches=selected)
+            submit("/status")
+            see(installed, timeout=25)
+        assert not server.posts and binding() == before and activation.read_bytes() == old_host, (
+            server.posts, binding(), activation.read_bytes())
+    finally:
+        server.discovery_alias = None
+        server.discovery_only = False
 
 
 def exercise(binary, root, server, other, baseline):
@@ -368,6 +420,9 @@ def exercise(binary, root, server, other, baseline):
         assert not any(method == "POST" for method, _, _ in other.requests), other.requests
         replacement.posts.clear()
         startup_discovery(binary, env, work, replacement, other)
+        new_session, = [event["thread_id"] for line in fresh.stdout.splitlines()
+                        if (event := json.loads(line))["type"] == "thread.started"]
+        recover_empty_ollama(binary, env, work, cfg, replacement, new_session)
 
     assert not server.errors and not other.errors, (server.errors, other.errors)
     assert all(auth is None for _, _, auth in server.requests), server.requests
