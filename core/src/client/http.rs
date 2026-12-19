@@ -75,6 +75,22 @@ pub struct Client {
     client_name: Option<HeaderValue>,
 }
 
+pub fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
+            .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+            .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
+            .http2_adaptive_window(true)
+            .build()
+            .expect("default reqwest client must build")
+    });
+    &CLIENT
+}
+
 impl Client {
     /// Build from explicit settings supplied by the frontend.
     pub fn new<B: Into<String>, A: Into<String>, M: Into<String>>(
@@ -95,17 +111,9 @@ impl Client {
     }
 
     fn build(base_url: String, auth: Auth, model: String) -> Self {
-        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         Self {
             summary_body: None,
-            http: builder
-                .connect_timeout(CONNECT_TIMEOUT)
-                .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
-                .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
-                .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
-                .http2_keep_alive_while_idle(true)
-                .build()
-                .expect("default reqwest client must build"),
+            http: shared_http_client().clone(),
             base_url: base_url.trim_end_matches('/').to_owned(),
             auth,
             preset: None,

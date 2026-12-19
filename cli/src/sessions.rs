@@ -48,18 +48,8 @@ impl SessionSummary {
 /// writes a system prompt.
 pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
     let _ = store.backfill(cwd);
-    let mut sessions: Vec<SessionSummary> = store
-        .list(Some(cwd))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|row| {
-            let transcript = transcript::summarize(&session_file_path(cwd, &row.id))?;
-            (transcript.turns > 0).then_some(SessionSummary {
-                name: row.name,
-                transcript,
-            })
-        })
-        .collect();
+    let rows = store.list(Some(cwd)).unwrap_or_default();
+    let mut sessions = summarize_rows(&rows, cwd);
     // Newest activity first; the id (millis-prefixed) breaks ties stably.
     sessions.sort_by(|a, b| {
         let (a, b) = (&a.transcript, &b.transcript);
@@ -70,6 +60,47 @@ pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
     sessions
 }
 
+fn summarize_rows(rows: &[SessionRow], cwd: &Path) -> Vec<SessionSummary> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(rows.len());
+    if rows.len() < 4 || workers <= 1 {
+        return rows
+            .iter()
+            .filter_map(|row| summarize_row(row, cwd))
+            .collect();
+    }
+    let chunk_size = rows.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = rows
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|row| summarize_row(row, cwd))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for handle in handles {
+            if let Ok(mut part) = handle.join() {
+                out.append(&mut part);
+            }
+        }
+        out
+    })
+}
+
+fn summarize_row(row: &SessionRow, cwd: &Path) -> Option<SessionSummary> {
+    let transcript = transcript::summarize(&session_file_path(cwd, &row.id))?;
+    (transcript.turns > 0).then(|| SessionSummary {
+        name: row.name.clone(),
+        transcript,
+    })
+}
+
 /// The most recently active session in `cwd` (`resume --last`).
 ///
 /// Whatever its state. A damaged newest session is reported by the caller,
@@ -77,7 +108,16 @@ pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
 /// one BEFORE it — a different conversation, with no hint that a substitution
 /// happened — is worse than saying the newest cannot be read.
 pub fn latest_session(store: &SessionStore, cwd: &Path) -> Option<SessionSummary> {
-    list_sessions(store, cwd).into_iter().next()
+    let _ = store.backfill(cwd);
+    for row in store.list(Some(cwd)).unwrap_or_default() {
+        if row.turns == 0 {
+            continue;
+        }
+        if let Some(summary) = summarize_row(&row, cwd) {
+            return Some(summary);
+        }
+    }
+    None
 }
 
 /// Resolve what a person typed to the session they meant.
@@ -92,16 +132,22 @@ pub fn latest_session(store: &SessionStore, cwd: &Path) -> Option<SessionSummary
 /// conversation is worse than refusing. Damaged sessions resolve too, so the
 /// caller can say WHY it refused rather than claiming nothing matched.
 pub fn resolve_session(store: &SessionStore, cwd: &Path, needle: &str) -> Option<SessionSummary> {
-    let rows = list_sessions(store, cwd);
+    let _ = store.backfill(cwd);
+    let rows: Vec<SessionRow> = store
+        .list(Some(cwd))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.turns > 0 && session_file_path(cwd, &row.id).is_file())
+        .collect();
     let index = match_selector(
         needle,
         false,
-        rows.iter()
-            .map(|r| (r.transcript.id.as_str(), r.name.as_deref())),
+        rows.iter().map(|r| (r.id.as_str(), r.name.as_deref())),
     )
     .ok()
     .flatten()?;
-    rows.into_iter().nth(index)
+    let row = rows.into_iter().nth(index)?;
+    summarize_row(&row, cwd)
 }
 
 #[derive(Debug)]

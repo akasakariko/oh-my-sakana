@@ -611,7 +611,8 @@ fn read_existing_sidecars(
                     "linked or invalid session sidecar: {suffix}"
                 );
                 if suffix == "middleware-state.json" {
-                    state = serde_json::from_reader(f).context("invalid middleware snapshot")?;
+                    state = serde_json::from_reader(std::io::BufReader::new(f))
+                        .context("invalid middleware snapshot")?;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -697,7 +698,7 @@ pub fn summarize(path: &Path) -> Option<TranscriptSummary> {
     use std::io::BufRead;
 
     let id = path.file_stem()?.to_str()?.to_owned();
-    let reader = std::io::BufReader::new(File::open(path).ok()?);
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, File::open(path).ok()?);
 
     let mut created = id_millis(&id);
     let mut updated = None;
@@ -706,8 +707,14 @@ pub fn summarize(path: &Path) -> Option<TranscriptSummary> {
     let mut preview = std::collections::VecDeque::new();
     let mut compacted = false;
     let mut damaged = false;
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -720,21 +727,24 @@ pub fn summarize(path: &Path) -> Option<TranscriptSummary> {
         updated = Some(ts);
         match record {
             Record::Message { message, .. } => {
-                if message.role == "user" && !message.is_user_input() {
-                    continue;
-                }
-                let text = one_line(message.content.as_deref().unwrap_or_default());
-                match message.role.as_str() {
-                    // A turn even when it is attachments alone.
+                let is_user = match message.role.as_str() {
                     "user" => {
-                        turns += 1;
-                        if title.is_empty() {
-                            title.clone_from(&text);
+                        if !message.is_user_input() {
+                            continue;
                         }
+                        true
                     }
-                    "assistant" => {}
+                    "assistant" => false,
                     // System prompts and tool results are plumbing.
                     _ => continue,
+                };
+                let text = one_line(message.content.as_deref().unwrap_or_default());
+                if is_user {
+                    // A turn even when it is attachments alone.
+                    turns += 1;
+                    if title.is_empty() {
+                        title.clone_from(&text);
+                    }
                 }
                 if text.is_empty() {
                     continue;

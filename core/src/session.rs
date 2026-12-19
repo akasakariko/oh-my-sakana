@@ -209,8 +209,8 @@ pub(crate) fn tool_context<'a>(
         compaction_count: agent.middleware_host().compaction_count(),
         session_title: agent
             .session_store()
-            .and_then(|store| store.get(session_id).ok().flatten())
-            .map_or_default(|row| row.label().to_owned()),
+            .and_then(|store| store.label(session_id).ok().flatten())
+            .unwrap_or_default(),
     }
 }
 
@@ -2510,21 +2510,42 @@ fn repair_missing_tool_results<T: Clone>(history: Vec<(T, Message)>) -> Vec<(T, 
     let mut answered = HashSet::new();
     for (_, message) in &history {
         let mut message_calls = Vec::new();
-        // Use the same representation as the request builder: raw response
-        // items override tool_calls when both are present in an old transcript.
-        for item in message.to_response_items() {
-            let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            match item["type"].as_str() {
-                Some("function_call") => message_calls.push(id.to_owned()),
-                Some("function_call_output") => {
+        // Match `Message::to_response_items`: raw response items override
+        // `tool_calls` when both are present in an old transcript.
+        if message.response_items.is_empty() {
+            if message.role == "tool" {
+                if let Some(id) = message.tool_call_id.as_deref().filter(|id| !id.is_empty()) {
                     answered.insert(id.to_owned());
                 }
-                _ => {}
+            } else if let Some(tool_calls) = &message.tool_calls {
+                for call in tool_calls {
+                    if !call.id.is_empty() {
+                        message_calls.push(call.id.clone());
+                    }
+                }
+            }
+        } else {
+            for item in &message.response_items {
+                let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                match item["type"].as_str() {
+                    Some("function_call") => message_calls.push(id.to_owned()),
+                    Some("function_call_output") => {
+                        answered.insert(id.to_owned());
+                    }
+                    _ => {}
+                }
             }
         }
         calls.push(message_calls);
+    }
+
+    if calls
+        .iter()
+        .all(|message_calls| message_calls.iter().all(|id| answered.contains(id)))
+    {
+        return history;
     }
 
     let mut repaired = Vec::with_capacity(history.len());

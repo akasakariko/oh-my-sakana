@@ -182,7 +182,7 @@ where
 
     let mut out: Vec<u8> = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; 8192];
+    let mut chunk = vec![0u8; 64 * 1024];
     let mut end_line = start_line.saturating_add(max_lines - 1);
     let mut line_no: u64 = 1;
     let mut counted_current = false;
@@ -281,12 +281,28 @@ where
 /// Validate one chunk of a UTF-8 stream, carrying an incomplete trailing
 /// character (at most 3 bytes) into the next call via `pending`.
 fn validate_utf8_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> anyhow::Result<()> {
-    let mut data = std::mem::take(pending);
-    data.extend_from_slice(chunk);
-    match std::str::from_utf8(&data) {
+    let rest = if pending.is_empty() {
+        chunk
+    } else {
+        let cont = chunk
+            .iter()
+            .take(4usize.saturating_sub(pending.len()))
+            .take_while(|&&b| (b & 0xC0) == 0x80)
+            .count();
+        pending.extend_from_slice(&chunk[..cont]);
+        match std::str::from_utf8(pending) {
+            Ok(_) => {
+                pending.clear();
+                &chunk[cont..]
+            }
+            Err(e) if e.error_len().is_none() && cont == chunk.len() => return Ok(()),
+            Err(e) => anyhow::bail!("not valid UTF-8: {e}"),
+        }
+    };
+    match std::str::from_utf8(rest) {
         Ok(_) => Ok(()),
         Err(e) if e.error_len().is_none() => {
-            *pending = data[e.valid_up_to()..].to_vec();
+            pending.extend_from_slice(&rest[e.valid_up_to()..]);
             Ok(())
         }
         Err(e) => anyhow::bail!("not valid UTF-8: {e}"),
@@ -720,5 +736,34 @@ mod tests {
         .unwrap();
         assert!(ok.output.contains("wrote 2 bytes"));
         let _ = std::fs::remove_file(workspace.join(&name));
+    }
+
+    #[test]
+    fn validate_utf8_chunk_handles_split_multibyte_and_rejects_bad_bytes() {
+        let sample = "aé€🦀b";
+        let bytes = sample.as_bytes();
+        // Split at every single byte boundary.
+        let mut pending = Vec::new();
+        for b in bytes {
+            validate_utf8_chunk(&mut pending, std::slice::from_ref(b)).unwrap();
+        }
+        assert!(pending.is_empty());
+
+        // Split mid-character right before another multi-byte character.
+        let mut pending = Vec::new();
+        validate_utf8_chunk(&mut pending, &bytes[..2]).unwrap(); // "a" + first byte of 'é'
+        validate_utf8_chunk(&mut pending, &bytes[2..5]).unwrap(); // second byte of 'é' + 2 bytes of '€'
+        validate_utf8_chunk(&mut pending, &bytes[5..]).unwrap();
+        assert!(pending.is_empty());
+
+        // Truncated 3-byte char followed by ASCII fails.
+        let mut pending = Vec::new();
+        validate_utf8_chunk(&mut pending, &[0xE2, 0x82]).unwrap();
+        assert!(validate_utf8_chunk(&mut pending, b"a").is_err());
+
+        // Stray continuation byte after a completed character fails.
+        let mut pending = Vec::new();
+        validate_utf8_chunk(&mut pending, &[0xC3]).unwrap();
+        assert!(validate_utf8_chunk(&mut pending, &[0xA9, 0x80]).is_err());
     }
 }

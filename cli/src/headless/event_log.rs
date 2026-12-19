@@ -3,12 +3,15 @@
 //! Best-effort: a log that cannot be opened or written never fails the run —
 //! the payload and the exit code always win.
 
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use sakanacode_core::protocol::Event;
+use sakanacode_core::protocol::{Event, EventMsg};
+
+const LOG_BUFFER_BYTES: usize = 16 * 1024;
 
 pub struct EventLog {
-    file: Option<std::fs::File>,
+    file: Option<BufWriter<std::fs::File>>,
     path: Option<PathBuf>,
 }
 
@@ -29,20 +32,35 @@ impl EventLog {
             path: file
                 .is_some()
                 .then(|| transcript.with_extension("events.jsonl")),
-            file,
+            file: file.map(|f| BufWriter::with_capacity(LOG_BUFFER_BYTES, f)),
         }
     }
 
     pub fn append(&mut self, ev: &Event) {
-        use std::io::Write;
-        if let (Some(f), Ok(line)) = (self.file.as_mut(), serde_json::to_string(ev)) {
-            let _ = f.write_all(line.as_bytes());
-            let _ = f.write_all(b"\n");
+        let Some(writer) = self.file.as_mut() else {
+            return;
+        };
+        if serde_json::to_writer(&mut *writer, ev).is_ok() {
+            let _ = writer.write_all(b"\n");
+            if !matches!(
+                ev.msg,
+                EventMsg::AgentMessageDelta { .. } | EventMsg::ReasoningSummaryDelta { .. }
+            ) {
+                let _ = writer.flush();
+            }
         }
     }
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+}
+
+impl Drop for EventLog {
+    fn drop(&mut self) {
+        if let Some(writer) = self.file.as_mut() {
+            let _ = writer.flush();
+        }
     }
 }
 
@@ -78,6 +96,18 @@ mod tests {
         });
         let text = std::fs::read_to_string(log.path().unwrap()).unwrap();
         assert!(text.contains("token_usage"));
+        log.append(&Event {
+            id: "s".into(),
+            sender_id: "sender_agent_id".into(),
+            msg: EventMsg::AgentMessageDelta {
+                delta: "chunk".into(),
+            },
+        });
+        let path = log.path().unwrap().to_path_buf();
+        drop(log);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("agent_message_delta"));
+        assert!(text.contains("chunk"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

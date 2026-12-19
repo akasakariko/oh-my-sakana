@@ -132,66 +132,67 @@ pub async fn drain_turn(
             _ => Vec::new(),
         };
         report_searches(out, opts, &mut items, settled).await;
-        let json_line: Option<Value> = match &ev.msg {
-            EventMsg::TurnStarted => Some(json!({"type": "turn.started"})),
-            // Tool-call-only steps carry an EMPTY message — skip them, or
-            // they would pollute the item stream and clobber `-o`.
-            EventMsg::AgentMessage { text, .. } if text.is_empty() => None,
-            // The JSON item stays as stored.
-            EventMsg::AgentMessage { text, .. } => Some(json!({
-                "type": "item.completed",
-                "item": {"id": items.next(), "type": "agent_message", "text": text},
-            })),
-            EventMsg::ToolCallBegin {
-                call_id,
-                tool,
-                args,
-            } => {
-                let id = items.next();
-                let started = json!({
-                    "type": "item.started",
-                    "item": command_execution(&id, tool, args, CommandPhase::Started),
-                });
-                open_tools.insert(call_id.clone(), (id, tool.clone(), args.clone()));
-                Some(started)
-            }
-            EventMsg::ToolCallEnd {
-                call_id,
-                output,
-                exit_code: code,
-                ..
-            } => {
-                let (id, tool, args) = open_tools
-                    .remove(call_id)
-                    .unwrap_or_else(|| (items.next(), String::new(), String::new()));
-                Some(json!({
-                    "type": "item.completed",
-                    "item": command_execution(&id, &tool, &args, CommandPhase::Finished { output, exit_code: *code }),
-                }))
-            }
-            // Informational: the core is retrying a transient API failure.
-            // Not a terminal — the exit code is unaffected.
-            EventMsg::StreamRetry {
-                attempt,
-                max_attempts,
-                message,
-            } => Some(json!({
-                "type": "turn.retrying",
-                "attempt": attempt,
-                "max_attempts": max_attempts,
-                "message": message,
-            })),
-            // The chain emits one terminal, when it settles.
-            EventMsg::TurnComplete if awaiting_continuation.is_some() => None,
-            EventMsg::TurnComplete => Some(metrics.turn_completed()),
-            EventMsg::TurnAborted => Some(turn_failed("interrupted")),
-            EventMsg::Error { message, .. } => Some(turn_failed(message)),
-            _ => None,
-        };
         if opts.json {
+            let json_line: Option<Value> = match &ev.msg {
+                EventMsg::TurnStarted => Some(json!({"type": "turn.started"})),
+                // Tool-call-only steps carry an EMPTY message — skip them, or
+                // they would pollute the item stream and clobber `-o`.
+                EventMsg::AgentMessage { text, .. } if text.is_empty() => None,
+                // The JSON item stays as stored.
+                EventMsg::AgentMessage { text, .. } => Some(json!({
+                    "type": "item.completed",
+                    "item": {"id": items.next(), "type": "agent_message", "text": text},
+                })),
+                EventMsg::ToolCallBegin {
+                    call_id,
+                    tool,
+                    args,
+                } => {
+                    let id = items.next();
+                    let started = json!({
+                        "type": "item.started",
+                        "item": command_execution(&id, tool, args, CommandPhase::Started),
+                    });
+                    open_tools.insert(call_id.clone(), (id, tool.clone(), args.clone()));
+                    Some(started)
+                }
+                EventMsg::ToolCallEnd {
+                    call_id,
+                    output,
+                    exit_code: code,
+                    ..
+                } => {
+                    let (id, tool, args) = open_tools
+                        .remove(call_id)
+                        .unwrap_or_else(|| (items.next(), String::new(), String::new()));
+                    Some(json!({
+                        "type": "item.completed",
+                        "item": command_execution(&id, &tool, &args, CommandPhase::Finished { output, exit_code: *code }),
+                    }))
+                }
+                // Informational: the core is retrying a transient API failure.
+                // Not a terminal — the exit code is unaffected.
+                EventMsg::StreamRetry {
+                    attempt,
+                    max_attempts,
+                    message,
+                } => Some(json!({
+                    "type": "turn.retrying",
+                    "attempt": attempt,
+                    "max_attempts": max_attempts,
+                    "message": message,
+                })),
+                // The chain emits one terminal, when it settles.
+                EventMsg::TurnComplete if awaiting_continuation.is_some() => None,
+                EventMsg::TurnComplete => Some(metrics.turn_completed()),
+                EventMsg::TurnAborted => Some(turn_failed("interrupted")),
+                EventMsg::Error { message, .. } => Some(turn_failed(message)),
+                _ => None,
+            };
             if let Some(line) = &json_line {
-                let _ = out.write_all(line.to_string().as_bytes()).await;
-                let _ = out.write_all(b"\n").await;
+                let mut bytes = line.to_string().into_bytes();
+                bytes.push(b'\n');
+                let _ = out.write_all(&bytes).await;
                 let _ = out.flush().await;
             }
         }
