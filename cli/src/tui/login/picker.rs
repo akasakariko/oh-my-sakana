@@ -33,6 +33,8 @@ pub(in crate::tui) async fn choose(
                 "builtin/minimax-cn-plan" => "MiniMax China (M Plan)",
                 "builtin/moonshot" => "Kimi / Moonshot International (pay-as-you-go)",
                 "builtin/moonshot-cn" => "Kimi / Moonshot China (pay-as-you-go)",
+                "builtin/glm" => "GLM / Z.AI International (standard API)",
+                "builtin/glm-cn" => "GLM / Zhipu China (standard API)",
                 "builtin/openai" => "OpenAI API",
                 "builtin/deepseek" => "DeepSeek",
                 "builtin/vercel-token-pass" => "Vercel Token Pass",
@@ -132,6 +134,11 @@ pub(in crate::tui) async fn api_key(
         "builtin/moonshot" | "builtin/moonshot-cn"
     ) {
         "Use a Kimi Open Platform key for this region, not a Kimi Code membership key.\n"
+    } else if matches!(
+        provider.cache_key().as_ref(),
+        "builtin/glm" | "builtin/glm-cn"
+    ) {
+        "Use this region's metered Standard API key, not a GLM Coding Plan key.\n"
     } else if provider.is_key_subscription() {
         "Use this region's M Plan subscription key. Purchased MiniMax credits may be used after the plan allowance. No pay-as-you-go key fallback.\n"
     } else {
