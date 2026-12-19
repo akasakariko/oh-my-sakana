@@ -1,5 +1,5 @@
-//! The local conversation-only rewind picker. It does not evaluate, modify
-//! or claim to restore workspace files, and never submits the chosen prompt.
+//! Conversation-only picker and a separate, opt-in, read-only preview
+//! of the last project /learn edit. Neither restores workspace files.
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -71,7 +71,9 @@ impl Picker {
 
 pub(super) fn open(app: &mut App, args: &str) {
     if !args.is_empty() {
-        app.note("Usage: /rewind".into());
+        let policy = crate::spawn::policy_for(app.mode, &app.cwd, app.allow_network);
+        let note = app.file_checkpoints.command(args, &app.cwd, &policy);
+        app.note(note);
         return;
     }
     if app.draft_stash.is_some() {
@@ -133,5 +135,36 @@ impl App {
             "· Forked before the selected prompt. Files unchanged; /resume reopens the original."
                 .into(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::test_support::mk_in;
+    use crate::tui::app::Block;
+
+    #[tokio::test]
+    async fn capture_switch_is_local_and_never_forks_or_submits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = mk_in(dir.path().to_owned());
+        let command = |app: &mut App, args: &str, expected: &str| {
+            app.run_slash("rewind", args);
+            assert!(
+                matches!(app.transcript.blocks().last(), Some(Block::Raw(note)) if note.contains(expected))
+            );
+            assert!(app.take_request().is_none() && !app.is_busy() && app.modal.is_none());
+        };
+        command(&mut app, "files", "File checkpoints are off");
+        command(&mut app, "files on", "capture is on");
+        command(&mut app, "files", "No approved project edit");
+        let submitter = app.submitter.clone();
+        app.rebind(submitter);
+        command(&mut app, "files", "File checkpoints are off");
+        command(&mut app, "files on", "capture is on");
+        app.set_session_id("another-session".into());
+        command(&mut app, "files", "File checkpoints are off");
+        command(&mut app, "files off", "saved checkpoint was cleared");
+        assert!(!dir.path().join("AGENTS.md").exists());
     }
 }

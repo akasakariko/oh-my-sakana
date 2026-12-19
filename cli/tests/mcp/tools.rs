@@ -16,6 +16,7 @@ enum Reply {
     Catalog,
     Legacy,
     RepeatedCursor,
+    OpaqueCursor { bytes: usize, repeat: bool },
     Empty,
     Large,
     Moved,
@@ -136,15 +137,20 @@ fn respond(mut stream: TcpStream, reply: Reply, requests: &Mutex<Vec<Request>>) 
             ),
             "notifications/initialized" => ("202 Accepted", "", None),
             "tools/list" => {
-                let second = body["params"]["cursor"] == "next";
+                let (cursor, repeat) = match reply {
+                    Reply::OpaqueCursor { bytes, repeat } => (opaque_cursor(bytes), repeat),
+                    Reply::RepeatedCursor => ("next".into(), true),
+                    _ => ("next".into(), false),
+                };
+                let second = body["params"]["cursor"].as_str() == Some(cursor.as_str());
                 let mut result = json!({"tools":[{"name":if second {"alpha"} else {"zeta"},
                     "description":"synthetic-description-not-printed","inputSchema":{"type":"object"}}]});
                 if matches!(reply, Reply::Empty) {
                     result = json!({"tools":[]});
                 } else if matches!(reply, Reply::Large) {
                     result["tools"][0]["description"] = json!("x".repeat(256 * 1024));
-                } else if !second || matches!(reply, Reply::RepeatedCursor) {
-                    result["nextCursor"] = json!("next");
+                } else if !second || repeat {
+                    result["nextCursor"] = json!(cursor);
                 }
                 (
                     "200 OK",
@@ -165,6 +171,16 @@ fn respond(mut stream: TcpStream, reply: Reply, requests: &Mutex<Vec<Request>>) 
         .unwrap_or_default();
     write!(stream, "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
     stream.write_all(&bytes).unwrap();
+}
+
+fn opaque_cursor(bytes: usize) -> String {
+    // Use a multi-byte character so the fixture distinguishes UTF-8 bytes
+    // from Unicode scalar values at the client-side resource limit.
+    let mut token = "é".repeat(bytes / 2);
+    if !bytes.is_multiple_of(2) {
+        token.push('x');
+    }
+    token
 }
 
 fn config(port: u16) -> String {
@@ -275,4 +291,43 @@ fn empty_catalog_is_successful_and_does_not_invent_tools() {
         String::from_utf8(out.stdout).unwrap().trim(),
         "MCP server docs: 0 tools (catalog only)"
     );
+}
+
+#[test]
+fn opaque_cursors_are_returned_unchanged_subject_to_repetition_and_byte_limits() {
+    for (bytes, repeat, error) in [
+        (0, false, None),
+        (0, true, Some("repeated cursor")),
+        (1024, false, None),
+        (1025, false, Some("cursor exceeds 1024 bytes")),
+    ] {
+        let server = LocalServer::start(Reply::OpaqueCursor { bytes, repeat });
+        let f = Fixture::new();
+        f.write("home/config.toml", &config(server.port));
+        let out = run(&f, server.port, &["--json"]);
+        if let Some(error) = error {
+            assert!(!out.status.success(), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(error),
+                "{out:?}"
+            );
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                json!({"server":"docs","tools":["alpha","zeta"]})
+            );
+        }
+        let requests = server.requests.lock().unwrap();
+        let list: Vec<_> = requests
+            .iter()
+            .filter(|r| r.body["method"] == "tools/list")
+            .collect();
+        assert_eq!(list.len(), if bytes > 1024 { 1 } else { 2 });
+        assert!(list[0].body["params"].get("cursor").is_none());
+        if let Some(second) = list.get(1) {
+            assert_eq!(second.body["params"]["cursor"], opaque_cursor(bytes));
+        }
+    }
 }

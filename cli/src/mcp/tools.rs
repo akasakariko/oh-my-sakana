@@ -22,6 +22,7 @@ use super::{read_config, valid_name, Declaration};
 const DEADLINE: Duration = Duration::from_secs(12);
 const MAX_PAGE_BYTES: usize = 256 * 1024;
 const MAX_PAGES: usize = 16;
+const MAX_CURSOR_BYTES: usize = 1024;
 const MAX_TOOLS: usize = 256;
 
 /// Construct the destination from the operator's port, never from a server or
@@ -92,9 +93,15 @@ async fn tool_names(peer: &Peer<RoleClient>) -> Result<BTreeSet<String>> {
         let Some(cursor) = page.next_cursor else {
             return Ok(names);
         };
+        // The cursor is opaque; Some("") is a valid request for another
+        // page. Bound resource use and reject a cursor we have already seen.
         ensure!(
-            !cursor.is_empty() && cursor.len() <= 1024 && cursors.insert(cursor.clone()),
-            "MCP catalog returned an invalid or repeated cursor"
+            cursor.len() <= MAX_CURSOR_BYTES,
+            "MCP catalog cursor exceeds {MAX_CURSOR_BYTES} bytes"
+        );
+        ensure!(
+            cursors.insert(cursor.clone()),
+            "MCP catalog returned a repeated cursor"
         );
         params = Some(PaginatedRequestParams::default().with_cursor(Some(cursor)));
     }

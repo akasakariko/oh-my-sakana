@@ -61,8 +61,10 @@ OMS uses the official MCP Rust client to negotiate Streamable HTTP and read
 `tools/list` pages. It displays only sorted tool names, not descriptions,
 schemas, instructions or raw server errors. The human and JSON reports are
 printed only with a complete catalog. A request is limited to 12 seconds, 16
-pages, 256 tools and 256 KiB per JSON response/SSE event; an unsupported
-name, duplicate, repeated cursor or limit produces an error, not a partial
-success. Tool names can use ASCII letters, digits, dots, hyphens and
-underscores and must be 1–128 bytes. Stdio, authenticated/remote discovery,
-session integration and tool execution remain outside this command.
+pages, 256 tools, 256 KiB per JSON response/SSE event, and 1,024 UTF-8 bytes
+per cursor. Cursors are opaque and passed back unchanged, including an
+empty string. An unsupported name, duplicate tool name, repeated cursor or
+exceeded limit produces an error, not a partial success. Tool names can use
+ASCII letters, digits, dots, hyphens and underscores and must be 1–128 bytes.
+Stdio, authenticated/remote discovery, session integration and tool execution
+remain outside this command.
