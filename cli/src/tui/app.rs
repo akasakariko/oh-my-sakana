@@ -587,18 +587,44 @@ impl App {
         }
     }
 
-    /// Time tick from the event loop: advances the animation frame and, while
-    /// an operation runs, the swimming fish.
-    pub fn on_tick(&mut self) {
+    /// Whether the 90ms animation/refresh tick needs to run.
+    pub fn needs_tick(&self) -> bool {
+        self.op.is_active()
+            || matches!(
+                self.modal.as_ref().map(|m| &m.panel),
+                Some(modal::Panel::Usage(_))
+            )
+    }
+
+    /// Whether any background UI worker (`/diff`, `@` mentions, `/learn`) is still in flight.
+    pub fn needs_background_poll(&self) -> bool {
+        self.learning.is_waiting()
+            || self.mentions.is_busy()
+            || matches!(
+                self.modal.as_ref().map(|m| &m.panel),
+                Some(modal::Panel::Diff(diff)) if diff.is_loading()
+            )
+    }
+
+    /// Poll background UI workers without advancing the fish animation frame.
+    pub fn poll_background(&mut self) {
         slash::learn::poll(self);
         self.sync_mentions();
-        self.anim_frame = self.anim_frame.wrapping_add(1);
-        self.swim
-            .tick(self.op.is_active(), fish::roam_bound(self.last_width));
         if let Some(modal) = &mut self.modal {
             if let modal::Panel::Diff(diff) = &mut modal.panel {
                 diff.poll();
             }
+        }
+    }
+
+    /// Time tick from the event loop: advances the animation frame and, while
+    /// an operation runs, the swimming fish.
+    pub fn on_tick(&mut self) {
+        self.poll_background();
+        self.anim_frame = self.anim_frame.wrapping_add(1);
+        self.swim
+            .tick(self.op.is_active(), fish::roam_bound(self.last_width));
+        if let Some(modal) = &mut self.modal {
             if modal.usage_due(Instant::now()) {
                 self.request = Some(Request::Usage);
             }

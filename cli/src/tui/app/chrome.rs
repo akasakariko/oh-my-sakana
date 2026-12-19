@@ -404,16 +404,56 @@ pub(super) fn cwd_label(cwd: &Path) -> String {
 }
 
 fn git_branch(cwd: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    let git_dir = find_git_dir(cwd)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(target) = head.strip_prefix("ref:") {
+        let target = target.trim();
+        let branch = target.strip_prefix("refs/heads/").unwrap_or(target);
+        (!branch.is_empty()).then(|| branch.to_owned())
+    } else if !head.is_empty() {
+        Some("HEAD".to_owned())
+    } else {
+        None
     }
-    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!branch.is_empty()).then_some(branch)
+}
+
+fn find_git_dir(cwd: &Path) -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("GIT_DIR").filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(dir);
+        return Some(if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        });
+    }
+    let abs = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    for ancestor in abs.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return Some(dot_git);
+        }
+        if meta.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = content
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+                .trim();
+            if gitdir.is_empty() {
+                return None;
+            }
+            let path = Path::new(gitdir);
+            return Some(if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                ancestor.join(path)
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -697,5 +737,34 @@ mod tests {
         let folding = app.activity_lines(80);
         assert_eq!(folding.len(), idle_lines.len());
         assert!(flat(folding.last().unwrap()).contains("Compacting…"));
+    }
+
+    #[test]
+    fn git_branch_reads_regular_subdir_worktree_and_detached_heads() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(super::git_branch(dir.path()), None);
+
+        let repo = dir.path().join("repo");
+        let sub = repo.join("nested/dir");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/tui\n").unwrap();
+        assert_eq!(super::git_branch(&repo).as_deref(), Some("feat/tui"));
+        assert_eq!(super::git_branch(&sub).as_deref(), Some("feat/tui"));
+
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(super::git_branch(&repo).as_deref(), Some("HEAD"));
+
+        let wt_git = repo.join(".git/worktrees/wt1");
+        let wt = dir.path().join("wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/perf/tui\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        assert_eq!(super::git_branch(&wt).as_deref(), Some("perf/tui"));
     }
 }

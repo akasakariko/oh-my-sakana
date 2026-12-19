@@ -21,7 +21,7 @@ use super::input::TerminalEvents;
 use super::notice::Notice;
 use super::program_resume;
 use super::progress;
-use super::render::{draw_frame, Screen};
+use super::render::{draw_frame_at, Screen};
 use super::session_picker;
 use super::status;
 use super::terminal::TerminalGuard;
@@ -34,6 +34,7 @@ struct Runtime {
     app: App,
     convo: Conversation,
     screen: Screen,
+    size: (u16, u16),
     guard: TerminalGuard,
     input: super::input::InputHandle,
     term_rx: TerminalEvents,
@@ -104,12 +105,19 @@ impl Runtime {
             _ => {
                 self.resize_hold = None;
                 self.app.sync_live_progress(&self.convo);
-                draw_frame(
+                draw_frame_at(
                     &mut self.app,
                     &mut self.screen,
                     &mut std::io::stdout().lock(),
+                    self.size,
                 )
             }
+        }
+    }
+
+    fn refresh_size(&mut self) {
+        if let Ok(size) = crossterm::terminal::size() {
+            self.size = size;
         }
     }
 
@@ -128,14 +136,18 @@ impl Runtime {
     /// already queued, so a token burst costs ONE repaint instead of one per
     /// token (the flood shows as tearing mid-stream).
     async fn pump(&mut self) -> Flow {
-        // Middleware publishes commands asynchronously after the session
-        // starts. Refresh before handling input so a completed list is
-        // available to both the palette and command dispatch.
-        self.app.set_ext_cmds(self.convo.ext_cmds());
+        let tick_active = self.app.needs_tick();
+        let bg_poll = self.app.needs_background_poll();
+        let resize_until = self.resize_hold.map(tokio::time::Instant::from_std);
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
-                    if matches!(ev, CtEvent::Resize(..)) {
+                    // Middleware publishes commands asynchronously after the session
+                    // starts. Refresh before handling input so a completed list is
+                    // available to both the palette and command dispatch.
+                    self.app.set_ext_cmds(self.convo.ext_cmds());
+                    if let CtEvent::Resize(w, h) = ev {
+                        self.size = (w, h);
                         self.resize_hold =
                             Some(std::time::Instant::now() + Self::RESIZE_HOLD);
                     }
@@ -149,7 +161,10 @@ impl Runtime {
                 None => return Flow::Quit, // input thread ended
             },
             maybe_core = self.convo.next_event_with_interruption() => match maybe_core {
-                Some((ev, interruption)) => self.fold_core_event(ev, interruption),
+                Some((ev, interruption)) => {
+                    self.app.set_ext_cmds(self.convo.ext_cmds());
+                    self.fold_core_event(ev, interruption);
+                }
                 None => return Flow::Quit, // session gone
             },
             changed = async { self.models_rx.as_mut().expect("guarded").recv().await },
@@ -173,10 +188,21 @@ impl Runtime {
             continued = async { self.continued_rx.as_mut().expect("guarded").recv().await },
                 if self.continued_rx.is_some() => match continued {
                 // Whatever the terminal holds now, it may not be ours.
-                Some(()) => self.advertised = None,
+                Some(()) => {
+                    self.advertised = None;
+                    self.refresh_size();
+                }
                 None => self.continued_rx = None,
             },
-            _ = self.tick.tick() => self.app.on_tick(),
+            () = async { tokio::time::sleep_until(resize_until.expect("guarded")).await },
+                if resize_until.is_some() =>
+            {
+                self.resize_hold = None;
+            },
+            _ = self.tick.tick(), if tick_active => self.app.on_tick(),
+            () = tokio::time::sleep(Duration::from_millis(15)), if bg_poll => {
+                self.app.poll_background();
+            },
         }
         self.drain_core_events().await
     }
@@ -305,6 +331,7 @@ impl Runtime {
         }
         .await;
         self.screen.reset();
+        self.refresh_size();
         match result {
             Ok(message) => self.app.note(format!("· {message}")),
             Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
@@ -395,6 +422,7 @@ impl Runtime {
         while self.term_rx.try_recv().is_ok() {}
         self.input.resume();
         self.screen.reset();
+        self.refresh_size();
         resume_res?;
         match outcome {
             super::editor::Outcome::Edited(text) => self.app.set_composer(text),
@@ -425,6 +453,7 @@ impl Runtime {
         )
         .await?;
         self.screen.reset();
+        self.refresh_size();
         match resumption(picked, self.convo.session_id()) {
             Resumption::AlreadyHere => {
                 self.app.note("· Already on this session".to_string());
@@ -803,18 +832,23 @@ pub(super) async fn run(
         app.note(super::app::LOGIN_HINT.into());
     }
     app.seed_catalog();
+    app.set_ext_cmds(convo.ext_cmds());
     let models_rx = (!app.signed_out() || sakanacode_core::providers::configured().len() > 1)
         .then(|| super::spawn_model_discovery(prefetched));
+    let mut tick = tokio::time::interval(Duration::from_millis(90));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let size = crossterm::terminal::size()?;
     let mut rt = Runtime {
         app,
         convo,
         screen: Screen::new(),
+        size,
         guard,
         input,
         term_rx,
         models_rx,
         quota_rx: None,
-        tick: tokio::time::interval(Duration::from_millis(90)),
+        tick,
         resize_hold: None,
         program: std::env::current_exe().ok(),
         advertised: None,
