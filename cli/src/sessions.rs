@@ -3,6 +3,8 @@
 //! Rows come from the core's session store. Each transcript is still read
 //! once: the picker searches what was said, and only a read tells whether it parses.
 
+pub(crate) mod rewind;
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -200,7 +202,18 @@ pub fn fork_session(store: &SessionStore, cwd: &Path, source_id: &str) -> Result
     // `attachments::fork` joins a kept file's path onto `cwd` again, which
     // only an absolute `cwd` survives; `-C project` gives a relative one.
     let cwd = &std::path::absolute(cwd)?;
-    let mut history = transcript::read_records(&session_file_path(cwd, source_id))?;
+    let history = transcript::read_records(&session_file_path(cwd, source_id))?;
+    fork_records(store, cwd, source_id, history)
+}
+
+/// Copy just the supplied prefix. The caller owns the source session; its
+/// transcript, queue, and workspace files are never rewritten.
+fn fork_records(
+    store: &SessionStore,
+    cwd: &Path,
+    source_id: &str,
+    mut history: Vec<Record>,
+) -> Result<String> {
     history.retain(|record| !matches!(record, Record::Queue { .. } | Record::Accepted { .. }));
     // An empty queue stamped now dates the fork as the newest session.
     history.push(Record::queue(std::iter::empty::<&UserInputPayload>()));
