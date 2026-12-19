@@ -78,7 +78,39 @@ fn control_key(key: KeyEvent) -> KeyEvent {
 }
 
 impl App {
+    /// Modal and tool views use wheel reports for navigation, not scrolling
+    /// the transcript; let each of those input events follow its normal path.
+    pub(in crate::tui) fn transcript_wheel(
+        &self,
+        event: &CtEvent,
+    ) -> Option<crossterm::event::MouseEvent> {
+        match event {
+            CtEvent::Mouse(m)
+                if self.modal.is_none()
+                    && self.tool_view.is_none()
+                    && self.history_search.is_none()
+                    && matches!(
+                        m.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) =>
+            {
+                Some(*m)
+            }
+            _ => None,
+        }
+    }
+
     pub fn on_term_event(&mut self, ev: CtEvent) {
+        // Non-chat surfaces keep their existing wheel/navigation behavior.
+        let steps = if self.transcript_wheel(&ev).is_some() {
+            1
+        } else {
+            3
+        };
+        self.on_term_event_with_steps(ev, steps);
+    }
+
+    pub(in crate::tui) fn on_term_event_with_steps(&mut self, ev: CtEvent, wheel_steps: isize) {
         if matches!(
             ev,
             CtEvent::Resize(..)
@@ -93,11 +125,11 @@ impl App {
         if !matches!(ev, CtEvent::Mouse(_)) {
             self.selection.cancel();
         }
-        self.route_term_event(ev);
+        self.route_term_event(ev, wheel_steps);
         self.sync_mentions();
     }
 
-    fn route_term_event(&mut self, ev: CtEvent) {
+    fn route_term_event(&mut self, ev: CtEvent, wheel_steps: isize) {
         match ev {
             // Only act on key PRESS: Kitty-protocol terminals also deliver
             // Release/Repeat, which would double-fire every keystroke.
@@ -155,7 +187,8 @@ impl App {
                         KeyModifiers::NONE,
                     ));
                 } else {
-                    self.scrollback.scroll(if up { 3 } else { -3 });
+                    self.scrollback
+                        .scroll(if up { wheel_steps } else { -wheel_steps });
                 }
             }
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw

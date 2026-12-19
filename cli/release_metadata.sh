@@ -22,7 +22,7 @@ case "$tag" in
   *) prerelease=false ;;
 esac
 
-sha=$(git rev-parse --verify HEAD^{commit})
+sha=$(git rev-parse --verify 'HEAD^{commit}')
 ref="refs/tags/$tag"
 exists=false
 if refs=$(git ls-remote --exit-code --tags "$remote" "$ref" "$ref^{}"); then

@@ -1,10 +1,10 @@
 //! Login screens own terminal input. In particular a secret is never a
 //! composer draft, a slash argument, a transcript block or a history entry.
+use super::super::input::TerminalEvents;
 use anyhow::{Context, Result};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::{Paragraph, Wrap};
 use sakanacode_core::providers::{self, Provider};
-use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::TerminalGuard;
 
@@ -15,7 +15,7 @@ pub(in crate::tui) enum Target {
 
 pub(in crate::tui) async fn choose(
     guard: &mut TerminalGuard,
-    input: &mut UnboundedReceiver<Event>,
+    input: &mut TerminalEvents,
 ) -> Result<Target> {
     let method = menu(guard, input, "Sign in to OMS", &["Subscription", "API key"]).await?;
     if method == 0 {
@@ -46,7 +46,7 @@ pub(in crate::tui) async fn choose(
 
 async fn menu(
     guard: &mut TerminalGuard,
-    input: &mut UnboundedReceiver<Event>,
+    input: &mut TerminalEvents,
     title: &str,
     options: &[impl AsRef<str>],
 ) -> Result<usize> {
@@ -75,7 +75,7 @@ async fn menu(
     }
 }
 
-async fn event(input: &mut UnboundedReceiver<Event>) -> Result<Event> {
+async fn event(input: &mut TerminalEvents) -> Result<Event> {
     loop {
         let event = input.recv().await.context("Sign-in cancelled")?;
         if let Event::Key(KeyEvent {
@@ -103,7 +103,7 @@ async fn event(input: &mut UnboundedReceiver<Event>) -> Result<Event> {
 /// screen and never spills the rest of the paste into the conversation.
 pub(in crate::tui) async fn api_key(
     guard: &mut TerminalGuard,
-    input: &mut UnboundedReceiver<Event>,
+    input: &mut TerminalEvents,
     provider: &Provider,
 ) -> Result<String> {
     guard.prepare_picker()?;

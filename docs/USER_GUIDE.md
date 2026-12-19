@@ -23,6 +23,7 @@ Oh My Sakana (OMS) is a terminal coding agent for macOS, Linux, and x86_64 Windo
    - [Precedence Order](#precedence-order)
    - [Configuration Scopes & Paths](#configuration-scopes--paths)
    - [Supported Keys & Sections](#supported-keys--sections)
+   - [Offline MCP server inventory (`oms mcp list`)](MCP.md)
    - [Example Configurations](#example-configurations)
 
 ---
@@ -144,6 +145,15 @@ starts. The live plan stays available to review with `/plan` or copy with
 `/copy`; retry requires a new approval.
 Plan mode is interactive only: resuming a saved chat does not resume this
 mode or automatically implement a proposal.
+
+**Task checklist.** Press **Ctrl+T** to hide or show the current turn’s
+checklist above the prompt. It can start from an approved list in `/plan` or
+from an explicit `update_tasks` report during an ordinary turn. A new report
+replaces the displayed list, not the approved instructions; a hidden list
+stays hidden. `[>]` marks the active step, `[x]` completed, `[!]` failed,
+`[-]` skipped, and `[ ]` pending. Only completed steps count towards the
+header. Progress is agent-reported, never inferred from command output. The
+next turn starts without the previous checklist.
 
 ### Project instructions (OMS)
 

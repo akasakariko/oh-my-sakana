@@ -11,8 +11,14 @@ config, alternates, attributes, hooks, external diff/clean filters, textconv,
 or remote objects. Consequently, CRLF conversions and other configured filters
 can differ from Git's porcelain. Repository ignore files and info/exclude are
 honored, not user-global ignore files. Linked worktrees, repositories above the
-workspace, sparse/split/conflicted indexes, and submodule contents are not
-opened. Missing, special, and symlinked data are not followed outside the root.
+workspace, sparse/split indexes, and submodule contents are not opened.
+Unmerged index paths appear once as `conflicted`, with the stages actually
+present (base, ours, theirs). No side is chosen, previewed, or written. Other
+paths keep their normal staged, unstaged, or untracked comparisons. If a
+conflicted path is now a directory, its untracked children are not scanned and
+the view is labeled partial. A conflicted `.gitignore` likewise withholds the
+affected untracked subtree until the ignore file is resolved. Missing, special,
+and symlinked data are not followed outside the root.
 
 OMS session transcripts, history, credentials, logs, traces and runtime state
 are omitted under any `.sakana` directory, even if accidentally tracked.

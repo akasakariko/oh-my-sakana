@@ -1199,4 +1199,23 @@ mod tests {
             .await;
         assert_eq!(provider_for(&server).quota("key").await, Quota::default());
     }
+    /// A `providers.json` written against the minimal documented shape
+    /// (only the fields that existed when the file format shipped) must
+    /// keep loading after upgrades add optional fields around it.
+    #[test]
+    fn legacy_minimal_providers_file_still_loads() {
+        let providers = parse_providers(
+            r#"{"providers": [
+                {"id": "work", "base_url": "https://work.invalid/v1", "reasoning_efforts": ["low", "high"]},
+                {"id": "local", "base_url": "http://127.0.0.1:8080/v1", "reasoning_efforts": []}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["work", "local"]
+        );
+        assert_eq!(providers[0].reasoning_efforts, ["low", "high"]);
+        assert!(!providers[0].is_chatgpt());
+    }
 }
