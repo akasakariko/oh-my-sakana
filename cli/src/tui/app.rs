@@ -481,11 +481,17 @@ impl App {
         }
     }
 
-    pub(super) fn update_offered(&self) -> bool {
-        matches!(
-            self.modal.as_ref().map(|m| &m.panel),
-            Some(modal::Panel::Update { .. })
-        )
+    pub(super) fn update_selection(&self) -> Option<usize> {
+        match self.modal.as_ref().map(|m| &m.panel) {
+            Some(modal::Panel::Update { selected, .. }) => Some(*selected),
+            _ => None,
+        }
+    }
+
+    pub(super) fn dismiss_update_offer(&mut self) {
+        if self.update_selection().is_some() {
+            self.modal = None;
+        }
     }
 
     /// A resize cannot turn a partially obscured label into install consent.

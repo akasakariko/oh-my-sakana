@@ -62,6 +62,8 @@ class Metadata(QuietHandler):
         self.end_headers()
         with contextlib.suppress(ConnectionError):
             self.wfile.write(body)
+            self.wfile.flush()
+            self.server.replied.set()
 
 
 def exercise(binary, source, root, server):
@@ -77,6 +79,7 @@ def exercise(binary, source, root, server):
     server.version = newer
     server.wait = None
     server.requests = []
+    server.replied = threading.Event()
     home = root / "home"
     home.mkdir()
     work = [root / "workspace-a", root / "workspace-b"]
@@ -193,6 +196,91 @@ def exercise(binary, source, root, server):
         os.write(master, b"ok")
         wait(lambda: visible(screen, "ok"), "editing after shrinking an actionable picker")
         assert server.requests[count:] == [(HOSTS[0], LATEST)]
+    def resized(master, rows, columns):
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+    # Positive control: both sizes fit, the real resize settles, and the
+    # still-pending response can present a normal picker after that repaint.
+    server.wait = threading.Event()
+    count = len(server.requests)
+    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+        wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
+             "interactive screen and blocked metadata")
+        before = len(screen)
+        resized(master, 33, 124)
+        wait(lambda: b"\x1b[?2026l" in screen[before:], "resize settled and repainted")
+        assert not visible(screen, "Skip this version")
+        server.wait.set()
+        wait(lambda: visible(screen, "Skip this version"), "normal offer after resize")
+        os.write(master, b"\x1b")
+        time.sleep(.1)
+        os.write(master, b"resize-control")
+        wait(lambda: visible(screen, "resize-control"), "Escape preserves editing after resize")
+        assert server.requests[count:] == [(HOSTS[0], LATEST)]
+
+    # Real, still-fitting resizes every 20 ms keep the 120-ms debounce active.
+    # Release only after the burst is underway, and inject Up/Enter after the
+    # server wrote the whole response, while still resizing.
+    server.wait = threading.Event()
+    server.replied.clear()
+    count = len(server.requests)
+    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+        wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
+             "first frame with metadata blocked")
+        stop = threading.Event()
+        started = threading.Event()
+
+        def burst():
+            index = 0
+            while not stop.is_set():
+                resized(master, 33 + index % 2, 124 + index % 2)
+                index += 1
+                if index == 6:
+                    started.set()
+                stop.wait(.02)
+
+        worker = threading.Thread(target=burst, daemon=True)
+        worker.start()
+        try:
+            assert started.wait(2), "resize burst failed to start"
+            server.wait.set()
+            assert server.replied.wait(2), "held metadata response was not delivered"
+            time.sleep(.07)
+            os.write(master, b"\x1b[A")
+            time.sleep(.03)
+            os.write(master, b"\r")
+            read_through = time.monotonic() + .2
+            wait(lambda: time.monotonic() >= read_through, "read PTY through resize burst")
+            assert not visible(screen, "Skip this version"), "picker painted during resize"
+            assert server.requests[count:] == [(HOSTS[0], LATEST)], "unpainted offer confirmed"
+        finally:
+            stop.set()
+            worker.join()
+        before = len(screen)
+        wait(lambda: b"\x1b[?2026l" in screen[before:], "burst finally repainted")
+        assert not visible(screen, "Skip this version")
+        os.write(master, b"draft-after-resize")
+        wait(lambda: visible(screen, "draft-after-resize"), "no key capture by unpainted offer")
+        assert server.requests[count:] == [(HOSTS[0], LATEST)]
+    server.wait = None
+
+    # A previously visible selection cannot confirm either if its geometry
+    # is stale. The same selected action becomes usable after a settled draw.
+    count = len(server.requests)
+    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+        wait(lambda: visible(screen, "Skip this version"), "offer before the second resize")
+        os.write(master, b"\x1b[A")
+        wait(lambda: visible(screen, "><> Update now"), "Update now selection repainted")
+        before = len(screen)
+        resized(master, 33, 124)
+        os.write(master, b"\r")
+        wait(lambda: visible(screen[before:], "><> Update now"), "same selection after resize")
+        assert server.requests[count:] == [(HOSTS[0], LATEST)]
+        os.write(master, b"\r")
+        wait(lambda: visible(screen, "Continuing with OMS"), "safe visible confirmation")
+        assert server.requests[count + 1] == (HOSTS[0], LATEST)
+        assert server.requests[count + 2][1].endswith(".sha256")
+
     for args, program in [(("--deny-network",), exe), (("--json",), exe)] + (
             [((), os.path.abspath(source))] if source else []):
         count = len(server.requests)

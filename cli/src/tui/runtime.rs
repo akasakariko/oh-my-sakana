@@ -41,6 +41,7 @@ struct Runtime {
     /// Model discovery's one answer; `None` once it has arrived or failed.
     models_rx: Option<mpsc::UnboundedReceiver<String>>,
     startup_update: Option<oneshot::Receiver<semver::Version>>,
+    painted_update: Option<UpdatePaint>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     tick: tokio::time::Interval,
@@ -96,6 +97,24 @@ enum Flow {
     Quit,
 }
 
+/// Actual visible picker state, not merely what the App intends to draw.
+#[derive(Clone, Copy)]
+struct UpdatePaint {
+    size: (u16, u16),
+    selection: usize,
+}
+
+impl UpdatePaint {
+    fn is_current(
+        self,
+        size: Option<(u16, u16)>,
+        selection: Option<usize>,
+        resize_pending: bool,
+    ) -> bool {
+        !resize_pending && size == Some(self.size) && selection == Some(self.selection)
+    }
+}
+
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
@@ -111,9 +130,49 @@ impl Runtime {
                     &mut self.screen,
                     &mut std::io::stdout().lock(),
                     self.size,
-                )
+                )?;
+                self.painted_update = self.app.update_selection().map(|selection| UpdatePaint {
+                    size: self.size,
+                    selection,
+                });
+                Ok(())
             }
         }
+    }
+
+    /// Until the first frame, the update is invisible and ordinary input must
+    /// still go to chat. After a picker has been shown, navigation against a
+    /// stale frame is ignored, not retargeted to chat. Escape may always
+    /// dismiss the picker; ordinary typing and paste still dismiss and pass.
+    fn intercept_update_input(&mut self, event: &CtEvent) -> bool {
+        let Some(painted) = self.painted_update else {
+            if matches!(
+                event,
+                CtEvent::Key(_) | CtEvent::Paste(_) | CtEvent::Mouse(_)
+            ) {
+                self.app.dismiss_update_offer();
+            }
+            return false;
+        };
+        let Some(navigation) = App::update_navigation(event) else {
+            return false;
+        };
+        // Check actual geometry, not just the cached Resize event: a terminal
+        // can already have clipped or reflowed before that event reaches us.
+        let size = crossterm::terminal::size().ok();
+        if painted.is_current(
+            size,
+            self.app.update_selection(),
+            self.resize_hold.is_some(),
+        ) {
+            return false;
+        }
+        if navigation == crossterm::event::KeyCode::Esc || size.is_none() {
+            self.app.dismiss_update_offer();
+        } else if let Some(size) = size {
+            self.app.check_update_viewport(size);
+        }
+        true
     }
 
     fn refresh_size(&mut self) {
@@ -165,16 +224,13 @@ impl Runtime {
                         self.resize_hold =
                             Some(std::time::Instant::now() + Self::RESIZE_HOLD);
                     }
-                    // The physical window may already be smaller before its
-                    // resize notification reaches the input queue.
-                    if matches!(ev, CtEvent::Key(_)) && self.app.update_offered() {
-                        self.app.check_update_viewport(crossterm::terminal::size().unwrap_or_default());
-                    }
-                    if let Some(wheel) = self.app.transcript_wheel(&ev) {
-                        let steps = self.term_rx.wheel_steps(wheel);
-                        self.app.on_term_event_with_steps(ev, steps);
-                    } else {
-                        self.app.on_term_event(ev);
+                    if !self.intercept_update_input(&ev) {
+                        if let Some(wheel) = self.app.transcript_wheel(&ev) {
+                            let steps = self.term_rx.wheel_steps(wheel);
+                            self.app.on_term_event_with_steps(ev, steps);
+                        } else {
+                            self.app.on_term_event(ev);
+                        }
                     }
                 }
                 None => return Flow::Quit, // input thread ended
@@ -933,6 +989,7 @@ pub(crate) async fn run(
         term_rx,
         models_rx,
         startup_update: crate::update::check_at_launch(allow_network && !json),
+        painted_update: None,
         quota_rx: None,
         tick,
         resize_hold: None,
@@ -963,6 +1020,20 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_last_painted_selection_and_geometry_can_confirm_an_update() {
+        let size = (120, 40);
+        let old = UpdatePaint { size, selection: 1 };
+        assert!(old.is_current(Some(size), Some(1), false));
+        assert!(!old.is_current(Some(size), Some(0), false));
+        assert!(!old.is_current(Some(size), Some(1), true));
+        assert!(!old.is_current(Some((121, 40)), Some(1), false));
+        assert!(!old.is_current(Some(size), None, false));
+        assert!(!old.is_current(None, Some(1), false));
+        let painted = UpdatePaint { size, selection: 0 };
+        assert!(painted.is_current(Some(size), Some(0), false));
+    }
 
     /// Re-picking the session already running is a no-op, not a replay.
     #[test]

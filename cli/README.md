@@ -292,6 +292,8 @@ background. Choose **Update now** to run the manual updater, **Skip for now**
 (or Esc) to continue, or **Skip this version** to remember only the offered
 release across workspaces. Typing before the check finishes takes precedence.
 If the full offer no longer fits after a resize, OMS skips it for this launch.
+Navigation and confirmation wait for the picker to repaint after a resize;
+if the offer hasn't displayed at all, keys still go to the chat composer.
 There is no startup check for source builds, headless/JSON output, non-terminal
 input/output or `--deny-network`.
 

@@ -78,6 +78,24 @@ fn control_key(key: KeyEvent) -> KeyEvent {
 }
 
 impl App {
+    /// Update-only input that must not be retargeted to chat after a stale
+    /// update frame. Use the same Ctrl aliases as normal key dispatch.
+    pub(in crate::tui) fn update_navigation(ev: &CtEvent) -> Option<KeyCode> {
+        match *ev {
+            CtEvent::Key(k) if k.kind == KeyEventKind::Press => {
+                let code = control_key(k).code;
+                matches!(
+                    code,
+                    KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::Enter
+                )
+                .then_some(code)
+            }
+            CtEvent::Mouse(m) if m.kind == MouseEventKind::ScrollUp => Some(KeyCode::Up),
+            CtEvent::Mouse(m) if m.kind == MouseEventKind::ScrollDown => Some(KeyCode::Down),
+            _ => None,
+        }
+    }
+
     /// Modal and tool views use wheel reports for navigation, not scrolling
     /// the transcript; let each of those input events follow its normal path.
     pub(in crate::tui) fn transcript_wheel(
@@ -137,10 +155,9 @@ impl App {
             Some(Panel::Update { .. })
         ) {
             let pass = match &ev {
-                CtEvent::Key(k) if k.kind == KeyEventKind::Press => !matches!(
-                    control_key(*k).code,
-                    KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::Enter
-                ),
+                CtEvent::Key(k) if k.kind == KeyEventKind::Press => {
+                    Self::update_navigation(&ev).is_none()
+                }
                 CtEvent::Paste(_) => true,
                 _ => false,
             };
