@@ -64,6 +64,7 @@ for kind in valid invalid; do
 
     # jsonschema-cli cannot target a subschema on the command line, so point a
     # tiny wrapper schema at the chosen contract.
+    # shellcheck disable=SC2016 # $schema/$ref/$defs are literal JSON keys
     printf '{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"%s#/$defs/%s"}\n' \
       "$contracts_file" "$contract" > "$wrapper"
 

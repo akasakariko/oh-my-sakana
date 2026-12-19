@@ -1,0 +1,47 @@
+name: Workflow and shell lint
+
+# actionlint over .github/workflows (including ShellCheck of run: scripts)
+# and ShellCheck over every tracked shell script (installers included).
+# Path-filtered on pull requests and pushes so it only runs when workflows
+# or scripts change; also weekly to catch new linter rules.
+on:
+  schedule:
+    - cron: "41 3 * * 3"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &paths
+      - ".github/workflows/**"
+      - "**/*.sh"
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install shellcheck
+        uses: taiki-e/install-action@v2
+        with:
+          tool: shellcheck
+      # The actionlint image bundles shellcheck for run: script checking.
+      - name: Lint workflows with actionlint
+        uses: docker://rhysd/actionlint:1.7.12
+        with:
+          args: -color
+      - name: Lint shell scripts with ShellCheck
+        if: always()
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(git ls-files '*.sh')
+          printf 'checking %s\n' "${scripts[@]}"
+          shellcheck "${scripts[@]}"

@@ -1,0 +1,20 @@
+# cargo-deny policy for the scheduled dependency audit
+# (.github/workflows/security-audit.yml). Scope is advisories, bans and
+# sources for now; license checking is deliberately not enabled yet, as it
+# needs an allow-list pass over the whole dependency tree first.
+
+[advisories]
+# No advisory is ignored. Add an entry here only with a reason and an expiry
+# in the commit message when a fix is genuinely unavailable.
+ignore = []
+
+[bans]
+# Duplicate versions are common in this tree (wasmtime etc.); warn so the
+# count stays visible without failing the audit.
+multiple-versions = "warn"
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

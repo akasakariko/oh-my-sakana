@@ -210,7 +210,9 @@ fn direct_line_to_ansi(line: &Line<'static>, width: u16) -> Option<String> {
         let mut transitioned = false;
         for grapheme in label.graphemes(true) {
             let gw = grapheme.width();
-            if gw == 0 {
+            // The paragraph skips a grapheme wider than the *entire* row and
+            // can still display later text. Let it also map the link columns.
+            if gw == 0 || gw > max_w {
                 return None;
             }
             if col + gw > max_w {
@@ -380,11 +382,30 @@ mod tests {
     }
 
     #[test]
+    fn single_column_keeps_text_after_an_overwide_grapheme() {
+        let visible = line_to_ansi(&Line::raw("A"), 1, None);
+        assert_eq!(line_to_ansi(&Line::raw("界A"), 1, None), visible);
+    }
+
+    #[test]
     fn direct_encoder_matches_buffered_renderer_byte_for_byte() {
         let cases = [
             Line::raw(""),
             Line::raw("   "),
             Line::raw("plain trailing spaces   "),
+            Line::raw("界A"),
+            Line::raw("A界B"),
+            Line::from(vec![
+                Span::raw("界"),
+                Span::styled("A", Style::default().fg(Color::Blue)),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "\nhttps://example.com/docs\n界",
+                    Style::default().add_modifier(Modifier::UNDERLINED),
+                ),
+                Span::raw("A"),
+            ]),
             Line::from(vec![
                 Span::styled("  ", Style::default().fg(Color::Red)),
                 Span::styled(
@@ -411,7 +432,7 @@ mod tests {
             )]),
         ];
         for line in &cases {
-            for width in [1, 4, 7, 10, 40] {
+            for width in [1, 2, 3, 4, 7, 10, 40] {
                 assert_eq!(
                     line_to_ansi(line, width, None),
                     buffered_line_to_ansi(line, width, None),
