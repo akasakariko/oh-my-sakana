@@ -43,17 +43,10 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy)]
-struct IndexEntry {
-    entry: Entry,
-    stat: gix_index::entry::Stat,
-}
-
 struct Scan<'a> {
     root: &'a Path,
     allowed: &'a dyn Fn(&Path) -> bool,
-    index: BTreeMap<String, IndexEntry>,
-    index_mtime: Option<(i64, u32)>,
+    index: BTreeMap<String, Entry>,
     // Nonzero index stages are alternative versions, not normal staged files.
     conflicts: BTreeMap<String, u8>,
     store: Store,
@@ -119,7 +112,6 @@ pub fn read_with_homes(
         root,
         allowed: &permitted,
         index: BTreeMap::new(),
-        index_mtime: None,
         conflicts: BTreeMap::new(),
         store: Store::new(git),
         report: Report::default(),
@@ -170,7 +162,6 @@ impl Scan<'_> {
         ok
     }
     fn load_index(&mut self) -> Result<()> {
-        self.index_mtime = fs::index_mtime(&self.store.dir);
         let bytes = match fs::bytes(&self.store.dir, Path::new("index"), 4 * 1024 * 1024) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -208,12 +199,9 @@ impl Scan<'_> {
                 ensure!(!self.conflicts.contains_key(name), "Mixed index stages");
                 self.index.insert(
                     name.into(),
-                    IndexEntry {
-                        entry: Entry {
-                            mode: e.mode.bits(),
-                            id: e.id,
-                        },
-                        stat: e.stat,
+                    Entry {
+                        mode: e.mode.bits(),
+                        id: e.id,
                     },
                 );
             } else {
@@ -237,7 +225,7 @@ impl Scan<'_> {
     fn staged(&mut self, head: &BTreeMap<String, Entry>) -> Result<()> {
         let mut names = Vec::new();
         for (name, idx) in &self.index {
-            if head.get(name) != Some(&idx.entry) {
+            if head.get(name) != Some(idx) {
                 names.push(name.clone());
             }
         }
@@ -254,7 +242,7 @@ impl Scan<'_> {
                 break;
             }
             let a = head.get(&n).copied();
-            let b = self.index.get(&n).map(|idx| idx.entry);
+            let b = self.index.get(&n).copied();
             let conflict = self.conflicts.get(&n);
             if (a == b && conflict.is_none()) || !(self.allowed)(&self.root.join(&n)) {
                 continue;
@@ -296,56 +284,30 @@ impl Scan<'_> {
         self.index = index;
         result
     }
-    fn worktree_entries(
-        &mut self,
-        dir: &Dir,
-        index: &BTreeMap<String, IndexEntry>,
-    ) -> Result<()> {
+    fn worktree_entries(&mut self, dir: &Dir, index: &BTreeMap<String, Entry>) -> Result<()> {
         let mut dirs = fs::DirCache::new(dir);
-        for (n, idx_entry) in index {
+        for (n, &entry) in index {
             if !self.room() {
                 break;
             }
-            let entry = idx_entry.entry;
+            if !(self.allowed)(&self.root.join(n)) {
+                continue;
+            }
             if !entry.regular() {
-                if !(self.allowed)(&self.root.join(n)) {
-                    continue;
-                }
                 self.partial = true;
                 continue;
             }
             let path = Path::new(n);
             let parent = path.parent().unwrap_or_else(|| Path::new(""));
             let Some(leaf) = path.file_name() else {
-                if !(self.allowed)(&self.root.join(n)) {
-                    continue;
-                }
                 self.partial = true;
                 continue;
             };
-            let meta = dirs
+            // Index stat data can describe a clean, converted checkout (e.g.
+            // CRLF), not the raw blob bytes promised by this view.
+            let opened = dirs
                 .parent(parent)
-                .and_then(|parent_dir| parent_dir.symlink_metadata(leaf));
-            if let Ok(meta) = &meta {
-                if fs::stat_matches_index(
-                    meta,
-                    &idx_entry.stat,
-                    entry.mode,
-                    self.index_mtime,
-                    TEXT,
-                ) {
-                    continue;
-                }
-            }
-            if !(self.allowed)(&self.root.join(n)) {
-                continue;
-            }
-            let opened = match meta {
-                Ok(meta) => dirs
-                    .parent(parent)
-                    .and_then(|parent_dir| fs::read_file_with_meta(parent_dir, leaf, &meta, TEXT)),
-                Err(err) => Err(err),
-            };
+                .and_then(|parent_dir| fs::read_file_in_dir(parent_dir, leaf, TEXT));
             let working = match opened {
                 Ok(b) => Some(b),
                 Err(e)
@@ -455,16 +417,16 @@ impl Scan<'_> {
                 self.partial = true;
                 continue;
             }
-            let kind = entry.file_type()?;
             let path = base.join(s);
+            let full = self.root.join(&path);
+            if !(self.allowed)(&full) {
+                continue;
+            }
+            let kind = entry.file_type()?;
             let name = index_path(&path)?;
             if !kind.is_dir()
                 && (self.index.contains_key(&name) || self.conflicts.contains_key(&name))
             {
-                continue;
-            }
-            let full = self.root.join(&path);
-            if !(self.allowed)(&full) {
                 continue;
             }
             if rules
@@ -492,7 +454,7 @@ impl Scan<'_> {
             if self
                 .index
                 .get(&name)
-                .is_some_and(|e| !kind.is_dir() || e.entry.mode == 0o160000)
+                .is_some_and(|e| !kind.is_dir() || e.mode == 0o160000)
             {
                 continue;
             }

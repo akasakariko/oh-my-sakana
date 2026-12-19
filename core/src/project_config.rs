@@ -688,4 +688,61 @@ enabled = true
         assert_eq!(loaded.get("@test/example"), config.get("@test/example"));
         let _ = std::fs::remove_dir_all(dir);
     }
+    /// A `config.toml` from an older release: the retired
+    /// `[runtime.middleware]` manifest list, sections this build does not
+    /// know, and settings that are still live. Loading must read the live
+    /// sections, and saving one section after an upgrade must not drop
+    /// the legacy or unknown siblings.
+    #[test]
+    fn legacy_config_loads_and_survives_a_section_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            concat!(
+                "[runtime.middleware]\n",
+                "manifests = [\"./middleware/example.toml\"]\n\n",
+                "[runtime.middleware_activation.modules]\n",
+                "\"@std/agents-md-loader\" = false\n\n",
+                "[runtime.tool_activation.modules]\n",
+                "\"@std/edit-file\" = true\n\n",
+                "[runtime.context]\n",
+                "auto_compact_tokens = 123456\n\n",
+                "[runtime.some_future_section]\n",
+                "enabled = true\n",
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            UserMiddlewareConfig::load(&path).unwrap().manifests,
+            [PathBuf::from("./middleware/example.toml")]
+        );
+        assert!(!MiddlewareActivation::load(&path)
+            .unwrap()
+            .module_enabled("@std/agents-md-loader"));
+        assert!(ToolActivation::load(&path)
+            .unwrap()
+            .module_enabled("@std/edit-file", false));
+        assert_eq!(
+            ContextConfig::load(&path).unwrap().auto_compact_tokens,
+            Some(123456)
+        );
+
+        // An upgrade-era save of one section keeps everything else.
+        let mut tools = ToolActivation::load(&path).unwrap();
+        tools.set_module_enabled("@std/shell".into(), false);
+        tools.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[runtime.middleware]"), "{text}");
+        assert!(text.contains("example.toml"), "{text}");
+        assert!(text.contains("[runtime.some_future_section]"), "{text}");
+        assert_eq!(
+            ContextConfig::load(&path).unwrap().auto_compact_tokens,
+            Some(123456)
+        );
+        assert!(!MiddlewareActivation::load(&path)
+            .unwrap()
+            .module_enabled("@std/agents-md-loader"));
+    }
 }

@@ -1,6 +1,6 @@
 //! Open from an anchored directory, never through a symlink or special file.
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, Metadata, OpenOptions};
+use cap_std::fs::{Dir, OpenOptions};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read},
@@ -154,73 +154,6 @@ impl<'a> DirCache<'a> {
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn index_mtime(git_dir: &Dir) -> Option<(i64, u32)> {
-    use cap_std::fs::MetadataExt;
-    let meta = git_dir.symlink_metadata("index").ok()?;
-    let nsec = u32::try_from(meta.mtime_nsec()).ok()?;
-    Some((meta.mtime(), nsec))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn index_mtime(_git_dir: &Dir) -> Option<(i64, u32)> {
-    None
-}
-
-#[cfg(unix)]
-pub(crate) fn stat_matches_index(
-    meta: &Metadata,
-    stat: &gix_index::entry::Stat,
-    expected_mode: u32,
-    index_mtime: Option<(i64, u32)>,
-    limit: usize,
-) -> bool {
-    use cap_std::fs::{MetadataExt, PermissionsExt};
-    if !meta.is_file() || meta.len() > limit as u64 || stat.mtime.secs == 0 {
-        return false;
-    }
-    let Some((idx_sec, idx_nsec)) = index_mtime else {
-        return false;
-    };
-    let mtime_sec = i64::from(stat.mtime.secs);
-    if idx_sec < mtime_sec {
-        return false;
-    }
-    if idx_sec == mtime_sec
-        && (stat.mtime.nsecs == 0 || idx_nsec == 0 || idx_nsec <= stat.mtime.nsecs)
-    {
-        return false;
-    }
-    let mode = if meta.permissions().mode() & 0o100 != 0 {
-        0o100755
-    } else {
-        0o100644
-    };
-    if mode != expected_mode {
-        return false;
-    }
-    meta.len() == u64::from(stat.size)
-        && meta.mtime() == mtime_sec
-        && (stat.mtime.nsecs == 0 || meta.mtime_nsec() == i64::from(stat.mtime.nsecs))
-        && meta.ctime() == i64::from(stat.ctime.secs)
-        && (stat.ctime.nsecs == 0 || meta.ctime_nsec() == i64::from(stat.ctime.nsecs))
-        && (meta.dev() as u32) == stat.dev
-        && (meta.ino() as u32) == stat.ino
-        && meta.uid() == stat.uid
-        && meta.gid() == stat.gid
-}
-
-#[cfg(not(unix))]
-pub(crate) fn stat_matches_index(
-    _meta: &Metadata,
-    _stat: &gix_index::entry::Stat,
-    _expected_mode: u32,
-    _index_mtime: Option<(i64, u32)>,
-    _limit: usize,
-) -> bool {
-    false
-}
-
 pub(crate) fn bytes(dir: &Dir, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(read_file(dir, path, limit)?.bytes)
 }
@@ -236,15 +169,6 @@ pub(crate) fn read_file(dir: &Dir, path: &Path, limit: usize) -> io::Result<Loca
 
 pub(crate) fn read_file_in_dir(dir: &Dir, name: &OsStr, limit: usize) -> io::Result<LocalFile> {
     let meta = dir.symlink_metadata(name)?;
-    read_file_with_meta(dir, name, &meta, limit)
-}
-
-pub(crate) fn read_file_with_meta(
-    dir: &Dir,
-    name: &OsStr,
-    meta: &Metadata,
-    limit: usize,
-) -> io::Result<LocalFile> {
     if meta.is_dir() {
         return Err(io::ErrorKind::IsADirectory.into());
     }

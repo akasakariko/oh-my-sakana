@@ -644,4 +644,91 @@ mod tests {
         assert_eq!(rows[0].name.as_deref(), Some("kept"));
         assert!(store.list(Some(&before)).unwrap().is_empty());
     }
+    /// A `sessions.db` written by an older release (schema v1, before
+    /// `name_is_manual` and `provider` existed) must migrate in place:
+    /// every row survives, a set name counts as manually chosen (the v2
+    /// backfill), and reopening the migrated file is a no-op.
+    #[test]
+    fn schema_v1_database_migrates_without_losing_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, project, ui_kind, title, name, model,
+                 reasoning_effort, turns, created_at, updated_at) VALUES
+                 ('0000000001000-aaaaaaaa', '/work/a', 'cli', 'first prompt',
+                  'kept name', 'fugu', 'high', 3, 1000, 2000),
+                 ('0000000002000-bbbbbbbb', '/work/b', NULL, 'second prompt',
+                  NULL, '', '', 1, 2000, 3000)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+
+        let store = SessionStore::open(&path).unwrap();
+        let named = store.get("0000000001000-aaaaaaaa").unwrap().unwrap();
+        assert_eq!(named.label(), "kept name");
+        assert!(named.name_is_manual, "v1 names were all chosen manually");
+        assert_eq!(named.provider, None);
+        assert_eq!(
+            (named.turns, named.created_ms, named.updated_ms),
+            (3, 1000, 2000)
+        );
+        assert_eq!(named.model, "fugu");
+        let unnamed = store.get("0000000002000-bbbbbbbb").unwrap().unwrap();
+        assert_eq!(unnamed.label(), "second prompt");
+        assert!(!unnamed.name_is_manual);
+        assert_eq!(store.list(None).unwrap().len(), 2);
+
+        // The migrated store takes new writes, provider included.
+        store
+            .opened_with_provider(
+                "0000000001000-aaaaaaaa",
+                Path::new("/work/a"),
+                &UiKind::Cli,
+                Some("sakana"),
+                Some("fugu"),
+                Some("high"),
+            )
+            .unwrap();
+        drop(store);
+        let reopened = SessionStore::open(&path).unwrap();
+        let row = reopened.get("0000000001000-aaaaaaaa").unwrap().unwrap();
+        assert_eq!(row.provider.as_deref(), Some("sakana"));
+        assert_eq!(row.label(), "kept name");
+        assert_eq!(reopened.list(None).unwrap().len(), 2);
+    }
+
+    /// Schema v2 (shipped through v0.2.11) gains only the `provider`
+    /// column: a generated (non-manual) title must not turn manual, and
+    /// rows keep every field.
+    #[test]
+    fn schema_v2_database_migrates_without_losing_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, project, ui_kind, title, name, model,
+                 reasoning_effort, turns, created_at, updated_at, name_is_manual)
+                 VALUES ('0000000001000-aaaaaaaa', '/work/a', 'cli', 'prompt',
+                         'generated title', 'fugu', 'low', 2, 1000, 2000, 0)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+        }
+
+        let store = SessionStore::open(&path).unwrap();
+        let row = store.get("0000000001000-aaaaaaaa").unwrap().unwrap();
+        assert_eq!(row.label(), "generated title");
+        assert!(!row.name_is_manual);
+        assert_eq!(row.provider, None);
+        assert_eq!((row.turns, row.updated_ms), (2, 2000));
+    }
 }

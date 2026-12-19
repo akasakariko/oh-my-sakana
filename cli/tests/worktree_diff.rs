@@ -630,9 +630,72 @@ fn unmerged_ignore_rules_withhold_only_the_affected_untracked_subtree() {
     );
 }
 
+#[test]
+fn policy_is_consulted_for_clean_tracked_and_untracked_paths() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    let tracked = root.join("tracked.txt");
+    let untracked = root.join("untracked.txt");
+    fs::write(&tracked, "tracked fixture\n").unwrap();
+    git(root, &["add", "tracked.txt"]);
+    git(root, &["commit", "-qm", "ordinary tracked file"]);
+    fs::write(&untracked, "untracked fixture\n").unwrap();
+    let saw_tracked = std::cell::Cell::new(false);
+    let saw_untracked = std::cell::Cell::new(false);
+    let report = oms_worktree::read(root, &|path| {
+        if path == tracked {
+            saw_tracked.set(true);
+            false
+        } else if path == untracked {
+            saw_untracked.set(true);
+            false
+        } else {
+            true
+        }
+    })
+    .unwrap();
+    assert!(saw_tracked.get() && saw_untracked.get());
+    assert!(report.changes.is_empty() && !report.partial);
+}
+
+#[test]
+fn git_clean_crlf_checkout_is_a_raw_worktree_change() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+    fs::write(root.join("sample.txt"), b"one\r\ntwo\r\n").unwrap();
+    fs::write(root.join("control"), b"unchanged\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "normalized text"]);
+
+    let status = git_output(root, &["status", "--porcelain"]);
+    assert!(status.status.success() && status.stdout.is_empty());
+    let indexed = git_output(root, &["show", ":sample.txt"]);
+    assert!(indexed.status.success());
+    assert_eq!(indexed.stdout, b"one\ntwo\n");
+    assert_eq!(
+        fs::read(root.join("sample.txt")).unwrap(),
+        b"one\r\ntwo\r\n"
+    );
+    // Avoid a racy-index fallback masking a stat-only comparison.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(".git/index"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(!report.partial);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].label, "unstaged  sample.txt  +2 −2");
+}
+
 #[cfg(unix)]
 #[test]
-fn stat_fast_path_still_detects_same_length_racy_and_mode_edits() {
+fn cached_parent_handles_still_detect_same_length_and_mode_edits() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempdir().unwrap();
