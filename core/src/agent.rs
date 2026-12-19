@@ -26,7 +26,8 @@ use crate::policy::Policy;
 use crate::project_config::{
     project_config_path, MiddlewareActivation, ToolActivation, ToolServiceActivation,
 };
-use crate::protocol::{Event, EventMsg, ToolInterruption, UserInputPayload};
+use crate::protocol::{Event, EventMsg, UserInputPayload};
+use crate::session::client::EventDetails;
 use crate::session::store::SessionStore;
 use crate::session::task_checklist::TaskChecklist;
 use crate::session::Session;
@@ -64,7 +65,7 @@ struct Mailbox {
 
 /// In-process local metadata travels with the exact event, without altering
 /// the public protocol shape or event correlation ids.
-pub(crate) type FrontendEvent = (Event, Option<ToolInterruption>);
+pub(crate) type FrontendEvent = (Event, EventDetails);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) enum EventSender {
@@ -73,7 +74,7 @@ pub(crate) enum EventSender {
     Null,
     /// mpsc channel for publishing events (mainly for connecting to outside (front-end))
     Channel(UnboundedSender<Event>),
-    /// In-process frontends additionally receive typed tool interruption metadata.
+    /// In-process frontends additionally receive typed local tool metadata.
     Frontend(UnboundedSender<FrontendEvent>),
     /// weak-pointer to other agent. this is used for inter-agent communication.
     AgentMailbox(Weak<AgentState>),
@@ -94,15 +95,11 @@ impl EventSender {
         }
     }
 
-    fn send(
-        &self,
-        event: Event,
-        interruption: Option<ToolInterruption>,
-    ) -> Result<(), anyhow::Error> {
+    fn send(&self, event: Event, details: EventDetails) -> Result<(), anyhow::Error> {
         match self {
             Self::Null => Ok(()),
             Self::Channel(tx) => tx.send(event).map_err(anyhow::Error::from),
-            Self::Frontend(tx) => tx.send((event, interruption)).map_err(anyhow::Error::from),
+            Self::Frontend(tx) => tx.send((event, details)).map_err(anyhow::Error::from),
             Self::AgentMailbox(agent) => {
                 #[allow(
                     clippy::wildcard_enum_match_arm,
@@ -781,22 +778,17 @@ impl AgentState {
     }
 
     pub fn emit(&self, id: &str, msg: crate::protocol::EventMsg) {
-        self.emit_with_interruption(id, msg, None);
+        self.emit_with_details(id, msg, EventDetails::default());
     }
 
-    pub(crate) fn emit_with_interruption(
-        &self,
-        id: &str,
-        msg: EventMsg,
-        interruption: Option<ToolInterruption>,
-    ) {
+    pub(crate) fn emit_with_details(&self, id: &str, msg: EventMsg, details: EventDetails) {
         drop(self.tx_event.send(
             Event {
                 id: id.to_owned(),
                 sender_id: self.agent_id.clone(),
                 msg,
             },
-            interruption,
+            details,
         ));
     }
 

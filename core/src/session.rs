@@ -29,6 +29,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use self::client::EventDetails;
 use crate::agent::{AgentState, MailType};
 use crate::client::message::{Message, Reply, ToolExchange};
 use crate::client::protocol::{ToolCall, ToolSpec, Usage};
@@ -173,16 +174,18 @@ pub(crate) struct ToolTurn {
     pub(crate) call_id: String,
     pub(crate) is_subagent: bool,
     shell_jobs: Arc<shell_jobs::ShellJobs>,
+    shell_job_id: Option<u64>,
     transcript: Arc<Transcript>,
 }
 
 impl ToolTurn {
-    fn new(session: &Session, id: &str, call_id: &str) -> Self {
+    fn new(session: &Session, id: &str, call_id: &str, shell_job_id: Option<u64>) -> Self {
         Self {
             id: id.to_owned(),
             call_id: call_id.to_owned(),
             is_subagent: session.is_subagent,
             shell_jobs: Arc::clone(&session.shell_jobs),
+            shell_job_id,
             transcript: Arc::clone(&session.transcript),
         }
     }
@@ -1889,20 +1892,12 @@ impl Session {
             call.id,
             call.function.name
         );
-        self.emit(
-            id,
-            EventMsg::ToolCallBegin {
-                call_id: call.id.clone(),
-                tool: call.function.name.clone(),
-                args: call.function.arguments.clone(),
-            },
-        );
+        let mut details = self.emit_tool_begin(id, &call);
 
         // Every result meets the hard limit once before it reaches events, the
         // transcript, or model history; one oversized result must never
         // overflow the next model request.
         let max_bytes = self.tool_output_max_bytes();
-        let mut interruption = None;
         let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
             cap_tool_output(&mut output, max_bytes);
             (output, exit_code, Vec::new())
@@ -1915,7 +1910,7 @@ impl Session {
                     &call.function.arguments,
                     cancel,
                     &self.id,
-                    Some(ToolTurn::new(self, id, &call.id)),
+                    Some(ToolTurn::new(self, id, &call.id, details.shell_job_id)),
                 )
                 .await
             {
@@ -1925,7 +1920,7 @@ impl Session {
                     // independent error. Record the reason before middleware
                     // can rewrite the tool's textual result.
                     let cancelled = e.is::<ToolCancelled>();
-                    interruption = cancelled.then_some(ToolInterruption::Cancelled);
+                    details.interruption = cancelled.then_some(ToolInterruption::Cancelled);
                     let output = e
                         .downcast_ref::<crate::tools::builtins::CommandTimeout>()
                         .map_or_else(
@@ -1988,8 +1983,33 @@ impl Session {
             (output, exit_code, media)
         };
 
-        self.emit_and_record_tool_result(id, call.id, &output, exit_code, interruption, media);
-        Ok((output, exit_code, interruption))
+        self.emit_and_record_tool_result(id, call.id, &output, exit_code, details, media);
+        Ok((output, exit_code, details.interruption))
+    }
+
+    /// Carry the same local shell identity on both sides of the event and
+    /// into native dispatch. The model's reusable call ID is left alone.
+    fn emit_tool_begin(&self, id: &str, call: &ToolCall) -> EventDetails {
+        let shell_job_id =
+            if !self.is_subagent && matches!(call.function.name.as_str(), "bash" | "powershell") {
+                shell_jobs::next_id()
+            } else {
+                None
+            };
+        let details = EventDetails {
+            shell_job_id,
+            ..EventDetails::default()
+        };
+        self.agent_state.emit_with_details(
+            id,
+            EventMsg::ToolCallBegin {
+                call_id: call.id.clone(),
+                tool: call.function.name.clone(),
+                args: call.function.arguments.clone(),
+            },
+            details,
+        );
+        details
     }
 
     /// Send the settled call to the frontend and record the same outcome for
@@ -2000,7 +2020,7 @@ impl Session {
         call_id: String,
         output: &str,
         exit_code: Option<i32>,
-        interruption: Option<ToolInterruption>,
+        details: EventDetails,
         media: Vec<ToolOutputImage>,
     ) {
         // Typed attachments carry origin (this call id), audit metadata, and
@@ -2014,7 +2034,7 @@ impl Session {
             .map(|attachment| attachment.data_url.clone())
             .collect();
 
-        self.agent_state.emit_with_interruption(
+        self.agent_state.emit_with_details(
             id,
             EventMsg::ToolCallEnd {
                 call_id: call_id.clone(),
@@ -2022,11 +2042,11 @@ impl Session {
                 exit_code,
                 images: image_urls,
             },
-            interruption,
+            details,
         );
         let mut result = Message::tool_result(call_id, output);
         result.exit_code = exit_code;
-        result.tool_interruption = interruption;
+        result.tool_interruption = details.interruption;
         self.record(result);
         // The wire tool result is text-only (see `Message::to_response_items`),
         // so any images the tool produced ride in as a follow-up user message
@@ -3132,12 +3152,16 @@ mod tests {
         let cancel = CancellationToken::new();
         let started = cwd.path().join("started");
 
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, job_id) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(session.call_tool("turn-1", call, &cancel), async {
                 while !started.exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                let jobs = session.shell_jobs.list();
+                assert_eq!(jobs.len(), 1);
+                let job_id = jobs[0].id;
                 cancel.cancel();
+                job_id
             })
         })
         .await
@@ -3147,12 +3171,12 @@ mod tests {
         assert_eq!(output, "error: cancelled");
         assert_eq!(exit_code, None);
         let events = std::iter::from_fn(|| event_rx.try_recv().ok())
-            .map(|(event, interruption)| (event.msg, interruption))
+            .map(|(event, details)| (event.msg, details.interruption, details.shell_job_id))
             .collect::<Vec<_>>();
         assert!(matches!(
             events.as_slice(),
             [
-                (EventMsg::ToolCallBegin { call_id, .. }, None),
+                (EventMsg::ToolCallBegin { call_id, .. }, None, Some(begin_job)),
                 (
                     EventMsg::ToolCallEnd {
                         call_id: end_call_id,
@@ -3160,8 +3184,9 @@ mod tests {
                         ..
                     },
                     Some(ToolInterruption::Cancelled),
+                    Some(end_job),
                 )
-            ] if call_id == end_call_id
+            ] if call_id == end_call_id && begin_job == end_job && *begin_job == job_id
         ));
         let messages = session.messages();
         let result = messages.last().unwrap();

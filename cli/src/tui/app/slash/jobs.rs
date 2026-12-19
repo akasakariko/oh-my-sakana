@@ -1,6 +1,7 @@
 //! Local, session-only control of active native shell calls.
 
 use super::{App, Request};
+use crate::tui::app::op::Operation;
 
 pub(super) fn run(app: &mut App, args: &str) {
     let mut words = args.split_whitespace();
@@ -30,23 +31,17 @@ impl App {
         }
         self.note("Foreground shell jobs (/jobs stop ID):".into());
         for job in jobs {
-            // Reuse the existing, redacted live card preview. Ambiguous or
-            // oversized provider ids must never label the wrong command.
-            let preview = self
-                .op
-                .turn()
-                .and_then(|t| {
-                    let mut hits = t.tools.iter().filter(|tool| {
-                        job.call_id.as_deref() == Some(tool.call_id.as_str())
-                            && tool.tool == job.shell
-                    });
-                    let first = hits.next()?;
-                    hits.next()
-                        .is_none()
-                        .then_some(first.preview.as_deref())
-                        .flatten()
-                })
-                .unwrap_or(job.shell);
+            // Reuse the existing redacted preview for this exact native call.
+            // An event not yet received means no preview, never a best guess.
+            let preview = match &self.op {
+                Operation::Turn(t) => t
+                    .tools
+                    .iter()
+                    .find(|tool| tool.shell_job_id == Some(job.id)),
+                _ => None,
+            }
+            .and_then(|tool| tool.preview.as_deref())
+            .unwrap_or(job.shell);
             let state = if job.stopping { "stopping" } else { "running" };
             let line = format!("#{}  {state} {}s  {preview}", job.id, job.elapsed.as_secs());
             self.note(line);

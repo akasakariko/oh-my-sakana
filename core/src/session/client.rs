@@ -115,6 +115,17 @@ pub struct ContextStatus {
     pub compact_limit: u64,
 }
 
+/// In-process annotations for the matching event. Never serialized, given
+/// to the model, or written to the transcript.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EventDetails {
+    pub interruption: Option<ToolInterruption>,
+    /// A host-local correlation ID on a foreground shell's begin/end. The
+    /// same ID appears in `Conversation::shell_jobs` only during native
+    /// execution; a refusal or a substituted implementation has no live job.
+    pub shell_job_id: Option<u64>,
+}
+
 /// Public conversation handle: submit `Op`s, drain `Event`s.
 ///
 /// Dropping it ends the session; [`Conversation::shutdown`] also waits for that.
@@ -442,6 +453,14 @@ impl Conversation {
     pub async fn next_event_with_interruption(
         &mut self,
     ) -> Option<(Event, Option<ToolInterruption>)> {
+        self.next_event_with_details()
+            .await
+            .map(|(event, details)| (event, details.interruption))
+    }
+
+    /// Receive the event alongside its in-process details, including the
+    /// host-local job ID if this was a shell call.
+    pub async fn next_event_with_details(&mut self) -> Option<(Event, EventDetails)> {
         self.rx_event.recv().await
     }
 

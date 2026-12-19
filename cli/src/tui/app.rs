@@ -63,6 +63,8 @@ struct LiveTool {
     // Computed once on begin; never reparse a patch on animation frames.
     preview: Option<String>,
     call_id: String,
+    /// In-process identity of a shell call, independent of provider call IDs.
+    shell_job_id: Option<u64>,
     tool: String,
     args: String,
     /// Its place in start order (see [`Block::Tool`]).

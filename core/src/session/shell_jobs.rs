@@ -17,21 +17,25 @@ const STOPPED: &str = "shell command stopped by user; do not restart it without 
 // A stale TUI id cannot hit a new binding or a different session in this process.
 static LAST_ID: Mutex<u64> = Mutex::new(0);
 
+/// Mint a host-local correlation ID before the frontend's begin event. It
+/// becomes a cancellable job only if the native shell is actually admitted.
+pub(super) fn next_id() -> Option<u64> {
+    let mut last = LAST_ID.lock().unwrap();
+    *last = last.checked_add(1)?;
+    Some(*last)
+}
+
 /// A currently executing shell call, without its arguments or output.
 #[derive(Clone, Debug)]
 pub struct ShellJob {
     pub id: u64,
     pub shell: &'static str,
-    /// Correlates with an existing frontend tool card, never rendered as text.
-    /// Unusually long provider-controlled IDs are omitted, not truncated.
-    pub call_id: Option<String>,
     pub elapsed: Duration,
     pub stopping: bool,
 }
 
 struct Running {
     shell: &'static str,
-    call_id: Option<String>,
     started: Instant,
     cancel: CancellationToken,
 }
@@ -43,7 +47,7 @@ impl ShellJobs {
     fn start(
         self: &Arc<Self>,
         shell: &'static str,
-        call_id: &str,
+        id: u64,
         cancel: &CancellationToken,
     ) -> anyhow::Result<Lease> {
         let mut active = self.0.lock().unwrap();
@@ -51,18 +55,11 @@ impl ShellJobs {
             active.len() < MAX_ACTIVE,
             "at most {MAX_ACTIVE} shell jobs may run at once"
         );
-        let id = {
-            let mut last = LAST_ID.lock().unwrap();
-            *last = last
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("shell job IDs exhausted"))?;
-            *last
-        };
+        anyhow::ensure!(!active.contains_key(&id), "shell job is already registered");
         active.insert(
             id,
             Running {
                 shell,
-                call_id: (call_id.len() <= 128).then(|| call_id.to_owned()),
                 started: Instant::now(),
                 cancel: cancel.clone(),
             },
@@ -82,7 +79,6 @@ impl ShellJobs {
             .map(|(&id, job)| ShellJob {
                 id,
                 shell: job.shell,
-                call_id: job.call_id.clone(),
                 elapsed: job.started.elapsed(),
                 stopping: job.cancel.is_cancelled(),
             })
@@ -124,12 +120,16 @@ where
     R: FnOnce(ToolArgs) -> F,
     F: Future<Output = anyhow::Result<ToolOutput>>,
 {
-    let Some(turn) = args.turn.as_ref().filter(|t| !t.is_subagent) else {
+    let Some((turn, id)) = args
+        .turn
+        .as_ref()
+        .and_then(|t| t.shell_job_id.map(|id| (t, id)))
+    else {
         return run(args).await;
     };
     let parent = args.cancel.clone();
     let child = parent.child_token();
-    let _lease = turn.shell_jobs.start(name, &turn.call_id, &child)?;
+    let _lease = turn.shell_jobs.start(name, id, &child)?;
     args.cancel = child.clone();
     if child.is_cancelled() {
         anyhow::bail!(ToolCancelled(if parent.is_cancelled() {
@@ -161,9 +161,11 @@ mod tests {
         let turn = CancellationToken::new();
         let a = turn.child_token();
         let b = turn.child_token();
-        let a_lease = owner.start("bash", "a", &a).unwrap();
-        let b_lease = owner.start("bash", "b", &b).unwrap();
-        let foreign = other.start("bash", "c", &CancellationToken::new()).unwrap();
+        let a_lease = owner.start("bash", next_id().unwrap(), &a).unwrap();
+        let b_lease = owner.start("bash", next_id().unwrap(), &b).unwrap();
+        let foreign = other
+            .start("bash", next_id().unwrap(), &CancellationToken::new())
+            .unwrap();
         assert!(!owner.stop(foreign.id));
         assert!(!other.stop(a_lease.id));
         assert!(owner.stop(a_lease.id));
@@ -174,7 +176,6 @@ mod tests {
             [a_lease.id, b_lease.id]
         );
         assert!(jobs[0].stopping && !jobs[1].stopping);
-        assert_eq!(jobs[0].call_id.as_deref(), Some("a"));
         let id = a_lease.id;
         drop(a_lease);
         assert!(!owner.stop(id));
@@ -188,14 +189,13 @@ mod tests {
     fn bounded_slots_are_released_and_stale_ids_are_never_reused() {
         let owner = Arc::new(ShellJobs::default());
         let cancel = CancellationToken::new();
-        let long = "x".repeat(129);
         let mut held: Vec<_> = (0..MAX_ACTIVE)
-            .map(|_| owner.start("bash", &long, &cancel).unwrap())
+            .map(|_| owner.start("bash", next_id().unwrap(), &cancel).unwrap())
             .collect();
-        assert!(owner.start("bash", "extra", &cancel).is_err());
-        assert!(owner.list().iter().all(|j| j.call_id.is_none()));
+        let next = next_id().unwrap();
+        assert!(owner.start("bash", next, &cancel).is_err());
         let old = held.pop().unwrap().id;
-        let new = owner.start("bash", "next", &cancel).unwrap();
+        let new = owner.start("bash", next, &cancel).unwrap();
         assert_ne!(new.id, old);
         assert!(!owner.stop(old));
     }
