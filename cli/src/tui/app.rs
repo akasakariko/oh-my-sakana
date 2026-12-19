@@ -25,6 +25,7 @@ mod plan;
 mod prompt_mouse;
 mod replay;
 mod rewind;
+mod rewind_files;
 mod scrollback;
 mod selection;
 mod slash;
@@ -195,6 +196,7 @@ pub struct App {
 
     /// In-memory /learn review; never part of the conversation or its transcript on disk.
     learning: slash::learn::Learning,
+    file_checkpoints: rewind_files::FileCheckpoints,
     /// Present only while bound to the read-only planner.
     planning: Option<plan::Planning>,
     checklist: checklist::Checklist,
@@ -293,6 +295,7 @@ impl App {
             composer_top: 0,
             draft_stash: None,
             learning: Default::default(),
+            file_checkpoints: Default::default(),
             planning: None,
             checklist: Default::default(),
             should_quit: false,
@@ -529,6 +532,7 @@ impl App {
 
     pub fn rebind(&mut self, submitter: Submitter) {
         self.learning = Default::default();
+        self.file_checkpoints = Default::default();
         self.planning = None;
         self.checklist = Default::default();
         self.swap_armed = false;
@@ -556,6 +560,7 @@ impl App {
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
         self.learning = Default::default();
+        self.file_checkpoints = Default::default();
         self.planning = None;
         self.checklist = Default::default();
         self.draft_stash = None;

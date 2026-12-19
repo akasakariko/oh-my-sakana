@@ -205,7 +205,7 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         name: "rewind",
         aliases: &[],
-        desc: "Fork the conversation before a past prompt; leave files unchanged",
+        desc: "Fork before a past prompt; /rewind files previews local checkpoints",
         needs_idle: true,
         run: super::rewind::open,
     },
