@@ -195,74 +195,98 @@ impl Drop for RawGuard {
     }
 }
 
-/// Ask for the kitty keyboard protocol, so Shift+Enter and Ctrl+Enter arrive
-/// as Enter with a modifier instead of a bare `\r`. Best-effort: terminals
-/// without it ignore the sequence, and crossterm refuses it on Windows.
-fn push_keyboard_enhancement(stdout: &mut impl Write) {
-    use std::sync::atomic::Ordering;
-    if KEYBOARD_PUSHED.swap(true, Ordering::SeqCst) {
-        return; // already pushed
-    }
-    if execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )
-    .is_err()
-    {
-        KEYBOARD_PUSHED.store(false, Ordering::SeqCst);
-    }
+/// The alternate screen and the keyboard stack belong to the same terminal
+/// but the stack is per screen. Serialize their small writes so a racing
+/// panic hook never mistakes a leave in progress for a confirmed main screen.
+#[derive(Default)]
+struct ScreenModes {
+    alt: bool,
+    keyboard_pushed: bool,
 }
 
-/// Whether this process has a keyboard-flags push to pop. `restore` also runs
-/// with none (e.g. a launch picker or a panic hook after a guard drop), and a
-/// pop there would take the flags of whatever launched us.
-static KEYBOARD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MODES: std::sync::Mutex<ScreenModes> = std::sync::Mutex::new(ScreenModes {
+    alt: false,
+    keyboard_pushed: false,
+});
 
-/// Whether the alternate screen (`CSI ? 1049 h`) is currently active.
-///
-/// `CSI ? 1049 l` (`DECRST 1049`) combines leaving the alternate screen with
-/// restoring the saved cursor (`DECRC`). Emitting it while already on the
-/// main buffer causes `tmux` and `xterm` to jump the cursor back to wherever
-/// the last `EnterAlternateScreen` (e.g. the `oms resume` picker) saved it.
-static ALT_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn with_modes<T>(f: impl FnOnce(&mut ScreenModes) -> T) -> Option<T> {
+    use std::sync::TryLockError;
+    // A panic hook can re-enter on the very thread holding this lock. It
+    // must never block: leave the flags pending for the guard's next restore.
+    let mut guard = match MODES.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    Some(f(&mut guard))
+}
+
+/// Ask for the kitty keyboard protocol on the main screen only.
+fn push_keyboard_enhancement(stdout: &mut impl Write) {
+    with_modes(|m| {
+        if !m.alt && !m.keyboard_pushed {
+            m.keyboard_pushed = execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok();
+        }
+    });
+}
 
 fn enter_alt_screen(stdout: &mut impl Write) -> io::Result<()> {
-    execute!(stdout, EnterAlternateScreen)?;
-    ALT_SCREEN.store(true, std::sync::atomic::Ordering::SeqCst);
-    Ok(())
+    with_modes(|m| {
+        // A partial command cannot enter the alternate screen. After the
+        // full sequence is accepted, even a failed flush may have entered:
+        // require a confirmed leave before a main-stack pop.
+        crossterm::queue!(stdout, EnterAlternateScreen)?;
+        m.alt = true;
+        stdout.flush()
+    })
+    .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
 }
 
-/// The swap claims the leave, so a restore racing this one (the panic hook
-/// on another thread) cannot send a second; a failed write hands the flag
-/// back for the next restore to retry.
+impl ScreenModes {
+    /// A repeated leave on a known main screen can restore an unrelated saved
+    /// cursor on xterm/tmux. A failed leave retains the cleanup obligation.
+    fn leave_alt(&mut self, stdout: &mut impl Write) -> bool {
+        if self.alt {
+            let _ = execute!(stdout, EndSynchronizedUpdate);
+            self.alt = execute!(stdout, LeaveAlternateScreen).is_err();
+        }
+        !self.alt
+    }
+
+    fn restore(&mut self, stdout: &mut impl Write) {
+        let on_main = self.leave_alt(stdout);
+        let _ = execute!(stdout, EndSynchronizedUpdate, DisableBracketedPaste);
+        if on_main
+            && self.keyboard_pushed
+            && crossterm::queue!(stdout, PopKeyboardEnhancementFlags).is_ok()
+        {
+            // A pop is not idempotent: after accepting the complete sequence
+            // a failed final flush must not pop our launcher's stack on retry.
+            self.keyboard_pushed = false;
+            let _ = stdout.flush();
+        }
+    }
+}
+
 fn leave_alt_screen(stdout: &mut impl Write) {
-    use std::sync::atomic::Ordering;
-    if !ALT_SCREEN.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    let _ = execute!(stdout, EndSynchronizedUpdate);
-    if execute!(stdout, LeaveAlternateScreen).is_err() {
-        ALT_SCREEN.store(true, Ordering::SeqCst);
-    }
+    with_modes(|m| m.leave_alt(stdout));
 }
 
-/// Reverse the terminal setup. Best-effort: ignore errors during teardown.
-/// Stderr comes back FIRST so whatever prompted the restore (a panic message)
-/// reaches the user's terminal, not the log file.
+/// Reverse setup. A failed/in-progress screen transition can defer the
+/// per-screen keyboard pop, but never restoring stderr or raw mode.
 pub fn restore() {
     restore_stderr();
-    // A tab left pulsing after exit or a panic would never clear.
     super::progress::set(false);
     super::status::rest();
     let mut stdout = io::stdout();
-    leave_alt_screen(&mut stdout);
-    let _ = execute!(stdout, EndSynchronizedUpdate, DisableBracketedPaste);
-    // After leaving the alt screen: the flag stack is per screen, and the
-    // push happened on the main one.
-    if KEYBOARD_PUSHED.swap(false, std::sync::atomic::Ordering::SeqCst)
-        && execute!(stdout, PopKeyboardEnhancementFlags).is_err()
-    {
-        KEYBOARD_PUSHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if with_modes(|m| m.restore(&mut stdout)).is_none() {
+        // The racing owner retains the per-screen flags; independent cleanup
+        // is still safe even when the panic hook could not acquire them.
+        let _ = execute!(stdout, EndSynchronizedUpdate, DisableBracketedPaste);
     }
     let _ = disable_raw_mode();
     let _ = crossterm::execute!(stdout, crossterm::cursor::Show);
@@ -382,16 +406,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_alternate_leave_preserves_the_main_keyboard_pop_until_retry() {
+        // End sync is the first flush, leaving the alternate screen the second.
+        // Accept its bytes but fail that flush. The current buffer is unknown;
+        // even a writer that accepts subsequent operations must see no pop.
+        struct FailLeave {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for FailLeave {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == 2 {
+                    Err(io::Error::other("failed alternate leave"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut modes = ScreenModes {
+            alt: true,
+            keyboard_pushed: true,
+        };
+        let mut uncertain = FailLeave {
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        modes.restore(&mut uncertain);
+        let first = String::from_utf8(uncertain.bytes).unwrap();
+        assert!(first.contains("\x1b[?1049l") && !first.contains("\x1b[<1u"));
+        assert!(modes.alt && modes.keyboard_pushed);
+        let mut restored = Vec::new();
+        modes.restore(&mut restored);
+        let restored = String::from_utf8(restored).unwrap();
+        assert!(restored.find("\x1b[?1049l").unwrap() < restored.find("\x1b[<1u").unwrap());
+        assert!(!modes.alt && !modes.keyboard_pushed);
+        let mut again = Vec::new();
+        modes.restore(&mut again);
+        let again = String::from_utf8(again).unwrap();
+        assert!(!again.contains("\x1b[?1049l") && !again.contains("\x1b[<1u"));
+    }
+
+    #[test]
+    fn uncertain_pop_delivery_never_pops_the_launchers_stack_on_retry() {
+        struct LateFlush(Vec<u8>);
+        impl Write for LateFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.0.ends_with(b"\x1b[<1u") {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut modes = ScreenModes {
+            alt: false,
+            keyboard_pushed: true,
+        };
+        let mut writer = LateFlush(Vec::new());
+        modes.restore(&mut writer);
+        modes.restore(&mut writer);
+        let out = String::from_utf8(writer.0).unwrap();
+        assert_eq!(out.matches("\x1b[<1u").count(), 1);
+        assert!(!out.contains("\x1b[?1049l"));
+    }
+
     /// Leaving the alternate screen emits `CSI ? 1049 l` (`DECRST 1049`),
     /// which also restores the saved cursor (`DECRC`) in `tmux` and `xterm`.
     /// On the main buffer (`RawGuard`), `leave_alt_screen` must be a no-op;
     /// a leave that failed to write is sent again by the next one. Mouse
     /// capture is never enabled.
     ///
-    /// One test, because `ALT_SCREEN` is shared by every test thread.
     #[test]
     fn leave_alt_screen_emits_only_when_alt_screen_is_active() {
-        ALT_SCREEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        with_modes(|m| *m = ScreenModes::default());
 
         let mut main_buf = Vec::new();
         leave_alt_screen(&mut main_buf);

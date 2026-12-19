@@ -7,7 +7,7 @@
 //! width change invalidates the diff but not the transcript watermark: let
 //! the terminal retain/reflow committed history and repaint the live tail.
 
-use std::io::Write;
+use std::io::{self, Write};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
@@ -35,6 +35,9 @@ pub(in crate::tui) struct Screen {
     last_cursor: Option<Position>,
     width: u16,
     height: u16,
+    /// Some bytes from a failed frame may already be in the user's terminal.
+    /// Neither its cursor nor which transcript lines reached it is then known.
+    delivery_unknown: bool,
 }
 
 impl Screen {
@@ -52,6 +55,44 @@ impl Screen {
         self.height = 0;
     }
 
+    fn known(&self) -> io::Result<()> {
+        if self.delivery_unknown {
+            Err(io::Error::other(
+                "terminal output was interrupted; refusing to replay uncertain output",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Write::write_all does not report how much of a failed frame was
+    /// accepted. Keep the previous anchor on a definite zero-byte failure.
+    /// After a partial write or failed final flush never paint/erase/replay
+    /// on this surface again: the durable session can be resumed instead.
+    fn emit<W: Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.known()?;
+        let mut bytes = self.out.as_bytes();
+        let result = loop {
+            if bytes.is_empty() {
+                break w.flush();
+            }
+            match w.write(bytes) {
+                Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
+        };
+        if result.is_err() && bytes.len() < self.out.len() {
+            self.delivery_unknown = true;
+            // Cancel any incomplete escape, release sync, and restore the
+            // cursor. These are modes only: no data, reposition or erasure.
+            let _ = w.write_all(b"\x18\x1b[?2026l\x1b[0m\x1b[?25h");
+            let _ = w.flush();
+        }
+        result
+    }
+
     /// Paint one frame.
     ///
     /// `flush` is committed transcript lines to emit into scrollback (each
@@ -65,6 +106,7 @@ impl Screen {
         tail: &Buffer,
         cursor: Option<Position>,
     ) -> std::io::Result<()> {
+        self.known()?;
         let (tw, th) = size;
         let (rows, cursor) = clip_rows(tail, th, cursor);
 
@@ -127,14 +169,7 @@ impl Screen {
         }
         self.out.push_str(esc::SYNC_END);
 
-        if let Err(err) = w.write_all(self.out.as_bytes()).and_then(|()| w.flush()) {
-            // A short write can leave a partial update. Release sync if the
-            // terminal is still there, and retry from a clean repaint next time.
-            self.reset();
-            let _ = w.write_all(esc::SYNC_END.as_bytes());
-            let _ = w.flush();
-            return Err(err);
-        }
+        self.emit(w)?;
 
         self.cursor_row = park.y as usize;
         self.last_cursor = cursor;
@@ -149,8 +184,9 @@ impl Screen {
     /// sequence homes the cursor, so the next draw repaints from the top row
     /// with no climb.
     pub(in crate::tui) fn hard_clear<W: Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        w.write_all(esc::HARD_CLEAR.as_bytes())?;
-        w.flush()?;
+        self.out.clear();
+        self.out.push_str(esc::HARD_CLEAR);
+        self.emit(w)?;
         self.reset();
         // Nothing remains in scrollback at the old width, so a resize across
         // an explicit session clear/switch need not trigger a second clear.
@@ -186,12 +222,7 @@ impl Screen {
         }
         self.out.push_str(esc::CURSOR_SHOW);
         self.out.push_str(esc::SYNC_END);
-        if let Err(err) = w.write_all(self.out.as_bytes()).and_then(|()| w.flush()) {
-            self.reset();
-            let _ = w.write_all(esc::SYNC_END.as_bytes());
-            let _ = w.flush();
-            return Err(err);
-        }
+        self.emit(w)?;
         self.reset();
         Ok(())
     }
@@ -205,6 +236,7 @@ impl Screen {
     /// line into real scrollback, where they would sit forever as a dead copy
     /// of a UI that has since moved on.
     pub(in crate::tui) fn erase_tail<W: Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.known()?;
         if self.prev.is_empty() {
             return Ok(());
         }
@@ -212,8 +244,7 @@ impl Screen {
         move_rows(&mut self.out, self.cursor_row, 0);
         self.out.push('\r');
         self.out.push_str(esc::ERASE_BELOW);
-        w.write_all(self.out.as_bytes())?;
-        w.flush()?;
+        self.emit(w)?;
         self.reset();
         Ok(())
     }

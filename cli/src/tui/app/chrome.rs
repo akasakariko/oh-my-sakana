@@ -105,6 +105,14 @@ impl App {
         base + extra as u16
     }
 
+    /// A nonempty editable draft may acquire extra soft rows before its
+    /// insertion point when a terminal shrinks. Anchor the real cursor above
+    /// that text and paint the insertion cell; a truncating terminal and a
+    /// rewrapping one can then both erase the exact same owned tail.
+    pub(in crate::tui) fn anchor_draft_caret(&self) -> bool {
+        !self.composer.is_empty() && self.history_search.is_none()
+    }
+
     /// Paint the inline tail (live region, palette/checklist/pending, composer,
     /// footer) into `buf`, which must be sized `width x tail_height(width, screen_height)`.
     /// The composer takes the rows the other parts leave. Returns the

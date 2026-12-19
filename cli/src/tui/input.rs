@@ -79,8 +79,16 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
         Condvar::new(),
     ));
     let thread_state = Arc::clone(&state);
+    let (ready, initialized) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let _alive = AliveGuard(Arc::clone(&thread_state));
+        // Crossterm installs its SIGWINCH source lazily on the reader's
+        // first poll. Register it before the main thread takes its initial
+        // geometry and displays the first frame; a resize immediately after
+        // that frame must not be lost while this reader is being scheduled.
+        // poll caches an already-ready event; only the loop below consumes it.
+        let _ = event::poll(Duration::ZERO);
+        let _ = ready.send(());
         // Blocks on each read; ends when a read errors or the receiver drops.
         let mut pasted_at: Option<Instant> = None;
         loop {
@@ -141,6 +149,7 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
             }
         }
     });
+    let _ = initialized.recv();
     InputHandle { state }
 }
 

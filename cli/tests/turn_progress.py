@@ -165,7 +165,7 @@ def exercise(binary, root, server):
                     text = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", complete).decode(errors="replace")
                     if "Ask OMS" in text:
                         return text.rsplit("Ask OMS", 1)[1]
-            raise AssertionError("PTY did not complete a resized frame containing the footer")
+            raise AssertionError(f"PTY did not complete a resized frame containing the footer ({len(pending)} bytes received)")
 
         def expect_limits_only(columns, window="10k", threshold="8500"):
             expected = f"Context window {window} · Auto-compact at {threshold}"

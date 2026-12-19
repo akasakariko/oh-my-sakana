@@ -266,10 +266,47 @@ def exercise(frames, launched):
             grid.resize_columns(width, rewrap=rewrap)
             grid.feed(output)
             assert grid.history[:len(initial_history)] == initial_history, "native history changed"
-            assert draft.decode() in grid.lines()[grid.r], "cursor not back on live draft"
-            assert sum(draft.decode() in line for line in grid.lines()) == 1, "duplicate live draft"
+            visible = grid.lines()
+            caret_row, = [i for i, line in enumerate(visible) if draft.decode() in line]
+            assert grid.r <= caret_row, "physical anchor moved below the draft"
+            assert re.search(re.escape(bytes(draft)) + rb"\x1b\[0(?:;[0-9]+)*;7(?:;[0-9]+)*m ", output), (
+                "the visible insertion cell was not painted immediately after the draft"
+            )
 
     reflow_ms, reflow_bytes = resize_measurement
+
+    # A backspaced draft must actually disappear, not leave an unsent copy
+    # above the live composer after its old wide rows acquire soft wraps.
+    def input_frame(keys, visible):
+        pos = len(frames.raw)
+        frames.send(keys)
+        frames.until(lambda plain: visible in plain, 30)
+        output = frames.raw[pos:]
+        for grid in grids:
+            grid.feed(output)
+        return output
+
+    input_frame(b"\x7f" * (len(draft.decode())), b"Ask OMS")
+    long_draft = b"QAUNSENT" * 39 + b"QAEND999"
+    input_frame(long_draft, b"999")
+    pos = len(frames.raw)
+    frames.resize(36, 32)
+    frames.until(lambda plain: b"QAEND" in plain and b"QAUN" in plain, 30)
+    output = frames.raw[pos:]
+    assert_absent(output, (*CHAT_FORBIDDEN, *GLOBAL_ERASE), "long draft resize")
+    for grid, rewrap in zip(grids, (False, True)):
+        grid.resize_columns(32, rewrap=rewrap)
+        grid.feed(output)
+    input_frame(b"\x7f" * len(long_draft), b"Ask OMS")
+    for grid in grids:
+        assert not any("QAUN" in line or "END999" in line for line in grid.history + grid.lines()), (
+            "old unsent draft survived deletion after resize"
+        )
+        assert grid.history[:len(initial_history)] == initial_history
+        assert "Ask OMS" in grid.lines()[grid.r], "idle composer did not regain its native cursor"
+    frames.resize(36, PTY_COLUMNS)
+    frames.until(lambda plain: b"Ask OMS" in plain)
+    input_frame(bytes(draft), bytes(draft))
 
     # Ctrl+O temporarily borrows the alternate screen (still with no mouse capture),
     # then Escape returns cleanly to the inline main-screen tail.

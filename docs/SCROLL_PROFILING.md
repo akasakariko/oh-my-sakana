@@ -32,9 +32,15 @@ At 110×36 cells, the script verifies and records:
   bytes retains the marker printed before OMS and the first of 480 sections;
   neither screen/history erasure nor a second transcript delivery is allowed.
   Previously committed rows keep the terminal emulator's own reflow policy.
-  When shrinking adds soft rows above the hardware caret, OMS does not
-  guess how many to erase: a fragment of the old live UI may remain above
-  the safe repaint boundary rather than risking unrelated terminal content.
+  A second regression types a 320-character unsent draft, shrinks from 110
+  to 32 columns and removes it with Backspace. Both rewrapping and truncating
+  models must keep native history and show no surviving copy of the draft.
+  While editing, the insertion cell is painted and the hardware cursor stays
+  at the start of OMS’s live region. An empty composer uses its native cursor.
+  If a terminal write fails before any bytes are accepted, cleanup uses the
+  previous known position. If a prefix was accepted or the final flush failed,
+  OMS cannot know which text reached the screen and does not replay that batch
+  during shutdown. The durable session remains available via `oms resume`.
 - **`Ctrl+O` round-trip**: opening the tool viewer borrows the alternate screen
   (still with no mouse capture), and `Esc` returns cleanly to the main screen
   and repaints the live tail.

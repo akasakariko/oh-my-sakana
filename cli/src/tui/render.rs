@@ -26,7 +26,8 @@ pub(super) use screen::Screen;
 ///
 /// Transcript delivery is a TRANSACTION owned here: pending blocks are
 /// inspected without mutation, and the watermark advances only after the
-/// write succeeded — a failed write leaves them pending for the next frame.
+/// write succeeded. A definite zero-byte failure can retry at its prior anchor;
+/// uncertain delivery is never replayed on this terminal.
 ///
 /// On resize the terminal owns its history and its reflow. Only the live tail
 /// is repainted; previously delivered blocks are never replayed.
@@ -42,7 +43,16 @@ pub(super) fn draw_frame_at<W: Write>(
     }
     let tail_h = app.tail_height(tw, th);
     let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
-    let cursor = app.render_tail_into(&mut buf, th);
+    let mut cursor = app.render_tail_into(&mut buf, th);
+    if app.anchor_draft_caret() {
+        if let Some(cell) = cursor.and_then(|p| buf.cell_mut(p)) {
+            // A visible insertion point without moving the terminal's physical
+            // anchor into a reflowable draft. Both the reversed glyph (even
+            // when wide) and the end-of-line blank are emitted as real cells.
+            cell.modifier.toggle(ratatui::style::Modifier::REVERSED);
+            cursor = None;
+        }
+    }
     let batch = app.peek_unflushed(tw);
     screen.draw(w, (tw, th), &batch.lines, &buf, cursor)?;
     app.mark_flushed(batch.cursor);
@@ -345,7 +355,14 @@ mod tests {
             let draft_hint = paint(&mut app, &mut term);
             assert!(draft_hint.contains("ctrl+c clear draft"), "{draft_hint}");
             assert!(!draft_hint.contains("quit"), "{draft_hint}");
-            let draft_row = term.row;
+            let draft_row = |term: &MiniTerm| {
+                term.rows
+                    .iter()
+                    .position(|row| row.contains("unsent draft"))
+                    .unwrap()
+            };
+            let input_row = draft_row(&term);
+            let anchor_row = term.row;
 
             app.on_core_event(ev("fixture-turn", EventMsg::TurnStarted));
             let busy_hint = paint(&mut app, &mut term);
@@ -353,7 +370,8 @@ mod tests {
             for wrong in ["quit", "clear draft", "enter send", "change mode"] {
                 assert!(!busy_hint.contains(wrong), "{busy_hint}");
             }
-            assert_eq!(term.row, draft_row);
+            assert_eq!(term.row, anchor_row);
+            assert_eq!(draft_row(&term), input_row);
             app.on_core_event(ev("fixture-turn", EventMsg::TurnComplete));
 
             app.on_term_event(ctrl('r'));
@@ -369,7 +387,17 @@ mod tests {
                 restored_hint.contains("ctrl+c clear draft"),
                 "{restored_hint}"
             );
-            assert!(term.rows[term.row].contains("unsent draft"));
+            assert!(
+                term.row <= draft_row(&term),
+                "anchor must not enter the editable draft"
+            );
+            assert_eq!(
+                term.rows
+                    .iter()
+                    .filter(|row| row.contains("unsent draft"))
+                    .count(),
+                1
+            );
         }
     }
 
@@ -586,38 +614,97 @@ mod tests {
         assert_eq!(term.everything().matches("quiet quit note").count(), 1);
     }
 
-    /// A failed write must not advance the flush watermark, so the next frame
-    /// still delivers the committed block into scrollback.
+    /// Exercise the actual error → shutdown path. Only a definitely unstarted
+    /// frame is retryable; its previous geometry must remain valid. A partial
+    /// write or failed final flush may already have delivered committed bytes.
     #[tokio::test]
-    async fn failed_write_keeps_blocks_pending_for_the_next_frame() {
-        struct FailingWriter;
-        impl std::io::Write for FailingWriter {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("pipe died"))
+    async fn output_failures_never_blindly_replay_or_forget_the_known_tail() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Fault {
+            Zero,
+            Partial,
+            Flush,
+        }
+        struct Writer {
+            fault: Fault,
+            bytes: Vec<u8>,
+            calls: usize,
+            failed_flush: bool,
+        }
+        impl std::io::Write for Writer {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                match (self.fault, self.calls) {
+                    (Fault::Zero, 1) => Ok(0),
+                    (Fault::Partial, 1) => {
+                        let label = b"approved prefix";
+                        let n = data.windows(label.len()).position(|s| s == label).unwrap()
+                            + label.len();
+                        self.bytes.extend_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    (Fault::Partial, 2) => {
+                        Err(std::io::Error::other("short write then disconnect"))
+                    }
+                    _ => self.bytes.write(data),
+                }
             }
             fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::other("pipe died"))
+                if self.fault == Fault::Flush && !self.failed_flush {
+                    self.failed_flush = true;
+                    return Err(std::io::Error::other("late flush"));
+                }
+                Ok(())
             }
         }
 
-        let mut app = mk();
-        let mut screen = Screen::new();
-        let mut term = MiniTerm::new();
-        frame(&mut app, &mut screen, &mut term);
-
-        app.commit(Block::Raw("must not be lost".into()));
-        let failed = draw_frame_at(
-            &mut app,
-            &mut screen,
-            &mut FailingWriter,
-            (W as u16, H as u16),
-        );
-        assert!(failed.is_err(), "the write failure surfaces");
-
-        let out = frame(&mut app, &mut screen, &mut term);
-        assert!(out.contains("must not be lost"), "delivered on retry");
-        let all = term.everything();
-        assert_eq!(all.matches("must not be lost").count(), 1, "{all}");
+        for fault in [Fault::Zero, Fault::Partial, Fault::Flush] {
+            let mut app = mk();
+            let mut screen = Screen::new();
+            let mut term = MiniTerm::new();
+            term.feed("original shell output\r\n");
+            frame(&mut app, &mut screen, &mut term);
+            app.commit(Block::Raw("approved prefix".into()));
+            app.commit(Block::Raw("end of batch".into()));
+            let mut broken = Writer {
+                fault,
+                bytes: vec![],
+                calls: 0,
+                failed_flush: false,
+            };
+            let size = (W as u16, H as u16);
+            assert!(draw_frame_at(&mut app, &mut screen, &mut broken, size).is_err());
+            let mut shutdown = vec![];
+            if fault == Fault::Zero {
+                assert!(broken.bytes.is_empty());
+                draw_exit_frame_at(&mut app, &mut screen, &mut shutdown, size).unwrap();
+                term.feed(std::str::from_utf8(&shutdown).unwrap());
+                let all = term.everything();
+                assert!(
+                    !all.contains("Ask OMS"),
+                    "old live tail was not erased: {all}"
+                );
+                assert!(all.contains("original shell output") && all.contains("end of batch"));
+                assert_eq!(all.matches("approved prefix").count(), 1);
+            } else {
+                assert_eq!(
+                    String::from_utf8(broken.bytes)
+                        .unwrap()
+                        .matches("approved prefix")
+                        .count(),
+                    1
+                );
+                // Even a reset (e.g. after closing an overlay) does not make
+                // that byte stream's cursor or delivery watermark knowable.
+                screen.reset();
+                assert!(draw_frame_at(&mut app, &mut screen, &mut shutdown, size).is_err());
+                assert!(draw_exit_frame_at(&mut app, &mut screen, &mut shutdown, size).is_err());
+                assert!(
+                    shutdown.is_empty(),
+                    "shutdown rewrote an uncertain terminal"
+                );
+            }
+        }
     }
 
     /// A retry after committed paragraphs marks the discontinuity and the
