@@ -17,7 +17,22 @@ pub(in crate::tui) async fn choose(
     guard: &mut TerminalGuard,
     input: &mut TerminalEvents,
 ) -> Result<Target> {
-    let method = menu(guard, input, "Sign in to OMS", &["Subscription", "API key"]).await?;
+    let method = menu(
+        guard,
+        input,
+        "Sign in to OMS",
+        &["Subscription", "API key", "Local Ollama (no API key)"],
+    )
+    .await?;
+    if method == 2 {
+        anyhow::ensure!(
+            !providers::configured()
+                .iter()
+                .any(|p| p.id == "ollama" && !p.is_ollama()),
+            "a custom provider already uses the ollama ID"
+        );
+        return Ok(Target::Api(Box::new(ollama_host(guard, input).await?)));
+    }
     let subscription = method == 0;
     let choices: Vec<_> = providers::api_login_choices()
         .into_iter()
@@ -60,6 +75,52 @@ pub(in crate::tui) async fn choose(
         menu(guard, input, "API key provider", &labels).await?
     };
     Ok(Target::Api(Box::new(choices[index].clone())))
+}
+
+/// The host is entered only here. Never reuse a generic provider URL or key.
+async fn ollama_host(guard: &mut TerminalGuard, input: &mut TerminalEvents) -> Result<Provider> {
+    let saved = providers::saved_ollama()?;
+    let current = saved
+        .base_url
+        .strip_suffix("/v1")
+        .context("invalid saved Ollama endpoint")?;
+    let mut value = String::new();
+    guard.prepare_picker()?;
+    loop {
+        let origin = if value.is_empty() { current } else { &value };
+        let candidate = providers::local_ollama(origin);
+        // Keep pasted credentials or other invalid URL text off the screen.
+        let shown = if candidate.is_ok() {
+            origin
+        } else {
+            "incomplete or invalid origin"
+        };
+        guard.draw(|frame| {
+            let text = format!("Local Ollama · server host (no API key)\nDefault/saved: {current}\nType or paste an origin, or leave blank to keep it.\nEnter to connect directly · esc cancel\n\n{shown}");
+            frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), frame.area());
+        })?;
+        match event(input).await? {
+            Event::Key(k) if k.code == KeyCode::Enter => return candidate,
+            Event::Key(k) if k.code == KeyCode::Backspace => {
+                value.pop();
+            }
+            Event::Key(k) if k.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                if let KeyCode::Char(c) = k.code {
+                    if c.is_ascii_graphic() && value.len() < 2048 {
+                        value.push(c);
+                    }
+                }
+            }
+            Event::Paste(text) => {
+                anyhow::ensure!(
+                    text.len() <= 2048 - value.len() && text.bytes().all(|b| b.is_ascii_graphic()),
+                    "invalid Ollama host"
+                );
+                value.push_str(&text);
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn menu(
@@ -126,6 +187,30 @@ pub(in crate::tui) async fn api_key(
 ) -> Result<String> {
     guard.prepare_picker()?;
     let endpoint = provider.login_endpoint()?;
+    if provider.is_ollama() {
+        let origin = endpoint
+            .strip_suffix("/v1")
+            .context("invalid Ollama endpoint")?;
+        let models = super::wait(
+            guard,
+            input,
+            &format!("Checking installed Ollama models at {origin} · esc cancel"),
+            async {
+                sakanacode_core::model_catalog::refresh_provider(provider)
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+        )
+        .await?
+        .context("Ollama setup cancelled")?;
+        if !providers::register_ollama(provider)? {
+            return Ok(format!("Ollama host {origin} saved for the next launch. Current sessions keep their original host"));
+        }
+        if models.is_empty() {
+            return Ok(format!("Ollama connected at {origin}, but no installed local model advertises completion and function tools. OMS does not download models"));
+        }
+        return Ok(format!("Ollama connected at {origin}"));
+    }
     let env = provider.api_key_from_env().is_some();
     let existing = provider.api_key().is_some();
     let notice = if provider.cache_key() == "builtin/vercel-token-pass" {

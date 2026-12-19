@@ -59,6 +59,13 @@ fn middleware_notes(cwd: &std::path::Path) -> Vec<String> {
 pub(crate) fn spawn_model_discovery(prefetched: Option<&str>) -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     for provider in providers::configured() {
+        if provider.is_ollama()
+            && provider.id != providers::active().id
+            && Some(provider.id.as_str()) != prefetched
+        {
+            // A saved host isn't an invitation to probe it during unrelated sessions.
+            continue;
+        }
         if Some(provider.id.as_str()) == prefetched {
             let _ = tx.send(provider.id.clone());
             continue;
