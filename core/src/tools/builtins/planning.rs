@@ -69,7 +69,6 @@ fn search(
         "expected a directory within the project"
     );
     let lexical_read = policy.read_checker();
-    let resolved_read = policy.resolved_read_check();
     ensure!(
         lexical_read(&cwd.join(directory)),
         "directory is not readable"
@@ -129,10 +128,7 @@ fn search(
             if query.is_empty() {
                 continue;
             }
-            let Some(file) = note_io(
-                policy.open_confined_read_with(&full, &lexical_read, &resolved_read),
-                &mut partial,
-            ) else {
+            let Some(file) = note_io(policy.open_confined_read(&full), &mut partial) else {
                 continue;
             };
             let limit = bytes_left.min(512 * 1024);

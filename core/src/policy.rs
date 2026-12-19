@@ -16,8 +16,7 @@
 //! by name as a case-insensitive volume compares names and by what entry a
 //! path reaches; [`Policy::check_write`] alone goes by name only.
 
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -217,8 +216,8 @@ impl Policy {
             && self.read_mode.check(path, &self.workspaces)
     }
 
-    /// Snapshot the policy's read rules (and secret-floor anchors) for repeated
-    /// lexical checks across a directory scan or multi-file operation.
+    /// Prepare immutable names for repeated lexical checks. Filesystem-derived
+    /// identities and access decisions must not outlive a single check.
     pub fn read_checker(&self) -> impl Fn(&Path) -> bool + '_ {
         let checker = ReadChecker::new(
             self.read_mode.clone(),
@@ -226,7 +225,13 @@ impl Policy {
             self.workspaces.clone(),
             dirs::home_dir(),
         );
-        move |path| checker.check(path)
+        move |path| {
+            if checker.home == dirs::home_dir() {
+                checker.check(path)
+            } else {
+                self.check_read(path)
+            }
+        }
     }
 
     /// May the tools write `path`? `path` must be absolute and normalized.
@@ -418,27 +423,16 @@ impl Policy {
 
     /// Open `path` for reading if both it and its symlink-resolved target pass the read policy.
     pub(crate) fn open_confined_read(&self, path: &Path) -> anyhow::Result<std::fs::File> {
-        let lexical = self.read_checker();
-        let resolved = self.resolved_read_check();
-        self.open_confined_read_with(path, &lexical, &resolved)
-    }
-
-    /// Open `path` for reading using prebuilt lexical and resolved read checkers.
-    pub(crate) fn open_confined_read_with(
-        &self,
-        path: &Path,
-        lexical: &dyn Fn(&Path) -> bool,
-        resolved: &dyn Fn(&Path) -> bool,
-    ) -> anyhow::Result<std::fs::File> {
         let deny = || {
             anyhow::anyhow!(
                 "denied: reading {} is not allowed by the policy",
                 path.display()
             )
         };
-        if !lexical(path) {
+        if !self.check_read(path) {
             return Err(deny());
         }
+        let resolved = self.resolved_read_check();
         let real = resolve_symlinks(path)
             .filter(|real| resolved(real))
             .ok_or_else(deny)?;
@@ -447,22 +441,19 @@ impl Policy {
 
     /// Check the actual path a reader will open against the policy's own
     /// canonical roots and home. Call after the lexical check and use a
-    /// no-follow open on the very same path. A broker can reuse one snapshot
-    /// of the resolved roots across a directory listing.
+    /// no-follow open on the very same path. In a listing, each name must
+    /// still pass the policy for the current resolved roots and home.
     pub(crate) fn resolved_read_check(&self) -> impl Fn(&Path) -> bool + '_ {
-        let roots: Vec<PathBuf> = self
-            .workspaces
-            .iter()
-            .filter_map(|root| resolve_symlinks(root))
-            .collect();
-        let home = dirs::home_dir().map(|home| resolve_symlinks(&home).unwrap_or(home));
-        let checker = ReadChecker::new(
-            self.read_mode.clone(),
-            self.workspace_reads_only,
-            roots,
-            home,
-        );
-        move |real| checker.check(real)
+        move |real| {
+            let roots: Vec<PathBuf> = self
+                .workspaces
+                .iter()
+                .filter_map(|root| resolve_symlinks(root))
+                .collect();
+            let home = dirs::home_dir().map(|home| resolve_symlinks(&home).unwrap_or(home));
+            (!self.workspace_reads_only || within_roots(real, &roots))
+                && self.read_mode.check_under_home(real, &roots, home)
+        }
     }
 
     /// Whether this policy restricts nothing, so no sandbox is needed.
@@ -570,40 +561,45 @@ where
     roots.into_iter().any(|root| cleaned.starts_with(root))
 }
 
-#[derive(Clone, Copy)]
-enum DirState {
-    /// Directory itself is already beneath a secret anchor.
-    Secret,
-    /// Directory is neither beneath nor a strict ancestor of any secret anchor.
-    Safe,
-    /// Directory is a strict ancestor of a secret anchor (e.g. `home` or `~/.config`).
-    Boundary,
-}
-
-/// Precomputed lexical and inode-anchor representation of `SECRET_SUBPATHS` under `home`.
+/// Immutable, lexical preparation only. Neither filesystem identities nor
+/// parent classifications are stable across entries in a directory scan.
 struct SecretFloor {
-    folded_home: PathBuf,
+    home: PathBuf,
+    subpaths: &'static [&'static str],
     folded_secrets: Vec<PathBuf>,
-    anchors: HashMap<(u64, u64), Vec<PathBuf>>,
-    exact_anchors: HashSet<(u64, u64)>,
 }
 
 impl SecretFloor {
     fn for_home(home: &Path) -> Self {
-        let cleaned_home = home.clean();
-        let folded_home = name_folded(&cleaned_home);
-        let folded_secrets: Vec<PathBuf> = SECRET_SUBPATHS
-            .iter()
-            .map(|sub| name_folded(&cleaned_home.join(sub).clean()))
-            .collect();
+        Self::with_subpaths(home, SECRET_SUBPATHS)
+    }
 
-        let resolved_home = resolve_symlinks(&cleaned_home);
+    fn with_subpaths(home: &Path, subpaths: &'static [&'static str]) -> Self {
+        let home = home.clean();
+        let folded_secrets = subpaths
+            .iter()
+            .map(|sub| name_folded(&home.join(sub).clean()))
+            .collect();
+        Self {
+            home,
+            subpaths,
+            folded_secrets,
+        }
+    }
+
+    fn contains(&self, cleaned: &Path) -> bool {
+        let folded = name_folded(cleaned);
+        if self.folded_secrets.iter().any(|at| folded.starts_with(at)) {
+            return true;
+        }
+
+        // Share work for common missing prefixes only within this decision.
+        // The next candidate (even a sibling) gets fresh identities.
+        let resolved_home = resolve_symlinks(&self.home);
         let home_anchor = resolved_home.as_deref().and_then(entry_id);
         let mut top_missing: HashMap<&OsStr, bool> = HashMap::new();
         let mut anchors: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
-        let mut exact_anchors: HashSet<(u64, u64)> = HashSet::new();
-
-        for sub in SECRET_SUBPATHS {
+        for sub in self.subpaths {
             let entry = if let (Some(rhome), Some(hid)) = (&resolved_home, home_anchor) {
                 let first = Path::new(sub)
                     .components()
@@ -624,104 +620,14 @@ impl SecretFloor {
                         .and_then(|resolved| deepest_anchor(&resolved))
                 }
             } else {
-                resolve_symlinks(&cleaned_home.join(sub))
+                resolve_symlinks(&self.home.join(sub))
                     .and_then(|resolved| deepest_anchor(&resolved))
             };
             if let Some((anchor, names)) = entry {
-                if names.as_os_str().is_empty() {
-                    exact_anchors.insert(anchor);
-                }
                 anchors.entry(anchor).or_default().push(names);
             }
         }
-
-        Self {
-            folded_home,
-            folded_secrets,
-            anchors,
-            exact_anchors,
-        }
-    }
-
-    fn contains(
-        &self,
-        cleaned: &Path,
-        dir_cache: Option<&RefCell<HashMap<PathBuf, DirState>>>,
-    ) -> bool {
-        let folded = name_folded(cleaned);
-        if folded.starts_with(&self.folded_home)
-            && self.folded_secrets.iter().any(|at| folded.starts_with(at))
-        {
-            return true;
-        }
-        if self.anchors.is_empty() {
-            return false;
-        }
-        if let (Some(cache), Some(parent)) = (dir_cache, cleaned.parent()) {
-            let cached = cache.borrow().get(parent).copied();
-            let state = cached.unwrap_or_else(|| {
-                let state = self.classify_dir(parent);
-                cache.borrow_mut().insert(parent.to_path_buf(), state);
-                state
-            });
-            return match state {
-                DirState::Secret => true,
-                DirState::Safe => {
-                    !self.exact_anchors.is_empty()
-                        && entry_id(cleaned).is_some_and(|id| self.exact_anchors.contains(&id))
-                }
-                DirState::Boundary => self.within_anchors_uncached(cleaned),
-            };
-        }
-        self.within_anchors_uncached(cleaned)
-    }
-
-    fn classify_dir(&self, dir: &Path) -> DirState {
-        let mut boundary = false;
-        for above in dir.ancestors() {
-            let Some(id) = entry_id(above) else {
-                continue;
-            };
-            let Some(tails) = self.anchors.get(&id) else {
-                continue;
-            };
-            let Ok(below) = dir.strip_prefix(above) else {
-                continue;
-            };
-            let below = name_folded(below);
-            for names in tails {
-                if below.starts_with(names) {
-                    return DirState::Secret;
-                }
-                if names.starts_with(&below) {
-                    boundary = true;
-                }
-            }
-        }
-        if boundary {
-            DirState::Boundary
-        } else {
-            DirState::Safe
-        }
-    }
-
-    fn within_anchors_uncached(&self, path: &Path) -> bool {
-        for above in path.ancestors() {
-            let Some(id) = entry_id(above) else {
-                continue;
-            };
-            let Some(tails) = self.anchors.get(&id) else {
-                continue;
-            };
-            let Ok(below) = path.strip_prefix(above) else {
-                continue;
-            };
-            let below = name_folded(below);
-            if tails.iter().any(|names| below.starts_with(names)) {
-                return true;
-            }
-        }
-        false
+        matches_current_anchors(cleaned, &anchors)
     }
 }
 
@@ -731,7 +637,6 @@ struct ReadChecker {
     roots: Vec<PathBuf>,
     home: Option<PathBuf>,
     secret_floor: Option<SecretFloor>,
-    dir_cache: RefCell<HashMap<PathBuf, DirState>>,
 }
 
 impl ReadChecker {
@@ -752,7 +657,6 @@ impl ReadChecker {
             roots,
             home,
             secret_floor,
-            dir_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -768,7 +672,7 @@ impl ReadChecker {
             ReadMode::WorkspaceAndConfinedHome => match (&self.home, &self.secret_floor) {
                 (Some(home), Some(floor)) => {
                     (within_roots_cleaned(&cleaned, &self.roots) || cleaned.starts_with(home))
-                        && !floor.contains(&cleaned, Some(&self.dir_cache))
+                        && !floor.contains(&cleaned)
                 }
                 _ => within_roots_cleaned(&cleaned, &self.roots),
             },
@@ -834,6 +738,13 @@ fn within_protected_entry(path: &Path, protected: &[PathBuf]) -> bool {
             protected_anchors.entry(anchor).or_default().push(names);
         }
     }
+    matches_current_anchors(path, &protected_anchors)
+}
+
+fn matches_current_anchors(
+    path: &Path,
+    protected_anchors: &HashMap<(u64, u64), Vec<PathBuf>>,
+) -> bool {
     if protected_anchors.is_empty() {
         return false;
     }
@@ -886,7 +797,7 @@ fn entry_id(path: &Path) -> Option<(u64, u64)> {
 /// spelling of its names or at its symlink-resolved location.
 fn within_secret_subpath(path: &Path, home: &Path) -> bool {
     let cleaned = path.clean();
-    SecretFloor::for_home(home).contains(&cleaned, None)
+    SecretFloor::for_home(home).contains(&cleaned)
 }
 
 /// The trap files of a root that IS a git dir itself.
@@ -1635,6 +1546,45 @@ mod tests {
         assert!(rw.writable_paths().unwrap().contains(&root));
         assert!(!ro.writable_paths().unwrap().contains(&root));
         assert!(ro.protected_paths().is_empty());
+    }
+
+    #[test]
+    fn prepared_names_do_not_retain_a_retired_directory_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let reserved = home.join("reserved-empty");
+        let retired = tmp.path().join("retired-empty");
+        std::fs::create_dir_all(&reserved).unwrap();
+
+        // An empty synthetic directory and a neutral rule; no contents are
+        // opened. A retired identity must not hide an ordinary directory.
+        let floor = SecretFloor::with_subpaths(&home, &["reserved-empty"]);
+        assert!(floor.contains(&reserved));
+        std::fs::rename(&reserved, &retired).unwrap();
+        assert!(!floor.contains(&retired));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_checker_recognizes_current_workspace_destination() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        symlink(&first, &workspace).unwrap();
+        let policy = Policy::new(ReadMode::Workspace, WriteMode::Denied, [workspace.clone()]);
+        let check = policy.resolved_read_check();
+        assert!(check(&std::fs::canonicalize(&first).unwrap()));
+
+        // A normal workspace move during a long listing should not hide
+        // the new, currently authorized destination.
+        std::fs::remove_file(&workspace).unwrap();
+        symlink(&second, &workspace).unwrap();
+        assert!(check(&std::fs::canonicalize(&second).unwrap()));
     }
 
     #[cfg(unix)]

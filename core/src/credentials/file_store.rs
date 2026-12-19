@@ -174,4 +174,38 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+    /// A vault file as shipped releases wrote it (envelope v1): the system
+    /// API key, a ChatGPT registration blob, and a provider slot. Reading
+    /// after an upgrade must find every login, and the first write of the
+    /// new build must preserve the entries it did not touch.
+    #[test]
+    fn legacy_vault_keeps_every_login_across_a_write() {
+        let path = temp_vault();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"credentials":{"system/api_key":"k-sys","system/chatgpt-account-default":"{\"client_id\":\"issued\",\"subject\":\"user-1\",\"tokens\":null}","provider-slot":"k-provider"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(get_at(&path, "system/api_key").as_deref(), Some("k-sys"));
+        assert_eq!(
+            get_at(&path, "provider-slot").as_deref(),
+            Some("k-provider")
+        );
+        assert!(get_at(&path, "system/chatgpt-account-default")
+            .is_some_and(|blob| blob.contains("user-1")));
+
+        set_at(&path, "system/api_key", "k-rotated").unwrap();
+        assert_eq!(
+            get_at(&path, "system/api_key").as_deref(),
+            Some("k-rotated")
+        );
+        assert_eq!(
+            get_at(&path, "provider-slot").as_deref(),
+            Some("k-provider")
+        );
+        assert!(get_at(&path, "system/chatgpt-account-default")
+            .is_some_and(|blob| blob.contains("user-1")));
+    }
 }
