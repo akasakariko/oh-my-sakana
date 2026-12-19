@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::auth_host;
 use super::sidecar_host;
@@ -52,7 +52,7 @@ mod generated_bindings {
         path: "wit/tool",
     });
 }
-use generated_bindings::{sakanacode, ToolModule};
+use generated_bindings::{sakanacode, ToolModule, ToolModulePre};
 
 pub const TOOL_MODULE_KIND: &str = "tool.wasm_module";
 const TOOL_API_VERSION: Version = Version::new(1, 0, 0);
@@ -698,33 +698,78 @@ pub struct EmbeddedToolModule {
     pub wasm: &'static [u8],
 }
 
+fn preinstantiate_tool(
+    component: &Component,
+    links: &WasmLinkConfig,
+) -> anyhow::Result<ToolModulePre<HostState>> {
+    let linker = build_default_linker!(ToolModule, links)?;
+    Ok(ToolModulePre::new(linker.instantiate_pre(component)?)?)
+}
+
+enum CompiledTool {
+    Eager(ToolModulePre<HostState>),
+    EmbeddedLazy {
+        wasm: &'static [u8],
+        links: WasmLinkConfig,
+        pre: OnceLock<Result<ToolModulePre<HostState>, String>>,
+    },
+}
+
+impl CompiledTool {
+    fn get_or_compile(&self) -> anyhow::Result<&ToolModulePre<HostState>> {
+        match self {
+            Self::Eager(pre) => Ok(pre),
+            Self::EmbeddedLazy { wasm, links, pre } => pre
+                .get_or_init(|| {
+                    let component =
+                        load_embedded_wasm_component(wasm).map_err(|e| format!("{e:#}"))?;
+                    preinstantiate_tool(&component, links).map_err(|e| format!("{e:#}"))
+                })
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error}")),
+        }
+    }
+}
+
 pub struct WasmTool {
     manifest: WasmToolManifest,
-    component: Component,
-    linker: Arc<Linker<HostState>>,
+    parameters_json: String,
+    default_enabled_services: BTreeSet<String>,
+    compiled: CompiledTool,
 }
 
 impl WasmTool {
     pub fn load(manifest: WasmToolManifest) -> anyhow::Result<Self> {
         let component = load_wasm_component(&manifest)?;
-        let linker = build_default_linker!(ToolModule, manifest.links())?;
+        let pre = preinstantiate_tool(&component, manifest.links())?;
+        let parameters_json = serde_json::to_string(manifest.parameters())
+            .expect("non serializable value found in `parameters`.");
+        let default_enabled_services = manifest.default_enabled_services();
         Ok(Self {
             manifest,
-            component,
-            linker: linker.into(),
+            parameters_json,
+            default_enabled_services,
+            compiled: CompiledTool::Eager(pre),
         })
     }
 
     /// Load a component embedded in the binary; the manifest `source` field
-    /// is present but unused.
+    /// is present but unused. Compilation is deferred until first invocation.
     pub fn load_embedded(embedded: &EmbeddedToolModule) -> anyhow::Result<Self> {
         let manifest = WasmToolManifest::from_toml_str(embedded.manifest_toml)?;
-        let component = load_embedded_wasm_component(embedded.wasm)?;
-        let linker = build_default_linker!(ToolModule, manifest.links())?;
+        let parameters_json = serde_json::to_string(manifest.parameters())
+            .expect("non serializable value found in `parameters`.");
+        let default_enabled_services = manifest.default_enabled_services();
+        let links = manifest.links().clone();
         Ok(Self {
             manifest,
-            component,
-            linker: linker.into(),
+            parameters_json,
+            default_enabled_services,
+            compiled: CompiledTool::EmbeddedLazy {
+                wasm: embedded.wasm,
+                links,
+                pre: OnceLock::new(),
+            },
         })
     }
 
@@ -750,12 +795,21 @@ impl WasmTool {
     /// Services the user turned off keep their tools out of the model's
     /// context entirely, and host-only tools are never offered.
     pub(crate) fn is_offered(&self, tool_name: &str, services: &ToolServiceActivation) -> bool {
-        let enabled = services.enabled_for(
-            self.manifest.name(),
-            &self.manifest.default_enabled_services(),
-        );
+        if self.manifest.host_tools.iter().any(|h| h == tool_name) {
+            return false;
+        }
+        if let Some(service) = self
+            .manifest
+            .services
+            .iter()
+            .find(|service| service.tools.iter().any(|tool| tool == tool_name))
+        {
+            return services
+                .enabled_for(self.manifest.name(), &self.default_enabled_services)
+                .contains(&service.id);
+        }
         self.manifest
-            .active_tools(&enabled)
+            .tools
             .iter()
             .any(|spec| spec.name() == tool_name)
     }
@@ -801,6 +855,7 @@ impl WasmTool {
         policy: Option<Policy>,
         f: impl FnOnce(&ToolModule, &mut Store<HostState>) -> wasmtime::Result<R>,
     ) -> anyhow::Result<R> {
+        let pre = self.compiled.get_or_compile()?;
         let limits = store_limits(
             self.manifest
                 .limits()
@@ -811,8 +866,7 @@ impl WasmTool {
             &shared_engine(),
             HostState {
                 module_id: self.manifest.name().to_owned(),
-                parameters_json: serde_json::to_string(self.manifest.parameters())
-                    .expect("non serializable value found in `parameters`."),
+                parameters_json: self.parameters_json.clone(),
                 auth_declared: !self.manifest.auth.is_empty(),
                 sidecar: self.manifest.sidecar_spec(),
                 held_locks: BTreeSet::new(),
@@ -831,7 +885,7 @@ impl WasmTool {
                 .timeout_ms
                 .unwrap_or(DEFAULT_TIMEOUT_MS),
             |store| {
-                let instance = ToolModule::instantiate(&mut *store, &self.component, &self.linker);
+                let instance = pre.instantiate(&mut *store);
                 match instance {
                     Ok(rt) => f(&rt, store),
                     Err(e) => Err(e),
@@ -1012,6 +1066,24 @@ pub fn discover_wasm_tool_modules() -> Vec<DiscoveredWasmToolModule> {
     found
 }
 
+/// Process-wide embedded wasm tools. Sharing their `Arc` handles avoids
+/// re-parsing manifests and preserves lazy Wasmtime compilations across sessions.
+fn embedded_tools() -> &'static [Arc<WasmTool>] {
+    static TOOLS: OnceLock<Vec<Arc<WasmTool>>> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        crate::std_modules::TOOLS
+            .iter()
+            .filter_map(|embedded| match WasmTool::load_embedded(embedded) {
+                Ok(tool) => Some(Arc::new(tool)),
+                Err(e) => {
+                    log::warn!("skipping embedded wasm tool module: {e:#}");
+                    None
+                }
+            })
+            .collect()
+    })
+}
+
 /// Register every embedded and discovered wasm tool module, enabled or not.
 ///
 /// A wasm module's id is its manifest `name`; the user toggles it by id under
@@ -1019,11 +1091,8 @@ pub fn discover_wasm_tool_modules() -> Vec<DiscoveredWasmToolModule> {
 /// module whose manifest fails to load or whose component fails to compile is
 /// skipped with a warning; the catalog still lists it with the error.
 pub fn register_wasm_tools(r: &mut ToolRegistry) {
-    for embedded in crate::std_modules::TOOLS {
-        match WasmTool::load_embedded(embedded) {
-            Ok(tool) => register_module_tools(r, Arc::new(tool)),
-            Err(e) => log::warn!("skipping embedded wasm tool module: {e:#}"),
-        }
+    for tool in embedded_tools() {
+        register_module_tools(r, Arc::clone(tool));
     }
     for discovered in discover_wasm_tool_modules() {
         let manifest = match discovered.manifest {
@@ -1068,12 +1137,9 @@ fn register_module_tools(r: &mut ToolRegistry, tool: Arc<WasmTool>) {
 ///
 /// # Errors
 /// When no module has that id, its manifest is broken, or it fails to compile.
-fn load_tool_module_by_id(id: &str) -> anyhow::Result<WasmTool> {
-    for embedded in crate::std_modules::TOOLS {
-        let manifest = WasmToolManifest::from_toml_str(embedded.manifest_toml)?;
-        if manifest.name() == id {
-            return WasmTool::load_embedded(embedded);
-        }
+fn load_tool_module_by_id(id: &str) -> anyhow::Result<Arc<WasmTool>> {
+    if let Some(tool) = embedded_tools().iter().find(|t| t.manifest.name() == id) {
+        return Ok(Arc::clone(tool));
     }
     let discovered = discover_wasm_tool_modules()
         .into_iter()
@@ -1087,7 +1153,7 @@ fn load_tool_module_by_id(id: &str) -> anyhow::Result<WasmTool> {
     let manifest = discovered
         .manifest
         .map_err(|e| anyhow::anyhow!("tool module {id:?} has a broken manifest: {e}"))?;
-    WasmTool::load(manifest)
+    Ok(Arc::new(WasmTool::load(manifest)?))
 }
 
 /// Run a module's declared connect/disconnect/status tool and return its
