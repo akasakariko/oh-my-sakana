@@ -199,8 +199,8 @@ impl App {
         let mut boxed = WidgetBlock::default()
             .borders(Borders::TOP | Borders::BOTTOM)
             .border_style(Style::default().fg(theme::dim()));
-        if self.history_search.is_some() && outer.width >= 41 {
-            boxed = boxed.title_bottom(" Ctrl+R older · Enter edit · Esc cancel ");
+        if self.history_search.is_some() && outer.width >= 43 {
+            boxed = boxed.title_bottom(" Ctrl+R older · Enter recall · Esc cancel ");
         }
         let area = boxed.inner(outer);
         boxed.render(outer, buf);
@@ -429,7 +429,7 @@ mod tests {
                 .collect()
         };
         assert!(row(h - 1).trim().is_empty() && row(h - 2).trim().is_empty());
-        assert!(row(h - 3).contains("enter send · ctrl+c quit · shift+tab change mode"));
+        assert!(row(h - 3).contains("enter send · ctrl+c twice to quit · shift+tab change mode"));
         assert!(row(h - 4).contains("workspace-write"));
         assert!(row(h - 5).contains(&app.model));
         assert!(

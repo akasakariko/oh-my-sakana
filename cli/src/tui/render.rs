@@ -286,6 +286,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn footer_shortcuts_follow_draft_turn_and_history_search() {
+        use super::super::app::test_support::ctrl;
+
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut app = mk();
+            let mut term = MiniTerm::at(width, height);
+            let mut screen = Screen::new();
+            let mut paint = |app: &mut App, term: &mut MiniTerm| {
+                let mut out = Vec::new();
+                draw_frame_at(app, &mut screen, &mut out, (width as u16, height as u16)).unwrap();
+                term.feed(std::str::from_utf8(&out).unwrap());
+                // The new/changed shortcut is shown below the composer's rule,
+                // not elsewhere in the transcript or in a history preview.
+                let first = if height == 24 { height - 1 } else { height - 3 };
+                term.rows[first].to_owned()
+            };
+
+            typ(&mut app, "unsent draft");
+            let draft_hint = paint(&mut app, &mut term);
+            assert!(draft_hint.contains("ctrl+c clear draft"), "{draft_hint}");
+            assert!(!draft_hint.contains("quit"), "{draft_hint}");
+            let draft_row = term.row;
+
+            app.on_core_event(ev("fixture-turn", EventMsg::TurnStarted));
+            let busy_hint = paint(&mut app, &mut term);
+            assert!(busy_hint.contains("ctrl+c interrupt"), "{busy_hint}");
+            for wrong in ["quit", "clear draft", "enter send", "change mode"] {
+                assert!(!busy_hint.contains(wrong), "{busy_hint}");
+            }
+            assert_eq!(term.row, draft_row);
+            app.on_core_event(ev("fixture-turn", EventMsg::TurnComplete));
+
+            app.on_term_event(ctrl('r'));
+            let search_hint = paint(&mut app, &mut term);
+            assert!(search_hint.contains("enter recall"), "{search_hint}");
+            for wrong in ["enter send", "quit", "clear draft", "change mode"] {
+                assert!(!search_hint.contains(wrong), "{search_hint}");
+            }
+            assert!(term.rows[term.row].contains("History:"));
+            app.on_term_event(ctrl('c'));
+            paint(&mut app, &mut term);
+            assert_eq!(term.row, draft_row);
+            assert!(term.rows[term.row].contains("unsent draft"));
+        }
+    }
+
     /// The streaming invariants, checked against a replayed terminal:
     /// windowed live text never scrolls into history, the finalized reply
     /// lands in the transcript exactly once, markdown-styled.

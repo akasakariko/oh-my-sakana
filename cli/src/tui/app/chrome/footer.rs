@@ -101,31 +101,63 @@ impl App {
             append(&mut usage, &cwd, dim);
         }
         Paragraph::new(usage).render(row(1), buf);
-        let mut hints = if let Some(action) = self.action_hint(area.width.saturating_sub(1)) {
-            Line::from(Span::styled(format!(" {action}"), muted))
-        } else if self.history_search.is_some() {
-            Line::from(Span::styled(" ctrl+r older · enter edit · esc cancel", dim))
-        } else {
-            let mut hints = Line::from(Span::styled(" enter send", dim));
-            append(&mut hints, "ctrl+c quit", dim);
-            hints
-        };
-        if self.history_search.is_none() {
-            append(
-                &mut hints,
-                if self.planning.is_some() {
-                    "/plan · /plan cancel"
-                } else {
-                    "shift+tab change mode"
-                },
-                dim,
-            );
+        if let Some(hint) = self.shortcut_hint(width.saturating_sub(1), false) {
+            Paragraph::new(Span::styled(format!(" {hint}"), dim)).render(row(2), buf);
         }
-        Paragraph::new(hints).render(row(2), buf);
+    }
+
+    /// Same key semantics in both layouts. The compact row spends its spare
+    /// columns on a full hint first and falls back without hiding status.
+    fn shortcut_hint(&self, room: usize, compact: bool) -> Option<String> {
+        let fits = |text: &str| ui::cols(text) <= room;
+        let first_fit = |choices: &[&str]| {
+            choices
+                .iter()
+                .find(|text| fits(text))
+                .map(|s| (*s).to_owned())
+        };
+        if self.history_search.is_some() {
+            return first_fit(&["ctrl+r older · enter recall · esc cancel", "enter recall"]);
+        }
+        if self.is_busy() {
+            return first_fit(&["ctrl+c interrupt"]);
+        }
+        if let Some(action) = self.action_hint(room.try_into().unwrap_or(u16::MAX)) {
+            // In the compact layout these explicit notices are already in the composer.
+            return (!compact && fits(action)).then(|| action.to_owned());
+        }
+        let enter = if slash::is_open(&self.composer.text, &self.ext_cmds) {
+            Some("enter run command")
+        } else if self.composer.text.ends_with('\\')
+            && self.composer.cursor == self.composer.text.len()
+        {
+            Some("enter newline")
+        } else if self.signed_out() || self.provider_blocked.is_some() {
+            None
+        } else {
+            Some("enter send")
+        };
+        let ctrl_c = if self.composer.is_empty() {
+            "ctrl+c twice to quit"
+        } else {
+            "ctrl+c clear draft"
+        };
+        let (mode, short_mode) = if self.planning.is_some() {
+            ("/plan · /plan cancel", "/plan")
+        } else {
+            ("shift+tab change mode", "shift+tab")
+        };
+        let input = enter.map_or_else(|| ctrl_c.to_owned(), |enter| format!("{enter} · {ctrl_c}"));
+        let full = format!("{input} · {mode}");
+        if self.composer.is_empty() {
+            first_fit(&[&full, mode, short_mode, &input, ctrl_c])
+        } else {
+            first_fit(&[&full, &input, ctrl_c, mode, short_mode])
+        }
     }
 
     pub(super) fn action_hint(&self, width: u16) -> Option<&'static str> {
-        if !self.composer.is_empty() || self.history_search.is_some() {
+        if self.is_busy() || !self.composer.is_empty() || self.history_search.is_some() {
             return None;
         }
         let (full, short) = if self.ctrl_d_armed {
@@ -184,13 +216,6 @@ impl App {
             left.push(dotsep.clone());
             left.push(Span::styled("no web search", muted));
         }
-        // The key hint names what it changes while there is room; the bare
-        // key comes next, and the cwd keeps its room before either.
-        const HINTS: [&str; 3] = [
-            "  enter send · ctrl+c quit · shift+tab change mode",
-            "  shift+tab change mode",
-            "  shift+tab",
-        ];
         let sep = dotsep.width();
         let fixed = left.iter().map(Span::width).sum::<usize>() + sep + ui::cols(mode_text);
         if fixed > area.width as usize {
@@ -201,18 +226,9 @@ impl App {
         let context = self.context_label((area.width as usize).saturating_sub(fixed + sep));
         let used = context.as_ref().map_or(0, |s| sep + ui::cols(s));
         let room = (area.width as usize).saturating_sub(fixed + used + sep);
-        let hints = if self.planning.is_some() {
-            [
-                "  enter send · /plan · /plan cancel",
-                "  /plan · /plan cancel",
-                "  /plan",
-            ]
-        } else {
-            HINTS
-        };
-        let hint = hints
-            .into_iter()
-            .find(|hint| ui::cols(&self.cwd_label) + ui::cols(hint) <= room);
+        let hint = room
+            .checked_sub(ui::cols(&self.cwd_label) + 2)
+            .and_then(|room| self.shortcut_hint(room, true));
         if let Some(cwd) = ui::fit_label(&self.cwd_label, room) {
             left.extend([dotsep.clone(), Span::styled(cwd, dim)]);
         }
@@ -227,7 +243,7 @@ impl App {
             left.extend([dotsep, Span::styled(context, muted)]);
         }
         if let Some(hint) = hint {
-            left.push(Span::styled(hint, dim));
+            left.push(Span::styled(format!("  {hint}"), dim));
         }
         Paragraph::new(Line::from(left)).render(area, buf);
     }
