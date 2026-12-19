@@ -139,6 +139,10 @@ impl Runtime {
         let tick_active = self.app.needs_tick();
         let bg_poll = self.app.needs_background_poll();
         let resize_until = self.resize_hold.map(tokio::time::Instant::from_std);
+        let feedback_until = self
+            .app
+            .feedback_deadline()
+            .map(tokio::time::Instant::from_std);
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
@@ -198,6 +202,11 @@ impl Runtime {
                 if resize_until.is_some() =>
             {
                 self.resize_hold = None;
+            },
+            () = async { tokio::time::sleep_until(feedback_until.expect("guarded")).await },
+                if feedback_until.is_some() =>
+            {
+                self.app.expire_feedback(std::time::Instant::now());
             },
             _ = self.tick.tick(), if tick_active => self.app.on_tick(),
             () = tokio::time::sleep(Duration::from_millis(15)), if bg_poll => {
@@ -265,6 +274,7 @@ impl Runtime {
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
+            Request::Rewind(source, point) => self.rewind(&source, &point).await?,
             Request::Edit(seed) => self.edit(&seed)?,
             Request::LoginPicker => self.login(None).await,
             Request::Login { renew } => self.login(Some(renew)).await,
@@ -517,6 +527,33 @@ impl Runtime {
             Err(e) => self
                 .app
                 .note(format!("· Could not fork the session: {e:#}")),
+        }
+        Ok(())
+    }
+
+    /// Switch only once the new branch is safely written and reopened.
+    async fn rewind(&mut self, source: &str, point: &crate::sessions::rewind::Point) -> Result<()> {
+        if source != self.convo.session_id() || self.app.is_busy() {
+            self.app
+                .note("· The session changed; open /rewind again.".into());
+            return Ok(());
+        }
+        let opened = (|| -> Result<_> {
+            let client = self.client()?;
+            let id = crate::sessions::rewind::fork_before(&self.store, &self.cwd, source, point)?;
+            Ok(self.respawn(client, id)?)
+        })();
+        match opened {
+            Ok(convo) => {
+                std::mem::replace(&mut self.convo, convo).shutdown().await;
+                self.app.rebind(self.convo.submitter());
+                self.screen.reset();
+                self.app
+                    .show_rewound_session(self.convo.session_id().to_owned());
+            }
+            Err(_) => self.app.note(
+                "· Could not open that conversation branch; the original is still selected.".into(),
+            ),
         }
         Ok(())
     }

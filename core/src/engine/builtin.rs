@@ -303,6 +303,50 @@ mod tests {
         loop_task.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn the_builtin_transcript_distinguishes_continuations_from_human_prompts() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (state, _events) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
+        let id = "prompt-origin";
+        let session = Session::new(id.to_owned(), state);
+
+        // Same words every time, so provenance cannot be inferred from text.
+        for (turn, input) in [
+            ("first", UserInputPayload::new("keep going")),
+            (
+                "continuation",
+                UserInputPayload::synthetic("keep going", "@test/auto"),
+            ),
+            ("last", UserInputPayload::new("keep going")),
+        ] {
+            run_turn(&session, turn, &input, &CancellationToken::new()).await;
+        }
+
+        let file = crate::transcript::session_file_path(cwd.path(), id);
+        let prompts = crate::transcript::read_messages(&file)
+            .unwrap()
+            .into_iter()
+            .filter(Message::is_user_input)
+            .collect::<Vec<_>>();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[0].is_human_input());
+        assert!(!prompts[1].is_human_input());
+        assert!(prompts[2].is_human_input());
+        assert_eq!(
+            serde_json::to_value(&prompts[1]).unwrap()["input_origin"],
+            json!({"by":"middleware","module_id":"@test/auto"})
+        );
+        assert!(serde_json::to_value(&prompts[0])
+            .unwrap()
+            .get("input_origin")
+            .is_none());
+        assert_eq!(
+            prompts[1].to_response_items(),
+            prompts[0].to_response_items()
+        );
+    }
+
     /// A context at the limit compacts at the next turn's start, before the
     /// model call — the scenario the compact-limit headroom exists for.
     #[tokio::test]

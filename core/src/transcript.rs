@@ -10,6 +10,7 @@
 //! is append-only — compaction (§4) appends a record (raw messages stay), it
 //! never rewrites earlier lines. Resume folds at the latest compaction.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use anyhow::{ensure, Context, Result};
 use cap_fs_ext::MetadataExt;
 use serde::{Deserialize, Serialize};
 
-use crate::client::message::Message;
+use crate::client::message::{Message, ToolExchange};
 use crate::constants::path::{SAKANA_DIR, SESSIONS_SUBDIR};
 use crate::constants::session_store::{PREVIEW_LINES, SUMMARY_CHARS};
 use crate::middleware::audit::MiddlewarePointAudit;
@@ -907,6 +908,100 @@ fn conversation_marks(records: &[Record]) -> Vec<(usize, u64, EventMsg)> {
         }
     }
     marks
+}
+
+/// Log positions and one-based ordinals of rewindable prompts.
+///
+/// Never split a recorded call/output pair. Include raw prompts from before
+/// compaction, not the synthetic messages in replacements.
+pub fn rewind_prompt_positions(records: &[Record]) -> Vec<(usize, usize)> {
+    let mut positions = Vec::new();
+    let mut number = 0;
+    let mut start = 0;
+    let mut replacement = &[][..];
+
+    for (end, record) in records.iter().enumerate() {
+        if let Record::Compaction {
+            replacement: next, ..
+        } = record
+        {
+            // Resume also ignores an empty or hand-edited replacement.
+            if !next.is_empty() {
+                rewind_segment(
+                    replacement,
+                    records,
+                    start..end,
+                    &mut number,
+                    &mut positions,
+                );
+                (replacement, start) = (next, end + 1);
+            }
+        }
+    }
+    rewind_segment(
+        replacement,
+        records,
+        start..records.len(),
+        &mut number,
+        &mut positions,
+    );
+    positions
+}
+
+fn rewind_segment(
+    replacement: &[Message],
+    records: &[Record],
+    range: std::ops::Range<usize>,
+    number: &mut usize,
+    positions: &mut Vec<(usize, usize)>,
+) {
+    let raw = records[range.clone()]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            if let Record::Message { message, .. } = r {
+                Some((range.start + i, message))
+            } else {
+                None
+            }
+        });
+    // Resume repairs an orphaned call beside its announcement with an
+    // unknown outcome. Only calls with recorded outputs stay open until the
+    // actual output. Old logs cannot distinguish pre-crash steering from
+    // post-resume prompts for orphaned calls, so use the same repaired view.
+    let answered: HashSet<_> = replacement
+        .iter()
+        .chain(raw.clone().map(|(_, message)| message))
+        .flat_map(Message::tool_exchanges)
+        .filter_map(|item| match item {
+            ToolExchange::Output(id) => Some(id),
+            ToolExchange::Call(_) => None,
+        })
+        .collect();
+    let mut pending = HashSet::new();
+    for (position, message) in replacement
+        .iter()
+        .map(|message| (None, message))
+        .chain(raw.map(|(position, message)| (Some(position), message)))
+    {
+        if let Some(position) = position.filter(|_| message.is_human_input()) {
+            *number += 1;
+            if pending.is_empty() {
+                positions.push((position, *number));
+            }
+        }
+        for item in message.tool_exchanges() {
+            match item {
+                ToolExchange::Call(id) if answered.contains(id) => {
+                    pending.insert(id);
+                }
+                ToolExchange::Output(id) => {
+                    pending.remove(id);
+                }
+                ToolExchange::Call(_) => {}
+            }
+        }
+    }
 }
 
 /// A session as events, each with the time its record was written, for a
