@@ -1,5 +1,5 @@
 //! An ordinary local, synthetic catalog; no installed server or account.
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +49,7 @@ impl LocalServer {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => respond(stream, reply, &requests),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2))
                         }
                         Err(e) => panic!("loopback accept: {e}"),
@@ -161,6 +161,7 @@ fn respond(mut stream: TcpStream, reply: Reply, requests: &Mutex<Vec<Request>>) 
             _ => ("405 Method Not Allowed", "", None),
         }
     };
+    let oversized_catalog = matches!(reply, Reply::Large) && method == "tools/list";
     requests.lock().unwrap().push(Request {
         line,
         headers,
@@ -170,7 +171,56 @@ fn respond(mut stream: TcpStream, reply: Reply, requests: &Mutex<Vec<Request>>) 
         .map(|v| serde_json::to_vec(&v).unwrap())
         .unwrap_or_default();
     write!(stream, "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
-    stream.write_all(&bytes).unwrap();
+    write_body(&mut stream, &bytes, oversized_catalog).unwrap();
+}
+
+fn write_body(out: &mut impl Write, bytes: &[u8], oversized_catalog: bool) -> io::Result<()> {
+    match out.write_all(bytes) {
+        // After the headers, the client can reject this deliberately large
+        // catalog from Content-Length without reading the response body.
+        Err(e)
+            if oversized_catalog
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+#[test]
+fn fixture_only_accepts_expected_early_close_while_writing_the_oversized_catalog() {
+    struct Closed(io::ErrorKind);
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+        assert!(write_body(&mut Closed(kind), b"body", true).is_ok());
+        assert_eq!(
+            write_body(&mut Closed(kind), b"body", false)
+                .unwrap_err()
+                .kind(),
+            kind
+        );
+    }
+    let kind = io::ErrorKind::TimedOut;
+    assert_eq!(
+        write_body(&mut Closed(kind), b"body", true)
+            .unwrap_err()
+            .kind(),
+        kind
+    );
 }
 
 fn opaque_cursor(bytes: usize) -> String {
@@ -277,6 +327,10 @@ fn repeated_cursor_oversized_page_and_moved_endpoint_produce_no_partial_catalog(
         assert!(requests
             .iter()
             .all(|r| r.line.trim() == "POST /mcp HTTP/1.1"));
+        if matches!(reply, Reply::Large) {
+            assert!(requests.iter().any(|r| r.body["method"] == "tools/list"));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("MCP tool listing failed"));
+        }
     }
 }
 
