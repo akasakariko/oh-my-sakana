@@ -3,11 +3,11 @@
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use sakanacode_core::session::task_checklist::{TaskStatus as State, TaskStep};
 
 use super::{op::Operation, App};
-use crate::tui::theme;
+use crate::tui::{theme, toolcard, ui, working::fmt_elapsed};
 
 impl App {
     pub(in crate::tui) fn on_task_checklist_update(&mut self, turn_id: &str, steps: Vec<TaskStep>) {
@@ -20,18 +20,27 @@ impl App {
 }
 
 fn row(state: State, label: &str) -> Line<'static> {
-    let (mark, color) = match state {
-        State::Pending => ("[ ]", theme::muted()),
-        State::Active => ("[>]", theme::brand()),
-        State::Completed => ("[x]", theme::success()),
-        State::Failed => ("[!]", theme::error()),
-        State::Skipped => ("[-]", theme::dim()),
+    let fg = |color| Style::default().fg(color);
+    let (mark, color, text) = match state {
+        State::Pending => ("○", theme::muted(), fg(theme::muted())),
+        State::Active => (
+            "●",
+            theme::warn(),
+            fg(theme::ink()).add_modifier(Modifier::BOLD),
+        ),
+        State::Completed => (
+            "✓",
+            theme::success(),
+            fg(theme::dim()).add_modifier(Modifier::DIM),
+        ),
+        State::Failed => ("!", theme::error(), fg(theme::error())),
+        State::Skipped => ("–", theme::dim(), fg(theme::dim())),
     };
-    let mut style = Style::default().fg(color);
-    if state == State::Active {
-        style = style.add_modifier(Modifier::BOLD);
-    }
-    Line::styled(format!(" {mark} {label}"), style)
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(mark, fg(color)),
+        Span::styled(format!(" {label}"), text),
+    ])
 }
 
 /// Never reinterpret a quoted example, code block, nested bullet or random
@@ -183,34 +192,63 @@ impl Checklist {
         } else if self.collapsed {
             room.min(1)
         } else {
-            room.min(6).min(self.steps.len() + 1)
+            room.min(self.steps.len() + 1)
         }
     }
 
-    pub(super) fn lines(&self, room: usize) -> Vec<Line<'static>> {
+    pub(super) fn lines(
+        &self,
+        room: usize,
+        width: usize,
+        turn_secs: Option<u64>,
+    ) -> Vec<Line<'static>> {
         let rows = self.rows(room);
         if rows == 0 {
             return vec![];
         }
         let total = self.steps.len();
         let visible = rows - 1;
-        let start = self.active.unwrap_or(0).min(total.saturating_sub(visible));
-        let source = if self.collapsed {
+        // Keep the first row anchored until the active step leaves the visible window.
+        let start = (self.active.unwrap_or(0) + 1)
+            .saturating_sub(visible)
+            .min(total - visible);
+        let activity = if self.collapsed {
             "collapsed"
-        } else if self.live {
-            "agent update"
-        } else {
+        } else if let Some(i) = self.active {
+            self.steps[i].1.as_str()
+        } else if !self.live {
             "approved plan"
+        } else if self.done == total {
+            "All steps complete"
+        } else {
+            "No active step"
         };
-        let mut header = format!(" Tasks {}/{total} · {source}", self.done);
-        if visible < total && visible != 0 {
-            header.push_str(&format!(" · {}–{}/{total}", start + 1, start + visible));
+        let mut count = format!(" {}/{total} steps", self.done);
+        if visible > 0 && visible < total {
+            count.push_str(&format!(
+                " ({start_at}–{end_at})",
+                start_at = start + 1,
+                end_at = start + visible
+            ));
         }
-        header.push_str(" · Ctrl+T");
-        let mut out = vec![Line::styled(
-            header,
-            Style::default().fg(theme::brand_soft()),
-        )];
+        let elapsed = turn_secs.map(fmt_elapsed).unwrap_or_default();
+        let time_width = ui::cols(&elapsed);
+        let time_fits = time_width > 0 && ui::cols(&count) + 1 + time_width <= width;
+        let room =
+            width.saturating_sub(ui::cols(&count) + usize::from(time_fits) * (1 + time_width));
+        if room > 3 {
+            count.push_str(" · ");
+            count.push_str(&toolcard::clip_text(activity, room - 3));
+        }
+        let mut header = vec![Span::styled(count, Style::default().fg(theme::ink()))];
+        if time_fits {
+            let pad = width.saturating_sub(header[0].width() + time_width);
+            header.push(Span::styled(
+                format!("{:pad$}{elapsed}", ""),
+                Style::default().fg(theme::muted()),
+            ));
+        }
+        let mut out = vec![Line::from(header)];
         out.extend(
             self.steps[start..start + visible]
                 .iter()
@@ -228,35 +266,33 @@ mod tests {
     fn only_explicit_top_level_steps_count() {
         let plan = "1. Pending\n   1. Nested\n> 2. Quoted\n  ` `\n ````md\n- [x] Example\n```\n1. Still example\n````\n2) [>] Active\n- [x] Done\n- [!] Failed\n- [-] Skipped\n- A note";
         let mut list = Checklist::approved(plan);
-        let rows = list.lines(12);
+        let rows = list.lines(12, 80, None);
         assert_eq!(rows.len(), 6);
-        assert!(rows[0].to_string().contains("Tasks 1/5"));
-        for (row, expected) in rows[1..].iter().zip([
-            "[ ] Pending",
-            "[>] Active",
-            "[x] Done",
-            "[!] Failed",
-            "[-] Skipped",
-        ]) {
+        assert!(rows[0].to_string().contains("1/5 steps"));
+        for (row, expected) in
+            rows[1..]
+                .iter()
+                .zip(["○ Pending", "● Active", "✓ Done", "! Failed", "– Skipped"])
+        {
             assert_eq!(row.to_string().trim(), expected);
         }
-        assert!(rows[2].style.add_modifier.contains(Modifier::BOLD));
+        assert!(rows[2].spans[2].style.add_modifier.contains(Modifier::BOLD));
         list.toggle();
         assert_eq!(list.rows(0), 0);
-        let collapsed = list.lines(12);
+        let collapsed = list.lines(12, 80, None);
         assert_eq!(collapsed.len(), 1);
-        assert!(collapsed[0].to_string().contains("Tasks 1/5 · collapsed"));
+        assert!(collapsed[0].to_string().contains("1/5 steps · collapsed"));
         list.toggle();
-        assert_eq!(list.lines(2)[1].to_string().trim(), "[>] Active");
+        assert_eq!(list.lines(2, 80, None)[1].to_string().trim(), "● Active");
     }
 
     #[test]
     fn commonmark_siblings_not_nested_items_or_html_comments() {
-        let rows = Checklist::approved("1. Write notes\n  2. Review").lines(10);
-        assert!(rows[0].to_string().contains("Tasks 0/2"));
-        assert_eq!(rows[2].to_string().trim(), "[ ] Review");
+        let rows = Checklist::approved("1. Write notes\n  2. Review").lines(10, 80, None);
+        assert!(rows[0].to_string().contains("0/2 steps"));
+        assert_eq!(rows[2].to_string().trim(), "○ Review");
         let nested = "1. Write notes\n   1. Nested example\n2. Review";
-        let rows = Checklist::approved(nested).lines(10);
+        let rows = Checklist::approved(nested).lines(10, 80, None);
         assert_eq!(rows.len(), 3);
         assert!(!rows.iter().any(|l| l.to_string().contains("Nested")));
         for indent in [1, 2, 3] {
@@ -275,11 +311,11 @@ mod tests {
             "-     [x] Example output\n\n- [x] Real checked task\n\n- [ ] Real pending task",
             "- ```text\n  [x] Example output\n  ```\n- [x] Real checked task\n- [ ] Real pending task",
         ] {
-            let rows = Checklist::approved(plan).lines(8);
-            assert!(rows[0].to_string().contains("Tasks 1/2"));
+            let rows = Checklist::approved(plan).lines(8, 80, None);
+            assert!(rows[0].to_string().contains("1/2 steps"));
             assert_eq!(rows.len(), 3);
-            assert_eq!(rows[1].to_string().trim(), "[x] Real checked task");
-            assert_eq!(rows[2].to_string().trim(), "[ ] Real pending task");
+            assert_eq!(rows[1].to_string().trim(), "✓ Real checked task");
+            assert_eq!(rows[2].to_string().trim(), "○ Real pending task");
         }
         // An unsupported code-first ordered item means the preview cannot
         // represent all ordered steps. Do not show a partial count instead.
@@ -300,5 +336,31 @@ mod tests {
             assert_eq!(Checklist::approved(text).rows(50), 0);
         }
         assert_eq!(Checklist::approved(&"1. Step\n".repeat(129)).rows(50), 0);
+    }
+    #[test]
+    fn summary_keeps_the_count_and_turn_time_before_long_activity() {
+        let mut list = Checklist::default();
+        list.replace_live(vec![
+            TaskStep {
+                label: "First".into(),
+                status: State::Completed,
+            },
+            TaskStep {
+                label: "Review a very long activity description".into(),
+                status: State::Active,
+            },
+        ]);
+        let lines = list.lines(3, 32, Some(67));
+        assert_eq!(lines[0].width(), 32);
+        let head = lines[0].to_string();
+        assert!(head.starts_with(" 1/2 steps · Review") && head.ends_with("1m 07s"));
+        assert_eq!(lines[1].spans[1].style.fg, Some(theme::success()));
+        assert!(lines[1].spans[2].style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(lines[2].spans[1].style.fg, Some(theme::warn()));
+        assert!(!list.lines(3, 32, None)[0].to_string().contains("07s"));
+        assert_eq!(
+            list.lines(3, 11, Some(67))[0].to_string().trim(),
+            "1/2 steps"
+        );
     }
 }

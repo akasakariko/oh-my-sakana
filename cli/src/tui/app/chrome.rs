@@ -129,7 +129,13 @@ impl App {
         let above = if palette.is_empty() && self.history_search.is_none() {
             let room = available.saturating_sub(self.composer_height(area.width));
             let pending = self.pending_rows(usize::from(room));
-            let mut lines = self.checklist.lines(usize::from(room) - pending);
+            let turn_secs = match &self.op {
+                super::op::Operation::Turn(turn) => Some(turn.started.elapsed().as_secs()),
+                _ => None,
+            };
+            let mut lines =
+                self.checklist
+                    .lines(usize::from(room) - pending, area.width.into(), turn_secs);
             lines.extend(self.pending_lines(pending));
             lines
         } else {

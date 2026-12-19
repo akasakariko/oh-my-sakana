@@ -104,7 +104,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
 | `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
-| `Ctrl+T` | Show or hide the accepted `/plan` checklist above the composer. Its count is a snapshot of the reviewed plan, not an estimate from tool activity. |
+| `Ctrl+T` | Collapse or expand the current task checklist above the composer. Its count reflects explicit step states, including reopened work, not an estimate from tool activity. |
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor by word |
