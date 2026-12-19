@@ -94,8 +94,6 @@ define_tool!(
 #[cfg(test)]
 mod tests {
     use super::super::testing::{cwd, nocancel, nopolicy, tool_args};
-    use super::*;
-
     use std::path::Path;
 
     use tokio_util::sync::CancellationToken;

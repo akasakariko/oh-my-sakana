@@ -52,7 +52,7 @@ impl CappedCapture {
 
 /// Keeps the OS exit result distinct from the legacy result's sentinel.
 #[derive(Debug)]
-pub(crate) struct NativeShellOutput {
+pub struct NativeShellOutput {
     pub(crate) code: Option<i32>,
     pub(crate) tool: ToolOutput,
 }
