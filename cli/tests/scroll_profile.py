@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import fcntl
+from itertools import islice
 import http.server
 import json
 import math
@@ -24,8 +25,56 @@ from headless_tool_status import Fixture
 BEGIN, END = b"\x1b[?2026h", b"\x1b[?2026l"
 UP, DOWN = b"\x1b[<64;8;5M", b"\x1b[<65;8;5M"
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
-# This renderer emits one reset-and-set SGR per styled run.
-FOREGROUND = re.compile(rb"(?:^|;)(38;2;[0-9]+;[0-9]+;[0-9]+|38;5;[0-9]+|3[0-7]|9[0-7])(?:;|$)")
+PAINTED_ROW = re.compile(rb"\x1b\[[0-9]+;1H\x1b\[2K")
+EDIT_TAGS = (b"-DIFF_REMOVED", b"+DIFF_ADDED")
+PTY_COLUMNS = 110
+
+
+def rgb_background(sgr):
+    # Each SGR replaces the style. Skip complete foreground color tuples so
+    # a foreground RGB component cannot be mistaken for a background code.
+    fields = iter(sgr[2:-1].split(b";"))
+    for code in fields:
+        if code not in (b"38", b"48"):
+            continue
+        mode = next(fields, None)
+        if mode == b"2":
+            rgb = tuple(islice(fields, 3))
+            if code == b"48" and len(rgb) == 3:
+                return tuple(map(int, rgb))
+        elif mode == b"5":
+            next(fields, None)
+    return None
+
+
+def painted_edit_rows(frame):
+    bodies = [tag[1:] for tag in EDIT_TAGS]
+    if not any(body in frame for body in bodies):
+        return
+    for row in PAINTED_ROW.split(frame)[1:]:
+        if not any(body in row for body in bodies):
+            continue
+        text, fills = bytearray(), set()
+        at, bg = 0, None
+        for csi in CSI.finditer(row):
+            if csi.start() > at:
+                text.extend(row[at:csi.start()])
+                fills.add(bg)
+            if csi[0].endswith(b"m"):
+                bg = rgb_background(csi[0])
+            at = csi.end()
+        if at < len(row):
+            text.extend(row[at:])
+            fills.add(bg)
+        # The fixture's rail and code are single-column glyphs. Require the
+        # marker and code plus every trailing cell to share the row color.
+        if len(text.decode()) != PTY_COLUMNS or not text.endswith(b" ") or len(fills) != 1:
+            continue
+        fill = fills.pop()
+        if fill is not None:
+            for tag in EDIT_TAGS:
+                if tag in text:
+                    yield tag, fill
 
 
 def corpus(start, end):
@@ -66,7 +115,7 @@ class Frames:
         self.fd = fd
         self.buffer = bytearray()
         self.arrived = 0
-        self.diff_colors = {}
+        self.diff_backgrounds = {}
 
     def until(self, predicate, timeout=15):
         seen = []
@@ -89,13 +138,8 @@ class Frames:
             del self.buffer[:end + len(END)]
             if frame:
                 seen.append((self.arrived, len(frame)))
-                for tag in (b"-DIFF_REMOVED", b"+DIFF_ADDED"):
-                    at = frame.find(tag)
-                    if at >= 0:
-                        styles = re.findall(rb"\x1b\[([0-9;]+)m", frame[:at])
-                        color = FOREGROUND.search(styles[-1]) if styles else None
-                        if color:
-                            self.diff_colors[tag] = color.group(1)
+                if len(self.diff_backgrounds) < len(EDIT_TAGS):
+                    self.diff_backgrounds.update(painted_edit_rows(frame))
                 plain = CSI.sub(b"", frame)
                 hints = re.findall(rb"([0-9]+) below", plain)
                 if hints:
@@ -122,7 +166,7 @@ def cli(binary, root, port):
     (home / "config.toml").write_text('[runtime.tool_activation.modules]\n"@std/edit-file" = true\n')
     env = dict(HOME=str(home), SAKANA_HOME=str(home), PATH=os.defpath,
                SAKANA_THEME="dark", SAKANA_PROVIDER="fixture", SAKANA_MODEL="local",
-               TERM="xterm-256color", NO_PROXY="127.0.0.1")
+               TERM="xterm-256color", COLORTERM="truecolor", NO_PROXY="127.0.0.1")
     # Measure a completed transcript, not a race with streaming/turn shutdown.
     # A real tool result and assistant message are persisted and replayed.
     seed = subprocess.run([binary, "--no-web-search", "exec", "--json", "scroll fixture"],
@@ -136,7 +180,7 @@ def cli(binary, root, port):
     pid, fd = pty.fork()
     if not pid:
         os.chdir(work)
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 110, 0, 0))
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, PTY_COLUMNS, 0, 0))
         os.execve(binary, [binary, "--no-web-search", "resume", "--last"], env)
     try:
         yield Frames(fd)
@@ -238,7 +282,12 @@ def exercise(frames, step):
     frames.send(b"!")
     frames.until(lambda plain: draft + b"!" in plain)
     _, _, equal_sizes, _ = bursts(0, equal_distance=True)
-    assert len(set(frames.diff_colors.values())) == 2, f"missing colored edit rows: {frames.diff_colors!r}"
+    removed = frames.diff_backgrounds.get(b"-DIFF_REMOVED")
+    added = frames.diff_backgrounds.get(b"+DIFF_ADDED")
+    assert (removed and removed[0] > max(removed[1], removed[2])
+            and added and added[1] > max(added[0], added[2])), (
+        f"missing full-width red removal or green addition: {frames.diff_backgrounds!r}"
+    )
     return dict(isolated_input_to_draw_ms=[ms(x) for x in percentiles(laps)],
                 isolated_bytes_per_frame=percentiles(frame_sizes),
                 sustained_input_to_draw_ms=[ms(x) for x in percentiles(steady_latency)],

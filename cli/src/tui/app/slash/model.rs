@@ -110,6 +110,7 @@ impl App {
     pub(in crate::tui::app) fn switch_model(&mut self, model: String, effort: Option<String>) {
         if !picker::same_model(&self.model, &model) {
             self.context_status = None;
+            self.footer_totals = None;
         }
         self.model = model;
         self.effort = effort;

@@ -1217,7 +1217,7 @@ mod tests {
     fn words_row(app: &mut App) -> String {
         let (w, h) = (40, app.tail_height(40, u16::MAX));
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, w, h));
-        app.render_tail_into(&mut buf, 0);
+        app.render_tail_into(&mut buf, i32::from(u16::MAX - h));
         let row = |y: u16| -> String {
             (0..w)
                 .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
@@ -2344,7 +2344,7 @@ mod tests {
         assert!(app.draft_stash.is_some());
         let h = app.tail_height(80, u16::MAX);
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, h));
-        app.render_tail_into(&mut buf, 0);
+        app.render_tail_into(&mut buf, i32::from(u16::MAX - h));
         let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(rendered.contains("ctrl+d again to quit (discards saved draft)"));
 

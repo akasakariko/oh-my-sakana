@@ -153,7 +153,20 @@ impl App {
             // The core's own numbers: the context signal gates /compact, so
             // the CLI never re-derives sizes from UI state (which diverges
             // from the history after /clear, respawns, and resumes).
-            EventMsg::TokenUsage { context_tokens, .. } => {
+            EventMsg::TokenUsage {
+                context_tokens,
+                total_input_tokens,
+                total_output_tokens,
+                total_cached_input_tokens,
+                ..
+            } => {
+                if matches_active && self.op.is_active() {
+                    self.footer_totals = Some((
+                        total_input_tokens,
+                        total_output_tokens,
+                        total_cached_input_tokens,
+                    ));
+                }
                 // This event also carries a seed after unmetered/failed calls.
                 // /compact needs that signal; only a measured sample goes in the footer.
                 self.context_tokens = Some(context_tokens);

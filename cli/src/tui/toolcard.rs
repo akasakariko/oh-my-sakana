@@ -15,6 +15,8 @@
 //! every row is clipped to `width` without ever splitting a wide glyph, so the
 //! surrounding transcript wrapper never re-wraps a row.
 
+mod diff;
+
 use std::time::Duration;
 
 use ratatui::style::{Modifier, Style};
@@ -76,7 +78,7 @@ pub struct CardView<'a> {
     /// lands. A failed call shows its `result` instead — there, the error text
     /// is the whole point. The open call shows both, failed or not: the diff,
     /// then the `result` under it.
-    pub diff: Option<&'a str>,
+    pub diff: Option<&'a super::edits::EditPreview>,
     pub status: CardStatus,
     pub duration: Option<Duration>,
     /// Maximum row width in columns; rows are clipped, never padded.
@@ -106,6 +108,21 @@ const SHELL_TOOLS: [&str; 4] = ["bash", "powershell", "Ran", "Command"];
 
 /// UI ticks the running diamond spends bright, then dim (the 90ms cadence).
 const PULSE_TICKS: u64 = 6;
+
+fn pulse(frame: u64) -> ratatui::style::Color {
+    if (frame / PULSE_TICKS).is_multiple_of(2) {
+        theme::link()
+    } else {
+        theme::tool()
+    }
+}
+
+/// The immutable running edit body is cached; animate only its status mark.
+pub(in crate::tui) fn repaint_pulse(header: &mut Line<'_>, frame: u64) {
+    if let Some(mark) = header.spans.iter_mut().find(|s| s.content == glyph::CALL) {
+        mark.style = mark.style.fg(pulse(frame));
+    }
+}
 
 /// `line` or `lines` — a skipped-lines note nobody has to read twice.
 const fn plural(n: usize) -> &'static str {
@@ -155,10 +172,7 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // Keep the glyph, and therefore the rail column, fixed throughout a call.
     // Both pulse phases are blue in the color palettes and Reset in NO_COLOR.
     let (mark_color, text_color) = match view.status {
-        CardStatus::Running(f) if (f / PULSE_TICKS).is_multiple_of(2) => {
-            (theme::link(), theme::ink())
-        }
-        CardStatus::Running(_) => (theme::tool(), theme::ink()),
+        CardStatus::Running(f) => (pulse(f), theme::ink()),
         CardStatus::Ok => {
             let read = CONTENT_TOOLS.contains(&view.tool)
                 || matches!(
@@ -200,8 +214,8 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // The edit preview colorizes its +/-/@@ lines and shows a line-number
     // gutter. A diff a command printed is output like any other. A failed
     // call's row answers with its error; its open call keeps the attempt.
-    let is_diff = view.diff.is_some() && (!unsuccessful || open);
-    let body = if is_diff { view.diff } else { view.result };
+    let edit = view.diff.filter(|_| !unsuccessful || open);
+    let body = view.result.filter(|_| edit.is_none() || open);
     let lines: Vec<&str> = body
         .map(str::trim_end)
         .filter(|b| !b.is_empty())
@@ -264,10 +278,27 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
             ));
         }
     }
+    let input = view.input.trim();
+    let head_width: usize = head.iter().map(Span::width).sum();
+    let min_path = if !open && view.input_is_path && (view.diff.is_some() || view.tool == "Edited")
+    {
+        edit_filename_room(input).min(width.saturating_sub(head_width + 2))
+    } else {
+        0
+    };
     // The facts — line count, duration — carry their units and
     // end the row; a long input gives way to them rather than pushing them
     // off the edge.
     let mut facts: Vec<Span<'static>> = Vec::new();
+    if matches!(view.detail, Detail::Row) {
+        if let Some(file) = edit.filter(|e| e.files.len() == 1).map(|e| &e.files[0]) {
+            let stats = format!("  {}", file.stats());
+            // Don't squeeze the filename out of a narrow header for stats.
+            if head_width + ui::cols(&stats) + min_path.max(4) + 2 <= width {
+                facts.push(Span::styled(stats, dim));
+            }
+        }
+    }
     if content && matches!(view.tool, "read_file" | "Read") {
         // A partial read leads with a `[read_file: lines a-b; …]` notice,
         // which is not one of the file's lines.
@@ -282,9 +313,12 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // A replayed call was never timed here; the shell tool's own figure
     // stands in, so a command always says how long it took.
     if let Some(d) = view.duration.or(elapsed) {
-        facts.push(Span::styled(format!("  {}", fmt_duration(d)), dim));
+        let duration = format!("  {}", fmt_duration(d));
+        let facts_width: usize = facts.iter().map(Span::width).sum();
+        if min_path == 0 || head_width + 2 + min_path + facts_width + ui::cols(&duration) <= width {
+            facts.push(Span::styled(duration, dim));
+        }
     }
-    let input = view.input.trim();
     let used: usize = head.iter().chain(&facts).map(|s| s.width()).sum();
     // Two columns of gap, then at least a few characters of the input.
     let room = width.saturating_sub(used + 2);
@@ -305,10 +339,13 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     if open && !whole.is_empty() {
         for l in whole.split('\n') {
             for row in markdown::wrap_words(&ui::printable(l), width.saturating_sub(2)) {
-                out.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(row, Style::default().fg(theme::ink())),
-                ]));
+                out.push(clip_row(
+                    vec![
+                        Span::raw("  "),
+                        Span::styled(row, Style::default().fg(theme::ink())),
+                    ],
+                    width,
+                ));
             }
         }
     }
@@ -317,6 +354,16 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // A row leaves the lines its header said out of the body. The open call
     // is the result as the model read it, so nothing is taken from it.
     let lines = if open { &lines[..] } else { &output[..] };
+    if let Some(edit) = edit {
+        out.extend(diff::body(edit, width, view.detail));
+        if !open || lines.is_empty() {
+            return out;
+        }
+        out.push(clip_row(
+            vec![Span::styled(format!("{} ", glyph::V), dim)],
+            width,
+        ));
+    }
     if lines.is_empty() && open && view.result.is_none() {
         out.push(Line::from(Span::styled(
             format!("{} output arrives when the call ends", glyph::V),
@@ -326,15 +373,8 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     if folded || lines.is_empty() {
         return out;
     }
-    let gutters = if is_diff {
-        diff_line_gutters(lines)
-    } else {
-        Vec::new()
-    };
     let cap = if open {
         usize::MAX
-    } else if is_diff {
-        RESULT_CAP_DIFF
     } else if unsuccessful {
         RESULT_CAP_ERROR
     } else {
@@ -345,11 +385,7 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // TAIL and says what it skipped above. A diff reads from the top.
     let kept = lines.len().min(cap);
     let skipped = lines.len() - kept;
-    let window = if is_diff {
-        0..kept
-    } else {
-        lines.len() - kept..lines.len()
-    };
+    let window = lines.len() - kept..lines.len();
 
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     if skipped > 0 && window.start > 0 {
@@ -368,57 +404,19 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     } else {
         theme::muted()
     });
-    for i in window.clone() {
-        let (style, gutter) = if is_diff {
-            (diff_line_style(lines[i]), gutters.get(i))
+    for &raw in &lines[window] {
+        let text = if edit.is_some() {
+            super::edits::literal(raw)
         } else {
-            (body_style, None)
+            ui::printable(raw)
         };
-        let gutter_w = gutter.map_or(0, |g| g.len() + 1);
-        let text = ui::printable(lines[i]);
-        // The open call wraps what the transcript row clips.
         let pieces = if open {
-            markdown::wrap_words(&text, width.saturating_sub(2 + gutter_w))
+            markdown::wrap_words(&text, width.saturating_sub(2))
         } else {
             vec![text]
         };
-        for (n, piece) in pieces.into_iter().enumerate() {
-            let mut row: Vec<Span<'static>> = Vec::new();
-            if let Some(g) = gutter {
-                let lead = if n == 0 {
-                    format!("{g} ")
-                } else {
-                    " ".repeat(gutter_w)
-                };
-                row.push(Span::styled(lead, dim));
-            }
-            row.push(Span::styled(piece, style));
-            rows.push(row);
-        }
-    }
-    if skipped > 0 && window.start == 0 {
-        rows.push(vec![Span::styled(
-            format!(
-                "{} +{skipped} more {} · ctrl+o to view all",
-                glyph::LEAD,
-                plural(skipped)
-            ),
-            dim,
-        )]);
-    }
-    // The open call keeps the tool's own answer under the diff: the diff is
-    // the change, the answer is what the tool and any middleware said of it.
-    let answer = view
-        .result
-        .filter(|_| is_diff && open)
-        .map(str::trim_end)
-        .filter(|r| !r.is_empty());
-    if let Some(answer) = answer {
-        rows.push(Vec::new());
-        for l in answer.split('\n') {
-            for piece in markdown::wrap_words(&ui::printable(l), width.saturating_sub(2)) {
-                rows.push(vec![Span::styled(piece, body_style)]);
-            }
+        for piece in pieces {
+            rows.push(vec![Span::styled(piece, body_style)]);
         }
     }
 
@@ -430,90 +428,10 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     out
 }
 
-/// The color of a unified-diff line: `+` green, `-` error-red, `@@` brandSoft,
-/// `+++`/`---` headers dim.
-fn diff_line_style(line: &str) -> Style {
-    let color = if line.starts_with("+++") || line.starts_with("---") {
-        theme::dim()
-    } else if line.starts_with("@@") {
-        theme::brand_soft()
-    } else if line.starts_with('+') {
-        theme::success()
-    } else if line.starts_with('-') {
-        theme::error()
-    } else {
-        theme::dim()
-    };
-    Style::default().fg(color)
-}
-
-/// Old/new line-number gutters for a unified diff. Added/context lines show the
-/// NEW number, removed lines the OLD number; non-line rows get blank padding.
-/// All gutters share one width so columns align.
-fn diff_line_gutters(lines: &[&str]) -> Vec<String> {
-    let (mut old_ln, mut new_ln) = (0u32, 0u32);
-    let mut in_hunk = false;
-    let nums: Vec<Option<u32>> = lines
-        .iter()
-        .map(|line| {
-            if let Some((o, n)) = parse_hunk(line) {
-                old_ln = o;
-                new_ln = n;
-                in_hunk = true;
-                return None;
-            }
-            if !in_hunk {
-                return None;
-            }
-            if line.starts_with('+') {
-                let n = new_ln;
-                new_ln += 1;
-                Some(n)
-            } else if line.starts_with('-') {
-                let o = old_ln;
-                old_ln += 1;
-                Some(o)
-            } else if line.starts_with('\\') {
-                None
-            } else if line.starts_with(' ') {
-                let n = new_ln;
-                old_ln += 1;
-                new_ln += 1;
-                Some(n)
-            } else {
-                None
-            }
-        })
-        .collect();
-    // A dialect that locates hunks by context rather than by line number
-    // (V4A's `@@ fn preview`) yields no numbers at all. Returning nothing then
-    // drops the column entirely, rather than indenting every row behind a
-    // gutter that would only ever hold spaces.
-    if nums.iter().all(Option::is_none) {
-        return Vec::new();
-    }
-    let width = nums
-        .iter()
-        .map(|n| n.map(|v| v.to_string().len()).unwrap_or(0))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    nums.iter()
-        .map(|n| match n {
-            Some(v) => format!("{v:>width$}"),
-            None => " ".repeat(width),
-        })
-        .collect()
-}
-
-/// Parse `@@ -<old>[,n] +<new>[,n] @@` → `(old, new)`.
-fn parse_hunk(line: &str) -> Option<(u32, u32)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (old_part, after) = rest.split_once(" +")?;
-    let old: u32 = old_part.split(',').next()?.parse().ok()?;
-    let new_part = after.split_once(" @@").map(|(a, _)| a).unwrap_or(after);
-    let new: u32 = new_part.split(',').next()?.parse().ok()?;
-    Some((old, new))
+/// Reserve enough of a narrow edit header for the filename before spending
+/// columns on the optional counts and duration. Very long names still clip.
+fn edit_filename_room(path: &str) -> usize {
+    ui::cols(path.rsplit(['/', '\\']).next().unwrap_or(path)).clamp(4, 12)
 }
 
 /// The header's input in at most `max` columns.
@@ -606,7 +524,6 @@ pub(in crate::tui) fn clip_row(content: Vec<Span<'static>>, width: usize) -> Lin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::style::Color;
     use unicode_width::UnicodeWidthStr;
 
     fn plain(line: &Line) -> String {
@@ -875,65 +792,168 @@ mod tests {
         assert!(head.ends_with("…  <0.1s"), "{head}");
     }
 
-    // Diff bodies keep the +/- colors and the aligned line-number gutter.
-    #[test]
-    fn diff_colorized_with_gutters() {
-        let diff = "@@ -1,2 +1,2 @@\n-old line\n+new line\n context";
-        let lines = render(CardView {
-            diff: Some(diff),
-            ..ok_card("edit f.rs", None, 80)
-        });
-        let body = flat(&lines[1..]);
-        assert!(body.contains("-old line"));
-        assert!(body.contains("+new line"));
-        // Gutter: removed shows OLD number, added shows NEW number.
-        assert!(plain(&lines[2]).contains("1 -old line"));
-        assert!(plain(&lines[3]).contains("1 +new line"));
-        // Colors: + SUCCESS, - ERROR, @@ BRAND_SOFT.
-        let find_style = |needle: &str| {
-            lines
-                .iter()
-                .flat_map(|l| l.spans.iter())
-                .find(|s| s.content.contains(needle))
-                .map(|s| s.style.fg)
-                .unwrap_or(None)
-        };
-        assert_eq!(find_style("+new"), Some(theme::success()));
-        assert_eq!(find_style("-old"), Some(theme::error()));
-        assert_eq!(find_style("@@"), Some(theme::brand_soft()));
-        assert_ne!(find_style("+new"), Some(Color::Reset));
-    }
-
-    /// A context-located hunk (V4A's `@@ fn preview`) carries no line numbers,
-    /// so the gutter column is dropped rather than padded with spaces.
-    #[test]
-    fn a_diff_without_line_numbers_drops_the_gutter() {
-        let diff = "--- a.rs\n+++ a.rs\n@@ fn preview @@\n-old line\n+new line";
-        let lines = render(CardView {
-            diff: Some(diff),
-            ..ok_card("edit a.rs", None, 80)
-        });
-        assert!(plain(&lines[4]).ends_with("-old line"));
-        // Body rows sit right behind the rail — no gutter width added.
-        assert_eq!(plain(&lines[4]), "│ -old line");
+    fn patch(input: &str) -> crate::tui::edits::EditPreview {
+        crate::tui::edits::preview(
+            "apply_patch",
+            &serde_json::json!({"input":input}).to_string(),
+            3,
+            None,
+            None,
+        )
+        .unwrap()
     }
 
     #[test]
-    fn diff_cap_is_taller_than_plain() {
-        // The hunk header counts toward the cap, so the body carries one line
-        // fewer than the total the cap is measured against.
-        let overflow = 6;
-        let mut diff = String::from("@@ -1,40 +1,40 @@");
-        for i in 1..RESULT_CAP_DIFF + overflow {
-            diff.push_str(&format!("\n+line {i}"));
+    fn syntax_foregrounds_are_independent_of_the_change_color() {
+        let edit = patch("*** Update File: a.rs\n@@ -7 +9 @@\n-fn old() {}\n+fn new() {}");
+        let lines = render(CardView {
+            diff: Some(&edit),
+            ..ok_card("a.rs", None, 80)
+        });
+        let deleted = lines
+            .iter()
+            .find(|l| plain(l).ends_with("-fn old() {}"))
+            .unwrap();
+        let added = lines
+            .iter()
+            .find(|l| plain(l).ends_with("+fn new() {}"))
+            .unwrap();
+        assert_eq!(
+            plain(deleted),
+            "│ -fn old() {}",
+            "V4A anchors are not ranges"
+        );
+        assert_ne!(deleted.style.bg, added.style.bg);
+        for line in [added, deleted] {
+            assert_eq!(
+                line.spans
+                    .iter()
+                    .find(|s| s.content == "fn")
+                    .unwrap()
+                    .style
+                    .fg,
+                Some(theme::link())
+            );
         }
-        let lines = render(CardView {
-            diff: Some(&diff),
-            ..ok_card("edit f.rs", None, 80)
+    }
+
+    #[test]
+    fn multi_file_stats_survive_clipping_and_open_wraps_source_literally() {
+        let input = format!(
+            "*** Update File: a.rs\n@@\n{}*** Add File: b.txt\n+一👨‍👩‍👧‍👦面\n+\n*** Delete File: c.txt",
+            "+fn example(){}\n".repeat(30)
+        );
+        let edit = patch(&input);
+        let card = |width, detail| {
+            render(CardView {
+                diff: Some(&edit),
+                detail,
+                ..ok_card("a.rs +2 more", None, width)
+            })
+        };
+        let rows = card(72, Detail::Row);
+        let visible = flat(&rows);
+        assert!(
+            visible.contains("a.rs  +30 −0")
+                && visible.contains("b.txt  2 payload lines")
+                && visible.contains("c.txt  deletion size unknown")
+        );
+        assert!(visible.contains("ctrl+o"));
+        let opened = flat(&card(72, Detail::Open));
+        assert_eq!(opened.matches("+fn example(){}").count(), 30);
+        assert!(!opened.contains("ctrl+o"));
+        for w in 1..22 {
+            for detail in [Detail::Row, Detail::Open] {
+                for row in card(w, detail) {
+                    assert!(row.width() <= w, "width {w}: {row:?}");
+                }
+            }
+        }
+        let literal = patch("*** Add File: a.rs\n+fn x() {\u{1b}[31m;}");
+        let safe = render(CardView {
+            diff: Some(&literal),
+            ..ok_card("a.rs", None, 48)
         });
-        // header + capped body + note
-        assert_eq!(lines.len(), 1 + RESULT_CAP_DIFF + 1);
-        assert!(plain(&lines[RESULT_CAP_DIFF + 1]).contains(&format!("+{overflow} more lines")));
+        assert!(!flat(&safe).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn inline_review_keeps_interior_matches_as_context() {
+        let args = serde_json::json!({"file_path":"a.rs","old_string":"a=1\nanchor\nb=2\n","new_string":"a=3\nanchor\nb=4\n"}).to_string();
+        let result = "The file a.rs has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n     1\ta=3\n     2\tanchor\n     3\tb=4\n     4\t";
+        let edit = crate::tui::edits::preview("edit_file", &args, 3, None, Some(result)).unwrap();
+        let lines = render(CardView {
+            diff: Some(&edit),
+            ..ok_card("a.rs", None, 80)
+        });
+        assert_eq!(
+            flat(&lines),
+            "◆ bash  a.rs  +2 −2  1.2s\n│ 1 -a=1\n│ 1 +a=3\n│ 2  anchor\n│ 3 -b=2\n│ 3 +b=4"
+        );
+        assert_eq!(lines[3].style.bg, None);
+    }
+
+    #[test]
+    fn inline_review_keeps_unlabeled_v4a_hunks_separate() {
+        let edit = patch("*** Update File: a.rs\n@@\n-oldA\n+newA\n@@\n-oldB\n+newB");
+        let lines = render(CardView {
+            diff: Some(&edit),
+            ..ok_card("a.rs", None, 80)
+        });
+        assert_eq!(
+            flat(&lines),
+            "◆ bash  a.rs  +2 −2  1.2s\n│ -oldA\n│ +newA\n│ @@\n│ -oldB\n│ +newB"
+        );
+    }
+
+    #[test]
+    fn inline_review_keeps_the_verified_whole_line_and_adjacent_context() {
+        let args = serde_json::json!({"file_path":"a.rs","old_string":"OLD","new_string":"NEW"})
+            .to_string();
+        let report = "The file a.rs has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n     1\tfn demo() {\n     2\t    let x = NEW;\n     3\t}\n     4\t";
+        let edit = crate::tui::edits::preview("edit_file", &args, 3, None, Some(report)).unwrap();
+        let lines = render(CardView {
+            diff: Some(&edit),
+            ..ok_card("a.rs", None, 80)
+        });
+        assert_eq!(flat(&lines), "◆ bash  a.rs  +1 −1  1.2s\n│ 1  fn demo() {\n│ 2 -    let x = OLD;\n│ 2 +    let x = NEW;\n│ 3  }");
+    }
+
+    #[test]
+    fn inline_review_does_not_claim_unknown_full_file_totals() {
+        let args =
+            serde_json::json!({"file_path":"a.rs","old_string":"OLD","new_string":""}).to_string();
+        let result = "The file a.rs has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n     1\tlet x = value;";
+        let edit = crate::tui::edits::preview("edit_file", &args, 3, None, Some(result)).unwrap();
+        let apply = patch("*** Add File: existing.rs\n+new content");
+        let names = |edit| {
+            plain(
+                &render(CardView {
+                    diff: Some(edit),
+                    ..ok_card("a.rs", None, 80)
+                })[0],
+            )
+        };
+        assert_eq!(
+            (names(&edit), names(&apply)),
+            (
+                "◆ bash  a.rs  fragment +0 −1  1.2s".into(),
+                "◆ bash  a.rs  1 payload line  1.2s".into()
+            )
+        );
+    }
+
+    #[test]
+    fn edit_filename_outlives_optional_metadata_at_twenty_three_columns() {
+        let edit = patch("*** Update File: very/long/directory/main.rs\n@@\n-old\n+new");
+        let lines = render(CardView {
+            tool: "Edited",
+            input_is_path: true,
+            diff: Some(&edit),
+            duration: Some(ms(999_000)),
+            ..ok_card("very/long/directory/main.rs", None, 23)
+        });
+        assert_eq!(plain(&lines[0]), "◆ Edited  …/main.rs");
     }
 
     /// The shell tool's exit code and timing are for the model; the row says
@@ -1102,7 +1122,7 @@ mod tests {
             input: "src/a.rs",
             input_is_path: false,
             result: Some("The file src/a.rs has been updated."),
-            diff: Some("--- src/a.rs\n+++ src/a.rs\n@@ @@\n-old\n+new"),
+            diff: Some(&patch("*** Update File: src/a.rs\n@@\n-old\n+new")),
             status: CardStatus::Ok,
             duration: Some(ms(40)),
             width: 80,
@@ -1122,7 +1142,7 @@ mod tests {
             input: "src/a.rs",
             input_is_path: false,
             result: Some("old_string not found in src/a.rs"),
-            diff: Some("--- src/a.rs\n+++ src/a.rs\n@@ @@\n-old\n+new"),
+            diff: Some(&patch("*** Update File: src/a.rs\n@@\n-old\n+new")),
             status: CardStatus::Error,
             duration: Some(ms(40)),
             width: 80,
@@ -1333,12 +1353,12 @@ mod tests {
     /// transcript row shows the diff alone.
     #[test]
     fn the_open_card_keeps_an_edits_answer_under_its_diff() {
-        let diff = "--- a.rs\n+++ a.rs\n@@ fn f @@\n-old\n+new";
+        let diff = patch("*** Update File: a.rs\n@@ fn f\n-old\n+new");
         let answer = "Edited a.rs\n[note: a.rs was not read first]";
         let edit = |detail| {
             flat(&render(CardView {
                 tool: "edit_file",
-                diff: Some(diff),
+                diff: Some(&diff),
                 detail,
                 ..ok_card("a.rs", Some(answer), 80)
             }))
@@ -1355,11 +1375,11 @@ mod tests {
     /// two failures on one file with the same error still read apart.
     #[test]
     fn a_failed_edits_open_card_keeps_the_attempt() {
-        let diff = "--- a.rs\n+++ a.rs\n@@ fn f @@\n-old\n+new";
+        let diff = patch("*** Update File: a.rs\n@@ fn f\n-old\n+new");
         let edit = |detail| {
             flat(&render(CardView {
                 tool: "edit_file",
-                diff: Some(diff),
+                diff: Some(&diff),
                 status: CardStatus::Error,
                 detail,
                 ..ok_card("a.rs", Some("old_string not found"), 80)

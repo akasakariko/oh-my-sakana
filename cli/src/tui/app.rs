@@ -168,6 +168,8 @@ pub struct App {
     /// has settled yet. Used by /compact, not as a footer measurement.
     context_tokens: Option<u64>,
     context_status: Option<ContextStatus>,
+    /// Settled session totals for this conversation binding; zero isn't evidence of a report.
+    footer_totals: Option<(u64, u64, u64)>,
     /// The latest reply in the transcript, as the model wrote it (`/copy`).
     last_reply: Option<String>,
     /// The submission id of a continuation the host announced but has not
@@ -278,6 +280,7 @@ impl App {
             request: None,
             context_tokens: None,
             context_status: None,
+            footer_totals: None,
             last_reply: None,
             continuation_pending: None,
             steering: Vec::new(),
@@ -494,6 +497,7 @@ impl App {
         self.checklist = Default::default();
         self.context_tokens = None;
         self.context_status = None;
+        self.footer_totals = None;
         self.scrollback = Default::default();
         self.selection.cancel();
         self.selection.rows.clear();
@@ -525,6 +529,7 @@ impl App {
     pub fn restore_settings(&mut self, settings: ClientSettings) {
         if self.model != settings.model {
             self.context_status = None;
+            self.footer_totals = None;
         }
         self.model = settings.model;
         self.effort = settings.effort;
@@ -535,6 +540,7 @@ impl App {
     }
 
     pub fn rebind(&mut self, submitter: Submitter) {
+        self.footer_totals = None;
         self.learning = Default::default();
         self.file_checkpoints = Default::default();
         self.planning = None;
@@ -572,6 +578,7 @@ impl App {
         self.ctrl_d_armed = false;
         self.steering.clear();
         self.rewind_armed = None;
+        self.footer_totals = None;
         self.session_id = id;
         self.ext_cmds.clear();
         self.has_turns = false;

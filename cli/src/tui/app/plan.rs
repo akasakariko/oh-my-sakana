@@ -687,7 +687,9 @@ mod checklist_tests {
     fn paint(app: &mut App, height: u16) -> (u16, String, bool) {
         let h = app.tail_height(74, height);
         let mut buf = Buffer::empty(Rect::new(0, 0, 74, h));
-        let cursor = app.render_tail_into(&mut buf, 0).is_some();
+        let cursor = app
+            .render_tail_into(&mut buf, i32::from(height) - i32::from(h))
+            .is_some();
         let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
         (h, text, cursor)
     }
