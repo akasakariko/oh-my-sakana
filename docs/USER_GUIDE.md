@@ -98,7 +98,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
-| `/jobs`, `/jobs status ID`, `/jobs stop ID` | List active foreground Bash/PowerShell calls in this session, or request cancellation of one without interrupting its turn or siblings. The ID is local, not an OS PID. Up to 64 may run concurrently in this foreground session. Finished calls disappear from the active list. To check one, use `/jobs status ID`: this session remembers the last 64 observed outcomes (exit status, failure, cancellation or timeout), not command text or output. An evicted ID or a call dropped without an observed outcome has no known status. Normal results stay in the tool card. This does not run commands in the background. |
+| `/jobs`, `/jobs status ID`, `/jobs stop ID` | List active foreground Bash/PowerShell calls, check one by ID, or request its cancellation without interrupting its turn or siblings. The ID is local, not an OS PID. See [foreground shell jobs](#foreground-shell-jobs). |
 | `/login` | Choose subscription or API-key sign-in |
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
@@ -136,6 +136,24 @@ session switch, a model/permission rebind, or exit discards it. The preview is
 not tied to a selected prompt; it cannot restore files. Ordinary file tools,
 shell commands, global lessons, and edits made before enabling capture have no
 checkpoint here.
+
+### Foreground shell jobs
+
+`/jobs` lists up to 64 admitted foreground calls in the live session. An
+active entry means OMS is handling the invocation, not that the shell process
+has started. `/jobs stop ID` requests cancellation; it does not confirm a
+cancelled outcome.
+
+`/jobs status ID` can query the last 64 observed outcomes after they leave the
+active list. A numeric status comes from the monitored process, which can be
+the sandbox launcher rather than the shell. A returned status does not prove
+that the shell started or exited. A process can also return no exit code, or
+the invocation can report failure, cancellation, or timeout. An evicted ID
+or an invocation dropped before reporting an outcome has no known status.
+
+This history is not saved between sessions and contains no command text or
+output. Normal results stay in the tool card. This does not run commands in
+the background.
 
 ### Plan before coding (OMS)
 

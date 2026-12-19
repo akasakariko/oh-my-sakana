@@ -476,15 +476,17 @@ impl Conversation {
         agent.task_checklist.as_ref()?.take_for(event)
     }
 
-    /// List only currently executing, foreground native shell calls in this binding.
+    /// List admitted foreground native shell invocations in this binding.
+    /// Being listed does not confirm that the shell process started.
     pub fn shell_jobs(&self) -> Vec<super::ShellJob> {
         self.session
             .upgrade()
             .map_or_else(Vec::new, |s| s.shell_jobs.list())
     }
 
-    /// Query one native shell call in this binding. Recent observed outcomes
-    /// are kept in memory only; an unknown or evicted ID returns None.
+    /// Query one native shell invocation in this binding. A process code can
+    /// come from a sandbox launcher. Recent observed outcomes are kept only
+    /// in memory; an unknown or evicted ID returns None.
     pub fn shell_job_status(&self, id: u64) -> Option<super::ShellJobStatus> {
         self.session.upgrade()?.shell_jobs.status(id)
     }

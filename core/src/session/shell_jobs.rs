@@ -27,26 +27,32 @@ pub(super) fn next_id() -> Option<u64> {
     Some(*last)
 }
 
-/// A currently executing shell call, without its arguments or output.
+/// An admitted foreground shell invocation, which may still be starting.
+/// Contains neither arguments nor output.
 #[derive(Clone, Debug)]
 pub struct ShellJob {
     pub id: u64,
     pub shell: &'static str,
+    /// Time since registration, not process start.
     pub elapsed: Duration,
+    /// Cancellation was requested; this is not a terminal outcome.
     pub stopping: bool,
 }
 
 /// Status of one native foreground call in this session. No command or result text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellJobStatus {
-    Running,
-    Stopping,
-    /// The native shell returned a usable exit code (zero means success).
-    Exited(i32),
-    /// The process ended without reporting an exit code.
+    /// The tool invocation is active; this does not confirm a shell spawned.
+    Active,
+    /// Cancellation was requested, but no terminal outcome was observed yet.
+    StopRequested,
+    /// The monitored process returned this code. That process may be a sandbox
+    /// launcher rather than the shell itself.
+    ProcessStatus(i32),
+    /// The monitored process returned no numeric exit code.
     NoExitCode,
-    /// The native call failed before a process outcome was confirmed.
-    Failed,
+    /// The invocation failed without a confirmed process status.
+    InvocationFailed,
     Cancelled,
     TimedOut,
 }
@@ -55,23 +61,23 @@ impl ShellJobStatus {
     fn observed(result: &anyhow::Result<NativeShellOutput>) -> Self {
         match result {
             // Do not classify the legacy ToolOutput sentinel as an OS result.
-            Ok(output) => output.code.map_or(Self::NoExitCode, Self::Exited),
+            Ok(output) => output.code.map_or(Self::NoExitCode, Self::ProcessStatus),
             Err(e) if e.is::<ToolCancelled>() => Self::Cancelled,
             Err(e) if e.is::<CommandTimeout>() => Self::TimedOut,
-            Err(_) => Self::Failed,
+            Err(_) => Self::InvocationFailed,
         }
     }
 }
 
-struct Running {
+struct Active {
     shell: &'static str,
-    started: Instant,
+    registered: Instant,
     cancel: CancellationToken,
 }
 
 #[derive(Default)]
 struct State {
-    active: BTreeMap<u64, Running>,
+    active: BTreeMap<u64, Active>,
     // FIFO by completion, not start ID. Terminal entries never retain a handle.
     recent: VecDeque<(u64, ShellJobStatus)>,
 }
@@ -95,9 +101,9 @@ impl ShellJobs {
         anyhow::ensure!(!active.contains_key(&id), "shell job is already registered");
         active.insert(
             id,
-            Running {
+            Active {
                 shell,
-                started: Instant::now(),
+                registered: Instant::now(),
                 cancel: cancel.clone(),
             },
         );
@@ -118,7 +124,7 @@ impl ShellJobs {
             .map(|(&id, job)| ShellJob {
                 id,
                 shell: job.shell,
-                elapsed: job.started.elapsed(),
+                elapsed: job.registered.elapsed(),
                 stopping: job.cancel.is_cancelled(),
             })
             .collect()
@@ -128,9 +134,9 @@ impl ShellJobs {
         let state = self.0.lock().unwrap();
         if let Some(job) = state.active.get(&id) {
             return Some(if job.cancel.is_cancelled() {
-                ShellJobStatus::Stopping
+                ShellJobStatus::StopRequested
             } else {
-                ShellJobStatus::Running
+                ShellJobStatus::Active
             });
         }
         state
@@ -264,25 +270,25 @@ mod tests {
         let mut slow = owner.start("bash", early, &token).unwrap();
         let first = next_id().unwrap();
         let mut lease = owner.start("bash", first, &token).unwrap();
-        lease.terminal = Some(ShellJobStatus::Exited(7));
+        lease.terminal = Some(ShellJobStatus::ProcessStatus(7));
         drop(lease);
-        assert_eq!(owner.status(first), Some(ShellJobStatus::Exited(7)));
+        assert_eq!(owner.status(first), Some(ShellJobStatus::ProcessStatus(7)));
         assert_eq!(other.status(first), None);
         assert!(!owner.stop(first));
 
         for _ in 1..MAX_RECENT {
             let mut done = owner.start("bash", next_id().unwrap(), &token).unwrap();
-            done.terminal = Some(ShellJobStatus::Exited(0));
+            done.terminal = Some(ShellJobStatus::ProcessStatus(0));
         }
-        assert_eq!(owner.status(first), Some(ShellJobStatus::Exited(7)));
-        assert_eq!(owner.status(early), Some(ShellJobStatus::Running));
+        assert_eq!(owner.status(first), Some(ShellJobStatus::ProcessStatus(7)));
+        assert_eq!(owner.status(early), Some(ShellJobStatus::Active));
         assert!(owner.stop(early));
-        assert_eq!(owner.status(early), Some(ShellJobStatus::Stopping));
+        assert_eq!(owner.status(early), Some(ShellJobStatus::StopRequested));
         // The native result, not the racing stop request, is authoritative.
-        slow.terminal = Some(ShellJobStatus::Exited(0));
+        slow.terminal = Some(ShellJobStatus::ProcessStatus(0));
         drop(slow);
         assert_eq!(owner.status(first), None);
-        assert_eq!(owner.status(early), Some(ShellJobStatus::Exited(0)));
+        assert_eq!(owner.status(early), Some(ShellJobStatus::ProcessStatus(0)));
         assert!(owner.list().is_empty());
 
         let dropped = next_id().unwrap();
@@ -305,12 +311,12 @@ mod tests {
         };
         assert_eq!(
             ShellJobStatus::observed(&Ok(output)),
-            ShellJobStatus::Exited(7)
+            ShellJobStatus::ProcessStatus(7)
         );
         let looks_typed = anyhow::anyhow!("cancelled; command timed out after 1 ms");
         assert_eq!(
             ShellJobStatus::observed(&Err(looks_typed)),
-            ShellJobStatus::Failed
+            ShellJobStatus::InvocationFailed
         );
         let typed = anyhow::Error::new(ToolCancelled("fixture")).context("stopping");
         assert_eq!(
@@ -322,7 +328,7 @@ mod tests {
     #[test]
     fn status_distinguishes_a_real_minus_one_from_unavailable_code() {
         for (code, expected) in [
-            (Some(-1), ShellJobStatus::Exited(-1)),
+            (Some(-1), ShellJobStatus::ProcessStatus(-1)),
             (None, ShellJobStatus::NoExitCode),
         ] {
             let mut tool = ToolOutput::text("exit code -1");

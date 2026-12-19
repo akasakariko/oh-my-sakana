@@ -35,16 +35,18 @@ impl App {
     ) {
         use sakanacode_core::session::ShellJobStatus as Status;
         let state = match status {
-            Some(Status::Running) => "running",
-            Some(Status::Stopping) => "stopping",
-            Some(Status::Exited(code)) => {
-                self.note(format!("Shell job #{id}: exited with code {code}."));
+            Some(Status::Active) => "active (shell start not confirmed)",
+            Some(Status::StopRequested) => "stop requested",
+            Some(Status::ProcessStatus(code)) => {
+                self.note(format!(
+                    "Shell job #{id}: process or launcher reported code {code}."
+                ));
                 return;
             }
-            Some(Status::NoExitCode) => "ended without an exit code",
-            Some(Status::Failed) => "failed",
-            Some(Status::Cancelled) => "cancelled",
-            Some(Status::TimedOut) => "timed out",
+            Some(Status::NoExitCode) => "process or launcher returned no exit code",
+            Some(Status::InvocationFailed) => "invocation failed without a process status",
+            Some(Status::Cancelled) => "invocation cancelled",
+            Some(Status::TimedOut) => "invocation timed out",
             None => {
                 self.note(format!(
                     "No known status for shell job #{id} in this session."
@@ -57,10 +59,10 @@ impl App {
 
     pub fn show_shell_jobs(&mut self, jobs: &[sakanacode_core::session::ShellJob]) {
         if jobs.is_empty() {
-            self.note("No foreground shell jobs running.".into());
+            self.note("No active foreground shell calls.".into());
             return;
         }
-        self.note("Foreground shell jobs (/jobs stop ID):".into());
+        self.note("Active foreground shell calls (/jobs status ID or /jobs stop ID):".into());
         for job in jobs {
             // Reuse the existing redacted preview for this exact native call.
             // An event not yet received means no preview, never a best guess.
@@ -73,7 +75,11 @@ impl App {
             }
             .and_then(|tool| tool.preview.as_deref())
             .unwrap_or(job.shell);
-            let state = if job.stopping { "stopping" } else { "running" };
+            let state = if job.stopping {
+                "stop requested"
+            } else {
+                "active"
+            };
             let line = format!("#{}  {state} {}s  {preview}", job.id, job.elapsed.as_secs());
             self.note(line);
         }

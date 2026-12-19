@@ -448,15 +448,15 @@ mod tests {
             // not borrow the preview of the command already on screen.
             app.show_shell_jobs(&[job(2)]);
             assert!(matches!(app.transcript.blocks().last(),
-                Some(Block::Raw(line)) if line == "#2  running 0s  bash"));
+                Some(Block::Raw(line)) if line == "#2  active 0s  bash"));
 
             app.on_core_event_with_details(began("printf beta"), details(2));
             app.show_shell_jobs(&[job(1), job(2)]);
             let blocks = app.transcript.blocks();
             assert!(matches!(&blocks[blocks.len() - 2], Block::Raw(line)
-                if line == "#1  running 0s  printf alpha"));
+                if line == "#1  active 0s  printf alpha"));
             assert!(matches!(blocks.last(), Some(Block::Raw(line))
-                if line == "#2  running 0s  printf beta"));
+                if line == "#2  active 0s  printf beta"));
 
             // The second native call finished first despite the same/empty
             // wire ID: only its card is removed from the live state.
@@ -476,7 +476,33 @@ mod tests {
                 Some(Block::Tool { args, output, .. }) if args.contains("printf beta") && output.ends_with("beta")));
             app.show_shell_jobs(&[job(1)]);
             assert!(matches!(app.transcript.blocks().last(),
-                Some(Block::Raw(line)) if line == "#1  running 0s  printf alpha"));
+                Some(Block::Raw(line)) if line == "#1  active 0s  printf alpha"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_job_status_does_not_claim_the_shell_started_or_exited() {
+        use sakanacode_core::session::ShellJobStatus as Status;
+        let mut app = mk();
+        for (status, text) in [
+            (
+                Some(Status::Active),
+                "Shell job #7: active (shell start not confirmed).",
+            ),
+            (
+                Some(Status::ProcessStatus(-1)),
+                "Shell job #7: process or launcher reported code -1.",
+            ),
+            (
+                Some(Status::NoExitCode),
+                "Shell job #7: process or launcher returned no exit code.",
+            ),
+            (None, "No known status for shell job #7 in this session."),
+        ] {
+            app.show_shell_job_status(7, status);
+            assert!(
+                matches!(app.transcript.blocks().last(), Some(Block::Raw(line)) if line == text)
+            );
         }
     }
 

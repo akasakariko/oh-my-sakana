@@ -289,7 +289,7 @@ impl Runtime {
                 self.app.note(if self.convo.stop_shell_job(id) {
                     format!("Stop requested for shell job #{id}.")
                 } else {
-                    format!("Shell job #{id} is not running in this session.")
+                    format!("Shell job #{id} is not active in this session.")
                 });
             }
             Request::Usage => {
