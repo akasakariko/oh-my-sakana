@@ -151,9 +151,16 @@ that the shell started or exited. A process can also return no exit code, or
 the invocation can report failure, cancellation, or timeout. An evicted ID
 or an invocation dropped before reporting an outcome has no known status.
 
-This history is not saved between sessions and contains no command text or
-output. Normal results stay in the tool card. This does not run commands in
-the background.
+Job status belongs to the current live agent binding, not the saved
+conversation. Rebuilding that binding, such as by changing the model or
+permission mode or by signing in when it switches the active agent, clears
+the history even if the conversation stays open with the same ID. Resuming a
+conversation does not restore its job status. A missing record does not tell
+you how that call ended. IDs can repeat after OMS restarts; use only IDs from
+the current live binding.
+
+The status history contains no command text or output. Normal results stay in
+the tool card. This does not run commands in the background.
 
 ### Plan before coding (OMS)
 

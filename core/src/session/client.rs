@@ -486,7 +486,8 @@ impl Conversation {
 
     /// Query one native shell invocation in this binding. A process code can
     /// come from a sandbox launcher. Recent observed outcomes are kept only
-    /// in memory; an unknown or evicted ID returns None.
+    /// in memory. Rebinding replaces this history even if the conversation ID
+    /// is preserved. An unknown or evicted ID returns None.
     pub fn shell_job_status(&self, id: u64) -> Option<super::ShellJobStatus> {
         self.session.upgrade()?.shell_jobs.status(id)
     }
