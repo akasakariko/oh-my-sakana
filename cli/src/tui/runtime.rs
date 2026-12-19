@@ -113,6 +113,43 @@ impl UpdatePaint {
     ) -> bool {
         !resize_pending && size == Some(self.size) && selection == Some(self.selection)
     }
+
+    /// Until the first frame, the update is invisible and ordinary input must
+    /// still go to chat. After a picker has been shown, navigation against a
+    /// stale frame is ignored, not retargeted to chat. Escape may always
+    /// dismiss the picker; ordinary typing and paste still dismiss and pass.
+    fn intercept(
+        painted: Option<Self>,
+        app: &mut App,
+        event: &CtEvent,
+        resize_pending: bool,
+        read_size: impl FnOnce() -> Option<(u16, u16)>,
+    ) -> bool {
+        let Some(painted) = painted else {
+            if matches!(
+                event,
+                CtEvent::Key(_) | CtEvent::Paste(_) | CtEvent::Mouse(_)
+            ) {
+                app.dismiss_update_offer();
+            }
+            return false;
+        };
+        let Some(navigation) = App::update_navigation(event) else {
+            return false;
+        };
+        // Check actual geometry, not just the cached Resize event: a terminal
+        // can already have clipped or reflowed before that event reaches us.
+        let size = read_size();
+        if painted.is_current(size, app.update_selection(), resize_pending) {
+            return false;
+        }
+        if navigation == crossterm::event::KeyCode::Esc || size.is_none() {
+            app.dismiss_update_offer();
+        } else if let Some(size) = size {
+            app.check_update_viewport(size);
+        }
+        true
+    }
 }
 
 impl Runtime {
@@ -138,41 +175,6 @@ impl Runtime {
                 Ok(())
             }
         }
-    }
-
-    /// Until the first frame, the update is invisible and ordinary input must
-    /// still go to chat. After a picker has been shown, navigation against a
-    /// stale frame is ignored, not retargeted to chat. Escape may always
-    /// dismiss the picker; ordinary typing and paste still dismiss and pass.
-    fn intercept_update_input(&mut self, event: &CtEvent) -> bool {
-        let Some(painted) = self.painted_update else {
-            if matches!(
-                event,
-                CtEvent::Key(_) | CtEvent::Paste(_) | CtEvent::Mouse(_)
-            ) {
-                self.app.dismiss_update_offer();
-            }
-            return false;
-        };
-        let Some(navigation) = App::update_navigation(event) else {
-            return false;
-        };
-        // Check actual geometry, not just the cached Resize event: a terminal
-        // can already have clipped or reflowed before that event reaches us.
-        let size = crossterm::terminal::size().ok();
-        if painted.is_current(
-            size,
-            self.app.update_selection(),
-            self.resize_hold.is_some(),
-        ) {
-            return false;
-        }
-        if navigation == crossterm::event::KeyCode::Esc || size.is_none() {
-            self.app.dismiss_update_offer();
-        } else if let Some(size) = size {
-            self.app.check_update_viewport(size);
-        }
-        true
     }
 
     fn refresh_size(&mut self) {
@@ -234,7 +236,13 @@ impl Runtime {
                         self.resize_hold =
                             Some(std::time::Instant::now() + Self::RESIZE_HOLD);
                     }
-                    if !self.intercept_update_input(&ev) {
+                    if !UpdatePaint::intercept(
+                        self.painted_update,
+                        &mut self.app,
+                        &ev,
+                        self.resize_hold.is_some(),
+                        || crossterm::terminal::size().ok(),
+                    ) {
                         if let Some(wheel) = self.app.transcript_wheel(&ev) {
                             let steps = self.term_rx.wheel_steps(wheel);
                             self.app.on_term_event_with_steps(ev, steps);
@@ -1043,6 +1051,96 @@ mod tests {
         assert!(!old.is_current(None, Some(1), false));
         let painted = UpdatePaint { size, selection: 0 };
         assert!(painted.is_current(Some(size), Some(0), false));
+    }
+
+    /// Drive the same guard used by pump() and, when forwarded, the real
+    /// App key handler. Resize delivery/flush order is injected, not timed.
+    fn update_key(
+        app: &mut App,
+        painted: Option<UpdatePaint>,
+        size: (u16, u16),
+        resize_pending: bool,
+        key: crossterm::event::KeyCode,
+    ) {
+        let event = super::super::app::test_support::k(key);
+        if !UpdatePaint::intercept(painted, app, &event, resize_pending, || Some(size)) {
+            app.on_term_event(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_consent_rejects_keys_before_the_first_paint() {
+        use super::super::app::test_support::{mk_in, turn_id};
+        use crossterm::event::KeyCode;
+
+        let size = (124, 33);
+        let version = semver::Version::new(1, 2, 3);
+        // Positive control: the earlier runtime checked only physical
+        // dimensions, then passed the very same keys to the real App. The
+        // same selection must be accepted on that path before we test the fix.
+        let before = tempfile::tempdir().unwrap();
+        let mut viewport_only = mk_in(before.path().to_path_buf());
+        viewport_only.offer_update(version.clone(), size);
+        for key in [KeyCode::Up, KeyCode::Enter] {
+            viewport_only.check_update_viewport(size);
+            viewport_only.on_term_event(super::super::app::test_support::k(key));
+        }
+        assert_eq!(
+            viewport_only.take_request(),
+            Some(Request::Update(version.clone()))
+        );
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut app = mk_in(workspace.path().to_path_buf());
+        // Metadata finished while a still-fitting resize holds draw().
+        app.offer_update(version, size);
+        assert_eq!(app.update_selection(), Some(1));
+        update_key(&mut app, None, size, true, KeyCode::Up);
+        update_key(&mut app, None, size, true, KeyCode::Enter);
+        assert_eq!(
+            app.take_request(),
+            None,
+            "keys approved an unpainted update"
+        );
+        assert_eq!(
+            app.update_selection(),
+            None,
+            "an invisible prompt took the keys"
+        );
+        assert!(turn_id(&app).is_none(), "empty chat submitted a turn");
+    }
+
+    #[tokio::test]
+    async fn update_consent_waits_for_the_current_geometry_and_painted_selection() {
+        use super::super::app::test_support::{mk_in, turn_id};
+        use crossterm::event::KeyCode;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut app = mk_in(workspace.path().to_path_buf());
+        let version = semver::Version::new(1, 2, 3);
+        let size = (125, 34);
+        let resized = (124, 33);
+        app.offer_update(version.clone(), size);
+        let skip = UpdatePaint { size, selection: 1 };
+        update_key(&mut app, Some(skip), size, false, KeyCode::Up);
+        assert_eq!(app.update_selection(), Some(0));
+        // Enter preceded the changed selection's paint.
+        update_key(&mut app, Some(skip), size, false, KeyCode::Enter);
+        assert_eq!(app.take_request(), None);
+        // Update now was painted, but the terminal shrank and then returned
+        // to size before the resize hold released. Neither frame can confirm.
+        let old = UpdatePaint { size, selection: 0 };
+        update_key(&mut app, Some(old), resized, true, KeyCode::Enter);
+        update_key(&mut app, Some(old), size, true, KeyCode::Enter);
+        assert_eq!(app.take_request(), None);
+        assert!(turn_id(&app).is_none(), "stale menu key leaked to chat");
+        assert_eq!(app.update_selection(), Some(0));
+        let new = UpdatePaint {
+            size: resized,
+            selection: 0,
+        };
+        update_key(&mut app, Some(new), resized, false, KeyCode::Enter);
+        assert_eq!(app.take_request(), Some(Request::Update(version)));
     }
 
     /// Re-picking the session already running is a no-op, not a replay.

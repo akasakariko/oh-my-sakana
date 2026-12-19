@@ -168,8 +168,9 @@ class Metadata(QuietHandler):
         if host != HOSTS[0] or self.path != LATEST:
             return self.send_error(503)  # checksum fails, never serve an archive
         version = self.server.version
-        if self.server.wait:
-            self.server.wait.wait(6)
+        held = self.server.wait
+        if held is not None and not held.wait(6):
+            return self.send_error(503)
         if not version:
             return self.send_error(503)
         body = json.dumps({"tag_name": "v" + version, "draft": False, "prerelease": False}).encode()
@@ -179,7 +180,6 @@ class Metadata(QuietHandler):
         with contextlib.suppress(ConnectionError):
             self.wfile.write(body)
             self.wfile.flush()
-            self.server.replied.set()
 
 
 def exercise(binary, source, root, server, deadline):
@@ -199,7 +199,6 @@ def exercise(binary, source, root, server, deadline):
     server.version = newer
     server.wait = None
     server.requests = []
-    server.replied = threading.Event()
     home = root / "home"
     home.mkdir()
     work = [root / "workspace-a", root / "workspace-b"]
@@ -369,48 +368,44 @@ def exercise(binary, source, root, server, deadline):
         wait(lambda: visible(screen, "resize-control"), "Escape preserves editing after resize")
         assert server.requests[count:] == [(HOSTS[0], LATEST)]
 
-    # Real, still-fitting resizes every 20 ms keep the 120-ms debounce active.
-    # Release only after the burst is underway, and inject Up/Enter after the
-    # server wrote the whole response, while still resizing.
+    # A terminal's resize notifications may be coalesced. The Rust runtime
+    # tests hold the actual repaint gate deterministically. This native PTY
+    # instead orders real keys before metadata with a visible draft, not a
+    # guess that the Python resize thread continuously holds the app's timer.
     server.wait = threading.Event()
-    server.replied.clear()
     count = len(server.requests)
-    with geometry("metadata during a resize burst") as (screen, wait, _, master):
+    with geometry("resized terminal accepts input before held metadata") as (screen, wait, _, master):
         wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
              "first frame with metadata blocked")
         with hold_resize(master):
-            server.wait.set()
-            assert server.replied.wait(remaining(deadline, 2, "deliver held metadata")), "held metadata response was not delivered"
-            time.sleep(.07)
-            os.write(master, b"\x1b[A")
-            time.sleep(.03)
-            os.write(master, b"\r")
-            read_through = time.monotonic() + .2
-            wait(lambda: time.monotonic() >= read_through, "read PTY through resize burst")
-            assert not visible(screen, "Skip this version"), "picker painted during resize"
-            assert server.requests[count:] == [(HOSTS[0], LATEST)], "unpainted offer confirmed"
-        before = len(screen)
-        wait(lambda: b"\x1b[?2026l" in screen[before:], "burst finally repainted")
-        assert not visible(screen, "Skip this version")
-        os.write(master, b"draft-after-resize")
-        wait(lambda: visible(screen, "draft-after-resize"), "no key capture by unpainted offer")
-        assert server.requests[count:] == [(HOSTS[0], LATEST)]
+            os.write(master, b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~")
+        wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+        server.wait.set()
+        read_through = time.monotonic() + 3.2
+        wait(lambda: time.monotonic() >= read_through, "read after the held metadata was released")
+        assert not visible(screen, "Skip this version"), "delayed offer took the visible draft"
+        assert server.requests[count:] == [(HOSTS[0], LATEST)], "unpainted offer confirmed"
     server.wait = None
 
-    # A previously visible selection cannot confirm either if its geometry
-    # is stale. The same selected action becomes usable after a settled draw.
+    # Look only at the fresh viewport after a real resize and confirm only
+    # once the exact release and selected action are shown. Rust tests above
+    # the PTY layer exercise Enter queued against a stale paint.
     count = len(server.requests)
-    with geometry("stale selection during a resize burst") as (screen, wait, _, master):
-        wait(lambda: visible(screen, "Skip this version"), "offer before the second resize")
+    with geometry("fresh version and selection before confirming a resized offer") as (screen, wait, _, master):
+        wait(lambda: visible(screen, "Skip this version"), "offer before resize")
         os.write(master, b"\x1b[A")
         wait(lambda: visible(screen, "><> Update now"), "Update now selection repainted")
-        with hold_resize(master):
-            os.write(master, b"\r")
-            read_through = time.monotonic() + .2
-            wait(lambda: time.monotonic() >= read_through, "hold stale selection through input")
-            assert server.requests[count:] == [(HOSTS[0], LATEST)]
-        before = len(screen)
-        wait(lambda: visible(screen[before:], "><> Update now"), "same selection after resize")
+        grid = PickerGrid(33)
+        grid.offset = len(screen)
+        resized(master, 33, 124)
+        title = f"OMS update: {version} → {server.version}"
+
+        def selection_visible():
+            grid.read(screen)
+            return all(grid.has(label) for label in
+                       (title, "><> Update now", "Skip for now", "Skip this version"))
+
+        wait(selection_visible, "current version and selection in the resized viewport")
         assert server.requests[count:] == [(HOSTS[0], LATEST)]
         os.write(master, b"\r")
         wait(lambda: visible(screen, "Continuing with OMS"), "safe visible confirmation")
