@@ -16,6 +16,8 @@ use crate::tui::working::{fmt_elapsed, Activity};
 use crate::web_search::Searches;
 use sakanacode_core::session::TurnProgress;
 
+type EditRows = std::collections::HashMap<usize, (u16, Vec<ratatui::text::Line<'static>>)>;
+
 /// What the session is doing right now.
 pub(super) enum Operation {
     /// Nothing in flight; the composer is open for input. Holds how the last
@@ -69,6 +71,9 @@ pub(super) struct TurnState {
     pub(super) stream: Streamer,
     /// Tool calls seen (begin) but not yet ended.
     pub(super) tools: Vec<LiveTool>,
+    /// Only live edit cards, retained for the current viewport width.
+    pub(super) edit_rows: std::cell::RefCell<Option<Box<EditRows>>>,
+
     /// Provider web searches seen but not yet committed.
     pub(super) searches: Searches,
     /// A stream retry in progress, if any.
@@ -83,6 +88,7 @@ impl TurnState {
             started: Instant::now(),
             stream: Streamer::default(),
             tools: Vec::new(),
+            edit_rows: Default::default(),
             searches: Searches::default(),
             reconnect: None,
             progress: TurnProgress::default(),
@@ -164,7 +170,13 @@ impl TurnState {
         self.tools
             .iter()
             .position(|t| t.call_id == call_id)
-            .map(|pos| self.tools.remove(pos))
+            .map(|pos| {
+                let tool = self.tools.remove(pos);
+                if let Some(cache) = self.edit_rows.get_mut() {
+                    cache.remove(&tool.seq);
+                }
+                tool
+            })
     }
 
     /// A stream retry replays from the start; returns whether committed
@@ -185,6 +197,7 @@ impl TurnState {
         self.started = Instant::now();
         self.stream.reset();
         self.tools.clear();
+        self.edit_rows.get_mut().take();
         self.searches = Searches::default();
         self.reconnect = None;
         self.progress = TurnProgress::default();

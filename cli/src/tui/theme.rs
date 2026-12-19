@@ -1,6 +1,6 @@
 //! Brand palette. The single decisive red (#E10600 — the lone fish) is the
 //! whole personality; everything else is ink and slate, in a dark and a
-//! light palette chosen once at startup ([`init`]). Only foregrounds are
+//! light palette chosen once at startup ([`init`]). Except for inline edit backgrounds, only foregrounds are
 //! painted; the terminal keeps its own background. ratatui resolves truecolor
 //! when the terminal supports it and degrades on its own otherwise.
 //!
@@ -91,6 +91,11 @@ pub fn init() {
             _ => detect(),
         }
     };
+    let rgb = matches!(
+        std::env::var("COLORTERM").as_deref(),
+        Ok("truecolor" | "24bit")
+    ) || std::env::var("TERM").is_ok_and(|term| term.ends_with("-direct"));
+    let _ = DIFF_RGB.set(rgb);
     let _ = PALETTE.set(palette);
 }
 
@@ -196,6 +201,25 @@ pub mod glyph {
     pub const FISH_FREE: &str = "<><";
 }
 
+/// Avoid RGB fills when the terminal has not advertised true color; the
+/// conventional + and - markers always carry the change without a color cue.
+pub(super) fn diff_background(added: bool) -> Option<Color> {
+    diff_fill(palette(), DIFF_RGB.get().copied().unwrap_or(true), added)
+}
+
+fn diff_fill(p: &Palette, rgb: bool, added: bool) -> Option<Color> {
+    if p.ink == Color::Reset || !rgb {
+        return None;
+    }
+    Some(match (p.ink == LIGHT.ink, added) {
+        (true, true) => Color::Rgb(225, 244, 229),
+        (true, false) => Color::Rgb(252, 230, 227),
+        (false, true) => Color::Rgb(28, 49, 37),
+        (false, false) => Color::Rgb(55, 33, 35),
+    })
+}
+static DIFF_RGB: OnceLock<bool> = OnceLock::new();
+
 // ── tests ─────────────────────────────────────────────────────────────────
 // Pins the brand values and, per palette, the roles that must not be
 // mistaken for each other. Color-depth detection and ANSI-SGR emission are
@@ -203,6 +227,19 @@ pub mod glyph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_fills_keep_text_contrast_and_respect_terminal_capabilities() {
+        for p in [&LIGHT, &DARK] {
+            for added in [false, true] {
+                let bg = diff_fill(p, true, added).unwrap();
+                assert!(contrast(bg, p.ink) > 7.0);
+                assert!(contrast(bg, p.link) > 3.0);
+                assert_eq!(diff_fill(p, false, added), None);
+                assert_eq!(diff_fill(&PLAIN, true, added), None);
+            }
+        }
+    }
 
     /// WCAG relative luminance.
     fn luminance(color: Color) -> f64 {

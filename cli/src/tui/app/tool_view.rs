@@ -103,9 +103,24 @@ impl ToolView {
                     let height = if is_sel && open {
                         // A running call's header moves with the frame.
                         let key = (*seq, width, item.is_running());
-                        if key.2 || self.wrapped.as_ref().map(|(k, _)| *k) != Some(key) {
+                        let running_edit = matches!(
+                            item,
+                            Item::Tool {
+                                tool: "apply_patch" | "edit_file",
+                                ..
+                            }
+                        ) && key.2;
+                        if (key.2 && !running_edit)
+                            || self.wrapped.as_ref().map(|(k, _)| *k) != Some(key)
+                        {
                             let rows = call_rows(item, frame, width, true, Detail::Open, cwd);
                             self.wrapped = Some((key, rows));
+                        } else if running_edit {
+                            if let Some(header) =
+                                self.wrapped.as_mut().and_then(|(_, rows)| rows.first_mut())
+                            {
+                                crate::tui::toolcard::repaint_pulse(header, frame);
+                            }
                         }
                         self.wrapped.as_ref().map_or(0, |(_, rows)| rows.len())
                     } else {
@@ -197,7 +212,7 @@ fn call_rows(
                     Span::styled(s.content, style)
                 }
             });
-            Line::from(std::iter::once(lead).chain(spans).collect::<Vec<_>>())
+            Line::from(std::iter::once(lead).chain(spans).collect::<Vec<_>>()).style(row.style)
         })
         .collect()
 }
@@ -452,7 +467,12 @@ impl App {
                 &self.cwd,
             )
         };
-        Paragraph::new(shown).render(chunks[3], buf);
+        // The blank right-hand side belongs to a changed row too. Applying
+        // the style at paint time keeps layout spaces out of copied text.
+        for (line, area) in shown.into_iter().zip(chunks[3].rows()) {
+            let style = line.style;
+            Paragraph::new(line).style(style).render(area, buf);
+        }
 
         // The chat's working line is under this screen, so the view says it.
         let elapsed = self

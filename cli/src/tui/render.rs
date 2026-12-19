@@ -596,6 +596,37 @@ mod tests {
         );
     }
 
+    /// Replay only already-produced tool events; no file, tool, or model runs.
+    #[tokio::test]
+    async fn inline_diff_reaches_the_terminal_before_and_after_completion() {
+        let mut app = mk();
+        let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        app.on_core_event(ev("s", EventMsg::ToolCallBegin {
+            call_id:"example".into(), tool:"apply_patch".into(),
+            args:serde_json::json!({"input":"*** Begin Patch\n*** Add File: demo.rs\n+fn main() {}\n+\n*** End Patch"}).to_string()
+        }));
+        let raw = frame(&mut app, &mut screen, &mut term);
+        assert!(term.rows.iter().any(|r| r.contains("demo.rs  +2 −0")));
+        // The terminal receives background-colored spaces up to its real width,
+        // not just a colored marker. A no-op redraw does not re-emit the card.
+        assert!(raw.contains(";48;2;28;49;37m"));
+        assert!(raw.contains(&" ".repeat(W - "│ 2 +".chars().count())));
+        assert!(!frame(&mut app, &mut screen, &mut term).contains("fn main"));
+        app.on_core_event(ev(
+            "s",
+            EventMsg::ToolCallEnd {
+                call_id: "example".into(),
+                output: "Done".into(),
+                exit_code: Some(0),
+                images: vec![],
+            },
+        ));
+        frame(&mut app, &mut screen, &mut term);
+        assert!(term.rows.iter().any(|r| r.contains("1 +fn main() {}")));
+    }
+
     /// A committed block mid-stream (a finished tool) flushes ABOVE the
     /// still-streaming window, in order.
     #[tokio::test]
