@@ -752,7 +752,7 @@ mod tests {
                     if width < 40 { ("◆", 1) } else { ("><>", 3) }
                 );
                 assert_eq!(head.spans[0].style.fg, Some(color));
-                if label.len() + theme::call_marker(width).blank.len() + 1 <= width {
+                if label.len() + theme::call_marker(width).blank.len() < width {
                     assert!(plain(head).contains(label), "{}", plain(head));
                 }
                 for line in lines.iter().skip(1) {
