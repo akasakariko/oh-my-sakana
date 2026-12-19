@@ -473,6 +473,12 @@ impl Client {
         if !status.is_success() {
             let retry_after = parse_retry_after(resp.headers());
             let body = resp.text().await.unwrap_or_default();
+            if let Some(limit) = self
+                .preset
+                .and_then(|p| p.usage_limit(status.as_u16(), &body, retry_after))
+            {
+                return Err(limit);
+            }
             return Err(LlmError::from_http_status(
                 status.as_u16(),
                 body,

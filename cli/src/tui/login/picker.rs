@@ -29,6 +29,7 @@ pub(in crate::tui) async fn choose(
             let name = match p.cache_key().as_ref() {
                 "builtin/openai" => "OpenAI API",
                 "builtin/deepseek" => "DeepSeek",
+                "builtin/vercel-token-pass" => "Vercel Token Pass",
                 "builtin/opencode-go" => "OpenCode Go",
                 "builtin/commandcode-goat" => "Command Code GOAT",
                 _ => &p.id,
@@ -110,6 +111,11 @@ pub(in crate::tui) async fn api_key(
     let endpoint = provider.login_endpoint()?;
     let env = provider.api_key_from_env().is_some();
     let existing = provider.api_key().is_some();
+    let notice = if provider.cache_key() == "builtin/vercel-token-pass" {
+        "Enable ‘Restrict to Token Pass only’ when creating the key. A standard key can fall back to paid AI Gateway credits.\n"
+    } else {
+        ""
+    };
     let storage = Provider::login_storage_label();
     let prompt = if env {
         "Use the configured environment key · enter confirm".to_owned()
@@ -135,7 +141,7 @@ pub(in crate::tui) async fn api_key(
                 "••••••••"
             };
             let text = format!(
-                "{} · {endpoint}\n{prompt} · esc cancel\n\n{feedback}",
+                "{} · {endpoint}\n{notice}{prompt} · esc cancel\n\n{feedback}",
                 provider.id
             );
             frame.render_widget(
