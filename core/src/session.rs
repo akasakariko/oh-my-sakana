@@ -209,8 +209,8 @@ pub(crate) fn tool_context<'a>(
         compaction_count: agent.middleware_host().compaction_count(),
         session_title: agent
             .session_store()
-            .and_then(|store| store.get(session_id).ok().flatten())
-            .map_or_default(|row| row.label().to_owned()),
+            .and_then(|store| store.label(session_id).ok().flatten())
+            .unwrap_or_default(),
     }
 }
 
@@ -591,6 +591,20 @@ impl Session {
     /// too; the lock is released before any `.await`.
     pub(crate) fn messages(&self) -> Vec<Message> {
         self.history.lock().unwrap().clone()
+    }
+
+    fn message_count(&self) -> usize {
+        self.history.lock().unwrap().len()
+    }
+
+    fn message_count_and_last_assistant(&self) -> (usize, Option<Message>) {
+        let history = self.history.lock().unwrap();
+        let last = history
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .cloned();
+        (history.len(), last)
     }
 
     pub(crate) fn last_agent_message(&self) -> Option<String> {
@@ -1026,11 +1040,13 @@ impl Session {
     /// task that never was.
     pub(crate) async fn finish_turn_aborted(&self, id: &str) {
         log::info!("Turn {id} aborted.");
+        let (msg_count, last_assistant) = self.message_count_and_last_assistant();
         if let Some(audit) = self
             .middleware_host()
             .notify_turn_cancelled(
                 &self.middleware_turn_context(id),
-                &self.messages(),
+                msg_count,
+                last_assistant,
                 self.context_tokens(),
                 self.token_count.summary(),
             )
@@ -1270,7 +1286,11 @@ impl Session {
         self.agent_state.open_mailbox();
         if let Some(audit) = self
             .middleware_host()
-            .notify_turn_started(&self.middleware_turn_context(id), input, &self.messages())
+            .notify_turn_started(
+                &self.middleware_turn_context(id),
+                input,
+                self.message_count(),
+            )
             .await
         {
             self.record_middleware(id, None, audit);
@@ -1282,11 +1302,13 @@ impl Session {
     /// rejected with the reason in the audit.
     pub(crate) async fn notify_middleware_turn_completed(&self, id: &str) {
         let allow_continuation = self.allow_auto_continuation();
+        let (msg_count, last_assistant) = self.message_count_and_last_assistant();
         let (mut audit, continuation, title) = self
             .middleware_host()
             .notify_turn_completed(
                 &self.middleware_turn_context(id),
-                &self.messages(),
+                msg_count,
+                last_assistant,
                 self.context_tokens(),
                 self.token_count.summary(),
                 allow_continuation,

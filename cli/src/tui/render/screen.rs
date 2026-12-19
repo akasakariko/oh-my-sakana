@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::rc::Rc;
 
 use ratatui::layout::Position;
 
@@ -10,7 +11,8 @@ use super::esc;
 
 #[derive(Default)]
 pub(in crate::tui) struct Screen {
-    rows: Vec<String>,
+    rows: Vec<Rc<str>>,
+    out: String,
     cursor: Option<Position>,
     width: u16,
 }
@@ -29,28 +31,36 @@ impl Screen {
         &mut self,
         w: &mut impl Write,
         width: u16,
-        rows: Vec<String>,
+        rows: Vec<Rc<str>>,
         cursor: Option<Position>,
     ) -> io::Result<()> {
         let repaint = self.width != width || self.rows.len() != rows.len();
-        if !repaint && self.cursor == cursor && self.rows == rows {
+        if !repaint
+            && self.cursor == cursor
+            && self
+                .rows
+                .iter()
+                .zip(&rows)
+                .all(|(a, b)| Rc::ptr_eq(a, b) || a == b)
+        {
             return Ok(());
         }
-        let mut out = String::from(esc::SYNC_BEGIN);
-        out.push_str(esc::CURSOR_HIDE);
+        self.out.clear();
+        self.out.push_str(esc::SYNC_BEGIN);
+        self.out.push_str(esc::CURSOR_HIDE);
         for (y, row) in rows.iter().enumerate() {
-            if repaint || self.rows[y] != *row {
-                write!(out, "\x1b[{};1H{}{row}", y + 1, esc::ERASE_ROW)
+            if repaint || (!Rc::ptr_eq(&self.rows[y], row) && self.rows[y] != *row) {
+                write!(self.out, "\x1b[{};1H{}{row}", y + 1, esc::ERASE_ROW)
                     .expect("writing to a String");
             }
         }
         if let Some(p) = cursor {
-            write!(out, "\x1b[{};{}H", p.y + 1, p.x + 1).expect("writing to a String");
-            out.push_str(esc::CURSOR_SHOW);
+            write!(self.out, "\x1b[{};{}H", p.y + 1, p.x + 1).expect("writing to a String");
+            self.out.push_str(esc::CURSOR_SHOW);
         }
-        out.push_str(esc::SYNC_END);
+        self.out.push_str(esc::SYNC_END);
 
-        if let Err(err) = w.write_all(out.as_bytes()).and_then(|()| w.flush()) {
+        if let Err(err) = w.write_all(self.out.as_bytes()).and_then(|()| w.flush()) {
             // A short write can leave a partial update. Release sync if the
             // terminal is still there, and retry from a clean diff next time.
             self.reset();
@@ -71,7 +81,7 @@ mod tests {
 
     fn draw(screen: &mut Screen, width: u16, rows: &[&str], cursor: Option<Position>) -> String {
         let mut out = Vec::new();
-        let rows = rows.iter().map(|s| s.to_string()).collect();
+        let rows = rows.iter().map(|s| Rc::from(*s)).collect();
         screen.draw(&mut out, width, rows, cursor).unwrap();
         String::from_utf8(out).unwrap()
     }

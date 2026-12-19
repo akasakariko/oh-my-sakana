@@ -278,12 +278,15 @@ impl MiddlewareHost {
         &self,
         turn: &MiddlewareTurnContext<'_>,
         input: &str,
-        messages: &[Message],
+        messages_len: usize,
     ) -> Option<MiddlewarePointAudit> {
         self.notify(
             POINT_TURN_START,
             turn,
-            MiddlewareEventPayload::turn_start(input.to_owned(), message_count(messages)),
+            MiddlewareEventPayload::turn_start(
+                input.to_owned(),
+                message_count_from_len(messages_len),
+            ),
         )
         .await
     }
@@ -296,7 +299,8 @@ impl MiddlewareHost {
     pub(crate) async fn notify_turn_completed(
         &self,
         turn: &MiddlewareTurnContext<'_>,
-        messages: &[Message],
+        messages_len: usize,
+        last_assistant: Option<Message>,
         context_tokens: u64,
         cumulative_usage: TokenUsageSummary,
         allow_continuation: bool,
@@ -310,12 +314,13 @@ impl MiddlewareHost {
             return (None, None, None);
         }
         let payload = MiddlewareEventPayload::turn_end(
-            last_assistant_message(messages).map(Into::into),
-            message_count(messages),
+            last_assistant.map(Into::into),
+            message_count_from_len(messages_len),
             context_tokens,
             cumulative_usage,
         );
         let mut audit = MiddlewarePointAudit::new(POINT_TURN_END);
+        warm_handlers(&handlers).await;
         let _guard = self.invoke_lock.lock().await;
         let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         let mut pending = None;
@@ -366,7 +371,8 @@ impl MiddlewareHost {
     pub(crate) async fn notify_turn_cancelled(
         &self,
         turn: &MiddlewareTurnContext<'_>,
-        messages: &[Message],
+        messages_len: usize,
+        last_assistant: Option<Message>,
         context_tokens: u64,
         cumulative_usage: TokenUsageSummary,
     ) -> Option<MiddlewarePointAudit> {
@@ -374,8 +380,8 @@ impl MiddlewareHost {
             POINT_TURN_CANCEL,
             turn,
             MiddlewareEventPayload::turn_cancel(
-                last_assistant_message(messages).map(Into::into),
-                message_count(messages),
+                last_assistant.map(Into::into),
+                message_count_from_len(messages_len),
                 context_tokens,
                 cumulative_usage,
             ),
@@ -398,6 +404,7 @@ impl MiddlewareHost {
             return None;
         }
         let mut audit = MiddlewarePointAudit::new(point);
+        warm_handlers(&handlers).await;
         let _guard = self.invoke_lock.lock().await;
         let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         for imp in &handlers {
@@ -428,6 +435,7 @@ impl MiddlewareHost {
         if handlers.is_empty() {
             return (messages, None, None);
         }
+        warm_handlers(&handlers).await;
         let _guard = self.invoke_lock.lock().await;
         let mut state = StateLease::take(&self.state, self.state_file(&turn), self.pinned.get());
         Self::shape_request(&handlers, &turn, messages, tools, &mut state).await
@@ -541,6 +549,7 @@ impl MiddlewareHost {
             return (None, None);
         }
         let mut audit = MiddlewarePointAudit::new(POINT_TOOL_BEFORE_EXECUTE);
+        warm_handlers(&handlers).await;
         let _guard = self.invoke_lock.lock().await;
         let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         let mut gate = GateOutcomes::default();
@@ -613,6 +622,10 @@ impl MiddlewareHost {
             .map(ToolResultEdit::by_host)
             .collect();
         let mut audit = MiddlewarePointAudit::new(POINT_TOOL_AFTER_EXECUTE);
+        warm_handlers(&changers).await;
+        if target != ToolResultTarget::Intermediate {
+            warm_handlers(&observers).await;
+        }
         let _guard = self.invoke_lock.lock().await;
         let mut state = StateLease::take(&self.state, self.state_file(turn), self.pinned.get());
         for imp in &changers {
@@ -712,12 +725,14 @@ impl MiddlewareHost {
         if !self.enabled {
             return Vec::new();
         }
-        registry::shared()
+        let cached = registry::shared()
             .read()
             .expect("middleware registry poisoned")
-            .get_handlers(point)
-            .into_iter()
+            .get_handlers(point);
+        cached
+            .iter()
             .filter(|imp| self.activation.get(imp.id()).copied().unwrap_or(true))
+            .cloned()
             .collect()
     }
 
@@ -750,16 +765,19 @@ impl Clone for MiddlewareHost {
     }
 }
 
-fn message_count(messages: &[Message]) -> u32 {
-    u32::try_from(messages.len()).unwrap_or(u32::MAX)
+fn message_count_from_len(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
-fn last_assistant_message(messages: &[Message]) -> Option<Message> {
-    messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "assistant")
-        .cloned()
+/// Compile any not-yet-compiled embedded Wasm handlers for a hook point in
+/// parallel on blocking worker threads before running them sequentially.
+async fn warm_handlers(handlers: &[MiddlewareImpl]) {
+    let cold = handlers.iter().filter_map(|imp| match imp {
+        MiddlewareImpl::Wasm(wasm) if !wasm.is_compiled() => Some(wasm.ensure_compiled()),
+        MiddlewareImpl::Wasm(_) | MiddlewareImpl::Builtin(_) => None,
+    });
+    // The actual invocation reports any cached compilation error.
+    let _ = futures::future::join_all(cold).await;
 }
 
 fn tool_after_payload(
@@ -822,11 +840,7 @@ pub fn registered_middlewares() -> Vec<MiddlewareInfo> {
 /// registry. Existing project hosts observe the new registry on their next
 /// hook while retaining their own activation and state.
 pub fn reload_user_middlewares() -> Vec<ModuleLoadReport> {
-    let mut registry = registry::shared()
-        .write()
-        .expect("middleware registry poisoned");
-    registry.reload_user_middlewares();
-    registry.user_reports().to_vec()
+    registry::reload_shared()
 }
 
 /// Load reports of the middleware directory from the last registry build,
@@ -1016,6 +1030,40 @@ mod tests {
             lease.remove(&module_id);
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_single_cold_handler_uses_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let embedded = &crate::std_modules::MIDDLEWARE[0];
+            let wasm = WasmImpl::embedded(embedded.manifest().unwrap(), embedded.wasm()).unwrap();
+            let handlers = [MiddlewareImpl::Wasm(wasm.clone())];
+            let (started, busy) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            busy.await.unwrap();
+            let warmup = warm_handlers(&handlers);
+            tokio::pin!(warmup);
+            let queued = futures::poll!(warmup.as_mut()).is_pending();
+            let still_cold = !wasm.is_compiled();
+            drop(release);
+            assert!(
+                queued && still_cold,
+                "cold work must wait for the blocking pool"
+            );
+            warmup.await;
+            blocker.await.unwrap();
+            assert!(wasm.is_compiled());
+            wasm.ensure_compiled().await.unwrap();
+        });
     }
 
     #[test]

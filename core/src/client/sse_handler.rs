@@ -19,7 +19,6 @@ pub struct StreamAccumulator<H> {
     error: Option<LlmError>,
     completed: bool,
     signaled_active: bool,
-    reasoning: Vec<(String, u32, String)>,
 }
 
 impl<H> StreamAccumulator<H>
@@ -37,7 +36,6 @@ where
             error: None,
             completed: false,
             signaled_active: false,
-            reasoning: Vec::new(),
         }
     }
 
@@ -52,7 +50,7 @@ where
             self.completed = true;
             return true;
         }
-        let Ok(event) = serde_json::from_str::<Value>(data) else {
+        let Ok(mut event) = serde_json::from_str::<Value>(data) else {
             return false;
         };
 
@@ -109,18 +107,15 @@ where
                         let item_id = event
                             .get("item_id")
                             .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                            .unwrap_or_default();
                         let summary_index = event
                             .get("summary_index")
                             .and_then(Value::as_u64)
                             .and_then(|index| u32::try_from(index).ok())
                             .unwrap_or(0);
-                        self.reasoning
-                            .push((item_id.clone(), summary_index, delta.to_owned()));
                         if self
                             .handler
-                            .on_reasoning_delta(&item_id, summary_index, delta)
+                            .on_reasoning_delta(item_id, summary_index, delta)
                             .is_err()
                         {
                             return false;
@@ -149,20 +144,20 @@ where
             }
             Some("response.output_item.done") => {
                 let index = event_index(&event);
-                if let Some(item) = event.get("item") {
-                    self.seed_function_call(index, item);
+                if let Some(item) = event.get_mut("item").map(Value::take) {
+                    self.seed_function_call(index, &item);
                     if item["type"] == "reasoning" {
                         self.handler.on_reasoning_state(false);
                     }
                     if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
-                        self.emit_web_search_call(&event, Some(item), "completed");
+                        self.emit_web_search_call(&event, Some(&item), "completed");
                     }
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
                         if let Some(args) = item.get("arguments").and_then(Value::as_str) {
                             self.tool_calls.entry(index).or_default().arguments = args.to_owned();
                         }
                     }
-                    self.output_items.insert(index, item.clone());
+                    self.output_items.insert(index, item);
                 }
             }
             Some(kind) if kind.starts_with("response.web_search_call.") => {

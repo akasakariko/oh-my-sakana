@@ -16,12 +16,15 @@
 //! by name as a case-insensitive volume compares names and by what entry a
 //! path reaches; [`Policy::check_write`] alone goes by name only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use cap_fs_ext::MetadataExt as _;
+#[cfg(not(unix))]
 use cap_std::ambient_authority;
+#[cfg(not(unix))]
 use cap_std::fs::Dir;
 use either::*;
 use path_clean::PathClean;
@@ -103,9 +106,9 @@ impl ReadMode {
                 home.map_or_else(
                     || within_roots(p.as_ref(), &collected),
                     |home| {
-                        !within_secret_subpath(p.as_ref(), &home)
-                            && (within_roots(p.as_ref(), &collected)
-                                || p.as_ref().starts_with(home))
+                        let cleaned = p.as_ref().clean();
+                        (within_roots_cleaned(&cleaned, &collected) || cleaned.starts_with(&home))
+                            && !within_secret_subpath(&cleaned, &home)
                     },
                 )
             }
@@ -209,8 +212,26 @@ impl Policy {
 
     /// May the tools read `path`? `path` must be absolute and normalized.
     pub fn check_read(&self, path: &Path) -> bool {
-        self.read_mode.check(path, &self.workspaces)
-            && (!self.workspace_reads_only || within_roots(path, &self.workspaces))
+        (!self.workspace_reads_only || within_roots(path, &self.workspaces))
+            && self.read_mode.check(path, &self.workspaces)
+    }
+
+    /// Prepare immutable names for repeated lexical checks. Filesystem-derived
+    /// identities and access decisions must not outlive a single check.
+    pub fn read_checker(&self) -> impl Fn(&Path) -> bool + '_ {
+        let checker = ReadChecker::new(
+            self.read_mode.clone(),
+            self.workspace_reads_only,
+            self.workspaces.clone(),
+            dirs::home_dir(),
+        );
+        move |path| {
+            if checker.home == dirs::home_dir() {
+                checker.check(path)
+            } else {
+                self.check_read(path)
+            }
+        }
     }
 
     /// May the tools write `path`? `path` must be absolute and normalized.
@@ -411,27 +432,27 @@ impl Policy {
         if !self.check_read(path) {
             return Err(deny());
         }
-        let check = self.resolved_read_check();
+        let resolved = self.resolved_read_check();
         let real = resolve_symlinks(path)
-            .filter(|real| check(real))
+            .filter(|real| resolved(real))
             .ok_or_else(deny)?;
         open_nofollow(&real).with_context(|| format!("open {}", path.display()))
     }
 
     /// Check the actual path a reader will open against the policy's own
     /// canonical roots and home. Call after the lexical check and use a
-    /// no-follow open on the very same path. A broker can reuse one snapshot
-    /// of the resolved roots across a directory listing.
+    /// no-follow open on the very same path. In a listing, each name must
+    /// still pass the policy for the current resolved roots and home.
     pub(crate) fn resolved_read_check(&self) -> impl Fn(&Path) -> bool + '_ {
-        let roots: Vec<PathBuf> = self
-            .workspaces
-            .iter()
-            .filter_map(|root| resolve_symlinks(root))
-            .collect();
-        let home = dirs::home_dir().map(|home| resolve_symlinks(&home).unwrap_or(home));
         move |real| {
+            let roots: Vec<PathBuf> = self
+                .workspaces
+                .iter()
+                .filter_map(|root| resolve_symlinks(root))
+                .collect();
+            let home = dirs::home_dir().map(|home| resolve_symlinks(&home).unwrap_or(home));
             (!self.workspace_reads_only || within_roots(real, &roots))
-                && self.read_mode.check_under_home(real, &roots, home.clone())
+                && self.read_mode.check_under_home(real, &roots, home)
         }
     }
 
@@ -529,7 +550,141 @@ where
     Q: AsRef<Path>,
 {
     let path = path.as_ref().clean();
-    roots.into_iter().any(|root| path.starts_with(root))
+    within_roots_cleaned(&path, roots)
+}
+
+fn within_roots_cleaned<I, Q>(cleaned: &Path, roots: I) -> bool
+where
+    I: IntoIterator<Item = Q>,
+    Q: AsRef<Path>,
+{
+    roots.into_iter().any(|root| cleaned.starts_with(root))
+}
+
+/// Immutable, lexical preparation only. Neither filesystem identities nor
+/// parent classifications are stable across entries in a directory scan.
+struct SecretFloor {
+    home: PathBuf,
+    subpaths: &'static [&'static str],
+    folded_secrets: Vec<PathBuf>,
+}
+
+impl SecretFloor {
+    fn for_home(home: &Path) -> Self {
+        Self::with_subpaths(home, SECRET_SUBPATHS)
+    }
+
+    fn with_subpaths(home: &Path, subpaths: &'static [&'static str]) -> Self {
+        let home = home.clean();
+        let folded_secrets = subpaths
+            .iter()
+            .map(|sub| name_folded(&home.join(sub).clean()))
+            .collect();
+        Self {
+            home,
+            subpaths,
+            folded_secrets,
+        }
+    }
+
+    fn contains(&self, cleaned: &Path) -> bool {
+        let folded = name_folded(cleaned);
+        if self.folded_secrets.iter().any(|at| folded.starts_with(at)) {
+            return true;
+        }
+
+        // Share work for common missing prefixes only within this decision.
+        // The next candidate (even a sibling) gets fresh identities.
+        let resolved_home = resolve_symlinks(&self.home);
+        let home_anchor = resolved_home.as_deref().and_then(entry_id);
+        let mut top_missing: HashMap<&OsStr, bool> = HashMap::new();
+        let mut anchors: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
+        for sub in self.subpaths {
+            let entry = if let (Some(rhome), Some(hid)) = (&resolved_home, home_anchor) {
+                let first = Path::new(sub)
+                    .components()
+                    .next()
+                    .map(std::path::Component::as_os_str);
+                let missing = first.is_some_and(|name| {
+                    *top_missing.entry(name).or_insert_with(|| {
+                        matches!(
+                            std::fs::symlink_metadata(rhome.join(name)),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        )
+                    })
+                });
+                if missing {
+                    Some((hid, name_folded(Path::new(sub))))
+                } else {
+                    resolve_symlinks(&rhome.join(sub))
+                        .and_then(|resolved| deepest_anchor(&resolved))
+                }
+            } else {
+                resolve_symlinks(&self.home.join(sub))
+                    .and_then(|resolved| deepest_anchor(&resolved))
+            };
+            if let Some((anchor, names)) = entry {
+                anchors.entry(anchor).or_default().push(names);
+            }
+        }
+        matches_current_anchors(cleaned, &anchors)
+    }
+}
+
+struct ReadChecker {
+    read_mode: ReadMode,
+    workspace_reads_only: bool,
+    roots: Vec<PathBuf>,
+    home: Option<PathBuf>,
+    secret_floor: Option<SecretFloor>,
+}
+
+impl ReadChecker {
+    fn new(
+        read_mode: ReadMode,
+        workspace_reads_only: bool,
+        roots: Vec<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> Self {
+        let secret_floor = if read_mode == ReadMode::WorkspaceAndConfinedHome {
+            home.as_deref().map(SecretFloor::for_home)
+        } else {
+            None
+        };
+        Self {
+            read_mode,
+            workspace_reads_only,
+            roots,
+            home,
+            secret_floor,
+        }
+    }
+
+    fn check(&self, path: &Path) -> bool {
+        let cleaned = path.clean();
+        if self.workspace_reads_only && !within_roots_cleaned(&cleaned, &self.roots) {
+            return false;
+        }
+        match self.read_mode {
+            ReadMode::Denied => false,
+            ReadMode::Full => true,
+            ReadMode::Workspace => within_roots_cleaned(&cleaned, &self.roots),
+            ReadMode::WorkspaceAndConfinedHome => match (&self.home, &self.secret_floor) {
+                (Some(home), Some(floor)) => {
+                    (within_roots_cleaned(&cleaned, &self.roots) || cleaned.starts_with(home))
+                        && !floor.contains(&cleaned)
+                }
+                _ => within_roots_cleaned(&cleaned, &self.roots),
+            },
+            ReadMode::WorkspaceAndHome => {
+                within_roots_cleaned(&cleaned, &self.roots)
+                    || self
+                        .home
+                        .as_deref()
+                        .is_some_and(|home| cleaned.starts_with(home))
+            }
+        }
+    }
 }
 
 /// The trap files of `root`.
@@ -555,7 +710,11 @@ fn within_protected_subpath(path: &Path, protected: &[PathBuf]) -> bool {
 /// it is not `.cargo` there: the accepted cost of deciding without asking
 /// the volume.
 pub(crate) fn name_folded(path: &Path) -> PathBuf {
-    let folded = path.to_string_lossy().to_uppercase().to_lowercase();
+    let lossy = path.to_string_lossy();
+    if lossy.is_ascii() {
+        return PathBuf::from(lossy.to_ascii_lowercase());
+    }
+    let folded = lossy.to_uppercase().to_lowercase();
     let skipped_by_hfs = |c| {
         matches!(
             c,
@@ -571,21 +730,46 @@ pub(crate) fn name_folded(path: &Path) -> PathBuf {
 /// existing entry under a spelling only the volume knows, another name of
 /// a protected file, and the real place of a symlinked one.
 fn within_protected_entry(path: &Path, protected: &[PathBuf]) -> bool {
-    let protected: Vec<_> = protected
-        .iter()
-        .filter_map(|at| anchors(&resolve_symlinks(at)?).next())
-        .collect();
-    anchors(path).any(|(entry, below)| {
-        protected
-            .iter()
-            .any(|(anchor, names)| *anchor == entry && below.starts_with(names))
-    })
+    let mut protected_anchors: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
+    for at in protected {
+        if let Some((anchor, names)) =
+            resolve_symlinks(at).and_then(|resolved| deepest_anchor(&resolved))
+        {
+            protected_anchors.entry(anchor).or_default().push(names);
+        }
+    }
+    matches_current_anchors(path, &protected_anchors)
 }
 
-/// Each entry on the way to `path` that exists, deepest first, by device and
-/// inode, with the folded names from there down to `path`.
-fn anchors(path: &Path) -> impl Iterator<Item = ((u64, u64), PathBuf)> + '_ {
-    path.ancestors().filter_map(move |above| {
+fn matches_current_anchors(
+    path: &Path,
+    protected_anchors: &HashMap<(u64, u64), Vec<PathBuf>>,
+) -> bool {
+    if protected_anchors.is_empty() {
+        return false;
+    }
+    for above in path.ancestors() {
+        let Some(id) = entry_id(above) else {
+            continue;
+        };
+        let Some(tails) = protected_anchors.get(&id) else {
+            continue;
+        };
+        let Ok(below) = path.strip_prefix(above) else {
+            continue;
+        };
+        let below = name_folded(below);
+        if tails.iter().any(|names| below.starts_with(names)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deepest existing entry on the way to `path`, by device and inode, with the
+/// folded names from there down to `path`.
+fn deepest_anchor(path: &Path) -> Option<((u64, u64), PathBuf)> {
+    path.ancestors().find_map(|above| {
         let below = path.strip_prefix(above).ok()?;
         Some((entry_id(above)?, name_folded(below)))
     })
@@ -593,6 +777,16 @@ fn anchors(path: &Path) -> impl Iterator<Item = ((u64, u64), PathBuf)> + '_ {
 
 /// The device and inode of the directory entry at `path`: of a link itself,
 /// not of its target.
+#[cfg(unix)]
+fn entry_id(path: &Path) -> Option<(u64, u64)> {
+    let _ = (path.parent()?, path.file_name()?);
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// The device and inode of the directory entry at `path`: of a link itself,
+/// not of its target.
+#[cfg(not(unix))]
 fn entry_id(path: &Path) -> Option<(u64, u64)> {
     let dir = Dir::open_ambient_dir(path.parent()?, ambient_authority()).ok()?;
     let meta = dir.symlink_metadata(path.file_name()?).ok()?;
@@ -602,9 +796,8 @@ fn entry_id(path: &Path) -> Option<(u64, u64)> {
 /// Whether `path` falls under the credential floor in `home`, under any
 /// spelling of its names or at its symlink-resolved location.
 fn within_secret_subpath(path: &Path, home: &Path) -> bool {
-    let path = path.clean();
-    let secrets: Vec<_> = SECRET_SUBPATHS.iter().map(|sub| home.join(sub)).collect();
-    within_protected_subpath(&path, &secrets) || within_protected_entry(&path, &secrets)
+    let cleaned = path.clean();
+    SecretFloor::for_home(home).contains(&cleaned)
 }
 
 /// The trap files of a root that IS a git dir itself.
@@ -1353,5 +1546,99 @@ mod tests {
         assert!(rw.writable_paths().unwrap().contains(&root));
         assert!(!ro.writable_paths().unwrap().contains(&root));
         assert!(ro.protected_paths().is_empty());
+    }
+
+    #[test]
+    fn prepared_names_do_not_retain_a_retired_directory_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let reserved = home.join("reserved-empty");
+        let retired = tmp.path().join("retired-empty");
+        std::fs::create_dir_all(&reserved).unwrap();
+
+        // An empty synthetic directory and a neutral rule; no contents are
+        // opened. A retired identity must not hide an ordinary directory.
+        let floor = SecretFloor::with_subpaths(&home, &["reserved-empty"]);
+        assert!(floor.contains(&reserved));
+        std::fs::rename(&reserved, &retired).unwrap();
+        assert!(!floor.contains(&retired));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_checker_recognizes_current_workspace_destination() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        symlink(&first, &workspace).unwrap();
+        let policy = Policy::new(ReadMode::Workspace, WriteMode::Denied, [workspace.clone()]);
+        let check = policy.resolved_read_check();
+        assert!(check(&std::fs::canonicalize(&first).unwrap()));
+
+        // A normal workspace move during a long listing should not hide
+        // the new, currently authorized destination.
+        std::fs::remove_file(&workspace).unwrap();
+        symlink(&second, &workspace).unwrap();
+        assert!(check(&std::fs::canonicalize(&second).unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_checker_matches_check_read_across_secret_aliases_and_boundary_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("workspace");
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(home.join(".config/safe")).unwrap();
+        std::fs::create_dir_all(home.join(".config/gh")).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&vault).unwrap();
+
+        std::fs::write(home.join(".netrc"), "token").unwrap();
+        std::fs::write(home.join(".config/safe/ok.toml"), "ok").unwrap();
+        std::fs::write(home.join(".config/gh/hosts.yml"), "secret").unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn f() {}").unwrap();
+        std::fs::write(vault.join("credentials"), "key").unwrap();
+        symlink(&vault, home.join(".aws")).unwrap();
+        std::fs::hard_link(home.join(".netrc"), ws.join("src/linked_netrc")).unwrap();
+
+        let checker = ReadChecker::new(
+            ReadMode::WorkspaceAndConfinedHome,
+            false,
+            vec![ws.clone(), vault.clone()],
+            Some(home.clone()),
+        );
+        let mode = ReadMode::WorkspaceAndConfinedHome;
+        let cases = [
+            (ws.join("src/lib.rs"), true),
+            (ws.join("src/missing.rs"), true),
+            (ws.join("src/linked_netrc"), false),
+            (home.join(".config/safe/ok.toml"), true),
+            (home.join(".config/gh/hosts.yml"), false),
+            (home.join(".CONFIG/GH/hosts.yml"), false),
+            (home.join(".kube/config"), false),
+            (vault.join("credentials"), false),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                checker.check(&path),
+                expected,
+                "checker mismatch for {}",
+                path.display()
+            );
+            assert_eq!(
+                mode.check_under_home(&path, [&ws, &vault], Some(home.clone())),
+                expected,
+                "check_under_home mismatch for {}",
+                path.display()
+            );
+        }
     }
 }

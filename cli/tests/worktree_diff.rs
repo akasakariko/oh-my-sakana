@@ -1,5 +1,13 @@
 use std::{fs, path::Path, process::Command};
+#[cfg(not(unix))]
 use tempfile::tempdir;
+
+#[cfg(unix)]
+fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    // The reader expects a physical workspace path; the system temporary
+    // directory can live below a symlink (e.g. /var on macOS).
+    tempfile::tempdir_in(tempfile::env::temp_dir().canonicalize()?)
+}
 
 fn git_output(cwd: &Path, args: &[&str]) -> std::process::Output {
     Command::new("git")

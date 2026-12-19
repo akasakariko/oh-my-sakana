@@ -39,7 +39,7 @@ fn spec() -> ToolSpec {
     serde_json::from_value(json!({
         "type": "function",
         "name": UPDATE_TASKS,
-        "description": "Show the user your progress on a multi-step task in this turn. Send the full ordered checklist each time, explicitly marking each step's current status. Use concise labels and at most one active step. An empty list clears it. This does not execute steps or change the approved plan.",
+        "description": "For requests with several meaningful steps, show a checklist before starting work or as soon as the scope grows. Skip quick questions and one-step edits. Send the full ordered list with at most one active step. Update as each step starts, finishes, fails, or is skipped; revise it as work changes. Send updates before, not alongside, other work. An empty list clears it. This reports progress; it does not execute steps or change the approved plan.",
         "parameters": {
             "type": "object", "additionalProperties": false,
             "properties": {
