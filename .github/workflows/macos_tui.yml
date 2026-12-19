@@ -7,7 +7,8 @@ name: macOS TUI
 # macOS are still caught without slowing every PR.
 on:
   push:
-    branches: [main]
+    # Temporary branch-only verification. Do not merge this wrapper.
+    branches: [main, verify/118-macos-pty-once-20261219-91c3457]
     paths: &paths
       - cli/**
       - .github/workflows/macos_tui.yml
@@ -44,6 +45,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Install sccache
@@ -57,10 +61,12 @@ jobs:
       # The checked-in embedded_wasm symlinks work as-is on macOS, the same
       # way the release build uses them; no std_modules rebuild needed here.
       - name: Install cargo-nextest
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/verify/118-macos-pty-once-20261219-91c3457') }}
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
       - name: Run CLI tests
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/verify/118-macos-pty-once-20261219-91c3457') }}
         run: cargo nextest run --locked --manifest-path cli/Cargo.toml
       - name: Build CLI binary for the headless exercises
         run: cargo build --locked --manifest-path cli/Cargo.toml
@@ -74,6 +80,7 @@ jobs:
       # Each script gets a marker and a hard timeout so a future hang
       # fails in minutes and names the script.
       - name: Exercise the headless CLI
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/verify/118-macos-pty-once-20261219-91c3457') }}
         run: |
           for script in headless_resume headless_tool_status local_trace; do
             echo "::group::$script"
@@ -82,4 +89,34 @@ jobs:
             echo "::endgroup::"
           done
       - name: Exercise headless limit recovery against a local Responses server
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/verify/118-macos-pty-once-20261219-91c3457') }}
         run: perl -e 'alarm shift; exec @ARGV' 240 python3 -u cli/tests/headless_limits.py cli/target/debug/oms
+      - name: "Verify #118 PTY fixtures once (do not merge)"
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/verify/118-macos-pty-once-20261219-91c3457' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          case "$(sw_vers -productVersion)" in
+            26.*) ;;
+            *) echo 'Expected macOS 26 arm64'; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "91c3457a625be0ec9caa4c817d4360932cd56cb3"
+          git diff --quiet HEAD^ HEAD -- . ':(exclude).github/workflows/macos_tui.yml'
+          echo "Verified source tree equals PR head 91c3457a625be0ec9caa4c817d4360932cd56cb3 outside this temporary workflow"
+          python_executable="$(command -v python3)"
+          failed=0
+          for script in provider_switch turn_progress; do
+            echo "::group::$script"
+            start="$SECONDS"
+            status=0
+            env -i PATH=/bin:/usr/bin PYTHONDONTWRITEBYTECODE=1 /usr/bin/perl -e 'alarm shift; exec @ARGV' 240 \
+              "$python_executable" -u "cli/tests/$script.py" cli/target/debug/oms >/dev/null 2>&1 || status="$?"
+            echo "$script: exit=$status elapsed=$((SECONDS - start))s"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
