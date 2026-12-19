@@ -13,7 +13,7 @@ use gix_index::entry::Stage;
 use gix_object::Kind;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsStr,
     io,
     path::{Path, PathBuf},
@@ -223,13 +223,20 @@ impl Scan<'_> {
         }
     }
     fn staged(&mut self, head: &BTreeMap<String, Entry>) -> Result<()> {
-        let names: BTreeSet<_> = self
-            .index
-            .keys()
-            .chain(head.keys())
-            .chain(self.conflicts.keys())
-            .cloned()
-            .collect();
+        let mut names = Vec::new();
+        for (name, idx) in &self.index {
+            if head.get(name) != Some(idx) {
+                names.push(name.clone());
+            }
+        }
+        for name in head.keys() {
+            if !self.index.contains_key(name) {
+                names.push(name.clone());
+            }
+        }
+        names.extend(self.conflicts.keys().cloned());
+        names.sort();
+        names.dedup();
         for n in names {
             if !self.room() {
                 break;
@@ -272,19 +279,28 @@ impl Scan<'_> {
         Ok(())
     }
     fn worktree(&mut self, dir: &Dir) -> Result<()> {
-        for (n, entry) in self.index.clone() {
+        let index = std::mem::take(&mut self.index);
+        let result = self.worktree_entries(dir, &index);
+        self.index = index;
+        result
+    }
+    fn worktree_entries(&mut self, dir: &Dir, index: &BTreeMap<String, Entry>) -> Result<()> {
+        for (n, &entry) in index {
             if !self.room() {
                 break;
             }
-            if !(self.allowed)(&self.root.join(&n)) {
+            if !(self.allowed)(&self.root.join(n)) {
                 continue;
             }
             if !entry.regular() {
                 self.partial = true;
                 continue;
             }
-            let path = Path::new(&n);
-            let working = match fs::read_file(dir, path, TEXT) {
+            // Resolve from the anchored root for each permitted path. A
+            // previous parent handle or failure may describe an older tree.
+            // Index stat data can describe a clean, converted checkout (e.g.
+            // CRLF), not the raw blob bytes promised by this view.
+            let working = match fs::read_file(dir, Path::new(n), TEXT) {
                 Ok(b) => Some(b),
                 Err(e)
                     if matches!(
@@ -300,7 +316,7 @@ impl Scan<'_> {
                     self.partial = true;
                     self.report.changes.push(Change::summary(
                         "unreviewed",
-                        &n,
+                        n,
                         "working file unavailable; change not determined",
                     ));
                     continue;
@@ -316,7 +332,7 @@ impl Scan<'_> {
                     if let Some(detail) = &mode {
                         self.report
                             .changes
-                            .push(Change::summary("unstaged", &n, detail));
+                            .push(Change::summary("unstaged", n, detail));
                     }
                     continue;
                 }
@@ -327,7 +343,7 @@ impl Scan<'_> {
             let change = match self.blob(Some(entry)) {
                 Ok(a) => Change::compare(
                     "unstaged",
-                    &n,
+                    n,
                     &a,
                     working
                         .as_ref()
@@ -335,7 +351,7 @@ impl Scan<'_> {
                         .unwrap_or_default(),
                     detail.as_deref(),
                 ),
-                Err(_) => Change::summary("unstaged", &n, "bounded preview unavailable")
+                Err(_) => Change::summary("unstaged", n, "bounded preview unavailable")
                     .with_detail(detail.as_deref()),
             };
             self.report.changes.push(change);
@@ -399,6 +415,12 @@ impl Scan<'_> {
                 continue;
             }
             let kind = entry.file_type()?;
+            let name = index_path(&path)?;
+            if !kind.is_dir()
+                && (self.index.contains_key(&name) || self.conflicts.contains_key(&name))
+            {
+                continue;
+            }
             if rules
                 .iter()
                 .rev()
@@ -408,7 +430,6 @@ impl Scan<'_> {
             {
                 continue;
             }
-            let name = index_path(&path)?;
             // A directory can replace an indexed file: the file disappeared,
             // but its new children are untracked. Never enter submodules.
             // A conflicted path has index entries but no stage-zero entry.
