@@ -20,6 +20,8 @@ import termios
 import threading
 import time
 
+from pty_diagnostics import diagnostic_mark, start
+
 class Endpoint(http.server.ThreadingHTTPServer):
     def __init__(self, label, window, effort):
         super().__init__(("127.0.0.1", 0), Handler)
@@ -96,7 +98,9 @@ def exercise(binary, a, b, root):
            "A_KEY": a.key, "B_KEY": b.key}
     # Fail immediately if the selected provider relies on the other's ID or auth.
     def headless(args):
+        diagnostic_mark("provider.headless.begin")
         proc = subprocess.run([binary, *args], cwd=work, env=env, capture_output=True, timeout=120)
+        diagnostic_mark("provider.headless.end")
         assert proc.returncode == 0, "headless command failed"
         return proc.stdout + proc.stderr
 
@@ -113,13 +117,16 @@ def exercise(binary, a, b, root):
     old_id = next(e[2] for e in a.events if e[0] == "/responses")
     a.events.clear()
 
+    diagnostic_mark("provider.interactive.fork.begin")
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(work)
         os.execve(binary, [binary], env)
+    diagnostic_mark("provider.interactive.fork.return", pid=pid)
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
     screen = bytearray()
     def wait(predicate, what):
+        diagnostic_mark("provider.interactive.wait")
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             if predicate():
@@ -207,22 +214,30 @@ def exercise(binary, a, b, root):
                 if path.is_file():
                     assert key not in path.read_bytes(), "credential appeared in persisted state"
     finally:
+        diagnostic_mark("provider.interactive.kill.begin", pid=pid)
         try:
             os.kill(pid, 9)
         except ProcessLookupError:
             pass
+        diagnostic_mark("provider.interactive.waitpid.begin", pid=pid)
         os.waitpid(pid, 0)
+        diagnostic_mark("provider.interactive.waitpid.end")
+        diagnostic_mark("provider.interactive.close.begin")
         os.close(master)
+        diagnostic_mark("provider.interactive.close.end")
 
     def resume_turn(args, expected, marker):
         # Check the CLI launch path independently of the live /resume picker.
+        diagnostic_mark("provider.resume.fork.begin")
         pid, master = pty.fork()
         if pid == 0:
             os.chdir(work)
             os.execve(binary, [binary, *args], env)
+        diagnostic_mark("provider.resume.fork.return", pid=pid)
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
         history = bytearray()
         try:
+            diagnostic_mark("provider.resume.wait")
             sent = False
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -238,12 +253,17 @@ def exercise(binary, a, b, root):
                     sent = True
             raise AssertionError("named resume did not reach the expected provider")
         finally:
+            diagnostic_mark("provider.resume.kill.begin", pid=pid)
             try:
                 os.kill(pid, 9)
             except ProcessLookupError:
                 pass
+            diagnostic_mark("provider.resume.waitpid.begin", pid=pid)
             os.waitpid(pid, 0)
+            diagnostic_mark("provider.resume.waitpid.end")
+            diagnostic_mark("provider.resume.close.begin")
             os.close(master)
+            diagnostic_mark("provider.resume.close.end")
 
     resume_turn(["resume", old_id], a, "confirmed-resumed-at-a")
     # A changed URL behind the same alias cannot silently receive the transcript.
@@ -343,11 +363,18 @@ def removed_provider_cold_cache(binary, server, root):
 
 
 if __name__ == "__main__":
+    start()
     with Endpoint("a", 16000, "low") as first, Endpoint("b", 64000, "high") as second:
         with tempfile.TemporaryDirectory() as tmp:
             binary = os.path.abspath(sys.argv[1])
+            diagnostic_mark("provider.exercise.begin")
             exercise(binary, first, second, pathlib.Path(tmp))
+            diagnostic_mark("provider.exercise.end")
+            diagnostic_mark("provider.legacy.begin")
             legacy_slug(binary, second, pathlib.Path(tmp))
+            diagnostic_mark("provider.legacy.end")
+            diagnostic_mark("provider.cold-cache.begin")
             removed_provider_cold_cache(binary, second, pathlib.Path(tmp))
+            diagnostic_mark("provider.cold-cache.end")
     print("PASS: same-session provider switch, picker, qualified headless and saved selection, "
           "independent auth, history, effort, quota, and catalog windows")

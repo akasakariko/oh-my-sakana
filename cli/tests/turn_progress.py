@@ -15,6 +15,8 @@ import termios
 import threading
 import time
 
+from pty_diagnostics import diagnostic_mark, start
+
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -105,15 +107,18 @@ def exercise(binary, root, server):
     env = dict(HOME=str(root), PATH=os.defpath, TERM="xterm-256color", SAKANA_HOME=str(config),
                SAKANA_MODEL="local", SAKANA_PROVIDER="fixture", SAKANA_THEME="dark",
                SAKANA_AUTO_COMPACT_TOKEN_LIMIT="9000")
+    diagnostic_mark("progress.interactive.fork.begin")
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(work)
         os.execve(binary, [binary, "--no-web-search"], env)
+    diagnostic_mark("progress.interactive.fork.return", pid=pid)
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
         pending = bytearray()
 
         def wait_for(text):
+            diagnostic_mark("progress.interactive.wait")
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
                 # The renderer rewrites rows, coloring individual letters in the label.
@@ -141,8 +146,13 @@ def exercise(binary, root, server):
             # Discard already queued animation/output before asking for a
             # full repaint. Inspect the status after the latest composer, not
             # a transient Compacting… label in the transcript or earlier frames.
+            diagnostic_mark("progress.footer.drain.begin")
+            reported_eof = False
             while select.select([fd], [], [], 0)[0]:
-                os.read(fd, 65536)
+                if not os.read(fd, 65536) and not reported_eof:
+                    diagnostic_mark("progress.footer.drain.eof")
+                    reported_eof = True
+            diagnostic_mark("progress.footer.drain.end")
             pending.clear()
             if struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(8)))[1] == columns:
                 columns += 1
@@ -170,6 +180,7 @@ def exercise(binary, root, server):
                     if r["type"] == "token_usage"]
 
         def wait_usage(after, check):
+            diagnostic_mark("progress.usage.wait")
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 for r in usage_rows()[after:]:
@@ -223,12 +234,17 @@ def exercise(binary, root, server):
     finally:
         for gate in server.gates:
             gate.set()
+        diagnostic_mark("progress.interactive.kill.begin", pid=pid)
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        diagnostic_mark("progress.interactive.waitpid.begin", pid=pid)
         os.waitpid(pid, 0)
+        diagnostic_mark("progress.interactive.waitpid.end")
+        diagnostic_mark("progress.interactive.close.begin")
         os.close(fd)
+        diagnostic_mark("progress.interactive.close.end")
 
     # Reopen a persisted session. Budget data may replay but the new live
     # binding must see a measured prompt before the footer reports usage.
@@ -236,10 +252,12 @@ def exercise(binary, root, server):
     assert len(logs) == 1, logs
     for model, mode in [("local", "resume"), ("second", "cross"),
                         ("local", "compact"), ("local", "budget")]:
+        diagnostic_mark("progress.resume.fork.begin")
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(work)
             os.execve(binary, [binary, "--model", model, "--no-web-search", "resume", logs[0].stem], env)
+        diagnostic_mark("progress.resume.fork.return", pid=pid)
         try:
             pending = bytearray()
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
@@ -280,15 +298,21 @@ def exercise(binary, root, server):
                 wait_for("Compacted ")
                 wait_usage(mark, lambda r: "measurement" not in r)
         finally:
+            diagnostic_mark("progress.resume.kill.begin", pid=pid)
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            diagnostic_mark("progress.resume.waitpid.begin", pid=pid)
             os.waitpid(pid, 0)
+            diagnostic_mark("progress.resume.waitpid.end")
+            diagnostic_mark("progress.resume.close.begin")
             os.close(fd)
+            diagnostic_mark("progress.resume.close.end")
 
 
 if __name__ == "__main__":
+    start()
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.phase = "unmetered"
         server.gates = [threading.Event() for _ in range(5)]
@@ -296,5 +320,7 @@ if __name__ == "__main__":
         try:
             exercise(str(Path(sys.argv[1]).resolve()), Path(tmp), server)
         finally:
+            diagnostic_mark("progress.server.shutdown.begin")
             server.shutdown()
+            diagnostic_mark("progress.server.shutdown.end")
     print("PASS: live turn totals, retry reasoning, unmetered footer, model switching, restart/resume, compaction remeasurement and independent budgets")
