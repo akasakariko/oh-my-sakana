@@ -25,23 +25,7 @@ pub struct NativeCertHooks;
 
 fn client_config() -> Arc<rustls::ClientConfig> {
     static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    Arc::clone(CFG.get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-
-        // native certs
-        let loaded = rustls_native_certs::load_native_certs();
-        for cert in loaded.certs {
-            let _ = roots.add(cert);
-        }
-
-        // plus, webpki Mozilla roots.
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    }))
+    Arc::clone(CFG.get_or_init(|| Arc::new(crate::client::http::shared_tls_config())))
 }
 
 impl WasiHttpHooks for NativeCertHooks {

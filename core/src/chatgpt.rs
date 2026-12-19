@@ -40,6 +40,7 @@ pub fn account() -> Result<String> {
 fn http() -> Result<Client> {
     Ok(Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .use_preconfigured_tls(crate::client::http::shared_tls_config())
         .timeout(Duration::from_secs(30))
         .build()?)
 }

@@ -75,20 +75,28 @@ pub struct Client {
     client_name: Option<HeaderValue>,
 }
 
-pub fn shared_http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
-            .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
-            .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
-            .http2_keep_alive_while_idle(true)
-            .http2_adaptive_window(true)
-            .build()
-            .expect("default reqwest client must build")
+/// Process-wide rustls client configuration loaded once from the native OS
+/// trust store plus bundled webpki roots. Sharing the TLS config (rather than
+/// a single `reqwest::Client`) avoids reloading Keychain/OS root certificates
+/// on every client build while keeping each client's connection pool scoped to
+/// its own Tokio runtime.
+pub fn shared_tls_config() -> rustls::ClientConfig {
+    static TLS: std::sync::LazyLock<rustls::ClientConfig> = std::sync::LazyLock::new(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let loaded = rustls_native_certs::load_native_certs();
+        for cert in loaded.certs {
+            let _ = roots.add(cert);
+        }
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("default rustls protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
     });
-    &CLIENT
+    TLS.clone()
 }
 
 impl Client {
@@ -113,7 +121,17 @@ impl Client {
     fn build(base_url: String, auth: Auth, model: String) -> Self {
         Self {
             summary_body: None,
-            http: shared_http_client().clone(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .use_preconfigured_tls(shared_tls_config())
+                .connect_timeout(CONNECT_TIMEOUT)
+                .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
+                .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+                .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+                .http2_keep_alive_while_idle(true)
+                .http2_adaptive_window(true)
+                .build()
+                .expect("default reqwest client must build"),
             base_url: base_url.trim_end_matches('/').to_owned(),
             auth,
             preset: None,

@@ -370,7 +370,12 @@ impl Provider {
         } else {
             &url
         };
-        let mut request = crate::client::http::shared_http_client().get(url);
+        let mut request = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .use_preconfigured_tls(crate::client::http::shared_tls_config())
+            .build()
+            .expect("default HTTP client")
+            .get(url);
         let public_catalog =
             rel_path == "models" && self.preset.is_some_and(Preset::public_catalog);
         if !public_catalog && !api_key.trim().is_empty() {
