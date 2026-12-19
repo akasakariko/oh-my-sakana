@@ -253,15 +253,21 @@ pub(super) fn tool_card(
     } else {
         (edits::EDIT_CONTEXT, Some(cwd))
     };
-    let edit = edits::preview(
-        tool,
-        args,
-        context,
-        edit_cwd,
-        result.filter(|_| status == CardStatus::Ok && !matches!(detail, Detail::Header)),
-    );
-    let (input, input_is_path) = match &edit {
-        Some(edit) => (edit.header.clone(), true),
+    let (edit, header) = if matches!(detail, Detail::Header) {
+        (None, edits::header(tool, args, cwd))
+    } else {
+        let edit = edits::preview(
+            tool,
+            args,
+            context,
+            edit_cwd,
+            result.filter(|_| status == CardStatus::Ok),
+        );
+        let header = edit.as_ref().map(|e| e.header.clone());
+        (edit, header)
+    };
+    let (input, input_is_path) = match header {
+        Some(header) => (header, true),
         None if open => (every_arg(args), false),
         None => match lead_path(args, cwd) {
             Some(path) => (one_line(&path), true),
@@ -896,9 +902,9 @@ pub(super) fn activity_preview(tool: &str, args: &str, cwd: &Path) -> Option<Str
                 .as_str()
                 .map(command_preview)
         }
-        "apply_patch" => edits::preview(tool, args, 0, Some(cwd), None)
-            .filter(|edit| !edit.header.chars().any(char::is_control))
-            .map(|edit| one_line_clip(&edit.header, 80)),
+        "apply_patch" => edits::header(tool, args, cwd)
+            .filter(|label| !label.chars().any(char::is_control))
+            .map(|label| one_line_clip(&label, 80)),
         "read_file" | "read_image" | "read_skill" | "edit_file" | "write_file" => {
             lead_path(args, cwd)
                 .filter(|path| !path.chars().any(char::is_control))

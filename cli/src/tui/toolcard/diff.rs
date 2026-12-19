@@ -90,7 +90,11 @@ fn paint(
     let code_width = width.saturating_sub(rail.width() + usize::from(gutter > 0) + gutter + 1);
     let clean = edits::literal(&row.text);
     if row.mark == '@' {
-        let label = format!("@@ {clean} @@");
+        let label = if clean.is_empty() {
+            "@@".to_owned()
+        } else {
+            format!("@@ {clean} @@")
+        };
         let pieces = if open {
             markdown::wrap_plain(&label, width.saturating_sub(rail.width()))
         } else {

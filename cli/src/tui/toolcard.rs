@@ -282,7 +282,7 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // end the row; a long input gives way to them rather than pushing them
     // off the edge.
     let mut facts: Vec<Span<'static>> = Vec::new();
-    if !open {
+    if matches!(view.detail, Detail::Row) {
         if let Some(file) = edit.filter(|e| e.files.len() == 1).map(|e| &e.files[0]) {
             let stats = format!("  {}", file.stats());
             // Don't squeeze the filename out of a narrow header for stats.
@@ -858,6 +858,48 @@ mod tests {
             ..ok_card("a.rs", None, 48)
         });
         assert!(!flat(&safe).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn inline_review_keeps_interior_matches_as_context() {
+        let args = serde_json::json!({"file_path":"a.rs","old_string":"a=1\nanchor\nb=2\n","new_string":"a=3\nanchor\nb=4\n"}).to_string();
+        let result = "The file a.rs has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n     1\ta=3\n     2\tanchor\n     3\tb=4\n     4\t";
+        let edit = crate::tui::edits::preview("edit_file", &args, 3, None, Some(result)).unwrap();
+        let lines = render(CardView {
+            diff: Some(&edit),
+            ..ok_card("a.rs", None, 80)
+        });
+        assert_eq!(
+            flat(&lines),
+            "◆ bash  a.rs  +2 −2  1.2s\n│ 1 -a=1\n│ 1 +a=3\n│ 2  anchor\n│ 3 -b=2\n│ 3 +b=4"
+        );
+        assert_eq!(lines[3].style.bg, None);
+    }
+
+    #[test]
+    fn inline_review_keeps_unlabeled_v4a_hunks_separate() {
+        let edit = patch("*** Update File: a.rs\n@@\n-oldA\n+newA\n@@\n-oldB\n+newB");
+        let lines = render(CardView {
+            diff: Some(&edit),
+            ..ok_card("a.rs", None, 80)
+        });
+        assert_eq!(
+            flat(&lines),
+            "◆ bash  a.rs  +2 −2  1.2s\n│ -oldA\n│ +newA\n│ @@\n│ -oldB\n│ +newB"
+        );
+    }
+
+    #[test]
+    fn inline_review_keeps_the_verified_whole_line_and_adjacent_context() {
+        let args = serde_json::json!({"file_path":"a.rs","old_string":"OLD","new_string":"NEW"})
+            .to_string();
+        let report = "The file a.rs has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n     1\tfn demo() {\n     2\t    let x = NEW;\n     3\t}\n     4\t";
+        let edit = crate::tui::edits::preview("edit_file", &args, 3, None, Some(report)).unwrap();
+        let lines = render(CardView {
+            diff: Some(&edit),
+            ..ok_card("a.rs", None, 80)
+        });
+        assert_eq!(flat(&lines), "◆ bash  a.rs  +1 −1  1.2s\n│ 1  fn demo() {\n│ 2 -    let x = OLD;\n│ 2 +    let x = NEW;\n│ 3  }");
     }
 
     /// The shell tool's exit code and timing are for the model; the row says
