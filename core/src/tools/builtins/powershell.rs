@@ -9,7 +9,7 @@ use anyhow::Context;
 use base64::Engine as _;
 use path_clean::PathClean;
 
-use super::process_output::collect;
+use super::process_output::{collect, NativeShellOutput};
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
 use crate::error::ToolCancelled;
@@ -17,7 +17,7 @@ use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
 use crate::tools::registry::ModuleSpec;
-use crate::tools::tooldefs::{ToolImpl, ToolOutput};
+use crate::tools::tooldefs::ToolImpl;
 use crate::tools::ToolCapability;
 
 pub(super) struct PowerShellModule;
@@ -59,7 +59,7 @@ define_tool!(
     },
     required = ["command"],
     spec_fn = powershell_spec,
-    async fn powershell(args, cwd, policy, cancel) {
+    async fn powershell(args, cwd, policy, cancel) -> NativeShellOutput {
         if cancel.is_cancelled() { anyhow::bail!(ToolCancelled("cancelled")); }
         let workdir = args
             .workdir
@@ -93,7 +93,7 @@ define_tool!(
             // Dropped on cancel or timeout: kills everything the script started.
             let tree = ProcessTree::of(&child);
             let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-            let wait = async { Ok(child.wait().await?.code().unwrap_or(-1)) };
+            let wait = async { child.wait().await.map(|s| s.code()) };
             let ran = collect(stdout, stderr, wait, &cancel, timeout).await?;
             tree.release();
             ran
@@ -104,20 +104,12 @@ define_tool!(
             let line = format!("{} -EncodedCommand {encoded}", sandbox::powershell_prefix()?);
             let mut child = sandbox::spawn(&policy, dirs::home_dir().as_deref(), &workdir, &line)?;
             let (stdout, stderr) = (child.take_stdout(), child.take_stderr());
-            collect(stdout, stderr, child.wait(), &cancel, timeout).await?
+            let wait = async { child.wait().await.map(Some) };
+            collect(stdout, stderr, wait, &cancel, timeout).await?
         };
-        Ok(ToolOutput {
-            // Keep the same transcript header as bash for replay and the UI.
-            output: format!(
-                "exit code {code}\nelapsed {:.1}s\n{}{}",
-                started.elapsed().as_secs_f64(),
-                stdout.render("stdout"),
-                stderr.render("stderr"),
-            ),
-            exit_code: Some(code),
-            used: Vec::new(),
-            images: Vec::new(),
-        })
+        Ok(NativeShellOutput::from_capture(
+            code, started.elapsed(), stdout, stderr,
+        ))
     }
 );
 
@@ -130,7 +122,27 @@ mod tests {
     use crate::client::LlmClient;
     use crate::constants::tool::CAPTURE_MAX_BYTES;
     use crate::policy::Policy;
+    use crate::tools::tooldefs::{ToolArgs, ToolOutput};
     use tokio_util::sync::CancellationToken;
+
+    async fn powershell(args: ToolArgs) -> anyhow::Result<ToolOutput> {
+        super::powershell(args).await.map(|result| result.tool)
+    }
+
+    #[tokio::test]
+    async fn windows_native_shell_preserves_a_real_minus_one_exit() {
+        let output = super::powershell(tool_args(
+            r#"{"command":"exit -1"}"#,
+            &cwd(),
+            &nopolicy(),
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(output.code, Some(-1));
+        assert_eq!(output.tool.exit_code, Some(-1));
+    }
 
     async fn run(command: &str, policy: &Policy) -> anyhow::Result<ToolOutput> {
         let args = serde_json::json!({ "command": command }).to_string();

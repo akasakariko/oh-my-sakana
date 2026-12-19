@@ -32,7 +32,7 @@ mod tasks;
 #[cfg(test)]
 mod testing;
 
-pub(crate) use process_output::CommandTimeout;
+pub(crate) use process_output::{CommandTimeout, NativeShellOutput};
 
 use std::sync::Arc;
 

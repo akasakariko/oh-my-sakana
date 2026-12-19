@@ -6,14 +6,14 @@ use std::sync::Arc;
 use anyhow::Context;
 use path_clean::PathClean;
 
-use super::process_output::collect;
+use super::process_output::{collect, NativeShellOutput};
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
 use crate::tools::registry::ModuleSpec;
-use crate::tools::tooldefs::{ToolImpl, ToolOutput};
+use crate::tools::tooldefs::ToolImpl;
 use crate::tools::ToolCapability;
 
 pub(super) struct ShellModule;
@@ -53,7 +53,7 @@ define_tool!(
     },
     required = ["command"],
     spec_fn = bash_spec,
-    async fn bash(args, cwd, policy, cancel) {
+    async fn bash(args, cwd, policy, cancel) -> NativeShellOutput {
         let workdir = args
             .workdir
             .map_or_else(|| cwd.clone(), |w| cwd.join(&w).clean());
@@ -82,22 +82,12 @@ define_tool!(
             std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let wait = async { child.wait().await.map(|s| s.code().unwrap_or(-1)) };
+        let wait = async { child.wait().await.map(|s| s.code()) };
         let (stdout, stderr, code) = collect(stdout, stderr, wait, &cancel, timeout).await?;
         tree.release();
-        Ok(ToolOutput {
-            // Line 1 must stay `exit code N`: cli's transcript replay parses it.
-            // Line 2 is `elapsed N.Ns`, timed from spawn so sandbox setup counts.
-            output: format!(
-                "exit code {code}\nelapsed {:.1}s\n{}{}",
-                started.elapsed().as_secs_f64(),
-                stdout.render("stdout"),
-                stderr.render("stderr"),
-            ),
-            exit_code: Some(code),
-            used: Vec::new(),
-            images: Vec::new(),
-        })
+        Ok(NativeShellOutput::from_capture(
+            code, started.elapsed(), stdout, stderr,
+        ))
     }
 );
 
@@ -114,6 +104,11 @@ mod tests {
     use crate::client::LlmClient;
     use crate::constants::tool::CAPTURE_MAX_BYTES;
     use crate::process_tree::testing::{is_running, stops_running};
+    use crate::tools::tooldefs::{ToolArgs, ToolOutput};
+
+    async fn bash(args: ToolArgs) -> anyhow::Result<ToolOutput> {
+        super::bash(args).await.map(|result| result.tool)
+    }
 
     #[tokio::test]
     #[ignore = "flaky test"]

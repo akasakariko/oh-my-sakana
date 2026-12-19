@@ -43,10 +43,24 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Indexed {
+    entry: Entry,
+    intent_to_add: bool,
+}
+
+impl Indexed {
+    // `git add -N` records a path, not staged file contents. If HEAD
+    // contains this path, its staged removal is still real.
+    fn staged(self) -> Option<Entry> {
+        (!self.intent_to_add).then_some(self.entry)
+    }
+}
+
 struct Scan<'a> {
     root: &'a Path,
     allowed: &'a dyn Fn(&Path) -> bool,
-    index: BTreeMap<String, Entry>,
+    index: BTreeMap<String, Indexed>,
     // Nonzero index stages are alternative versions, not normal staged files.
     conflicts: BTreeMap<String, u8>,
     store: Store,
@@ -190,21 +204,24 @@ impl Scan<'_> {
                 "Unsupported index path"
             );
             ensure!(
-                !e.flags.intersects(
-                    gix_index::entry::Flags::SKIP_WORKTREE | gix_index::entry::Flags::INTENT_TO_ADD
-                ),
-                "Sparse or intent-to-add index not supported"
+                !e.flags.contains(gix_index::entry::Flags::SKIP_WORKTREE),
+                "Sparse index not supported"
             );
+            let intent_to_add = e.flags.contains(gix_index::entry::Flags::INTENT_TO_ADD);
             if e.stage() == Stage::Unconflicted {
                 ensure!(!self.conflicts.contains_key(name), "Mixed index stages");
                 self.index.insert(
                     name.into(),
-                    Entry {
-                        mode: e.mode.bits(),
-                        id: e.id,
+                    Indexed {
+                        entry: Entry {
+                            mode: e.mode.bits(),
+                            id: e.id,
+                        },
+                        intent_to_add,
                     },
                 );
             } else {
+                ensure!(!intent_to_add, "Unsupported intent-to-add conflict stage");
                 ensure!(!self.index.contains_key(name), "Mixed index stages");
                 *self.conflicts.entry(name.into()).or_default() |= 1 << e.stage_raw();
             }
@@ -225,7 +242,7 @@ impl Scan<'_> {
     fn staged(&mut self, head: &BTreeMap<String, Entry>) -> Result<()> {
         let mut names = Vec::new();
         for (name, idx) in &self.index {
-            if head.get(name) != Some(idx) {
+            if head.get(name).copied() != idx.staged() {
                 names.push(name.clone());
             }
         }
@@ -242,7 +259,7 @@ impl Scan<'_> {
                 break;
             }
             let a = head.get(&n).copied();
-            let b = self.index.get(&n).copied();
+            let b = self.index.get(&n).and_then(|idx| idx.staged());
             let conflict = self.conflicts.get(&n);
             if (a == b && conflict.is_none()) || !(self.allowed)(&self.root.join(&n)) {
                 continue;
@@ -284,17 +301,25 @@ impl Scan<'_> {
         self.index = index;
         result
     }
-    fn worktree_entries(&mut self, dir: &Dir, index: &BTreeMap<String, Entry>) -> Result<()> {
+    fn worktree_entries(&mut self, dir: &Dir, index: &BTreeMap<String, Indexed>) -> Result<()> {
         // Reuse the allocation, not contents or a filesystem observation.
         let mut scratch = Vec::new();
-        for (n, &entry) in index {
+        for (n, indexed) in index {
             if !self.room() {
                 break;
             }
             if !(self.allowed)(&self.root.join(n)) {
                 continue;
             }
+            let entry = indexed.entry;
             if !entry.regular() {
+                if indexed.intent_to_add {
+                    self.report.changes.push(Change::summary(
+                        "unreviewed",
+                        n,
+                        "intent to add; non-regular entry not previewed",
+                    ));
+                }
                 self.partial = true;
                 continue;
             }
@@ -319,17 +344,36 @@ impl Scan<'_> {
                     self.report.changes.push(Change::summary(
                         "unreviewed",
                         n,
-                        "working file unavailable; change not determined",
+                        if indexed.intent_to_add {
+                            "intent to add; working file unavailable"
+                        } else {
+                            "working file unavailable; change not determined"
+                        },
                     ));
                     continue;
                 }
             };
+            if let Some(file) = &working {
+                self.bytes += file.bytes.len();
+            }
+            if indexed.intent_to_add {
+                // The placeholder object is not an authoritative blob to compare
+                // against. Even an empty intended file is an unstaged addition.
+                self.report.changes.push(match working {
+                    Some(file) => {
+                        Change::compare("unstaged", n, &[], file.bytes, Some("intent to add"))
+                    }
+                    None => {
+                        Change::summary("unstaged", n, "intent to add; no working file at path")
+                    }
+                });
+                continue;
+            }
             let detail = if let Some(file) = &working {
                 let mode = file
                     .mode
                     .filter(|mode| *mode != entry.mode)
                     .map(|mode| mode_detail(entry.mode, mode));
-                self.bytes += file.bytes.len();
                 if gix_object::compute_hash(HASH, Kind::Blob, file.bytes)? == entry.id {
                     if let Some(detail) = &mode {
                         self.report
@@ -445,7 +489,7 @@ impl Scan<'_> {
             if self
                 .index
                 .get(&name)
-                .is_some_and(|e| !kind.is_dir() || e.mode == 0o160000)
+                .is_some_and(|e| !kind.is_dir() || e.entry.mode == 0o160000)
             {
                 continue;
             }

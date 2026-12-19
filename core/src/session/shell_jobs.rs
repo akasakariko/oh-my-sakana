@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ToolCancelled;
+use crate::tools::builtins::{CommandTimeout, NativeShellOutput};
 use crate::tools::tooldefs::{ToolArgs, ToolOutput};
 
 const MAX_ACTIVE: usize = 64;
@@ -42,25 +43,21 @@ pub enum ShellJobStatus {
     Stopping,
     /// The native shell returned a usable exit code (zero means success).
     Exited(i32),
-    /// The native call finished but supplied no exit code.
-    Finished,
-    /// The shell did not report a usable exit code, or the native call failed.
+    /// The process ended without reporting an exit code.
+    NoExitCode,
+    /// The native call failed before a process outcome was confirmed.
     Failed,
     Cancelled,
     TimedOut,
 }
 
 impl ShellJobStatus {
-    fn observed(result: &anyhow::Result<ToolOutput>) -> Self {
+    fn observed(result: &anyhow::Result<NativeShellOutput>) -> Self {
         match result {
-            // The native shell adapters use -1 when an OS exit code is unavailable.
-            Ok(output) => match output.exit_code {
-                Some(-1) => Self::Failed,
-                Some(code) => Self::Exited(code),
-                None => Self::Finished,
-            },
+            // Do not classify the legacy ToolOutput sentinel as an OS result.
+            Ok(output) => output.code.map_or(Self::NoExitCode, Self::Exited),
             Err(e) if e.is::<ToolCancelled>() => Self::Cancelled,
-            Err(e) if e.is::<crate::tools::builtins::CommandTimeout>() => Self::TimedOut,
+            Err(e) if e.is::<CommandTimeout>() => Self::TimedOut,
             Err(_) => Self::Failed,
         }
     }
@@ -192,14 +189,14 @@ pub async fn track<R, F>(
 ) -> anyhow::Result<ToolOutput>
 where
     R: FnOnce(ToolArgs) -> F,
-    F: Future<Output = anyhow::Result<ToolOutput>>,
+    F: Future<Output = anyhow::Result<NativeShellOutput>>,
 {
     let Some((turn, id)) = args
         .turn
         .as_ref()
         .and_then(|t| t.shell_job_id.map(|id| (t, id)))
     else {
-        return run(args).await;
+        return run(args).await.map(|output| output.tool);
     };
     let parent = args.cancel.clone();
     let child = parent.child_token();
@@ -219,7 +216,7 @@ where
     {
         anyhow::bail!(ToolCancelled(STOPPED));
     }
-    result
+    result.map(|output| output.tool)
 }
 
 #[cfg(test)]
@@ -300,8 +297,12 @@ mod tests {
 
     #[test]
     fn status_does_not_parse_command_output_or_error_messages() {
-        let mut output = ToolOutput::text("cancelled; command timed out after 1 ms");
-        output.exit_code = Some(7);
+        let mut tool = ToolOutput::text("cancelled; command timed out after 1 ms");
+        tool.exit_code = Some(7);
+        let output = NativeShellOutput {
+            code: Some(7),
+            tool,
+        };
         assert_eq!(
             ShellJobStatus::observed(&Ok(output)),
             ShellJobStatus::Exited(7)
@@ -316,6 +317,19 @@ mod tests {
             ShellJobStatus::observed(&Err(typed)),
             ShellJobStatus::Cancelled
         );
+    }
+
+    #[test]
+    fn status_distinguishes_a_real_minus_one_from_unavailable_code() {
+        for (code, expected) in [
+            (Some(-1), ShellJobStatus::Exited(-1)),
+            (None, ShellJobStatus::NoExitCode),
+        ] {
+            let mut tool = ToolOutput::text("exit code -1");
+            tool.exit_code = Some(-1);
+            let result = NativeShellOutput { code, tool };
+            assert_eq!(ShellJobStatus::observed(&Ok(result)), expected);
+        }
     }
 
     #[test]

@@ -41,7 +41,7 @@ impl App {
                 self.note(format!("Shell job #{id}: exited with code {code}."));
                 return;
             }
-            Some(Status::Finished) => "finished without an exit code",
+            Some(Status::NoExitCode) => "ended without an exit code",
             Some(Status::Failed) => "failed",
             Some(Status::Cancelled) => "cancelled",
             Some(Status::TimedOut) => "timed out",
