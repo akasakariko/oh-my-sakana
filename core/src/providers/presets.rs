@@ -12,14 +12,16 @@ pub enum Preset {
     DeepSeek,
     OpenCodeGo,
     CommandCodeGoat,
+    SakanaAi,
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::OpenAi,
         Self::DeepSeek,
         Self::OpenCodeGo,
         Self::CommandCodeGoat,
+        Self::SakanaAi,
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -32,6 +34,7 @@ impl Preset {
             Self::DeepSeek => "deepseek",
             Self::OpenCodeGo => "opencode-go",
             Self::CommandCodeGoat => "commandcode-goat",
+            Self::SakanaAi => "sakana-ai",
         }
     }
 
@@ -43,6 +46,7 @@ impl Preset {
             Self::DeepSeek => "builtin/deepseek",
             Self::OpenCodeGo => "builtin/opencode-go",
             Self::CommandCodeGoat => "builtin/commandcode-goat",
+            Self::SakanaAi => "builtin/sakana-ai",
         }
     }
 
@@ -56,6 +60,7 @@ impl Preset {
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             Self::OpenCodeGo => "OPENCODE_API_KEY",
             Self::CommandCodeGoat => "CMD_API_KEY",
+            Self::SakanaAi => "SAKANA_AI_API_KEY",
         }
     }
 
@@ -65,6 +70,7 @@ impl Preset {
             Self::DeepSeek => "https://api.deepseek.com",
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
             Self::CommandCodeGoat => "https://api.commandcode.ai/provider/v1",
+            Self::SakanaAi => "https://api.sakana.ai/v1",
         }
     }
 
@@ -74,6 +80,7 @@ impl Preset {
             Self::DeepSeek => "deepseek-flash",
             Self::OpenCodeGo => "kimi-k3",
             Self::CommandCodeGoat => "deepseek/deepseek-v4-flash",
+            Self::SakanaAi => "fugu",
         }
     }
 
@@ -85,7 +92,9 @@ impl Preset {
             // Omit effort rather than guessing one for a gateway's mixed catalog.
             reasoning_efforts: match self {
                 Self::DeepSeek => vec!["high".into(), "low".into(), "max".into(), "none".into()],
-                Self::OpenAi | Self::OpenCodeGo | Self::CommandCodeGoat => Vec::new(),
+                Self::OpenAi | Self::OpenCodeGo | Self::CommandCodeGoat | Self::SakanaAi => {
+                    Vec::new()
+                }
             },
             model_override: Default::default(),
             env_keys: EnvKeys {
@@ -93,7 +102,13 @@ impl Preset {
                 ..Default::default()
             },
             model_list: ModelListOp::default(),
-            login: Login::NotSupported,
+            login: if self == Self::SakanaAi {
+                Login::Sakana {
+                    console_url: "https://console.sakana.ai".into(),
+                }
+            } else {
+                Login::NotSupported
+            },
             quota: QuotaMethod::Unknown,
         }
     }
@@ -101,14 +116,14 @@ impl Preset {
     pub(super) const fn models_url_override(self) -> Option<&'static str> {
         match self {
             Self::OpenCodeGo => Some("https://opencode.ai/inference/go/v1/models"),
-            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat => None,
+            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat | Self::SakanaAi => None,
         }
     }
 
     /// Translate live provider catalog records into the common /models shape.
     pub(super) fn normalize_model(self, item: &mut Value) -> bool {
         let window = match self {
-            Self::OpenAi | Self::DeepSeek => return true,
+            Self::OpenAi | Self::DeepSeek | Self::SakanaAi => return true,
             Self::OpenCodeGo => {
                 if item["type"] != "chat"
                     || item
@@ -178,7 +193,7 @@ impl Preset {
     pub(crate) const fn session_header(self) -> Option<&'static str> {
         match self {
             Self::OpenCodeGo => Some("x-opencode-session"),
-            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat => None,
+            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat | Self::SakanaAi => None,
         }
     }
 
@@ -217,6 +232,12 @@ mod tests {
                 "https://api.openai.com/v1",
                 "https://api.openai.com/v1/models",
                 "OPENAI_API_KEY",
+            ),
+            (
+                Preset::SakanaAi,
+                "https://api.sakana.ai/v1",
+                "https://api.sakana.ai/v1/models",
+                "SAKANA_AI_API_KEY",
             ),
             (
                 Preset::DeepSeek,

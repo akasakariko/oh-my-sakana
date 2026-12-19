@@ -376,6 +376,24 @@ mod tests {
             }
         );
         poster.await.unwrap();
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_or_timing_out_releases_the_callback_port() {
+        let login = BrowserLogin::start("https://console.sakana.ai")
+            .await
+            .unwrap();
+        let addr = login.listener.local_addr().unwrap();
+        drop(login.finish());
+        assert!(TcpStream::connect(addr).await.is_err());
+
+        let login = BrowserLogin::start("https://console.sakana.ai")
+            .await
+            .unwrap();
+        let addr = login.listener.local_addr().unwrap();
+        assert!(login.finish().await.is_err());
+        assert!(TcpStream::connect(addr).await.is_err());
     }
 
     /// Fields besides `state` and `api_key` come back as sent, unparsed.

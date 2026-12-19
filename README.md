@@ -105,7 +105,7 @@ repository root. For more details see the [CLI guide](cli/README.md#build).
 | DeepSeek | `DEEPSEEK_API_KEY` |
 | OpenCode Go | `OPENCODE_API_KEY` |
 | Command Code GOAT | `CMD_API_KEY` |
-| Sakana API | `SAKANA_API_KEY` |
+| [Sakana AI](cli/README.md#sakana-ai) | `/login` or `SAKANA_AI_API_KEY` |
 | Custom Responses API | `SAKANA_BASE_URL` and optional `SAKANA_API_KEY` |
 
 With no custom providers file, set the API key in your shell and select a preset. For example, run
@@ -147,8 +147,9 @@ oms doctor
 `oms doctor` checks local settings without sending a model request.
 If you use `$SAKANA_HOME/providers.json` (default `~/.sakana/providers.json`), the first entry is the default until you select another. [Configure multiple providers](cli/README.md#multiple-providers), including [DeepSeek, OpenCode Go and Command Code GOAT](docs/PROVIDER_PRESETS.md), and switch with `/model provider/model` or `--model provider/model`.
 
-For API key providers, the CLI reads keys from environment variables.
-Without a custom endpoint, set `SAKANA_API_KEY` for the default Sakana API. The same settings apply to `oms exec` and
+Choose **Sakana AI** in `/login` to use Fugu or Sakana Namazu. Namazu is billed
+per token outside Sakana subscriptions. Existing `SAKANA_API_KEY` configurations
+continue to work with the legacy endpoint. The same settings apply to `oms exec` and
 `oms resume`. See [provider configuration](cli/README.md#auth--environment).
 
 ## Usage

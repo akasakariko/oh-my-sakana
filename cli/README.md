@@ -238,6 +238,23 @@ Login does not send a prompt or change an existing conversation's API provider.
 Use `/model` when you want to switch. Do not change credentials for an active
 conversation with history: open a fresh session to rotate the key instead.
 
+### Sakana AI
+
+Choose **Sakana AI** in `/login`. **Sign in with Sakana AI** opens the
+[official console](https://console.sakana.ai) to authorize a new API key.
+OMS listens on localhost for up to five minutes. Press Esc to cancel.
+**Enter API key manually** lets you paste an existing key and appears first
+on SSH and headless terminals.
+
+Select `/model sakana-ai/fugu` or `/model sakana-ai/sakana-namazu`.
+**Sakana Namazu is billed per token outside Sakana subscriptions.**
+Use `/model` to switch back at any time. OMS remembers the selection on restart.
+
+For scripts, set `SAKANA_AI_API_KEY` and run `SAKANA_PROVIDER=sakana-ai oms --model fugu -p 'Hello'`.
+The preset uses `https://api.sakana.ai/v1` and keeps its credentials separate
+from `SAKANA_BASE_URL` and `SAKANA_API_KEY`. When you use another provider,
+OMS can show the Sakana models without contacting Sakana AI.
+
 ### Multiple providers
 
 Put the providers you want to use in `$SAKANA_HOME/providers.json`. Keep

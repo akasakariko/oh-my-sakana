@@ -275,24 +275,29 @@ impl Runtime {
                     );
                     let same_provider = providers::selection(&self.app.client_settings().model)
                         .is_ok_and(|(current, _)| current.id == provider.id);
-                    let stored = api_key(&mut self.guard, &mut self.term_rx, &provider).await?;
+                    let (stored, prefetched) =
+                        api_key(&mut self.guard, &mut self.term_rx, &provider).await?;
                     if same_provider || self.app.signed_out() {
                         self.app.provider_blocked =
                             Some("Use /model to select a model before sending a prompt.".into());
                     }
                     // Only a catalog GET, never an inference call. Don't print
                     // provider-supplied error bodies next to credential prompts.
-                    let fetched = super::login::wait(
-                        &mut self.guard,
-                        &mut self.term_rx,
-                        "Loading provider models · esc skip",
-                        async {
-                            model_catalog::refresh_provider(&provider)
-                                .await
-                                .map_err(anyhow::Error::from)
-                        },
-                    )
-                    .await;
+                    let fetched = if prefetched {
+                        Ok(Some(model_catalog::model_ids_for(&provider)))
+                    } else {
+                        super::login::wait(
+                            &mut self.guard,
+                            &mut self.term_rx,
+                            "Loading provider models · esc skip",
+                            async {
+                                model_catalog::refresh_provider(&provider)
+                                    .await
+                                    .map_err(anyhow::Error::from)
+                            },
+                        )
+                        .await
+                    };
                     self.app.seed_catalog();
                     let detail = if matches!(fetched, Ok(Some(ref ids)) if !ids.is_empty()) {
                         "Use /model to select a model."
@@ -762,8 +767,7 @@ pub(super) async fn run(
     let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
 
     let (selected, _) = sakanacode_core::providers::selection(&settings.model)?;
-    let prefetched =
-        (selected.is_chatgpt() && provider_error.is_none()).then_some(selected.id.as_str());
+    let prefetched = selected.is_chatgpt() && provider_error.is_none();
     let startup_warning = settings.startup_warning.take();
     let mut app = App::new(
         convo.submitter(),
@@ -804,7 +808,7 @@ pub(super) async fn run(
     }
     app.seed_catalog();
     let models_rx = (!app.signed_out() || sakanacode_core::providers::configured().len() > 1)
-        .then(|| super::spawn_model_discovery(prefetched));
+        .then(|| super::spawn_model_discovery(selected, prefetched));
     let mut rt = Runtime {
         app,
         convo,

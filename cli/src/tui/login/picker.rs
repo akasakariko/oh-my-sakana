@@ -17,12 +17,27 @@ pub(in crate::tui) async fn choose(
     guard: &mut TerminalGuard,
     input: &mut TerminalEvents,
 ) -> Result<Target> {
-    let method = menu(guard, input, "Sign in to OMS", &["Subscription", "API key"]).await?;
+    let mut choices = providers::api_login_choices();
+    let sakana = choices
+        .iter()
+        .position(|p| p.cache_key() == "builtin/sakana-ai");
+    let mut methods = vec!["Subscription", "API key"];
+    if sakana.is_some() {
+        methods.push("Sakana AI");
+    }
+    let method = menu(guard, input, "Sign in to OMS", &methods).await?;
     if method == 0 {
         menu(guard, input, "Subscription provider", &["ChatGPT"]).await?;
         return Ok(Target::ChatGpt);
     }
-    let choices = providers::api_login_choices();
+    if let Some(index) = sakana {
+        let provider = choices.remove(index);
+        if method == 2 {
+            return Ok(Target::Api(Box::new(provider)));
+        }
+        // Keep the legacy gateway available when it points elsewhere.
+        choices.retain(|p| p != providers::bundled() || !p.uses_sakana_api());
+    }
     let labels: Vec<_> = choices
         .iter()
         .map(|p| {
@@ -98,10 +113,59 @@ async fn event(input: &mut TerminalEvents) -> Result<Event> {
     }
 }
 
+fn prefer_manual() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+        || (cfg!(all(unix, not(target_os = "macos")))
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none())
+}
+
+/// Returns the storage message and whether the browser login already fetched models.
+pub(in crate::tui) async fn api_key(
+    guard: &mut TerminalGuard,
+    input: &mut TerminalEvents,
+    provider: &Provider,
+) -> Result<(String, bool)> {
+    if provider.cache_key() == "builtin/sakana-ai" && provider.api_key_from_env().is_none() {
+        let manual = "Enter API key manually";
+        let browser = "Sign in with Sakana AI";
+        let options = if prefer_manual() {
+            [manual, browser]
+        } else {
+            ["Sign in with Sakana AI (recommended)", manual]
+        };
+        let selected = menu(guard, input, "Sakana AI", &options).await?;
+        if options[selected] != manual {
+            let result = super::wait(
+                guard,
+                input,
+                "Sign in with Sakana AI in your browser · esc cancel",
+                provider.sign_in_with_sakana(),
+            )
+            .await;
+            match result {
+                Ok(Some(())) => {
+                    return Ok((
+                        format!("Key stored ({})", Provider::login_storage_label()),
+                        true,
+                    ))
+                }
+                Ok(None) => anyhow::bail!("Sign-in cancelled"),
+                Err(_) => {
+                    menu(guard, input, "Browser sign-in failed", &[manual]).await?;
+                }
+            }
+        }
+    }
+    Ok((manual_key(guard, input, provider).await?, false))
+}
+
 /// Prompt only on an explicit selection; accepting an environment key does
 /// not copy it into another store. Pasting malformed text never closes this
 /// screen and never spills the rest of the paste into the conversation.
-pub(in crate::tui) async fn api_key(
+async fn manual_key(
     guard: &mut TerminalGuard,
     input: &mut TerminalEvents,
     provider: &Provider,

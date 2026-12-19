@@ -250,6 +250,12 @@ impl Provider {
         }
     }
 
+    /// Include legacy and custom Sakana endpoints in the background discovery policy.
+    pub fn uses_sakana_api(&self) -> bool {
+        reqwest::Url::parse(&self.resolved_base_url())
+            .is_ok_and(|url| url.host_str() == Some("api.sakana.ai"))
+    }
+
     /// Whether requests use the dedicated ChatGPT subscription transport.
     pub fn is_chatgpt(&self) -> bool {
         self.login == Login::ChatGpt

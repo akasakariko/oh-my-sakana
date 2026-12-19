@@ -66,6 +66,14 @@ def terminal(binary, env, work, *args, columns=155):
         os.close(fd)
 
 
+def check_tool_result(posts, model):
+    first, second = (post[1] for post in posts[-2:])
+    assert first["model"] == second["model"] == model
+    assert first["stream"] and second["stream"]
+    assert any(item.get("type") == "function_call_output" and item["call_id"] == "call_" + model
+               and "fixture-result" in item["output"] for item in second["input"])
+
+
 def exercise(binary, root, server, baseline):
     home = root / "home"
     work = root / "work"
@@ -77,6 +85,7 @@ def exercise(binary, root, server, baseline):
     browser.write_text('#!/bin/sh\ntouch "$HOME/browser-opened"\n')
     browser.chmod(0o700)
     env = {"PATH": str(root) + ":" + os.defpath, "HOME": str(home), "SAKANA_HOME": str(cfg),
+           "SSH_TTY": "/dev/pts/0",
            "TERM": "xterm-256color", "SAKANA_THEME": "dark", "SSL_CERT_FILE": str(root / "ca.pem"),
            "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}"}
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
@@ -122,13 +131,23 @@ def exercise(binary, root, server, baseline):
         assert not (cfg / "credentials.json").exists()
         send(b"\x7f" * len("unsent-draft"))
         time.sleep(.3)
-        for i, (host, (provider, _, _, _, catalog)) in enumerate(SERVICES.items()):
+        api_index = 0
+        for host, (provider, _, _, _, catalog) in SERVICES.items():
             count = len(server.posts)
             state = cfg / "state.json"
             before = state.read_bytes() if state.exists() else None
             submit("/login")
             see("Sign in to OMS")
-            choose_api(i)
+            if provider == "sakana-ai":
+                assert "api.sakana.ai:443" not in server.targets
+                see("Sakana AI")
+                send(b"\x1b[B\x1b[B\r")
+                see("Sign in with Sakana AI")
+                see("Enter API key manually")
+                send(b"\r")  # SSH defaults to manual entry.
+            else:
+                choose_api(api_index)
+                api_index += 1
             see("API key (hidden)")
             paste(server.keys[host])
             send(b"\r")
@@ -142,16 +161,29 @@ def exercise(binary, root, server, baseline):
             see("answer-" + provider)
             see("state=done:app=sakana-code")
             assert server.posts[-1][0] == provider
+            if provider == "sakana-ai":
+                check_tool_result(server.posts, "fugu")
+                submit("/model openai/gpt-5")
+                see("Model")
+                submit("/model")
+                see("billed per token outside Sakana subscriptions")
+                send(b"namazu\r")
+                see("Model")
+                model = "sakana-namazu"
+                submit("Namazu tool turn")
+                see("answer-sakana-ai")
+                see("state=done:app=sakana-code")
+                check_tool_result(server.posts, model)
             with terminal(binary, env, work) as (_, ready, _, ask, _):
                 ready(model)
                 ask("fresh process " + provider)
                 ready("answer-" + provider)
-                assert server.posts[-1][0] == provider
+                assert server.posts[-1][0] == provider and server.posts[-1][1]["model"] == model
                 assert "fixture turn" not in json.dumps(server.posts[-1][1]["input"])
-            if i == 1:
+            if provider == "deepseek":
                 submit("/login")
                 see("Sign in to OMS")
-                choose_api(i)
+                choose_api(api_index - 1)
                 see("fresh OMS session")
         assert not (home / "browser-opened").exists()
         vault = cfg / "credentials.json"
@@ -188,10 +220,12 @@ def exercise(binary, root, server, baseline):
         vault.write_text(original)
 
     # The saved provider remains routable after restarting with no env keys.
+    server.targets.clear()
     with terminal(binary, env, work, "resume", "--last") as (_, see, _, submit, _):
         see("Resumed")
         submit("after restart")
         see("answer-commandcode-goat")
+        assert "api.sakana.ai:443" not in server.targets
 
 
 def env_restart(binary, root, fixture, expect_missing=False):

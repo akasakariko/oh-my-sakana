@@ -1,10 +1,11 @@
 # Named API providers
 
-Use a provider's own API key. These are opt-in Responses integrations, not
-browser sign-ins. No additional proxy, SDK, or API key in a config file is needed.
+Each Responses integration uses its own API key. No additional proxy, SDK,
+or API key in a config file is needed.
 
 | Built-in ID | API key variable | Example model (wire ID) |
 | --- | --- | --- |
+| [Sakana AI](../cli/README.md#sakana-ai) (`sakana-ai`) | `SAKANA_AI_API_KEY` | `fugu`, `sakana-namazu` (billed per token outside subscriptions) |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
 | `opencode-go` | `OPENCODE_API_KEY` | `kimi-k3` |
 | `commandcode-goat` | `CMD_API_KEY` | `deepseek/deepseek-v4-flash` |

@@ -218,7 +218,14 @@ pub fn model_ids_for(provider: &providers::Provider) -> Vec<String> {
 pub fn choices() -> Vec<String> {
     providers::configured()
         .iter()
-        .flat_map(|p| model_ids_for(p).into_iter().map(|id| p.reference(&id)))
+        .flat_map(|p| {
+            let mut ids = model_ids_for(p);
+            // Inactive Sakana accounts don't fetch a catalog in the background.
+            if ids.is_empty() && p.preset == Some(providers::Preset::SakanaAi) {
+                ids = vec!["fugu".into(), "sakana-namazu".into()];
+            }
+            ids.into_iter().map(|id| p.reference(&id))
+        })
         .collect()
 }
 
@@ -228,6 +235,14 @@ pub fn display_name(reference: &str) -> Option<String> {
     if provider.is_chatgpt() {
         if let Some(name) = crate::chatgpt::display_name(id) {
             return Some(name);
+        }
+    }
+    if provider.preset == Some(providers::Preset::SakanaAi) {
+        if id == "fugu" {
+            return Some("Fugu".into());
+        }
+        if id == "sakana-namazu" || id.starts_with("sakana-namazu-") {
+            return Some("Sakana Namazu · billed per token outside Sakana subscriptions".into());
         }
     }
     read_provider_model(provider, id, |entry| entry.name.clone())

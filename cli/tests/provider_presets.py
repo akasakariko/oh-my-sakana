@@ -39,6 +39,8 @@ SERVICES = {
          {"id": "mimo-v2.6-flash", "type": "chat",
           "capabilities": {"tools": {"supported": True}, "reasoning": {"supported": True}}},
          {"id": "not-a-chat-model", "type": "embedding"}]),
+    "api.sakana.ai": ("sakana-ai", "SAKANA_AI_API_KEY", "/v1/models", "/v1/responses",
+        [{"id": "fugu"}, {"id": "sakana-namazu"}]),
     "api.commandcode.ai": ("commandcode-goat", "CMD_API_KEY", "/provider/v1/models",
         "/provider/v1/responses",
         [{"id": "deepseek/deepseek-v4-flash", "supported_endpoints": ["/responses"]},
@@ -102,12 +104,14 @@ class ModelAPI(QuietHandler):
         go_sid = self.headers.get("x-opencode-session")
         self.server.posts.append((id_, payload, sid, go_sid, self.headers.get("User-Agent", "")))
         # Exercise an entire local-tool round trip before the first final response.
-        if (id_ == "deepseek" and payload["model"] == "deepseek-flash"
-                and not any(i.get("call_id") == "call_fixture" for i in payload["input"])):
+        sakana = id_ == "sakana-ai"
+        call_id = "call_" + payload["model"] if sakana else "call_fixture"
+        if ((sakana or id_ == "deepseek" and payload["model"] == "deepseek-flash")
+                and not any(i.get("call_id") == call_id for i in payload["input"])):
             items = [
                 {"type": "reasoning", "id": "rs_fixture", "summary": [], "content":
                  [{"type": "reasoning_text", "text": "fixture-only"}]},
-                {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture",
+                {"type": "function_call", "id": "fc_fixture", "call_id": call_id,
                  "name": "read_file", "arguments": '{"path":"note.txt"}'},
             ]
             events = [{"type": "response.output_item.done", "output_index": n, "item": i}
