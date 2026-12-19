@@ -23,6 +23,7 @@ mod picker;
 mod plan;
 mod prompt_mouse;
 mod replay;
+mod rewind;
 mod scrollback;
 mod selection;
 mod slash;
@@ -92,6 +93,8 @@ pub enum Request {
     Resume,
     /// Copy the conversation into a new session and continue there (`/fork`).
     Fork,
+    /// Copy the history before a recorded prompt into a separate session.
+    Rewind(String, crate::sessions::rewind::Point),
     /// Suspend the TUI and open `$VISUAL` / `$EDITOR` on this draft.
     Edit(String),
     /// Choose a subscription or API-key login.
@@ -203,6 +206,8 @@ pub struct App {
     /// Esc on an idle draft arms a clear; a second press confirms. Any other
     /// key disarms.
     clear_armed: bool,
+    /// First idle Esc on an empty composer; any intervening key disarms it.
+    rewind_armed: Option<Instant>,
     /// Ctrl+S while both a stash and a composer draft exist arms a swap; a
     /// second Ctrl+S confirms. Any other key disarms.
     swap_armed: bool,
@@ -292,6 +297,7 @@ impl App {
             should_quit: false,
             exit_armed: false,
             clear_armed: false,
+            rewind_armed: None,
             swap_armed: false,
             ctrl_d_armed: false,
             transient_note: None,
@@ -555,6 +561,7 @@ impl App {
         self.swap_armed = false;
         self.ctrl_d_armed = false;
         self.steering.clear();
+        self.rewind_armed = None;
         self.session_id = id;
         self.ext_cmds.clear();
         self.has_turns = false;

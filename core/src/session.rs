@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentState, MailType};
-use crate::client::message::{Message, Reply};
+use crate::client::message::{Message, Reply, ToolExchange};
 use crate::client::protocol::{ToolCall, ToolSpec, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
 use crate::constants::agent::{
@@ -2510,18 +2510,12 @@ fn repair_missing_tool_results<T: Clone>(history: Vec<(T, Message)>) -> Vec<(T, 
     let mut answered = HashSet::new();
     for (_, message) in &history {
         let mut message_calls = Vec::new();
-        // Use the same representation as the request builder: raw response
-        // items override tool_calls when both are present in an old transcript.
-        for item in message.to_response_items() {
-            let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            match item["type"].as_str() {
-                Some("function_call") => message_calls.push(id.to_owned()),
-                Some("function_call_output") => {
+        for item in message.tool_exchanges() {
+            match item {
+                ToolExchange::Call(id) => message_calls.push(id.to_owned()),
+                ToolExchange::Output(id) => {
                     answered.insert(id.to_owned());
                 }
-                _ => {}
             }
         }
         calls.push(message_calls);
@@ -2856,17 +2850,7 @@ mod tests {
             _ => Message {
                 role: role.to_owned(),
                 content: Some(content.to_owned()),
-                tool_output_attachments: Vec::new(),
-                attachments: Vec::new(),
-                tool_calls: None,
-                tool_call_id: None,
-                exit_code: None,
-                tool_interruption: None,
-                response_items: Vec::new(),
-                response_origin: None,
-                response_id: None,
-                author: None,
-                is_cmd: false,
+                ..Message::default()
             },
         }
     }
@@ -3668,11 +3652,6 @@ mod tests {
         // must still count, or a tool-heavy resume under-seeds the trigger.
         let m = Message {
             role: "assistant".to_owned(),
-            content: None,
-            tool_output_attachments: Vec::new(),
-            attachments: Vec::new(),
-            exit_code: None,
-            tool_interruption: None,
             tool_calls: Some(vec![crate::client::protocol::ToolCall {
                 id: "c1".to_owned(),
                 kind: "function".to_owned(),
@@ -3681,12 +3660,7 @@ mod tests {
                     arguments: "{\"command\":\"ls\"}".to_owned(),
                 },
             }]),
-            tool_call_id: None,
-            response_items: Vec::new(),
-            response_origin: None,
-            response_id: None,
-            author: None,
-            is_cmd: false,
+            ..Message::default()
         };
         assert!(approx_history_tokens(std::slice::from_ref(&m)) > 0);
     }
