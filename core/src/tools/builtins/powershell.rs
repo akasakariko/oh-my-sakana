@@ -35,7 +35,9 @@ impl BuiltinModule for PowerShellModule {
     fn tools(&self) -> Vec<(ToolSpec, Arc<ToolImpl>, Vec<ToolCapability>)> {
         vec![(
             powershell_spec(),
-            ToolImpl::from_async_fn(powershell),
+            ToolImpl::from_async_fn(|args| {
+                crate::session::shell_jobs::track(args, "powershell", powershell)
+            }),
             vec![ToolCapability::ProcessExec],
         )]
     }
