@@ -341,6 +341,9 @@ pub struct Preopen {
 
 impl WasiResources {
     pub fn with_preopen_roots(links: &WasmLinkConfig, preopen_roots: &[PathBuf]) -> Self {
+        if !links.wasi || preopen_roots.is_empty() {
+            return Self::with_preopens(links, &[]);
+        }
         let preopens = preopen_roots
             .iter()
             .map(|path| Preopen {
@@ -366,7 +369,7 @@ impl WasiResources {
                 .allow_tcp(true)
                 .allow_udp(true);
         }
-        if links.wasi {
+        if links.wasi && !preopens.is_empty() {
             let roots: Vec<PathBuf> = preopens.iter().map(|p| p.path.clone()).collect();
             for dir in mountable(&roots) {
                 let writable = preopens.iter().any(|p| p.path == dir && p.writable);
