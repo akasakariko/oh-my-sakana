@@ -1429,7 +1429,8 @@ mod tests {
         );
         let text = flat(&rows);
         assert!(
-            text.iter().any(|row| row.contains("demo.rs  +30 −0")),
+            text.iter()
+                .any(|row| row.contains("demo.rs  30 payload lines")),
             "{text:?}"
         );
         let at = text
@@ -1474,18 +1475,17 @@ mod tests {
         );
 
         let edit = r#"{"file_path":"/home/user/PerceptLens/.worktrees/gl-improvement/src/main.rs","old_string":"a","new_string":"b"}"#;
-        assert!(
-            card("edit_file", edit, 80, Detail::Row).starts_with("◆ Edited  src/main.rs  +1 −1\n")
-        );
+        assert!(card("edit_file", edit, 80, Detail::Row)
+            .starts_with("◆ Edited  src/main.rs  fragment +1 −1\n"));
         assert!(card("edit_file", edit, 80, Detail::Open)
             .contains("/home/user/PerceptLens/.worktrees/gl-improvement/src/main.rs"));
         // What the header says after the path stays after the cut.
         let every = r#"{"file_path":"/elsewhere/deeply/nested/dir/src/main.rs","old_string":"a","new_string":"b","replace_all":true}"#;
-        assert!(card("edit_file", every, 60, Detail::Row)
+        assert!(card("edit_file", every, 80, Detail::Row)
             .lines()
             .next()
             .unwrap()
-            .contains("main.rs (every occurrence)  +1 −1 per match"));
+            .contains("main.rs (every occurrence)  fragment +1 −1 per match"));
     }
 
     /// Only a file path is cut on the left: a URL keeps its host, as any

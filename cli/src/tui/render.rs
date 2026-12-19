@@ -608,7 +608,10 @@ mod tests {
             args:serde_json::json!({"input":"*** Begin Patch\n*** Add File: demo.rs\n+fn main() {}\n+\n*** End Patch"}).to_string()
         }));
         let raw = frame(&mut app, &mut screen, &mut term);
-        assert!(term.rows.iter().any(|r| r.contains("demo.rs  +2 −0")));
+        assert!(term
+            .rows
+            .iter()
+            .any(|r| r.contains("demo.rs  2 payload lines")));
         // The terminal receives background-colored spaces up to its real width,
         // not just a colored marker. A no-op redraw does not re-emit the card.
         assert!(raw.contains(";48;2;28;49;37m"));

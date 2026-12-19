@@ -23,6 +23,7 @@ pub(in crate::tui) struct File {
     pub removed: usize,
     pub every: bool,
     totals_known: bool,
+    fragment_counts: bool,
 }
 
 pub(in crate::tui) struct Row {
@@ -42,6 +43,7 @@ impl File {
             removed: 0,
             every: false,
             totals_known: true,
+            fragment_counts: false,
         }
     }
 
@@ -66,12 +68,21 @@ impl File {
         if self.op == "Delete" {
             // A bare V4A delete has no preimage or line count.
             "deletion size unknown".to_owned()
+        } else if self.op == "Add" {
+            // V4A Add writes a full payload and may overwrite a destination.
+            // The payload size is known, but no before/after counts are.
+            let unit = if self.added == 1 { "line" } else { "lines" };
+            format!("{} payload {unit}", self.added)
         } else if !self.totals_known {
             "line totals unavailable".to_owned()
-        } else if self.every {
-            format!("+{} −{} per match", self.added, self.removed)
         } else {
-            format!("+{} −{}", self.added, self.removed)
+            let scope = if self.fragment_counts {
+                "fragment "
+            } else {
+                ""
+            };
+            let per_match = if self.every { " per match" } else { "" };
+            format!("{scope}+{} −{}{per_match}", self.added, self.removed)
         }
     }
 }
@@ -136,6 +147,9 @@ fn parse(
             } else {
                 // The only valid empty-old edit creates the whole file.
                 let start = old.is_empty().then_some(1);
+                // An old/new string can start or end mid-line. Even an
+                // operand ending in a newline does not prove its start.
+                file.fragment_counts = start.is_none();
                 replacement(&mut file, old, new, start, context);
             }
         }
@@ -151,7 +165,8 @@ fn parse(
 }
 
 /// V4A @@ text is a search anchor, even when it happens to look like a
-/// numbered unified hunk. Only a new file has an established starting line.
+/// numbered unified hunk. An Add File payload is the complete new content,
+/// so its line numbers start at one even if it overwrites existing content.
 fn patch(input: &str, path: impl Fn(&str) -> String, rows: bool) -> Option<Vec<File>> {
     let mut files = Vec::<File>::new();
     let mut lines = input.trim().lines();
@@ -442,10 +457,10 @@ mod tests {
         }
         let report = snippet(1, &["new"]);
         let repeated = edit("old", "new", true, 3, Some(&report));
-        assert_eq!(repeated.stats(), "+1 −1 per match");
+        assert_eq!(repeated.stats(), "fragment +1 −1 per match");
         assert!(repeated.rows.iter().all(|r| r.number.is_none()));
         let removed = edit("old\n", "", false, 3, Some(&report));
-        assert_eq!(removed.stats(), "+0 −1");
+        assert_eq!(removed.stats(), "fragment +0 −1");
         assert!(removed.rows[0].number.is_none());
         let created = edit("", "first\n\n", false, 3, None);
         assert_eq!(created.stats(), "+2 −0");
@@ -463,7 +478,7 @@ mod tests {
         for (cap, rows) in [(3, 8), (usize::MAX, 22)] {
             let file = edit(&old, &new, false, cap, None);
             assert_eq!(file.rows.len(), rows);
-            assert_eq!(file.stats(), "+1 −1");
+            assert_eq!(file.stats(), "fragment +1 −1");
         }
     }
 
@@ -475,7 +490,7 @@ mod tests {
         let bounded = edit(&old, &new, false, 2, None);
         let full = edit(&old, &new, false, usize::MAX, None);
         for file in [&bounded, &full] {
-            assert_eq!(file.stats(), "+3 −2");
+            assert_eq!(file.stats(), "fragment +3 −2");
         }
         assert_eq!(bounded.rows.iter().filter(|r| r.mark == ' ').count(), 4);
         assert_eq!(bounded.rows.iter().filter(|r| r.mark == '@').count(), 1);

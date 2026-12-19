@@ -278,6 +278,14 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
             ));
         }
     }
+    let input = view.input.trim();
+    let head_width: usize = head.iter().map(Span::width).sum();
+    let min_path = if !open && view.input_is_path && (view.diff.is_some() || view.tool == "Edited")
+    {
+        edit_filename_room(input).min(width.saturating_sub(head_width + 2))
+    } else {
+        0
+    };
     // The facts — line count, duration — carry their units and
     // end the row; a long input gives way to them rather than pushing them
     // off the edge.
@@ -286,7 +294,7 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
         if let Some(file) = edit.filter(|e| e.files.len() == 1).map(|e| &e.files[0]) {
             let stats = format!("  {}", file.stats());
             // Don't squeeze the filename out of a narrow header for stats.
-            if head.iter().map(Span::width).sum::<usize>() + ui::cols(&stats) + 8 <= width {
+            if head_width + ui::cols(&stats) + min_path.max(4) + 2 <= width {
                 facts.push(Span::styled(stats, dim));
             }
         }
@@ -305,9 +313,12 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // A replayed call was never timed here; the shell tool's own figure
     // stands in, so a command always says how long it took.
     if let Some(d) = view.duration.or(elapsed) {
-        facts.push(Span::styled(format!("  {}", fmt_duration(d)), dim));
+        let duration = format!("  {}", fmt_duration(d));
+        let facts_width: usize = facts.iter().map(Span::width).sum();
+        if min_path == 0 || head_width + 2 + min_path + facts_width + ui::cols(&duration) <= width {
+            facts.push(Span::styled(duration, dim));
+        }
     }
-    let input = view.input.trim();
     let used: usize = head.iter().chain(&facts).map(|s| s.width()).sum();
     // Two columns of gap, then at least a few characters of the input.
     let room = width.saturating_sub(used + 2);
@@ -415,6 +426,12 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
         out.push(clip_row(full, width));
     }
     out
+}
+
+/// Reserve enough of a narrow edit header for the filename before spending
+/// columns on the optional counts and duration. Very long names still clip.
+fn edit_filename_room(path: &str) -> usize {
+    ui::cols(path.rsplit(['/', '\\']).next().unwrap_or(path)).clamp(4, 12)
 }
 
 /// The header's input in at most `max` columns.
@@ -838,7 +855,7 @@ mod tests {
         let visible = flat(&rows);
         assert!(
             visible.contains("a.rs  +30 −0")
-                && visible.contains("b.txt  +2 −0")
+                && visible.contains("b.txt  2 payload lines")
                 && visible.contains("c.txt  deletion size unknown")
         );
         assert!(visible.contains("ctrl+o"));
@@ -900,6 +917,43 @@ mod tests {
             ..ok_card("a.rs", None, 80)
         });
         assert_eq!(flat(&lines), "◆ bash  a.rs  +1 −1  1.2s\n│ 1  fn demo() {\n│ 2 -    let x = OLD;\n│ 2 +    let x = NEW;\n│ 3  }");
+    }
+
+    #[test]
+    fn inline_review_does_not_claim_unknown_full_file_totals() {
+        let args =
+            serde_json::json!({"file_path":"a.rs","old_string":"OLD","new_string":""}).to_string();
+        let result = "The file a.rs has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n     1\tlet x = value;";
+        let edit = crate::tui::edits::preview("edit_file", &args, 3, None, Some(result)).unwrap();
+        let apply = patch("*** Add File: existing.rs\n+new content");
+        let names = |edit| {
+            plain(
+                &render(CardView {
+                    diff: Some(edit),
+                    ..ok_card("a.rs", None, 80)
+                })[0],
+            )
+        };
+        assert_eq!(
+            (names(&edit), names(&apply)),
+            (
+                "◆ bash  a.rs  fragment +0 −1  1.2s".into(),
+                "◆ bash  a.rs  1 payload line  1.2s".into()
+            )
+        );
+    }
+
+    #[test]
+    fn edit_filename_outlives_optional_metadata_at_twenty_three_columns() {
+        let edit = patch("*** Update File: very/long/directory/main.rs\n@@\n-old\n+new");
+        let lines = render(CardView {
+            tool: "Edited",
+            input_is_path: true,
+            diff: Some(&edit),
+            duration: Some(ms(999_000)),
+            ..ok_card("very/long/directory/main.rs", None, 23)
+        });
+        assert_eq!(plain(&lines[0]), "◆ Edited  …/main.rs");
     }
 
     /// The shell tool's exit code and timing are for the model; the row says

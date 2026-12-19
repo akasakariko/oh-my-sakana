@@ -23,6 +23,16 @@ that waits on a reply for 7 days is closed automatically, and you can reopen it
 at any time. Do not include secrets or private data, and do not report security
 vulnerabilities in an issue (see [Support](SUPPORT.md#security-vulnerabilities)).
 
+## Where to implement a change
+
+Built-in OMS features can change `core/` and `cli/`. Keep agent behavior
+independent of the frontend in `core/`. Put commands, terminal rendering,
+and interactions in `cli/`. Fix bugs and improve performance in the layer
+that owns the behavior.
+
+For optional extensions, prefer a standalone plugin when the plugin API
+provides the capabilities you need.
+
 ## Pull requests
 
 - Link the confirmed issue.
@@ -39,9 +49,9 @@ By submitting your own work, you agree that it is licensed under the
 licenses) and certify the statements in the
 [Developer Certificate of Origin, version 1.1](https://developercertificate.org/)
 by adding a `Signed-off-by: Your Name <you@example.com>` trailer matching the
-commit author to every non-merge commit (this does not assign your copyright to
-Sakana AI). If your employer may own the work, confirm that you are authorized
-to submit it before opening a PR.
+commit author to every non-merge commit. The sign-off does not transfer copyright.
+If your employer may own the work, confirm that you are authorized to submit
+it before opening a PR.
 
 ## Security
 

@@ -1,6 +1,8 @@
 //! Layout for the inline and expanded edit review. The transcript viewport
 //! and Ctrl+O cache these styled rows, not just their plain text.
-use super::{clip_path, clip_row, glyph, markdown, theme, Detail, RESULT_CAP_DIFF};
+use super::{
+    clip_path, clip_row, edit_filename_room, glyph, markdown, theme, Detail, RESULT_CAP_DIFF,
+};
 use crate::tui::edits::{self, EditPreview, Row};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -22,9 +24,15 @@ pub(super) fn body(edit: &EditPreview, width: usize, detail: Detail) -> Vec<Line
     let mut skipped = headers.saturating_sub(limit);
     for (at, file) in edit.files.iter().enumerate() {
         if headers > 0 && at < limit {
+            let name = file.name();
+            let available = width.saturating_sub(4 + file.op.len());
             let stats = format!("  {}", file.stats());
-            let room = width.saturating_sub(4 + file.op.len() + stats.width());
-            let path = clip_path(&file.name(), room.max(1));
+            let stats = if stats.width() + edit_filename_room(&name) <= available {
+                stats.as_str()
+            } else {
+                ""
+            };
+            let path = clip_path(&name, available.saturating_sub(stats.width()).max(1));
             out.push(clip_row(
                 vec![Span::styled(
                     format!("{} {} {path}{stats}", glyph::V, file.op),
