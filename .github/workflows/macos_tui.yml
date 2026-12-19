@@ -1,85 +1,129 @@
 name: macOS TUI
-
-# Native macOS coverage for the CLI/TUI. The main Rust workflow tests on
-# Ubuntu and Windows only; install_script.yml touches macOS but only for the
-# installer. This runs in parallel as its own workflow, only when cli/ (where
-# the TUI lives) changes, plus a weekly run so core-only changes that break
-# macOS are still caught without slowing every PR.
+# Branch-local, single lightweight release transport measurement for #159. Never merge.
 on:
   push:
-    branches: [main]
-    paths: &paths
-      - cli/**
+    branches: [verify/159-macos-transport-v0214-once]
+    paths:
       - .github/workflows/macos_tui.yml
-  pull_request:
-    paths: *paths
-  schedule:
-    # Mondays 03:17 UTC, off the top of the hour to dodge queue spikes.
-    - cron: "17 3 * * 1"
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: macos-tui-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
-  CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
-  CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
-  # A cold macOS compile of cli+core takes ~15 min on the 3-core runner;
-  # sccache (as the Windows and release jobs use) keeps repeat runs warm
-  # even when the rust-cache entry is evicted.
-  RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
-
+permissions: {}
 jobs:
-  macos:
+  transport:
+    if: github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/verify/159-macos-transport-v0214-once'
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: cli
-          shared-key: macos-tui
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The checked-in embedded_wasm symlinks work as-is on macOS, the same
-      # way the release build uses them; no std_modules rebuild needed here.
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-      - name: Run CLI tests
-        run: cargo nextest run --locked --manifest-path cli/Cargo.toml
-      - name: Build CLI binary for the headless exercises
-        run: cargo build --locked --manifest-path cli/Cargo.toml
-      # Headless exercises against the native macOS binary. Only the
-      # non-PTY ones run for now: the PTY TUI exercises (provider_switch,
-      # turn_progress, and by extension the rest of that family) hang past
-      # a 240s timeout on the macOS runner while the whole set takes ~2.5
-      # min on Ubuntu (PR #114). Whether the TUI is slow or stuck on macOS
-      # needs its own investigation; until then this job covers the native
-      # build, the full unit/integration suite above, and these exercises.
-      # Each script gets a marker and a hard timeout so a future hang
-      # fails in minutes and names the script.
-      - name: Exercise the headless CLI
+      - name: Paired v0.2.14 release transport only (no GUI, model account, or build)
+        shell: bash
         run: |
-          for script in headless_resume headless_tool_status local_trace; do
-            echo "::group::$script"
-            perl -e 'alarm shift; exec @ARGV' 240 \
-              python3 -u "cli/tests/$script.py" cli/target/debug/oms
-            echo "::endgroup::"
-          done
-      - name: Exercise headless limit recovery against a local Responses server
-        run: perl -e 'alarm shift; exec @ARGV' 240 python3 -u cli/tests/headless_limits.py cli/target/debug/oms
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = arm64
+          sw_vers
+          uname -mr
+          /usr/sbin/sysctl -n hw.model
+          PY="$(command -v python3)"
+          "$PY" --version
+          d="$(mktemp -d)"
+          cd "$d"
+          release='https://github.com/akasakariko/oh-my-sakana/releases/download/v0.2.14'
+          fixtures='https://raw.githubusercontent.com/akasakariko/oh-my-sakana/8fad62d0930dfbdd71965fe0b41da27ad5370635/cli/tests'
+          curl --fail --silent --show-error --location --max-time 70 -o oms.tgz "$release/oms-darwin-aarch64.tar.gz"
+          curl --fail --silent --show-error --location --max-time 25 -o scroll_profile.py "$fixtures/scroll_profile.py"
+          curl --fail --silent --show-error --location --max-time 25 -o headless_tool_status.py "$fixtures/headless_tool_status.py"
+          printf '%s\n' '04c118c53339bb6ade507ba3e7c55e8affcf9e35aa47817301ecec824b2561c4  oms.tgz' 'c2ccbde50948389bcbc101480b7a646932384bbce2b829984ac40068e0872c41  scroll_profile.py' '762ee5df8effd7fa185ea8b4ee41985eb0cb8abca1eea44cc7a018ab792ca3f8  headless_tool_status.py' | shasum -a 256 --check
+          tar -xOzf oms.tgz oms > oms
+          chmod 700 oms
+          ./oms --version
+          cat > paired_pace.py <<'PY'
+          """Measure wheel injection to offset-changing, sync-ended output. Never a display FPS probe."""
+          import argparse, http.server, json, os, platform, re, math, statistics, sys, threading, time, tempfile
+          from pathlib import Path
+          sys.path.insert(0, str(Path(__file__).resolve().parent))
+          import scroll_profile as sp
+          ns=time.perf_counter_ns
+          off=re.compile(rb'([0-9]+) below')
+          def stats(seq):
+              if not seq:return None
+              seq=sorted(float(x)/1e6 for x in seq)
+              return [round(statistics.median(seq),3),round(seq[math.ceil(len(seq)*.95)-1],3),round(seq[-1],3)]
+          def gaps(seq):return [b-a for a,b in zip(seq,seq[1:])]
+          def near(f, n):return f.until(lambda plain: any(int(v)==n for v in off.findall(plain)))
+          def pace(f, base, sign, count, hz):
+              events=[];acks=[]; clockerrs=[];writes=[];seq=[]; last=base
+              def writer():
+                  t0=ns()+5_000_000
+                  for i in range(count):
+                      due=t0+(i*1_000_000_000)//hz
+                      time.sleep(max(0,(due-ns())/1e9))
+                      entered=ns()
+                      events.append(entered);clockerrs.append(entered-due)
+                      os.write(f.fd, sp.UP if sign==1 else sp.DOWN)
+                      writes.append(ns()-entered)
+              def read(plain):
+                  nonlocal last
+                  hints=off.findall(plain)
+                  if hints:
+                      n=int(hints[-1])
+                      if n!=last:
+                          advance=(n-last)*sign
+                          assert advance>0 and (n-base)*sign<=count, (base,n,count,sign)
+                          seq.append((f.arrived,n,advance));acks.extend([f.arrived]*advance);last=n
+                  return last==base+sign*count
+              t=threading.Thread(target=writer);t.start()
+              try:f.until(read, timeout=count/hz+10)
+              finally:t.join()
+              assert len(events)==len(acks)==count
+              dt=gaps([a for a,_,_ in seq])
+              i=dt.index(max(dt)) if dt else None
+              return {'dir':'up' if sign==1 else 'down','hz':hz,'rows':count,'changed_frames':len(seq),'injected_gap_ms':stats(gaps(events)), 'injection_schedule_lag_ms':stats(clockerrs), 'send_syscall_ms':stats(writes), 'injected_to_offset_ack_ms':stats([b-a for a,b in zip(events,acks)]),'sync_ended_changed_gap_ms':stats(dt),'co_read_zero_intervals':dt.count(0), 'injection_span_at_longest_gap_ms':(round((events[(seq[i+1][1]-base)*sign-1]-events[(seq[i][1]-base)*sign-1])/1e6,3) if i is not None else None),'stalled_between_offsets':([seq[i][1],seq[i+1][1]] if i is not None else None),'max_rows_in_frame':max(d for _,_,d in seq)}
+          def reverse(f,base):
+              count=30;events=[]; seen=[];draft='Ω'.encode()
+              def write():
+                  t0=ns()+5_000_000
+                  for i in range(count*2):
+                      time.sleep(max(0,(t0+(i*1_000_000_000)//120-ns())/1e9))
+                      events.append(ns());os.write(f.fd,sp.UP if i<count else sp.DOWN)
+                  events.append(ns());os.write(f.fd,draft)
+              def track(plain):
+                  hits=off.findall(plain)
+                  if hits:
+                      now=int(hits[-1])
+                      if not seen or now!=seen[-1][1]:seen.append((f.arrived,now))
+                  return draft in plain and seen and seen[-1][1]==base
+              t=threading.Thread(target=write);t.start()
+              try:f.until(track,timeout=8); key_seen=f.arrived
+              finally:t.join()
+              peak=next(i for i,(_,v) in enumerate(seen) if v==base+count)
+              idx=next(i for i in range(peak+1,len(seen)) if seen[i][1]<base+count)
+              assert seen[-1][1]==base
+              return {'direction_change_input_to_first_reverse_sync_ms':round((seen[idx][0]-events[count])/1e6,3),'key_input_to_key_echo_after_return_ms':round((key_seen-events[-1])/1e6,3),'peak':seen[peak][1],'restored':seen[-1][1]}
+          def serve(port):
+              with http.server.ThreadingHTTPServer(('127.0.0.1',0),sp.ScrollFixture) as s:
+                  port.send(s.server_port); port.close(); s.serve_forever()
+          def main():
+              ap=argparse.ArgumentParser();ap.add_argument('binary');args=ap.parse_args()
+              binary=str(Path(args.binary).resolve()); print(json.dumps({'platform':platform.platform(),'python':sys.version.split()[0], 'cols':110,'rows':36,'term':'xterm-256color','display':None}),flush=True)
+              import multiprocessing
+              ctx=multiprocessing.get_context('spawn')
+              with tempfile.TemporaryDirectory() as root:
+                  rx,tx=ctx.Pipe(duplex=False);s=ctx.Process(target=serve,args=(tx,));s.start();tx.close()
+                  assert rx.poll(10),'server startup timeout';port=rx.recv();rx.close()
+                  try:
+                      with sp.cli(binary,Path(root),port) as f:
+                          f.until(lambda x: b'END-OF-SCROLL-FIXTURE' in x,120)
+                          f.send(sp.UP*24);near(f,24)
+                          for hz in (40,120,120,40):
+                              for start,sign in [(24,1),(324,-1)]:
+                                  print(json.dumps(pace(f,start,sign,300,hz)),flush=True)
+                          print(json.dumps(reverse(f,24)),flush=True)
+                          assert len(set(f.diff_colors.values()))==2, 'missing colored tool rows'; print(json.dumps({'edit_fg':{k.decode():v.decode() for k,v in f.diff_colors.items()}}),flush=True)
+                  finally:
+                      s.terminate();s.join(3)
+                      if s.is_alive():s.kill();s.join(3)
+          if __name__=='__main__':main()
+          PY
+          # This is a synthetic terminal transport test. There is no user or GUI display.
+          # SIGALRM also bounds the historical fixture's post-test waitpid.
+          mkdir home tmp
+          env -i PATH=/bin:/usr/bin HOME="$d/home" TMPDIR="$d/tmp" PYTHONDONTWRITEBYTECODE=1 /usr/bin/perl -e 'alarm shift; exec @ARGV' 180 "$PY" -B -u paired_pace.py "$d/oms"
+          
