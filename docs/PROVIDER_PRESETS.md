@@ -161,7 +161,10 @@ SAKANA_PROVIDER=glm oms --model glm/glm-5.4 --effort high -p 'Review my changes'
 
 The initial offline catalog intentionally contains only GLM-5.4. It supports
 streaming, retained same-account/model thinking for tool turns, function
-calls, and low/high/max effort. This integration **does not use a GLM Coding
+calls, and low/high/max effort. An incomplete output-limit attempt can retry
+once with a shorter request; any reported tokens from both attempts are counted.
+An unreported counter is not estimated; the existing headless totals may show
+zero for missing or incomplete usage. This integration **does not use a GLM Coding
 Plan**. OMS doesn't try a subscription endpoint or fall back between products.
 Standard API billing applies (including any provider-managed API bundles).
 

@@ -515,8 +515,9 @@ impl Client {
 
         if self.preset.is_some_and(crate::providers::Preset::is_glm) {
             let mut acc = super::glm::Accumulator::new(handler);
-            self.read_lines(resp, cancel, |line| acc.ingest(line))
-                .await?;
+            let result = self.read_lines(resp, cancel, |line| acc.ingest(line)).await;
+            acc.end_thinking();
+            result?;
             if cancel.is_cancelled() {
                 return Ok(Reply::cancelled_empty());
             }
@@ -538,12 +539,15 @@ impl Client {
         Ok(acc.into_reply().with_origin(self.response_origin()))
     }
 
-    async fn read_lines(
+    async fn read_lines<F>(
         &self,
         resp: reqwest::Response,
         cancel: &CancellationToken,
-        mut ingest: impl FnMut(&str) -> Result<bool, LlmError> + Send,
-    ) -> Result<(), LlmError> {
+        mut ingest: F,
+    ) -> Result<(), LlmError>
+    where
+        F: FnMut(&str) -> Result<bool, LlmError> + Send,
+    {
         let mut lines = FramedRead::new(
             StreamReader::new(resp.bytes_stream().map_err(std::io::Error::other)),
             LinesCodec::new(),
