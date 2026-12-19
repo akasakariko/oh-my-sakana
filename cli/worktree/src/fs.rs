@@ -82,21 +82,16 @@ fn subdir(root: &Dir, path: &Path) -> io::Result<Option<Dir>> {
         && path.components().all(|c| matches!(c, Component::Normal(_)))
     {
         use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
-        match openat2(
-            root,
-            path,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        ) {
-            Ok(fd) => return Ok(Some(Dir::from_std_file(fd.into()))),
-            // An older kernel or seccomp profile can lack openat2; a long
-            // relative path may also need component-sized calls.
-            Err(
-                rustix::io::Errno::NOSYS | rustix::io::Errno::PERM | rustix::io::Errno::NAMETOOLONG,
-            ) => {}
-            // A refused link or uncertain resolution is not a clean file.
-            Err(err) => return Err(err.into()),
+        if let Some(fd) = try_linux_parent(|| {
+            openat2(
+                root,
+                path,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            )
+        })? {
+            return Ok(Some(Dir::from_std_file(fd.into())));
         }
     }
     let mut opened = None;
@@ -107,6 +102,30 @@ fn subdir(root: &Dir, path: &Path) -> io::Result<Option<Dir>> {
         opened = Some(opened.as_ref().unwrap_or(root).open_dir_nofollow(name)?);
     }
     Ok(opened)
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_parent<T>(
+    mut open: impl FnMut() -> rustix::io::Result<T>,
+) -> rustix::io::Result<Option<T>> {
+    use rustix::io::Errno;
+
+    let mut result = open();
+    // Older kernels, some seccomp profiles and path-length limits can
+    // require the portable component-sized walk.
+    if matches!(result, Err(Errno::NOSYS | Errno::PERM | Errno::NAMETOOLONG)) {
+        return Ok(None);
+    }
+    // The kernel couldn't establish scoped resolution. Retry only the same
+    // call, then preserve the error rather than treating it as a missing path
+    // or choosing the portable walk after an uncertain result.
+    for _ in 0..3 {
+        if !matches!(result, Err(Errno::AGAIN)) {
+            break;
+        }
+        result = open();
+    }
+    result.map(Some)
 }
 
 pub(crate) fn directory_id(dir: &Dir, path: &Path) -> Option<(u64, u64)> {
@@ -174,4 +193,43 @@ pub(crate) fn read_file_into<'a>(
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(LocalFile { bytes: buf, mode })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::try_linux_parent;
+    use rustix::io::Errno;
+
+    #[test]
+    fn linux_parent_retries_transient_failure() {
+        let mut outcomes = [Err(Errno::AGAIN), Ok(42)].into_iter();
+        assert_eq!(try_linux_parent(|| outcomes.next().unwrap()), Ok(Some(42)));
+        assert!(outcomes.next().is_none());
+    }
+
+    #[test]
+    fn linux_parent_bounds_persistent_uncertainty() {
+        let mut calls = 0;
+        let result = try_linux_parent(|| {
+            calls += 1;
+            Err::<(), _>(Errno::AGAIN)
+        });
+        assert_eq!(result, Err(Errno::AGAIN));
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn linux_parent_preserves_error_classification() {
+        for error in [Errno::NOSYS, Errno::PERM, Errno::NAMETOOLONG] {
+            let mut outcomes = [Err::<(), _>(error)].into_iter();
+            assert_eq!(try_linux_parent(|| outcomes.next().unwrap()), Ok(None));
+
+            let mut outcomes = [Err::<(), _>(Errno::AGAIN), Err(error)].into_iter();
+            assert_eq!(try_linux_parent(|| outcomes.next().unwrap()), Err(error));
+        }
+        for error in [Errno::LOOP, Errno::NOENT] {
+            let mut outcomes = [Err::<(), _>(error)].into_iter();
+            assert_eq!(try_linux_parent(|| outcomes.next().unwrap()), Err(error));
+        }
+    }
 }
