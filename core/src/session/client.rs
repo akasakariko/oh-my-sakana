@@ -483,6 +483,12 @@ impl Conversation {
             .map_or_else(Vec::new, |s| s.shell_jobs.list())
     }
 
+    /// Query one native shell call in this binding. Recent observed outcomes
+    /// are kept in memory only; an unknown or evicted ID returns None.
+    pub fn shell_job_status(&self, id: u64) -> Option<super::ShellJobStatus> {
+        self.session.upgrade()?.shell_jobs.status(id)
+    }
+
     /// Ask this exact shell call to stop; the rest of its turn is not interrupted.
     /// False means that the id is stale or is not owned by this binding.
     pub fn stop_shell_job(&self, id: u64) -> bool {

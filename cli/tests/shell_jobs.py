@@ -76,6 +76,10 @@ def check(binary, root, port):
 
             see("both owned shell job IDs", matches=rows)
             assert ids["alpha"] != ids["beta"]
+            submit("/jobs status 999999")
+            see("No known status for shell job #999999")
+            submit("/jobs status #" + ids["beta"])
+            see("Shell job #" + ids["beta"] + ": running.")
             submit("/jobs stop 999999")
             see("is not running in this session")
             assert held(a) and held(b)
@@ -87,6 +91,10 @@ def check(binary, root, port):
             see("fixture turn continued")
             submit("/jobs")
             see("No foreground shell jobs running.")
+            submit("/jobs status " + ids["alpha"])
+            see("Shell job #" + ids["alpha"] + ": cancelled.")
+            submit("/jobs status " + ids["beta"])
+            see("Shell job #" + ids["beta"] + ": exited with code 0.")
             submit("/jobs stop " + ids["alpha"])
             see("is not running in this session")
     log, = (work / ".sakana/sessions").glob("*.jsonl")

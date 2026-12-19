@@ -7,23 +7,54 @@ pub(super) fn run(app: &mut App, args: &str) {
     let mut words = args.split_whitespace();
     match (words.next(), words.next(), words.next()) {
         (None, None, None) => app.request = Some(Request::ShellJobs(None)),
-        (Some("stop"), Some(id), None) => {
+        (Some(action @ ("stop" | "status")), Some(id), None) => {
             let number = id.strip_prefix('#').unwrap_or(id);
             if let Some(id) = number
                 .parse::<u64>()
                 .ok()
                 .filter(|&n| n != 0 && number.bytes().all(|c| c.is_ascii_digit()))
             {
-                app.request = Some(Request::ShellJobs(Some(id)));
+                app.request = Some(if action == "stop" {
+                    Request::ShellJobs(Some(id))
+                } else {
+                    Request::ShellJobStatus(id)
+                });
             } else {
-                app.note("Usage: /jobs or /jobs stop ID".into());
+                app.note("Usage: /jobs, /jobs status ID, or /jobs stop ID".into());
             }
         }
-        _ => app.note("Usage: /jobs or /jobs stop ID".into()),
+        _ => app.note("Usage: /jobs, /jobs status ID, or /jobs stop ID".into()),
     }
 }
 
 impl App {
+    pub fn show_shell_job_status(
+        &mut self,
+        id: u64,
+        status: Option<sakanacode_core::session::ShellJobStatus>,
+    ) {
+        use sakanacode_core::session::ShellJobStatus as Status;
+        let state = match status {
+            Some(Status::Running) => "running",
+            Some(Status::Stopping) => "stopping",
+            Some(Status::Exited(code)) => {
+                self.note(format!("Shell job #{id}: exited with code {code}."));
+                return;
+            }
+            Some(Status::Finished) => "finished without an exit code",
+            Some(Status::Failed) => "failed",
+            Some(Status::Cancelled) => "cancelled",
+            Some(Status::TimedOut) => "timed out",
+            None => {
+                self.note(format!(
+                    "No known status for shell job #{id} in this session."
+                ));
+                return;
+            }
+        };
+        self.note(format!("Shell job #{id}: {state}."));
+    }
+
     pub fn show_shell_jobs(&mut self, jobs: &[sakanacode_core::session::ShellJob]) {
         if jobs.is_empty() {
             self.note("No foreground shell jobs running.".into());
