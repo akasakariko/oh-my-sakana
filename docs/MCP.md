@@ -38,3 +38,31 @@ well-formed document) remain visible. Config files are limited to 1 MiB
 and each scope can declare up to 128 servers. An invalid server name is
 not echoed. No MCP discovery, connection, or agent tool invocation is
 implemented by this command; these are separate steps in #30.
+
+## Read the tool names on a trusted local server
+
+For example, if the user configuration above declares `reference` at
+`http://127.0.0.1:3659/mcp`, run:
+
+```sh
+oms mcp tools reference --port 3659
+oms mcp tools reference --port 3659 --json
+```
+
+This is an **explicit network request** to that one already-running server.
+Check that you trust the local service listening on the port. Naming the
+server and confirming its port are required every time. A workspace
+declaration, hostname, redirect, alternate path, stdio command, remote URL,
+or declaration with additional options cannot select a destination. The
+command respects `--deny-network` and does not use a proxy, authenticate,
+launch a process, register/call an advertised tool, or contact a model.
+
+OMS uses the official MCP Rust client to negotiate Streamable HTTP and read
+`tools/list` pages. It displays only sorted tool names, not descriptions,
+schemas, instructions or raw server errors. The human and JSON reports are
+printed only with a complete catalog. A request is limited to 12 seconds, 16
+pages, 256 tools and 256 KiB per JSON response/SSE event; an unsupported
+name, duplicate, repeated cursor or limit produces an error, not a partial
+success. Tool names can use ASCII letters, digits, dots, hyphens and
+underscores and must be 1–128 bytes. Stdio, authenticated/remote discovery,
+session integration and tool execution remain outside this command.

@@ -223,3 +223,6 @@ fn declaring_a_local_command_does_not_launch_it() {
     assert!(f.list(true).status.success());
     assert!(!marker.exists());
 }
+
+#[path = "mcp/tools.rs"]
+mod tools;
