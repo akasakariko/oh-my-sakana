@@ -13,9 +13,12 @@ import fcntl
 import http.server
 import json
 import os
+import pty
 import re
+import select
 from pathlib import Path
 import shutil
+import signal
 import ssl
 import struct
 import subprocess
@@ -24,11 +27,114 @@ import termios
 import threading
 import time
 
-from login_picker import terminal, visible
-from provider_presets import ephemeral_tls, QuietHandler, tui
+from login_picker import visible
+from provider_presets import ephemeral_tls, QuietHandler
+from pty_cleanup import close_pty_child
 
 HOSTS = ("api.github.com", "github.com")
 LATEST = "/repos/akasakariko/oh-my-sakana/releases/latest"
+
+
+def checkpoint(label):
+    print(f"startup update PTY: {label}", flush=True)
+
+
+def probe_legacy_teardown(pid, master):
+    """Temporary macOS diagnostic: bound exactly the former teardown order."""
+    phase = "kill with PTY master open"
+    reaped = False
+
+    def alarm(_signum, _frame):
+        raise TimeoutError(phase)
+
+    previous = signal.signal(signal.SIGALRM, alarm)
+    signal.setitimer(signal.ITIMER_REAL, 4)
+    try:
+        checkpoint(f"legacy probe: {phase}")
+        os.kill(pid, signal.SIGKILL)
+        phase = "blocking waitpid with PTY master open"
+        checkpoint(f"legacy probe: {phase}")
+        waited, _ = os.waitpid(pid, 0)
+        assert waited == pid
+        reaped = True
+        checkpoint("legacy probe: waitpid returned on this runner")
+    except TimeoutError:
+        checkpoint(f"legacy probe: timed out in {phase}")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if reaped:
+            os.close(master)
+        else:
+            close_pty_child(pid, master)
+        checkpoint("legacy probe: PTY closed and child reaped")
+
+
+class UpdatePty:
+    """Bounded local CLI PTY. All observed output belongs to this one case."""
+
+    def __init__(self, master, label):
+        self.master = master
+        self.label = label
+        self.stream = bytearray()
+        self.sent_at = 0
+
+    def send(self, data):
+        self.sent_at = len(self.stream)
+        assert os.write(self.master, data) == len(data)
+
+    def paste(self, value):
+        self.send(b"\x1b[200~" + value.encode() + b"\x1b[201~")
+        time.sleep(.22)
+
+    def submit(self, value):
+        self.paste(value)
+        self.send(b"\r")
+
+    def wait(self, ready, label, *, timeout=12):
+        deadline = time.monotonic() + timeout
+        while not ready():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"{self.label}: timed out waiting for {label} ({len(self.stream)} bytes)")
+            if not select.select([self.master], [], [], min(.08, remaining))[0]:
+                continue
+            try:
+                data = os.read(self.master, 65536)
+            except BlockingIOError:
+                continue
+            if not data:
+                raise AssertionError(f"{self.label}: PTY closed while waiting for {label}")
+            self.stream.extend(data)
+
+    def see(self, label, *, timeout=12, matches=None):
+        def ready():
+            new = self.stream[self.sent_at:]
+            return visible(new, label) if matches is None else matches(new)
+        self.wait(ready, label, timeout=timeout)
+
+
+@contextlib.contextmanager
+def update_pty(binary, args, env, cwd, label, columns, *, legacy_probe=False):
+    checkpoint(f"{label}: launch")
+    pid, master = pty.fork()
+    if not pid:
+        try:
+            os.chdir(cwd)
+            os.execve(binary, [binary, *args], env)
+        finally:
+            os._exit(127)
+    try:
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, columns, 0, 0))
+        os.set_blocking(master, False)
+        yield UpdatePty(master, label)
+    finally:
+        checkpoint(f"{label}: begin teardown")
+        if legacy_probe:
+            probe_legacy_teardown(pid, master)
+        else:
+            close_pty_child(pid, master)
+        checkpoint(f"{label}: child reaped")
 
 
 class PickerGrid:
@@ -101,9 +207,9 @@ class Metadata(QuietHandler):
             self.server.replied.set()
 
 
-def exercise(binary, source, root, server):
+def exercise(binary, source, root, server, legacy_probe=False):
     binary = os.path.abspath(binary)
-    version = subprocess.check_output([binary, "--version"], text=True).split()[1]
+    version = subprocess.check_output([binary, "--version"], text=True, timeout=10).split()[1]
     # A private copy named oms: even an unexpected installer cannot touch the
     # input binary. Only the installed patch/version comes from the program.
     exe = root / "oms"
@@ -128,8 +234,15 @@ def exercise(binary, source, root, server):
         env["XDG_CACHE_HOME"] = cache
     skip = home / ".sakana" / "skipped-release"
 
-    def launch(*args, idx=0, program=exe, columns=155):
-        return terminal(str(program), env, work[idx], *args, columns=columns)
+    @contextlib.contextmanager
+    def launch(label, *args, idx=0, program=exe, columns=155, probe=False):
+        with update_pty(str(program), args, env, work[idx], label, columns, legacy_probe=probe) as pty:
+            yield pty.send, pty.see, pty.paste, pty.submit, pty.stream
+
+    @contextlib.contextmanager
+    def geometry(label):
+        with update_pty(str(exe), [], env, work[0], label, 132) as pty:
+            yield pty.stream, pty.wait, pty.submit, pty.master
 
     def offer(see):
         see(f"OMS update: {version} → {server.version}", timeout=8)
@@ -141,14 +254,14 @@ def exercise(binary, source, root, server):
         see("quiet startup", timeout=duration+3, matches=lambda _: time.monotonic() >= deadline)
         assert not visible(stream, "Skip this version")
 
-    for key in (b"\r", b"\x1b"):
-        with launch() as (send, see, paste, _, _stream):
+    for key, label in [(b"\r", "skip for now with Enter"), (b"\x1b", "skip with Escape")]:
+        with launch(label, probe=legacy_probe and key == b"\r") as (send, see, paste, _, _stream):
             offer(see)
             send(key)
             paste("still editing")
             see("still editing")
             assert not skip.exists()
-    with launch() as (send, see, _, _submit, _stream):
+    with launch("remember skipped version") as (send, see, _, _submit, _stream):
         offer(see)
         send(b"\x1b[B")
         time.sleep(.08)
@@ -158,10 +271,11 @@ def exercise(binary, source, root, server):
             time.sleep(.02)
         assert skip.read_text().strip() == newer
     count = len(server.requests)
-    with launch(idx=1) as (_, see, _, _submit, stream):
+    with launch("same version from a different workspace", idx=1) as (_, see, _, _submit, stream):
         see("Use /login")
         quiet(see, stream)
         assert server.requests[count:] == [(HOSTS[0], LATEST)]
+    checkpoint("manual check and install ignore the remembered skip")
     check = subprocess.run([exe, "update", "--check"], env=env, cwd=work[1],
                            capture_output=True, check=True, timeout=10)
     assert f"Run `oms update` to install {newer}".encode() in check.stdout
@@ -170,7 +284,7 @@ def exercise(binary, source, root, server):
     assert manual.returncode != 0 and server.requests[-1][1].endswith(".sha256")
     server.requests.clear()
     server.version = next_version
-    with launch(idx=1) as (send, see, paste, _, _stream):
+    with launch("new version, failed asset request, continue editing", idx=1) as (send, see, paste, _, _stream):
         offer(see)
         send(b"\x1b[A")
         time.sleep(.08)
@@ -182,7 +296,7 @@ def exercise(binary, source, root, server):
         assert server.requests[-1][1].endswith(".sha256")
     # If another release wins the race, explicit consent does not transfer to it.
     server.requests.clear()
-    with launch() as (send, see, _, _submit, _stream):
+    with launch("confirm only the displayed version") as (send, see, _, _submit, _stream):
         offer(see)
         server.version = next_version[:-1] + "2"
         send(b"\x1b[A")
@@ -194,14 +308,14 @@ def exercise(binary, source, root, server):
     for result in (version, None):
         server.version = result
         count = len(server.requests)
-        with launch() as (_, see, _, _submit, stream):
+        with launch("up to date" if result else "offline metadata") as (_, see, _, _submit, stream):
             see("Use /login")
             quiet(see, stream)
             assert server.requests[count:] == [(HOSTS[0], LATEST)]
     server.version = newer[:-1] + "3"
     server.wait = threading.Event()
     count = len(server.requests)
-    with launch() as (send, see, paste, _, stream):
+    with launch("late answer leaves draft alone") as (send, see, paste, _, stream):
         see("Use /login")
         see("loopback check started", timeout=3, matches=lambda _: len(server.requests) > count)
         paste("my unsent draft")
@@ -212,7 +326,7 @@ def exercise(binary, source, root, server):
         see("my unsent draft!")
     server.wait = None
     count = len(server.requests)
-    with launch(columns=20) as (send, see, _, _, stream):
+    with launch("narrow terminal", columns=20) as (send, see, _, _, stream):
         see("narrow check started", timeout=15, matches=lambda _: len(server.requests) > count)
         quiet(see, stream)
         assert server.requests[count:] == [(HOSTS[0], LATEST)]
@@ -220,8 +334,7 @@ def exercise(binary, source, root, server):
         see("draft")
         assert not visible(stream, "Update now")
     count = len(server.requests)
-    server.posts = []  # tui's timeout diagnostic; this fixture never makes inference calls
-    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+    with geometry("shrink an active update choice") as (screen, wait, _, master):
         wait(lambda: visible(screen, "Skip this version"), "full-sized update picker")
         os.write(master, b"\x1b[A")
         time.sleep(.15)
@@ -261,7 +374,7 @@ def exercise(binary, source, root, server):
     # still-pending response can present a normal picker after that repaint.
     server.wait = threading.Event()
     count = len(server.requests)
-    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+    with geometry("metadata after settling resize") as (screen, wait, _, master):
         wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
              "interactive screen and blocked metadata")
         before = len(screen)
@@ -282,7 +395,7 @@ def exercise(binary, source, root, server):
     server.wait = threading.Event()
     server.replied.clear()
     count = len(server.requests)
-    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+    with geometry("metadata during a resize burst") as (screen, wait, _, master):
         wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
              "first frame with metadata blocked")
         with hold_resize(master):
@@ -307,7 +420,7 @@ def exercise(binary, source, root, server):
     # A previously visible selection cannot confirm either if its geometry
     # is stale. The same selected action becomes usable after a settled draw.
     count = len(server.requests)
-    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+    with geometry("stale selection during a resize burst") as (screen, wait, _, master):
         wait(lambda: visible(screen, "Skip this version"), "offer before the second resize")
         os.write(master, b"\x1b[A")
         wait(lambda: visible(screen, "><> Update now"), "Update now selection repainted")
@@ -328,7 +441,7 @@ def exercise(binary, source, root, server):
     # while the physical alternate buffer has lost them. Verify what's on the
     # current grid: an earlier stdout copy of the title cannot authorize Enter.
     count = len(server.requests)
-    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+    with geometry("same-size round trips preserve the complete grid") as (screen, wait, _, master):
         grid = PickerGrid(36)
         title = f"OMS update: {version} → {server.version}"
 
@@ -359,10 +472,11 @@ def exercise(binary, source, root, server):
     for args, program in [(("--deny-network",), exe), (("--json",), exe)] + (
             [((), os.path.abspath(source))] if source else []):
         count = len(server.requests)
-        with launch(*args, program=program) as (_, see, _, _submit, stream):
+        with launch("interactive exclusion: " + (" ".join(args) or "source build"), *args, program=program) as (_, see, _, _submit, stream):
             see("Use /login")
             quiet(see, stream)
         assert len(server.requests) == count
+    checkpoint("noninteractive command exclusions")
     for args in (["install"], ["--version"], ["-p", "fixture", "--json"], []):
         count = len(server.requests)
         proc = subprocess.run([exe, *args], env=env, cwd=work[1], stdin=subprocess.DEVNULL,
@@ -375,15 +489,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--source")
+    parser.add_argument("--diagnose-legacy-teardown", action="store_true")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+            checkpoint("prepare loopback TLS")
             server.tls = ephemeral_tls(root, HOSTS)
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                exercise(options.binary, options.source, root, server)
+                exercise(options.binary, options.source, root, server, options.diagnose_legacy_teardown)
             finally:
+                checkpoint("stop metadata fixture")
                 server.shutdown()
     print("Interactive update prompt, restart/skip, pinning and fail-quiet checks passed.")
