@@ -49,6 +49,65 @@ impl CappedCapture {
     }
 }
 
+/// A timeout stays structured until the session knows the active model's
+/// result limit: clipping one concatenated blob can hide an entire stream.
+#[derive(Debug)]
+pub(crate) struct CommandTimeout {
+    timeout: Duration,
+    out: CappedCapture,
+    err: CappedCapture,
+}
+
+impl CommandTimeout {
+    /// Account for capture loss before either preview, then spend the remaining
+    /// UTF-8 byte budget fairly. A short stream leaves its unused share to the other.
+    pub(crate) fn render(&self, prefix: &str, limit: usize) -> (String, bool) {
+        let mut message = format!(
+            "{prefix}command timed out after {} ms",
+            self.timeout.as_millis()
+        );
+        let summary = |name, capture: &CappedCapture| {
+            let kept = capture.kept.len();
+            let dropped = capture.total - kept as u64;
+            format!(
+                "\n{name}: captured {kept} of {} bytes ({dropped} bytes dropped)",
+                capture.total
+            )
+        };
+        message.push_str(&summary("stdout", &self.out));
+        message.push_str(&summary("stderr", &self.err));
+        let stdout = String::from_utf8_lossy(&self.out.kept);
+        let stderr = String::from_utf8_lossy(&self.err.kept);
+        const OUT: &str = "\nstdout:\n";
+        const ERR: &str = "\nstderr:\n";
+        let needed = message.len() + OUT.len() + ERR.len() + stdout.len() + stderr.len();
+        let clipped = needed > limit;
+        if clipped {
+            message.push_str("\nOutput previews shortened to fit the result limit.");
+        }
+        let room = limit.saturating_sub(message.len() + OUT.len() + ERR.len());
+        let out_bytes = stdout
+            .len()
+            .min((room / 2).max(room.saturating_sub(stderr.len())));
+        let err_bytes = stderr.len().min(room - out_bytes);
+        message.push_str(OUT);
+        message.push_str(&stdout[..stdout.floor_char_boundary(out_bytes)]);
+        message.push_str(ERR);
+        message.push_str(&stderr[..stderr.floor_char_boundary(err_bytes)]);
+        // A caller may configure a window smaller than even the labels.
+        message.truncate(message.floor_char_boundary(limit.min(message.len())));
+        (message, clipped)
+    }
+}
+
+impl std::fmt::Display for CommandTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render("", usize::MAX).0)
+    }
+}
+
+impl std::error::Error for CommandTimeout {}
+
 /// Keep the two captures outside the deadline future. Dropping that future
 /// closes both readers (no detached tasks) but does not discard bytes read.
 ///
@@ -96,12 +155,7 @@ where
     };
     match result {
         Ok(code) => Ok((out, err, code?)),
-        Err(_) => anyhow::bail!(
-            "command timed out after {} ms\nstdout:\n{}\nstderr:\n{}",
-            timeout.as_millis(),
-            out.render("stdout"),
-            err.render("stderr"),
-        ),
+        Err(_) => Err(CommandTimeout { timeout, out, err }.into()),
     }
 }
 
@@ -109,6 +163,28 @@ where
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncWriteExt};
+
+    #[test]
+    fn timeout_preview_uses_the_spare_share_and_respects_utf8_byte_limits() {
+        let timeout = CommandTimeout {
+            timeout: Duration::from_secs(1),
+            out: CappedCapture {
+                kept: vec![0xff; 1024],
+                total: 1024,
+            },
+            err: CappedCapture {
+                kept: b"compiler warning".to_vec(),
+                total: 16,
+            },
+        };
+        for limit in 0..512 {
+            let (text, clipped) = timeout.render("error: ", limit);
+            assert!(clipped && text.len() <= limit);
+        }
+        let (text, _) = timeout.render("error: ", 512);
+        assert!(text.len() >= 510); // Unused bytes are just UTF-8 boundary rounding.
+        assert!(text.ends_with("stderr:\ncompiler warning"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn deadline_keeps_each_bounded_stream_and_closes_readers() {
@@ -128,8 +204,10 @@ mod tests {
         .await
         .unwrap_err();
         let text = error.to_string();
-        assert!(text.starts_with("command timed out after 150 ms\nstdout:\nx"));
-        assert!(text.contains(&format!("[stdout capture capped: kept first {CAPTURE_MAX_BYTES} of {n} bytes, 177 bytes dropped]")));
+        assert!(text.starts_with("command timed out after 150 ms"));
+        assert!(text.contains(&format!(
+            "stdout: captured {CAPTURE_MAX_BYTES} of {n} bytes (177 bytes dropped)"
+        )));
         assert!(text.ends_with("stderr:\ncompiler diagnostic"));
         assert!(text.len() <= CAPTURE_MAX_BYTES + 256);
         assert!(o.write_all(b"!").await.is_err());

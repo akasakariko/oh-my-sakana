@@ -38,7 +38,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             events = [{"type": "response.output_text.delta", "delta": "done"}]
         elif timeout_mode:
             # A fixed synthetic build: both streams emit diagnostics, then stall.
-            args = {"command": "printf compile-start; printf compile-warning >&2; exec sleep 30",
+            args = {"command": self.server.timeout_command,
                     "timeout_ms": 1500}
             events = [{"type": "response.output_item.done", "output_index": 0, "item": {
                 "type": "function_call", "call_id": "timed-build",
@@ -92,11 +92,33 @@ def check(binary, root, server):
         else:
             assert result["status"] == "failed" and result["exit_code"] not in (0, None), result
 
-
     # Exercise the user's headless entry point and the diagnostic sent back to
     # the model. Permission behaviour has separate OS tests: this fixture
-    # runs only the fixed local printf/sleep command in its temporary project.
+    # runs only the fixed local diagnostic commands in its temporary project.
+    small = "printf compile-start; printf compile-warning >&2; exec sleep 30"
+    for text in timeout_outputs(binary, env, work, server, small):
+        assert all(s in text for s in ("timed out after", "compile-start", "compile-warning"))
+
+    # Both streams exceed the collector's one-MiB cap and the model's smaller
+    # tool-result cap. Prefixes and capture accounting must reach BOTH consumers.
+    n = 1024 * 1024
+    for file, marker, fill, extra in [
+        ("out.log", b"compile-start", b"X", 177),
+        ("err.log", b"compiler diagnostic", b"Y", 111),
+    ]:
+        (work / file).write_bytes(marker + fill * (n + extra - len(marker)))
+    command = "cat out.log; cat err.log >&2; exec sleep 30"
+    for text in timeout_outputs(binary, env, work, server, command):
+        for part in ("stdout:", "177 bytes dropped", "stderr:", "111 bytes dropped",
+                     "compile-start", "compiler diagnostic"):
+            assert part in text, f"missing {part!r} in {len(text)}-byte timeout result"
+        assert len(text.encode()) <= 272_000
+        assert min(text.count("X"), text.count("Y")) >= 100_000
+
+
+def timeout_outputs(binary, env, work, server, command):
     server.check_timeout = True
+    server.timeout_command = command
     server.tool_outputs = []
     proc = subprocess.run([binary, "--no-web-search", "--permission-mode", "full-access",
                            "exec", "--json", "test timeout"], env=env, cwd=work,
@@ -108,9 +130,7 @@ def check(binary, root, server):
                and e["item"].get("type") == "command_execution"]
     assert result["status"] == "failed" and result["exit_code"] not in (0, None), result
     on_wire, = [i["output"] for i in server.tool_outputs if i["call_id"] == "timed-build"]
-    for text in (result["aggregated_output"], on_wire):
-        for part in ("timed out after", "compile-start", "compile-warning"):
-            assert part in text, text
+    return result["aggregated_output"], on_wire
 
 
 if __name__ == "__main__":
