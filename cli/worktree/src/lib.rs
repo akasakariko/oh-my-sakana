@@ -285,7 +285,6 @@ impl Scan<'_> {
         result
     }
     fn worktree_entries(&mut self, dir: &Dir, index: &BTreeMap<String, Entry>) -> Result<()> {
-        let mut dirs = fs::DirCache::new(dir);
         for (n, &entry) in index {
             if !self.room() {
                 break;
@@ -297,18 +296,11 @@ impl Scan<'_> {
                 self.partial = true;
                 continue;
             }
-            let path = Path::new(n);
-            let parent = path.parent().unwrap_or_else(|| Path::new(""));
-            let Some(leaf) = path.file_name() else {
-                self.partial = true;
-                continue;
-            };
+            // Resolve from the anchored root for each permitted path. A
+            // previous parent handle or failure may describe an older tree.
             // Index stat data can describe a clean, converted checkout (e.g.
             // CRLF), not the raw blob bytes promised by this view.
-            let opened = dirs
-                .parent(parent)
-                .and_then(|parent_dir| fs::read_file_in_dir(parent_dir, leaf, TEXT));
-            let working = match opened {
+            let working = match fs::read_file(dir, Path::new(n), TEXT) {
                 Ok(b) => Some(b),
                 Err(e)
                     if matches!(

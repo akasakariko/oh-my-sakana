@@ -2,7 +2,6 @@
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use std::{
-    ffi::{OsStr, OsString},
     io::{self, Read},
     path::{Component, Path, PathBuf},
 };
@@ -96,64 +95,6 @@ pub(crate) struct LocalFile {
     pub mode: Option<u32>,
 }
 
-pub(crate) struct DirCache<'a> {
-    root: &'a Dir,
-    stack: Vec<(OsString, Dir)>,
-    failed: Option<(Vec<OsString>, io::ErrorKind)>,
-}
-
-impl<'a> DirCache<'a> {
-    pub(crate) fn new(root: &'a Dir) -> Self {
-        Self {
-            root,
-            stack: Vec::new(),
-            failed: None,
-        }
-    }
-
-    pub(crate) fn parent(&mut self, rel_parent: &Path) -> io::Result<&Dir> {
-        let mut parts: Vec<&OsStr> = Vec::new();
-        for c in rel_parent.components() {
-            let Component::Normal(name) = c else {
-                return Err(io::ErrorKind::InvalidInput.into());
-            };
-            parts.push(name);
-        }
-        if let Some((prefix, kind)) = &self.failed {
-            if parts.len() >= prefix.len()
-                && prefix
-                    .iter()
-                    .zip(parts.iter())
-                    .all(|(a, b)| a.as_os_str() == *b)
-            {
-                return Err(io::Error::from(*kind));
-            }
-        }
-        let common = self
-            .stack
-            .iter()
-            .zip(parts.iter())
-            .take_while(|((a, _), b)| a.as_os_str() == **b)
-            .count();
-        self.stack.truncate(common);
-        for &name in &parts[common..] {
-            let base = self.stack.last().map_or(self.root, |(_, d)| d);
-            match base.open_dir_nofollow(name) {
-                Ok(child) => self.stack.push((name.to_os_string(), child)),
-                Err(err) => {
-                    let mut prefix: Vec<OsString> =
-                        self.stack.iter().map(|(n, _)| n.clone()).collect();
-                    prefix.push(name.to_os_string());
-                    let kind = err.kind();
-                    self.failed = Some((prefix, kind));
-                    return Err(err);
-                }
-            }
-        }
-        Ok(self.stack.last().map_or(self.root, |(_, d)| d))
-    }
-}
-
 pub(crate) fn bytes(dir: &Dir, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(read_file(dir, path, limit)?.bytes)
 }
@@ -164,10 +105,6 @@ pub(crate) fn read_file(dir: &Dir, path: &Path, limit: usize) -> io::Result<Loca
     }
     let dir = subdir(dir, path.parent().unwrap_or_else(|| Path::new("")))?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    read_file_in_dir(&dir, name, limit)
-}
-
-pub(crate) fn read_file_in_dir(dir: &Dir, name: &OsStr, limit: usize) -> io::Result<LocalFile> {
     let meta = dir.symlink_metadata(name)?;
     if meta.is_dir() {
         return Err(io::ErrorKind::IsADirectory.into());

@@ -693,9 +693,72 @@ fn git_clean_crlf_checkout_is_a_raw_worktree_change() {
     assert_eq!(report.changes[0].label, "unstaged  sample.txt  +2 −2");
 }
 
+#[test]
+fn tracked_parent_is_resolved_again_after_directory_replacement() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("repo");
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(nested.join("a.txt"), b"unchanged\n").unwrap();
+    fs::write(nested.join("b.txt"), b"before\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base"]);
+
+    let incoming = temp.path().join("updated");
+    fs::create_dir(&incoming).unwrap();
+    fs::write(incoming.join("a.txt"), b"unchanged\n").unwrap();
+    fs::write(incoming.join("b.txt"), b"after\n").unwrap();
+
+    // Synchronize an ordinary directory replacement between the two reads,
+    // without sleeps or racing the scanner on another thread.
+    let replaced = std::cell::Cell::new(false);
+    let report = oms_worktree::read(&root, &|path| {
+        if path == nested.join("b.txt") && !replaced.replace(true) {
+            fs::rename(&nested, temp.path().join("old")).unwrap();
+            fs::rename(&incoming, &nested).unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert!(replaced.get() && !report.partial);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].label, "unstaged  nested/b.txt  +1 −1");
+}
+
+#[test]
+fn tracked_parent_lookup_retries_a_missing_directory_for_the_next_file() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("repo");
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(nested.join("a.txt"), b"first\n").unwrap();
+    fs::write(nested.join("b.txt"), b"second\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base"]);
+
+    let external = temp.path().join("relocated");
+    fs::rename(&nested, &external).unwrap();
+    let restored = std::cell::Cell::new(false);
+    let report = oms_worktree::read(&root, &|path| {
+        if path == nested.join("b.txt") && !restored.replace(true) {
+            fs::rename(&external, &nested).unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert!(restored.get() && !report.partial);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(
+        report.changes[0].label,
+        "unstaged  nested/a.txt  +0 −1  · deleted file"
+    );
+}
+
 #[cfg(unix)]
 #[test]
-fn cached_parent_handles_still_detect_same_length_and_mode_edits() {
+fn raw_worktree_detects_same_length_and_mode_edits() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempdir().unwrap();
@@ -720,15 +783,10 @@ fn cached_parent_handles_still_detect_same_length_and_mode_edits() {
         "unstaged  nested/dir/same_len.txt  +1 −1"
     );
 
-    // Non-racy index timestamp: mode-only change and clean sibling stay exact.
+    // After staging the contents, a mode-only change and a clean sibling
+    // remain distinguishable.
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "second"]);
-    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-    let idx = fs::OpenOptions::new()
-        .write(true)
-        .open(root.join(".git/index"))
-        .unwrap();
-    idx.set_modified(future).unwrap();
 
     let clean = oms_worktree::read(root, &|_| true).unwrap();
     assert!(clean.changes.is_empty() && !clean.partial);
