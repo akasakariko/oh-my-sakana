@@ -742,7 +742,8 @@ mod tests {
         // The terminal receives background-colored spaces up to its real width,
         // not just a colored marker. A no-op redraw does not re-emit the card.
         assert!(raw.contains(";48;2;28;49;37m"));
-        assert!(raw.contains(&" ".repeat(W - "│ 2 +".chars().count())));
+        let prefix = format!("{}2 +", crate::tui::theme::call_marker(W).rail);
+        assert!(raw.contains(&" ".repeat(W - crate::tui::ui::cols(&prefix))));
         assert!(!frame(&mut app, &mut screen, &mut term).contains("fn main"));
         app.on_core_event(ev(
             "s",

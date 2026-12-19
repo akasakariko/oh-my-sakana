@@ -121,8 +121,8 @@ def markers(binary, root, port):
         see("Ask")
         submit("marker fixture")
         see("marker-finished")
-        see("◆ Read  界面.txt")
-        see("◆ Wrote  改动.txt")
+        see("><> Read  界面.txt")
+        see("><> Wrote  改动.txt")
         see("│ 完成")
         assert (work / "改动.txt").read_text() == "新内容"
         submit("marker interrupt")
@@ -132,7 +132,7 @@ def markers(binary, root, port):
         while not (work / "started").exists():
             assert time.monotonic() < deadline, "synthetic shell did not start"
             time.sleep(.05)
-        see("◆ Ran")
+        see("><> Ran")
         send(b"\x1b")
         see("cancelled")
         see("Interrupted")
@@ -140,15 +140,24 @@ def markers(binary, root, port):
     rows = [json.loads(line) for line in session.read_text().splitlines()]
     marked = [r for r in rows if r.get("tool_interruption") == "cancelled"]
     assert len(marked) == 1 and marked[0]["tool_call_id"] == "mark-3-0", marked
-    with terminal(binary, {**env, "NO_COLOR": "1"}, work, *opts, "resume", session.stem,
-                  columns=54) as (send, see, *_):
-        see("◆ Read  界面.txt")
-        see("◆ Read  failed")
-        see("◆ Ran  cancelled")
-        see("● marker-finished")  # assistant marker is independent
-        send(b"\x0f")
-        see("Tool calls")
-        see("◆ Ran  cancelled")
+    # Resume the same recorded session at both sides of the layout boundary.
+    # Ctrl+O reserves its own selection gutter; its card width, not the whole
+    # terminal width, determines which mark fits.
+    for columns, term, chat_marker, list_marker in [
+        (80, "xterm-256color", "><>", "><>"),
+        (40, "xterm-256color", "><>", "◆"),
+        (32, "xterm-256color", "◆", "◆"),
+        (80, "linux", "◆", "◆"),
+    ]:
+        with terminal(binary, {**env, "TERM": term, "NO_COLOR": "1"}, work, *opts, "resume", session.stem,
+                      columns=columns) as (send, see, *_):
+            see(f"{chat_marker} Read  界面.txt")
+            see(f"{chat_marker} Read  failed")
+            see(f"{chat_marker} Ran  cancelled")
+            see("● marker-finished")  # assistant marker is independent
+            send(b"\x0f")
+            see("Tool calls")
+            see(f"{list_marker} Ran  cancelled")
 
 
 if __name__ == "__main__":

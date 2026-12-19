@@ -298,6 +298,11 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Ctrl+C` | Interrupt a running turn, clear non-empty input, or press twice on empty input to quit |
 | `Ctrl+D` | Interrupt a running turn, or quit immediately when composer is empty |
 
+Tool call rows start with a right-facing `><>`. If the card has fewer than
+40 columns available, or the console needs a compact marker, it shows `◆`
+instead. The tool name stays in the same column as a call changes state;
+failed and cancelled calls are labeled even without color.
+
 ### Permission Modes & Sandboxing
 
 In the TUI, press `Shift+Tab` while idle to switch between `workspace-write` and `read-only`, or pass `--permission-mode` at startup:

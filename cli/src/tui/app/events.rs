@@ -616,7 +616,7 @@ mod tests {
             Some(Block::Assistant(t)) if t == "Searching."
         ));
         let live = live_text(&app);
-        assert!(live.contains("◆ Web search"), "running row: {live:?}");
+        assert!(live.contains("><> Web search"), "running row: {live:?}");
         assert!(
             live.contains("Searching the web…"),
             "working line: {live:?}"
@@ -626,7 +626,7 @@ mod tests {
         // what it looked for, but no longer reads as searching.
         app.on_core_event(ev(&id, search("ws_1", "completed", None)));
         let live = live_text(&app);
-        assert!(live.contains("◆ Web search") && live.contains("Working…"));
+        assert!(live.contains("><> Web search") && live.contains("Working…"));
         let action = serde_json::json!({"type": "search", "query": "michael telloyan"});
         app.on_core_event(ev(&id, search("ws_1", "completed", Some(action.clone()))));
         // Repeated after the item, it adds nothing.
@@ -666,7 +666,7 @@ mod tests {
         app.on_term_event(k(KeyCode::Enter));
         let id = turn_id(&app).expect("turn id tracked");
         app.on_core_event(ev(&id, search("ws_1", "completed", None)));
-        assert!(live_text(&app).contains("◆ Web search"));
+        assert!(live_text(&app).contains("><> Web search"));
         app.on_core_event(ev(&id, delta("Answer.")));
         assert!(matches!(
             app.transcript.blocks().last(),
