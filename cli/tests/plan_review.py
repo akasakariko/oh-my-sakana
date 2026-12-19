@@ -109,31 +109,45 @@ def run(binary, root, fixture, fresh, baseline):
         if fresh and "--before-checklist" not in sys.argv:
             # Start an ordinary turn without /plan. Hold the next provider replies
             # until the PTY has actually drawn each report during the active turn.
-            second, finish = threading.Event(), threading.Event()
-            order = ["Inspect fixture", "Check result"]
+            fix, test, finish = threading.Event(), threading.Event(), threading.Event()
+            order = ["Reproduce fixture", "Fix fixture", "Test fixture"]
             def snapshot(call_id, states):
                 return {"id": call_id, "steps": [
                     {"label": label, "status": state} for label, state in zip(order, states)]}
-            fixture.answers.extend([snapshot("tasks1", ["active", "pending"]),
-                                    (second, snapshot("tasks2", ["completed", "active"])),
+            fixture.answers.extend([snapshot("tasks1", ["active", "pending", "pending"]),
+                                    (fix, snapshot("tasks2", ["completed", "active", "pending"])),
+                                    (test, snapshot("tasks3", ["completed", "completed", "active"])),
                                     (finish, "Live checklist fixture finished.")])
             try:
                 send(b"\x15")  # discard only the fixture's unsent draft
-                submit("Report the fixture task list")
-                see("agent update")
-                see("[>] Inspect fixture")
-                second.set()
-                see("Tasks 1/2")
-                see("[>] Check result")
+                submit("Reproduce the issue, fix it, and run the tests.")
+                see("Tasks 0/3")
+                see("[>] Reproduce fixture")
+                fix.set()
+                see("Tasks 1/3")
+                see("[>] Fix fixture")
+                send(b"\x14")
+                see("Tasks 1/3 · collapsed")
+                test.set()
+                see("Tasks 2/3 · collapsed")
+                send(b"\x14")
+                see("[x] Reproduce fixture")
+                see("[x] Fix fixture")
+                see("[>] Test fixture")
                 finish.set()
                 see("Live checklist fixture finished.")
             finally:
-                second.set()
+                fix.set()
+                test.set()
                 finish.set()
-            assert len(fixture.requests) == 6
+            assert len(fixture.requests) == 7
+            # Check the actual provider-visible guidance, not just a local template.
+            tools = fixture.requests[3][1]["tools"]
+            guide = next(t["description"] for t in tools if t.get("name") == "update_tasks")
+            assert "before starting work" in guide and "one-step edits" in guide
             # Each successful native dispatch, not merely proposed JSON, fed its
             # confirmation back to the model in the subsequent request.
-            for index, call_id in [(4, "tasks1"), (5, "tasks2")]:
+            for index, call_id in [(4, "tasks1"), (5, "tasks2"), (6, "tasks3")]:
                 assert any(i.get("type") == "function_call_output" and i.get("call_id") == call_id
                            and "Updated the task checklist." in str(i.get("output"))
                            for i in fixture.requests[index][1]["input"])
