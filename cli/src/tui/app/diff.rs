@@ -48,6 +48,10 @@ impl Viewer {
         }
     }
 
+    pub const fn is_loading(&self) -> bool {
+        self.job.is_some()
+    }
+
     pub fn poll(&mut self) {
         let Some(rx) = &self.job else { return };
         match rx.try_recv() {

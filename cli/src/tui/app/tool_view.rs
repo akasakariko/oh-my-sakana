@@ -11,9 +11,8 @@
 mod browse;
 
 use std::path::Path;
-use std::time::{Duration, Instant};
 
-use super::{clipboard, composer::Edit};
+use super::{clipboard, composer::Edit, feedback::Feedback};
 use browse::{Filters, Matches};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -42,7 +41,7 @@ pub(super) struct ToolView {
     matches: Matches,
     /// The selected finished call’s truncation verdict, independent of folds and width.
     capture: Option<(usize, bool)>,
-    notice: Option<(Instant, &'static str)>,
+    pub(super) notice: Feedback,
     /// Initially show the last line of the opened call.
     tail: bool,
     /// First list row on screen.
@@ -238,7 +237,7 @@ impl App {
             no_match: false,
             matches: Matches::default(),
             capture: None,
-            notice: None,
+            notice: Feedback::default(),
             tail: true,
             folded: None,
             top: 0,
@@ -323,7 +322,7 @@ impl App {
                     .map_or("No call selected", |i| {
                         i.copy(key.code == KeyCode::Char('Y'), clipboard::copy_text)
                     });
-                view.notice = Some((Instant::now(), note));
+                view.notice.show(note);
             }
             KeyCode::Up => view.select(ids().rev().find(|id| Some(*id) < selected).or(selected)),
             KeyCode::Down => view.select(ids().find(|id| Some(*id) > selected).or(selected)),
@@ -430,10 +429,7 @@ impl App {
                 info.push("Recorded output truncated".into());
             }
         }
-        if let Some((_, note)) = view
-            .notice
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(2))
-        {
+        if let Some(note) = view.notice.text() {
             info.insert(0, note.into());
         }
         Paragraph::new(ui::caption(info.join(" · "))).render(chunks[2], buf);

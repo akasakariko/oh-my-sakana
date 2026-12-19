@@ -46,7 +46,7 @@ pub(super) fn usage_limit(
                 |delay| format!("Vercel Token Pass 5-hour limit reached. Retry in {} seconds.", delay.as_secs()),
             )
         }
-        (403, "no_providers_available") if message == MONTHLY_LIMIT => {
+        (403, "no_providers_available") if message.contains(MONTHLY_LIMIT) => {
             "Vercel Token Pass monthly allowance exhausted. Retry at the start of your next billing cycle.".into()
         }
         _ => return None,
@@ -99,6 +99,18 @@ mod tests {
             let body = json!({"error": {"type": kind, "message": message}});
             assert!(usage_limit(status, &body.to_string(), None).is_none());
         }
+    }
+
+    #[test]
+    fn recognize_monthly_allowance_phrase_inside_a_gateway_message() {
+        let body = json!({"error": {
+            "type": "no_providers_available",
+            "message": format!("All candidates rejected: {MONTHLY_LIMIT} See team billing.")
+        }});
+        let limit = usage_limit(403, &body.to_string(), None).unwrap();
+        assert!(
+            matches!(limit, LlmError::Other(message) if message.contains("monthly allowance exhausted"))
+        );
     }
 
     #[test]

@@ -299,7 +299,8 @@ def exercise(binary, root, fixture):
     assert headless(token_pass + "-fast").returncode != 0 and len(posts) == begin
     for status, kind, message, advice in [
         (429, "rate_limit_exceeded", "Your Vercel Token Pass 5-hour limit is used up.", b"137 seconds"),
-        (403, "no_providers_available", "Your Vercel Token Pass credits are used up until your next billing cycle.",
+        (403, "no_providers_available",
+         "All candidates rejected: Your Vercel Token Pass credits are used up until your next billing cycle. See team billing.",
          b"monthly allowance exhausted"),
     ]:
         begin = len(posts)

@@ -16,9 +16,8 @@ pub(super) fn read(root: &Path) -> Result<Report, String> {
             .context("Cannot safely locate the OMS home for exclusion")?
             .unwrap_or_default();
         let homes: Vec<_> = homes.iter().map(PathBuf::as_path).collect();
-        oms_worktree::read_with_homes(&root, &homes, &|p| {
-            p.starts_with(&root) && policy.check_read(p)
-        })
+        let check_read = policy.read_checker();
+        oms_worktree::read_with_homes(&root, &homes, &|p| p.starts_with(&root) && check_read(p))
     };
     read_workspace().map_err(|e| {
         let message = e

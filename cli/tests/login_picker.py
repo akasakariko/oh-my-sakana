@@ -27,6 +27,25 @@ def visible(stream, label):
     return b"".join(label.encode().split()) in b"".join(plain.split())
 
 
+def see_notice_expire(see, notice):
+    # The same terminal row must first show the notice and then be erased and
+    # replaced without any more input. Match complete row writes, even when
+    # both writes arrived in the same PTY read.
+    row_update = re.compile(
+        rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|\x1b\[\?2026l)", re.S)
+
+    def expired(output):
+        notice_row = None
+        for row, content in row_update.findall(output):
+            if visible(content, notice):
+                notice_row = row
+            elif row == notice_row:
+                return True
+        return False
+
+    see(f"expiry of {notice!r} without new input", timeout=8, matches=expired)
+
+
 @contextlib.contextmanager
 def terminal(binary, env, work, *args, columns=155):
     pid, fd = pty.fork()
@@ -42,9 +61,14 @@ def terminal(binary, env, work, *args, columns=155):
         mark = len(stream)
         os.write(fd, data)
 
-    def see(text):
-        deadline = time.monotonic() + 180
-        while not visible(stream[mark:], text):
+    def see(text, *, timeout=180, matches=None):
+        deadline = time.monotonic() + timeout
+
+        def ready():
+            output = stream[mark:]
+            return visible(output, text) if matches is None else matches(output)
+
+        while not ready():
             if time.monotonic() > deadline:
                 raise AssertionError("Missing terminal result: " + text + f" ({len(stream)} bytes received)")
             if select.select([fd], [], [], .1)[0]:

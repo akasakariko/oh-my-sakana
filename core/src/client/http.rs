@@ -101,15 +101,16 @@ impl Client {
     }
 
     fn build(base_url: String, auth: Auth, model: String) -> Self {
-        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         Self {
             summary_body: None,
-            http: builder
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
                 .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
                 .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
                 .http2_keep_alive_while_idle(true)
+                .http2_adaptive_window(true)
                 .build()
                 .expect("default reqwest client must build"),
             base_url: base_url.trim_end_matches('/').to_owned(),

@@ -1,8 +1,8 @@
 //! Mouse selection is anchored to the last frame actually painted. While the
 //! button is down, keep that viewport still even if more tokens arrive.
+use super::feedback::Feedback;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Alignment;
@@ -64,7 +64,7 @@ pub(super) struct Selection {
     pub(super) rows: Vec<Rc<Row>>,
     pub(super) size: (u16, u16),
     gesture: Option<Gesture>,
-    feedback: Option<(Instant, &'static str)>,
+    pub(super) feedback: Feedback,
 }
 
 impl Selection {
@@ -84,12 +84,10 @@ impl Selection {
         self.mode.enabled()
     }
     pub(super) fn report(&mut self, text: &'static str) {
-        self.feedback = Some((Instant::now(), text));
+        self.feedback.show(text);
     }
     pub(super) fn feedback(&self) -> Option<&'static str> {
-        self.feedback
-            .filter(|(time, _)| time.elapsed() < Duration::from_secs(2))
-            .map(|(_, text)| text)
+        self.feedback.text()
     }
 
     /// The clipboard payload is produced only here, on a matching release.

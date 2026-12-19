@@ -153,6 +153,10 @@ impl Mentions {
         }
     }
 
+    pub const fn is_busy(&self) -> bool {
+        self.pending.is_some() || (self.current.is_some() && !self.ready)
+    }
+
     pub fn height(&self) -> usize {
         if self.current.is_some() {
             1 + self.paths.len()
