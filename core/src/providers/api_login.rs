@@ -137,6 +137,30 @@ impl Provider {
         }
     }
 
+    /// Open the official Sakana console and verify the callback key before
+    /// replacing any saved credential. Dropping this future closes the listener.
+    ///
+    /// # Errors
+    /// If the browser, callback, catalog check or credential store fails.
+    pub async fn sign_in_with_sakana(&self) -> Result<()> {
+        ensure!(
+            self == &Preset::SakanaAi.provider(),
+            "expected the Sakana AI preset"
+        );
+        let console = self
+            .sakana_console_url()
+            .context("missing Sakana console URL")?;
+        let login = crate::login::BrowserLogin::start(&console).await?;
+        open::that_detached(&login.url)?;
+        let key = login.finish().await?.api_key;
+        validate_key(&key)?;
+        // A failed provider response may include the submitted credential.
+        crate::model_catalog::store_fetch(self, &key)
+            .await
+            .map_err(|_| anyhow::anyhow!("Sakana AI could not verify the key"))?;
+        self.finish_api_login(Some(&key))
+    }
+
     /// Register a user-selected provider, with a masked key or its existing
     /// environment credential. Does not select a model or transmit anything.
     ///
@@ -156,28 +180,36 @@ impl Provider {
                 self.api_key_from_env().is_none(),
                 "configured environment key takes precedence"
             );
-            ensure!(
-                !key.is_empty() && key.len() <= 8192 && key.bytes().all(|b| b.is_ascii_graphic()),
-                "expected a single API key without whitespace"
-            );
-            if persist_keys() {
-                crate::credentials::set_provider_key(&slot, key)?;
-            }
-            SESSION_KEYS
-                .lock()
-                .map_err(|_| anyhow::anyhow!("credential store unavailable"))?
-                .insert(slot, Some(key.to_owned()));
+            validate_key(key)?;
         } else {
             ensure!(
                 self.api_key().is_some(),
                 "no existing credential for this provider"
             );
         }
+        // A failed activation must leave both the saved and live key intact.
         if let Some(preset) = self.preset {
             remember_activation(preset.id())?;
         }
+        if let Some(key) = key {
+            let mut keys = SESSION_KEYS
+                .lock()
+                .map_err(|_| anyhow::anyhow!("credential store unavailable"))?;
+            if persist_keys() {
+                crate::credentials::set_provider_key(&slot, key)?;
+            }
+            keys.insert(slot, Some(key.to_owned()));
+        }
         register_login(self)
     }
+}
+
+fn validate_key(key: &str) -> Result<()> {
+    ensure!(
+        !key.is_empty() && key.len() <= 8192 && key.bytes().all(|b| b.is_ascii_graphic()),
+        "expected a single API key without whitespace"
+    );
+    Ok(())
 }
 
 // The file fallback is safe only on Unix and in the sandbox's protected

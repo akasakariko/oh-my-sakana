@@ -61,10 +61,16 @@ fn middleware_notes(cwd: &std::path::Path) -> Vec<String> {
 
 /// Each endpoint reports independently: a slow/unavailable catalog must not
 /// hide another provider's models or change the active inference target.
-pub(crate) fn spawn_model_discovery(prefetched: Option<&str>) -> mpsc::UnboundedReceiver<String> {
+pub(crate) fn spawn_model_discovery(
+    selected: &providers::Provider,
+    prefetched: bool,
+) -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     for provider in providers::configured() {
-        if Some(provider.id.as_str()) == prefetched {
+        if provider.id != selected.id && provider.uses_sakana_api() {
+            continue;
+        }
+        if provider.id == selected.id && prefetched {
             let _ = tx.send(provider.id.clone());
             continue;
         }

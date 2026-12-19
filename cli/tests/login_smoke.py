@@ -27,6 +27,7 @@ from provider_switch import Endpoint
 
 AUTH = "auth.openai.com"
 API = "api.openai.com"
+SAKANA = "api.sakana.ai"
 DRAFT = "draft-kept-during-login"
 
 
@@ -36,13 +37,15 @@ def b64(data):
 
 class Proxy(QuietHandler):
     def do_CONNECT(self):
-        if self.path not in {AUTH + ":443", API + ":443", "opencode.ai:443"}:
+        if self.path not in {AUTH + ":443", API + ":443", "opencode.ai:443", SAKANA + ":443"}:
             return self.send_error(403)
         self.send_response_only(200, "Connection Established")
         self.end_headers()
         with self.server.tls.wrap_socket(self.connection, server_side=True) as sock:
             if self.path == "opencode.ai:443":
                 GoAPI(sock, self.client_address, self.server.go)
+            elif self.path == SAKANA + ":443":
+                ModelAPI(sock, self.client_address, self.server)
             else:
                 OpenAI(sock, self.client_address, self.server)
 
@@ -149,6 +152,55 @@ def callback(capture, fixture, denied=False):
     url = params["redirect_uri"][0] + "?" + urllib.parse.urlencode({"state": params["state"][0], **result})
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=5) as r:
         assert r.status == 200
+
+
+def sakana_login(binary, root, fixture):
+    work, capture, env = setup(root, fixture)
+    env.update(DISPLAY=":0", SAKANA_HOME=str(root / ".sakana"))
+    vault = root / ".sakana" / "credentials.json"
+    with terminal(binary, env, work) as (send, see, _, submit, stream):
+        see("Use /login")
+
+        def authorize(key):
+            submit("/login")
+            see("Sign in to OMS")
+            send(b"\x1b[B\x1b[B\r")
+            see("Sign in with Sakana AI (recommended)")
+            send(b"\r")
+            browser_opened(capture)
+            url = urllib.parse.urlsplit(capture.read_text().strip())
+            capture.unlink()
+            assert (url.scheme, url.netloc, url.path) == ("https", "console.sakana.ai", "/cli-auth")
+            params = urllib.parse.parse_qs(url.query)
+            target = f"http://127.0.0.1:{int(params['port'][0])}/callback"
+            body = json.dumps({"state": params["state"][0], "api_key": key}).encode()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(target, body, timeout=5) as response:
+                assert response.status == 200
+
+        authorize(fixture.keys[SAKANA])
+        see("Use /model to select a model.")
+        saved = vault.read_bytes()
+        assert fixture.keys[SAKANA].encode() in saved
+
+        authorize("rejected-fixture-key")
+        see("Browser sign-in failed")
+        send(b"\r")
+        see("API key (hidden)")
+        assert vault.read_bytes() == saved
+        assert not visible(stream, fixture.keys[SAKANA])
+        assert not visible(stream, "rejected-fixture-key")
+
+        # A valid replacement also needs a writable activation marker.
+        send(b"\x1b")
+        see("Sign-in cancelled")
+        marker = vault.parent / "enabled-providers" / "sakana-ai"
+        marker.unlink()
+        marker.mkdir()
+        fixture.keys[SAKANA] = "replacement-fixture-key"
+        authorize(fixture.keys[SAKANA])
+        see("Browser sign-in failed")
+        assert vault.read_bytes() == saved
 
 
 def exercise(binary, root, fixture, gateway=None):
@@ -562,7 +614,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as fixture:
-            fixture.tls = ephemeral_tls(root, [AUTH, API, "opencode.ai"])
+            fixture.tls = ephemeral_tls(root, [AUTH, API, "opencode.ai", SAKANA])
+            fixture.keys = {SAKANA: "sakana-fixture-key"}
             fixture.go = SimpleNamespace(keys={"opencode.ai": "go-fixture-key"}, posts=[], release_catalog=None)
             fixture.signing_key = root / "leaf.key"
             modulus = subprocess.check_output(
@@ -577,6 +630,7 @@ if __name__ == "__main__":
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             try:
                 binary = os.path.abspath(sys.argv[1])
+                sakana_login(binary, root / "sakana", fixture)
                 exercise(binary, root / "signed-out", fixture)
                 fixture.posts.clear()
                 fixture.session_ids.clear()
