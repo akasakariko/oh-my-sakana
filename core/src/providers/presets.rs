@@ -1,6 +1,8 @@
 //! Opt-in, pinned integrations for coding providers that speak Responses.
 //! Keep routing quirks here: no CLI switch should guess a provider from a model name.
 
+mod vercel;
+
 use serde_json::Value;
 
 use super::{EnvKeys, Login, ModelListOp, Provider, QuotaMethod};
@@ -12,13 +14,15 @@ pub enum Preset {
     DeepSeek,
     OpenCodeGo,
     CommandCodeGoat,
+    VercelTokenPass,
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::OpenAi,
         Self::DeepSeek,
         Self::OpenCodeGo,
+        Self::VercelTokenPass,
         Self::CommandCodeGoat,
     ];
 
@@ -32,6 +36,7 @@ impl Preset {
             Self::DeepSeek => "deepseek",
             Self::OpenCodeGo => "opencode-go",
             Self::CommandCodeGoat => "commandcode-goat",
+            Self::VercelTokenPass => "vercel-token-pass",
         }
     }
 
@@ -43,11 +48,12 @@ impl Preset {
             Self::DeepSeek => "builtin/deepseek",
             Self::OpenCodeGo => "builtin/opencode-go",
             Self::CommandCodeGoat => "builtin/commandcode-goat",
+            Self::VercelTokenPass => "builtin/vercel-token-pass",
         }
     }
 
     pub(super) fn public_catalog(self) -> bool {
-        self == Self::CommandCodeGoat
+        matches!(self, Self::CommandCodeGoat | Self::VercelTokenPass)
     }
 
     pub(super) const fn key_env(self) -> &'static str {
@@ -56,6 +62,7 @@ impl Preset {
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             Self::OpenCodeGo => "OPENCODE_API_KEY",
             Self::CommandCodeGoat => "CMD_API_KEY",
+            Self::VercelTokenPass => "AI_GATEWAY_API_KEY",
         }
     }
 
@@ -65,6 +72,7 @@ impl Preset {
             Self::DeepSeek => "https://api.deepseek.com",
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
             Self::CommandCodeGoat => "https://api.commandcode.ai/provider/v1",
+            Self::VercelTokenPass => "https://ai-gateway.vercel.sh/v1",
         }
     }
 
@@ -74,6 +82,7 @@ impl Preset {
             Self::DeepSeek => "deepseek-flash",
             Self::OpenCodeGo => "kimi-k3",
             Self::CommandCodeGoat => "deepseek/deepseek-v4-flash",
+            Self::VercelTokenPass => "zai/glm-5.3",
         }
     }
 
@@ -85,7 +94,9 @@ impl Preset {
             // Omit effort rather than guessing one for a gateway's mixed catalog.
             reasoning_efforts: match self {
                 Self::DeepSeek => vec!["high".into(), "low".into(), "max".into(), "none".into()],
-                Self::OpenAi | Self::OpenCodeGo | Self::CommandCodeGoat => Vec::new(),
+                Self::OpenAi | Self::OpenCodeGo | Self::CommandCodeGoat | Self::VercelTokenPass => {
+                    Vec::new()
+                }
             },
             model_override: Default::default(),
             env_keys: EnvKeys {
@@ -101,7 +112,7 @@ impl Preset {
     pub(super) const fn models_url_override(self) -> Option<&'static str> {
         match self {
             Self::OpenCodeGo => Some("https://opencode.ai/inference/go/v1/models"),
-            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat => None,
+            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat | Self::VercelTokenPass => None,
         }
     }
 
@@ -109,6 +120,7 @@ impl Preset {
     pub(super) fn normalize_model(self, item: &mut Value) -> bool {
         let window = match self {
             Self::OpenAi | Self::DeepSeek => return true,
+            Self::VercelTokenPass => return item["id"].as_str().is_some_and(vercel::featured),
             Self::OpenCodeGo => {
                 if item["type"] != "chat"
                     || item
@@ -178,11 +190,31 @@ impl Preset {
     pub(crate) const fn session_header(self) -> Option<&'static str> {
         match self {
             Self::OpenCodeGo => Some("x-opencode-session"),
-            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat => None,
+            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat | Self::VercelTokenPass => None,
+        }
+    }
+
+    pub(crate) fn usage_limit(
+        self,
+        status: u16,
+        body: &str,
+        retry_after: Option<std::time::Duration>,
+    ) -> Option<LlmError> {
+        if self == Self::VercelTokenPass {
+            vercel::usage_limit(status, body, retry_after)
+        } else {
+            None
         }
     }
 
     pub(crate) async fn validate_model(self, model: &str, key: &str) -> Result<(), LlmError> {
+        if self == Self::VercelTokenPass {
+            return if vercel::featured(model) {
+                Ok(())
+            } else {
+                Err(LlmError::Other("Not a featured Vercel Token Pass model; choose a full Gateway model ID from /model.".into()))
+            };
+        }
         if self != Self::CommandCodeGoat {
             return Ok(());
         }
@@ -229,6 +261,12 @@ mod tests {
                 "https://opencode.ai/inference/go/openai/v1",
                 "https://opencode.ai/inference/go/v1/models",
                 "OPENCODE_API_KEY",
+            ),
+            (
+                Preset::VercelTokenPass,
+                "https://ai-gateway.vercel.sh/v1",
+                "https://ai-gateway.vercel.sh/v1/models",
+                "AI_GATEWAY_API_KEY",
             ),
             (
                 Preset::CommandCodeGoat,

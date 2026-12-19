@@ -44,7 +44,7 @@ cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch mai
 
 Open `oms` and type `/login`. Choose **Subscription → ChatGPT** for browser
 sign-in, or **API key → provider** to enter a masked key. OpenAI API, DeepSeek,
-OpenCode Go, Command Code GOAT and your configured endpoints appear in the menu.
+OpenCode Go, Command Code GOAT, Vercel Token Pass, and your configured endpoints appear in the menu.
 Check the endpoint shown before entering a key. API login fetches only model
 metadata. Use `/model` to explicitly select the destination for your next turn.
 If you have a draft, press Ctrl+L to sign in without clearing or submitting it.
