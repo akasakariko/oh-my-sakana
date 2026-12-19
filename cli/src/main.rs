@@ -243,17 +243,32 @@ async fn run(args: Cli) -> Result<()> {
                 tui::Resume::Session(id) if fork => tui::Resume::Fork(id),
                 resume => resume,
             };
-            tui::run(cwd, mode, allow_network, client, engine, resume, store).await
+            tui::run(
+                cwd,
+                mode,
+                client,
+                engine,
+                tui::Launch {
+                    resume,
+                    allow_network,
+                    json: args.json,
+                },
+                store,
+            )
+            .await
         }
         // Default: the interactive terminal UI (chat), on a new session.
         None => {
             tui::run(
                 cwd,
                 mode,
-                allow_network,
                 client,
                 engine,
-                tui::Resume::Fresh,
+                tui::Launch {
+                    resume: tui::Resume::Fresh,
+                    allow_network,
+                    json: args.json,
+                },
                 open_store(args.json),
             )
             .await
