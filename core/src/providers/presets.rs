@@ -1,7 +1,10 @@
 //! Opt-in, pinned integrations for coding providers that speak Responses.
 //! Keep routing quirks here: no CLI switch should guess a provider from a model name.
 
+mod minimax;
 mod vercel;
+
+use minimax::Profile;
 
 use serde_json::Value;
 
@@ -11,6 +14,7 @@ use crate::client::LlmError;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Preset {
     OpenAi,
+    MiniMax(Profile),
     DeepSeek,
     OpenCodeGo,
     CommandCodeGoat,
@@ -18,12 +22,16 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::OpenAi,
         Self::DeepSeek,
         Self::OpenCodeGo,
         Self::VercelTokenPass,
         Self::CommandCodeGoat,
+        Self::MiniMax(Profile::International),
+        Self::MiniMax(Profile::China),
+        Self::MiniMax(Profile::InternationalPlan),
+        Self::MiniMax(Profile::ChinaPlan),
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -33,6 +41,7 @@ impl Preset {
     pub(super) const fn id(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
+            Self::MiniMax(profile) => profile.id(),
             Self::DeepSeek => "deepseek",
             Self::OpenCodeGo => "opencode-go",
             Self::CommandCodeGoat => "commandcode-goat",
@@ -45,6 +54,7 @@ impl Preset {
     pub(super) const fn cache_key(self) -> &'static str {
         match self {
             Self::OpenAi => "builtin/openai",
+            Self::MiniMax(profile) => profile.namespace(),
             Self::DeepSeek => "builtin/deepseek",
             Self::OpenCodeGo => "builtin/opencode-go",
             Self::CommandCodeGoat => "builtin/commandcode-goat",
@@ -59,6 +69,7 @@ impl Preset {
     pub(super) const fn key_env(self) -> &'static str {
         match self {
             Self::OpenAi => "OPENAI_API_KEY",
+            Self::MiniMax(profile) => profile.key_env(),
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             Self::OpenCodeGo => "OPENCODE_API_KEY",
             Self::CommandCodeGoat => "CMD_API_KEY",
@@ -69,6 +80,7 @@ impl Preset {
     const fn base_url(self) -> &'static str {
         match self {
             Self::OpenAi => "https://api.openai.com/v1",
+            Self::MiniMax(profile) => profile.base_url(),
             Self::DeepSeek => "https://api.deepseek.com",
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
             Self::CommandCodeGoat => "https://api.commandcode.ai/provider/v1",
@@ -79,6 +91,7 @@ impl Preset {
     pub(super) const fn default_model(self) -> &'static str {
         match self {
             Self::OpenAi => "gpt-5",
+            Self::MiniMax(_) => minimax::MODELS[0],
             Self::DeepSeek => "deepseek-flash",
             Self::OpenCodeGo => "kimi-k3",
             Self::CommandCodeGoat => "deepseek/deepseek-v4-flash",
@@ -94,9 +107,11 @@ impl Preset {
             // Omit effort rather than guessing one for a gateway's mixed catalog.
             reasoning_efforts: match self {
                 Self::DeepSeek => vec!["high".into(), "low".into(), "max".into(), "none".into()],
-                Self::OpenAi | Self::OpenCodeGo | Self::CommandCodeGoat | Self::VercelTokenPass => {
-                    Vec::new()
-                }
+                Self::MiniMax(_)
+                | Self::OpenAi
+                | Self::OpenCodeGo
+                | Self::CommandCodeGoat
+                | Self::VercelTokenPass => Vec::new(),
             },
             model_override: Default::default(),
             env_keys: EnvKeys {
@@ -109,10 +124,28 @@ impl Preset {
         }
     }
 
+    pub(super) fn offline_catalog(self) -> Option<Vec<crate::model_catalog::CatalogEntry>> {
+        matches!(self, Self::MiniMax(_)).then(minimax::catalog)
+    }
+
+    pub(super) fn minimax_efforts(self, model: &str) -> Option<Vec<String>> {
+        matches!(self, Self::MiniMax(_)).then(|| {
+            if minimax::MODELS.contains(&model) {
+                minimax::EFFORTS.map(str::to_owned).to_vec()
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
     pub(super) const fn models_url_override(self) -> Option<&'static str> {
         match self {
             Self::OpenCodeGo => Some("https://opencode.ai/inference/go/v1/models"),
-            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat | Self::VercelTokenPass => None,
+            Self::MiniMax(_)
+            | Self::OpenAi
+            | Self::DeepSeek
+            | Self::CommandCodeGoat
+            | Self::VercelTokenPass => None,
         }
     }
 
@@ -120,6 +153,7 @@ impl Preset {
     pub(super) fn normalize_model(self, item: &mut Value) -> bool {
         let window = match self {
             Self::OpenAi | Self::DeepSeek => return true,
+            Self::MiniMax(_) => return false, // uses its offline catalog
             Self::VercelTokenPass => return item["id"].as_str().is_some_and(vercel::featured),
             Self::OpenCodeGo => {
                 if item["type"] != "chat"
@@ -165,6 +199,9 @@ impl Preset {
         requested: &'a str,
     ) -> Option<std::borrow::Cow<'a, str>> {
         use std::borrow::Cow;
+        if matches!(self, Self::MiniMax(_)) && !minimax::EFFORTS.contains(&requested) {
+            return None;
+        }
         if self == Self::OpenCodeGo {
             let provider = self.provider();
             if provider.needs_effort_catalog(model, Some(requested)) {
@@ -190,7 +227,11 @@ impl Preset {
     pub(crate) const fn session_header(self) -> Option<&'static str> {
         match self {
             Self::OpenCodeGo => Some("x-opencode-session"),
-            Self::OpenAi | Self::DeepSeek | Self::CommandCodeGoat | Self::VercelTokenPass => None,
+            Self::MiniMax(_)
+            | Self::OpenAi
+            | Self::DeepSeek
+            | Self::CommandCodeGoat
+            | Self::VercelTokenPass => None,
         }
     }
 
@@ -208,6 +249,14 @@ impl Preset {
     }
 
     pub(crate) async fn validate_model(self, model: &str, key: &str) -> Result<(), LlmError> {
+        if let Self::MiniMax(profile) = self {
+            profile.validate_key(key)?;
+            return if minimax::MODELS.contains(&model) {
+                Ok(())
+            } else {
+                Err(LlmError::Other(format!("MiniMax model {model} is not in the supported function-tool catalog; choose a model from /model.")))
+            };
+        }
         if self == Self::VercelTokenPass {
             return if vercel::featured(model) {
                 Ok(())

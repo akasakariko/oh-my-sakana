@@ -236,6 +236,11 @@ impl Provider {
         self.preset.map(Preset::default_model)
     }
 
+    /// A key-based subscription offered under the subscription login menu.
+    pub fn is_key_subscription(&self) -> bool {
+        matches!(self.preset, Some(Preset::MiniMax(p)) if p.is_plan())
+    }
+
     /// Dedicated API key required by this built-in; custom endpoints may be keyless.
     pub fn required_api_key_env(&self) -> Option<&'static str> {
         self.preset.map(Preset::key_env)
@@ -258,6 +263,8 @@ impl Provider {
     pub(crate) fn default_effort_for(&self, model_id: &str) -> Option<String> {
         if self.is_chatgpt() {
             crate::chatgpt::default_effort(model_id)
+        } else if matches!(self.preset, Some(Preset::MiniMax(_))) {
+            self.efforts_for(model_id).last().cloned()
         } else if self.preset == Some(Preset::OpenCodeGo) {
             // Only a live singleton makes the choice unambiguous. A cached
             // singleton may no longer be the only level.
@@ -283,6 +290,9 @@ impl Provider {
     pub fn efforts_for(&self, model_id: &str) -> Cow<'_, [String]> {
         if self.is_chatgpt() {
             return Cow::Owned(crate::chatgpt::reasoning_efforts(model_id));
+        }
+        if let Some(efforts) = self.preset.and_then(|p| p.minimax_efforts(model_id)) {
+            return Cow::Owned(efforts);
         }
         if self.preset == Some(Preset::OpenCodeGo) {
             return Cow::Owned(
@@ -349,6 +359,9 @@ impl Provider {
                     }
                 })
                 .collect());
+        }
+        if let Some(entries) = self.preset.and_then(Preset::offline_catalog) {
+            return Ok(entries);
         }
         match &self.model_list {
             ModelListOp::ModelsApi { extra_headers } => {

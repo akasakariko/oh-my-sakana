@@ -18,15 +18,19 @@ pub(in crate::tui) async fn choose(
     input: &mut TerminalEvents,
 ) -> Result<Target> {
     let method = menu(guard, input, "Sign in to OMS", &["Subscription", "API key"]).await?;
-    if method == 0 {
-        menu(guard, input, "Subscription provider", &["ChatGPT"]).await?;
-        return Ok(Target::ChatGpt);
-    }
-    let choices = providers::api_login_choices();
-    let labels: Vec<_> = choices
+    let subscription = method == 0;
+    let choices: Vec<_> = providers::api_login_choices()
+        .into_iter()
+        .filter(|p| p.is_key_subscription() == subscription)
+        .collect();
+    let mut labels: Vec<_> = choices
         .iter()
         .map(|p| {
             let name = match p.cache_key().as_ref() {
+                "builtin/minimax" => "MiniMax International (pay-as-you-go)",
+                "builtin/minimax-cn" => "MiniMax China (pay-as-you-go)",
+                "builtin/minimax-plan" => "MiniMax International (M Plan)",
+                "builtin/minimax-cn-plan" => "MiniMax China (M Plan)",
                 "builtin/openai" => "OpenAI API",
                 "builtin/deepseek" => "DeepSeek",
                 "builtin/vercel-token-pass" => "Vercel Token Pass",
@@ -41,7 +45,15 @@ pub(in crate::tui) async fn choose(
             )
         })
         .collect();
-    let index = menu(guard, input, "API key provider", &labels).await?;
+    let index = if subscription {
+        labels.insert(0, "ChatGPT".to_owned());
+        match menu(guard, input, "Subscription provider", &labels).await? {
+            0 => return Ok(Target::ChatGpt),
+            i => i - 1,
+        }
+    } else {
+        menu(guard, input, "API key provider", &labels).await?
+    };
     Ok(Target::Api(Box::new(choices[index].clone())))
 }
 
@@ -113,6 +125,8 @@ pub(in crate::tui) async fn api_key(
     let existing = provider.api_key().is_some();
     let notice = if provider.cache_key() == "builtin/vercel-token-pass" {
         "Enable ‘Restrict to Token Pass only’ when creating the key. A standard key can fall back to paid AI Gateway credits.\n"
+    } else if provider.is_key_subscription() {
+        "Use this region's M Plan subscription key. Purchased MiniMax credits may be used after the plan allowance. No pay-as-you-go key fallback.\n"
     } else {
         ""
     };
