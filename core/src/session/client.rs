@@ -457,6 +457,21 @@ impl Conversation {
         agent.task_checklist.as_ref()?.take_for(event)
     }
 
+    /// List only currently executing, foreground native shell calls in this binding.
+    pub fn shell_jobs(&self) -> Vec<super::ShellJob> {
+        self.session
+            .upgrade()
+            .map_or_else(Vec::new, |s| s.shell_jobs.list())
+    }
+
+    /// Ask this exact shell call to stop; the rest of its turn is not interrupted.
+    /// False means that the id is stale or is not owned by this binding.
+    pub fn stop_shell_job(&self, id: u64) -> bool {
+        self.session
+            .upgrade()
+            .is_some_and(|s| s.shell_jobs.stop(id))
+    }
+
     /// End the session and wait until its engine loop and running turn are gone.
     /// Events emitted on the way out can still be drained afterwards.
     pub async fn shutdown(&mut self) {

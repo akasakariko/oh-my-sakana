@@ -8,6 +8,7 @@ pub mod client;
 mod error;
 mod headless;
 mod progress;
+pub(crate) mod shell_jobs;
 pub mod store;
 pub mod task_checklist;
 mod trusted_repos;
@@ -15,6 +16,7 @@ mod trusted_repos;
 pub use error::{OpenSessionError, SessionError};
 pub use headless::{HeadlessResume, SessionSidecars};
 pub use progress::TurnProgress;
+pub use shell_jobs::ShellJob;
 pub use trusted_repos::trust_signature;
 
 use std::borrow::Cow;
@@ -170,6 +172,7 @@ pub(crate) struct ToolTurn {
     pub(crate) id: String,
     pub(crate) call_id: String,
     pub(crate) is_subagent: bool,
+    shell_jobs: Arc<shell_jobs::ShellJobs>,
     transcript: Arc<Transcript>,
 }
 
@@ -179,6 +182,7 @@ impl ToolTurn {
             id: id.to_owned(),
             call_id: call_id.to_owned(),
             is_subagent: session.is_subagent,
+            shell_jobs: Arc::clone(&session.shell_jobs),
             transcript: Arc::clone(&session.transcript),
         }
     }
@@ -253,6 +257,8 @@ pub struct Session {
     compact_override: Option<u64>,
     /// Append-only on-disk log of the message history.
     transcript: Arc<Transcript>,
+    /// In-flight native shell calls controlled only by this session.
+    shell_jobs: Arc<shell_jobs::ShellJobs>,
     /// Cancel token of the running turn, if any.
     task_cancellation_token: Mutex<Option<CancellationToken>>,
     /// The latest foreground task, so a stopping session can wait for it.
@@ -293,6 +299,7 @@ impl Session {
             live_progress: Mutex::default(),
             compact_override: auto_compact_override(),
             transcript,
+            shell_jobs: Arc::default(),
             task_cancellation_token: Mutex::new(None),
             task: Mutex::new(None),
             submitter: None,
@@ -404,6 +411,7 @@ impl Session {
             live_progress: Mutex::default(),
             compact_override: auto_compact_override(),
             transcript,
+            shell_jobs: Arc::default(),
             task_cancellation_token: Mutex::new(None),
             task: Mutex::new(None),
             submitter: None,
@@ -1853,11 +1861,12 @@ impl Session {
         let result = self.run_tool(id, call, cancel).await;
         span.finish(match &result {
             Err(_) => Outcome::Error,
-            Ok((_, Some(code))) if *code != 0 => Outcome::Error,
+            Ok((_, _, Some(ToolInterruption::Cancelled))) => Outcome::Cancelled,
+            Ok((_, Some(code), _)) if *code != 0 => Outcome::Error,
             Ok(_) if cancel.is_cancelled() => Outcome::Cancelled,
             Ok(_) => Outcome::Ok,
         });
-        result
+        result.map(|(output, exit_code, _)| (output, exit_code))
     }
 
     async fn run_tool(
@@ -1865,7 +1874,7 @@ impl Session {
         id: &str,
         mut call: ToolCall,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<(String, Option<i32>)> {
+    ) -> anyhow::Result<(String, Option<i32>, Option<ToolInterruption>)> {
         let declared = self.declared_capabilities(&call);
         let (blocked_output, gate_audit) = self
             .middleware_host()
@@ -1980,7 +1989,7 @@ impl Session {
         };
 
         self.emit_and_record_tool_result(id, call.id, &output, exit_code, interruption, media);
-        Ok((output, exit_code))
+        Ok((output, exit_code, interruption))
     }
 
     /// Send the settled call to the frontend and record the same outcome for

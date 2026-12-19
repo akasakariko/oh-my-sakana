@@ -103,6 +103,8 @@ pub enum Request {
     Login {
         renew: bool,
     },
+    /// Inspect native foreground shells, or stop exactly one without cancelling the turn.
+    ShellJobs(Option<u64>),
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }

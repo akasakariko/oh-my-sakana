@@ -98,6 +98,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
+| `/jobs`, `/jobs stop ID` | List active foreground Bash/PowerShell calls in this session, or request cancellation of one without interrupting its turn or siblings. The ID is local, not an OS PID. Up to 64 may run concurrently in this foreground session. Jobs disappear when the shell call finishes; normal results stay in the tool card. This does not run commands in the background. |
 | `/login` | Choose subscription or API-key sign-in |
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
