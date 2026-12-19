@@ -9,19 +9,22 @@ to also verify its offline startup. No changes to the system CA or user HOME.
 """
 import argparse
 import contextlib
+import fcntl
 import http.server
 import json
 import os
 from pathlib import Path
 import shutil
 import ssl
+import struct
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 
 from login_picker import terminal, visible
-from provider_presets import ephemeral_tls, QuietHandler
+from provider_presets import ephemeral_tls, QuietHandler, tui
 
 HOSTS = ("api.github.com", "github.com")
 LATEST = "/repos/akasakariko/oh-my-sakana/releases/latest"
@@ -87,15 +90,15 @@ def exercise(binary, source, root, server):
         env["XDG_CACHE_HOME"] = cache
     skip = home / ".sakana" / "skipped-release"
 
-    def launch(*args, idx=0, program=exe):
-        return terminal(str(program), env, work[idx], *args)
+    def launch(*args, idx=0, program=exe, columns=155):
+        return terminal(str(program), env, work[idx], *args, columns=columns)
 
     def offer(see):
         see(f"OMS update: {version} → {server.version}", timeout=8)
         for label in ("Update now", "Skip for now", "Skip this version"):
             see(label, timeout=2)
 
-    def quiet(see, stream, duration=.6):
+    def quiet(see, stream, duration=3.2):
         deadline = time.monotonic() + duration
         see("quiet startup", timeout=duration+3, matches=lambda _: time.monotonic() >= deadline)
         assert not visible(stream, "Skip this version")
@@ -116,9 +119,11 @@ def exercise(binary, source, root, server):
         while not skip.exists() and time.monotonic() < deadline:
             time.sleep(.02)
         assert skip.read_text().strip() == newer
+    count = len(server.requests)
     with launch(idx=1) as (_, see, _, _submit, stream):
         see("Use /login")
         quiet(see, stream)
+        assert server.requests[count:] == [(HOSTS[0], LATEST)]
     check = subprocess.run([exe, "update", "--check"], env=env, cwd=work[1],
                            capture_output=True, check=True, timeout=10)
     assert f"Run `oms update` to install {newer}".encode() in check.stdout
@@ -150,13 +155,17 @@ def exercise(binary, source, root, server):
 
     for result in (version, None):
         server.version = result
+        count = len(server.requests)
         with launch() as (_, see, _, _submit, stream):
             see("Use /login")
             quiet(see, stream)
+            assert server.requests[count:] == [(HOSTS[0], LATEST)]
     server.version = newer[:-1] + "3"
     server.wait = threading.Event()
+    count = len(server.requests)
     with launch() as (send, see, paste, _, stream):
         see("Use /login")
+        see("loopback check started", timeout=3, matches=lambda _: len(server.requests) > count)
         paste("my unsent draft")
         see("my unsent draft")
         server.wait.set()
@@ -164,6 +173,26 @@ def exercise(binary, source, root, server):
         send(b"!")
         see("my unsent draft!")
     server.wait = None
+    count = len(server.requests)
+    with launch(columns=20) as (send, see, _, _, stream):
+        see("narrow check started", timeout=15, matches=lambda _: len(server.requests) > count)
+        quiet(see, stream)
+        assert server.requests[count:] == [(HOSTS[0], LATEST)]
+        send(b"draft")
+        see("draft")
+        assert not visible(stream, "Update now")
+    count = len(server.requests)
+    server.posts = []  # tui's timeout diagnostic; this fixture never makes inference calls
+    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+        wait(lambda: visible(screen, "Skip this version"), "full-sized update picker")
+        os.write(master, b"\x1b[A")
+        time.sleep(.15)
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 20, 0, 0))
+        os.write(master, b"\r")
+        time.sleep(.25)
+        os.write(master, b"ok")
+        wait(lambda: visible(screen, "ok"), "editing after shrinking an actionable picker")
+        assert server.requests[count:] == [(HOSTS[0], LATEST)]
     for args, program in [(("--deny-network",), exe), (("--json",), exe)] + (
             [((), os.path.abspath(source))] if source else []):
         count = len(server.requests)

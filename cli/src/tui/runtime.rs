@@ -119,6 +119,7 @@ impl Runtime {
     fn refresh_size(&mut self) {
         if let Ok(size) = crossterm::terminal::size() {
             self.size = size;
+            self.app.check_update_viewport(size);
         }
     }
 
@@ -160,8 +161,14 @@ impl Runtime {
                     self.app.set_ext_cmds(self.convo.ext_cmds());
                     if let CtEvent::Resize(w, h) = ev {
                         self.size = (w, h);
+                        self.app.check_update_viewport(self.size);
                         self.resize_hold =
                             Some(std::time::Instant::now() + Self::RESIZE_HOLD);
+                    }
+                    // The physical window may already be smaller before its
+                    // resize notification reaches the input queue.
+                    if matches!(ev, CtEvent::Key(_)) && self.app.update_offered() {
+                        self.app.check_update_viewport(crossterm::terminal::size().unwrap_or_default());
                     }
                     if let Some(wheel) = self.app.transcript_wheel(&ev) {
                         let steps = self.term_rx.wheel_steps(wheel);
@@ -192,7 +199,7 @@ impl Runtime {
                 if self.startup_update.is_some() => {
                 self.startup_update = None;
                 if let Ok(version) = version {
-                    self.app.offer_update(version);
+                    self.app.offer_update(version, self.size);
                 }
             },
             quota = async { self.quota_rx.as_mut().expect("guarded").await },

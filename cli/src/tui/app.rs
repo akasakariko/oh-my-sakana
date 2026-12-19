@@ -465,7 +465,7 @@ impl App {
     }
 
     /// Never displace a draft, another panel, or a turn.
-    pub(super) fn offer_update(&mut self, version: semver::Version) {
+    pub(super) fn offer_update(&mut self, version: semver::Version, size: (u16, u16)) {
         if !self.is_busy()
             && self.modal.is_none()
             && self.composer.is_empty()
@@ -477,6 +477,26 @@ impl App {
                 version,
                 selected: 1,
             }));
+            self.check_update_viewport(size);
+        }
+    }
+
+    pub(super) fn update_offered(&self) -> bool {
+        matches!(
+            self.modal.as_ref().map(|m| &m.panel),
+            Some(modal::Panel::Update { .. })
+        )
+    }
+
+    /// A resize cannot turn a partially obscured label into install consent.
+    /// If the whole offer no longer fits, treat it as Skip for now.
+    pub(super) fn check_update_viewport(&mut self, (width, height): (u16, u16)) {
+        if self
+            .modal
+            .as_ref()
+            .is_some_and(|m| !m.update_fits(width, height.saturating_sub(Self::ACTIVITY_ROWS)))
+        {
+            self.modal = None;
         }
     }
 

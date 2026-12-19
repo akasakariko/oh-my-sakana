@@ -922,31 +922,46 @@ mod tests {
     async fn startup_offer_never_auto_installs_or_replaces_work() {
         let mut app = mk();
         let version = semver::Version::new(1, 2, 3);
-        app.offer_update(version.clone());
+        app.offer_update(version.clone(), (100, 24));
         app.on_term_event(k(KeyCode::Enter)); // Safe default: skip for now.
         assert!(app.modal.is_none() && app.take_request().is_none());
-        app.offer_update(version.clone());
+        app.offer_update(version.clone(), (100, 24));
         typ(&mut app, "unsent");
-        app.offer_update(version.clone());
+        app.offer_update(version.clone(), (100, 24));
         assert!(app.modal.is_none() && app.composer.text == "unsent");
         app.set_composer(String::new());
-        app.offer_update(version.clone());
+        app.offer_update(version.clone(), (100, 24));
         app.on_term_event(CtEvent::Paste("pasted".into()));
         assert!(app.modal.is_none() && app.composer.text == "pasted");
         app.set_composer(String::new());
-        app.offer_update(version.clone());
+        app.offer_update(version.clone(), (100, 24));
         app.on_term_event(k(KeyCode::Up));
         assert!(app.take_request().is_none());
         app.on_term_event(k(KeyCode::Enter));
         assert_eq!(app.take_request(), Some(Request::Update(version.clone())));
-        app.offer_update(version.clone());
+        app.offer_update(version.clone(), (100, 24));
         app.on_core_event(ev(
             "active",
             sakanacode_core::protocol::EventMsg::TurnStarted,
         ));
         assert!(app.modal.is_none());
-        app.offer_update(version);
+        app.offer_update(version, (100, 24));
         assert!(app.modal.is_none());
+    }
+
+    #[tokio::test]
+    async fn clipped_update_offer_cannot_install_across_resize() {
+        let version = semver::Version::new(1, 2, 3);
+        let mut app = mk();
+        for size in [(20, 24), (120, 4)] {
+            app.offer_update(version.clone(), size);
+            assert!(app.modal.is_none());
+            app.offer_update(version.clone(), (100, 24));
+            app.on_term_event(k(KeyCode::Up)); // "Update now" is selected, not confirmed.
+            app.check_update_viewport(size);
+            app.on_term_event(k(KeyCode::Enter));
+            assert!(app.modal.is_none() && app.take_request().is_none());
+        }
     }
 
     /// Option+arrows reach the app as Alt+B/F on macOS terminals.

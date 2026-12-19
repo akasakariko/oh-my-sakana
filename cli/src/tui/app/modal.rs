@@ -93,6 +93,17 @@ impl Modal {
         self.top.set(self.top.get().saturating_add_signed(rows));
     }
 
+    pub(super) fn update_fits(&self, width: u16, room: u16) -> bool {
+        if !matches!(self.panel, Panel::Update { .. }) {
+            return true;
+        }
+        // Include the rule prefix and use wide ambiguous glyphs for the
+        // separator/arrow. Never show an actionable row under a clipped tag.
+        let heading = format!("─ {}", self.title());
+        unicode_width::UnicodeWidthStr::width_cjk(heading.as_str()) <= usize::from(width)
+            && self.lines(width, u16::MAX).len() <= usize::from(room)
+    }
+
     fn title(&self) -> String {
         match &self.panel {
             Panel::Update { version, .. } => {
