@@ -6,11 +6,32 @@ import re
 import sys
 import tempfile
 
-from login_picker import see_notice_expire, terminal
+from login_picker import see_notice_expire, terminal, visible
 
 
 def mouse(code, x, y, release=False):
     return f"\x1b[<{code};{x};{y}{'m' if release else 'M'}".encode()
+
+
+def painted_cursor_row(see, draft):
+    """Find the one-based caret row after the draft has been painted."""
+    row = None
+
+    def find(output):
+        nonlocal row
+        # Require a completed synchronized update with this draft, followed
+        # by the hardware caret position. Reading a partial row or guessing
+        # the footer height would send the drag into a different screen area.
+        frames = re.findall(rb"\x1b\[\?2026h(.*?)\x1b\[\?2026l", output, re.S)
+        for frame in reversed(frames):
+            cursor = re.search(rb"\x1b\[(\d+);\d+H\x1b\[\?25h$", frame)
+            if cursor and visible(frame[:cursor.start()], draft):
+                row = int(cursor[1])
+                return True
+        return False
+
+    see(f"painted draft and caret for {draft!r}", matches=find)
+    return row
 
 
 def fixture_env(root, disabled=False):
@@ -31,17 +52,17 @@ def exercise(binary, root, disabled):
     with terminal(binary, env, root) as (send, see, paste, _, stream):
         see("Use /login")
         paste(draft)
-        see("second finish")
+        bottom = painted_cursor_row(see, "second finish")
+        first = bottom - 1
 
-        # At 36 rows, bottom draft row is terminal row 34 (one-based).
         before_drag = len(stream)
-        send(mouse(0, 8, 34) + mouse(32, 13, 33))  # reverse, trailing half of 日
+        send(mouse(0, 8, bottom) + mouse(32, 13, first))  # reverse, trailing half of 日
         see("second")  # repaint while the button is DOWN
         highlight = rb"\x1b\[0;7(?:;[0-9;]+)?m"
         assert re.search(highlight + "日👩‍💻END".encode(), stream[before_drag:])
         assert re.search(highlight + b"second", stream[before_drag:])
         assert b"\x1b]52;" not in stream
-        send(mouse(0, 13, 33, True))
+        send(mouse(0, 13, first, True))
         expected = base64.b64encode("日👩‍💻END\nsecond".encode())
         if not disabled:
             see(expected.decode())
@@ -49,10 +70,10 @@ def exercise(binary, root, disabled):
 
         # The first edit must act on the same selection after release.
         send(b"\x7f" if disabled else b"!")
-        see("first abc finish" if disabled else "first abc! finish")
+        single = painted_cursor_row(see, "first abc finish" if disabled else "first abc! finish")
         # A click and an extra release must not cause a second copy.
-        send(mouse(0, 3, 34) + mouse(32, 3, 34) + mouse(0, 3, 34, True)
-             + mouse(0, 3, 34, True) + b"?")
+        send(mouse(0, 3, single) + mouse(32, 3, single) + mouse(0, 3, single, True)
+             + mouse(0, 3, single, True) + b"?")
         see("?first abc")
         count = 0 if disabled else 1
         assert stream.count(b"\x1b]52;c;") == count
@@ -69,9 +90,9 @@ def folded_paste(binary, root):
         paste(original)
         see("[Pasted text #1 +12 lines]")
         paste(" tail")
-        see("tail")
+        chip = painted_cursor_row(see, "tail")
         # Both endpoints are inside the chip; copy its logical text anyway.
-        send(mouse(0, 9, 34) + mouse(32, 16, 34) + mouse(0, 16, 34, True))
+        send(mouse(0, 9, chip) + mouse(32, 16, chip) + mouse(0, 16, chip, True))
         expected = base64.b64encode(original.encode())
         see(expected.decode())
         assert stream.count(b"\x1b]52;c;") == 1
@@ -88,15 +109,17 @@ def history_overlay(binary, root):
     with terminal(binary, env, root) as (send, see, paste, _, stream):
         see("Use /login")
         paste("keep draft")
-        see("keep draft")
-        send(mouse(0, 3, 34) + mouse(32, 6, 34) + mouse(0, 6, 34, True))
+        former_draft = painted_cursor_row(see, "keep draft")
+        send(mouse(0, 3, former_draft) + mouse(32, 6, former_draft)
+             + mouse(0, 6, former_draft, True))
         see(base64.b64encode(b"keep").decode())
 
         send(b"\x12")  # Ctrl+R opens history search over the draft
         see("History:")
         see("archived repair")
         # The former draft row is now part of the history overlay.
-        send(mouse(0, 3, 34) + mouse(32, 7, 34) + mouse(0, 7, 34, True))
+        send(mouse(0, 3, former_draft) + mouse(32, 7, former_draft)
+             + mouse(0, 7, former_draft, True))
         paste("repair")
         see("History: repair")
         send(b"\x1b")

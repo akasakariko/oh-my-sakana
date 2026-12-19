@@ -35,6 +35,7 @@ impl App {
         let path = sakanacode_core::transcript::session_file_path(&self.cwd, &self.session_id);
         self.context_tokens = None;
         self.context_status = None;
+        self.footer_totals = None;
         let Ok(events) = sakanacode_core::transcript::history_events_with_interruptions(&path)
         else {
             return 0;
@@ -58,6 +59,11 @@ impl App {
                         failed: status == "failed",
                         duration: None,
                     });
+                }
+                EventMsg::TokenUsage { context_tokens, .. } => {
+                    // Keep the old history's compaction size, not the old
+                    // binding's token totals under the newly selected model.
+                    self.context_tokens = Some(context_tokens);
                 }
                 msg => {
                     if !self.op.is_active() {
@@ -487,8 +493,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
-    /// Replay restores the last `TokenUsage` context count so `/compact` and
-    /// context displays have the settled size before the next reply arrives.
+    /// Replay restores the last context count for /compact but does not
+    /// display an old model's totals under a newly bound one.
     #[tokio::test]
     async fn replay_restores_the_latest_context_tokens() {
         let (cwd, id) = seed(
@@ -505,6 +511,20 @@ mod tests {
         let mut app = replayed(&cwd, &id);
         assert_eq!(shown(&app).len(), 4);
         assert_eq!(app.context_tokens, Some(3_400));
+        assert!(
+            app.footer_totals.is_none(),
+            "historical totals are not live counts"
+        );
+        let height = 40;
+        let width = 120;
+        let tail = app.tail_height(width, height);
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, tail));
+        app.render_tail_into(&mut buf, i32::from(height - tail));
+        let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(
+            !text.contains("3400 in") && !text.contains("10 out"),
+            "{text}"
+        );
         // A session with no count does not keep the last one's.
         app.session_id = "no-such-session".to_owned();
         app.replay_session();
