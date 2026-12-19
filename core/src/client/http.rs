@@ -103,16 +103,7 @@ impl Client {
     fn build(base_url: String, auth: Auth, model: String) -> Self {
         Self {
             summary_body: None,
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(CONNECT_TIMEOUT)
-                .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
-                .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
-                .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
-                .http2_keep_alive_while_idle(true)
-                .http2_adaptive_window(true)
-                .build()
-                .expect("default reqwest client must build"),
+            http: Self::transport(false),
             base_url: base_url.trim_end_matches('/').to_owned(),
             auth,
             preset: None,
@@ -127,6 +118,21 @@ impl Client {
             headers_timeout: RESPONSE_HEADERS_TIMEOUT,
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
         }
+    }
+
+    fn transport(direct: bool) -> reqwest::Client {
+        let builder = reqwest::Client::builder();
+        let builder = if direct { builder.no_proxy() } else { builder };
+        builder
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
+            .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+            .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
+            .http2_adaptive_window(true)
+            .build()
+            .expect("default reqwest client must build")
     }
 
     /// Name this frontend in `User-Agent`, e.g. `my-frontend/1.2.3`.
@@ -193,6 +199,13 @@ impl Client {
 
     pub fn with_provider(mut self, provider: &crate::providers::Provider) -> Self {
         self.preset = provider.preset;
+        if provider.is_ollama() {
+            // Never forward caller-supplied bearer tokens, proxy via ambient HTTP_PROXY,
+            // or reuse another provider's endpoint when binding this transport.
+            self.http = Self::transport(true);
+            self.auth = Auth::ApiKey(String::new());
+            self.base_url = provider.base_url.clone();
+        }
         if let Some(preset) = self.preset {
             // Embedded clients may not have a parent conversation. Each bound
             // client gets its own stable fallback; sessions override it on every turn.
@@ -317,6 +330,11 @@ impl Client {
             "stream": true,
         });
 
+        if self.preset == Some(crate::providers::Preset::Ollama) && !self.model.ends_with(":local")
+        {
+            // The server must not route a changed alias to a cloud backend.
+            body["model"] = format!("{}:local", self.model).into();
+        }
         if self.preset == Some(crate::providers::Preset::OpenRouter) {
             // Do not let a fallback backend for this slug discard function tools.
             body["provider"] = serde_json::json!({ "require_parameters": true });
@@ -340,6 +358,7 @@ impl Client {
                 })];
             }
         } else if !self.metadata.is_empty()
+            && self.preset != Some(crate::providers::Preset::Ollama)
             && !self
                 .preset
                 .is_some_and(crate::providers::Preset::is_moonshot)
@@ -426,7 +445,7 @@ impl Client {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(Reply::cancelled_empty()),
-                    result = preset.validate_model(&self.model, key, self.reasoning_effort.as_deref()) => result?,
+                    result = preset.validate_model(&self.base_url, &self.model, key, self.reasoning_effort.as_deref()) => result?,
                 }
             }
             let body = self.summary_body.as_ref().map_or_else(

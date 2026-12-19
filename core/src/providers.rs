@@ -1,6 +1,8 @@
 //! Immutable provider registry. A selection binds endpoint and credentials together.
 
 mod api_login;
+mod local_login;
+pub use local_login::{local_ollama, register_ollama, saved_ollama};
 mod presets;
 pub use api_login::api_login_choices;
 pub(crate) use presets::Preset;
@@ -233,12 +235,17 @@ impl Provider {
 
     /// A safe initial wire slug for explicitly enabled built-ins.
     pub fn preset_default_model(&self) -> Option<&'static str> {
-        self.preset.map(Preset::default_model)
+        self.preset.and_then(Preset::default_model)
+    }
+
+    /// Local/self-hosted Ollama never looks up an API credential.
+    pub fn is_ollama(&self) -> bool {
+        self.preset == Some(Preset::Ollama)
     }
 
     /// This provider authorizes the model and its selectable efforts using the key's live catalog.
     pub fn requires_live_model_catalog(&self) -> bool {
-        self.preset == Some(Preset::OpenRouter)
+        matches!(self.preset, Some(Preset::Ollama | Preset::OpenRouter))
     }
 
     /// A live, account-scoped negative is authoritative, even if a disk picker entry remains.
@@ -260,7 +267,7 @@ impl Provider {
 
     /// Dedicated API key required by this built-in; custom endpoints may be keyless.
     pub fn required_api_key_env(&self) -> Option<&'static str> {
-        self.preset.map(Preset::key_env)
+        self.preset.and_then(Preset::key_env)
     }
 
     /// Qualified picker/persistence reference in multi-provider setups.
@@ -312,8 +319,10 @@ impl Provider {
 
     /// An old or absent Go cache is not evidence against an explicit preference.
     pub fn needs_effort_catalog(&self, model_id: &str, level: Option<&str>) -> bool {
-        matches!(self.preset, Some(Preset::OpenCodeGo | Preset::OpenRouter))
-            && crate::model_catalog::effort_needs_discovery(self, model_id, level)
+        matches!(
+            self.preset,
+            Some(Preset::OpenCodeGo | Preset::OpenRouter | Preset::Ollama)
+        ) && crate::model_catalog::effort_needs_discovery(self, model_id, level)
     }
 
     /// The efforts `model_id` accepts: its own list, else the provider's.
@@ -324,7 +333,10 @@ impl Provider {
         if let Some(efforts) = self.preset.and_then(|p| p.offline_efforts(model_id)) {
             return Cow::Owned(efforts);
         }
-        if matches!(self.preset, Some(Preset::OpenCodeGo | Preset::OpenRouter)) {
+        if matches!(
+            self.preset,
+            Some(Preset::OpenCodeGo | Preset::OpenRouter | Preset::Ollama)
+        ) {
             return Cow::Owned(
                 crate::model_catalog::read_provider_model(self, model_id, |entry| {
                     entry.reasoning_efforts.clone()
@@ -389,6 +401,9 @@ impl Provider {
                     }
                 })
                 .collect());
+        }
+        if self.is_ollama() {
+            return presets::ollama::catalog(&self.base_url).await;
         }
         if let Some(entries) = self.preset.and_then(Preset::offline_catalog) {
             return Ok(entries);
@@ -590,6 +605,11 @@ static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
         },
         None => implicit(),
     };
+    for p in &mut providers {
+        if p.is_ollama() {
+            *p = saved_ollama()?;
+        }
+    }
     let preferred = STARTUP_PREFERENCE.get().map(String::as_str);
     let force_chatgpt = std::env::var("SAKANA_PROVIDER").as_deref() == Ok("chatgpt");
     if (force_chatgpt
@@ -608,14 +628,21 @@ static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
     // independently of /login registration.
     for preset in Preset::ALL {
         let selected = preferred == Some(preset.cache_key());
-        if !selected && !api_login::enabled_at_login(preset.id()) {
+        // If the host registration was removed, an old model preference alone
+        // must not redirect conversations to the localhost default.
+        let enabled = api_login::enabled_at_login(preset.id());
+        if !enabled && (!selected || preset == Preset::Ollama) {
             continue;
         }
-        let p = preset.provider();
+        let p = if preset == Preset::Ollama {
+            saved_ollama()?
+        } else {
+            preset.provider()
+        };
         if !providers
             .iter()
             .any(|other| api_login::conflicts(other, &p))
-            && (selected || p.api_key().is_some())
+            && (selected || p.is_ollama() || p.api_key().is_some())
         {
             providers.push(p);
         }
@@ -730,6 +757,10 @@ pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
         // is an explicit destination. Only an unmatched prefix could otherwise
         // fall through to an unrelated singleton as a literal wire slug.
         anyhow::ensure!(
+            prefix != Preset::Ollama.id(),
+            "Ollama is not enabled; use /login → Local Ollama or set SAKANA_PROVIDER=ollama."
+        );
+        anyhow::ensure!(
             prefix != Preset::OpenRouter.id(),
             "OpenRouter is not enabled; choose /login → OpenRouter API or set SAKANA_PROVIDER=openrouter. For a literal gateway model ID, qualify it with that gateway's provider ID."
         );
@@ -747,7 +778,9 @@ pub fn resolve_input(reference: &str) -> anyhow::Result<(&'static Provider, &str
     let (provider, slug) = selection(reference)?;
     let text = reference.trim();
     if slug != text {
-        if slug.starts_with("openrouter/") && provider.id != Preset::OpenRouter.id() {
+        if (slug.starts_with("openrouter/") && provider.id != Preset::OpenRouter.id())
+            || (slug.starts_with("ollama/") && provider.id != Preset::Ollama.id())
+        {
             // Explicit generic/openrouter/author/model forces this gateway;
             // do not reattach the already-consumed generic provider prefix.
             return Ok((provider, slug));
@@ -781,7 +814,12 @@ pub(crate) fn api_key_envs() -> &'static [String] {
             .into_iter()
             .flatten()
             .flat_map(api_key_envs_in)
-            .chain(Preset::ALL.into_iter().map(|p| p.key_env().to_owned()))
+            .chain(
+                Preset::ALL
+                    .into_iter()
+                    .filter_map(Preset::key_env)
+                    .map(str::to_owned),
+            )
             .collect()
     });
     &NAMES

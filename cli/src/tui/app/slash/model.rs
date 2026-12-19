@@ -21,6 +21,9 @@ pub(super) fn run(app: &mut App, args: &str) {
         }
         return;
     }
+    if !app.ollama_catalog.pending() {
+        app.ollama_catalog = super::super::ollama_catalog::Discovery::for_model(&app.model);
+    }
     app.modal = Some(Modal::new(Panel::Model(ModelPicker::new(
         &app.model,
         app.effort.as_deref(),
@@ -112,6 +115,7 @@ impl App {
             self.context_status = None;
             self.footer_totals = None;
         }
+        self.ollama_catalog = super::super::ollama_catalog::Discovery::for_model(&model);
         self.model = model;
         self.effort = effort;
         self.model_due = None;
@@ -156,7 +160,7 @@ impl App {
         if sakanacode_core::providers::selection(&model)
             .is_ok_and(|(p, slug)| p.excludes_model(slug))
         {
-            self.note(format!("· Cannot select {model}: it is not in this key's tool-capable Responses catalog. Choose another model from /model."));
+            self.note(format!("· Cannot select {model}: it is not in the selected provider's tool-capable model catalog. Choose another model from /model."));
             return;
         }
         if sakanacode_core::providers::configured().len() > 1
@@ -179,6 +183,7 @@ impl App {
             return;
         }
         let blocked = self.provider_blocked.is_some() || self.signed_out();
+        self.missing_ollama_model = None;
         self.provider_blocked = None;
         self.pending_login = None;
         self.model_named = true;

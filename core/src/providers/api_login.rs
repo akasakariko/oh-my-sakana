@@ -16,7 +16,7 @@ static SESSION_KEYS: LazyLock<Mutex<BTreeMap<String, Option<String>>>> =
 
 // Each empty marker names only a pinned integration explicitly selected
 // through /login, independent of where its credential came from.
-fn activation_path(id: &str) -> Option<PathBuf> {
+pub(super) fn activation_path(id: &str) -> Option<PathBuf> {
     Some(
         crate::project_config::global_config_dir()?
             .join("enabled-providers")
@@ -50,7 +50,11 @@ pub(super) fn conflicts(a: &Provider, b: &Provider) -> bool {
 /// A custom entry colliding with a preset is never passed off as that preset.
 pub fn api_login_choices() -> Vec<Provider> {
     let mut choices = Vec::new();
-    for p in Preset::ALL.map(Preset::provider) {
+    for p in Preset::ALL
+        .map(Preset::provider)
+        .into_iter()
+        .filter(|p| !p.is_ollama())
+    {
         if !configured()
             .iter()
             .any(|other| other != &p && conflicts(other, &p))
@@ -59,7 +63,7 @@ pub fn api_login_choices() -> Vec<Provider> {
         }
     }
     for p in configured() {
-        if !p.is_chatgpt() && !choices.contains(p) {
+        if !p.is_chatgpt() && !p.is_ollama() && !choices.contains(p) {
             choices.push(p.clone());
         }
     }
@@ -123,6 +127,9 @@ impl Provider {
 
     /// Explicit environment configuration always takes precedence.
     pub fn api_key(&self) -> Option<String> {
+        if self.is_ollama() {
+            return None;
+        }
         self.api_key_from_env().or_else(|| self.stored_login_key())
     }
 

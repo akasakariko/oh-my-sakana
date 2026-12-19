@@ -204,7 +204,7 @@ fn catalog_key<'a>(
     provider: &'a providers::Provider,
     key: Option<&str>,
 ) -> std::borrow::Cow<'a, str> {
-    if provider.preset == Some(providers::Preset::OpenRouter) {
+    if provider.requires_live_model_catalog() {
         std::borrow::Cow::Owned(key.map_or_else(
             || provider.session_key(),
             |k| provider.session_key_for(&provider.resolved_base_url(), Some(k)),

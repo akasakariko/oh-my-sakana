@@ -421,13 +421,19 @@ fn saved_for_launch() -> prefs::ModelPrefs {
 }
 
 async fn startup_catalog(provider: &providers::Provider, args: &Cli) -> Result<Vec<String>> {
-    let mut models = if provider.is_chatgpt()
+    let mut models = if (provider.is_chatgpt() || provider.is_ollama())
         && (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
     {
         model_catalog::refresh_provider(provider).await?
     } else {
         model_catalog::model_ids_for(provider)
     };
+    if provider.is_ollama()
+        && models.is_empty()
+        && (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
+    {
+        anyhow::bail!("No installed local Ollama model with completion and function tools at {}. OMS does not download models.", provider.login_endpoint()?);
+    }
     if let Some(model) = provider
         .preset_default_model()
         .filter(|_| models.is_empty())

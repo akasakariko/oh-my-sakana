@@ -166,7 +166,7 @@ pub async fn run(
         .with_metadata([("client", "Sakana Code (headless)")])
         .with_retry();
     // Only for the model catalog; no picker reads the answer.
-    if !provider.is_chatgpt() {
+    if !provider.is_chatgpt() && !provider.is_ollama() {
         if named_or_cached {
             tokio::spawn(sakanacode_core::model_catalog::refresh_provider(provider));
         } else {

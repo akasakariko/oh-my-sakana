@@ -59,6 +59,11 @@ fn middleware_notes(cwd: &std::path::Path) -> Vec<String> {
 pub(crate) fn spawn_model_discovery(prefetched: Option<&str>) -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     for provider in providers::configured() {
+        if provider.is_ollama() {
+            // The app discovers Ollama only for its actual bound session,
+            // which can differ from both startup preferences and env defaults.
+            continue;
+        }
         if Some(provider.id.as_str()) == prefetched {
             let _ = tx.send(provider.id.clone());
             continue;

@@ -275,11 +275,11 @@ impl LlmClient {
         let default;
         let slug = if let Some((_, slug)) = named {
             slug
-        } else if provider.is_chatgpt() {
+        } else if provider.is_chatgpt() || provider.is_ollama() {
             default = crate::model_catalog::model_ids_for(provider)
                 .into_iter()
                 .next()
-                .context("set SAKANA_MODEL to a ChatGPT model slug")?;
+                .context("set SAKANA_MODEL to an available provider model slug")?;
             &default
         } else {
             provider.preset_default_model().unwrap_or(DEFAULT_MODEL)
@@ -298,6 +298,7 @@ impl LlmClient {
             }
             let api_key = provider
                 .api_key()
+                .or_else(|| provider.is_ollama().then(String::new))
                 .or_else(|| {
                     (base_url.trim_end_matches('/') == crate::providers::bundled().base_url)
                         .then(crate::credentials::load_api_key)
