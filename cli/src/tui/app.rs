@@ -350,6 +350,11 @@ impl App {
                         }
                     })
                     .collect();
+                if self.model_named && provider.excludes_model(slug) {
+                    let message = format!("{current} is no longer available for this OpenRouter key. Use /model to select another model before sending a prompt.");
+                    self.provider_blocked.get_or_insert_with(|| message.clone());
+                    self.note(format!("· {message}"));
+                }
                 self.set_known_models(offered, Some(&current));
             }
         }

@@ -70,9 +70,11 @@ pub(crate) struct CatalogEntry {
     /// Optional human-readable catalog name, independent of the wire ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
-    /// Selectable levels advertised by the Go gateway for this exact model.
+    /// Selectable levels advertised by this gateway for the exact model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_efforts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_effort: Option<String>,
 }
 
 impl From<ModelMetadata> for CatalogEntry {
@@ -81,6 +83,7 @@ impl From<ModelMetadata> for CatalogEntry {
             model,
             name: None,
             reasoning_efforts: None,
+            default_effort: None,
         }
     }
 }
@@ -98,6 +101,8 @@ impl CatalogEntry {
             display_name: serde_json::Value,
             #[serde(default)]
             reasoning_efforts: serde_json::Value,
+            #[serde(default)]
+            default_effort: serde_json::Value,
             #[serde(default)]
             context_window: serde_json::Value,
             #[serde(default)]
@@ -138,6 +143,15 @@ impl CatalogEntry {
                 .map(str::trim)
                 .find(|s| !s.is_empty() && !s.chars().any(char::is_control))
                 .map(str::to_owned),
+            default_effort: item
+                .default_effort
+                .as_str()
+                .filter(|default| {
+                    reasoning_efforts
+                        .as_ref()
+                        .is_some_and(|levels| levels.iter().any(|level| level == default))
+                })
+                .map(str::to_owned),
             reasoning_efforts,
         })
     }
@@ -172,21 +186,50 @@ pub(crate) async fn store_fetch(
         ));
     }
     let ids = fetched.iter().map(|m| m.model.id.clone()).collect();
-    update_provider(provider, fetched);
+    update_provider(catalog_key(provider, Some(key)), fetched);
     Ok(ids)
 }
 
 #[cfg(test)]
 pub(crate) fn update(fetched: Vec<ModelMetadata>) {
     update_provider(
-        providers::active(),
+        catalog_key(providers::active(), None),
         fetched.into_iter().map(Into::into).collect(),
     );
 }
 
-fn update_provider(provider: &providers::Provider, fetched: Vec<CatalogEntry>) {
+// OpenRouter's /models/user can expose private models and reflects key-specific
+// guardrails. Keep both disk picker data and live validation account-scoped.
+fn catalog_key<'a>(
+    provider: &'a providers::Provider,
+    key: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    if provider.preset == Some(providers::Preset::OpenRouter) {
+        std::borrow::Cow::Owned(key.map_or_else(
+            || provider.session_key(),
+            |k| provider.session_key_for(&provider.resolved_base_url(), Some(k)),
+        ))
+    } else {
+        provider.cache_key()
+    }
+}
+
+pub(crate) fn with_live_model<T>(
+    provider: &providers::Provider,
+    key: &str,
+    model: &str,
+    f: impl FnOnce(Option<&CatalogEntry>) -> T,
+) -> Option<T> {
+    MODELS
+        .read()
+        .unwrap()
+        .get(catalog_key(provider, Some(key)).as_ref())
+        .filter(|catalog| catalog.live)
+        .map(|catalog| f(catalog.entries.iter().find(|entry| entry.model.id == model)))
+}
+
+fn update_provider(key: std::borrow::Cow<'_, str>, fetched: Vec<CatalogEntry>) {
     let mut models = MODELS.write().unwrap();
-    let key = provider.cache_key();
     if let Some(path) = cache_path() {
         save(&path, &key, &fetched);
     }
@@ -207,7 +250,7 @@ pub fn model_ids_for(provider: &providers::Provider) -> Vec<String> {
     MODELS
         .read()
         .unwrap()
-        .get(provider.cache_key().as_ref())
+        .get(catalog_key(provider, None).as_ref())
         .into_iter()
         .flat_map(|c| &c.entries)
         .map(|m| m.model.id.clone())
@@ -282,7 +325,7 @@ pub(crate) fn read_provider_model<T>(
     MODELS
         .read()
         .unwrap()
-        .get(provider.cache_key().as_ref())?
+        .get(catalog_key(provider, None).as_ref())?
         .entries
         .iter()
         .find(|m| m.model.id == slug)
@@ -300,7 +343,7 @@ pub(crate) fn effort_needs_discovery(
     MODELS
         .read()
         .unwrap()
-        .get(provider.cache_key().as_ref())
+        .get(catalog_key(provider, None).as_ref())
         .is_none_or(|catalog| catalog.unverified(id, level))
 }
 

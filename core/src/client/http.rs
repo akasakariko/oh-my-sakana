@@ -317,6 +317,10 @@ impl Client {
             "stream": true,
         });
 
+        if self.preset == Some(crate::providers::Preset::OpenRouter) {
+            // Do not let a fallback backend for this slug discard function tools.
+            body["provider"] = serde_json::json!({ "require_parameters": true });
+        }
         if let Some(effort) = self.request_effort() {
             body["reasoning"] = serde_json::json!({ "effort": effort });
         }
@@ -422,7 +426,7 @@ impl Client {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(Reply::cancelled_empty()),
-                    result = preset.validate_model(&self.model, key) => result?,
+                    result = preset.validate_model(&self.model, key, self.reasoning_effort.as_deref()) => result?,
                 }
             }
             let body = self.summary_body.as_ref().map_or_else(
