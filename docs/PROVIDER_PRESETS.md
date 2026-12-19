@@ -103,3 +103,38 @@ The optional US hosting endpoint, other models and hosted tools are not included
 MiniMax documents third-party subscription use for both
 [international](https://platform.minimax.io/docs/m-plan/other-tools) and
 [China](https://platform.minimax.cn/docs/m-plan/other-tools) accounts.
+
+## Kimi / Moonshot Open Platform (pay-as-you-go)
+
+Open `/login` → **API key** → **Kimi / Moonshot International** or **China**.
+Enter the matching region's Open Platform key in the masked prompt, or set its
+environment variable. Login registers the account; select a model with
+`/model moonshot/kimi-k3.1-pro` (China: `/model moonshot-cn/kimi-k3.1-pro`).
+The choice persists across restarts. For a fresh headless run:
+
+```sh
+# With MOONSHOT_API_KEY already set in your environment:
+SAKANA_PROVIDER=moonshot oms --model moonshot/kimi-k3.1-pro -p 'Review my changes'
+# Mainland China: use MOONSHOT_CN_API_KEY and moonshot-cn instead.
+```
+
+| Account | Environment key | Responses endpoint |
+| --- | --- | --- |
+| International Open Platform | `MOONSHOT_API_KEY` | `https://api.moonshot.ai/v1/responses` |
+| Mainland China Open Platform | `MOONSHOT_CN_API_KEY` | `https://api.moonshot.cn/v1/responses` |
+
+The offline catalog lists the three tool-capable models documented for native
+Responses: `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, and `kimi-k3`.
+These support low/high/max effort. No catalog request or inference is needed
+to register a key. Neither region falls back to the other.
+
+**Kimi Code membership is a separate product, not a payment option for these
+endpoints.** OMS does not offer it here, read membership credentials, or
+redirect membership quota to the metered platform. Do not paste a membership
+key into an Open Platform profile. Kimi Code's personal-interactive-only rule
+does not apply to these ordinary Open Platform API keys.
+
+Sources: [international API](https://platform.kimi.ai/docs/api/responses),
+[Chinese direct setup](https://platform.kimi.com/docs/guide/codex-kimi.md),
+[Kimi Code models and endpoints](https://www.kimi.com/code/docs/en/kimi-code/models.html),
+[membership use guidelines](https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html).

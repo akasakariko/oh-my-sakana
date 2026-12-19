@@ -23,7 +23,7 @@ Oh My Sakana (OMS) is a terminal coding agent for macOS, Linux, and x86_64 Windo
    - [Precedence Order](#precedence-order)
    - [Configuration Scopes & Paths](#configuration-scopes--paths)
    - [Supported Keys & Sections](#supported-keys--sections)
-   - [Offline MCP server inventory (`oms mcp list`)](MCP.md)
+   - [MCP inventory and manual local tool discovery](MCP.md)
    - [Example Configurations](#example-configurations)
 
 ---

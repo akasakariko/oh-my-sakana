@@ -326,7 +326,11 @@ impl Client {
                     "tools": tools,
                 })];
             }
-        } else if !self.metadata.is_empty() {
+        } else if !self.metadata.is_empty()
+            && !self
+                .preset
+                .is_some_and(crate::providers::Preset::is_moonshot)
+        {
             body["metadata"] = serde_json::json!(self.metadata);
         }
         if self.web_search() {
