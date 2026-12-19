@@ -269,10 +269,6 @@ impl Preset {
         requested: &'a str,
     ) -> Option<std::borrow::Cow<'a, str>> {
         use std::borrow::Cow;
-        if self == Self::OpenRouter {
-            // This catalog identifies parameters, not selectable effort levels.
-            return None;
-        }
         if matches!(self, Self::MiniMax(_)) && !minimax::EFFORTS.contains(&requested) {
             return None;
         }
@@ -376,9 +372,14 @@ impl Preset {
         }
     }
 
-    pub(crate) async fn validate_model(self, model: &str, key: &str) -> Result<(), LlmError> {
+    pub(crate) async fn validate_model(
+        self,
+        model: &str,
+        key: &str,
+        effort: Option<&str>,
+    ) -> Result<(), LlmError> {
         if self == Self::OpenRouter {
-            return openrouter::validate_model(&self.provider(), model, key).await;
+            return openrouter::validate_model(&self.provider(), model, key, effort).await;
         }
         if self.is_glm() {
             return if glm::MODELS.contains(&model) {

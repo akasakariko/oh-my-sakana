@@ -310,6 +310,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         .model
         .filter(|m| !selected.is_chatgpt() || listed.is_empty() || listed.contains(m));
     let has_saved = saved_model.is_some();
+    let pinned_saved = saved.active && has_saved && selected.requires_live_model_catalog();
     let (mut model, model_named) = select_model(
         [
             explicit.map(|(p, slug)| p.reference(slug)),
@@ -327,7 +328,18 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
     // preset default. Always check the level against the actual destination.
     // Interactive launch does its synchronous retry after resolving the session.
     let (target, slug) = providers::selection(&model)?;
-    if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
+    let strict_effort = efforts[..2]
+        .iter()
+        .filter_map(Option::as_deref)
+        .map(str::trim)
+        .find(|level| !level.is_empty())
+        .filter(|_| !interactive && target.requires_live_model_catalog());
+    if let Some(level) = strict_effort {
+        spawn::model_api_key(target)?;
+        model_catalog::refresh_provider(target).await?;
+        anyhow::ensure!(target.efforts_for(slug).iter().any(|s| s == level),
+            "OpenRouter model {slug} does not advertise reasoning effort {level}; choose a supported effort or omit --effort.");
+    } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
         && requested.is_some()
         && target.needs_effort_catalog(slug, requested)
         && spawn::model_api_key(target).is_ok()
@@ -361,7 +373,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         };
     Ok(spawn::ClientSettings {
         model,
-        model_named,
+        model_named: model_named || pinned_saved,
         resume_override: args.model.as_deref().is_some_and(|m| !m.trim().is_empty()),
         resume_effort_override: args.effort.clone().filter(|e| !e.trim().is_empty()),
         effort,

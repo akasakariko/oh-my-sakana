@@ -236,6 +236,23 @@ impl Provider {
         self.preset.map(Preset::default_model)
     }
 
+    /// This provider authorizes the model and its selectable efforts using the key's live catalog.
+    pub fn requires_live_model_catalog(&self) -> bool {
+        self.preset == Some(Preset::OpenRouter)
+    }
+
+    /// A live, account-scoped negative is authoritative, even if a disk picker entry remains.
+    pub fn excludes_model(&self, model: &str) -> bool {
+        self.requires_live_model_catalog()
+            && crate::model_catalog::with_live_model(
+                self,
+                &self.api_key().unwrap_or_default(),
+                model,
+                |entry| entry.is_none(),
+            )
+            .unwrap_or(false)
+    }
+
     /// A key-based subscription offered under the subscription login menu.
     pub fn is_key_subscription(&self) -> bool {
         matches!(self.preset, Some(Preset::MiniMax(p)) if p.is_plan())
@@ -274,6 +291,10 @@ impl Provider {
             )
         ) {
             self.efforts_for(model_id).last().cloned()
+        } else if self.requires_live_model_catalog() {
+            crate::model_catalog::read_provider_model(self, model_id, |entry| {
+                entry.default_effort.clone()
+            })
         } else if self.preset == Some(Preset::OpenCodeGo) {
             // Only a live singleton makes the choice unambiguous. A cached
             // singleton may no longer be the only level.
@@ -291,7 +312,7 @@ impl Provider {
 
     /// An old or absent Go cache is not evidence against an explicit preference.
     pub fn needs_effort_catalog(&self, model_id: &str, level: Option<&str>) -> bool {
-        self.preset == Some(Preset::OpenCodeGo)
+        matches!(self.preset, Some(Preset::OpenCodeGo | Preset::OpenRouter))
             && crate::model_catalog::effort_needs_discovery(self, model_id, level)
     }
 
@@ -303,7 +324,7 @@ impl Provider {
         if let Some(efforts) = self.preset.and_then(|p| p.offline_efforts(model_id)) {
             return Cow::Owned(efforts);
         }
-        if self.preset == Some(Preset::OpenCodeGo) {
+        if matches!(self.preset, Some(Preset::OpenCodeGo | Preset::OpenRouter)) {
             return Cow::Owned(
                 crate::model_catalog::read_provider_model(self, model_id, |entry| {
                     entry.reasoning_efforts.clone()
@@ -701,6 +722,12 @@ pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
     let reference = reference.trim();
     anyhow::ensure!(!reference.is_empty(), "empty model name");
     if let Some((prefix, slug)) = reference.split_once('/') {
+        if prefix == Preset::OpenRouter.id() {
+            anyhow::ensure!(
+                configured().iter().any(Provider::requires_live_model_catalog),
+                "OpenRouter is not enabled; choose /login → OpenRouter API or set SAKANA_PROVIDER=openrouter. For a literal gateway model ID, qualify it with that gateway's provider ID."
+            );
+        }
         if let Some(provider) = configured().iter().find(|p| p.id == prefix) {
             anyhow::ensure!(!slug.is_empty(), "missing model name after {prefix}/");
             return Ok((provider, slug));
@@ -719,6 +746,11 @@ pub fn resolve_input(reference: &str) -> anyhow::Result<(&'static Provider, &str
     let (provider, slug) = selection(reference)?;
     let text = reference.trim();
     if slug != text {
+        if slug.starts_with("openrouter/") && !provider.requires_live_model_catalog() {
+            // Explicit generic/openrouter/author/model forces this gateway;
+            // do not reattach the already-consumed generic provider prefix.
+            return Ok((provider, slug));
+        }
         let catalog = crate::model_catalog::model_ids_for(provider);
         let known =
             |id: &str| catalog.iter().any(|s| s == id) || provider.model_override.contains_key(id);

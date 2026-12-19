@@ -181,7 +181,9 @@ Choose **/login → API key → OpenRouter API**. Paste your OpenRouter key or
 confirm `OPENROUTER_API_KEY`. Logging in does not switch an existing session.
 Use `/model` to search by name or ID, or select
 `/model openrouter/openai/gpt-4o-mini`. Only the first `openrouter/` identifies
-the OMS provider: the complete `openai/gpt-4o-mini` slug goes on the wire.
+the OMS provider. Without an enabled OpenRouter profile this prefix is rejected,
+not sent to an unrelated account. Use `my-gateway/openrouter/author/model`
+for a literal model ID on a separately named custom gateway. With OpenRouter, the complete `openai/gpt-4o-mini` slug goes on the wire.
 The selected provider and slug are remembered across restarts.
 
 For a fresh headless run, with `OPENROUTER_API_KEY` set:
@@ -193,7 +195,9 @@ SAKANA_PROVIDER=openrouter oms --model openrouter/openai/gpt-4o-mini -p 'Summari
 OMS uses OpenRouter's [account-filtered catalog](https://openrouter.ai/docs/api/api-reference/models/list-models-filtered-by-user-provider-preferences-privacy-settings-and-guardrails).
 Only text-in/text-out models advertising both function tools and the
 [Responses endpoint](https://openrouter.ai/docs/api_reference/responses/overview)
-are eligible. OMS does not infer reasoning levels from a generic “reasoning”
-flag. Each new process verifies the chosen model for the current key before
+are eligible. OMS uses per-model effort levels and defaults only when the account
+catalog explicitly publishes them; a generic “reasoning” flag is insufficient.
+If a saved model disappears, OMS keeps its identity and prompts you to use
+`/model`. An explicit `--effort` that is not offered fails before inference. Each new process verifies the chosen model for the current key before
 sending a prompt. An unavailable catalog or unsupported model is an error, not
 a reason to drop tools, switch models, or use another provider's credentials.

@@ -70,9 +70,11 @@ pub(crate) struct CatalogEntry {
     /// Optional human-readable catalog name, independent of the wire ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
-    /// Selectable levels advertised by the Go gateway for this exact model.
+    /// Selectable levels advertised by this gateway for the exact model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_efforts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_effort: Option<String>,
 }
 
 impl From<ModelMetadata> for CatalogEntry {
@@ -81,6 +83,7 @@ impl From<ModelMetadata> for CatalogEntry {
             model,
             name: None,
             reasoning_efforts: None,
+            default_effort: None,
         }
     }
 }
@@ -98,6 +101,8 @@ impl CatalogEntry {
             display_name: serde_json::Value,
             #[serde(default)]
             reasoning_efforts: serde_json::Value,
+            #[serde(default)]
+            default_effort: serde_json::Value,
             #[serde(default)]
             context_window: serde_json::Value,
             #[serde(default)]
@@ -137,6 +142,15 @@ impl CatalogEntry {
                 .filter_map(serde_json::Value::as_str)
                 .map(str::trim)
                 .find(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(str::to_owned),
+            default_effort: item
+                .default_effort
+                .as_str()
+                .filter(|default| {
+                    reasoning_efforts
+                        .as_ref()
+                        .is_some_and(|levels| levels.iter().any(|level| level == default))
+                })
                 .map(str::to_owned),
             reasoning_efforts,
         })
@@ -200,17 +214,18 @@ fn catalog_key<'a>(
     }
 }
 
-pub(crate) fn live_model_for_key(
+pub(crate) fn with_live_model<T>(
     provider: &providers::Provider,
     key: &str,
     model: &str,
-) -> Option<bool> {
+    f: impl FnOnce(Option<&CatalogEntry>) -> T,
+) -> Option<T> {
     MODELS
         .read()
         .unwrap()
         .get(catalog_key(provider, Some(key)).as_ref())
         .filter(|catalog| catalog.live)
-        .map(|catalog| catalog.entries.iter().any(|entry| entry.model.id == model))
+        .map(|catalog| f(catalog.entries.iter().find(|entry| entry.model.id == model)))
 }
 
 fn update_provider(key: std::borrow::Cow<'_, str>, fetched: Vec<CatalogEntry>) {

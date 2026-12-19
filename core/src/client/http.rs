@@ -426,7 +426,7 @@ impl Client {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(Reply::cancelled_empty()),
-                    result = preset.validate_model(&self.model, key) => result?,
+                    result = preset.validate_model(&self.model, key, self.reasoning_effort.as_deref()) => result?,
                 }
             }
             let body = self.summary_body.as_ref().map_or_else(
