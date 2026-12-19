@@ -104,6 +104,24 @@ def exercise_status(binary, base):
     assert (work / ".git/index").read_bytes() == index
 
 
+def exercise_intent(binary, base):
+    home, work, env, git = fixture(base)
+    (work / "staged.txt").write_text("already staged\n")
+    git("add", "staged.txt")
+    (work / "draft.txt").write_text("draft contents\n")
+    git("add", "-N", "draft.txt")
+    index = (work / ".git/index").read_bytes()
+    with terminal(binary, env, home, "-C", "../work") as (send, see, _, submit, _):
+        see("Use /login")
+        submit("/diff")
+        see("staged  staged.txt  +1 −0")
+        see("unstaged  draft.txt  +1 −0  · intent to add")
+        send(b"\x1b[B")
+        send(b"\r")
+        see("+draft contents")
+    assert (work / ".git/index").read_bytes() == index
+
+
 def exercise_conflict(binary, base):
     home, work, env, git = fixture(base)
     git("branch", "-m", "original")
@@ -160,4 +178,6 @@ if __name__ == "__main__":
             exercise_status(binary, Path(root))
         with tempfile.TemporaryDirectory() as root:
             exercise_conflict(binary, Path(root))
+        with tempfile.TemporaryDirectory() as root:
+            exercise_intent(binary, Path(root))
     print("Working tree diff PTY passed")
