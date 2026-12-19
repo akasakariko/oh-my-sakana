@@ -146,11 +146,13 @@ starts. The live plan stays available to review with `/plan` or copy with
 Plan mode is interactive only: resuming a saved chat does not resume this
 mode or automatically implement a proposal.
 
-**Task checklist.** Press **Ctrl+T** to hide or show the current turn’s
-checklist above the prompt. It can start from an approved list in `/plan` or
-from an explicit `update_tasks` report during an ordinary turn. A new report
-replaces the displayed list, not the approved instructions; a hidden list
-stays hidden. `[>]` marks the active step, `[x]` completed, `[!]` failed,
+**Task checklist.** For work with several steps, OMS asks the agent to send a
+checklist before starting, or when a simple request grows. Its first
+`update_tasks` report appears above the prompt automatically; quick questions
+need no list. An approved list in `/plan` can also start a checklist. Press
+**Ctrl+T** to collapse it to a progress count or expand it again. New reports
+replace the displayed steps without expanding a collapsed list or changing
+the approved instructions. `[>]` marks the active step, `[x]` completed, `[!]` failed,
 `[-]` skipped, and `[ ]` pending. Only completed steps count towards the
 header. Progress is agent-reported, never inferred from command output. The
 next turn starts without the previous checklist.
