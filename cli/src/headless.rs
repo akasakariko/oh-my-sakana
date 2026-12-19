@@ -278,13 +278,18 @@ pub async fn run(
         );
     }
 
-    // Drop the conversation explicitly (cascades core shutdown) before exit.
-    drop(convo);
-    sakanacode_core::flush_local_trace();
+    finish_session(convo).await;
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
     Ok(())
+}
+
+/// Drop only queues Interrupt/End. Join the engine and its turn before
+/// process::exit (or runtime shutdown) can cut off their cleanup.
+async fn finish_session(mut convo: Conversation) {
+    convo.shutdown().await;
+    sakanacode_core::flush_local_trace();
 }
 
 /// The CLI's kebab name for a sandbox mode.
@@ -334,6 +339,23 @@ fn write_last_message(cwd: &Path, path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn headless_exit_waits_for_the_engine_to_release_its_writer() {
+        use sakanacode_core::{agent::AgentState, client::LlmClient, transcript::Transcript};
+
+        let work = tempfile::tempdir().unwrap();
+        let state = || AgentState::new(LlmClient::new_null(), work.path());
+        let convo = Conversation::spawn_unchecked(state());
+        let id = convo.session_id().to_owned();
+        assert!(Transcript::open(work.path(), &id).in_use());
+
+        // On this runtime a drop-only teardown cannot be processed between
+        // finish_session returning and this synchronous ownership check.
+        finish_session(convo).await;
+        let mut next = Conversation::resume_unchecked(&id, state()).expect("release writer");
+        next.shutdown().await;
+    }
 
     /// `-o` resolves relative paths against the workspace and creates parents.
     #[test]
