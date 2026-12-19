@@ -69,40 +69,13 @@ impl TaskChecklist {
         call_id: &str,
         changes: &[Correction],
     ) -> anyhow::Result<()> {
-        let mut current = self.0.lock().unwrap();
-        let snap = current
+        self.0
+            .lock()
+            .unwrap()
             .as_mut()
             .filter(|s| s.turn_id == turn_id && s.call_id.is_none())
-            .context("no confirmed checklist for this turn; send a full list")?;
-        // Validate the entire batch before mutating any row. Position, label
-        // and previous status guard against a stale index after a full replan.
-        let mut touched = vec![false; snap.steps.len()];
-        let mut active = snap
-            .steps
-            .iter()
-            .filter(|s| s.status == TaskStatus::Active)
-            .count();
-        for change in changes {
-            let index = change
-                .step
-                .checked_sub(1)
-                .context("step numbers start at 1")?;
-            let row = snap.steps.get(index).context("step number out of range")?;
-            ensure!(!touched[index], "duplicate step number");
-            ensure!(
-                row.label == change.label && row.status == change.from,
-                "step changed; check its label and previous status"
-            );
-            touched[index] = true;
-            active -= usize::from(row.status == TaskStatus::Active);
-            active += usize::from(change.status == TaskStatus::Active);
-        }
-        ensure!(active <= 1, "at most one step may be active");
-        for change in changes {
-            snap.steps[change.step - 1].status = change.status;
-        }
-        snap.call_id = Some(call_id.to_owned());
-        Ok(())
+            .context("no confirmed checklist for this turn; send a full list")?
+            .correct(call_id, changes)
     }
 
     pub(crate) fn take_for(&self, event: &Event) -> Option<Vec<TaskStep>> {
@@ -112,15 +85,50 @@ impl TaskChecklist {
         else {
             return None;
         };
-        let mut current = self.0.lock().unwrap();
-        let snap = current
-            .as_mut()
-            .filter(|s| s.turn_id == event.id && s.call_id.as_deref() == Some(call_id.as_str()))?;
         if exit_code.is_some_and(|code| code != 0) {
             return None;
         }
-        snap.call_id = None;
-        Some(snap.steps.clone())
+        self.0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|s| s.turn_id == event.id && s.call_id.as_deref() == Some(call_id.as_str()))
+            .map(|s| {
+                s.call_id = None;
+                s.steps.clone()
+            })
+    }
+}
+
+impl Snapshot {
+    fn correct(&mut self, call_id: &str, changes: &[Correction]) -> anyhow::Result<()> {
+        // Validate the entire batch before mutating any row. Position, label
+        // and previous status guard against a stale index after a full replan.
+        let mut touched = vec![false; self.steps.len()];
+        let mut active = self
+            .steps
+            .iter()
+            .filter(|s| s.status == TaskStatus::Active)
+            .count();
+        for change in changes {
+            let index = change
+                .step
+                .checked_sub(1)
+                .context("step numbers start at 1")?;
+            let row = self.steps.get(index).context("step number out of range")?;
+            ensure!(!touched[index], "duplicate step number");
+            ensure!(row.label == change.label, "step label changed");
+            ensure!(row.status == change.from, "step status changed");
+            touched[index] = true;
+            active -= usize::from(row.status == TaskStatus::Active);
+            active += usize::from(change.status == TaskStatus::Active);
+        }
+        ensure!(active <= 1, "at most one step may be active");
+        for change in changes {
+            self.steps[change.step - 1].status = change.status;
+        }
+        self.call_id = Some(call_id.to_owned());
+        Ok(())
     }
 }
 
