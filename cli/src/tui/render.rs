@@ -21,10 +21,6 @@ use ratatui::layout::Rect;
 use super::app::App;
 pub(super) use screen::Screen;
 
-/// Rows of transcript replayed after a width change. Caps work for terminals
-/// with bounded scrollback; replaying more is work the terminal discards.
-const REFLOW_MAX_ROWS: usize = 3_000;
-
 /// One frame with the size injected (cached from resize events, or testable
 /// without a tty).
 ///
@@ -32,9 +28,8 @@ const REFLOW_MAX_ROWS: usize = 3_000;
 /// inspected without mutation, and the watermark advances only after the
 /// write succeeded — a failed write leaves them pending for the next frame.
 ///
-/// A width change clears the terminal (scrollback included) and replays
-/// already-flushed blocks at the new width before flushing newly committed
-/// blocks, so callers never coordinate follow-up frames.
+/// On resize the terminal owns its history and its reflow. Only the live tail
+/// is repainted; previously delivered blocks are never replayed.
 pub(super) fn draw_frame_at<W: Write>(
     app: &mut App,
     screen: &mut Screen,
@@ -49,13 +44,7 @@ pub(super) fn draw_frame_at<W: Write>(
     let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
     let cursor = app.render_tail_into(&mut buf, th);
     let batch = app.peek_unflushed(tw);
-    if screen.needs_reflow(tw) {
-        let mut replay = app.recent_committed_lines(tw, REFLOW_MAX_ROWS);
-        replay.extend(batch.lines);
-        screen.draw_reflow(w, (tw, th), &replay, &buf, cursor)?;
-    } else {
-        screen.draw(w, (tw, th), &batch.lines, &buf, cursor)?;
-    }
+    screen.draw(w, (tw, th), &batch.lines, &buf, cursor)?;
     app.mark_flushed(batch.cursor);
     Ok(())
 }
@@ -76,14 +65,7 @@ pub(super) fn draw_exit_frame_at<W: Write>(
         return Ok(());
     }
     let batch = app.peek_unflushed(tw);
-    if screen.needs_reflow(tw) {
-        let mut replay = app.recent_committed_lines(tw, REFLOW_MAX_ROWS);
-        replay.extend(batch.lines);
-        screen.hard_clear(w)?;
-        screen.flush_and_erase(w, tw, &replay)?;
-    } else {
-        screen.flush_and_erase(w, tw, &batch.lines)?;
-    }
+    screen.flush_and_erase(w, tw, &batch.lines)?;
     app.mark_flushed(batch.cursor);
     Ok(())
 }
@@ -501,10 +483,9 @@ mod tests {
     }
 
     /// A block committed during a resize must still reach the record: the
-    /// reflow frame repaints flushed content only, and the pending block
-    /// flushes on the next stable frame — exactly once.
+    /// resized frame still flushes the pending block exactly once.
     #[tokio::test]
-    async fn commit_during_resize_survives_the_reflow() {
+    async fn commit_during_resize_is_delivered_once() {
         let mut app = mk();
         let mut screen = Screen::new();
         let mut term = MiniTerm::new();
@@ -528,50 +509,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn markdown_hyperlinks_survive_scrollback_reflow() {
+    async fn native_history_is_not_rewritten_on_resize_or_on_exit_after_resize() {
         let mut app = mk();
         let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        term.feed("BEFORE-OMS: shell line\r\n");
+        frame(&mut app, &mut screen, &mut term);
+        term.width = 42;
+        frame_at(&mut app, &mut screen, &mut term, 42);
+        assert!(term.rows.iter().any(|l| l.contains("BEFORE-OMS")));
+        term.width = W;
         app.commit(Block::Assistant(
-            "| Link | Status |\n|---|---|\n| [Project docs](https://example.com/Docs_(API)) | Ready<br>Verified |\n\nhttps://example.org/bare"
-                .into(),
+            "[project](https://example.org/docs)".into(),
         ));
-
-        for width in [60, 18] {
-            let size = (width, H as u16);
-            let mut out = Vec::new();
-            draw_frame_at(&mut app, &mut screen, &mut out, size).unwrap();
-            let raw = String::from_utf8(out).unwrap();
-            let url = "https://example.com/Docs_(API)";
-            let open = format!("\x1b]8;;{url}\x1b\\");
-            let close = "\x1b]8;;\x1b\\";
-            assert!(raw.contains("\x1b]8;;https://example.org/bare\x1b\\"));
-            assert!(!raw.contains("click_events="));
-            let labels: &[_] = if width == 60 {
-                &["Project docs"]
-            } else {
-                &["Project", "docs"]
-            };
-            for label in labels {
-                assert!(raw.contains(&format!("{open}{label}{close}")), "{raw:?}");
-            }
-            assert!(raw.contains("Ready") && raw.contains("Verified") && !raw.contains("<br>"));
+        app.commit(Block::Raw("old chat row".into()));
+        for n in 0..3100 {
+            app.commit(Block::Raw(format!("history {n}")));
         }
-    }
+        let original = frame(&mut app, &mut screen, &mut term);
+        assert!(original.contains("\x1b]8;;https://example.org/docs\x1b\\project"));
+        let initial_history = term.scrolled.clone();
+        assert!(initial_history.iter().any(|l| l.contains("BEFORE-OMS")));
+        assert!(initial_history.iter().any(|l| l.contains("old chat row")));
 
-    #[tokio::test]
-    async fn reflow_replays_flushed_history_at_the_new_width() {
-        let mut app = mk();
-        let mut screen = Screen::new();
-        app.commit(Block::Raw("an earlier line".into()));
-        draw_frame_at(&mut app, &mut screen, &mut Vec::new(), (80, H as u16)).unwrap();
-        for width in [50, 70] {
-            let mut out = Vec::new();
-            draw_frame_at(&mut app, &mut screen, &mut out, (width, H as u16)).unwrap();
-            let out = String::from_utf8(out).unwrap();
-            assert!(out.contains("\x1b[3J"), "reflow purges re-wrapped history");
-            assert_eq!(out.matches("an earlier line").count(), 1);
-            screen.reset(); // e.g. an external editor
+        for width in [42, 70] {
+            term.width = width;
+            let out = frame_at(&mut app, &mut screen, &mut term, width as u16);
+            assert!(!out.contains("\x1b[2J") && !out.contains("\x1b[3J"));
+            assert!(!out.contains("history ") && !out.contains("example.org"));
+            assert!(term.scrolled.starts_with(&initial_history));
+            assert!(
+                term.rows[term.row].contains("Ask OMS"),
+                "parked on composer"
+            );
         }
+        app.commit(Block::Raw("new on exit".into()));
+        let mut out = Vec::new();
+        draw_exit_frame_at(&mut app, &mut screen, &mut out, (55, H as u16)).unwrap();
+        let out = std::str::from_utf8(&out).unwrap();
+        assert!(!out.contains("\x1b[2J") && !out.contains("\x1b[3J"));
+        assert!(!out.contains("old chat row") && !out.contains("history "));
+        term.feed(out);
+        assert!(term.scrolled.starts_with(&initial_history));
+        assert_eq!(term.everything().matches("new on exit").count(), 1);
     }
 
     /// The delivery transaction: ONE `draw_frame_at` call — reflow or not —
@@ -784,7 +764,8 @@ mod tests {
         // The terminal receives background-colored spaces up to its real width,
         // not just a colored marker. A no-op redraw does not re-emit the card.
         assert!(raw.contains(";48;2;28;49;37m"));
-        assert!(raw.contains(&" ".repeat(W - "│ 2 +".chars().count())));
+        let prefix = format!("{}2 +", crate::tui::theme::call_marker(W).rail);
+        assert!(raw.contains(&" ".repeat(W - crate::tui::ui::cols(&prefix))));
         assert!(!frame(&mut app, &mut screen, &mut term).contains("fn main"));
         app.on_core_event(ev(
             "s",
@@ -900,52 +881,6 @@ mod tests {
         assert!(
             !all.contains("Ask OMS"),
             "old placeholder must not be orphaned in scrollback: {all}"
-        );
-    }
-
-    /// If a reflow draw fails after `hard_clear`, the next frame retries the
-    /// reflow instead of leaving the cleared scrollback empty.
-    #[tokio::test]
-    async fn reflow_write_failure_retries_cleared_history() {
-        struct FailAfterClear {
-            calls: usize,
-        }
-        impl Write for FailAfterClear {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.calls += 1;
-                if self.calls == 1 {
-                    Ok(buf.len())
-                } else {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "simulated short write",
-                    ))
-                }
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut app = mk();
-        let mut screen = Screen::new();
-        let mut term = MiniTerm::new();
-        app.commit(Block::User("keep me across reflow failure".into()));
-        frame(&mut app, &mut screen, &mut term);
-
-        let mut failing = FailAfterClear { calls: 0 };
-        assert!(draw_frame_at(&mut app, &mut screen, &mut failing, (48, H as u16)).is_err());
-
-        let mut retry_term = MiniTerm::at(48, H);
-        let mut out = Vec::new();
-        draw_frame_at(&mut app, &mut screen, &mut out, (48, H as u16)).unwrap();
-        retry_term.feed(std::str::from_utf8(&out).unwrap());
-        assert!(
-            retry_term
-                .everything()
-                .contains("keep me across reflow failure"),
-            "history replayed on retry: {}",
-            retry_term.everything()
         );
     }
 

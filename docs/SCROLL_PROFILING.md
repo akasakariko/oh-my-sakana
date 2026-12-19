@@ -27,9 +27,14 @@ At 110×36 cells, the script verifies and records:
 - **Isolated typing**: 30 single-keystroke updates to the live composer tail
   (median / p95 latency and bytes per frame), confirming the differential tail
   renderer does not re-emit scrollback.
-- **Resize reflow**: narrowing the PTY from 110 to 96 columns emits a hard
-  clear (`CSI 3J`) and replays the transcript at the new width with the colored
-  edit diff intact.
+- **Resize**: narrow to 96 and then 56 columns, and widen again. The live composer is
+  repainted at its new width. A terminal-history model fed the actual PTY
+  bytes retains the marker printed before OMS and the first of 480 sections;
+  neither screen/history erasure nor a second transcript delivery is allowed.
+  Previously committed rows keep the terminal emulator's own reflow policy.
+  When shrinking adds soft rows above the hardware caret, OMS does not
+  guess how many to erase: a fragment of the old live UI may remain above
+  the safe repaint boundary rather than risking unrelated terminal content.
 - **`Ctrl+O` round-trip**: opening the tool viewer borrows the alternate screen
   (still with no mouse capture), and `Esc` returns cleanly to the main screen
   and repaints the live tail.
@@ -45,8 +50,8 @@ Timings are *not* pass/fail thresholds on shared CI.
   writing one byte to receiving the synchronized update echoing the updated
   draft, and bytes per synchronized frame.
 - `resize_reflow_ms` / `resize_reflow_bytes`: wall time from `TIOCSWINSZ`
-  (including the 120 ms resize debounce) until the replayed transcript finishes,
-  and total bytes written.
+  (including the 120 ms resize debounce) until the live draft is repainted on
+  narrowing, and total bytes written for that repaint.
 - `ctrl_o_roundtrip_ms`: wall time from `Ctrl+O` through `Esc` returning to the
   main-screen composer tail.
 
@@ -57,7 +62,11 @@ comes directly from your terminal emulator's native scrollback compositor. To
 spot-check on macOS, resume a long conversation in your terminal (e.g. Warp,
 Ghostty, Kitty, iTerm2, Terminal.app) and verify slow trackpad drags, rapid
 flings, immediate direction reversals, typing into the prompt, and native text
-selection work smoothly at display refresh rate.
+selection. The PTY does not measure physical trackpad frame intervals: use
+the same Mac, terminal, display, transcript and gesture in OMS and AGY and
+compare median and p95 visible frame intervals before claiming parity. While
+a response streams without a safe paragraph boundary (e.g. a single long
+code fence), only the last 12 live text rows are shown until it finalizes.
 
 ## Scheduled performance record
 

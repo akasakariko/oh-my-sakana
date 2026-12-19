@@ -154,9 +154,18 @@ def exercise(binary, root, server):
             if struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(8)))[1] == columns:
                 columns += 1
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
-            text = collect(0.8)
-            assert "Ask OMS" in text, "PTY did not repaint the footer"
-            return text.rsplit("Ask OMS", 1)[1]
+            # Resize is debounced. Wait for an actual completed synchronized
+            # frame with its composer, not a fixed sleep under CI load. Do not
+            # send a second resize: a missed event must still fail this test.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                collect(.15)
+                complete, end, _ = pending.rpartition(b"\x1b[?2026l")
+                if end:
+                    text = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", complete).decode(errors="replace")
+                    if "Ask OMS" in text:
+                        return text.rsplit("Ask OMS", 1)[1]
+            raise AssertionError("PTY did not complete a resized frame containing the footer")
 
         def expect_limits_only(columns, window="10k", threshold="8500"):
             expected = f"Context window {window} · Auto-compact at {threshold}"

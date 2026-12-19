@@ -20,7 +20,6 @@ mod table;
 mod wrap;
 
 pub(in crate::tui) use block::render;
-pub(in crate::tui) use fence::tail_source;
 #[cfg(test)]
 pub(in crate::tui) use stream::stream_commit_boundary;
 pub(in crate::tui) use stream::{visible_live, BoundaryScanner};
@@ -80,25 +79,6 @@ mod tests {
                 plain(l)
             );
         }
-    }
-
-    /// `tail_source` bounds by source lines and re-opens a fence the cut
-    /// landed inside, so the trimmed tail keeps its code treatment.
-    #[test]
-    fn tail_source_keeps_fence_context() {
-        let src = "intro\n\n```rust\na\nb\nc\nd\n```\ntail";
-        let whole = tail_source(src, 100);
-        assert!(matches!(whole, std::borrow::Cow::Borrowed(_)));
-        assert_eq!(whole.len(), src.len(), "small blocks pass through");
-
-        let t = tail_source(src, 3);
-        assert!(t.starts_with("```rust\n"), "fence re-opened: {t:?}");
-        assert!(t.contains("d\n```") && t.ends_with("tail"));
-        assert!(!t.contains("intro"), "prefix dropped");
-
-        // A cut OUTSIDE any fence is a plain borrowed slice.
-        let t = tail_source("one\ntwo\nthree", 1);
-        assert_eq!(t.as_ref(), "three");
     }
 
     /// The stream-commit boundary sits after the LAST blank line outside a

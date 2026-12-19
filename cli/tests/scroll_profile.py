@@ -20,11 +20,13 @@ import threading
 import time
 
 from headless_tool_status import Fixture
+from inline_grid import InlineGrid
 from pty_cleanup import close_pty_child
 
 BEGIN, END = b"\x1b[?2026h", b"\x1b[?2026l"
 ALT_ENTER, ALT_LEAVE = b"\x1b[?1049h", b"\x1b[?1049l"
-HARD_CLEAR = b"\x1b[3J"
+GLOBAL_ERASE = (b"\x1b[2J", b"\x1b[3J")
+SHELL_MARKER = b"PRE-OMS-SHELL-OUTPUT"
 MOUSE_MODES = (b"\x1b[?1000h", b"\x1b[?1002h", b"\x1b[?1003h", b"\x1b[?1006h")
 CHAT_FORBIDDEN = (ALT_ENTER, *MOUSE_MODES)
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -105,8 +107,7 @@ class ScrollFixture(Fixture):
             events = [call("edit_file", {"file_path": "note.txt", "old_string": "DIFF_REMOVED",
                                          "new_string": "DIFF_ADDED"}, "edit")]
         else:
-            # Separate the last few sections with real tool cards so both the
-            # flushed scrollback and resize replay paint the colored edit.
+            # Put real tool cards in the transcript before the final sections.
             events = [{"type": "response.output_text.delta", "delta": corpus(0, 474)},
                       call("read_file", {"path": "note.txt"}, "read")]
         events.append({"type": "response.completed", "response": {}})
@@ -191,6 +192,7 @@ def cli(binary, root, port):
     if not pid:
         os.chdir(work)
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, PTY_COLUMNS, 0, 0))
+        os.write(1, SHELL_MARKER + b"\n")  # previous command on this same PTY
         os.execve(binary, [binary, "--no-web-search", "resume", "--last"], env)
     try:
         yield Frames(fd), launched
@@ -240,21 +242,34 @@ def exercise(frames, launched):
         frame_sizes.append(seq[-1][1])
     assert_absent(frames.raw, CHAT_FORBIDDEN, "inline chat typing")
 
-    # Width change hard-clears scrollback and replays the transcript at the new width.
-    before_resize = len(frames.raw)
-    frames.diff_backgrounds.clear()
-    resize_start = frames.resize(36, RESIZE_COLUMNS)
-    reflow = frames.until(lambda plain: b"END-OF-SCROLL-FIXTURE" in plain, 30)
-    reflow_ms = ms(reflow[-1][0] - resize_start)
-    reflow_bytes = len(frames.raw) - before_resize
-    assert HARD_CLEAR in frames.raw[before_resize:], "width change did not hard-clear scrollback before replay"
-    assert_absent(frames.raw, CHAT_FORBIDDEN, "inline resize reflow")
-    removed = frames.diff_backgrounds.get(b"-DIFF_REMOVED")
-    added = frames.diff_backgrounds.get(b"+DIFF_ADDED")
-    assert (removed and removed[0] > max(removed[1], removed[2])
-            and added and added[1] > max(added[0], added[2])), (
-        f"missing colored edit diff after resize reflow: {frames.diff_backgrounds!r}"
-    )
+    # Replay actual OMS bytes on a VT grid with saved lines. The previous
+    # shell command AND the start of the long transcript are already off-screen.
+    grids = [InlineGrid(36, PTY_COLUMNS, keep_history=True) for _ in range(2)]
+    for grid in grids:
+        grid.feed(frames.raw)
+        for mark in (SHELL_MARKER.decode(), "Section 0000"):
+            assert sum(mark in line for line in grid.history) == 1, f"missing pre-resize {mark}"
+    initial_history = grids[0].history.copy()
+    resize_measurement = None
+    for width in (RESIZE_COLUMNS, 56, PTY_COLUMNS):
+        before_resize = len(frames.raw)
+        resize_start = frames.resize(36, width)
+        reflow = frames.until(lambda plain: bytes(draft) in plain, 30)
+        output = frames.raw[before_resize:]
+        if width == RESIZE_COLUMNS:
+            resize_measurement = (ms(reflow[-1][0] - resize_start), len(output))
+        assert_absent(output, (*CHAT_FORBIDDEN, *GLOBAL_ERASE), "inline resize")
+        assert b"END-OF-SCROLL-FIXTURE" not in output and b"Section " not in output, (
+            "committed history must not be re-emitted on resize"
+        )
+        for grid, rewrap in zip(grids, (False, True)):
+            grid.resize_columns(width, rewrap=rewrap)
+            grid.feed(output)
+            assert grid.history[:len(initial_history)] == initial_history, "native history changed"
+            assert draft.decode() in grid.lines()[grid.r], "cursor not back on live draft"
+            assert sum(draft.decode() in line for line in grid.lines()) == 1, "duplicate live draft"
+
+    reflow_ms, reflow_bytes = resize_measurement
 
     # Ctrl+O temporarily borrows the alternate screen (still with no mouse capture),
     # then Escape returns cleanly to the inline main-screen tail.

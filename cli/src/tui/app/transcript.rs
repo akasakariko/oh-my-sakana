@@ -286,47 +286,6 @@ fn reply_gutter(opens_reply: bool) -> Span<'static> {
     }
 }
 
-/// [`render_block`] bounded for tail-window use: an oversized source is
-/// trimmed (fence-aware, see [`markdown::tail_source`]) before rendering,
-/// so keeping a few rows never costs a whole-reply parse. WHICH blocks are
-/// eligible is the caller's decision; HOW each variant renders efficiently
-/// is decided here, beside the full renderer.
-fn render_block_tail(
-    block: &Block,
-    opens_reply: bool,
-    width: u16,
-    max_rows: usize,
-    recent: &[(String, String)],
-    cwd: &Path,
-) -> Vec<Line<'static>> {
-    match block {
-        Block::Assistant(text) => {
-            // The margin covers blank source lines rendering to no row.
-            let tail = markdown::tail_source(text, max_rows.saturating_mul(2).saturating_add(8));
-            if tail.len() == text.len() {
-                render_block(block, opens_reply, width, recent, cwd)
-            } else {
-                // The trimmed tail starts mid-reply, so it opens nothing.
-                let rows = render_block(
-                    &Block::Assistant(tail.into_owned()),
-                    false,
-                    width,
-                    recent,
-                    cwd,
-                );
-                // Soft line breaks can collapse into a single paragraph. A
-                // short result must not make older history unreachable.
-                if rows.len() < max_rows {
-                    render_block(block, opens_reply, width, recent, cwd)
-                } else {
-                    rows
-                }
-            }
-        }
-        _ => render_block(block, opens_reply, width, recent, cwd),
-    }
-}
-
 /// Whether `block` is a successful `read_file` call. Consecutive ones share
 /// a transcript row (see [`render_read_group`]).
 fn is_ok_read_file(block: &Block) -> bool {
@@ -341,7 +300,7 @@ fn is_ok_read_file(block: &Block) -> bool {
 }
 
 /// A run of consecutive successful `read_file` blocks as one activity row:
-/// `◆ Read  3 files (a.rs, b.rs, c.rs)  120 lines`, or the one file a paged
+/// `><> Read  3 files (a.rs, b.rs, c.rs)  120 lines`, or the one file a paged
 /// read went through. The files go by name, so a directory they share does
 /// not push the names off the row. No duration: parallel reads overlap, so
 /// their times do not add up.
@@ -560,49 +519,6 @@ impl Transcript {
     fn mark_flushed(&mut self, cursor: FlushCursor) {
         self.flushed = self.flushed.max(cursor.0.min(self.blocks.len()));
     }
-
-    /// Replay the tail of committed history on a width-change reflow.
-    /// Pending rows are flushed separately.
-    fn recent_committed_lines(
-        &self,
-        width: u16,
-        max: usize,
-        recent: &[(String, String)],
-        cwd: &Path,
-    ) -> Vec<Line<'static>> {
-        if max == 0 {
-            return Vec::new();
-        }
-        let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
-        let mut count = 0;
-        let mut end = self.flushed.min(self.blocks.len());
-        while end > 0 {
-            let start = end - self.reads_ending_at(end).max(1);
-            let lines = if end - start > 1 {
-                render_read_group(&self.blocks[start..end], width, cwd)
-            } else {
-                render_block_tail(
-                    &self.blocks[start],
-                    self.opens_reply(start),
-                    width,
-                    max,
-                    recent,
-                    cwd,
-                )
-            };
-            count += lines.len();
-            chunks.push(lines);
-            if count >= max {
-                break;
-            }
-            end = start;
-        }
-        let mut out: Vec<Line<'static>> = chunks.into_iter().rev().flatten().collect();
-        if out.len() > max {
-            out.drain(..out.len() - max);
-        }
-        out
-    }
 }
 
 impl App {
@@ -623,15 +539,6 @@ impl App {
         let batch = self.peek_unflushed(width);
         self.mark_flushed(batch.cursor);
         batch.lines
-    }
-
-    pub(in crate::tui) fn recent_committed_lines(
-        &self,
-        width: u16,
-        max: usize,
-    ) -> Vec<Line<'static>> {
-        self.transcript
-            .recent_committed_lines(width, max, &self.recent_sessions, &self.cwd)
     }
 
     /// Maximum rows of streamed live text shown in the inline tail
@@ -988,6 +895,26 @@ mod tests {
     use sakanacode_core::protocol::EventMsg;
 
     #[test]
+    fn native_tool_rows_keep_the_actual_fish_or_compact_gutter() {
+        // The terminal now selects the real printed cells; there is no
+        // application-owned copy-prefix metadata on the inline transcript.
+        let block = Block::Tool {
+            tool: "bash".into(),
+            args: "ls".into(),
+            output: "payload".into(),
+            status: CardStatus::Ok,
+            duration: None,
+            seq: 0,
+        };
+        for (width, mark, body) in [(80, "><> Ran", "  │ payload"), (39, "◆ Ran", "│ payload")]
+        {
+            let rows = flat(&render_block(&block, false, width, &[], Path::new(".")));
+            assert!(rows.iter().any(|r| r.starts_with(mark)), "{rows:?}");
+            assert!(rows.iter().any(|r| r == body), "{rows:?}");
+        }
+    }
+
+    #[test]
     fn short_id_keeps_the_distinguishing_half() {
         // Two sessions from the same minute differ only in the suffix.
         assert_eq!(short_id("1786500123456-a7c3f10e"), "a7c3f10e");
@@ -1000,7 +927,7 @@ mod tests {
     // ── transcript rendering of tool activity ──
 
     /// A settled tool block paints as the compact activity row: header line
-    /// with the status diamond, output folded behind the rail — no box frame.
+    /// with the status fish, output folded behind the rail — no box frame.
     #[tokio::test]
     async fn settled_tool_renders_as_activity_row() {
         let mut app = mk();
@@ -1033,7 +960,7 @@ mod tests {
                     + "\n"
             })
             .collect();
-        assert!(text.contains("◆ Ran  ls"), "header row: {text:?}");
+        assert!(text.contains("><> Ran  ls"), "header row: {text:?}");
         assert!(text.contains("│ a"), "the rail folds the output");
         assert!(!text.contains('╭'), "no box frame");
     }
@@ -1063,7 +990,7 @@ mod tests {
             })
             .collect();
         assert!(
-            text.contains("◆ Ran  sleep 9"),
+            text.contains("><> Ran  sleep 9"),
             "running row present: {text:?}"
         );
     }
@@ -1100,11 +1027,11 @@ mod tests {
         let search = serde_json::json!({"type": "search", "queries": ["fugu", "sakana ai"]});
         assert_eq!(
             row(search.clone(), false, 80),
-            ["", "◆ Web search  fugu · sakana ai  1.8s"]
+            ["", "><> Web search  fugu · sakana ai  1.8s"]
         );
         assert_eq!(
             row(search.clone(), true, 80),
-            ["", "◆ Web search  failed  fugu · sakana ai  1.8s"]
+            ["", "><> Web search  failed  fugu · sakana ai  1.8s"]
         );
         // A long input gives way to the duration, never the other way.
         assert_eq!(
@@ -1114,7 +1041,7 @@ mod tests {
         let page = serde_json::json!({"type": "open_page", "url": "https://sakana.ai/fugu"});
         assert_eq!(
             row(page, false, 80),
-            ["", "◆ Open page  https://sakana.ai/fugu  1.8s"]
+            ["", "><> Open page  https://sakana.ai/fugu  1.8s"]
         );
     }
 
@@ -1187,7 +1114,7 @@ mod tests {
         }
         assert!(open.iter().any(|row| row.ends_with("-old")), "{open:#?}");
         assert!(open.iter().any(|row| row.ends_with("+new")), "{open:#?}");
-        assert_eq!(open.last().unwrap(), "│ old_string not found");
+        assert_eq!(open.last().unwrap(), "  │ old_string not found");
     }
 
     /// A sub-agent call reads as the agent it is about, not as raw JSON.
@@ -1240,37 +1167,8 @@ mod tests {
             .collect()
     }
 
-    /// The resize replay bounds its work by SOURCE for huge blocks: the
-    /// tail rows still arrive (with fence treatment intact) without
-    /// rendering the whole reply.
-    #[tokio::test]
-    async fn recent_committed_lines_bounds_huge_blocks() {
-        let mut app = mk();
-        let code: String = (0..5000).map(|i| format!("code line {i}\n")).collect();
-        app.commit(Block::Assistant(format!("```rust\n{code}```")));
-        // The replay only serves FLUSHED blocks.
-        let _ = app.take_unflushed_lines(80);
-
-        let lines = app.recent_committed_lines(80, 20);
-        assert_eq!(lines.len(), 20);
-        let rows = flat(&lines);
-        assert!(
-            rows.iter().any(|l| l.contains("code line 4999")),
-            "tail rows present: {rows:?}"
-        );
-        assert!(
-            rows.iter().any(|l| l.contains('\u{2502}')),
-            "fence gutter kept across the cut: {rows:?}"
-        );
-        assert!(
-            !rows.iter().any(|l| l.contains("code line 0")),
-            "early content not in the tail window"
-        );
-    }
-
-    /// Long user prompts and notices WRAP into scrollback — no column may
-    /// be clipped away (painted rows are immutable). Every wrapped user row
-    /// keeps the gutter bar.
+    /// Long user prompts and notices wrap into scrollback without losing columns.
+    /// Every wrapped user row keeps the gutter bar.
     #[tokio::test]
     async fn user_and_raw_blocks_wrap_without_losing_columns() {
         let mut app = mk();
@@ -1334,13 +1232,6 @@ mod tests {
         assert!(rows.contains(&"● first paragraph".to_string()));
         assert!(rows.contains(&"  second paragraph".to_string()));
         assert!(rows.contains(&"● after the tool".to_string()));
-        // The resize replay re-renders the same blocks the same way.
-        let replay = flat(&app.recent_committed_lines(80, 100));
-        // (The settled tool row leads with a dot too; it is not a reply.)
-        let replies = replay
-            .iter()
-            .filter(|r| r.starts_with('●') && !r.starts_with("◆ Ran"));
-        assert_eq!(replies.count(), 2);
     }
 
     /// Each block flushes exactly once, including the new banner on /clear.
@@ -1448,24 +1339,24 @@ mod tests {
         let inside = r#"{"path":"/home/user/PerceptLens/.worktrees/gl-improvement/.scratch/ly-nine/experiment.py"}"#;
         assert_eq!(
             card("read_file", inside, 80, Detail::Row),
-            "◆ Read  .scratch/ly-nine/experiment.py"
+            "><> Read  .scratch/ly-nine/experiment.py"
         );
         // Outside the workspace the path stays absolute, cut once.
         let outside = r#"{"path":"/home/user/work/alpha/src/components/widgets/panels/settings/advanced/network/proxy/configuration_form.rs"}"#;
         assert_eq!(
             card("read_file", outside, 60, Detail::Row),
-            "◆ Read  …/advanced/network/proxy/configuration_form.rs"
+            "><> Read  …/advanced/network/proxy/configuration_form.rs"
         );
         let windows =
             r#"{"path":"C:\\Users\\dev\\alpha\\src\\components\\very_long_component_name.rs"}"#;
         assert_eq!(
             card("read_file", windows, 50, Detail::Row),
-            "◆ Read  …\\components\\very_long_component_name.rs"
+            "><> Read  …\\components\\very_long_component_name.rs"
         );
 
         let edit = r#"{"file_path":"/home/user/PerceptLens/.worktrees/gl-improvement/src/main.rs","old_string":"a","new_string":"b"}"#;
         assert!(card("edit_file", edit, 80, Detail::Row)
-            .starts_with("◆ Edited  src/main.rs  fragment +1 −1\n"));
+            .starts_with("><> Edited  src/main.rs  fragment +1 −1\n"));
         assert!(card("edit_file", edit, 80, Detail::Open)
             .contains("/home/user/PerceptLens/.worktrees/gl-improvement/src/main.rs"));
         // What the header says after the path stays after the cut.
@@ -1494,7 +1385,7 @@ mod tests {
         );
         assert_eq!(
             flat(&rows),
-            ["◆ fetch  https://docs.rs/tokio/latest/tokio/sync/…"]
+            ["><> fetch  https://docs.rs/tokio/latest/tokio/syn…"]
         );
     }
 
@@ -1521,7 +1412,7 @@ mod tests {
         ));
         assert_eq!(
             flat(&app.take_unflushed_lines(80)),
-            ["", "◆ Read  2 files (a.rs, b.rs)  5 lines"]
+            ["", "><> Read  2 files (a.rs, b.rs)  5 lines"]
         );
         let items = tool_items(&app.transcript, &app.op);
         assert_eq!(items.iter().filter(|item| item.is_call()).count(), 2);
@@ -1535,7 +1426,7 @@ mod tests {
         ));
         app.commit(read(&a, "[read_file: lines 3-3; end of file]\nthree", 3));
         let flushed = flat(&app.take_unflushed_lines(80));
-        assert_eq!(flushed.last().unwrap(), "◆ Read  src/a.rs  3 lines");
+        assert_eq!(flushed.last().unwrap(), "><> Read  src/a.rs  3 lines");
 
         // Files of one name say their directory, and names that differ only
         // in their spaces are still two files.
@@ -1546,7 +1437,7 @@ mod tests {
         let flushed = flat(&app.take_unflushed_lines(80));
         assert_eq!(
             flushed.last().unwrap(),
-            "◆ Read  4 files (tui/mod.rs, app/mod.rs, a b.rs, a b.rs)  4 lines"
+            "><> Read  4 files (tui/mod.rs, app/mod.rs, a b.rs, a b.rs)  4 lines"
         );
     }
 
@@ -1583,17 +1474,17 @@ mod tests {
         read_file(&mut app, "c1", &a);
         assert!(app.take_unflushed_lines(80).is_empty());
         let live = flat(&app.live_lines_capped(80, App::LIVE_TEXT_ROWS));
-        assert!(live[1].starts_with("◆ Read  a.rs  2 lines"), "{live:#?}");
+        assert!(live[1].starts_with("><> Read  a.rs  2 lines"), "{live:#?}");
 
         read_file(&mut app, "c2", &b);
         assert!(app.take_unflushed_lines(80).is_empty());
         let live = flat(&app.live_lines_capped(80, App::LIVE_TEXT_ROWS));
-        assert_eq!(live[1], "◆ Read  2 files (a.rs, b.rs)  4 lines");
+        assert_eq!(live[1], "><> Read  2 files (a.rs, b.rs)  4 lines");
 
         // Anything else ends the run, and the row flushes ahead of it.
         app.commit(Block::Raw("note".into()));
         let flushed = flat(&app.take_unflushed_lines(80));
-        assert_eq!(flushed[1], "◆ Read  2 files (a.rs, b.rs)  4 lines");
+        assert_eq!(flushed[1], "><> Read  2 files (a.rs, b.rs)  4 lines");
         assert!(!flat(&app.live_lines_capped(80, App::LIVE_TEXT_ROWS)).contains(&flushed[1]));
     }
 }

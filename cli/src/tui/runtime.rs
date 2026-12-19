@@ -47,9 +47,8 @@ struct Runtime {
     quota_rx: Option<oneshot::Receiver<Quota>>,
     tick: tokio::time::Interval,
     /// Interactive drag-resize delivers a burst of Resize events, and every
-    /// intermediate width would rewrap the transcript. Hold repaints
-    /// until the size has been stable for a beat, so one drag costs one
-    /// repaint (Codex debounces its reflow the same way).
+    /// intermediate width invalidates the live tail. Hold repaints until
+    /// the size has been stable for a beat, so one drag costs one repaint.
     resize_hold: Option<std::time::Instant>,
     cwd: PathBuf,
     /// `dir (branch)` for the selector's title row.
@@ -151,6 +150,32 @@ impl UpdatePaint {
         }
         true
     }
+}
+
+/// Complete the core transition and submit the approved input as one handoff.
+/// This function deliberately has no terminal: a display failure cannot split
+/// the transition from its first submission. The next ordinary frame replaces
+/// the live tail without touching native terminal history.
+async fn hand_off_approved(
+    app: &mut App,
+    convo: &mut Conversation,
+    implementer: Result<sakanacode_core::agent::AgentState>,
+    plan: String,
+    fresh: bool,
+) {
+    let transition = match implementer {
+        Ok(agent) => convo.finish_planning(agent, fresh).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = transition {
+        app.implementation_blocked(plan, &error);
+        return;
+    }
+    if fresh {
+        app.set_session_id(convo.session_id().to_string());
+    }
+    app.rebind(convo.submitter());
+    app.implement_plan(plan, fresh);
 }
 
 impl Runtime {
@@ -378,16 +403,8 @@ impl Runtime {
                 self.app.start_planning(task);
             }
             Request::Implement { plan, fresh } => {
-                if let Err(error) = self.finish_planning(fresh).await {
-                    self.app.implementation_blocked(plan, &error);
-                } else {
-                    if fresh {
-                        self.screen.hard_clear(&mut std::io::stdout().lock())?;
-                        self.app.set_session_id(self.convo.session_id().to_string());
-                    }
-                    self.app.rebind(self.convo.submitter());
-                    self.app.implement_plan(plan, fresh);
-                }
+                let implementer = self.agent_state();
+                hand_off_approved(&mut self.app, &mut self.convo, implementer, plan, fresh).await;
             }
             Request::WithdrawPending { id, edit } => {
                 let result = self.convo.withdraw_pending(&id);
@@ -551,10 +568,6 @@ impl Runtime {
             ));
         }
         Ok(message)
-    }
-
-    async fn finish_planning(&mut self, fresh: bool) -> Result<()> {
-        self.convo.finish_planning(self.agent_state()?, fresh).await
     }
 
     fn agent_state(&self) -> Result<sakanacode_core::agent::AgentState> {
@@ -1137,6 +1150,71 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fresh_approved_plan_is_handed_off_even_if_the_next_display_flush_fails() {
+        use super::super::app::test_support::{mk_in, turn_id};
+        use sakanacode_core::agent::AgentState;
+        use sakanacode_core::protocol::EventMsg;
+        use std::io::{self, Write};
+
+        struct BrokenDisplay;
+        impl Write for BrokenDisplay {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("simulated display flush failure"))
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut app = mk_in(workspace.path().to_owned());
+        let mut screen = Screen::new();
+        draw_frame_at(&mut app, &mut screen, &mut Vec::new(), (80, 24)).unwrap();
+        let cwd = workspace.path();
+        let mut convo =
+            Conversation::spawn(AgentState::planner(LlmClient::new_null(), cwd)).unwrap();
+        let original_id = convo.session_id().to_owned();
+        let seed = convo
+            .submitter()
+            .user_input_with_options("investigate fixture".to_owned(), Default::default());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = convo.next_event().await {
+                if event.id == seed && event.msg.ends_turn() {
+                    return;
+                }
+            }
+            panic!("planner closed without persisting its turn");
+        })
+        .await
+        .expect("the fixture planner should be idle");
+        let implementer = AgentState::default_with_client(LlmClient::new_null()).with_cwd(cwd);
+        hand_off_approved(
+            &mut app,
+            &mut convo,
+            Ok(implementer),
+            "reviewed fixture step".into(),
+            true,
+        )
+        .await;
+        assert_ne!(convo.session_id(), original_id);
+        let submitted = turn_id(&app).expect("the approved input was submitted");
+        assert!(draw_frame_at(&mut app, &mut screen, &mut BrokenDisplay, (80, 24)).is_err());
+
+        // The destination really received it, independent of a working TTY.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = convo.next_event().await {
+                if event.id == submitted && matches!(event.msg, EventMsg::TurnStarted) {
+                    return;
+                }
+            }
+            panic!("destination closed before the submitted turn started");
+        })
+        .await
+        .expect("new session should receive the reviewed plan");
+        convo.shutdown().await;
+    }
 
     #[test]
     fn only_the_last_painted_selection_and_geometry_can_confirm_an_update() {

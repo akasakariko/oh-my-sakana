@@ -4,9 +4,8 @@
 //! the cursor to the first changed row, and rewrite only what changed. New
 //! committed lines are emitted with `\r\n` so the terminal scrolls them into
 //! native history naturally; anything that has scrolled off is immutable. A
-//! width change cannot be diffed in place because terminals re-wrap history
-//! differently, so the caller hard-clears and replays the transcript (see
-//! [`Screen::needs_reflow`]).
+//! width change invalidates the diff but not the transcript watermark: let
+//! the terminal retain/reflow committed history and repaint the live tail.
 
 use std::io::Write;
 
@@ -45,9 +44,7 @@ impl Screen {
 
     /// Forget everything painted. The next draw repaints the whole tail from
     /// the current cursor row — used at startup and after a suspend, editor, or
-    /// alt-screen flow when foreign output moved the cursor. The width stays:
-    /// a terminal resized meanwhile re-wrapped the scrollback, so the next
-    /// frame reflows.
+    /// alt-screen flow when foreign output moved the cursor.
     pub(in crate::tui) fn reset(&mut self) {
         self.prev.clear();
         self.cursor_row = 0;
@@ -55,20 +52,11 @@ impl Screen {
         self.height = 0;
     }
 
-    /// Whether `tw` differs from the width of the last paint. The terminal
-    /// has then RE-WRAPPED every row it holds, and neither the diff model
-    /// nor any cursor climb describes the screen any more. The caller
-    /// [`Self::hard_clear`]s and replays the transcript instead.
-    pub(super) fn needs_reflow(&self, tw: u16) -> bool {
-        self.width != 0 && tw != self.width
-    }
-
-    /// Paint one width-stable frame.
+    /// Paint one frame.
     ///
     /// `flush` is committed transcript lines to emit into scrollback (each
     /// exactly once); `tail` is the full live tail painted into a buffer;
-    /// `cursor` is the composer's cursor within that buffer. Width-CHANGED
-    /// frames follow a [`Self::hard_clear`] (see [`Self::needs_reflow`]).
+    /// `cursor` is the composer's cursor within that buffer.
     pub(super) fn draw<W: Write>(
         &mut self,
         w: &mut W,
@@ -93,6 +81,11 @@ impl Screen {
         self.out.push_str(esc::SYNC_BEGIN);
         self.out.push_str(esc::CURSOR_HIDE);
         self.out.push('\r');
+        // The tail's rows were separated by explicit CRLFs, not by
+        // relying on autowrap. Even if a narrower terminal has inserted
+        // additional soft rows, climb only the hard rows we know we own.
+        // Guessing extra wrapped rows can erase shell output on terminals
+        // that truncate instead of reflowing. CUU stops at the viewport top.
         if self.cursor_row > 0 {
             esc::write_up(&mut self.out, self.cursor_row);
         }
@@ -121,7 +114,9 @@ impl Screen {
             at
         };
 
-        let park = cursor.unwrap_or(Position::new(0, rows.len().saturating_sub(1) as u16));
+        // With a hidden caret keep the physical cursor at our first hard
+        // row. That anchor needs no estimate even after terminal reflow.
+        let park = cursor.unwrap_or(Position::new(0, 0));
         move_rows(&mut self.out, cur, park.y as usize);
         self.out.push('\r');
         if park.x > 0 {
@@ -149,7 +144,7 @@ impl Screen {
         Ok(())
     }
 
-    /// `/clear`, session switches, and width changes: hard-wipe the terminal —
+    /// `/clear` and explicit session switches: hard-wipe the terminal —
     /// visible screen AND scrollback — and forget the painted state. The
     /// sequence homes the cursor, so the next draw repaints from the top row
     /// with no climb.
@@ -160,27 +155,6 @@ impl Screen {
         // Nothing remains in scrollback at the old width, so a resize across
         // an explicit session clear/switch need not trigger a second clear.
         self.width = 0;
-        Ok(())
-    }
-
-    /// Hard-clear and paint `flush` + `tail` in one sequence for a width-change
-    /// reflow. If the paint fails after clearing, restores the previous width
-    /// so the next frame retries the reflow instead of skipping the cleared
-    /// scrollback.
-    pub(super) fn draw_reflow<W: Write>(
-        &mut self,
-        w: &mut W,
-        size: (u16, u16),
-        flush: &[Line<'static>],
-        tail: &Buffer,
-        cursor: Option<Position>,
-    ) -> std::io::Result<()> {
-        let prev_width = self.width;
-        self.hard_clear(w)?;
-        if let Err(err) = self.draw(w, size, flush, tail, cursor) {
-            self.width = prev_width;
-            return Err(err);
-        }
         Ok(())
     }
 
