@@ -160,10 +160,14 @@ impl TurnState {
 
     /// A tool ended; returns it for the transcript commit. The working line
     /// follows whatever is still in flight automatically.
-    pub(super) fn on_tool_end(&mut self, call_id: &str) -> Option<LiveTool> {
+    pub(super) fn on_tool_end(
+        &mut self,
+        call_id: &str,
+        shell_job_id: Option<u64>,
+    ) -> Option<LiveTool> {
         self.tools
             .iter()
-            .position(|t| t.call_id == call_id)
+            .position(|t| t.shell_job_id == shell_job_id && t.call_id == call_id)
             .map(|pos| self.tools.remove(pos))
     }
 
