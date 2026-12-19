@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use sakanacode_core::protocol::EventMsg;
+use sakanacode_core::protocol::{Event, EventMsg};
 use sakanacode_core::session::client::Conversation;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, Stdout};
@@ -27,6 +27,16 @@ use crate::web_search::{describe, Search, Searches};
 /// reuse it per prompt.
 pub async fn drain_turn(
     convo: &mut Conversation,
+    sub_id: &str,
+    opts: &Options,
+    out: &mut Stdout,
+    log: &mut EventLog,
+) -> (i32, String, Metrics) {
+    drain_events(async || convo.next_event().await, sub_id, opts, out, log).await
+}
+
+async fn drain_events(
+    mut next_event: impl std::ops::AsyncFnMut() -> Option<Event>,
     sub_id: &str,
     opts: &Options,
     out: &mut Stdout,
@@ -54,7 +64,7 @@ pub async fn drain_turn(
     // The continuation the host announced, until it starts or is dropped.
     let mut awaiting_continuation: Option<String> = None;
 
-    while let Some(ev) = convo.next_event().await {
+    while let Some(ev) = next_event().await {
         log.append(&ev);
         // The host abandoned the continuation it announced: the run is over.
         if let EventMsg::AutoContinuationDropped {
@@ -318,6 +328,9 @@ pub async fn drain_turn(
         exit_code = 1;
     }
 
+    // A closed stream may end with only buffered deltas. Flush before the
+    // caller can use process::exit, which does not run destructors.
+    log.flush();
     (exit_code, last_message, metrics)
 }
 
@@ -404,6 +417,44 @@ async fn finish_line(out: &mut Stdout) {
 #[cfg(test)]
 mod tests {
     use super::{with_breaks, without_pragmas};
+
+    #[tokio::test]
+    async fn a_closed_stream_flushes_the_last_delta_before_returning_failure() {
+        use super::{drain_events, Event, EventLog, EventMsg, Options};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = EventLog::beside(&dir.path().join("session.jsonl"));
+        let opts = Options {
+            json: false,
+            output_last_message: None,
+            store: std::sync::Arc::new(sakanacode_core::session::store::SessionStore::in_memory()),
+            resume: None,
+        };
+        let mut events = Some(Event {
+            id: "turn".into(),
+            sender_id: "agent".into(),
+            msg: EventMsg::AgentMessageDelta {
+                delta: "last chunk".into(),
+            },
+        });
+        let (exit, _, _) = drain_events(
+            async || events.take(),
+            "turn",
+            &opts,
+            &mut tokio::io::stdout(),
+            &mut log,
+        )
+        .await;
+        assert_eq!(exit, 1);
+        // No terminal event, and the writer is still alive exactly as it is
+        // immediately before process::exit.
+        let data = std::fs::read_to_string(log.path().unwrap()).unwrap();
+        assert!(data.ends_with('\n'));
+        let event: Event = serde_json::from_str(&data).unwrap();
+        assert!(
+            matches!(event.msg, EventMsg::AgentMessageDelta { delta } if delta == "last chunk")
+        );
+    }
 
     /// The pieces of a reply around its web searches read as paragraphs.
     #[test]

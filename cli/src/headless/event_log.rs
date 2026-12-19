@@ -51,6 +51,12 @@ impl EventLog {
         }
     }
 
+    pub fn flush(&mut self) {
+        if let Some(writer) = self.file.as_mut() {
+            let _ = writer.flush();
+        }
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -58,9 +64,7 @@ impl EventLog {
 
 impl Drop for EventLog {
     fn drop(&mut self) {
-        if let Some(writer) = self.file.as_mut() {
-            let _ = writer.flush();
-        }
+        self.flush();
     }
 }
 

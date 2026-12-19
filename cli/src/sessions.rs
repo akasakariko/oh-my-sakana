@@ -3,6 +3,8 @@
 //! Rows come from the core's session store. Each transcript is still read
 //! once: the picker searches what was said, and only a read tells whether it parses.
 
+pub(crate) mod rewind;
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -108,16 +110,9 @@ fn summarize_row(row: &SessionRow, cwd: &Path) -> Option<SessionSummary> {
 /// one BEFORE it — a different conversation, with no hint that a substitution
 /// happened — is worse than saying the newest cannot be read.
 pub fn latest_session(store: &SessionStore, cwd: &Path) -> Option<SessionSummary> {
-    let _ = store.backfill(cwd);
-    for row in store.list(Some(cwd)).unwrap_or_default() {
-        if row.turns == 0 {
-            continue;
-        }
-        if let Some(summary) = summarize_row(&row, cwd) {
-            return Some(summary);
-        }
-    }
-    None
+    // The index is updated best-effort after the JSONL append. Neither its
+    // ordering nor its turn counts prove which transcript was last active.
+    list_sessions(store, cwd).into_iter().next()
 }
 
 /// Resolve what a person typed to the session they meant.
@@ -132,22 +127,38 @@ pub fn latest_session(store: &SessionStore, cwd: &Path) -> Option<SessionSummary
 /// conversation is worse than refusing. Damaged sessions resolve too, so the
 /// caller can say WHY it refused rather than claiming nothing matched.
 pub fn resolve_session(store: &SessionStore, cwd: &Path, needle: &str) -> Option<SessionSummary> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
     let _ = store.backfill(cwd);
-    let rows: Vec<SessionRow> = store
+    let lower = needle.to_lowercase();
+    // IDs and names can narrow the search. Cached turns cannot:
+    // the transcript decides whether every possible match is resumable.
+    let candidates: Vec<_> = store
         .list(Some(cwd))
         .unwrap_or_default()
         .into_iter()
-        .filter(|row| row.turns > 0 && session_file_path(cwd, &row.id).is_file())
+        .filter(|row| {
+            row.id.starts_with(needle)
+                || row.id.ends_with(needle)
+                || row
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(&lower))
+        })
         .collect();
+    let sessions = summarize_rows(&candidates, cwd);
     let index = match_selector(
         needle,
         false,
-        rows.iter().map(|r| (r.id.as_str(), r.name.as_deref())),
+        sessions
+            .iter()
+            .map(|s| (s.transcript.id.as_str(), s.name.as_deref())),
     )
     .ok()
     .flatten()?;
-    let row = rows.into_iter().nth(index)?;
-    summarize_row(&row, cwd)
+    sessions.into_iter().nth(index)
 }
 
 #[derive(Debug)]
@@ -246,7 +257,18 @@ pub fn fork_session(store: &SessionStore, cwd: &Path, source_id: &str) -> Result
     // `attachments::fork` joins a kept file's path onto `cwd` again, which
     // only an absolute `cwd` survives; `-C project` gives a relative one.
     let cwd = &std::path::absolute(cwd)?;
-    let mut history = transcript::read_records(&session_file_path(cwd, source_id))?;
+    let history = transcript::read_records(&session_file_path(cwd, source_id))?;
+    fork_records(store, cwd, source_id, history)
+}
+
+/// Copy just the supplied prefix. The caller owns the source session; its
+/// transcript, queue, and workspace files are never rewritten.
+fn fork_records(
+    store: &SessionStore,
+    cwd: &Path,
+    source_id: &str,
+    mut history: Vec<Record>,
+) -> Result<String> {
     history.retain(|record| !matches!(record, Record::Queue { .. } | Record::Accepted { .. }));
     // An empty queue stamped now dates the fork as the newest session.
     history.push(Record::queue(std::iter::empty::<&UserInputPayload>()));
@@ -476,6 +498,62 @@ mod tests {
         assert_eq!(store.list(Some(&cwd)).unwrap().len(), 3);
 
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn latest_uses_transcript_activity_not_index_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let store = store_in(cwd);
+        let a = "0000000001000-aaaaaaaa";
+        let b = "0000000002000-bbbbbbbb";
+        seed_session(cwd, a, &[("user", "first")]);
+        seed_session(cwd, b, &[("user", "second")]);
+        store.backfill(cwd).unwrap();
+        // JSONL was written successfully, but its best-effort index touch was missed.
+        fixture::write(
+            cwd,
+            a,
+            &[
+                message_at(1000, "user", "first"),
+                message_at(3000, "assistant", "later"),
+            ],
+        );
+        assert_eq!(store.list(Some(cwd)).unwrap()[0].id, b);
+        assert_eq!(latest_session(&store, cwd).unwrap().transcript.id, a);
+    }
+
+    #[test]
+    fn selector_checks_transcript_eligibility_before_resolving_names_or_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let store = store_in(cwd);
+        let a = "0000000001000-aaaaaaaa";
+        let b = "0000000002000-bbbbbbbb";
+        seed_session(cwd, a, &[]);
+        seed_session(cwd, b, &[("user", "indexed")]);
+        store.backfill(cwd).unwrap();
+        store.rename(a, "shared work").unwrap();
+        store.rename(b, "shared work").unwrap();
+
+        fixture::write(cwd, a, &[message_at(3000, "user", "newer than the index")]);
+        assert_eq!(store.get(a).unwrap().unwrap().turns, 0);
+        assert_eq!(latest_session(&store, cwd).unwrap().transcript.id, a);
+        let by = |needle: &str| resolve_session(&store, cwd, needle).map(|s| s.transcript.id);
+        assert_eq!(by(a).as_deref(), Some(a));
+        assert_eq!(by("aaaaaaaa").as_deref(), Some(a));
+        assert!(by("shared work").is_none(), "duplicate exact name");
+        assert!(by("SHARED").is_none(), "duplicate partial name");
+
+        // Conversely, a positive cached count must not make a system-only
+        // transcript eligible or let its name hide the real session.
+        seed_session(cwd, b, &[]);
+        assert_eq!(store.get(b).unwrap().unwrap().turns, 1);
+        assert_eq!(by("shared work").as_deref(), Some(a));
+        assert!(by(b).is_none());
+        store.rename(b, a).unwrap();
+        seed_session(cwd, b, &[("user", "name collides with a real id")]);
+        assert_eq!(by(a).as_deref(), Some(a), "eligible exact id wins");
     }
 
     /// A fork is a session of its own holding the same conversation: it lists

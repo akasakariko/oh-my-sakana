@@ -3,8 +3,14 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use super::protocol::{ToolCall, Usage};
-use crate::protocol::{Attachment, UserInputPayload};
+use crate::protocol::{Attachment, UserInputOrigin, UserInputPayload};
 use crate::tools::media::ToolOutputAttachment;
+
+/// A function call or its output in the same representation used on the wire.
+pub enum ToolExchange<'a> {
+    Call(&'a str),
+    Output(&'a str),
+}
 
 /// One message in the conversation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
@@ -59,10 +65,15 @@ pub struct Message {
     pub response_id: Option<String>,
     /// Author sub-agent id of this message.
     ///
-    /// `None` on a `user` message means that the user wrote it.
+    /// `None` means this is not a sub-agent report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub author: Option<String>,
+    /// Host provenance for automated inputs. This is transcript metadata,
+    /// not a provider item; old records without it keep the user default.
+    #[serde(default, skip_serializing_if = "UserInputOrigin::is_user")]
+    #[ts(skip)]
+    pub(crate) input_origin: UserInputOrigin,
     /// The user sent this message as a slash command (see
     /// [`UserInputPayload`]), so middleware can expand it. Kept in the
     /// transcript, so a resumed session still knows.
@@ -88,29 +99,27 @@ impl Message {
         Self::text("user", content).with_author(Some(author.into()))
     }
 
-    /// Tell whether the user wrote this message, rather than a sub-agent.
-    ///
-    /// A sub-agent's report reaches its parent model as a `user` message, so
-    /// the role alone cannot tell it apart from what the user typed.
+    /// An input in the user role, including middleware continuations but
+    /// not a sub-agent's report to its parent model.
     pub fn is_user_input(&self) -> bool {
         self.role == "user" && self.author.is_none()
+    }
+
+    /// A human prompt, not a continuation, sub-agent report, or tool image.
+    pub(crate) fn is_human_input(&self) -> bool {
+        self.is_user_input()
+            && self.input_origin.is_user()
+            && self.tool_output_attachments.is_empty()
     }
 
     pub fn user_from_input(input: &UserInputPayload) -> Self {
         Self {
             role: "user".into(),
             content: Some(input.text().to_owned()),
-            tool_output_attachments: Vec::new(),
             attachments: input.attachments().to_owned(),
-            tool_calls: None,
-            tool_call_id: None,
-            exit_code: None,
-            tool_interruption: None,
-            response_items: Vec::new(),
-            response_origin: None,
-            response_id: None,
-            author: None,
+            input_origin: input.origin().clone(),
             is_cmd: input.is_cmd(),
+            ..Self::default()
         }
     }
 
@@ -118,17 +127,8 @@ impl Message {
         Self {
             role: "tool".into(),
             content: Some(content.into()),
-            tool_output_attachments: Vec::new(),
-            attachments: Vec::new(),
-            tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
-            exit_code: None,
-            tool_interruption: None,
-            response_items: Vec::new(),
-            response_origin: None,
-            response_id: None,
-            author: None,
-            is_cmd: false,
+            ..Self::default()
         }
     }
 
@@ -136,17 +136,7 @@ impl Message {
         Self {
             role: role.into(),
             content: Some(content.into()),
-            tool_output_attachments: Vec::new(),
-            attachments: Vec::new(),
-            tool_calls: None,
-            tool_call_id: None,
-            exit_code: None,
-            tool_interruption: None,
-            response_items: Vec::new(),
-            response_origin: None,
-            response_id: None,
-            author: None,
-            is_cmd: false,
+            ..Self::default()
         }
     }
 
@@ -184,6 +174,35 @@ impl Message {
     pub fn with_author<S: Into<String>>(mut self, author: Option<S>) -> Self {
         self.author = author.map(Into::into);
         self
+    }
+
+    /// Inspect call links without building a provider payload. This must use
+    /// the same precedence as `to_response_items`: old raw items, if present,
+    /// replace the typed calls or result, not supplement them.
+    pub(crate) fn tool_exchanges(&self) -> impl Iterator<Item = ToolExchange<'_>> {
+        let raw = self.response_items.iter().filter_map(|item| {
+            let id = item["call_id"].as_str().filter(|id| !id.is_empty())?;
+            match item["type"].as_str() {
+                Some("function_call") => Some(ToolExchange::Call(id)),
+                Some("function_call_output") => Some(ToolExchange::Output(id)),
+                _ => None,
+            }
+        });
+        let (calls, output) = if !self.response_items.is_empty() {
+            (&[][..], None)
+        } else if self.role == "tool" {
+            (&[][..], self.tool_call_id.as_deref())
+        } else {
+            (self.tool_calls.as_deref().unwrap_or_default(), None)
+        };
+        raw.chain(
+            calls
+                .iter()
+                .map(|call| call.id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(ToolExchange::Call),
+        )
+        .chain(output.filter(|id| !id.is_empty()).map(ToolExchange::Output))
     }
 
     /// Convert one transcript message to Responses API input items.

@@ -203,6 +203,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: resume,
     },
     SlashCmd {
+        name: "rewind",
+        aliases: &[],
+        desc: "Fork the conversation before a past prompt; leave files unchanged",
+        needs_idle: true,
+        run: super::rewind::open,
+    },
+    SlashCmd {
         name: "fork",
         aliases: &[],
         desc: "Continue in a copy of this session",
@@ -235,7 +242,7 @@ impl App {
         if let Some(message) = &self.provider_blocked {
             if !matches!(
                 cmd.name,
-                "login" | "model" | "resume" | "help" | "status" | "diff" | "exit"
+                "login" | "model" | "resume" | "rewind" | "help" | "status" | "diff" | "exit"
             ) {
                 self.note(format!("· {message}"));
                 return;
@@ -554,7 +561,7 @@ mod tests {
             gated,
             [
                 "login", "model", "effort", "plan", "init", "learn", "compact", "copy", "edit",
-                "clear", "resume", "fork"
+                "clear", "resume", "rewind", "fork"
             ]
         );
 

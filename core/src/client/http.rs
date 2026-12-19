@@ -73,30 +73,12 @@ pub struct Client {
     session_id: Option<String>,
     /// Explicit name, independent of provider binding order.
     client_name: Option<HeaderValue>,
-}
-
-/// Process-wide rustls client configuration loaded once from the native OS
-/// trust store plus bundled webpki roots. Sharing the TLS config (rather than
-/// a single `reqwest::Client`) avoids reloading Keychain/OS root certificates
-/// on every client build while keeping each client's connection pool scoped to
-/// its own Tokio runtime.
-pub fn shared_tls_config() -> rustls::ClientConfig {
-    static TLS: std::sync::LazyLock<rustls::ClientConfig> = std::sync::LazyLock::new(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        let loaded = rustls_native_certs::load_native_certs();
-        for cert in loaded.certs {
-            let _ = roots.add(cert);
-        }
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("default rustls protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth()
-    });
-    TLS.clone()
+    /// Wait for response headers before giving up (`RESPONSE_HEADERS_TIMEOUT`
+    /// in production; tests shrink it so a stalled mock fails fast).
+    headers_timeout: Duration,
+    /// Wait for the next stream line before giving up (`STREAM_IDLE_TIMEOUT`
+    /// in production).
+    stream_idle_timeout: Duration,
 }
 
 impl Client {
@@ -123,7 +105,6 @@ impl Client {
             summary_body: None,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .use_preconfigured_tls(shared_tls_config())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .tcp_keepalive(HTTP2_KEEPALIVE_INTERVAL)
                 .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
@@ -143,6 +124,8 @@ impl Client {
             metadata: BTreeMap::new(),
             session_id: None,
             client_name: None,
+            headers_timeout: RESPONSE_HEADERS_TIMEOUT,
+            stream_idle_timeout: STREAM_IDLE_TIMEOUT,
         }
     }
 
@@ -250,6 +233,15 @@ impl Client {
     #[must_use]
     pub fn with_session_id(mut self, session_id: &str) -> Self {
         self.session_id = (!session_id.is_empty()).then(|| session_id.to_owned());
+        self
+    }
+
+    /// Shrink the header/stream-idle timeouts so stall tests run in
+    /// milliseconds instead of waiting out the production limits.
+    #[cfg(test)]
+    pub(crate) fn with_timeouts(mut self, headers: Duration, stream_idle: Duration) -> Self {
+        self.headers_timeout = headers;
+        self.stream_idle_timeout = stream_idle;
         self
     }
 
@@ -461,16 +453,14 @@ impl Client {
         cancel: &CancellationToken,
     ) -> Result<Reply, LlmError> {
         let resp =
-            match check_timeout_and_cancel(|| request.send(), cancel, RESPONSE_HEADERS_TIMEOUT)
-                .await
-            {
+            match check_timeout_and_cancel(|| request.send(), cancel, self.headers_timeout).await {
                 Err(TimeoutOrCancelled::Cancelled) => {
                     return Ok(Reply::cancelled_empty());
                 }
                 Err(TimeoutOrCancelled::Timeout) => {
                     return Err(LlmError::Timeout {
                         waited_event_id: "headers".to_owned(),
-                        waited_time_millis: RESPONSE_HEADERS_TIMEOUT.as_millis(),
+                        waited_time_millis: self.headers_timeout.as_millis(),
                     });
                 }
                 Ok(Err(e)) => {
@@ -499,25 +489,26 @@ impl Client {
         let mut acc = StreamAccumulator::new(handler);
 
         loop {
-            let line = match check_timeout_and_cancel(|| lines.next(), cancel, STREAM_IDLE_TIMEOUT)
-                .await
-            {
-                Err(TimeoutOrCancelled::Cancelled) => {
-                    break;
-                }
-                Err(TimeoutOrCancelled::Timeout) => {
-                    return Err(LlmError::Timeout {
-                        waited_event_id: "next_token".to_owned(),
-                        waited_time_millis: STREAM_IDLE_TIMEOUT.as_millis(),
-                    });
-                }
-                Ok(None) => {
-                    break;
-                }
-                Ok(Some(line_or_error)) => {
-                    line_or_error.map_err(|e| LlmError::Stream(e.to_string()))?
-                }
-            };
+            let line =
+                match check_timeout_and_cancel(|| lines.next(), cancel, self.stream_idle_timeout)
+                    .await
+                {
+                    Err(TimeoutOrCancelled::Cancelled) => {
+                        break;
+                    }
+                    Err(TimeoutOrCancelled::Timeout) => {
+                        return Err(LlmError::Timeout {
+                            waited_event_id: "next_token".to_owned(),
+                            waited_time_millis: self.stream_idle_timeout.as_millis(),
+                        });
+                    }
+                    Ok(None) => {
+                        break;
+                    }
+                    Ok(Some(line_or_error)) => {
+                        line_or_error.map_err(|e| LlmError::Stream(e.to_string()))?
+                    }
+                };
             if acc.ingest(&line) {
                 break;
             }
@@ -1119,5 +1110,209 @@ mod tests {
             LlmError::Api { code: Some(code), .. } if code == "insufficient_quota"
         ));
         assert!(!err.is_retryable());
+    }
+    /// A provider that never sends response headers must surface as a
+    /// retryable `Timeout`, not hang the turn for the production limit.
+    #[tokio::test]
+    async fn stalled_headers_time_out_as_retryable() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(30))
+                .set_body_raw(
+                    "data: {\"type\":\"response.completed\"}\n\n",
+                    "text/event-stream",
+                ),
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let err = Client::new(server.uri(), "key", "model")
+            .with_timeouts(Duration::from_millis(150), Duration::from_millis(150))
+            .stream(
+                &[Message::user("hi")],
+                &[],
+                NullHandler,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, LlmError::Timeout { waited_event_id, .. } if waited_event_id == "headers"),
+            "{err:?}"
+        );
+        assert!(err.is_retryable());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "must not wait out the mock"
+        );
+    }
+
+    /// Serve one raw HTTP response, then hold the socket open for `hold`
+    /// before closing. Wiremock cannot stall or drop mid-body, so the
+    /// stream-interruption tests speak HTTP themselves.
+    async fn raw_server(response: Vec<u8>, hold: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Drain the request (headers + body) so closing later is a clean
+            // FIN, not an RST that could eat the response.
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&received);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(str::to_owned)
+                        })
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+            }
+            sock.write_all(&response).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(hold).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn chunked(head: &str, chunks: &[&str]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n{head}\r\n"
+        )
+        .into_bytes();
+        for chunk in chunks {
+            out.extend_from_slice(format!("{:x}\r\n{chunk}\r\n", chunk.len()).as_bytes());
+        }
+        out
+    }
+
+    /// Headers and one delta arrive, then the provider goes silent: the
+    /// idle timeout fires instead of hanging on a half-open stream.
+    #[tokio::test]
+    async fn stalled_stream_times_out_as_retryable() {
+        let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"par\"}\n\n";
+        let url = raw_server(chunked("", &[delta]), Duration::from_secs(30)).await;
+        let err = Client::new(url, "key", "model")
+            .with_timeouts(Duration::from_secs(5), Duration::from_millis(150))
+            .stream(
+                &[Message::user("hi")],
+                &[],
+                NullHandler,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, LlmError::Timeout { waited_event_id, .. } if waited_event_id == "next_token"),
+            "{err:?}"
+        );
+        assert!(err.is_retryable());
+    }
+
+    /// The connection drops mid-body (promised bytes never arrive): a
+    /// retryable stream error, never a truncated success.
+    #[tokio::test]
+    async fn dropped_connection_mid_body_is_a_retryable_stream_error() {
+        let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"par\"}\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len() + 4096
+        )
+        .into_bytes();
+        let url = raw_server(response, Duration::ZERO).await;
+        let err = Client::new(url, "key", "model")
+            .stream(
+                &[Message::user("hi")],
+                &[],
+                NullHandler,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Stream(_)), "{err:?}");
+        assert!(err.is_retryable());
+    }
+
+    /// A 200 that is not an SSE stream at all (proxy HTML page, plain JSON
+    /// error body, empty body, garbage `data:` lines) must not read as an
+    /// empty successful reply.
+    #[tokio::test]
+    async fn non_sse_success_bodies_are_retryable_stream_errors() {
+        for body in [
+            "<html><body>502 Bad Gateway</body></html>",
+            "{\"error\":{\"message\":\"upstream exploded\"}}",
+            "",
+            "data: {not json\n\ndata: also not json\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":}\n\n",
+        ] {
+            let server = MockServer::start().await;
+            mount(
+                &server,
+                ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"),
+            )
+            .await;
+            let err = stream_once(&server).await.unwrap_err();
+            assert!(matches!(err, LlmError::Stream(_)), "{body:?}: {err:?}");
+            assert!(err.is_retryable(), "{body:?}");
+        }
+    }
+
+    /// Garbage lines interleaved with a real stream are skipped; the valid
+    /// deltas and the terminal event still assemble the reply.
+    #[tokio::test]
+    async fn garbage_lines_do_not_poison_a_valid_stream() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_raw(
+                "data: {broken\n\n: keep-alive\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n\ndata: [not, valid]\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\ndata: {\"type\":\"response.completed\"}\n\n",
+                "text/event-stream",
+            ),
+        )
+        .await;
+        let reply = stream_once(&server).await.unwrap();
+        assert_eq!(reply.message().content.as_deref(), Some("hello"));
+    }
+
+    /// A plain 429 stays retryable with or without a usable `Retry-After`;
+    /// only the seconds form is honored (garbage and HTTP-dates are ignored,
+    /// not parsed into a bogus wait).
+    #[tokio::test]
+    async fn rate_limit_without_a_usable_retry_after_is_still_retryable() {
+        for header in [
+            None,
+            Some("soon"),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some("-5"),
+        ] {
+            let server = MockServer::start().await;
+            let mut response = ResponseTemplate::new(429).set_body_string("slow down");
+            if let Some(value) = header {
+                response = response.insert_header("retry-after", value);
+            }
+            mount(&server, response).await;
+            let err = stream_once(&server).await.unwrap_err();
+            assert!(
+                matches!(err, LlmError::Http { status: 429, .. }),
+                "{header:?}: {err:?}"
+            );
+            assert!(err.is_retryable(), "{header:?}");
+            assert_eq!(err.retry_after(), None, "{header:?}");
+        }
     }
 }

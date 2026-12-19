@@ -69,3 +69,18 @@ tracking one line, then a rapid fling, an immediate reversal, typing during
 the gesture, and returning to latest. Distinguish native GUI observations
 from this deterministic input/PTY replay: terminal-generated mouse reports
 do not measure physical gesture capture, pixel animation or compositor delay.
+
+## Scheduled performance record
+
+`.github/workflows/perf.yml` runs weekly (and on demand) against a release
+build and records startup time (`--version`, `--help`, `module list`), peak
+RSS per invocation, and the scroll profile above, via
+`scripts/perf_bench.py`. The JSON record is uploaded as a workflow artifact
+(90 days) and printed to the run summary. Thresholds in the script are
+loose ceilings that only warn — compare medians across weekly records to
+spot regressions; do not gate PRs on single-run CI timings.
+
+```sh
+python3 scripts/perf_bench.py /path/to/oms --out perf.json
+python3 scripts/perf_bench.py /path/to/oms --skip-scroll  # no PTY needed
+```
