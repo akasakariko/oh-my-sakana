@@ -5,6 +5,7 @@
 
 pub(crate) mod rewind;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -53,13 +54,15 @@ pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
     let rows = store.list(Some(cwd)).unwrap_or_default();
     let mut sessions = summarize_rows(&rows, cwd);
     // Newest activity first; the id (millis-prefixed) breaks ties stably.
-    sessions.sort_by(|a, b| {
-        let (a, b) = (&a.transcript, &b.transcript);
-        b.updated_ms
-            .cmp(&a.updated_ms)
-            .then_with(|| b.id.cmp(&a.id))
-    });
+    sessions.sort_by(|a, b| activity_order(b, a));
     sessions
+}
+
+fn activity_order(a: &SessionSummary, b: &SessionSummary) -> std::cmp::Ordering {
+    let (a, b) = (&a.transcript, &b.transcript);
+    a.updated_ms
+        .cmp(&b.updated_ms)
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 fn summarize_rows(rows: &[SessionRow], cwd: &Path) -> Vec<SessionSummary> {
@@ -112,7 +115,40 @@ fn summarize_row(row: &SessionRow, cwd: &Path) -> Option<SessionSummary> {
 pub fn latest_session(store: &SessionStore, cwd: &Path) -> Option<SessionSummary> {
     // The index is updated best-effort after the JSONL append. Neither its
     // ordering nor its turn counts prove which transcript was last active.
-    list_sessions(store, cwd).into_iter().next()
+    // During this scan, backfill itself has already summarized each new
+    // transcript. Reuse only those reads. Previously indexed sessions still
+    // need to be read from disk, regardless of the cached row or file mtime.
+    let mut fresh: HashMap<_, _> = store
+        .backfill_summaries(cwd)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    let rows = store.list(Some(cwd)).unwrap_or_default();
+    let mut unread = Vec::new();
+    let mut latest = None;
+    for row in rows {
+        match fresh.remove(&row.id) {
+            Some(transcript) if transcript.turns > 0 => {
+                let session = SessionSummary {
+                    name: row.name,
+                    transcript,
+                };
+                if latest
+                    .as_ref()
+                    .is_none_or(|old| activity_order(&session, old).is_gt())
+                {
+                    latest = Some(session);
+                }
+            }
+            Some(_) => {} // A launch with no user input is not resumable.
+            None => unread.push(row),
+        }
+    }
+    summarize_rows(&unread, cwd)
+        .into_iter()
+        .chain(latest)
+        .max_by(activity_order)
 }
 
 /// Resolve what a person typed to the session they meant.
@@ -521,6 +557,28 @@ mod tests {
         );
         assert_eq!(store.list(Some(cwd)).unwrap()[0].id, b);
         assert_eq!(latest_session(&store, cwd).unwrap().transcript.id, a);
+    }
+
+    #[test]
+    fn latest_keeps_the_indexed_name_when_backfilling_a_moved_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = dir.path().join("before");
+        let after = dir.path().join("after");
+        let store = store_in(dir.path());
+        let id = "0000000001000-aaaaaaaa";
+        seed_session(&before, id, &[("user", "from the file")]);
+        store.backfill(&before).unwrap();
+        store.rename(id, "chosen in the index").unwrap();
+        std::fs::rename(&before, &after).unwrap();
+        std::fs::write(
+            session_file_path(&after, id).with_extension("name"),
+            "stale sidecar",
+        )
+        .unwrap();
+        let latest = latest_session(&store, &after).unwrap();
+        assert_eq!(latest.transcript.title, "from the file");
+        assert_eq!(latest.name.as_deref(), Some("chosen in the index"));
+        assert!(latest_session(&store, &before).is_none());
     }
 
     #[test]

@@ -313,8 +313,26 @@ impl SessionStore {
     /// project, so a moved folder lists again once it is opened at its new
     /// path. Unreadable files are skipped.
     pub fn backfill(&self, project: &Path) -> Result<()> {
+        self.backfill_rows(project).map(drop)
+    }
+
+    /// Backfill as usual, returning only the transcripts actually read by this
+    /// call. A caller already scanning the project need not open those files
+    /// twice. Nothing here is a summary from SQLite or a previous scan.
+    pub fn backfill_summaries(&self, project: &Path) -> Result<Vec<transcript::TranscriptSummary>> {
+        Ok(self
+            .backfill_rows(project)?
+            .into_iter()
+            .map(|(summary, _)| summary)
+            .collect())
+    }
+
+    fn backfill_rows(
+        &self,
+        project: &Path,
+    ) -> Result<Vec<(transcript::TranscriptSummary, Option<String>)>> {
         let Ok(entries) = std::fs::read_dir(transcript::sessions_dir(project)) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let key = project_key(project);
         let known: HashSet<String> = self.with_conn(|conn| {
@@ -334,11 +352,11 @@ impl SessionStore {
             })
             .collect();
         if pending.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let rows = summarize_for_backfill(&pending);
         if rows.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -362,7 +380,8 @@ impl SessionStore {
                 }
             }
             tx.commit()
-        })
+        })?;
+        Ok(rows)
     }
 }
 
