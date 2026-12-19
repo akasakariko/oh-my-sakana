@@ -218,6 +218,16 @@ impl Preset {
         Some(Cow::Borrowed(requested))
     }
 
+    pub(crate) fn prepare_input(self, input: &mut Vec<Value>) {
+        if matches!(self, Self::MiniMax(_)) {
+            minimax::prepare_input(input);
+        }
+    }
+
+    pub(crate) const fn supports_tool_choice_none(self) -> bool {
+        !matches!(self, Self::MiniMax(_))
+    }
+
     pub(crate) fn supports_web_search(self, model: &str) -> bool {
         // Go/GOAT proxy many upstreams. A Responses endpoint alone is not evidence
         // of support for a server-executed tool; local function tools remain available.

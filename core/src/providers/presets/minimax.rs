@@ -1,5 +1,7 @@
 //! The region selects the host; the credential selects billing on that host.
 //! Never infer either from the model name or fall back to another key.
+use serde_json::Value;
+
 use crate::client::LlmError;
 use crate::model_catalog::{CatalogEntry, ModelMetadata};
 
@@ -71,6 +73,26 @@ impl Profile {
         }
         Ok(())
     }
+}
+
+// Response output and request input have different schemas. A reasoning_text
+// output part is not an input ContentPart. Only replay actual summary_text
+// supplied by the service; do not reinterpret raw output as a summary.
+pub(super) fn prepare_input(input: &mut Vec<Value>) {
+    input.retain_mut(|item| {
+        if item["type"] != "reasoning" {
+            return true;
+        }
+        let Some(summary) = item.get_mut("summary").and_then(Value::as_array_mut) else {
+            return false;
+        };
+        summary.retain(|part| part["type"] == "summary_text" && part["text"].is_string());
+        if summary.is_empty() {
+            return false;
+        }
+        *item = serde_json::json!({"type":"reasoning","summary":std::mem::take(summary)});
+        true
+    });
 }
 
 // A documented, deliberately small offline catalog rather than an assumed

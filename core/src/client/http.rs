@@ -289,7 +289,7 @@ impl Client {
     /// Build request payload JSON.
     fn build_request_payload(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
         let origin = self.response_origin();
-        let input: Vec<Value> = messages
+        let mut input: Vec<Value> = messages
             .iter()
             .flat_map(|m| {
                 if origin.is_some() && origin != m.response_origin && !m.response_items.is_empty() {
@@ -299,6 +299,9 @@ impl Client {
                 }
             })
             .collect();
+        if let Some(preset) = self.preset {
+            preset.prepare_input(&mut input);
+        }
         let mut body = serde_json::json!({
             "model": self.model,
             "input": input,
@@ -339,6 +342,14 @@ impl Client {
         body
     }
 
+    fn can_prepare_summary(&self) -> bool {
+        matches!(self.auth, Auth::ApiKey(_))
+            && !self.web_search()
+            && self
+                .preset
+                .is_none_or(crate::providers::Preset::supports_tool_choice_none)
+    }
+
     /// Match the *actual* previously posted request, including provider-specific
     /// lowering, opaque-item filtering, effort and complete tool schemas.
     pub(super) fn for_summary(
@@ -348,8 +359,7 @@ impl Client {
         tools: &[ToolSpec],
         batch: &[Message],
     ) -> Option<Self> {
-        if !matches!(self.auth, Auth::ApiKey(_))
-            || self.web_search()
+        if !self.can_prepare_summary()
             || self.response_origin().as_ref() != Some(&prefix.origin)
             || self.session_id.as_ref() != Some(&prefix.session)
         {
@@ -423,8 +433,7 @@ impl Client {
             )
             .await?;
             if self.summary_body.is_none()
-                && !self.web_search()
-                && matches!(self.auth, Auth::ApiKey(_))
+                && self.can_prepare_summary()
                 && reply
                     .message()
                     .tool_calls
