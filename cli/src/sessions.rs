@@ -50,18 +50,8 @@ impl SessionSummary {
 /// writes a system prompt.
 pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
     let _ = store.backfill(cwd);
-    let mut sessions: Vec<SessionSummary> = store
-        .list(Some(cwd))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|row| {
-            let transcript = transcript::summarize(&session_file_path(cwd, &row.id))?;
-            (transcript.turns > 0).then_some(SessionSummary {
-                name: row.name,
-                transcript,
-            })
-        })
-        .collect();
+    let rows = store.list(Some(cwd)).unwrap_or_default();
+    let mut sessions = summarize_rows(&rows, cwd);
     // Newest activity first; the id (millis-prefixed) breaks ties stably.
     sessions.sort_by(|a, b| {
         let (a, b) = (&a.transcript, &b.transcript);
@@ -72,6 +62,47 @@ pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
     sessions
 }
 
+fn summarize_rows(rows: &[SessionRow], cwd: &Path) -> Vec<SessionSummary> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(rows.len());
+    if rows.len() < 4 || workers <= 1 {
+        return rows
+            .iter()
+            .filter_map(|row| summarize_row(row, cwd))
+            .collect();
+    }
+    let chunk_size = rows.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = rows
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|row| summarize_row(row, cwd))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for handle in handles {
+            if let Ok(mut part) = handle.join() {
+                out.append(&mut part);
+            }
+        }
+        out
+    })
+}
+
+fn summarize_row(row: &SessionRow, cwd: &Path) -> Option<SessionSummary> {
+    let transcript = transcript::summarize(&session_file_path(cwd, &row.id))?;
+    (transcript.turns > 0).then(|| SessionSummary {
+        name: row.name.clone(),
+        transcript,
+    })
+}
+
 /// The most recently active session in `cwd` (`resume --last`).
 ///
 /// Whatever its state. A damaged newest session is reported by the caller,
@@ -79,6 +110,8 @@ pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
 /// one BEFORE it — a different conversation, with no hint that a substitution
 /// happened — is worse than saying the newest cannot be read.
 pub fn latest_session(store: &SessionStore, cwd: &Path) -> Option<SessionSummary> {
+    // The index is updated best-effort after the JSONL append. Neither its
+    // ordering nor its turn counts prove which transcript was last active.
     list_sessions(store, cwd).into_iter().next()
 }
 
@@ -94,16 +127,38 @@ pub fn latest_session(store: &SessionStore, cwd: &Path) -> Option<SessionSummary
 /// conversation is worse than refusing. Damaged sessions resolve too, so the
 /// caller can say WHY it refused rather than claiming nothing matched.
 pub fn resolve_session(store: &SessionStore, cwd: &Path, needle: &str) -> Option<SessionSummary> {
-    let rows = list_sessions(store, cwd);
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let _ = store.backfill(cwd);
+    let lower = needle.to_lowercase();
+    // IDs and names can narrow the search. Cached turns cannot:
+    // the transcript decides whether every possible match is resumable.
+    let candidates: Vec<_> = store
+        .list(Some(cwd))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| {
+            row.id.starts_with(needle)
+                || row.id.ends_with(needle)
+                || row
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(&lower))
+        })
+        .collect();
+    let sessions = summarize_rows(&candidates, cwd);
     let index = match_selector(
         needle,
         false,
-        rows.iter()
-            .map(|r| (r.transcript.id.as_str(), r.name.as_deref())),
+        sessions
+            .iter()
+            .map(|s| (s.transcript.id.as_str(), s.name.as_deref())),
     )
     .ok()
     .flatten()?;
-    rows.into_iter().nth(index)
+    sessions.into_iter().nth(index)
 }
 
 #[derive(Debug)]
@@ -443,6 +498,62 @@ mod tests {
         assert_eq!(store.list(Some(&cwd)).unwrap().len(), 3);
 
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn latest_uses_transcript_activity_not_index_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let store = store_in(cwd);
+        let a = "0000000001000-aaaaaaaa";
+        let b = "0000000002000-bbbbbbbb";
+        seed_session(cwd, a, &[("user", "first")]);
+        seed_session(cwd, b, &[("user", "second")]);
+        store.backfill(cwd).unwrap();
+        // JSONL was written successfully, but its best-effort index touch was missed.
+        fixture::write(
+            cwd,
+            a,
+            &[
+                message_at(1000, "user", "first"),
+                message_at(3000, "assistant", "later"),
+            ],
+        );
+        assert_eq!(store.list(Some(cwd)).unwrap()[0].id, b);
+        assert_eq!(latest_session(&store, cwd).unwrap().transcript.id, a);
+    }
+
+    #[test]
+    fn selector_checks_transcript_eligibility_before_resolving_names_or_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let store = store_in(cwd);
+        let a = "0000000001000-aaaaaaaa";
+        let b = "0000000002000-bbbbbbbb";
+        seed_session(cwd, a, &[]);
+        seed_session(cwd, b, &[("user", "indexed")]);
+        store.backfill(cwd).unwrap();
+        store.rename(a, "shared work").unwrap();
+        store.rename(b, "shared work").unwrap();
+
+        fixture::write(cwd, a, &[message_at(3000, "user", "newer than the index")]);
+        assert_eq!(store.get(a).unwrap().unwrap().turns, 0);
+        assert_eq!(latest_session(&store, cwd).unwrap().transcript.id, a);
+        let by = |needle: &str| resolve_session(&store, cwd, needle).map(|s| s.transcript.id);
+        assert_eq!(by(a).as_deref(), Some(a));
+        assert_eq!(by("aaaaaaaa").as_deref(), Some(a));
+        assert!(by("shared work").is_none(), "duplicate exact name");
+        assert!(by("SHARED").is_none(), "duplicate partial name");
+
+        // Conversely, a positive cached count must not make a system-only
+        // transcript eligible or let its name hide the real session.
+        seed_session(cwd, b, &[]);
+        assert_eq!(store.get(b).unwrap().unwrap().turns, 1);
+        assert_eq!(by("shared work").as_deref(), Some(a));
+        assert!(by(b).is_none());
+        store.rename(b, a).unwrap();
+        seed_session(cwd, b, &[("user", "name collides with a real id")]);
+        assert_eq!(by(a).as_deref(), Some(a), "eligible exact id wins");
     }
 
     /// A fork is a session of its own holding the same conversation: it lists

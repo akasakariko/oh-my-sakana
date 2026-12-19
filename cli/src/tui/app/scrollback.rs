@@ -121,6 +121,7 @@ impl App {
             .take(height)
             .collect()
     }
+    #[cfg(test)]
     pub(in crate::tui) fn chat_rows<T>(
         &mut self,
         width: u16,
@@ -139,6 +140,32 @@ impl App {
             .iter()
             .enumerate()
             .map(|(y, row)| encode(&row.line, self.selection.selected(y).map(|(cols, _)| cols)))
+            .collect()
+    }
+
+    pub(in crate::tui) fn chat_ansi_rows(
+        &mut self,
+        width: u16,
+        height: u16,
+        encode: impl Fn(&Line<'static>, Option<Range<usize>>) -> String,
+    ) -> Vec<Rc<str>> {
+        if self.selection.size != (width, height) {
+            self.selection.cancel();
+        }
+        if !self.selection.active() {
+            self.selection.rows = self.viewport(width, height);
+            self.selection.size = (width, height);
+        }
+        self.selection
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(y, row)| {
+                self.selection.selected(y).map_or_else(
+                    || row.ansi_at(width, |line| encode(line, None)),
+                    |(cols, _)| Rc::from(encode(&row.line, Some(cols))),
+                )
+            })
             .collect()
     }
 }

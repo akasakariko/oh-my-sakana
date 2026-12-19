@@ -87,5 +87,12 @@ const bridge = (() => {
             if (ok) handler.resolve({value, truncated});
             else handler.reject(new Error(value));
         },
+        settleJson(raw) {
+            const {id, ok, value, truncated} = JSON.parse(raw);
+            const handler = pending.get(id);
+            pending.delete(id);
+            if (ok) handler.resolve({value, truncated});
+            else handler.reject(new Error(value));
+        },
     });
 })();

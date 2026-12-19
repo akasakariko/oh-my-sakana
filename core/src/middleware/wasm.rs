@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,8 @@ use crate::middleware::runtime::MiddlewareTurnContext;
 use crate::wasm_runtime::{
     build_default_linker, default_wasi_view_impls, load_embedded_wasm_component,
     load_wasm_component, run_wasm_with_deadline_async, shared_engine, store_limits,
-    wasm_module_log, ManifestError, WasiResources, WasmManifest, WasmManifestHeader,
+    wasm_module_log, ManifestError, WasiResources, WasmLinkConfig, WasmManifest,
+    WasmManifestHeader,
 };
 
 /// Stage the module's working state until it completes successfully. In
@@ -65,12 +66,13 @@ where
     Ok(result)
 }
 
-fn middleware_home_dir() -> Option<PathBuf> {
+fn middleware_home_dir_string() -> String {
     if cfg!(test) {
-        None
-    } else {
-        dirs::home_dir()
+        return String::new();
     }
+    static HOME: OnceLock<String> = OnceLock::new();
+    HOME.get_or_init(|| dirs::home_dir().map_or_default(|home| home.display().to_string()))
+        .clone()
 }
 
 /// The `kind` a middleware module manifest must declare; any other kind is
@@ -94,14 +96,14 @@ mod generated_bindings {
         }
     });
 }
-use generated_bindings::{sakanacode, MiddlewareModule};
+use generated_bindings::{sakanacode, MiddlewareModule, MiddlewareModulePre};
 
 /// Per-store host state: the WIT `host` import plus the memory limiter.
 struct HostState {
     client: LlmClient,
     module_id: String,
     limits: StoreLimits,
-    parameters_json: String,
+    parameters_json: Arc<str>,
     state: Arc<Mutex<Value>>,
     wasi_resources: WasiResources,
 }
@@ -115,7 +117,7 @@ impl sakanacode::middleware::host::Host for HostState {
     }
 
     fn parameters(&mut self) -> String {
-        self.parameters_json.clone()
+        self.parameters_json.as_ref().to_owned()
     }
 
     fn get_state(&mut self) -> String {
@@ -163,26 +165,106 @@ impl sakanacode::middleware::host::Host for HostState {
     }
 }
 
+fn preinstantiate_middleware(
+    component: &Component,
+    links: &WasmLinkConfig,
+) -> Result<MiddlewareModulePre<HostState>, wasmtime::Error> {
+    let linker = build_default_linker!(async, MiddlewareModule, links)?;
+    MiddlewareModulePre::new(linker.instantiate_pre(component)?)
+}
+
+enum CompiledMiddleware {
+    Eager(MiddlewareModulePre<HostState>),
+    EmbeddedLazy {
+        wasm: &'static [u8],
+        links: WasmLinkConfig,
+        pre: OnceLock<Result<MiddlewareModulePre<HostState>, InvokeError>>,
+    },
+}
+
+impl CompiledMiddleware {
+    fn is_compiled(&self) -> bool {
+        match self {
+            Self::Eager(_) => true,
+            Self::EmbeddedLazy { pre, .. } => pre.get().is_some(),
+        }
+    }
+
+    fn get_or_compile(&self) -> Result<&MiddlewareModulePre<HostState>, InvokeError> {
+        match self {
+            Self::Eager(pre) => Ok(pre),
+            Self::EmbeddedLazy { wasm, links, pre } => pre
+                .get_or_init(|| {
+                    let component = load_embedded_wasm_component(wasm).map_err(|error| {
+                        InvokeError::Runner {
+                            error: format!("compile component: {error}"),
+                        }
+                    })?;
+                    preinstantiate_middleware(&component, links).map_err(InvokeError::linker_error)
+                })
+                .as_ref()
+                .map_err(Clone::clone),
+        }
+    }
+}
+
+/// First-party embedded middleware modules that never read the host filesystem.
+fn embedded_skips_preopens(source: &str) -> bool {
+    matches!(
+        source,
+        "embedded:base_system_prompt.wasm"
+            | "embedded:output_limit.wasm"
+            | "embedded:session_title.wasm"
+    )
+}
+
+/// First-party embedded middleware modules that never advertise slash commands.
+fn embedded_has_no_slash_commands(source: &str) -> bool {
+    matches!(
+        source,
+        "embedded:base_system_prompt.wasm"
+            | "embedded:agents_md_loader.wasm"
+            | "embedded:output_limit.wasm"
+            | "embedded:read_before_write.wasm"
+            | "embedded:session_title.wasm"
+    )
+}
+
+fn serialize_parameters(
+    manifest: &WasmMiddlewareManifest,
+    overrides: &BTreeMap<String, toml::Value>,
+) -> Arc<str> {
+    Arc::from(
+        serde_json::to_string(&manifest.get_overlayed_parameters(overrides))
+            .expect("non serializable value found in `parameters`."),
+    )
+}
+
 #[derive(Clone)]
 pub struct Impl {
-    manifest: WasmMiddlewareManifest,
+    manifest: Arc<WasmMiddlewareManifest>,
     parameter_overrides: BTreeMap<String, toml::Value>,
-    component: Component,
+    parameters_json: Arc<str>,
+    compiled: Arc<CompiledMiddleware>,
 }
 
 impl Impl {
     pub(crate) fn embedded(
         manifest: WasmMiddlewareManifest,
-        bytes: &[u8],
+        bytes: &'static [u8],
     ) -> Result<Self, ModuleLoadError> {
-        let component = load_embedded_wasm_component(bytes).map_err(|error| {
-            ModuleLoadError::component("component.invalid", format!("compile component: {error}"))
-        })?;
-
+        let overrides = BTreeMap::new();
+        let parameters_json = serialize_parameters(&manifest, &overrides);
+        let links = manifest.links().clone();
         Ok(Self {
-            manifest,
-            parameter_overrides: BTreeMap::new(),
-            component,
+            manifest: Arc::new(manifest),
+            parameter_overrides: overrides,
+            parameters_json,
+            compiled: Arc::new(CompiledMiddleware::EmbeddedLazy {
+                wasm: bytes,
+                links,
+                pre: OnceLock::new(),
+            }),
         })
     }
 
@@ -190,23 +272,38 @@ impl Impl {
         self.manifest.name()
     }
 
-    pub const fn manifest(&self) -> &WasmMiddlewareManifest {
+    pub fn manifest(&self) -> &WasmMiddlewareManifest {
         &self.manifest
+    }
+
+    pub(super) fn is_compiled(&self) -> bool {
+        self.compiled.is_compiled()
+    }
+
+    pub(super) async fn ensure_compiled(&self) -> Result<(), InvokeError> {
+        if self.is_compiled() {
+            return self.compiled.get_or_compile().map(|_| ());
+        }
+        let compiled = Arc::clone(&self.compiled);
+        tokio::task::spawn_blocking(move || compiled.get_or_compile().map(|_| ()))
+            .await
+            .map_err(|error| InvokeError::Runner {
+                error: format!("middleware compile worker: {error}"),
+            })?
     }
 
     /// Set configured values overlaid on the manifest parameter defaults.
     pub(super) fn set_parameter_overrides(&mut self, overrides: &BTreeMap<String, toml::Value>) {
+        if self.parameter_overrides == *overrides {
+            return;
+        }
         self.parameter_overrides.clone_from(overrides);
+        self.parameters_json = serialize_parameters(&self.manifest, &self.parameter_overrides);
     }
 
     fn parameters(&self) -> BTreeMap<String, toml::Value> {
         self.manifest
             .get_overlayed_parameters(&self.parameter_overrides)
-    }
-
-    fn parameters_json(&self) -> String {
-        serde_json::to_string(&self.parameters())
-            .expect("non serializable value found in `parameters`.")
     }
 
     pub(crate) fn parameters_json_value(&self) -> Option<serde_json::Value> {
@@ -217,10 +314,16 @@ impl Impl {
         let component = load_wasm_component(&manifest).map_err(|error| {
             ModuleLoadError::component("component.invalid", format!("compile component: {error}"))
         })?;
+        let pre = preinstantiate_middleware(&component, manifest.links()).map_err(|error| {
+            ModuleLoadError::link("link.instantiate_failed", format!("{error:#}"))
+        })?;
+        let overrides = BTreeMap::new();
+        let parameters_json = serialize_parameters(&manifest, &overrides);
         Ok(Self {
-            manifest,
-            parameter_overrides: BTreeMap::new(),
-            component,
+            manifest: Arc::new(manifest),
+            parameter_overrides: overrides,
+            parameters_json,
+            compiled: Arc::new(CompiledMiddleware::Eager(pre)),
         })
     }
 
@@ -246,24 +349,34 @@ impl Impl {
                 .memory_mb
                 .unwrap_or(DEFAULT_MEMORY_MB),
         );
-        let linker = build_default_linker!(async, MiddlewareModule, self.manifest.links())
-            .map_err(InvokeError::linker_error)?;
+        // Slash command discovery can invoke a component without warming a hook group.
+        // A cold compile (or waiting for another one) must never occupy an async worker.
+        if !self.is_compiled() {
+            self.ensure_compiled().await?;
+        }
+        let pre = self.compiled.get_or_compile()?;
+        let preopen_roots = if embedded_skips_preopens(self.manifest.source()) {
+            &[]
+        } else {
+            roots
+        };
         let mut store = Store::new(
             &shared_engine(),
             HostState {
                 client: client.clone(),
                 module_id: self.id().to_owned(),
                 limits,
-                parameters_json: self.parameters_json(),
+                parameters_json: Arc::clone(&self.parameters_json),
                 state,
-                wasi_resources: WasiResources::with_preopen_roots(self.manifest.links(), roots),
+                wasi_resources: WasiResources::with_preopen_roots(
+                    self.manifest.links(),
+                    preopen_roots,
+                ),
             },
         );
         store.limiter(|state| &mut state.limits);
-        let component = self.component.clone();
         run_wasm_with_deadline_async(store, timeout_ms, move |mut store| async move {
-            let instance =
-                MiddlewareModule::instantiate_async(&mut store, &component, &linker).await?;
+            let instance = pre.instantiate_async(&mut store).await?;
             f(instance, store).await
         })
         .await
@@ -296,7 +409,7 @@ impl Impl {
             payload,
             runtime: MiddlewareContext {
                 cwd: turn_context.cwd.display().to_string(),
-                home: middleware_home_dir().map_or_default(|home| home.display().to_string()),
+                home: middleware_home_dir_string(),
                 active_model: None,
                 active_model_metadata: None,
                 reasoning_effort: None,
@@ -396,6 +509,9 @@ impl Impl {
         roots: &[PathBuf],
         context: &MiddlewareContext,
     ) -> Vec<ExtCmd> {
+        if embedded_has_no_slash_commands(self.manifest.source()) {
+            return Vec::new();
+        }
         let context_json =
             serde_json::to_string(context).expect("MiddlewareContext must always be serializable");
         // The listing is not part of a turn, so the module sees a throwaway

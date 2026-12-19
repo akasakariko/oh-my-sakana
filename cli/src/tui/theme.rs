@@ -104,8 +104,12 @@ fn no_color() -> bool {
 /// The palette matching the terminal's background, asked over the tty.
 #[cfg(unix)]
 fn detect() -> &'static Palette {
+    use std::time::Duration;
     use terminal_colorsaurus::{theme_mode, QueryOptions, ThemeMode};
-    match theme_mode(QueryOptions::default()) {
+
+    let mut opts = QueryOptions::default();
+    opts.timeout = Duration::from_millis(150);
+    match theme_mode(opts) {
         Ok(ThemeMode::Light) => &LIGHT,
         _ => &DARK,
     }
