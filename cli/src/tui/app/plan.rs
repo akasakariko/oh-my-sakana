@@ -709,7 +709,7 @@ mod checklist_tests {
         ));
         app.on_core_event(ev(&id, EventMsg::TurnComplete));
         app.on_term_event(ctrl('t'));
-        assert!(!paint(&mut app, 40).1.contains("Tasks 0/2"));
+        assert!(!paint(&mut app, 40).1.contains("0/2 steps"));
         app.on_term_event(k(KeyCode::Esc));
         app.planning = None;
         app.implement_plan(plan.into(), false);
@@ -740,9 +740,9 @@ mod checklist_tests {
             },
         ));
         app.on_core_event(ev(&id, EventMsg::TurnComplete));
-        assert!(paint(&mut app, 40).1.contains("Tasks 0/2"));
+        assert!(paint(&mut app, 40).1.contains("0/2 steps"));
         app.on_core_event(ev("another-turn", EventMsg::TurnStarted));
-        assert!(!paint(&mut app, 40).1.contains("Tasks 0/2"));
+        assert!(!paint(&mut app, 40).1.contains("0/2 steps"));
     }
 
     #[tokio::test]
@@ -763,17 +763,17 @@ mod checklist_tests {
         app.on_term_event(ctrl('t'));
         app.on_task_checklist_update(&id, update("Finished step"));
         let collapsed = paint(&mut app, 40).1;
-        assert!(collapsed.contains("Tasks 1/1 · collapsed"));
+        assert!(collapsed.contains("1/1 steps · collapsed"));
         assert!(!collapsed.contains("Finished step"));
         app.on_term_event(ctrl('t'));
         let text = paint(&mut app, 40).1;
         assert!(
-            text.contains("Tasks 1/1")
-                && text.contains("agent update")
-                && text.contains("[x] Finished step")
+            text.contains("1/1 steps")
+                && text.contains("All steps complete")
+                && text.contains("✓ Finished step")
         );
         app.on_task_checklist_update(&id, vec![]);
-        assert!(!paint(&mut app, 40).1.contains("Tasks"));
+        assert!(!paint(&mut app, 40).1.contains("1/1 steps"));
         app.on_core_event(ev(&id, EventMsg::TurnComplete));
         app.on_task_checklist_update(&id, update("Late update"));
         assert!(!paint(&mut app, 40).1.contains("Late update"));
@@ -791,27 +791,27 @@ mod checklist_tests {
                 "height {height}"
             );
             if height <= 8 {
-                assert!(!text.contains("Tasks 0/2"));
+                assert!(!text.contains("0/2 steps"));
             }
         }
         app.on_term_event(ctrl('t'));
-        assert!(paint(&mut app, 24).1.contains("Tasks 0/2 · collapsed"));
+        assert!(paint(&mut app, 24).1.contains("0/2 steps · collapsed"));
         app.on_term_event(ctrl('t'));
-        assert!(paint(&mut app, 24).1.contains("Tasks 0/2"));
+        assert!(paint(&mut app, 24).1.contains("0/2 steps"));
         assert_eq!(app.composer.text, "unsent");
         app.on_term_event(ctrl('r'));
         app.on_term_event(ctrl('t'));
-        assert!(!paint(&mut app, 24).1.contains("Tasks 0/2"));
+        assert!(!paint(&mut app, 24).1.contains("0/2 steps"));
         app.on_term_event(k(KeyCode::Esc));
         assert_eq!(app.composer.text, "unsent");
-        assert!(paint(&mut app, 24).1.contains("Tasks 0/2"));
+        assert!(paint(&mut app, 24).1.contains("0/2 steps"));
         app.set_composer("/he".into());
         app.on_term_event(ctrl('t'));
         let (_, text, _) = paint(&mut app, 24);
-        assert!(text.contains("/help") && !text.contains("Tasks 0/2"));
+        assert!(text.contains("/help") && !text.contains("0/2 steps"));
         app.set_composer(String::new());
-        assert!(paint(&mut app, 24).1.contains("Tasks 0/2"));
+        assert!(paint(&mut app, 24).1.contains("0/2 steps"));
         app.set_session_id("new-session".into());
-        assert!(!paint(&mut app, 24).1.contains("Tasks 0/2"));
+        assert!(!paint(&mut app, 24).1.contains("0/2 steps"));
     }
 }

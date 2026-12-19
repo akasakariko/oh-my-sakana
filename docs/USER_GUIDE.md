@@ -198,10 +198,13 @@ checklist before starting, or when a simple request grows. Its first
 `update_tasks` report appears above the prompt automatically; quick questions
 need no list. An approved list in `/plan` can also start a checklist. Press
 **Ctrl+T** to collapse it to a progress count or expand it again. New reports
-replace the displayed steps without expanding a collapsed list or changing
-the approved instructions. `[>]` marks the active step, `[x]` completed, `[!]` failed,
-`[-]` skipped, and `[ ]` pending. Only completed steps count towards the
-header. Progress is agent-reported, never inferred from command output. The
+leave a collapsed list collapsed and never change the approved instructions.
+The header shows the current completed/total count, the reported active step,
+and elapsed turn time while the turn is running. A green ✓ marks a completed
+row, yellow ● the active row, and muted ○ a pending row (! failed, – skipped).
+If review uncovers more work, the agent can reopen just the affected rows in
+place. Reopening a completed step immediately reduces the count; unrelated
+steps keep their order and status. Progress is agent-reported, never inferred from command output. The
 next turn starts without the previous checklist.
 
 ### Project instructions (OMS)

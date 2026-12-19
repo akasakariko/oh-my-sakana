@@ -3,6 +3,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -88,7 +89,7 @@ def run(binary, root, fixture, fresh, baseline):
         time.sleep(.15)
         send(b"\r")
         see("implementation response")
-        header = "Tasks 0/2"
+        header = "0/2 steps"
         if "--before-checklist" not in sys.argv:
             see(header)
         paste("unsent-checklist-draft")
@@ -121,19 +122,19 @@ def run(binary, root, fixture, fresh, baseline):
             try:
                 send(b"\x15")  # discard only the fixture's unsent draft
                 submit("Reproduce the issue, fix it, and run the tests.")
-                see("Tasks 0/3")
-                see("[>] Reproduce fixture")
+                see("0/3 steps")
+                see("● Reproduce fixture")
                 fix.set()
-                see("Tasks 1/3")
-                see("[>] Fix fixture")
+                see("1/3 steps")
+                see("● Fix fixture")
                 send(b"\x14")
-                see("Tasks 1/3 · collapsed")
+                see("1/3 steps · collapsed")
                 test.set()
-                see("Tasks 2/3 · collapsed")
+                see("2/3 steps · collapsed")
                 send(b"\x14")
-                see("[x] Reproduce fixture")
-                see("[x] Fix fixture")
-                see("[>] Test fixture")
+                see("✓ Reproduce fixture")
+                see("✓ Fix fixture")
+                see("● Test fixture")
                 finish.set()
                 see("Live checklist fixture finished.")
             finally:
@@ -168,6 +169,74 @@ def run(binary, root, fixture, fresh, baseline):
         assert "sentinel-79" in json.dumps(inputs)
 
 
+def exercise_reopen(binary, root, fixture):
+    # Six fixed positions. Check the final contents of each terminal row, not
+    # the presence of a stale checkmark somewhere in the output history.
+    work = root / "reopen"
+    cfg = work / "config"
+    cfg.mkdir(parents=True)
+    (cfg / "providers.json").write_text(json.dumps({"providers": [{"builtin": "opencode-go"}]}))
+    env = {"HOME": str(work), "PATH": os.defpath, "TERM": "xterm-256color", "SAKANA_THEME": "dark",
+           "SSL_CERT_FILE": str(root / "ca.pem"), "SAKANA_HOME": str(cfg), "OPENCODE_API_KEY": "fixture-only",
+           "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}"}
+    if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+        env["XDG_CACHE_HOME"] = cache
+    labels = ["Inspect TUI", "Design renderer", "Implement scrollback", "Update docs", "Run checks", "Review changes"]
+    def change(pos, before, after):
+        return {"step": pos, "label": labels[pos - 1], "from": before, "status": after}
+    reports = [
+        [{"label": l, "status": "active" if i == 5 else "completed"} for i, l in enumerate(labels)],
+        [change(3, "completed", "active"), change(6, "active", "pending")],
+        [change(5, "completed", "pending")],
+        [change(3, "active", "completed"), change(5, "pending", "active")],
+        [change(5, "active", "completed"), change(6, "pending", "active")],
+        [change(6, "active", "completed")],
+    ]
+    gates = [threading.Event() for _ in reports]
+    calls = [{"id": f"check{i}", "steps": report} for i, report in enumerate(reports)]
+    fixture.answers = [calls[0], *zip(gates, [*calls[1:], "Reopen fixture finished."])]
+    fixture.requests = []
+    row_write = re.compile(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|\x1b\[\?2026l)", re.S)
+    ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+    try:
+        with terminal(binary, env, work, "--model", "opencode-go/" + MODEL, columns=62) as (
+                _send, see, _paste, submit, _stream):
+            see("enter send")
+            submit("Show the fixture checklist and revisit the implementation during review.")
+            at = None
+            for i, marks in enumerate(("✓✓✓✓✓●", "✓✓●✓✓○", "✓✓●✓○○", "✓✓✓✓●○", "✓✓✓✓✓●", "✓✓✓✓✓✓")):
+                count = f"{marks.count('✓')}/6 steps"
+                activity = labels[marks.index("●")] if "●" in marks else "All steps complete"
+                def drawn(data):
+                    nonlocal at
+                    rows = {int(n): ansi.sub(b"", content).decode(errors="replace").strip()
+                            for n, content in row_write.findall(data)}
+                    headers = [n for n, text in rows.items()
+                               if re.fullmatch(re.escape(count + " · " + activity) + r"\s+\d+(?:m \d+)?s", text)]
+                    if len(headers) != 1:
+                        return False
+                    n, = headers
+                    expected = [f"{mark} {label}" for mark, label in zip(marks, labels)]
+                    if [rows.get(n + k + 1) for k in range(6)] != expected:
+                        return False
+                    assert at is None or n == at, "checklist moved during a status-only update"
+                    assert all(list(rows.values()).count(row) == 1 for row in expected)
+                    at = n
+                    return True
+                see(f"current ordered {count} ({activity})", matches=drawn, timeout=45)
+                gates[i].set()
+            see("Reopen fixture finished.")
+        assert len(fixture.requests) == len(reports) + 1
+        for i, call in enumerate(calls):
+            assert any(item.get("type") == "function_call_output"
+                       and item.get("call_id") == call["id"]
+                       and "Updated the task checklist." in str(item.get("output"))
+                       for item in fixture.requests[i + 1][1]["input"])
+    finally:
+        for gate in gates:
+            gate.set()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, patch.object(ModelAPI, "do_POST", respond):
         root = Path(tmp)
@@ -177,8 +246,10 @@ if __name__ == "__main__":
             fixture.tls = ephemeral_tls(root, ["opencode.ai"])
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             try:
-                for fresh in (True, False):
+                for fresh in (() if "--reopen-only" in sys.argv else (True, False)):
                     run(os.path.abspath(sys.argv[1]), root, fixture, fresh, "--baseline" in sys.argv[2:])
+                if not {"--baseline", "--before-checklist"}.intersection(sys.argv):
+                    exercise_reopen(os.path.abspath(sys.argv[1]), root, fixture)
             finally:
                 fixture.shutdown()
     print("PASS: strict picker and unframed/wrapped plan review paths")
