@@ -32,8 +32,6 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if self.path != "/responses":
             return self.send_error(404)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        phase_at_request = self.server.phase
-        self.server.requests.append(phase_at_request)
         if self.server.phase == "reject":
             return self.send_error(400, "local fixture rejection")
         if self.server.phase == "retry":
@@ -48,8 +46,6 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         def send(kind, **fields):
             self.wfile.write(("data: " + json.dumps(dict(type=kind, **fields)) + "\n\n").encode())
             self.wfile.flush()
-            if kind == "response.completed":
-                self.server.completed.append(phase_at_request)
 
         gates = self.server.gates
         if self.server.phase == "longhistory":
@@ -68,8 +64,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             send("response.output_text.delta", delta="Partial usage fixture.")
             send("response.completed", response={"usage": {"input_tokens": n}})
             return
-        if self.server.phase == "unmetered":
-            send("response.output_text.delta", delta="unmeteredanswer")
+        if self.server.phase in ("unmetered", "unmetered_reset"):
+            # A repaint can include old replies. Give the later turn its own
+            # marker so the driver cannot accept the first turn's transcript.
+            reply = "unmeteredanswer" if self.server.phase == "unmetered" else "freshunmeteredreply"
+            send("response.output_text.delta", delta=reply)
             send("response.completed", response={})
             return
         if any(i.get("type") == "function_call_output" for i in body["input"]):
@@ -174,24 +173,17 @@ def exercise(binary, root, server):
             return [r for r in map(json.loads, log.read_bytes().split(b"\n")[:-1])
                     if r["type"] == "token_usage"]
 
-        def snapshot():
-            # Only fixture labels and booleans, not prompts or terminal contents.
-            return (list(server.requests), list(server.completed),
-                    [(r.get("measurement") or {}).get("tokens") for r in usage_rows()],
-                    bool(select.select([fd], [], [], 0)[0]))
-
         def wait_usage(after, check):
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 for r in usage_rows()[after:]:
                     if check(r):
                         return r
-                time.sleep(0.025)
-            before = snapshot()
-            collect(1.0)  # Diagnostic after failure only: did PTY backpressure delay settlement?
-            raise AssertionError(f"matching settled usage after index {after} was not recorded; "
-                                 f"(requested, completed, measured, PTY readable) "
-                                 f"before draining={before!r}, after={snapshot()!r}")
+                # Keep servicing the terminal while waiting on the session log.
+                # Retain redraws for the next assertion rather than discarding them.
+                if select.select([fd], [], [], 0.025)[0]:
+                    pending.extend(os.read(fd, 65536))
+            raise AssertionError(f"matching settled usage after index {after} was not recorded")
 
         expect_limits_only(119)  # override capped by the active model, before any request
         enter("First call, no usage")
@@ -209,11 +201,10 @@ def exercise(binary, root, server):
         wait_for("Context 1200 / 10k (12%) · Auto-compact at 8500")
         last = wait_usage(mark, lambda r: r.get("measurement", {}).get("tokens") == 1200)
         assert last["total_output_tokens"] == 0
-        server.phase = "unmetered"
+        server.phase = "unmetered_reset"
         mark = len(usage_rows())
         enter("a materially different accepted prompt " * 10)
-        wait_for("unmeteredanswer")
-        print(f"Fourth reply marker: (requested, completed, measured, PTY readable)={snapshot()!r}", flush=True)
+        wait_for("freshunmeteredreply")
         wait_usage(mark, lambda r: "measurement" not in r)
         expect_limits_only(122)
         server.phase = "retry"
@@ -297,7 +288,6 @@ def exercise(binary, root, server):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.phase = "unmetered"
-        server.requests, server.completed = [], []
         server.gates = [threading.Event() for _ in range(5)]
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
