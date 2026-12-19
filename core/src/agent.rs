@@ -1009,7 +1009,7 @@ mod tests {
 
     use tokio_util::sync::CancellationToken;
 
-    use super::{AgentState, EventSender, MailType};
+    use super::{AgentState, EventDetails, EventSender, MailType};
     use crate::client::message::Message;
     use crate::client::LlmClient;
     use crate::project_config::ToolActivation;
@@ -1126,7 +1126,7 @@ mod tests {
                         response_id: None,
                     },
                 },
-                None,
+                EventDetails::default(),
             )
             .unwrap();
 
@@ -1158,7 +1158,7 @@ mod tests {
                         sender_id: "agent-child".to_owned(),
                         msg,
                     },
-                    None,
+                    EventDetails::default(),
                 )
                 .unwrap();
         }
