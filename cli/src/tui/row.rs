@@ -2,7 +2,9 @@
 //! A line's width cannot tell whether its successor is a continuation:
 //! a real source newline may also land exactly at the terminal edge.
 
+use std::cell::OnceCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use ratatui::text::{Line, Span};
 
@@ -59,7 +61,6 @@ pub(super) struct TabFragment {
     pub width: usize,
 }
 
-#[derive(Clone)]
 pub(super) struct Row {
     pub line: Line<'static>,
     pub before: Join,
@@ -67,6 +68,20 @@ pub(super) struct Row {
     pub prefix: usize,
     pub grid: Option<Box<GridLine>>,
     pub tabs: Box<[TabFragment]>,
+    ansi: OnceCell<(u16, Rc<str>)>,
+}
+
+impl Clone for Row {
+    fn clone(&self) -> Self {
+        Self {
+            line: self.line.clone(),
+            before: self.before,
+            prefix: self.prefix,
+            grid: self.grid.clone(),
+            tabs: self.tabs.clone(),
+            ansi: OnceCell::new(),
+        }
+    }
 }
 
 impl From<Line<'static>> for Row {
@@ -77,6 +92,7 @@ impl From<Line<'static>> for Row {
             prefix: 0,
             grid: None,
             tabs: Box::default(),
+            ansi: OnceCell::new(),
         }
     }
 }
@@ -89,13 +105,31 @@ impl Row {
             prefix,
             grid: None,
             tabs: Box::default(),
+            ansi: OnceCell::new(),
         }
     }
 
     pub(super) fn gutter(mut self, span: Span<'static>) -> Self {
         self.prefix += span.width();
         self.line.spans.insert(0, span);
+        self.ansi = OnceCell::new();
         self
+    }
+
+    /// Cached ANSI encoding at `width` for unselected transcript rows.
+    pub(super) fn ansi_at(
+        &self,
+        width: u16,
+        render: impl FnOnce(&Line<'static>) -> String,
+    ) -> Rc<str> {
+        if let Some((cached_width, cached)) = self.ansi.get() {
+            if *cached_width == width {
+                return Rc::clone(cached);
+            }
+        }
+        let encoded: Rc<str> = Rc::from(render(&self.line));
+        let _ = self.ansi.set((width, Rc::clone(&encoded)));
+        encoded
     }
 }
 

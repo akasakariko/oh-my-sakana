@@ -19,6 +19,12 @@ pub(in crate::tui::app) struct Learning {
     waiting: Option<oneshot::Receiver<Result<Option<Proposal>>>>,
 }
 
+impl Learning {
+    pub(in crate::tui::app) const fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+}
+
 fn policy(app: &App) -> Policy {
     crate::spawn::policy_for(app.mode, &app.cwd, app.allow_network)
 }
