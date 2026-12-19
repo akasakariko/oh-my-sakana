@@ -121,8 +121,8 @@ def markers(binary, root, port):
         see("Ask")
         submit("marker fixture")
         see("marker-finished")
-        see("◆ Read  界面.txt")
-        see("◆ Wrote  改动.txt")
+        see("ᛟ Read  界面.txt")
+        see("ᛟ Wrote  改动.txt")
         see("│ 完成")
         assert (work / "改动.txt").read_text() == "新内容"
         submit("marker interrupt")
@@ -132,7 +132,7 @@ def markers(binary, root, port):
         while not (work / "started").exists():
             assert time.monotonic() < deadline, "synthetic shell did not start"
             time.sleep(.05)
-        see("◆ Ran")
+        see("ᛟ Ran")
         send(b"\x1b")
         see("cancelled")
         see("Interrupted")
@@ -142,13 +142,13 @@ def markers(binary, root, port):
     assert len(marked) == 1 and marked[0]["tool_call_id"] == "mark-3-0", marked
     with terminal(binary, {**env, "NO_COLOR": "1"}, work, *opts, "resume", session.stem,
                   columns=54) as (send, see, *_):
-        see("◆ Read  界面.txt")
-        see("◆ Read  failed")
-        see("◆ Ran  cancelled")
+        see("ᛟ Read  界面.txt")
+        see("ᛟ Read  failed")
+        see("ᛟ Ran  cancelled")
         see("● marker-finished")  # assistant marker is independent
         send(b"\x0f")
         see("Tool calls")
-        see("◆ Ran  cancelled")
+        see("ᛟ Ran  cancelled")
 
 
 if __name__ == "__main__":

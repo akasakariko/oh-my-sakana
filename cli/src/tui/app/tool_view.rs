@@ -632,11 +632,11 @@ mod tests {
         );
         assert!(text.contains("▌ run the tests"), "{text}");
         assert!(
-            text.contains("◆ Ran  cargo test"),
+            text.contains("ᛟ Ran  cargo test"),
             "the other call is its row: {text}"
         );
         assert!(
-            text.contains("><> ◆ Ran"),
+            text.contains("><> ᛟ Ran"),
             "the fish marks the running call: {text}"
         );
         assert_eq!(
@@ -679,7 +679,7 @@ mod tests {
 
         app.on_term_event(k(KeyCode::End));
         let text = screen(&mut app, 80, 24).join("\n");
-        assert!(text.contains("><> ◆ Ran"), "back on the newest: {text}");
+        assert!(text.contains("><> ᛟ Ran"), "back on the newest: {text}");
     }
 
     /// Enter folds the open call; the keys stay in the view, out of the
@@ -779,7 +779,7 @@ mod tests {
         end(&mut app, "b", "fast");
         let text = screen(&mut app, 80, 24).join("\n");
         assert!(
-            text.contains("><> ◆ Ran"),
+            text.contains("><> ᛟ Ran"),
             "still on the running call: {text}"
         );
         let (slow, fast) = (
@@ -861,7 +861,7 @@ mod tests {
         app.on_term_event(k(KeyCode::Home));
         let rows = screen(&mut app, 80, 24);
         assert_eq!(rows[3], "  ▌ prompt 1", "{rows:#?}");
-        assert!(rows[4].starts_with("  ><> ◆ Ran"), "{rows:#?}");
+        assert!(rows[4].starts_with("  ><> ᛟ Ran"), "{rows:#?}");
         assert_eq!(rows[5].trim(), "echo 1", "{rows:#?}");
         assert!(rows.iter().any(|r| r.ends_with("│ out 1")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.ends_with("▌ prompt 2")), "{rows:#?}");
