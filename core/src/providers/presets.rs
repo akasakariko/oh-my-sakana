@@ -144,7 +144,11 @@ impl Preset {
         match self {
             Self::MiniMax(_) => Some(minimax::catalog()),
             Self::Moonshot | Self::MoonshotChina => Some(moonshot::catalog()),
-            _ => None,
+            Self::OpenAi
+            | Self::DeepSeek
+            | Self::OpenCodeGo
+            | Self::CommandCodeGoat
+            | Self::VercelTokenPass => None,
         }
     }
 
@@ -152,7 +156,11 @@ impl Preset {
         let (models, efforts): (&[&str], &[&str]) = match self {
             Self::MiniMax(_) => (&minimax::MODELS, &minimax::EFFORTS),
             Self::Moonshot | Self::MoonshotChina => (&moonshot::MODELS, &moonshot::EFFORTS),
-            _ => return None,
+            Self::OpenAi
+            | Self::DeepSeek
+            | Self::OpenCodeGo
+            | Self::CommandCodeGoat
+            | Self::VercelTokenPass => return None,
         };
         Some(if models.contains(&model) {
             efforts.iter().map(|s| (*s).to_owned()).collect()
@@ -262,7 +270,11 @@ impl Preset {
         match self {
             Self::MiniMax(profile) => profile.validate_key(key),
             Self::Moonshot | Self::MoonshotChina => moonshot::validate_key(key),
-            _ => Ok(()),
+            Self::OpenAi
+            | Self::DeepSeek
+            | Self::OpenCodeGo
+            | Self::CommandCodeGoat
+            | Self::VercelTokenPass => Ok(()),
         }
     }
 
