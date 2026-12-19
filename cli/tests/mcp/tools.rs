@@ -347,6 +347,35 @@ fn declarations_are_not_consent_and_workspace_cannot_choose_a_server() {
 }
 
 #[test]
+fn relative_user_home_is_rejected_with_absolute_path_guidance() {
+    let f = Fixture::new();
+    // Reserve a synthetic local port so an unexpected request could never
+    // reach an installed service. No server is needed for this rejection.
+    let reserved = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reserved.local_addr().unwrap().port();
+    f.write("home/config.toml", &config(port));
+    let out = Command::new(env!("CARGO_BIN_EXE_oms"))
+        .current_dir(f.root.path())
+        .env("SAKANA_HOME", "home")
+        .args([
+            "mcp",
+            "tools",
+            "docs",
+            "--port",
+            &port.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("set SAKANA_HOME to an absolute path"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn repeated_cursor_oversized_page_and_moved_endpoint_produce_no_partial_catalog() {
     for reply in [Reply::RepeatedCursor, Reply::Large, Reply::Moved] {
         let server = LocalServer::start(reply);

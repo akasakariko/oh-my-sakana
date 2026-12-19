@@ -51,10 +51,14 @@ oms mcp tools reference --port 3659 --json
 
 This is an **explicit network request** to that one already-running server.
 Check that you trust the local service listening on the port. Naming the
-server and confirming its port are required every time. A workspace
-declaration, hostname, redirect, alternate path, stdio command, remote URL,
-or declaration with additional options cannot select a destination. The
-command respects `--deny-network` and does not use a proxy, authenticate,
+server and confirming its port are required every time. Discovery requires
+an absolute user configuration location: if you set `SAKANA_HOME`, give it
+an absolute path, not one relative to your current directory. The offline
+`oms mcp list` inventory does not grant permission to connect.
+
+A workspace declaration, hostname, redirect, alternate path, stdio command,
+remote URL, or declaration with additional options cannot select a
+destination. The command respects `--deny-network` and does not use a proxy, authenticate,
 launch a process, register/call an advertised tool, or contact a model.
 
 OMS uses the official MCP Rust client to negotiate Streamable HTTP and read

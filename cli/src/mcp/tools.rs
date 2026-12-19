@@ -32,7 +32,9 @@ fn confirmed_endpoint(user: Option<&Path>, name: &str, port: NonZeroU16) -> Resu
     ensure!(valid_name(name), "invalid MCP server name");
     let user = user
         .filter(|p| p.is_absolute())
-        .context("missing absolute user configuration path")?;
+        .context(
+            "MCP discovery requires an absolute user configuration location; set SAKANA_HOME to an absolute path",
+        )?;
     let mut table = read_config(
         user.parent()
             .context("missing user configuration directory")?,
