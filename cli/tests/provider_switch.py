@@ -20,6 +20,8 @@ import termios
 import threading
 import time
 
+from pty_cleanup import close_pty_child
+
 class Endpoint(http.server.ThreadingHTTPServer):
     def __init__(self, label, window, effort):
         super().__init__(("127.0.0.1", 0), Handler)
@@ -117,7 +119,6 @@ def exercise(binary, a, b, root):
     if pid == 0:
         os.chdir(work)
         os.execve(binary, [binary], env)
-    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
     screen = bytearray()
     def wait(predicate, what):
         deadline = time.monotonic() + 90
@@ -146,6 +147,7 @@ def exercise(binary, a, b, root):
         states = list(config.glob("state*.json"))
         return [json.loads(p.read_text()).get("provider") for p in states]
     try:
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
         wait(lambda: b"/login (ctrl+l) or /model" in screen and any(e[0] == "/models" for e in a.events)
              and any(e[0] == "/models" for e in b.events), "TUI and independent discovery")
         wait(lambda: b"Provider unavailable" in screen, "recoverable fresh ChatGPT login error")
@@ -207,12 +209,7 @@ def exercise(binary, a, b, root):
                 if path.is_file():
                     assert key not in path.read_bytes(), "credential appeared in persisted state"
     finally:
-        try:
-            os.kill(pid, 9)
-        except ProcessLookupError:
-            pass
-        os.waitpid(pid, 0)
-        os.close(master)
+        close_pty_child(pid, master)
 
     def resume_turn(args, expected, marker):
         # Check the CLI launch path independently of the live /resume picker.
@@ -220,9 +217,9 @@ def exercise(binary, a, b, root):
         if pid == 0:
             os.chdir(work)
             os.execve(binary, [binary, *args], env)
-        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
         history = bytearray()
         try:
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
             sent = False
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -238,12 +235,7 @@ def exercise(binary, a, b, root):
                     sent = True
             raise AssertionError("named resume did not reach the expected provider")
         finally:
-            try:
-                os.kill(pid, 9)
-            except ProcessLookupError:
-                pass
-            os.waitpid(pid, 0)
-            os.close(master)
+            close_pty_child(pid, master)
 
     resume_turn(["resume", old_id], a, "confirmed-resumed-at-a")
     # A changed URL behind the same alias cannot silently receive the transcript.
