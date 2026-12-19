@@ -124,6 +124,7 @@ impl App {
     pub(in crate::tui) fn show_rewound_session(&mut self, id: String) {
         self.set_session_id(id);
         self.reset_transcript();
+        self.note("· Conversation branch".into());
         self.replay_session();
         self.has_turns = self
             .store

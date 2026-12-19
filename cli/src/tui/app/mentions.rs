@@ -242,7 +242,6 @@ impl App {
             && self.tool_view.is_none()
             && self.history_search.is_none()
             && !self.history.walking()
-            && self.composer.selection().is_none()
             && !self.composer.text.starts_with('/')
         {
             token::at(&self.composer.text, self.composer.cursor).filter(|t| {

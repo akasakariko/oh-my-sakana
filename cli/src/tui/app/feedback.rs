@@ -1,4 +1,4 @@
-//! Brief copy feedback for the transcript and tool view.
+//! Brief copy feedback for the tool view.
 use std::time::{Duration, Instant};
 
 #[derive(Default)]

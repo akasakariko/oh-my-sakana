@@ -34,8 +34,8 @@ THRESHOLDS = {
     "startup_help_median_ms": 2_000,
     "startup_module_list_median_ms": 5_000,
     "peak_rss_mb": 512,
-    "scroll_isolated_p95_ms": 500,
-    "scroll_sustained_p95_ms": 500,
+    "typing_input_to_draw_p95_ms": 500,
+    "resize_reflow_ms": 5_000,
 }
 
 WRAPPER = """
@@ -121,9 +121,10 @@ def main():
         "peak_rss_mb": max(s["peak_rss_mb"] for s in record["startup"].values()),
     }
     scroll_rec = record.get("scroll") or {}
-    if "isolated_input_to_draw_ms" in scroll_rec:
-        checks["scroll_isolated_p95_ms"] = scroll_rec["isolated_input_to_draw_ms"][1]
-        checks["scroll_sustained_p95_ms"] = scroll_rec["sustained_input_to_draw_ms"][1]
+    if "typing_input_to_draw_ms" in scroll_rec:
+        checks["typing_input_to_draw_p95_ms"] = scroll_rec["typing_input_to_draw_ms"][1]
+    if "resize_reflow_ms" in scroll_rec:
+        checks["resize_reflow_ms"] = scroll_rec["resize_reflow_ms"]
     for name, value in checks.items():
         if value > THRESHOLDS[name]:
             record["warnings"].append(

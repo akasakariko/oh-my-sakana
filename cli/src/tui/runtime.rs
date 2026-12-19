@@ -17,14 +17,13 @@ use sakanacode_core::session::OpenSessionError;
 use tokio::sync::{mpsc, oneshot};
 
 use super::app::{App, Block, Request};
-use super::input::TerminalEvents;
 use super::notice::Notice;
 use super::program_resume;
 use super::progress;
-use super::render::{draw_frame_at, Screen};
+use super::render::{draw_exit_frame_at, draw_frame_at, Screen};
 use super::session_picker;
 use super::status;
-use super::terminal::TerminalGuard;
+use super::terminal::{AltScreen, RawGuard, TerminalGuard};
 use super::theme;
 use crate::cli::{self, PermissionMode};
 use crate::spawn::{self, ClientSettings};
@@ -35,9 +34,11 @@ struct Runtime {
     convo: Conversation,
     screen: Screen,
     size: (u16, u16),
-    guard: TerminalGuard,
+    guard: RawGuard,
+    /// Borrowed alternate screen while the Ctrl+O tool viewer is open.
+    alt: Option<AltScreen>,
     input: super::input::InputHandle,
-    term_rx: TerminalEvents,
+    term_rx: mpsc::UnboundedReceiver<CtEvent>,
     /// Model discovery's one answer; `None` once it has arrived or failed.
     models_rx: Option<mpsc::UnboundedReceiver<String>>,
     startup_update: Option<oneshot::Receiver<semver::Version>>,
@@ -46,9 +47,8 @@ struct Runtime {
     quota_rx: Option<oneshot::Receiver<Quota>>,
     tick: tokio::time::Interval,
     /// Interactive drag-resize delivers a burst of Resize events, and every
-    /// intermediate width would rewrap the transcript. Hold repaints
-    /// until the size has been stable for a beat, so one drag costs one
-    /// repaint (Codex debounces its reflow the same way).
+    /// intermediate width invalidates the live tail. Hold repaints until
+    /// the size has been stable for a beat, so one drag costs one repaint.
     resize_hold: Option<std::time::Instant>,
     cwd: PathBuf,
     /// `dir (branch)` for the selector's title row.
@@ -152,16 +152,75 @@ impl UpdatePaint {
     }
 }
 
+/// Complete the core transition and submit the approved input as one handoff.
+/// This function deliberately has no terminal: a display failure cannot split
+/// the transition from its first submission. The next ordinary frame replaces
+/// the live tail without touching native terminal history.
+async fn hand_off_approved(
+    app: &mut App,
+    convo: &mut Conversation,
+    implementer: Result<sakanacode_core::agent::AgentState>,
+    plan: String,
+    fresh: bool,
+) {
+    let transition = match implementer {
+        Ok(agent) => convo.finish_planning(agent, fresh).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = transition {
+        app.implementation_blocked(plan, &error);
+        return;
+    }
+    if fresh {
+        app.set_session_id(convo.session_id().to_string());
+    }
+    app.rebind(convo.submitter());
+    app.implement_plan(plan, fresh);
+}
+
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
-    /// One chat frame, unless a resize debounce is holding repaints.
+    /// Paint either the borrowed alternate-screen tool view or one inline chat
+    /// frame (unless a resize debounce is holding repaints).
     fn draw(&mut self) -> Result<()> {
+        match (self.app.tool_view_open(), self.alt.is_some()) {
+            (true, false) => {
+                // Wipe the tail before the alt screen takes over; returning
+                // from Ctrl+O repaints it cleanly from the same row.
+                self.screen.erase_tail(&mut std::io::stdout().lock())?;
+                self.alt = Some(AltScreen::enter()?);
+            }
+            (false, true) => self.close_alt(),
+            _ => {}
+        }
+        self.app.sync_live_progress(&self.convo);
+        match &mut self.alt {
+            Some(alt) => {
+                let app = &mut self.app;
+                alt.draw(|frame| {
+                    let area = frame.area();
+                    app.render_tool_view(area, frame.buffer_mut());
+                })
+            }
+            None => self.draw_if_ready(),
+        }
+    }
+
+    /// Back to the main screen; the next chat frame repaints the tail.
+    fn close_alt(&mut self) {
+        self.alt = None;
+        self.resize_hold = None;
+        self.screen.reset();
+        self.refresh_size();
+    }
+
+    /// One chat frame, unless a resize debounce is holding repaints.
+    fn draw_if_ready(&mut self) -> Result<()> {
         match self.resize_hold {
             Some(until) if std::time::Instant::now() < until => Ok(()),
             _ => {
                 self.resize_hold = None;
-                self.app.sync_live_progress(&self.convo);
                 draw_frame_at(
                     &mut self.app,
                     &mut self.screen,
@@ -221,20 +280,12 @@ impl Runtime {
                     // available to both the palette and command dispatch.
                     self.app.set_ext_cmds(self.convo.ext_cmds());
                     if let CtEvent::Resize(w, h) = ev {
-                        if self.startup_update.is_some()
-                            || self.painted_update.is_some()
-                            || self.app.update_selection().is_some()
-                        {
-                            // A terminal can discard alternate-buffer rows
-                            // during a resize burst, even when the final size
-                            // matches the last paint. Re-send the whole frame
-                            // after the debounce before witnessing consent.
-                            self.screen.reset();
-                        }
                         self.size = (w, h);
                         self.app.check_update_viewport(self.size);
-                        self.resize_hold =
-                            Some(std::time::Instant::now() + Self::RESIZE_HOLD);
+                        if self.alt.is_none() {
+                            self.resize_hold =
+                                Some(std::time::Instant::now() + Self::RESIZE_HOLD);
+                        }
                     }
                     if !UpdatePaint::intercept(
                         self.painted_update,
@@ -243,12 +294,7 @@ impl Runtime {
                         self.resize_hold.is_some(),
                         || crossterm::terminal::size().ok(),
                     ) {
-                        if let Some(wheel) = self.app.transcript_wheel(&ev) {
-                            let steps = self.term_rx.wheel_steps(wheel);
-                            self.app.on_term_event_with_steps(ev, steps);
-                        } else {
-                            self.app.on_term_event(ev);
-                        }
+                        self.app.on_term_event(ev);
                     }
                 }
                 None => return Flow::Quit, // input thread ended
@@ -290,6 +336,10 @@ impl Runtime {
                 // Whatever the terminal holds now, it may not be ours.
                 Some(()) => {
                     self.advertised = None;
+                    self.screen.reset();
+                    if let Some(alt) = &mut self.alt {
+                        let _ = alt.clear();
+                    }
                     self.refresh_size();
                 }
                 None => self.continued_rx = None,
@@ -353,15 +403,8 @@ impl Runtime {
                 self.app.start_planning(task);
             }
             Request::Implement { plan, fresh } => {
-                if let Err(error) = self.finish_planning(fresh).await {
-                    self.app.implementation_blocked(plan, &error);
-                } else {
-                    if fresh {
-                        self.app.set_session_id(self.convo.session_id().to_string());
-                    }
-                    self.app.rebind(self.convo.submitter());
-                    self.app.implement_plan(plan, fresh);
-                }
+                let implementer = self.agent_state();
+                hand_off_approved(&mut self.app, &mut self.convo, implementer, plan, fresh).await;
             }
             Request::WithdrawPending { id, edit } => {
                 let result = self.convo.withdraw_pending(&id);
@@ -370,6 +413,7 @@ impl Runtime {
             Request::Update(version) => {
                 // Manual update owns stdout/stderr for download progress. Resume
                 // this same session regardless of the install outcome.
+                self.screen.erase_tail(&mut std::io::stdout().lock())?;
                 self.input.pause();
                 super::terminal::restore();
                 let result = crate::update::install_confirmed(&version).await;
@@ -386,8 +430,8 @@ impl Runtime {
             Request::Fork => self.fork().await?,
             Request::Rewind(source, point) => self.rewind(&source, &point).await?,
             Request::Edit(seed) => self.edit(&seed)?,
-            Request::LoginPicker => self.login(None).await,
-            Request::Login { renew } => self.login(Some(renew)).await,
+            Request::LoginPicker => self.login(None).await?,
+            Request::Login { renew } => self.login(Some(renew)).await?,
             // A second `/usage` while one is in flight is answered by the first.
             Request::ShellJobs(None) => self.app.show_shell_jobs(&self.convo.shell_jobs()),
             Request::ShellJobStatus(id) => self
@@ -411,70 +455,86 @@ impl Runtime {
         Ok(())
     }
 
-    async fn login(&mut self, direct: Option<bool>) {
+    async fn login(&mut self, direct: Option<bool>) -> Result<()> {
         use super::login::{api_key, choose, Target};
         use sakanacode_core::{model_catalog, providers};
-        let result = async {
-            let target = match direct {
-                Some(_) => Target::ChatGpt,
-                None => choose(&mut self.guard, &mut self.term_rx).await?,
-            };
-            match target {
-                Target::ChatGpt => self.chatgpt_login(direct.unwrap_or(false)).await,
-                Target::Api(provider) => {
-                    // A respawn (e.g. permission mode) must not bind this history
-                    // to a replacement key for the same provider behind /model.
-                    anyhow::ensure!(
-                        self.convo.is_pristine()
-                            || providers::selection(&self.app.client_settings().model)
-                                .is_ok_and(|(current, _)| current.id != provider.id),
-                        "Open a fresh OMS session to change this provider's credentials"
-                    );
-                    let same_provider = providers::selection(&self.app.client_settings().model)
-                        .is_ok_and(|(current, _)| current.id == provider.id);
-                    let stored = api_key(&mut self.guard, &mut self.term_rx, &provider).await?;
-                    if same_provider || self.app.signed_out() {
-                        self.app.provider_blocked =
-                            Some("Use /model to select a model before sending a prompt.".into());
+        if self.alt.is_some() {
+            self.close_alt();
+        }
+        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        let result = {
+            // Borrow the alternate screen while RawGuard keeps raw mode,
+            // bracketed paste, stderr redirection, and main-screen keyboard
+            // flags active.
+            let mut guard = AltScreen::enter()?;
+            async {
+                let target = match direct {
+                    Some(_) => Target::ChatGpt,
+                    None => choose(&mut guard, &mut self.term_rx).await?,
+                };
+                match target {
+                    Target::ChatGpt => {
+                        self.chatgpt_login(&mut guard, direct.unwrap_or(false))
+                            .await
                     }
-                    // Only a catalog GET, never an inference call. Don't print
-                    // provider-supplied error bodies next to credential prompts.
-                    let fetched = super::login::wait(
-                        &mut self.guard,
-                        &mut self.term_rx,
-                        "Loading provider models · esc skip",
-                        async {
-                            model_catalog::refresh_provider(&provider)
-                                .await
-                                .map_err(anyhow::Error::from)
-                        },
-                    )
-                    .await;
-                    self.app.seed_catalog();
-                    let detail = if matches!(fetched, Ok(Some(ref ids)) if !ids.is_empty()) {
-                        "Use /model to select a model."
-                    } else {
-                        "Catalog unavailable. Use /model provider/model with a known model ID."
-                    };
-                    Ok(format!("{stored} for {}. {detail}", provider.id))
+                    Target::Api(provider) => {
+                        // A respawn (e.g. permission mode) must not bind this history
+                        // to a replacement key for the same provider behind /model.
+                        anyhow::ensure!(
+                            self.convo.is_pristine()
+                                || providers::selection(&self.app.client_settings().model)
+                                    .is_ok_and(|(current, _)| current.id != provider.id),
+                            "Open a fresh OMS session to change this provider's credentials"
+                        );
+                        let same_provider = providers::selection(&self.app.client_settings().model)
+                            .is_ok_and(|(current, _)| current.id == provider.id);
+                        let stored = api_key(&mut guard, &mut self.term_rx, &provider).await?;
+                        if same_provider || self.app.signed_out() {
+                            self.app.provider_blocked = Some(
+                                "Use /model to select a model before sending a prompt.".into(),
+                            );
+                        }
+                        // Only a catalog GET, never an inference call. Don't print
+                        // provider-supplied error bodies next to credential prompts.
+                        let fetched = super::login::wait(
+                            &mut guard,
+                            &mut self.term_rx,
+                            "Loading provider models · esc skip",
+                            async {
+                                model_catalog::refresh_provider(&provider)
+                                    .await
+                                    .map_err(anyhow::Error::from)
+                            },
+                        )
+                        .await;
+                        self.app.seed_catalog();
+                        let detail = if matches!(fetched, Ok(Some(ref ids)) if !ids.is_empty()) {
+                            "Use /model to select a model."
+                        } else {
+                            "Catalog unavailable. Use /model provider/model with a known model ID."
+                        };
+                        Ok(format!("{stored} for {}. {detail}", provider.id))
+                    }
                 }
             }
-        }
-        .await;
+            .await
+        };
+        // Confirmation on the temporary screen must not submit the composer.
+        self.input.pause();
+        while self.term_rx.try_recv().is_ok() {}
+        self.input.resume();
+        self.resize_hold = None;
         self.screen.reset();
         self.refresh_size();
         match result {
             Ok(message) => self.app.note(format!("· {message}")),
             Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
         }
-        // Confirmation on the temporary screen must not submit the composer.
-        self.input.pause();
-        while self.term_rx.try_recv().is_ok() {}
-        self.input.resume();
+        Ok(())
     }
 
-    async fn chatgpt_login(&mut self, renew: bool) -> Result<String> {
-        let models = super::login::run(&mut self.guard, &mut self.term_rx, renew).await?;
+    async fn chatgpt_login(&mut self, guard: &mut AltScreen, renew: bool) -> Result<String> {
+        let models = super::login::run(guard, &mut self.term_rx, renew).await?;
         if !self.app.login_keeps_destination() && !self.convo.is_pristine() {
             // Register the subscription for /model and future launches. Only an
             // explicit model selection may move an existing conversation to it.
@@ -510,10 +570,6 @@ impl Runtime {
         Ok(message)
     }
 
-    async fn finish_planning(&mut self, fresh: bool) -> Result<()> {
-        self.convo.finish_planning(self.agent_state()?, fresh).await
-    }
-
     fn agent_state(&self) -> Result<sakanacode_core::agent::AgentState> {
         Ok(self.agent_state_for(self.client()?))
     }
@@ -530,9 +586,13 @@ impl Runtime {
         .with_task_checklist()
     }
 
-    /// The app already reset the transcript. The next frame replaces the
-    /// previous chat in place, without clearing the shell's own scrollback.
+    /// `/clear`, Codex semantics: hard-wipe the terminal — visible screen AND
+    /// scrollback — and start a NEW chat under a fresh session id. The app
+    /// already reset its transcript to the banner; the wipe homes the cursor
+    /// and forgets the painted state, so the next draw flushes that banner as
+    /// the fresh header from the top row.
     fn clear(&mut self) -> Result<()> {
+        self.screen.hard_clear(&mut std::io::stdout().lock())?;
         self.convo = self.spawn(self.client()?);
         self.app.set_session_id(self.convo.session_id().to_string());
         self.app.rebind(self.convo.submitter());
@@ -545,6 +605,7 @@ impl Runtime {
     /// Nothing is sent here: the composer is the user's prompt, and Enter is
     /// what sends it.
     fn edit(&mut self, seed: &str) -> Result<()> {
+        self.screen.erase_tail(&mut std::io::stdout().lock())?;
         self.input.pause();
         super::terminal::restore();
         let outcome = super::editor::open_editor(seed);
@@ -552,6 +613,7 @@ impl Runtime {
         // Drain any key release that arrived before the input thread parked.
         while self.term_rx.try_recv().is_ok() {}
         self.input.resume();
+        self.resize_hold = None;
         self.screen.reset();
         self.refresh_size();
         resume_res?;
@@ -573,24 +635,40 @@ impl Runtime {
                 .note("· No past sessions in this workspace yet".to_string());
             return Ok(());
         }
-        self.guard.prepare_picker()?;
-        let picked = session_picker::run(
-            &mut self.guard,
-            &mut self.term_rx,
-            sessions,
-            Some(self.convo.session_id().to_string()),
-            session_picker::Context::InSession,
-            &self.workspace_label,
-        )
-        .await?;
+        // Wipe the tail before the alt screen takes over: left in place, the
+        // composer and status line would stay behind as dead scrollback
+        // under a UI that has moved on.
+        if self.alt.is_some() {
+            self.close_alt();
+        }
+        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        let picked = {
+            let mut guard = AltScreen::enter()?;
+            session_picker::run(
+                &mut guard,
+                &mut self.term_rx,
+                sessions,
+                Some(self.convo.session_id().to_string()),
+                session_picker::Context::InSession,
+                &self.workspace_label,
+            )
+            .await
+        };
+        // A stray key release or extra Esc from closing the picker must not
+        // land in the composer or arm double-Esc rewind.
+        self.input.pause();
+        while self.term_rx.try_recv().is_ok() {}
+        self.input.resume();
+        self.resize_hold = None;
         self.screen.reset();
         self.refresh_size();
-        match resumption(picked, self.convo.session_id()) {
+        match resumption(picked?, self.convo.session_id()) {
             Resumption::AlreadyHere => {
                 self.app.note("· Already on this session".to_string());
             }
-            // Opened before the current one closes, so a session held by
-            // another process leaves this one untouched.
+            // Open the new session before closing the old one. The next
+            // inline draw appends its banner and replay to native history;
+            // a session picker is not a terminal clear request.
             Resumption::Switch(id) => {
                 let opened = async {
                     let mut settings =
@@ -668,7 +746,6 @@ impl Runtime {
             Ok(convo) => {
                 std::mem::replace(&mut self.convo, convo).shutdown().await;
                 self.app.rebind(self.convo.submitter());
-                self.screen.reset();
                 self.app
                     .show_rewound_session(self.convo.session_id().to_owned());
             }
@@ -724,6 +801,9 @@ impl Runtime {
             Ok(convo) => self.convo = convo,
             // Another process took the session in between: carry on in a new one.
             Err(in_use) => {
+                if self.alt.is_some() {
+                    self.close_alt();
+                }
                 self.convo = self.spawn(client);
                 self.app.set_session_id(self.convo.session_id().to_string());
                 self.app.reset_transcript();
@@ -794,8 +874,20 @@ impl Runtime {
         }
     }
 
-    /// Restore the caller's terminal before printing any exit notes.
-    fn shutdown(self) -> App {
+    /// The exit frame (the loop's draw sits at its TOP, so blocks committed
+    /// on the quitting event flush here), then the terminal restore.
+    /// Best-effort: a dying stdout must not skip the restore. Returns the
+    /// app for the exit notes.
+    fn shutdown(mut self) -> App {
+        if self.alt.is_some() {
+            self.close_alt();
+        }
+        let _ = draw_exit_frame_at(
+            &mut self.app,
+            &mut self.screen,
+            &mut std::io::stdout().lock(),
+            self.size,
+        );
         drop(self.convo);
         drop(self.guard);
         self.app
@@ -814,8 +906,11 @@ async fn prepare_client(settings: &mut ClientSettings, fresh: bool) -> Result<Ll
     Ok(client)
 }
 
-/// The session event loop. Chat, tool details and the in-session picker
-/// share one alternate screen, including while a response is streaming.
+/// The session event loop.
+///
+/// The chat runs inline on the main buffer so finalized transcript lands in
+/// real scrollback. Full-screen pickers (`/resume`, `/login`) and the Ctrl+O
+/// tool viewer temporarily borrow the alternate screen after erasing the tail.
 pub(crate) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
@@ -834,8 +929,7 @@ pub(crate) async fn run(
     let middleware_notes = super::middleware_notes(&cwd);
     let workspace_label = super::app::workspace_label(&cwd);
 
-    let (term_tx, term_rx) = mpsc::unbounded_channel::<CtEvent>();
-    let mut term_rx = TerminalEvents::new(term_rx);
+    let (term_tx, mut term_rx) = mpsc::unbounded_channel::<CtEvent>();
     let mut input: Option<super::input::InputHandle> = None;
 
     // `resume` with no id: the selector runs BEFORE anything is spawned, on
@@ -862,6 +956,12 @@ pub(crate) async fn run(
                     &workspace_label,
                 )
                 .await;
+                // Park the input thread BEFORE restoring cooked mode so it
+                // never reads against a non-raw terminal or steals a trust
+                // prompt reply below.
+                if let Some(input) = &input {
+                    input.pause();
+                }
                 drop(picker_guard);
                 match picked? {
                     session_picker::Picked::Session(id) => super::Resume::Session(id),
@@ -918,10 +1018,7 @@ pub(crate) async fn run(
     };
 
     // Spawn before raw mode: a trust question is ordinary terminal input, and
-    // the input reader started by the picker must not take it.
-    if let Some(input) = &input {
-        input.pause();
-    }
+    // the input reader started by the launch picker is already paused above.
     // A named resume binds its session at spawn, exactly like the respawn
     // `/resume` performs later; everything else starts fresh.
     let convo = match &resume {
@@ -942,15 +1039,20 @@ pub(crate) async fn run(
             engine.builder.clone(),
             Arc::clone(&store),
         ),
-    };
-    if let Some(input) = &input {
-        input.resume();
-    }
-    let convo = convo?;
+    }?;
     let session_id = convo.session_id().to_string();
 
-    let guard = TerminalGuard::new()?;
-    let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
+    let guard = RawGuard::new()?;
+    let input = match input {
+        Some(input) => {
+            // Drain any stray key release or double-Esc from closing the
+            // launch picker before resuming the reader under raw mode.
+            while term_rx.try_recv().is_ok() {}
+            input.resume();
+            input
+        }
+        None => super::input::spawn_thread(term_tx.clone()),
+    };
 
     let (selected, _) = sakanacode_core::providers::selection(&settings.model)?;
     let prefetched =
@@ -1006,6 +1108,7 @@ pub(crate) async fn run(
         screen: Screen::new(),
         size,
         guard,
+        alt: None,
         input,
         term_rx,
         models_rx,
@@ -1041,6 +1144,71 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fresh_approved_plan_is_handed_off_even_if_the_next_display_flush_fails() {
+        use super::super::app::test_support::{mk_in, turn_id};
+        use sakanacode_core::agent::AgentState;
+        use sakanacode_core::protocol::EventMsg;
+        use std::io::{self, Write};
+
+        struct BrokenDisplay;
+        impl Write for BrokenDisplay {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("simulated display flush failure"))
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut app = mk_in(workspace.path().to_owned());
+        let mut screen = Screen::new();
+        draw_frame_at(&mut app, &mut screen, &mut Vec::new(), (80, 24)).unwrap();
+        let cwd = workspace.path();
+        let mut convo =
+            Conversation::spawn(AgentState::planner(LlmClient::new_null(), cwd)).unwrap();
+        let original_id = convo.session_id().to_owned();
+        let seed = convo
+            .submitter()
+            .user_input_with_options("investigate fixture".to_owned(), Default::default());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = convo.next_event().await {
+                if event.id == seed && event.msg.ends_turn() {
+                    return;
+                }
+            }
+            panic!("planner closed without persisting its turn");
+        })
+        .await
+        .expect("the fixture planner should be idle");
+        let implementer = AgentState::default_with_client(LlmClient::new_null()).with_cwd(cwd);
+        hand_off_approved(
+            &mut app,
+            &mut convo,
+            Ok(implementer),
+            "reviewed fixture step".into(),
+            true,
+        )
+        .await;
+        assert_ne!(convo.session_id(), original_id);
+        let submitted = turn_id(&app).expect("the approved input was submitted");
+        assert!(draw_frame_at(&mut app, &mut screen, &mut BrokenDisplay, (80, 24)).is_err());
+
+        // The destination really received it, independent of a working TTY.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = convo.next_event().await {
+                if event.id == submitted && matches!(event.msg, EventMsg::TurnStarted) {
+                    return;
+                }
+            }
+            panic!("destination closed before the submitted turn started");
+        })
+        .await
+        .expect("new session should receive the reviewed plan");
+        convo.shutdown().await;
+    }
 
     #[test]
     fn only_the_last_painted_selection_and_geometry_can_confirm_an_update() {

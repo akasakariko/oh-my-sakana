@@ -76,8 +76,6 @@ pub struct Composer {
     pub(crate) text: String,
     /// Byte index into `text`; always on a char boundary.
     pub(crate) cursor: usize,
-    /// Selected bytes in the draft (never display columns or a partial paste label).
-    selected: Option<Range<usize>>,
     /// Undo snapshots of `(text, cursor, labels)`, oldest first.
     undo: Vec<(String, usize, Labels)>,
     /// Whether the last mutation was a plain insertion. A run of typing takes
@@ -104,7 +102,6 @@ impl Composer {
         Self {
             text: String::new(),
             cursor: 0,
-            selected: None,
             undo: Vec::new(),
             coalescing: false,
             goal_col: None,
@@ -112,52 +109,6 @@ impl Composer {
             labels: Vec::new(),
             away: None,
         }
-    }
-
-    pub(super) fn selection(&self) -> Option<Range<usize>> {
-        self.selected.clone()
-    }
-
-    /// Copy the underlying text of selected paste chips, never image data or
-    /// placeholders. Keep the selection itself in display-buffer bytes.
-    pub(super) fn selected_text(&self) -> Option<String> {
-        let text = self.expand_labels(self.selection()?, false);
-        (!text.is_empty()).then_some(text)
-    }
-
-    /// Select whole graphemes. A labelled paste remains one editing unit.
-    pub(super) fn mouse_cell(&self, row: Range<usize>, column: usize) -> Option<Range<usize>> {
-        let text = self.text.get(row.clone())?;
-        let mut x = 0;
-        for (i, grapheme) in text.grapheme_indices(true) {
-            x += cols(grapheme);
-            if x > column {
-                let start = row.start + i;
-                return Some(
-                    self.out_of_label(start, true)
-                        ..self.out_of_label(start + grapheme.len(), false),
-                );
-            }
-        }
-        let pos = self.out_of_label(row.end, false);
-        Some(pos..pos)
-    }
-
-    pub(super) fn mouse_select(&mut self, range: Range<usize>, backwards: bool) {
-        // A soft-wrapped label can straddle a viewport or indent boundary.
-        let range = if range.is_empty() {
-            let at = self.out_of_label(range.start, backwards);
-            at..at
-        } else {
-            self.out_of_label(range.start, true)..self.out_of_label(range.end, false)
-        };
-        self.cursor = if backwards { range.start } else { range.end };
-        self.selected = (!range.is_empty()).then_some(range);
-        self.moved();
-    }
-
-    pub(super) fn deselect(&mut self) {
-        self.selected = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -221,7 +172,6 @@ impl Composer {
     /// the Esc/Ctrl+C path, where the whole point is that a mis-hit is
     /// recoverable.
     pub fn reset(&mut self) {
-        self.deselect();
         self.snapshot();
         self.text.clear();
         self.labels.clear();
@@ -231,7 +181,6 @@ impl Composer {
     /// Clear after the buffer's contents were SUBMITTED. No undo step: the
     /// text did not vanish, it became a turn, and `Up` is how it comes back.
     pub fn clear_submitted(&mut self) {
-        self.deselect();
         self.text.clear();
         self.cursor = 0;
         self.undo.clear();
@@ -254,7 +203,6 @@ impl Composer {
             pastes: std::mem::take(&mut self.pastes),
             labels: std::mem::take(&mut self.labels),
         };
-        self.deselect();
         self.away = None;
         self.moved();
         Some(draft)
@@ -263,7 +211,6 @@ impl Composer {
     /// Restore a previously stashed draft (text, cursor, undo history, and
     /// attachments).
     pub(super) fn restore_draft(&mut self, draft: Draft) {
-        self.deselect();
         self.text = draft.text;
         self.cursor = draft.cursor.min(self.text.len());
         self.undo = draft.undo;
@@ -283,7 +230,6 @@ impl Composer {
 
     /// Replace the whole buffer, cursor at the end.
     pub fn set(&mut self, text: String) {
-        self.deselect();
         self.snapshot();
         let labels = match &self.away {
             Some((draft, labels)) if *draft == text => labels.clone(),
@@ -318,12 +264,11 @@ impl Composer {
     }
 
     pub fn insert(&mut self, s: &str) {
-        let range = self.selected.take().unwrap_or(self.cursor..self.cursor);
-        if !range.is_empty() || !self.coalescing {
+        if !self.coalescing {
             self.snapshot();
         }
-        let start = range.start;
-        self.splice(range, s);
+        let start = self.cursor;
+        self.splice(start..start, s);
         self.cursor = start + s.len();
         self.coalescing = true;
         self.goal_col = None;
@@ -354,7 +299,7 @@ impl Composer {
     }
 
     fn insert_label(&mut self, label: String, paste: Paste) {
-        let at = self.selected.as_ref().map_or(self.cursor, |r| r.start);
+        let at = self.cursor;
         self.insert_paste(&label);
         self.labels.push((at, self.pastes.len()));
         self.labels.sort_unstable();
@@ -501,33 +446,6 @@ impl Composer {
     }
 
     pub fn apply(&mut self, edit: Edit) {
-        // Replacing a selection is one undoable edit, regardless of drag direction.
-        if let Some(range) = self.selection() {
-            match edit {
-                Edit::Backspace
-                | Edit::DeleteForward
-                | Edit::DeleteWordBack
-                | Edit::KillToLineStart
-                | Edit::KillToLineEnd => {
-                    self.snapshot();
-                    self.deselect();
-                    self.cursor = range.start;
-                    self.splice(range, "");
-                    return;
-                }
-                Edit::Left | Edit::Right => {
-                    let pos = if edit == Edit::Left {
-                        range.start
-                    } else {
-                        range.end
-                    };
-                    self.mouse_select(pos..pos, false);
-                    return;
-                }
-                Edit::Insert(_) => {} // insert replaces the range, including for a paste
-                _ => self.deselect(),
-            }
-        }
         match edit {
             Edit::Insert(c) => self.insert(c.encode_utf8(&mut [0; 4])),
             Edit::Backspace => self.backspace(),
@@ -549,7 +467,6 @@ impl Composer {
 
     /// Step back one edit. Returns whether anything was taken back.
     pub fn undo(&mut self) -> bool {
-        self.deselect();
         let Some((text, cursor, labels)) = self.undo.pop() else {
             return false;
         };
@@ -604,7 +521,6 @@ impl Composer {
     /// Returns `false` when there is no row above — the caller reads that as
     /// "this Up was not a cursor move", and steps the prompt history instead.
     pub fn move_up(&mut self, rows: &[Range<usize>]) -> bool {
-        self.deselect();
         let row = self.cursor_row(rows);
         if row == 0 {
             return false;
@@ -616,7 +532,6 @@ impl Composer {
     /// Move one row down, keeping the cursor's column. `false` when there is
     /// no row below (see [`Composer::move_up`]).
     pub fn move_down(&mut self, rows: &[Range<usize>]) -> bool {
-        self.deselect();
         let row = self.cursor_row(rows);
         if row + 1 >= rows.len() {
             return false;
@@ -1185,32 +1100,5 @@ mod tests {
         assert_eq!(c.text, "worl");
         assert!(c.undo());
         assert_eq!(c.text, "world");
-    }
-
-    #[test]
-    fn draft_stash_and_swap_clear_selection_before_typing() {
-        let mut c = Composer::new();
-        c.insert("alpha beta");
-        c.mouse_select(0..5, false);
-        assert_eq!(c.selection(), Some(0..5));
-
-        let stashed = c.take_draft().unwrap();
-        assert!(c.selection().is_none());
-        c.insert("new");
-        assert_eq!(c.text, "new");
-
-        c.mouse_select(0..3, false);
-        assert_eq!(c.selection(), Some(0..3));
-        let swapped = c.swap_draft(stashed).unwrap();
-        assert!(c.selection().is_none());
-        c.insert("!");
-        assert_eq!(c.text, "alpha! beta");
-
-        c.mouse_select(0..5, false);
-        c.take_draft();
-        c.restore_draft(swapped);
-        assert!(c.selection().is_none());
-        c.insert("!");
-        assert_eq!(c.text, "new!");
     }
 }

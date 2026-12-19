@@ -30,7 +30,6 @@
 
 use std::path::Path;
 
-use super::input::TerminalEvents;
 use crate::sessions::{PreviewLine, SessionSummary};
 use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -38,8 +37,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use sakanacode_core::session::store::SessionStore;
+use tokio::sync::mpsc;
 
-use super::terminal::TerminalGuard;
+use super::terminal::FullScreen;
 use super::theme;
 use super::toolcard::clip_row;
 use super::ui;
@@ -261,14 +261,6 @@ impl SessionPicker {
         match ev {
             // Press only: Kitty-protocol terminals also send Release/Repeat.
             CtEvent::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
-            CtEvent::Mouse(mouse) => {
-                match mouse.kind {
-                    crossterm::event::MouseEventKind::ScrollUp => self.move_sel(-1),
-                    crossterm::event::MouseEventKind::ScrollDown => self.move_sel(1),
-                    _ => {}
-                }
-                None
-            }
             // The search field is one line: a paste's line breaks are dropped.
             CtEvent::Paste(text) => {
                 text.chars()
@@ -823,9 +815,9 @@ fn short_session_id(id: &str) -> String {
 ///
 /// The loop is deliberately plain — no ticks, no animation: the screen only
 /// changes when a key does something, so it repaints on input alone.
-pub async fn run(
-    guard: &mut TerminalGuard,
-    term_rx: &mut TerminalEvents,
+pub(super) async fn run(
+    guard: &mut impl FullScreen,
+    term_rx: &mut mpsc::UnboundedReceiver<CtEvent>,
     sessions: Vec<SessionSummary>,
     current_id: Option<String>,
     context: Context,

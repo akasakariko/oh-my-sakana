@@ -346,8 +346,8 @@ fn usage(app: &mut App, _args: &str) {
 }
 
 /// `/clear`, with Codex semantics: the transcript drops to the banner, the
-/// context gate resets with the conversation, and `tui::run` is asked to
-/// spawn a new chat without touching the shell buffer.
+/// context gate resets with the conversation, and `tui::run` hard-clears the
+/// terminal and spawns a new chat.
 fn clear(app: &mut App, _args: &str) {
     app.reset_transcript();
     app.request = Some(Request::Clear);

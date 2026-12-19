@@ -6,9 +6,6 @@
 //! anyone types are one burst, and a burst that reads as a paste is handed
 //! on as a single `Paste` event — the same event a bracketed paste produces.
 
-mod queue;
-pub(super) use queue::TerminalEvents;
-
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -82,8 +79,16 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
         Condvar::new(),
     ));
     let thread_state = Arc::clone(&state);
+    let (ready, initialized) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let _alive = AliveGuard(Arc::clone(&thread_state));
+        // Crossterm installs its SIGWINCH source lazily on the reader's
+        // first poll. Register it before the main thread takes its initial
+        // geometry and displays the first frame; a resize immediately after
+        // that frame must not be lost while this reader is being scheduled.
+        // poll caches an already-ready event; only the loop below consumes it.
+        let _ = event::poll(Duration::ZERO);
+        let _ = ready.send(());
         // Blocks on each read; ends when a read errors or the receiver drops.
         let mut pasted_at: Option<Instant> = None;
         loop {
@@ -108,14 +113,9 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
             let Ok(ev) = event::read() else {
                 break;
             };
-            // Mouse capture also produces pointer motion on some terminals.
-            // Never schedule a full redraw just because the pointer moved.
-            if matches!(&ev, CtEvent::Mouse(m) if !matches!(m.kind,
-                event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown
-                | event::MouseEventKind::Down(event::MouseButton::Left)
-                | event::MouseEventKind::Drag(event::MouseButton::Left)
-                | event::MouseEventKind::Up(event::MouseButton::Left)))
-            {
+            // Mouse capture is disabled; ignore any stray mouse reports so
+            // they never trigger redundant repaints.
+            if matches!(&ev, CtEvent::Mouse(_)) {
                 continue;
             }
             // Keys right behind a paste are the rest of it, arriving late.
@@ -149,6 +149,7 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
             }
         }
     });
+    let _ = initialized.recv();
     InputHandle { state }
 }
 
