@@ -1,0 +1,73 @@
+name: Performance record
+
+# Weekly benchmark record (startup, memory, long-transcript scrolling).
+# Deliberately not a PR gate: runner noise makes tight thresholds flaky,
+# so scripts/perf_bench.py only warns past loose ceilings and the JSON
+# record is kept as an artifact for comparing medians over time.
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: perf-record
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: x86_64-unknown-linux-gnu,wasm32-wasip1
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: cli
+        shared-key: perf-record
+    - name: Install cargo-component
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-component
+    # Same embedded-module build as rust_codehealth.yml: core embeds the
+    # components at compile time.
+    - name: Build std modules
+      env:
+        CARGO_TARGET_DIR: ${{ github.workspace }}/std_modules/target
+      run: |
+        set -eu
+        for manifest in std_modules/*/Cargo.toml; do
+          dir=$(dirname "$manifest")
+          name=$(basename "$dir")
+          cargo component build --release --manifest-path "$manifest"
+          cp "$CARGO_TARGET_DIR/wasm32-wasip1/release/$name.wasm" "$dir/$name.wasm"
+          ln -sf "../../std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm"
+          ln -sf "../../std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
+        done
+    - name: Build release CLI
+      run: cargo build --release --locked --manifest-path cli/Cargo.toml
+    - name: Record performance
+      run: |
+        python3 scripts/perf_bench.py cli/target/release/oms --out perf.json \
+          | tee perf-summary.json
+        {
+          echo '## Performance record'
+          echo
+          echo '```json'
+          cat perf.json
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+    - name: Upload record
+      uses: actions/upload-artifact@v7
+      with:
+        name: perf-record-${{ github.run_id }}
+        path: perf.json
+        retention-days: 90
+        if-no-files-found: error

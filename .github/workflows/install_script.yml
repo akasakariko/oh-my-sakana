@@ -42,7 +42,9 @@ jobs:
       - name: Test the install script
         env:
           SHELLS: ${{ matrix.shells }}
-        run: cli/install_test.sh $SHELLS
+        run: |
+          # shellcheck disable=SC2086 # SHELLS is a space-separated shell list
+          cli/install_test.sh $SHELLS
       - name: Check release tag validation
         run: sh cli/release_metadata_test.sh
 

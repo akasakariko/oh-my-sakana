@@ -772,20 +772,12 @@ fn message_count_from_len(len: usize) -> u32 {
 /// Compile any not-yet-compiled embedded Wasm handlers for a hook point in
 /// parallel on blocking worker threads before running them sequentially.
 async fn warm_handlers(handlers: &[MiddlewareImpl]) {
-    let uncompiled: Vec<WasmImpl> = handlers
-        .iter()
-        .filter_map(|imp| match imp {
-            MiddlewareImpl::Wasm(wasm) if !wasm.is_compiled() => Some(wasm.clone()),
-            MiddlewareImpl::Wasm(_) | MiddlewareImpl::Builtin(_) => None,
-        })
-        .collect();
-    if uncompiled.len() <= 1 {
-        return;
-    }
-    let tasks = uncompiled
-        .into_iter()
-        .map(|wasm| tokio::task::spawn_blocking(move || wasm.ensure_compiled()));
-    let _ = futures::future::join_all(tasks).await;
+    let cold = handlers.iter().filter_map(|imp| match imp {
+        MiddlewareImpl::Wasm(wasm) if !wasm.is_compiled() => Some(wasm.ensure_compiled()),
+        MiddlewareImpl::Wasm(_) | MiddlewareImpl::Builtin(_) => None,
+    });
+    // The actual invocation reports any cached compilation error.
+    let _ = futures::future::join_all(cold).await;
 }
 
 fn tool_after_payload(
@@ -1038,6 +1030,40 @@ mod tests {
             lease.remove(&module_id);
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_single_cold_handler_uses_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let embedded = &crate::std_modules::MIDDLEWARE[0];
+            let wasm = WasmImpl::embedded(embedded.manifest().unwrap(), embedded.wasm()).unwrap();
+            let handlers = [MiddlewareImpl::Wasm(wasm.clone())];
+            let (started, busy) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            busy.await.unwrap();
+            let warmup = warm_handlers(&handlers);
+            tokio::pin!(warmup);
+            let queued = futures::poll!(warmup.as_mut()).is_pending();
+            let still_cold = !wasm.is_compiled();
+            drop(release);
+            assert!(
+                queued && still_cold,
+                "cold work must wait for the blocking pool"
+            );
+            warmup.await;
+            blocker.await.unwrap();
+            assert!(wasm.is_compiled());
+            wasm.ensure_compiled().await.unwrap();
+        });
     }
 
     #[test]

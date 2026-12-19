@@ -280,8 +280,16 @@ impl Impl {
         self.compiled.is_compiled()
     }
 
-    pub(super) fn ensure_compiled(&self) {
-        let _ = self.compiled.get_or_compile();
+    pub(super) async fn ensure_compiled(&self) -> Result<(), InvokeError> {
+        if self.is_compiled() {
+            return self.compiled.get_or_compile().map(|_| ());
+        }
+        let compiled = Arc::clone(&self.compiled);
+        tokio::task::spawn_blocking(move || compiled.get_or_compile().map(|_| ()))
+            .await
+            .map_err(|error| InvokeError::Runner {
+                error: format!("middleware compile worker: {error}"),
+            })?
     }
 
     /// Set configured values overlaid on the manifest parameter defaults.
@@ -341,6 +349,11 @@ impl Impl {
                 .memory_mb
                 .unwrap_or(DEFAULT_MEMORY_MB),
         );
+        // Slash command discovery can invoke a component without warming a hook group.
+        // A cold compile (or waiting for another one) must never occupy an async worker.
+        if !self.is_compiled() {
+            self.ensure_compiled().await?;
+        }
         let pre = self.compiled.get_or_compile()?;
         let preopen_roots = if embedded_skips_preopens(self.manifest.source()) {
             &[]

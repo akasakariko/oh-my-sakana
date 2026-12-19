@@ -11,7 +11,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 #[derive(Clone, Debug)]
 pub(super) struct MiddlewareRegistry {
     entries: Vec<MiddlewareImpl>,
-    /// Pre-sorted handler lists per standard hook point.
+    // Publicly registered native middlewares may change handles/priority between hooks.
+    has_native_extension: bool,
+    /// Pre-sorted handler lists for registries with immutable dispatch metadata.
     hook_handlers: HashMap<&'static str, Arc<[MiddlewareImpl]>>,
     /// Results from direct children of the middleware directory.
     user_reports: Vec<ModuleLoadReport>,
@@ -26,6 +28,7 @@ impl MiddlewareRegistry {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
+            has_native_extension: false,
             hook_handlers: HashMap::new(),
             user_reports: Vec::new(),
         }
@@ -33,15 +36,10 @@ impl MiddlewareRegistry {
 
     fn rebuild_hook_index(&mut self) {
         self.hook_handlers.clear();
-        for &point in STANDARD_MIDDLEWARE_HOOKS {
-            let mut matched: Vec<MiddlewareImpl> = self
-                .entries
-                .iter()
-                .filter(|e| e.handles(point))
-                .cloned()
-                .collect();
-            matched.sort_by_key(|m| std::cmp::Reverse(m.priority()));
-            self.hook_handlers.insert(point, Arc::from(matched));
+        if !self.has_native_extension {
+            for &point in STANDARD_MIDDLEWARE_HOOKS {
+                self.hook_handlers.insert(point, self.live_handlers(point));
+            }
         }
     }
 
@@ -57,6 +55,7 @@ impl MiddlewareRegistry {
         if self.contains_id(imp.id()) {
             Err(imp)
         } else {
+            self.has_native_extension |= matches!(&imp, MiddlewareImpl::Builtin(_));
             self.entries.push(imp);
             self.rebuild_hook_index();
             Ok(())
@@ -71,9 +70,13 @@ impl MiddlewareRegistry {
     /// Manifests that contribute a handler at `point`, in invocation order
     /// (priority desc, then registration order).
     pub(super) fn get_handlers(&self, point: &str) -> Arc<[MiddlewareImpl]> {
-        if let Some(cached) = self.hook_handlers.get(point) {
-            return Arc::clone(cached);
-        }
+        self.hook_handlers
+            .get(point)
+            .cloned()
+            .unwrap_or_else(|| self.live_handlers(point))
+    }
+
+    fn live_handlers(&self, point: &str) -> Arc<[MiddlewareImpl]> {
         let mut matched: Vec<MiddlewareImpl> = self
             .entries
             .iter()
@@ -109,6 +112,7 @@ impl MiddlewareRegistry {
     /// registry entry.
     pub(super) fn reload_user_middlewares(&mut self) {
         self.entries.clear();
+        self.has_native_extension = false;
         self.hook_handlers.clear();
         self.user_reports.clear();
         let parameters = super::runtime::configured_parameters();
@@ -176,6 +180,8 @@ impl MiddlewareRegistry {
         &mut self,
         parameters: &crate::project_config::ComponentParametersConfig,
     ) {
+        // Only the private Goals implementation (fixed hooks/priority) and manifest-based
+        // Wasm modules enter through this path. All public native extensions go via register.
         for entry in standard_middlewares() {
             let mut entry = entry.clone();
             if let MiddlewareImpl::Wasm(imp) = &mut entry {
@@ -229,13 +235,26 @@ pub(super) fn shared() -> &'static RwLock<MiddlewareRegistry> {
 
 /// Reload the shared registry without compiling twice on first initialization.
 pub(super) fn reload_shared() -> Vec<ModuleLoadReport> {
-    if let Some(lock) = REGISTRY.get() {
+    reload_registry(&REGISTRY, MiddlewareRegistry::default)
+}
+
+fn reload_registry<F>(cell: &OnceLock<RwLock<MiddlewareRegistry>>, load: F) -> Vec<ModuleLoadReport>
+where
+    F: FnOnce() -> MiddlewareRegistry,
+{
+    // A missing get() result cannot distinguish an empty cell from an in-progress
+    // first scan. Only skip our explicit reload if we actually performed that scan.
+    let mut load = Some(load);
+    let lock = cell.get_or_init(|| {
+        let initialize = load.take().expect("initializer runs at most once");
+        RwLock::new(initialize())
+    });
+    if let Some(reload) = load {
         let mut registry = lock.write().expect("middleware registry poisoned");
-        registry.reload_user_middlewares();
+        *registry = reload();
         return registry.user_reports().to_vec();
     }
-    shared()
-        .read()
+    lock.read()
         .expect("middleware registry poisoned")
         .user_reports()
         .to_vec()
@@ -246,6 +265,121 @@ mod tests {
     use super::*;
     use crate::middleware::POINT_TOOL_AFTER_EXECUTE;
     use std::path::Path;
+
+    #[test]
+    fn registered_native_hooks_reflect_live_membership_and_priority() {
+        use crate::middleware::{
+            Middleware, MiddlewareAction, MiddlewareEventPayload, MiddlewarePointAudit,
+            MiddlewareState, MiddlewareTurnContext, POINT_MODEL_BEFORE_CALL,
+        };
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+        struct Dynamic {
+            enabled: Arc<AtomicBool>,
+            priority: Arc<AtomicI64>,
+        }
+        impl Middleware for Dynamic {
+            fn id(&self) -> &str {
+                "dynamic"
+            }
+            fn description(&self) -> &str {
+                "dynamic fixture"
+            }
+            fn handles(&self, point: &str) -> bool {
+                point == POINT_MODEL_BEFORE_CALL && self.enabled.load(Ordering::Relaxed)
+            }
+            fn priority(&self) -> i64 {
+                self.priority.load(Ordering::Relaxed)
+            }
+            fn invoke_one(
+                &self,
+                _: &str,
+                _: &MiddlewareTurnContext<'_>,
+                _: MiddlewareEventPayload,
+                _: &mut MiddlewareState,
+                _: &mut MiddlewarePointAudit,
+            ) -> Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
+                Box::pin(async { Vec::new() })
+            }
+        }
+
+        let enabled = Arc::new(AtomicBool::new(false));
+        let priority = Arc::new(AtomicI64::new(200));
+        let mut registry = MiddlewareRegistry::new();
+        let goal = crate::middleware::goal::Goals;
+        let goal_id = crate::middleware::goal::ID;
+        let goal_priority = goal.priority();
+        registry.register(goal.into()).unwrap();
+        registry
+            .register(
+                Dynamic {
+                    enabled: Arc::clone(&enabled),
+                    priority: Arc::clone(&priority),
+                }
+                .into(),
+            )
+            .unwrap();
+        let ids = || {
+            registry
+                .get_handlers(POINT_MODEL_BEFORE_CALL)
+                .iter()
+                .map(|entry| entry.id().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(), [goal_id]);
+        enabled.store(true, Ordering::Relaxed);
+        priority.store(goal_priority + 1, Ordering::Relaxed);
+        assert_eq!(ids(), ["dynamic", goal_id]);
+        priority.store(goal_priority - 1, Ordering::Relaxed);
+        assert_eq!(ids(), [goal_id, "dynamic"]);
+        priority.store(goal_priority, Ordering::Relaxed);
+        assert_eq!(ids(), [goal_id, "dynamic"]); // tied priorities preserve registration order
+        enabled.store(false, Ordering::Relaxed);
+        assert_eq!(ids(), [goal_id]);
+    }
+
+    #[test]
+    fn explicit_reload_reads_again_after_another_first_scan() {
+        use std::sync::Barrier;
+        fn snapshot(id: &str) -> MiddlewareRegistry {
+            let mut registry = MiddlewareRegistry::new();
+            registry.user_reports.push(ModuleLoadReport {
+                manifest_path: PathBuf::from(id),
+                module_id: Some(id.to_owned()),
+                error: None,
+            });
+            registry
+        }
+        let cell = OnceLock::new();
+        let scanned = Barrier::new(2);
+        let release = Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                cell.get_or_init(|| {
+                    let old = snapshot("old");
+                    scanned.wait();
+                    release.wait();
+                    RwLock::new(old)
+                });
+            });
+            scanned.wait();
+            assert!(cell.get().is_none()); // another initializer already took the old snapshot
+            threads.spawn(|| release.wait());
+            let reports = reload_registry(&cell, || snapshot("new"));
+            assert_eq!(reports[0].module_id.as_deref(), Some("new"));
+        });
+        assert_eq!(
+            cell.get().unwrap().read().unwrap().user_reports()[0]
+                .module_id
+                .as_deref(),
+            Some("new")
+        );
+        // When the explicit caller itself wins initialization, its one-shot load suffices.
+        let reports = reload_registry(&OnceLock::new(), || snapshot("first"));
+        assert_eq!(reports[0].module_id.as_deref(), Some("first"));
+    }
 
     fn counter_fixture_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/wasm_middleware/counter")

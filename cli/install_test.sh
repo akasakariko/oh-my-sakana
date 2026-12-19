@@ -135,6 +135,7 @@ prepare_fixtures() {
 make_archive() {
   archive_name="$1"
   mkdir "$work/$archive_name"
+  # shellcheck disable=SC2016 # $SAKANA_HOME must expand in the generated script, not here
   printf '#!/bin/sh\necho "%s" > "$SAKANA_HOME/installed"\n' "$archive_name" > "$work/$archive_name/sakana"
   chmod +x "$work/$archive_name/sakana"
   COPYFILE_DISABLE=1 tar -czf "$work/$archive_name.tar.gz" -C "$work/$archive_name" sakana
