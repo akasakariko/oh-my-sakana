@@ -572,6 +572,32 @@ mod tests {
     use crate::retry::MaybeRetryable;
 
     #[test]
+    fn minimax_compaction_does_not_prepare_unsupported_tool_choice_none() {
+        let provider = crate::providers::api_login_choices()
+            .into_iter()
+            .find(|p| p.cache_key() == "builtin/minimax")
+            .unwrap();
+        let client = Client::new(provider.resolved_base_url(), "sk-api-fixture", "MiniMax-M4")
+            .with_provider(&provider)
+            .with_session_id("session");
+        let messages = [Message::user("fixture")];
+        let tools = [ToolSpec::function(
+            "read".into(),
+            "read".into(),
+            serde_json::json!({"type":"object"}),
+        )
+        .unwrap()];
+        let prefix = PreparedPrefix {
+            origin: client.response_origin().unwrap(),
+            session: "session".into(),
+            body: client.build_request_payload(&messages, &tools),
+        };
+        let fallback = client.build_request_payload(&messages, &[]);
+        assert!(fallback.get("tools").is_none() && fallback.get("tool_choice").is_none());
+        assert!(client.for_summary(prefix, &messages, &tools, &[]).is_none());
+    }
+
+    #[test]
     fn prepared_prefix_requires_the_same_transport_and_live_input() {
         let provider = serde_json::from_value::<crate::providers::Provider>(serde_json::json!({"id":"fixture","base_url":"https://one.invalid","reasoning_efforts":[]})).unwrap();
         let client = |url: &str, key: &str| {

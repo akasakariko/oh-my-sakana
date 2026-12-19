@@ -42,9 +42,23 @@ class MiniMaxAPI(ModelAPI):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.posts.append((profile, body))
         input_items = body["input"]
+        # The documented input schema is not symmetric with streamed output.
+        # Follow InputItem.summary / ContentPart.type in the Responses OpenAPI.
+        for item in input_items:
+            content = item.get("content")
+            if isinstance(content, list) and any(part.get("type") not in
+                    {"input_text", "output_text", "input_image", "input_video"} for part in content):
+                return self.send_error(400, "unsupported Responses input content type")
+            if item.get("type") == "reasoning" and ("content" in item or any(
+                    part.get("type") != "summary_text" for part in item.get("summary", []))):
+                return self.send_error(400, "invalid reasoning input item")
+        if body.get("tool_choice", "auto") != "auto":
+            return self.send_error(400, "only tool_choice=auto is supported")
         if not any(i.get("type") == "function_call_output" for i in input_items):
             items = [{"type": "reasoning", "id": "rs_1", "summary": [],
                       "content": [{"type": "reasoning_text", "text": "fixture"}]},
+                     {"type": "reasoning", "id": "rs_2", "summary": [
+                         {"type": "summary_text", "text": "provided fixture summary"}]},
                      {"type": "function_call", "id": "fc_1", "call_id": "mm_1",
                       "name": "read_file", "arguments": '{"path":"note.txt"}'}]
             events = []
@@ -125,7 +139,10 @@ def exercise(binary, root, server):
             assert any(t.get("name") == "read_file" for t in body["tools"])
             assert all(t["type"] == "function" for t in body["tools"])
         items = posts[-1][1]["input"]
-        assert any(i.get("id") == "rs_1" and i["content"][0]["text"] == "fixture" for i in items)
+        reasoning = [i for i in items if i.get("type") == "reasoning"]
+        assert [i["summary"] for i in reasoning] == [[{"type": "summary_text", "text": "provided fixture summary"}]]
+        chain = [i.get("type") for i in items if i.get("type") in {"reasoning", "function_call", "function_call_output"}]
+        assert chain == ["reasoning", "function_call", "function_call_output"]
         assert any(i.get("call_id") == "mm_1" and i.get("type") == "function_call" for i in items)
         assert any(i.get("call_id") == "mm_1" and "fixture file data" in i.get("output", "") for i in items)
         done = next(e for line in result.stdout.splitlines() if (e := json.loads(line))["type"] == "turn.completed")

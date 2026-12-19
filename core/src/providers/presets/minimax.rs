@@ -75,7 +75,7 @@ impl Profile {
 
 // A documented, deliberately small offline catalog rather than an assumed
 // /models endpoint. Every entry supports Responses function tools and effort.
-pub(crate) fn catalog() -> Vec<CatalogEntry> {
+pub(super) fn catalog() -> Vec<CatalogEntry> {
     MODELS
         .into_iter()
         .map(|id| {
