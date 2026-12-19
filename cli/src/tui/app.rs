@@ -18,6 +18,7 @@ mod keys;
 mod mentions;
 mod modal;
 mod modes;
+mod ollama_catalog;
 mod op;
 mod pending;
 mod picker;
@@ -240,6 +241,7 @@ pub struct App {
     tool_view: Option<tool_view::ToolView>,
     /// Models the endpoint offers, fetched once at startup. `None` until
     /// discovery answers; the picker falls back to its static list meanwhile.
+    ollama_catalog: ollama_catalog::Discovery,
     known_models: Option<Vec<String>>,
     /// The model the discovered list gave this session, until it is idle and
     /// moves to it.
@@ -270,6 +272,7 @@ impl App {
         Self {
             submitter,
             pending_login,
+            ollama_catalog: ollama_catalog::Discovery::for_model(&model),
             model,
             model_named,
             provider_blocked: None,
@@ -580,6 +583,7 @@ impl App {
             self.context_status = None;
             self.footer_totals = None;
         }
+        self.ollama_catalog = ollama_catalog::Discovery::for_model(&settings.model);
         self.model = settings.model;
         self.effort = settings.effort;
         self.model_named = settings.model_named;
@@ -692,7 +696,8 @@ impl App {
 
     /// Whether any background UI worker (`/diff`, `@` mentions, `/learn`) is still in flight.
     pub fn needs_background_poll(&self) -> bool {
-        self.learning.is_waiting()
+        self.ollama_catalog.pending()
+            || self.learning.is_waiting()
             || self.mentions.is_busy()
             || matches!(
                 self.modal.as_ref().map(|m| &m.panel),
@@ -702,6 +707,12 @@ impl App {
 
     /// Poll background UI workers without advancing the fish animation frame.
     pub fn poll_background(&mut self) {
+        if self.ollama_catalog.pending() {
+            let eligible = self.provider_blocked.is_none() && !self.signed_out();
+            if self.ollama_catalog.poll(&self.model, eligible) {
+                self.catalog_arrived("ollama");
+            }
+        }
         slash::learn::poll(self);
         self.sync_mentions();
         if let Some(modal) = &mut self.modal {

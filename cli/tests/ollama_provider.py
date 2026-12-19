@@ -21,6 +21,8 @@ SHOW_REMOTE = "owner/workbench:q4"
 FILE_CONTENT = "local fixture payload"
 PROMPT = "Read local-note.txt."
 ANSWER = "Ollama fixture answered."
+OTHER_MODEL = "startup-fixture"
+SEED_PROMPT = "Create the non-Ollama resume fixture."
 CAPABILITIES = {
     MODEL: ["completion", "tools"],
     NO_TOOLS: ["completion"],
@@ -50,7 +52,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if self.path != "/api/tags" or self.headers.get("Authorization") or self.server.other:
             self.server.errors.append(f"unexpected GET {self.path}")
             return self.json_response({"error": "unexpected GET"}, 400)
-        rows = [{"name": name, "model": name, "size": 1234} for name in (*CAPABILITIES, CLOUD)]
+        models = [*CAPABILITIES, CLOUD]
+        if self.server.discovery_alias:
+            models.append(self.server.discovery_alias)
+        rows = [{"name": name, "model": name, "size": 1234} for name in models]
         rows.append({"name": REMOTE, "model": REMOTE, "size": 1234,
                      "remote_model": "another/model:latest", "remote_host": "https://example.invalid"})
         self.json_response({"models": rows})
@@ -62,15 +67,28 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.requests.append(("POST", self.path, self.headers.get("Authorization")))
         try:
+            if self.server.other and self.server.seed_resume_fixture:
+                assert self.path == "/v1/responses"
+                assert self.headers.get("Authorization") == "Bearer unrelated-fixture-canary"
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert payload["model"] == OTHER_MODEL and SEED_PROMPT in json.dumps(payload["input"])
+                events = [
+                    {"type": "response.output_text.delta", "delta": "Synthetic resume fixture."},
+                    {"type": "response.completed", "response": {}},
+                ]
+                wire = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+                return self.response(200, wire.encode(), "text/event-stream")
             assert not self.server.other and self.headers.get("Authorization") is None
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/api/show":
                 wire_model = payload["model"]
                 model = wire_model.removesuffix(":local")
                 self.server.shows.append(model)
-                assert wire_model == model + ":local" and model in CAPABILITIES, wire_model
+                assert wire_model == model + ":local", wire_model
+                capabilities = (CAPABILITIES[MODEL] if model == self.server.discovery_alias
+                                else CAPABILITIES[model])
                 assert not payload.get("verbose")
-                details = {"capabilities": CAPABILITIES[model]}
+                details = {"capabilities": capabilities}
                 # No cloud-looking name or metadata in /api/tags can reveal
                 # this alias; only /api/show can establish that it is remote.
                 if model == SHOW_REMOTE:
@@ -146,6 +164,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 def serve(*, other=False):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.other = other
+        server.seed_resume_fixture = False
+        server.discovery_alias = None
         server.requests, server.errors, server.shows, server.posts = [], [], [], []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -168,6 +188,82 @@ def choose_local(send, see, submit):
         send(b"\x1b[B")
         time.sleep(.1)
     send(b"\r")
+
+
+def startup_discovery(binary, env, work, server, other):
+    # /model made Ollama the saved default. Use a fresh session explicitly
+    # bound to Sakana, not the default, and wait for its own discovery and UI.
+    sakana_model = "sakana/" + OTHER_MODEL
+
+    def check_other_startup(*args, resumed=False):
+        starts = (len(server.requests), len(other.requests))
+        with terminal(binary, env, work, *args) as (_, see, _, submit, _):
+            if resumed:
+                see("Resumed", timeout=25)
+            see("other provider catalog", timeout=25, matches=lambda _:
+                any(r[:2] == ("GET", "/v1/models") for r in other.requests[starts[1]:]))
+            submit("/status")
+            see(OTHER_MODEL, timeout=25)
+        assert not server.requests[starts[0]:], (args, server.requests[starts[0]:])
+        assert all(method == "GET" for method, _, _ in other.requests[starts[1]:])
+
+    check_other_startup("--model", sakana_model)
+
+    # Seed an indexed session using exactly one synthetic response, outside
+    # the no-inference checks. No real credentials or providers are contacted.
+    other.seed_resume_fixture = True
+    try:
+        isolated = dict(env, SAKANA_PROVIDER="sakana")
+        seed = subprocess.run([binary, "--model", sakana_model, "--json", "-p", SEED_PROMPT],
+                              cwd=work, env=isolated, capture_output=True, timeout=60)
+        assert seed.returncode == 0, (seed.stdout, seed.stderr, other.errors)
+    finally:
+        other.seed_resume_fixture = False
+    session, = [event["thread_id"] for line in seed.stdout.splitlines()
+                if (event := json.loads(line))["type"] == "thread.started"]
+    check_other_startup("resume", session, resumed=True)
+
+    # Conversely the CLI flag must opt into metadata discovery even when the
+    # generic provider is the global default for this launch.
+    start = len(server.requests)
+    with terminal(binary, isolated, work, "--model", "ollama/" + MODEL) as (_, see, _, submit, _):
+        see("Ollama catalog", timeout=25, matches=lambda _:
+            any(r[:2] == ("GET", "/api/tags") for r in server.requests[start:]))
+        submit("/status")
+        see(MODEL, timeout=25)
+    assert not server.posts, server.posts
+    assert not server.errors and not other.errors, (server.errors, other.errors)
+
+
+def resumed_ollama_picker(binary, env, work, cfg, server, session):
+    # Force a non-Ollama global default. The replay must discover the
+    # transcript's actual host, and /model must refresh that same catalog.
+    generic_env = dict(env, SAKANA_PROVIDER="sakana")
+    initial, updated = "owner/resume-initial:q4", "owner/resume-refreshed:q4"
+    since = len(server.requests)
+    catalog = cfg / "models.json"
+    server.discovery_alias = initial
+    try:
+        with terminal(binary, generic_env, work, "resume", session) as (send, see, _, submit, _):
+            see("Resumed", timeout=25)
+            # The new alias can't exist in the old cache. Observing the
+            # replacement proves startup metadata finished before /model.
+            see("resumed Ollama catalog", timeout=25, matches=lambda _:
+                catalog.is_file() and initial in catalog.read_text())
+            assert any(r[:2] == ("GET", "/api/tags") for r in server.requests[since:])
+            submit("/status")
+            see(MODEL, timeout=25)
+            send(b"\x1b")
+            see("Ask OMS", timeout=25)
+            before_picker = len(server.requests)
+            server.discovery_alias = updated
+            submit("/model")
+            see(updated, timeout=25)
+            assert any(r[:2] == ("GET", "/api/tags") for r in server.requests[before_picker:])
+        assert {initial, updated} <= set(server.shows) and not server.posts, (
+            server.shows, server.posts)
+    finally:
+        server.discovery_alias = None
 
 
 def exercise(binary, root, server, other, baseline):
@@ -236,6 +332,8 @@ def exercise(binary, root, server, other, baseline):
         assert (done["usage"]["input_tokens"], done["usage"]["output_tokens"]) == (40, 14)
         server.posts.clear()
 
+    resumed_ollama_picker(binary, env, work, cfg, server, sid)
+
     for slug in (NO_TOOLS, EMBEDDING, CLOUD, REMOTE, SHOW_REMOTE, "owner/not-installed"):
         result = headless(binary, env, work, "--model", "ollama/" + slug)
         details = (result.stdout + result.stderr).lower()
@@ -267,7 +365,10 @@ def exercise(binary, root, server, other, baseline):
             fresh.stdout, fresh.stderr, server.posts, replacement.errors)
         assert not replacement.errors, replacement.errors
 
-    assert not any(method == "POST" for method, _, _ in other.requests), other.requests
+        assert not any(method == "POST" for method, _, _ in other.requests), other.requests
+        replacement.posts.clear()
+        startup_discovery(binary, env, work, replacement, other)
+
     assert not server.errors and not other.errors, (server.errors, other.errors)
     assert all(auth is None for _, _, auth in server.requests), server.requests
     assert {MODEL, SHOW_REMOTE} <= set(server.shows) and not {CLOUD, REMOTE} & set(server.shows)

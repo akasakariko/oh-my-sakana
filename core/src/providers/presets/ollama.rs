@@ -70,7 +70,7 @@ struct RemoteFields {
 }
 
 impl RemoteFields {
-    fn is_remote(&self) -> bool {
+    const fn is_remote(&self) -> bool {
         !self.remote_model.is_empty() || !self.remote_host.is_empty()
     }
 }
@@ -117,26 +117,29 @@ impl Show {
             return None;
         }
         let mut levels = Vec::<String>::new();
-        let mut default_effort = None;
-        if let Some(thinking) = self.thinking.as_ref().filter(|_| has("thinking")) {
-            for value in &thinking.values {
-                if let Some(level) = value.as_str().filter(|level| {
-                    !level.is_empty()
-                        && level
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                }) {
-                    if !levels.iter().any(|l| l == level) {
-                        levels.push(level.to_owned());
+        let default_effort =
+            self.thinking
+                .as_ref()
+                .filter(|_| has("thinking"))
+                .and_then(|thinking| {
+                    for value in &thinking.values {
+                        if let Some(level) = value.as_str().filter(|level| {
+                            !level.is_empty()
+                                && level
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        }) {
+                            if !levels.iter().any(|l| l == level) {
+                                levels.push(level.to_owned());
+                            }
+                        }
                     }
-                }
-            }
-            default_effort = thinking
-                .default
-                .as_str()
-                .filter(|default| levels.iter().any(|level| level == default))
-                .map(str::to_owned);
-        }
+                    thinking
+                        .default
+                        .as_str()
+                        .filter(|default| levels.iter().any(|level| level == default))
+                        .map(str::to_owned)
+                });
         Some(CatalogEntry {
             model: ModelMetadata {
                 id: model.to_owned(),
@@ -202,29 +205,37 @@ async fn tags(base: &str) -> Result<Tags, LlmError> {
     decode(response(HTTP.get(metadata_url(base, "tags")?)).await?).await
 }
 
-async fn model_entry(show_url: &str, model: &str) -> Result<Option<CatalogEntry>, LlmError> {
+// Detach names from the tags response before creating concurrent futures.
+// A borrowed iterator cannot satisfy the Send bound of the CLI's spawned tasks.
+async fn installed_ids(base: &str) -> Result<Vec<String>, LlmError> {
+    Ok(tags(base).await?.installed().map(str::to_owned).collect())
+}
+
+async fn model_entry(
+    request: RequestBuilder,
+    model: String,
+) -> Result<Option<CatalogEntry>, LlmError> {
     // :local also protects against a tag being replaced by a remote alias
     // after /api/tags. Never retry with an unqualified Ollama model name.
-    let response = response(
-        HTTP.post(show_url)
-            .json(&json!({"model": format!("{model}:local")})),
-    )
-    .await?;
+    let response = response(request.json(&json!({"model": format!("{model}:local")}))).await?;
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    Ok(decode::<Show>(response).await?.entry(model))
+    Ok(decode::<Show>(response).await?.entry(&model))
 }
 
 pub(in crate::providers) async fn catalog(base: &str) -> Result<Vec<CatalogEntry>, LlmError> {
     tokio::time::timeout(LIST_MODELS_TIMEOUT, async {
-        let tags = tags(base).await?;
+        let ids = installed_ids(base).await?;
         let show_url = metadata_url(base, "show")?;
-        stream::iter(tags.installed().map(|id| model_entry(&show_url, id)))
-            .buffered(DETAIL_CONCURRENCY)
-            .try_filter_map(|entry| async move { Ok(entry) })
-            .try_collect()
-            .await
+        stream::iter(
+            ids.into_iter()
+                .map(move |id| model_entry(HTTP.post(&show_url), id)),
+        )
+        .buffered(DETAIL_CONCURRENCY)
+        .try_filter_map(|entry| async move { Ok(entry) })
+        .try_collect()
+        .await
     })
     .await
     .map_err(|_| LlmError::Other("Timed out checking locally installed Ollama models.".into()))?
@@ -235,13 +246,18 @@ pub(in crate::providers) async fn validate_model(
     model: &str,
     effort: Option<&str>,
 ) -> Result<(), LlmError> {
-    if !local_id(model) || !tags(base).await?.installed().any(|id| id == model) {
+    let installed = if local_id(model) {
+        tags(base).await?.installed().any(|id| id == model)
+    } else {
+        false
+    };
+    if !installed {
         return Err(LlmError::Other(
             "Select an exact model ID installed locally on this Ollama server; cloud models are not supported."
                 .into(),
         ));
     }
-    let entry = model_entry(&metadata_url(base, "show")?, model)
+    let entry = model_entry(HTTP.post(metadata_url(base, "show")?), model.to_owned())
         .await?
         .ok_or_else(|| {
             LlmError::Other(format!(
@@ -322,6 +338,15 @@ mod tests {
             remote[field] = "remote".into();
             assert!(decode(remote).is_none());
         }
+    }
+
+    #[test]
+    fn catalog_and_validation_futures_can_run_on_the_cli_executor() {
+        fn require_send<F: std::future::Future + Send>(_: F) {}
+
+        let base = "http://127.0.0.1:11434/v1".to_owned();
+        require_send(async { catalog(&base).await });
+        require_send(async { validate_model(&base, "owner/local", None).await });
     }
 
     #[test]

@@ -231,8 +231,7 @@ OMS reads [installed tags](https://docs.ollama.com/api/tags) and
 [model capabilities](https://docs.ollama.com/api-reference/show-model-details).
 It requires local completion and function tools; only explicitly reported
 named effort levels appear. Cloud aliases and embedding-only models are not
-eligible. Use a current Ollama server that supports the explicit `:local`
-source selector and [stateless Responses](https://docs.ollama.com/api/openai-responses).
+eligible. Use Ollama **v0.18.0 or later**: the [v0.18.0 server](https://github.com/ollama/ollama/blob/v0.18.0/server/routes.go) supports explicit `:local` routing for metadata and [stateless Responses](https://docs.ollama.com/api/openai-responses). Older servers with Responses but without local-source selection are not supported.
 OMS pins discovery and inference to local source, sends full history with
 matching function-call IDs, and never retries without this restriction. To
 disable cloud features for all clients, see [Ollama’s local-only setting](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features).
