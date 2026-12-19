@@ -46,25 +46,61 @@ pub fn describe() -> &'static str {
     }
 }
 
+mod startup;
+pub(crate) use startup::{check_at_launch, skip_version};
+
+enum Action<'a> {
+    Check,
+    Install,
+    Confirmed(&'a Version),
+}
+
+fn release_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(format!("{BIN}/{VERSION}"))
+        .connect_timeout(CHECK_TIMEOUT)
+}
+
+pub(crate) async fn install_confirmed(version: &Version) -> Result<()> {
+    run(Action::Confirmed(version)).await
+}
+
+pub(crate) fn install_notice(version: &Version, result: Result<()>) -> String {
+    match result {
+        Ok(()) => format!("Updated to OMS {version}. Restart OMS to use it."),
+        Err(error) => format!("Update failed: {error}. Continuing with OMS {VERSION}."),
+    }
+}
+
 pub async fn update(check: bool) -> Result<()> {
+    run(if check {
+        Action::Check
+    } else {
+        Action::Install
+    })
+    .await
+}
+
+async fn run(action: Action<'_>) -> Result<()> {
     let Some(version) = RELEASE_VERSION else {
+        ensure!(
+            !matches!(action, Action::Confirmed(_)),
+            "source builds cannot self-update"
+        );
         println!("OMS {VERSION} is a Cargo/source build. Rebuild your checkout or rerun:\n  \
                   cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode");
         return Ok(());
     };
     let installed = Version::parse(version).context("invalid OMS release version")?;
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .user_agent(format!("{BIN}/{VERSION}"))
-        .connect_timeout(CHECK_TIMEOUT)
-        .build()?;
+    let client = release_client().build()?;
     update_from(
         &client,
         LATEST,
         DOWNLOAD,
         &std::env::current_exe()?,
         &installed,
-        check,
+        action,
     )
     .await
 }
@@ -75,15 +111,18 @@ async fn update_from(
     download_root: &str,
     executable: &Path,
     installed: &Version,
-    check: bool,
+    action: Action<'_>,
 ) -> Result<()> {
     // Capture the current inode before any network requests. Defer reporting
     // lock/path errors until we know the install actually needs to change.
-    let target = (!check).then(|| lock_binary(executable));
-    let bytes = fetch(client, metadata_url, CHECK_TIMEOUT, 1024 * 1024)
-        .await
-        .context("could not check the latest OMS GitHub Release")?;
-    let latest = latest_version(&bytes)?;
+    let target = (!matches!(action, Action::Check)).then(|| lock_binary(executable));
+    let latest = fetch_latest(client, metadata_url, CHECK_TIMEOUT).await?;
+    if let Action::Confirmed(shown) = action {
+        ensure!(
+            &latest == shown,
+            "Latest release changed; run oms update to review it"
+        );
+    }
     println!("Installed: OMS {installed}\nLatest:    OMS {latest}");
     if !latest.cmp_precedence(installed).is_gt() {
         println!("OMS is up to date.");
@@ -144,6 +183,13 @@ async fn update_from(
         exe.display()
     );
     Ok(())
+}
+
+async fn fetch_latest(client: &reqwest::Client, url: &str, timeout: Duration) -> Result<Version> {
+    let bytes = fetch(client, url, timeout, 1024 * 1024)
+        .await
+        .context("could not check the latest OMS GitHub Release")?;
+    latest_version(&bytes)
 }
 
 async fn fetch(
@@ -935,7 +981,18 @@ mod tests {
         let (_, result) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
                 server,
-                update_from(&client, &latest, &root, exe, &installed, check)
+                update_from(
+                    &client,
+                    &latest,
+                    &root,
+                    exe,
+                    &installed,
+                    if check {
+                        Action::Check
+                    } else {
+                        Action::Install
+                    }
+                )
             )
         })
         .await?;
@@ -991,6 +1048,32 @@ mod tests {
         smoke_test(&exe, &Version::new(1, 10, 0)).await?;
         assert_eq!(fs::read_dir(dir.path())?.count(), 2);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_local_install_reports_restart_and_updates_only_the_fixture() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join(BIN);
+        fs::write(&exe, "old fixture")?;
+        let (exe, held) = lock_binary(&exe)?;
+        let version = Version::new(2, 0, 0);
+        let name = "fixture.tar.gz";
+        let archive = tarball(BIN, "2.0.0");
+        let outcome = install(
+            &exe,
+            &held,
+            &version,
+            name,
+            &digest(name, &archive),
+            &archive,
+        )
+        .await;
+        assert_eq!(
+            install_notice(&version, outcome),
+            "Updated to OMS 2.0.0. Restart OMS to use it."
+        );
+        smoke_test(&exe, &version).await
     }
 
     #[tokio::test]

@@ -108,6 +108,8 @@ pub enum Request {
     },
     /// Inspect native foreground shells, or stop exactly one without cancelling the turn.
     ShellJobs(Option<u64>),
+    /// Install only the stable release selected in the launch prompt.
+    Update(semver::Version),
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }
@@ -460,6 +462,48 @@ impl App {
     /// The live permission mode (read by `tui::run` on a restart).
     pub fn mode(&self) -> PermissionMode {
         self.mode
+    }
+
+    /// Never displace a draft, another panel, or a turn.
+    pub(super) fn offer_update(&mut self, version: semver::Version, size: (u16, u16)) {
+        if !self.is_busy()
+            && self.modal.is_none()
+            && self.composer.is_empty()
+            && self.composer.images().next().is_none()
+            && self.history_search.is_none()
+            && self.tool_view.is_none()
+        {
+            self.modal = Some(Modal::new(modal::Panel::Update {
+                version,
+                selected: 1,
+            }));
+            self.check_update_viewport(size);
+        }
+    }
+
+    pub(super) fn update_selection(&self) -> Option<usize> {
+        match self.modal.as_ref().map(|m| &m.panel) {
+            Some(modal::Panel::Update { selected, .. }) => Some(*selected),
+            _ => None,
+        }
+    }
+
+    pub(super) fn dismiss_update_offer(&mut self) {
+        if self.update_selection().is_some() {
+            self.modal = None;
+        }
+    }
+
+    /// A resize cannot turn a partially obscured label into install consent.
+    /// If the whole offer no longer fits, treat it as Skip for now.
+    pub(super) fn check_update_viewport(&mut self, (width, height): (u16, u16)) {
+        if self
+            .modal
+            .as_ref()
+            .is_some_and(|m| !m.update_fits(width, height.saturating_sub(Self::ACTIVITY_ROWS)))
+        {
+            self.modal = None;
+        }
     }
 
     /// What the app asked `tui::run` to do since the last call, if anything.

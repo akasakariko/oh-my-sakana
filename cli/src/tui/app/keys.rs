@@ -78,6 +78,24 @@ fn control_key(key: KeyEvent) -> KeyEvent {
 }
 
 impl App {
+    /// Update-only input that must not be retargeted to chat after a stale
+    /// update frame. Use the same Ctrl aliases as normal key dispatch.
+    pub(in crate::tui) fn update_navigation(ev: &CtEvent) -> Option<KeyCode> {
+        match *ev {
+            CtEvent::Key(k) if k.kind == KeyEventKind::Press => {
+                let code = control_key(k).code;
+                matches!(
+                    code,
+                    KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::Enter
+                )
+                .then_some(code)
+            }
+            CtEvent::Mouse(m) if m.kind == MouseEventKind::ScrollUp => Some(KeyCode::Up),
+            CtEvent::Mouse(m) if m.kind == MouseEventKind::ScrollDown => Some(KeyCode::Down),
+            _ => None,
+        }
+    }
+
     /// Modal and tool views use wheel reports for navigation, not scrolling
     /// the transcript; let each of those input events follow its normal path.
     pub(in crate::tui) fn transcript_wheel(
@@ -130,6 +148,23 @@ impl App {
     }
 
     fn route_term_event(&mut self, ev: CtEvent, wheel_steps: isize) {
+        // The startup offer may arrive just as typing starts. Navigation keys
+        // choose a row; typing, pasting or using a shortcut continues normally.
+        if matches!(
+            self.modal.as_ref().map(|m| &m.panel),
+            Some(Panel::Update { .. })
+        ) {
+            let pass = match &ev {
+                CtEvent::Key(k) if k.kind == KeyEventKind::Press => {
+                    Self::update_navigation(&ev).is_none()
+                }
+                CtEvent::Paste(_) => true,
+                _ => false,
+            };
+            if pass {
+                self.modal = None;
+            }
+        }
         match ev {
             // Only act on key PRESS: Kitty-protocol terminals also deliver
             // Release/Repeat, which would double-fire every keystroke.
@@ -640,6 +675,21 @@ impl App {
         match (&mut modal.panel, key.code) {
             (_, KeyCode::Esc) => close = true,
             (_, KeyCode::Char('c')) if key.modifiers == KeyModifiers::CONTROL => close = true,
+            (Panel::Update { selected, .. }, KeyCode::Up) => *selected = (*selected + 2) % 3,
+            (Panel::Update { selected, .. }, KeyCode::Down) => *selected = (*selected + 1) % 3,
+            (Panel::Update { version, selected }, KeyCode::Enter) => {
+                let version = version.clone();
+                let selected = *selected;
+                self.modal = None;
+                match selected {
+                    0 => self.request = Some(super::Request::Update(version)),
+                    2 if crate::update::skip_version(&version).is_err() => {
+                        self.note("Could not save the skipped release; continuing for now.".into())
+                    }
+                    _ => {}
+                }
+                return;
+            }
             (Panel::Diff(viewer), code) => viewer.key(code),
             (Panel::Plan(choice, _), KeyCode::Up) => choice.move_by(-1),
             (Panel::Plan(choice, _), KeyCode::Down) => choice.move_by(1),
@@ -883,6 +933,52 @@ mod tests {
         assert_eq!(edit(KeyCode::Char('x'), M::ALT), None);
         assert_eq!(edit(KeyCode::Char('c'), M::CONTROL), None);
         assert_eq!(edit(KeyCode::Char('X'), M::SHIFT), Some(Edit::Insert('X')));
+    }
+
+    #[tokio::test]
+    async fn startup_offer_never_auto_installs_or_replaces_work() {
+        let mut app = mk();
+        let version = semver::Version::new(1, 2, 3);
+        app.offer_update(version.clone(), (100, 24));
+        app.on_term_event(k(KeyCode::Enter)); // Safe default: skip for now.
+        assert!(app.modal.is_none() && app.take_request().is_none());
+        app.offer_update(version.clone(), (100, 24));
+        typ(&mut app, "unsent");
+        app.offer_update(version.clone(), (100, 24));
+        assert!(app.modal.is_none() && app.composer.text == "unsent");
+        app.set_composer(String::new());
+        app.offer_update(version.clone(), (100, 24));
+        app.on_term_event(CtEvent::Paste("pasted".into()));
+        assert!(app.modal.is_none() && app.composer.text == "pasted");
+        app.set_composer(String::new());
+        app.offer_update(version.clone(), (100, 24));
+        app.on_term_event(k(KeyCode::Up));
+        assert!(app.take_request().is_none());
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(app.take_request(), Some(Request::Update(version.clone())));
+        app.offer_update(version.clone(), (100, 24));
+        app.on_core_event(ev(
+            "active",
+            sakanacode_core::protocol::EventMsg::TurnStarted,
+        ));
+        assert!(app.modal.is_none());
+        app.offer_update(version, (100, 24));
+        assert!(app.modal.is_none());
+    }
+
+    #[tokio::test]
+    async fn clipped_update_offer_cannot_install_across_resize() {
+        let version = semver::Version::new(1, 2, 3);
+        let mut app = mk();
+        for size in [(20, 24), (120, 4)] {
+            app.offer_update(version.clone(), size);
+            assert!(app.modal.is_none());
+            app.offer_update(version.clone(), (100, 24));
+            app.on_term_event(k(KeyCode::Up)); // "Update now" is selected, not confirmed.
+            app.check_update_viewport(size);
+            app.on_term_event(k(KeyCode::Enter));
+            assert!(app.modal.is_none() && app.take_request().is_none());
+        }
     }
 
     /// Option+arrows reach the app as Alt+B/F on macOS terminals.
