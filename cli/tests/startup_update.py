@@ -13,6 +13,7 @@ import fcntl
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import ssl
@@ -28,6 +29,40 @@ from provider_presets import ephemeral_tls, QuietHandler, tui
 
 HOSTS = ("api.github.com", "github.com")
 LATEST = "/repos/akasakariko/oh-my-sakana/releases/latest"
+
+
+class PickerGrid:
+    """Project OMS's synchronized, absolute row writes into the current PTY grid.
+
+    A height reduction can discard alternate-buffer rows; enlarging the
+    terminal is not a repaint. Unlike a grep of stdout, a discarded version
+    label cannot count as visible until OMS sends that row again. This only
+    interprets the absolute whole-row writes used by OMS, not arbitrary ANSI.
+    """
+    BEGIN = b"\x1b[?2026h"
+    END = b"\x1b[?2026l"
+    ROW = re.compile(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;1H\x1b\[2K|$)", re.S)
+
+    def __init__(self, height):
+        self.rows = [b""] * height
+        self.offset = 0
+
+    def resize(self, height):
+        self.rows = (self.rows + [b""] * height)[:height]
+
+    def read(self, stream):
+        while (start := stream.find(self.BEGIN, self.offset)) >= 0:
+            end = stream.find(self.END, start + len(self.BEGIN))
+            if end < 0:
+                return
+            for match in self.ROW.finditer(stream, start + len(self.BEGIN), end):
+                row = int(match[1]) - 1
+                if 0 <= row < len(self.rows):
+                    self.rows[row] = match[2]
+            self.offset = end + len(self.END)
+
+    def has(self, label):
+        return any(visible(row, label) for row in self.rows)
 
 
 class Proxy(QuietHandler):
@@ -199,6 +234,29 @@ def exercise(binary, source, root, server):
     def resized(master, rows, columns):
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
 
+    @contextlib.contextmanager
+    def hold_resize(master):
+        stop = threading.Event()
+        started = threading.Event()
+
+        def burst():
+            index = 0
+            while not stop.is_set():
+                resized(master, 33 + index % 2, 124 + index % 2)
+                index += 1
+                if index == 6:
+                    started.set()
+                stop.wait(.02)
+
+        worker = threading.Thread(target=burst, daemon=True)
+        worker.start()
+        try:
+            assert started.wait(2), "resize burst failed to start"
+            yield
+        finally:
+            stop.set()
+            worker.join()
+
     # Positive control: both sizes fit, the real resize settles, and the
     # still-pending response can present a normal picker after that repaint.
     server.wait = threading.Event()
@@ -227,22 +285,7 @@ def exercise(binary, source, root, server):
     with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
         wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
              "first frame with metadata blocked")
-        stop = threading.Event()
-        started = threading.Event()
-
-        def burst():
-            index = 0
-            while not stop.is_set():
-                resized(master, 33 + index % 2, 124 + index % 2)
-                index += 1
-                if index == 6:
-                    started.set()
-                stop.wait(.02)
-
-        worker = threading.Thread(target=burst, daemon=True)
-        worker.start()
-        try:
-            assert started.wait(2), "resize burst failed to start"
+        with hold_resize(master):
             server.wait.set()
             assert server.replied.wait(2), "held metadata response was not delivered"
             time.sleep(.07)
@@ -253,9 +296,6 @@ def exercise(binary, source, root, server):
             wait(lambda: time.monotonic() >= read_through, "read PTY through resize burst")
             assert not visible(screen, "Skip this version"), "picker painted during resize"
             assert server.requests[count:] == [(HOSTS[0], LATEST)], "unpainted offer confirmed"
-        finally:
-            stop.set()
-            worker.join()
         before = len(screen)
         wait(lambda: b"\x1b[?2026l" in screen[before:], "burst finally repainted")
         assert not visible(screen, "Skip this version")
@@ -271,13 +311,48 @@ def exercise(binary, source, root, server):
         wait(lambda: visible(screen, "Skip this version"), "offer before the second resize")
         os.write(master, b"\x1b[A")
         wait(lambda: visible(screen, "><> Update now"), "Update now selection repainted")
+        with hold_resize(master):
+            os.write(master, b"\r")
+            read_through = time.monotonic() + .2
+            wait(lambda: time.monotonic() >= read_through, "hold stale selection through input")
+            assert server.requests[count:] == [(HOSTS[0], LATEST)]
         before = len(screen)
-        resized(master, 33, 124)
-        os.write(master, b"\r")
         wait(lambda: visible(screen[before:], "><> Update now"), "same selection after resize")
         assert server.requests[count:] == [(HOSTS[0], LATEST)]
         os.write(master, b"\r")
         wait(lambda: visible(screen, "Continuing with OMS"), "safe visible confirmation")
+        assert server.requests[count + 1] == (HOSTS[0], LATEST)
+        assert server.requests[count + 2][1].endswith(".sha256")
+
+    # A round trip can end with the same rows/columns and logical selection
+    # while the physical alternate buffer has lost them. Verify what's on the
+    # current grid: an earlier stdout copy of the title cannot authorize Enter.
+    count = len(server.requests)
+    with tui(str(exe), [], env, work[0], server) as (screen, wait, _, master):
+        grid = PickerGrid(36)
+        title = f"OMS update: {version} → {server.version}"
+
+        def selected_on_grid():
+            grid.read(screen)
+            labels = (title, "><> Update now", "Skip for now", "Skip this version")
+            return all(grid.has(label) for label in labels)
+
+        wait(lambda: visible(screen, "Skip this version"), "first update frame")
+        os.write(master, b"\x1b[A")
+        wait(selected_on_grid, "original current grid has title and Update now selection")
+        for _ in range(2):
+            grid.resize(12)
+            resized(master, 12, 132)
+            assert not grid.has(title), "fixture did not clip the update title"
+            time.sleep(.025)
+            grid.resize(36)
+            resized(master, 36, 132)
+            settle = time.monotonic() + .3
+            wait(lambda: time.monotonic() >= settle, "same-size round trip settled")
+            assert server.requests[count:] == [(HOSTS[0], LATEST)], "clipped frame confirmed"
+            assert selected_on_grid(), "same-size resize did not restore the whole current offer"
+        os.write(master, b"\r")
+        wait(lambda: visible(screen, "Continuing with OMS"), "fully repainted confirmation")
         assert server.requests[count + 1] == (HOSTS[0], LATEST)
         assert server.requests[count + 2][1].endswith(".sha256")
 

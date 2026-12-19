@@ -219,6 +219,16 @@ impl Runtime {
                     // available to both the palette and command dispatch.
                     self.app.set_ext_cmds(self.convo.ext_cmds());
                     if let CtEvent::Resize(w, h) = ev {
+                        if self.startup_update.is_some()
+                            || self.painted_update.is_some()
+                            || self.app.update_selection().is_some()
+                        {
+                            // A terminal can discard alternate-buffer rows
+                            // during a resize burst, even when the final size
+                            // matches the last paint. Re-send the whole frame
+                            // after the debounce before witnessing consent.
+                            self.screen.reset();
+                        }
                         self.size = (w, h);
                         self.app.check_update_viewport(self.size);
                         self.resize_hold =
