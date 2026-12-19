@@ -124,7 +124,7 @@ class Frames:
         self.width = PTY_COLUMNS
         self.diff_backgrounds = {}
 
-    def until(self, predicate, timeout=15):
+    def until(self, predicate, timeout=15, *, raw_frame=False):
         seen = []
         until = time.monotonic() + timeout
         while True:
@@ -148,7 +148,7 @@ class Frames:
                 if len(self.diff_backgrounds) < len(EDIT_TAGS):
                     self.diff_backgrounds.update(painted_edit_rows(frame, self.width))
                 plain = CSI.sub(b"", frame)
-                if predicate(plain):
+                if predicate(frame if raw_frame else plain):
                     return seen
 
     def send(self, data):
@@ -266,47 +266,73 @@ def exercise(frames, launched):
             grid.resize_columns(width, rewrap=rewrap)
             grid.feed(output)
             assert grid.history[:len(initial_history)] == initial_history, "native history changed"
-            visible = grid.lines()
-            caret_row, = [i for i, line in enumerate(visible) if draft.decode() in line]
-            assert grid.r <= caret_row, "physical anchor moved below the draft"
-            assert re.search(re.escape(bytes(draft)) + rb"\x1b\[0(?:;[0-9]+)*;7(?:;[0-9]+)*m ", output), (
-                "the visible insertion cell was not painted immediately after the draft"
-            )
+            assert grid.cursor_visible and draft.decode() in grid.lines()[grid.r]
+            assert grid.c == len(draft.decode()) + 2, "hardware caret was not at the insertion cell"
+            assert sum(draft.decode() in line for line in grid.lines()) == 1
 
     reflow_ms, reflow_bytes = resize_measurement
 
-    # A backspaced draft must actually disappear, not leave an unsent copy
-    # above the live composer after its old wide rows acquire soft wraps.
-    def input_frame(keys, visible):
+    def input_frame(keys, *, visible=None, move=False):
         pos = len(frames.raw)
         frames.send(keys)
-        frames.until(lambda plain: visible in plain, 30)
-        output = frames.raw[pos:]
+        if move:
+            frames.until(lambda frame: b"\x1b[?25h" in frame, raw_frame=True)
+        else:
+            frames.until(lambda plain: visible in plain)
         for grid in grids:
-            grid.feed(output)
-        return output
+            grid.feed(frames.raw[pos:])
 
-    input_frame(b"\x7f" * (len(draft.decode())), b"Ask OMS")
-    long_draft = b"QAUNSENT" * 39 + b"QAEND999"
-    input_frame(long_draft, b"999")
+    def expect_after_wide_char(grid, marker):
+        row = grid.rows[grid.r]
+        matches = [x for x, ch in row.items() if ch == marker]
+        assert grid.cursor_visible and len(matches) == 1, (
+            f"hardware cursor was not on the live {marker!r} line: {grid.lines()[grid.r]!r}"
+        )
+        assert grid.c == matches[0] + 2, "wide CJK glyph did not advance the native caret two cells"
+
+    input_frame(b"\x7f" * len(draft.decode()), visible=b"Ask OMS")
+    input_frame("Test入力".encode(), visible="Test入力".encode())
+    for grid in grids:
+        assert grid.c == 10
+        expect_after_wide_char(grid, "力")
+    input_frame(b"\x1b[D", move=True)
+    for grid in grids:
+        assert grid.cursor_visible and grid.c == 8 and grid.rows[grid.r][8] == "力"
+    input_frame(b"\x1b[C", move=True)
+    input_frame(b"\x7f" * len("Test入力"), visible=b"Ask OMS")
+
+    long_draft = "QAUNSENT" * 39 + "QAEND甲乙丙"
+    assert len(long_draft) == 320
+    input_frame(long_draft.encode(), visible="丙".encode())
+    for grid in grids:
+        expect_after_wide_char(grid, "丙")
     pos = len(frames.raw)
     frames.resize(36, 32)
-    frames.until(lambda plain: b"QAEND" in plain and b"QAUN" in plain, 30)
+    frames.until(lambda plain: "丙".encode() in plain and b"QAUN" in plain)
     output = frames.raw[pos:]
     assert_absent(output, (*CHAT_FORBIDDEN, *GLOBAL_ERASE), "long draft resize")
     for grid, rewrap in zip(grids, (False, True)):
         grid.resize_columns(32, rewrap=rewrap)
         grid.feed(output)
-    input_frame(b"\x7f" * len(long_draft), b"Ask OMS")
+        expect_after_wide_char(grid, "丙")
+    input_frame(b"\x7f" * len(long_draft), visible=b"Ask OMS")
     for grid in grids:
-        assert not any("QAUN" in line or "END999" in line for line in grid.history + grid.lines()), (
+        lines = grid.history + grid.lines()
+        assert not any("QAUN" in line or "丙" in line for line in lines), (
             "old unsent draft survived deletion after resize"
         )
         assert grid.history[:len(initial_history)] == initial_history
-        assert "Ask OMS" in grid.lines()[grid.r], "idle composer did not regain its native cursor"
+        assert sum("END-OF-SCROLL-FIXTURE" in line for line in lines) == 1, (
+            "resize erased recent visible history"
+        )
+        assert grid.cursor_visible and grid.c == 2 and "Ask OMS" in grid.lines()[grid.r]
+    pos = len(frames.raw)
     frames.resize(36, PTY_COLUMNS)
     frames.until(lambda plain: b"Ask OMS" in plain)
-    input_frame(bytes(draft), bytes(draft))
+    for grid, rewrap in zip(grids, (False, True)):
+        grid.resize_columns(PTY_COLUMNS, rewrap=rewrap)
+        grid.feed(frames.raw[pos:])
+    input_frame(bytes(draft), visible=bytes(draft))
 
     # Ctrl+O temporarily borrows the alternate screen (still with no mouse capture),
     # then Escape returns cleanly to the inline main-screen tail.

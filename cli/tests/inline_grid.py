@@ -16,6 +16,8 @@ class InlineGrid:
         self.history = [] if keep_history else None
         self.r = 0
         self.c = 0
+        self.cursor_visible = True
+        self._main = None
         self._pending = bytearray()
 
     def feed(self, data):
@@ -40,7 +42,17 @@ class InlineGrid:
                 continue
             if m.group(3):
                 params, final = m.group(1), m.group(3)
-                if final in (b"H", b"f"):
+                if params == b"?1049" and final == b"h" and self._main is None:
+                    self._main = (self.rows, self.r, self.c, self.history)
+                    self.rows = [dict() for _ in range(self.height)]
+                    self.r = self.c = 0
+                    self.history = None
+                elif params == b"?1049" and final == b"l" and self._main is not None:
+                    self.rows, self.r, self.c, self.history = self._main
+                    self._main = None
+                elif params == b"?25" and final in (b"h", b"l"):
+                    self.cursor_visible = final == b"h"
+                elif final in (b"H", b"f"):
                     parts = params.split(b";") if params else []
                     self.r = (int(parts[0]) if parts and parts[0].isdigit() else 1) - 1
                     self.c = (int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1) - 1

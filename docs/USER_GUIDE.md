@@ -111,9 +111,9 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/compact` | Compact conversation history to free up context window space |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the current prompt draft in `$VISUAL` or `$EDITOR` |
-| `/clear` | Clear the terminal screen and start a fresh chat session |
-| `/resume` | Open the session picker to switch to a past session in this workspace |
-| `/rewind` | Fork the conversation **before** the selected prompt and enter a different one. Double Esc on an empty, idle composer opens the same picker. The original remains in `/resume`. Project files and shell side effects are not restored. Prompts inside a pending tool call cannot be used as branch points; transcripts over 32 MiB are not opened by the picker. |
+| `/clear` | Clear the terminal screen **and its scrollback** (including earlier shell output), then start a fresh chat session. Saved sessions are not deleted. |
+| `/resume` | Open the session picker to switch to a past session in this workspace; keep terminal scrollback |
+| `/rewind` | Fork the conversation **before** the selected prompt and enter a different one. Double Esc on an empty, idle composer opens the same picker. The original remains in `/resume`, and terminal scrollback is preserved. Project files and shell side effects are not restored. Prompts inside a pending tool call cannot be used as branch points; transcripts over 32 MiB are not opened by the picker. |
 | `/rewind files [on\|off]` | Inspect the last approved project `/learn` edit without restoring anything. Capture is off until enabled. |
 | `/fork` | Copy the current session into a new one and continue there; the original stays in `/resume` |
 | `/rename <name>` | Give the current session a memorable name for `/resume` (empty clears the name) |

@@ -27,7 +27,7 @@ const BLANK_PAINTING_MODS: Modifier = Modifier::UNDERLINED
 /// terminals disagree with it (emoji + VS16, East-Asian-ambiguous in "wide"
 /// configs) can render wider than counted; a row that then overflows the
 /// terminal width can wrap into the next physical row. pi-tui and Codex share this limit.
-pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> String {
+pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> (String, usize) {
     let area = buf.area;
     // Rightmost cell that actually shows something: a glyph, a background,
     // or a modifier that paints blank cells (underline/reverse/strike).
@@ -77,7 +77,7 @@ pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> Strin
         out.push_str(CLOSE_LINK);
     }
     out.push_str(esc::RESET);
-    out
+    (out, usize::from(end))
 }
 
 /// One `Line` as an ANSI string, clipped to `width`.
@@ -118,7 +118,7 @@ fn buffered_line_to_ansi(line: &Line<'static>, width: u16) -> String {
     Paragraph::new(Line { spans, ..*line })
         .style(line.style)
         .render(area, &mut buf);
-    row_to_ansi(&buf, 0, &links)
+    row_to_ansi(&buf, 0, &links).0
 }
 
 /// Single-pass span encoder matching `buffered_line_to_ansi` byte-for-byte for

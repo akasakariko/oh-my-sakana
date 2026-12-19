@@ -105,11 +105,9 @@ impl App {
         base + extra as u16
     }
 
-    /// A nonempty editable draft may acquire extra soft rows before its
-    /// insertion point when a terminal shrinks. Anchor the real cursor above
-    /// that text and paint the insertion cell; a truncating terminal and a
-    /// rewrapping one can then both erase the exact same owned tail.
-    pub(in crate::tui) fn anchor_draft_caret(&self) -> bool {
+    /// Reserve reflow space only for an editable draft, without moving
+    /// the idle footer, modal or command-history query.
+    pub(in crate::tui) fn has_editable_draft(&self) -> bool {
         !self.composer.is_empty() && self.history_search.is_none()
     }
 

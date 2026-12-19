@@ -35,8 +35,13 @@ At 110×36 cells, the script verifies and records:
   A second regression types a 320-character unsent draft, shrinks from 110
   to 32 columns and removes it with Backspace. Both rewrapping and truncating
   models must keep native history and show no surviving copy of the draft.
-  While editing, the insertion cell is painted and the hardware cursor stays
-  at the start of OMS’s live region. An empty composer uses its native cursor.
+  The PTY also checks the actual terminal caret after `Test入力` and after
+  moving left by one wide CJK character. It does not exercise a desktop IME.
+  Long drafts can reserve a few leading blank rows so the renderer can keep
+  the hardware caret at the insertion point while preserving prior history.
+  In windows narrower than 32 columns or too short to fit the reserve, an
+  emulator that rewraps the old draft can still leave a fragment above the
+  safe repaint boundary. OMS never guesses how many extra rows to erase.
   If a terminal write fails before any bytes are accepted, cleanup uses the
   previous known position. If a prefix was accepted or the final flush failed,
   OMS cannot know which text reached the screen and does not replay that batch

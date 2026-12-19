@@ -173,10 +173,12 @@ def see_notice_expire(see, notice):
 
 
 @contextlib.contextmanager
-def terminal(binary, env, work, *args, columns=155):
+def terminal(binary, env, work, *args, columns=155, before_launch=b""):
     pid, fd = pty.fork()
     if not pid:
         os.chdir(work)
+        if before_launch:
+            os.write(1, before_launch)
         os.execve(binary, [binary, *args], env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 36, columns, 0, 0))
     stream = bytearray()

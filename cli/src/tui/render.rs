@@ -43,18 +43,16 @@ pub(super) fn draw_frame_at<W: Write>(
     }
     let tail_h = app.tail_height(tw, th);
     let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
-    let mut cursor = app.render_tail_into(&mut buf, th);
-    if app.anchor_draft_caret() {
-        if let Some(cell) = cursor.and_then(|p| buf.cell_mut(p)) {
-            // A visible insertion point without moving the terminal's physical
-            // anchor into a reflowable draft. Both the reversed glyph (even
-            // when wide) and the end-of-line blank are emitted as real cells.
-            cell.modifier.toggle(ratatui::style::Modifier::REVERSED);
-            cursor = None;
-        }
-    }
+    let cursor = app.render_tail_into(&mut buf, th);
     let batch = app.peek_unflushed(tw);
-    screen.draw(w, (tw, th), &batch.lines, &buf, cursor)?;
+    screen.draw(
+        w,
+        (tw, th),
+        &batch.lines,
+        &buf,
+        cursor,
+        app.has_editable_draft(),
+    )?;
     app.mark_flushed(batch.cursor);
     Ok(())
 }

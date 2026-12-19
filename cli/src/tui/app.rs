@@ -758,11 +758,12 @@ impl App {
         // Only a session with a turn is listed, or accepted by `resume`.
         self.has_turns = true;
         self.reset_transcript();
+        let label = self.session_label();
+        self.note(format!("· Opening saved session {label}"));
         let replayed = self.replay_session();
         // Says which session, and nothing more. The conversation is on the
         // screen above; narrating that it is back reads as an apology for
         // having worked.
-        let label = self.session_label();
         self.commit(Block::Raw(if replayed == 0 {
             // The one case worth a second clause: an empty screen otherwise
             // looks like the replay failed.

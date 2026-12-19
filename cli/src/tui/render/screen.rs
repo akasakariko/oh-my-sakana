@@ -105,10 +105,11 @@ impl Screen {
         flush: &[Line<'static>],
         tail: &Buffer,
         cursor: Option<Position>,
+        editable_draft: bool,
     ) -> std::io::Result<()> {
         self.known()?;
         let (tw, th) = size;
-        let (rows, cursor) = clip_rows(tail, th, cursor);
+        let (rows, cursor) = clip_rows(tail, th, cursor, editable_draft);
 
         let full = !flush.is_empty()
             || tw != self.width
@@ -123,11 +124,10 @@ impl Screen {
         self.out.push_str(esc::SYNC_BEGIN);
         self.out.push_str(esc::CURSOR_HIDE);
         self.out.push('\r');
-        // The tail's rows were separated by explicit CRLFs, not by
-        // relying on autowrap. Even if a narrower terminal has inserted
-        // additional soft rows, climb only the hard rows we know we own.
-        // Guessing extra wrapped rows can erase shell output on terminals
-        // that truncate instead of reflowing. CUU stops at the viewport top.
+        // Climb only the old hard rows. Terminal-owned reflow can add rows
+        // between here and the top of the old tail; our leading blank
+        // reserve absorbs those rows without letting us climb into history.
+        // CUU stops at the viewport top.
         if self.cursor_row > 0 {
             esc::write_up(&mut self.out, self.cursor_row);
         }
@@ -179,7 +179,7 @@ impl Screen {
         Ok(())
     }
 
-    /// `/clear` and explicit session switches: hard-wipe the terminal —
+    /// Only explicit `/clear` hard-wipes the terminal —
     /// visible screen AND scrollback — and forget the painted state. The
     /// sequence homes the cursor, so the next draw repaints from the top row
     /// with no climb.
@@ -189,7 +189,7 @@ impl Screen {
         self.emit(w)?;
         self.reset();
         // Nothing remains in scrollback at the old width, so a resize across
-        // an explicit session clear/switch need not trigger a second clear.
+        // an explicit clear need not trigger a second clear.
         self.width = 0;
         Ok(())
     }
@@ -250,24 +250,49 @@ impl Screen {
     }
 }
 
-/// Convert the tail buffer to painted rows, clipped to the screen height.
-///
-/// A tail taller than the screen keeps its BOTTOM rows (composer and status
-/// live there). Never let tail rows scroll into history — that would leave
-/// immutable junk copies above. The cursor shifts with the clip and drops
-/// out when its row is cut.
-fn clip_rows(tail: &Buffer, th: u16, cursor: Option<Position>) -> (Vec<String>, Option<Position>) {
-    let mut rows: Vec<String> = (0..tail.area.height)
+/// Preserve the real hardware caret while reserving space to absorb
+/// terminal reflow of earlier draft rows. At 32 or more columns, an
+/// automatically wrapped row uses at least 31 cells (the next wide
+/// glyph may not fit). The reserve never displaces the live UI when
+/// there is insufficient space. Extreme dimensions fall back to the
+/// safe hard-row lower bound, never guessing into unowned history.
+const REFLOW_MIN_WIDTH: usize = 32;
+const MIN_CELLS_PER_SOFT_ROW: usize = REFLOW_MIN_WIDTH - 1;
+
+fn clip_rows(
+    tail: &Buffer,
+    th: u16,
+    cursor: Option<Position>,
+    editable_draft: bool,
+) -> (Vec<String>, Option<Position>) {
+    let max_rows = th.max(1) as usize;
+    let cut = usize::from(tail.area.height).saturating_sub(max_rows);
+    let rows: Vec<_> = (cut as u16..tail.area.height)
         .map(|y| row_to_ansi(tail, y, &[]))
         .collect();
-    let max_rows = th.max(1) as usize;
-    let mut cursor = cursor.filter(|p| p.x < tail.area.width && p.y < tail.area.height);
-    if rows.len() > max_rows {
-        let cut = rows.len() - max_rows;
-        rows.drain(..cut);
-        cursor = cursor
-            .and_then(|p| (p.y as usize >= cut).then(|| Position::new(p.x, p.y - cut as u16)));
+    let mut cursor = cursor
+        .filter(|p| p.x < tail.area.width && p.y < tail.area.height)
+        .and_then(|p| p.y.checked_sub(cut as u16).map(|y| Position::new(p.x, y)));
+    let reserve = cursor.filter(|_| editable_draft).map_or(0, |caret| {
+        let before = &rows[..usize::from(caret.y)];
+        let added = before
+            .iter()
+            .map(|(_, cells)| *cells)
+            .chain(std::iter::once(usize::from(caret.x) + 1))
+            .map(|cells| cells.saturating_sub(1) / MIN_CELLS_PER_SOFT_ROW)
+            .sum::<usize>();
+        // Existing leading blank rows already form part of this reserve.
+        let blank = before.iter().take_while(|(_, cells)| *cells == 0).count();
+        let room = max_rows - rows.len();
+        added.saturating_sub(blank).min(room)
+    });
+    if let Some(caret) = &mut cursor {
+        caret.y += reserve as u16;
     }
+    let rows = std::iter::repeat_with(String::new)
+        .take(reserve)
+        .chain(rows.into_iter().map(|(text, _)| text))
+        .collect();
     (rows, cursor)
 }
 
@@ -317,7 +342,9 @@ mod tests {
     ) -> String {
         let mut out = Vec::new();
         let buf = tail_buf(rows, size.0);
-        screen.draw(&mut out, size, flush, &buf, cursor).unwrap();
+        screen
+            .draw(&mut out, size, flush, &buf, cursor, false)
+            .unwrap();
         String::from_utf8(out).unwrap()
     }
 

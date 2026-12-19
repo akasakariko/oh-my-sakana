@@ -666,12 +666,9 @@ impl Runtime {
             Resumption::AlreadyHere => {
                 self.app.note("· Already on this session".to_string());
             }
-            // Switching conversations REPLACES what is on screen, so wipe the
-            // terminal the way `/clear` does and let the replay flush from a
-            // clean top row. Without the wipe the two conversations run
-            // together in the scrollback with only a note between them.
-            // Opened before the current one closes, so a session held by
-            // another process leaves this one untouched.
+            // Open the new session before closing the old one. The next
+            // inline draw appends its banner and replay to native history;
+            // a session picker is not a terminal clear request.
             Resumption::Switch(id) => {
                 let opened = async {
                     let mut settings =
@@ -690,7 +687,6 @@ impl Runtime {
                 .await;
                 match opened {
                     Ok((mut settings, convo, unknown)) => {
-                        self.screen.hard_clear(&mut std::io::stdout().lock())?;
                         std::mem::replace(&mut self.convo, convo).shutdown().await;
                         self.quota_rx = None;
                         let warning = settings.startup_warning.take();
@@ -748,7 +744,6 @@ impl Runtime {
         })();
         match opened {
             Ok(convo) => {
-                self.screen.hard_clear(&mut std::io::stdout().lock())?;
                 std::mem::replace(&mut self.convo, convo).shutdown().await;
                 self.app.rebind(self.convo.submitter());
                 self.app
@@ -809,7 +804,6 @@ impl Runtime {
                 if self.alt.is_some() {
                     self.close_alt();
                 }
-                let _ = self.screen.hard_clear(&mut std::io::stdout().lock());
                 self.convo = self.spawn(client);
                 self.app.set_session_id(self.convo.session_id().to_string());
                 self.app.reset_transcript();

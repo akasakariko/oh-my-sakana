@@ -223,15 +223,7 @@ fn with_modes<T>(f: impl FnOnce(&mut ScreenModes) -> T) -> Option<T> {
 
 /// Ask for the kitty keyboard protocol on the main screen only.
 fn push_keyboard_enhancement(stdout: &mut impl Write) {
-    with_modes(|m| {
-        if !m.alt && !m.keyboard_pushed {
-            m.keyboard_pushed = execute!(
-                stdout,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )
-            .is_ok();
-        }
-    });
+    with_modes(|m| m.push_keyboard(stdout));
 }
 
 fn enter_alt_screen(stdout: &mut impl Write) -> io::Result<()> {
@@ -247,6 +239,23 @@ fn enter_alt_screen(stdout: &mut impl Write) -> io::Result<()> {
 }
 
 impl ScreenModes {
+    fn push_keyboard(&mut self, stdout: &mut impl Write) {
+        if self.alt || self.keyboard_pushed {
+            return;
+        }
+        if crossterm::queue!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+        {
+            // If the complete push was accepted, even a late flush error
+            // may have changed the main stack. Keep exactly one pending pop.
+            self.keyboard_pushed = true;
+            let _ = stdout.flush();
+        }
+    }
+
     /// A repeated leave on a known main screen can restore an unrelated saved
     /// cursor on xterm/tmux. A failed leave retains the cleanup obligation.
     fn leave_alt(&mut self, stdout: &mut impl Write) -> bool {
@@ -449,6 +458,45 @@ mod tests {
         modes.restore(&mut again);
         let again = String::from_utf8(again).unwrap();
         assert!(!again.contains("\x1b[?1049l") && !again.contains("\x1b[<1u"));
+    }
+
+    #[test]
+    fn pop_is_owed_only_for_an_accepted_complete_push() {
+        struct PushWriter {
+            bytes: Vec<u8>,
+            allowance: usize,
+        }
+        impl Write for PushWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = self.allowance.min(buf.len());
+                if n == 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.bytes.extend_from_slice(&buf[..n]);
+                self.allowance -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        for (allowance, owes_pop) in [(0, false), (2, false), (32, true)] {
+            let mut modes = ScreenModes::default();
+            let mut w = PushWriter {
+                bytes: Vec::new(),
+                allowance,
+            };
+            modes.push_keyboard(&mut w);
+            assert_eq!(modes.keyboard_pushed, owes_pop);
+            let mut retry = Vec::new();
+            modes.restore(&mut retry);
+            assert_eq!(
+                String::from_utf8(retry).unwrap().contains("\x1b[<1u"),
+                owes_pop
+            );
+        }
     }
 
     #[test]

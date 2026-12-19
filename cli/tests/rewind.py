@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 
+from inline_grid import InlineGrid
 from login_picker import terminal
 
 
@@ -49,6 +50,9 @@ def exercise(binary, root, baseline):
                   carrier, dict(role="user", content=label),
                   dict(role="user", content="", attachments=[attachment])]
     messages[5:5] = [dict(type="message", ts=5, **message) for message in media_turn]
+    messages[-2:-2] = [dict(type="message", ts=6, role="assistant", content="\n\n".join(
+        f"rewind history row {i:03}" for i in range(160)
+    ))]
     source.write_text("".join(json.dumps(msg) + "\n" for msg in messages))
     original = source.read_bytes()
     note = work / "uncommitted.txt"
@@ -57,8 +61,16 @@ def exercise(binary, root, baseline):
            "TERM": "xterm-256color", "SAKANA_THEME": "dark"}
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
         env["XDG_CACHE_HOME"] = cache
-    with terminal(binary, env, work, "resume", session) as (send, see, paste, submit, _):
+    shell = "BEFORE-OMS-REWIND-SHELL"
+    with terminal(binary, env, work, "resume", session, columns=104,
+                  before_launch=shell.encode() + b"\n") as (send, see, paste, submit, stream):
         see("second-answer")
+        grid = InlineGrid(36, 104, keep_history=True)
+        grid.feed(stream)
+        fed = len(stream)
+        prior = grid.history.copy()
+        assert any(shell in row for row in prior)
+        assert any("rewind history row 000" in row for row in prior)
         submit("/rewind")
         if baseline:
             see("Unknown command /rewind")
@@ -84,6 +96,11 @@ def exercise(binary, root, baseline):
         see("Rewind conversation")
         send(b"\r")
         see("Forked before the selected prompt")
+        delta = stream[fed:]
+        fed = len(stream)
+        assert not any(seq in delta for seq in (b"\x1b[2J", b"\x1b[3J")), "rewind cleared the main screen/history"
+        grid.feed(delta)
+        assert grid.history[:len(prior)] == prior, "rewind changed preexisting terminal history"
         forks = [path for path in logdir.glob("*.jsonl") if path != source]
         assert len(forks) == 1, forks
         branch = [json.loads(line) for line in forks[0].read_text().splitlines()]
@@ -97,6 +114,19 @@ def exercise(binary, root, baseline):
         assert kept["input_origin"] == provenance, kept
         assert messages[2]["response_items"] in [r.get("response_items") for r in branch]
         assert "second-turn" not in content and "second-answer" not in content, content
+        submit("/resume")
+        see("Resume a session")
+        paste("second-turn")
+        see("second-turn")
+        send(b"\r")
+        see("Resumed ")
+        # ED 2 is allowed only in the borrowed picker's alternate screen.
+        delta = bytes(stream[fed:])
+        assert b"\x1b[3J" not in delta, "resume purged native terminal history"
+        after_alt = delta.rsplit(b"\x1b[?1049l", 1)
+        assert len(after_alt) == 2 and b"\x1b[2J" not in after_alt[1], "resume erased the main screen"
+        grid.feed(delta)
+        assert grid.history[:len(prior)] == prior, "resume changed preexisting terminal history"
     assert source.read_bytes() == original
     assert note.read_text() == "independent file edit"
 
