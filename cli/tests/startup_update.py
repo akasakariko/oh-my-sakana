@@ -18,7 +18,6 @@ import re
 import select
 from pathlib import Path
 import shutil
-import signal
 import ssl
 import struct
 import subprocess
@@ -39,47 +38,25 @@ def checkpoint(label):
     print(f"startup update PTY: {label}", flush=True)
 
 
-def probe_legacy_teardown(pid, master):
-    """Temporary macOS diagnostic: bound exactly the former teardown order."""
-    phase = "kill with PTY master open"
-    reaped = False
-
-    def alarm(_signum, _frame):
-        raise TimeoutError(phase)
-
-    previous = signal.signal(signal.SIGALRM, alarm)
-    signal.setitimer(signal.ITIMER_REAL, 4)
-    try:
-        checkpoint(f"legacy probe: {phase}")
-        os.kill(pid, signal.SIGKILL)
-        phase = "blocking waitpid with PTY master open"
-        checkpoint(f"legacy probe: {phase}")
-        waited, _ = os.waitpid(pid, 0)
-        assert waited == pid
-        reaped = True
-        checkpoint("legacy probe: waitpid returned on this runner")
-    except TimeoutError:
-        checkpoint(f"legacy probe: timed out in {phase}")
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-        if reaped:
-            os.close(master)
-        else:
-            close_pty_child(pid, master)
-        checkpoint("legacy probe: PTY closed and child reaped")
+def remaining(deadline, limit, stage):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError(f"startup update PTY fixture ran out of time: {stage}")
+    return min(limit, left)
 
 
 class UpdatePty:
     """Bounded local CLI PTY. All observed output belongs to this one case."""
 
-    def __init__(self, master, label):
+    def __init__(self, master, label, deadline):
         self.master = master
         self.label = label
+        self.deadline = deadline
         self.stream = bytearray()
         self.sent_at = 0
 
     def send(self, data):
+        remaining(self.deadline, 1, f"{self.label}: send input")
         self.sent_at = len(self.stream)
         assert os.write(self.master, data) == len(data)
 
@@ -92,7 +69,7 @@ class UpdatePty:
         self.send(b"\r")
 
     def wait(self, ready, label, *, timeout=12):
-        deadline = time.monotonic() + timeout
+        deadline = min(self.deadline, time.monotonic() + timeout)
         while not ready():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -115,7 +92,8 @@ class UpdatePty:
 
 
 @contextlib.contextmanager
-def update_pty(binary, args, env, cwd, label, columns, *, legacy_probe=False):
+def update_pty(binary, args, env, cwd, label, columns, deadline):
+    remaining(deadline, 1, label)
     checkpoint(f"{label}: launch")
     pid, master = pty.fork()
     if not pid:
@@ -127,13 +105,10 @@ def update_pty(binary, args, env, cwd, label, columns, *, legacy_probe=False):
     try:
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, columns, 0, 0))
         os.set_blocking(master, False)
-        yield UpdatePty(master, label)
+        yield UpdatePty(master, label, deadline)
     finally:
         checkpoint(f"{label}: begin teardown")
-        if legacy_probe:
-            probe_legacy_teardown(pid, master)
-        else:
-            close_pty_child(pid, master)
+        close_pty_child(pid, master)
         checkpoint(f"{label}: child reaped")
 
 
@@ -207,9 +182,13 @@ class Metadata(QuietHandler):
             self.server.replied.set()
 
 
-def exercise(binary, source, root, server, legacy_probe=False):
+def exercise(binary, source, root, server, deadline):
     binary = os.path.abspath(binary)
-    version = subprocess.check_output([binary, "--version"], text=True, timeout=10).split()[1]
+    def command_timeout(label):
+        return remaining(deadline, 10, label)
+
+    version = subprocess.check_output([binary, "--version"], text=True,
+                                      timeout=command_timeout("--version")).split()[1]
     # A private copy named oms: even an unexpected installer cannot touch the
     # input binary. Only the installed patch/version comes from the program.
     exe = root / "oms"
@@ -235,13 +214,13 @@ def exercise(binary, source, root, server, legacy_probe=False):
     skip = home / ".sakana" / "skipped-release"
 
     @contextlib.contextmanager
-    def launch(label, *args, idx=0, program=exe, columns=155, probe=False):
-        with update_pty(str(program), args, env, work[idx], label, columns, legacy_probe=probe) as pty:
+    def launch(label, *args, idx=0, program=exe, columns=155):
+        with update_pty(str(program), args, env, work[idx], label, columns, deadline) as pty:
             yield pty.send, pty.see, pty.paste, pty.submit, pty.stream
 
     @contextlib.contextmanager
     def geometry(label):
-        with update_pty(str(exe), [], env, work[0], label, 132) as pty:
+        with update_pty(str(exe), [], env, work[0], label, 132, deadline) as pty:
             yield pty.stream, pty.wait, pty.submit, pty.master
 
     def offer(see):
@@ -255,7 +234,7 @@ def exercise(binary, source, root, server, legacy_probe=False):
         assert not visible(stream, "Skip this version")
 
     for key, label in [(b"\r", "skip for now with Enter"), (b"\x1b", "skip with Escape")]:
-        with launch(label, probe=legacy_probe and key == b"\r") as (send, see, paste, _, _stream):
+        with launch(label) as (send, see, paste, _, _stream):
             offer(see)
             send(key)
             paste("still editing")
@@ -266,8 +245,8 @@ def exercise(binary, source, root, server, legacy_probe=False):
         send(b"\x1b[B")
         time.sleep(.08)
         send(b"\r")
-        deadline = time.monotonic() + 3
-        while not skip.exists() and time.monotonic() < deadline:
+        skipped_by = min(deadline, time.monotonic() + 3)
+        while not skip.exists() and time.monotonic() < skipped_by:
             time.sleep(.02)
         assert skip.read_text().strip() == newer
     count = len(server.requests)
@@ -277,10 +256,10 @@ def exercise(binary, source, root, server, legacy_probe=False):
         assert server.requests[count:] == [(HOSTS[0], LATEST)]
     checkpoint("manual check and install ignore the remembered skip")
     check = subprocess.run([exe, "update", "--check"], env=env, cwd=work[1],
-                           capture_output=True, check=True, timeout=10)
+                           capture_output=True, check=True, timeout=command_timeout("manual update check"))
     assert f"Run `oms update` to install {newer}".encode() in check.stdout
     assert all(req == (HOSTS[0], LATEST) for req in server.requests)
-    manual = subprocess.run([exe, "update"], env=env, cwd=work[1], capture_output=True, timeout=10)
+    manual = subprocess.run([exe, "update"], env=env, cwd=work[1], capture_output=True, timeout=command_timeout("manual update"))
     assert manual.returncode != 0 and server.requests[-1][1].endswith(".sha256")
     server.requests.clear()
     server.version = next_version
@@ -364,11 +343,12 @@ def exercise(binary, source, root, server, legacy_probe=False):
         worker = threading.Thread(target=burst, daemon=True)
         worker.start()
         try:
-            assert started.wait(2), "resize burst failed to start"
+            assert started.wait(remaining(deadline, 2, "start resize burst")), "resize burst failed to start"
             yield
         finally:
             stop.set()
-            worker.join()
+            worker.join(2)
+            assert not worker.is_alive(), "resize fixture thread did not stop"
 
     # Positive control: both sizes fit, the real resize settles, and the
     # still-pending response can present a normal picker after that repaint.
@@ -400,7 +380,7 @@ def exercise(binary, source, root, server, legacy_probe=False):
              "first frame with metadata blocked")
         with hold_resize(master):
             server.wait.set()
-            assert server.replied.wait(2), "held metadata response was not delivered"
+            assert server.replied.wait(remaining(deadline, 2, "deliver held metadata")), "held metadata response was not delivered"
             time.sleep(.07)
             os.write(master, b"\x1b[A")
             time.sleep(.03)
@@ -480,7 +460,8 @@ def exercise(binary, source, root, server, legacy_probe=False):
     for args in (["install"], ["--version"], ["-p", "fixture", "--json"], []):
         count = len(server.requests)
         proc = subprocess.run([exe, *args], env=env, cwd=work[1], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=command_timeout(f"noninteractive {args}"))
         assert b"Skip this version" not in proc.stdout + proc.stderr and len(server.requests) == count
     assert skip.read_text().strip() == newer
 
@@ -489,8 +470,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--source")
-    parser.add_argument("--diagnose-legacy-teardown", action="store_true")
     options = parser.parse_args()
+    # Finish the assertions before the installer's 180s watchdog. Leave room
+    # for the fixture-owned PTY child reap and server/temporary-dir teardown.
+    deadline = time.monotonic() + 155
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
@@ -499,7 +482,7 @@ if __name__ == "__main__":
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                exercise(options.binary, options.source, root, server, options.diagnose_legacy_teardown)
+                exercise(options.binary, options.source, root, server, deadline)
             finally:
                 checkpoint("stop metadata fixture")
                 server.shutdown()
