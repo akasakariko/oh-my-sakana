@@ -78,6 +78,7 @@ mod tests {
     /// stripped. Anything scrolled off the top is IMMUTABLE, exactly like
     /// real scrollback.
     struct MiniTerm {
+        width: usize,
         rows: Vec<String>,
         scrolled: Vec<String>,
         row: usize,
@@ -86,8 +87,13 @@ mod tests {
 
     impl MiniTerm {
         fn new() -> Self {
+            Self::at(W, H)
+        }
+
+        fn at(width: usize, height: usize) -> Self {
             Self {
-                rows: vec![String::new(); H],
+                width,
+                rows: vec![String::new(); height],
                 scrolled: Vec::new(),
                 row: 0,
                 col: 0,
@@ -114,7 +120,7 @@ mod tests {
         }
 
         fn linefeed(&mut self) {
-            if self.row + 1 < H {
+            if self.row + 1 < self.rows.len() {
                 self.row += 1;
             } else {
                 self.scrolled.push(self.rows.remove(0));
@@ -151,7 +157,7 @@ mod tests {
                             .unwrap_or(if fin == 'J' || fin == 'K' { 0 } else { 1 });
                         match fin {
                             'A' => self.row = self.row.saturating_sub(n),
-                            'B' => self.row = (self.row + n).min(H - 1),
+                            'B' => self.row = (self.row + n).min(self.rows.len() - 1),
                             'C' => self.col += n,
                             'D' => self.col = self.col.saturating_sub(n),
                             'H' => {
@@ -160,7 +166,7 @@ mod tests {
                                     .map(|v| v.parse::<usize>().unwrap_or(1) - 1);
                                 self.row = coords.next().unwrap_or(0);
                                 self.col = coords.next().unwrap_or(0);
-                                assert!(self.row < H && self.col < W);
+                                assert!(self.row < self.rows.len() && self.col < self.width);
                             }
                             'J' if n == 0 => {
                                 let (row, col) = (self.row, self.col);
@@ -204,6 +210,80 @@ mod tests {
         let raw = String::from_utf8(out).unwrap();
         term.feed(&raw);
         raw
+    }
+
+    #[tokio::test]
+    async fn adaptive_footer_anchors_the_prompt_in_the_terminal() {
+        for (width, height, expected_y) in [(120, 40, 33), (80, 24, 21)] {
+            let mut app = mk();
+            app.commit(Block::Raw(
+                (1..=48)
+                    .map(|i| format!("Conversation line {i:02}\n"))
+                    .collect(),
+            ));
+            let mut screen = Screen::new();
+            let mut term = MiniTerm::at(width, height);
+            let mut paint = |app: &mut App, term: &mut MiniTerm| {
+                let mut out = Vec::new();
+                draw_frame_at(app, &mut screen, &mut out, (width as u16, height as u16)).unwrap();
+                term.feed(std::str::from_utf8(&out).unwrap());
+            };
+            paint(&mut app, &mut term);
+            println!(
+                "--- {width}×{height} ---\n{}\n--- end frame ---",
+                term.rows.join("\n")
+            );
+            assert_eq!(term.row, expected_y, "input row at {width}×{height}");
+            assert_eq!(term.rows[term.row].trim_end(), "› Ask OMS");
+            assert_eq!(term.col, 2);
+            assert!(term.rows[0].contains("Conversation line"));
+            app.on_core_event(ev("sample", EventMsg::TurnStarted));
+            app.on_core_event(ev(
+                "sample",
+                EventMsg::ToolCallBegin {
+                    call_id: "sample-read".into(),
+                    tool: "read_file".into(),
+                    args: r#"{"path":"demo.txt"}"#.into(),
+                },
+            ));
+            paint(&mut app, &mut term);
+            assert_eq!(
+                term.row, expected_y,
+                "a tool start must not move the cursor"
+            );
+            app.on_core_event(ev(
+                "sample",
+                EventMsg::ToolCallEnd {
+                    call_id: "sample-read".into(),
+                    output: "Sample".into(),
+                    exit_code: Some(0),
+                    images: Vec::new(),
+                },
+            ));
+            app.on_core_event(ev(
+                "sample",
+                EventMsg::TokenUsage {
+                    context_tokens: 1200,
+                    context_window: 10000,
+                    compact_limit: 8500,
+                    last_output_tokens: 50,
+                    total_input_tokens: 1200,
+                    total_output_tokens: 50,
+                    total_cached_input_tokens: 300,
+                },
+            ));
+            app.on_core_event(ev("sample", EventMsg::TurnComplete));
+            paint(&mut app, &mut term);
+            if height > 24 {
+                assert!(
+                    term.rows[expected_y + 3].contains("1200 in · 50 out · 25% reported cached")
+                );
+            }
+            assert_eq!(
+                term.row, expected_y,
+                "new usage or a completed tool must not move the cursor"
+            );
+        }
     }
 
     /// The streaming invariants, checked against a replayed terminal:

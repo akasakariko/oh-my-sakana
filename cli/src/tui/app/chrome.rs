@@ -2,7 +2,9 @@
 //!
 //! The composer, palette and activity stay pinned under the scrollable chat.
 
+mod footer;
 mod git_branch;
+use footer::Footer;
 
 use std::ops::Range;
 use std::path::Path;
@@ -31,12 +33,12 @@ impl App {
             .rows((width as usize).saturating_sub(3).max(1))
     }
 
-    /// Two rules around the input, the input itself, and the status line.
+    /// Two rules around the input and the input itself.
     fn composer_height(&self, width: u16) -> u16 {
         if self.history_search.is_some() {
-            return 4 + HistorySearch::PREVIEW_ROWS;
+            return 3 + HistorySearch::PREVIEW_ROWS;
         }
-        3 + self.composer_rows(width).len().clamp(1, COMPOSER_MAX_ROWS) as u16
+        2 + self.composer_rows(width).len().clamp(1, COMPOSER_MAX_ROWS) as u16
     }
 
     /// Scroll the palette within the space left above the composer, keeping
@@ -68,7 +70,8 @@ impl App {
         if let Some(modal) = &self.modal {
             return live + modal.lines(width, height.saturating_sub(live)).len() as u16;
         }
-        let base = (live + self.composer_height(width))
+        let footer = Footer::for_height(height);
+        let base = (live + self.composer_height(width) + footer.height())
             .min(height)
             .max(live + 4);
         let room = height.saturating_sub(base + 1) as usize;
@@ -99,6 +102,10 @@ impl App {
         screen_offset: i32,
     ) -> Option<Position> {
         let area = buf.area;
+        // Signed origin accounts for the top clipped off extremely short terminals.
+        let screen_height =
+            (i32::from(area.height) + screen_offset).clamp(0, i32::from(u16::MAX)) as u16;
+        let footer = Footer::for_height(screen_height);
         self.last_width = area.width;
 
         let live = self.activity_lines(area.width);
@@ -114,12 +121,13 @@ impl App {
             Paragraph::new(lines).render(chunks[1], buf);
             return None;
         }
-        let palette = self.palette_lines(area.width, area.height.saturating_sub(live.len() as u16));
+        let available = area
+            .height
+            .saturating_sub(live.len() as u16 + footer.height());
+        let palette = self.palette_lines(area.width, available);
 
         let above = if palette.is_empty() && self.history_search.is_none() {
-            let room = area
-                .height
-                .saturating_sub(live.len() as u16 + self.composer_height(area.width));
+            let room = available.saturating_sub(self.composer_height(area.width));
             let pending = self.pending_rows(usize::from(room));
             let mut lines = self.checklist.lines(usize::from(room) - pending);
             lines.extend(self.pending_lines(pending));
@@ -130,15 +138,20 @@ impl App {
         let chunks = Layout::vertical([
             Constraint::Length(live.len() as u16),
             Constraint::Length(above.len() as u16),
-            Constraint::Min(0),    // composer
-            Constraint::Length(1), // status line
+            Constraint::Min(0),                  // composer
+            Constraint::Length(footer.height()), // status, shortcuts and bottom margin
         ])
         .split(area);
 
         Paragraph::new(live).render(chunks[0], buf);
         Paragraph::new(above).render(chunks[1], buf);
-        let cursor = self.render_composer_into(buf, chunks[2], screen_offset);
-        self.render_status_into(buf, chunks[3]);
+        let cursor = self.render_composer_into(
+            buf,
+            chunks[2],
+            screen_offset,
+            matches!(footer, Footer::Compact),
+        );
+        self.render_footer_into(buf, chunks[3], footer);
         cursor
     }
 
@@ -171,74 +184,6 @@ impl App {
         }
     }
 
-    /// The always-on status line under the composer: model · cwd (branch) ·
-    /// permission mode.
-    ///
-    /// Too narrow for all of it, the key hint goes first, then the cwd
-    /// shortens and drops out; the model and the mode always stay.
-    fn render_status_into(&self, buf: &mut Buffer, area: Rect) {
-        let dim = Style::default().fg(theme::dim());
-        let muted = Style::default().fg(theme::muted());
-        let dotsep = Span::styled(format!(" {} ", theme::glyph::DOT), dim);
-        let (mode_text, mode_color) = if self.planning.is_some() {
-            ("Plan · read-only", theme::warn())
-        } else {
-            mode_status(self.mode)
-        };
-        let model = if self.signed_out() {
-            "Signed out"
-        } else {
-            &self.model
-        };
-        let mut left = vec![Span::styled(format!(" {model}"), muted)];
-        if let Some(effort) = self.effort.as_ref().filter(|_| !self.signed_out()) {
-            left.push(dotsep.clone());
-            left.push(Span::styled(effort.clone(), muted));
-        }
-        if !self.web_search && self.planning.is_none() {
-            left.push(dotsep.clone());
-            left.push(Span::styled("no web search", muted));
-        }
-        // The key hint names what it changes while there is room; the bare
-        // key comes next, and the cwd keeps its room before either.
-        const HINTS: [&str; 2] = ["  shift+tab change mode", "  shift+tab"];
-        let sep = dotsep.width();
-        let fixed = left.iter().map(Span::width).sum::<usize>() + sep + ui::cols(mode_text);
-        if fixed > area.width as usize {
-            Paragraph::new(Span::styled(mode_text, Style::default().fg(mode_color)))
-                .render(area, buf);
-            return;
-        }
-        let context = self.context_label((area.width as usize).saturating_sub(fixed + sep));
-        let used = context.as_ref().map_or(0, |s| sep + ui::cols(s));
-        let room = (area.width as usize).saturating_sub(fixed + used + sep);
-        let hints = if self.planning.is_some() {
-            ["  /plan · /plan cancel", "  /plan"]
-        } else {
-            HINTS
-        };
-        let hint = hints
-            .into_iter()
-            .find(|hint| ui::cols(&self.cwd_label) + ui::cols(hint) <= room);
-        if let Some(cwd) = ui::fit_label(&self.cwd_label, room) {
-            left.extend([dotsep.clone(), Span::styled(cwd, dim)]);
-        }
-        left.extend([
-            dotsep.clone(),
-            Span::styled(
-                mode_text,
-                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        if let Some(context) = context {
-            left.extend([dotsep, Span::styled(context, muted)]);
-        }
-        if let Some(hint) = hint {
-            left.push(Span::styled(hint, dim));
-        }
-        Paragraph::new(Line::from(left)).render(area, buf);
-    }
-
     /// Paint the composer between its two rules; returns where the hardware
     /// cursor belongs (both surfaces place the REAL terminal cursor there).
     ///
@@ -249,6 +194,7 @@ impl App {
         buf: &mut Buffer,
         outer: Rect,
         screen_offset: i32,
+        compact: bool,
     ) -> Option<Position> {
         let mut boxed = WidgetBlock::default()
             .borders(Borders::TOP | Borders::BOTTOM)
@@ -272,47 +218,16 @@ impl App {
         }
         if self.composer.is_empty() {
             self.prompt_mouse.invalidate();
-            let fit_hint = |options: [&'static str; 2], fallback: &'static str| {
-                options
-                    .into_iter()
-                    .find(|hint| 2 + ui::cols(hint) <= area.width as usize)
-                    .unwrap_or(fallback)
-            };
-            // The longest hint that fits beside the caret.
-            let hint = if self.ctrl_d_armed {
-                fit_hint(
-                    [
-                        "ctrl+d again to quit (discards saved draft)",
-                        "ctrl+d again to quit",
-                    ],
-                    "ctrl+d again to quit",
-                )
-            } else if self.exit_armed {
-                if self.draft_stash.is_some() {
-                    fit_hint(
-                        [
-                            "ctrl+c again to quit (discards saved draft)",
-                            "ctrl+c again to quit",
-                        ],
-                        "ctrl+c again to quit",
-                    )
-                } else {
-                    "ctrl+c again to quit"
-                }
-            } else if self.signed_out() {
-                "/login (ctrl+l) or /model"
+            // Short screens have no dedicated shortcut row. Keep explicit
+            // sign-in and destructive-action notices visible on those screens.
+            let hint = if compact {
+                self.action_hint(area.width.saturating_sub(2))
             } else {
-                fit_hint(
-                    [
-                        "Ask OMS  ·  enter send  ·  ctrl+c quit",
-                        "Ask OMS  ·  enter send",
-                    ],
-                    "Ask OMS",
-                )
+                None
             };
             Paragraph::new(Line::from(vec![
                 caret,
-                Span::styled(hint, Style::default().fg(theme::dim())),
+                Span::styled(hint.unwrap_or("Ask OMS"), Style::default().fg(theme::dim())),
             ]))
             .render(area, buf);
             return Some(Position::new(area.x + 2, area.y));
@@ -419,7 +334,7 @@ mod tests {
         let status = |app: &mut super::App, width| {
             let h = app.tail_height(width, 24);
             let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
-            app.render_tail_into(&mut buf, 0);
+            app.render_tail_into(&mut buf, i32::from(24 - h));
             (0..width)
                 .map(|x| buf.cell((x, h - 1)).unwrap().symbol())
                 .collect::<String>()
@@ -500,22 +415,27 @@ mod tests {
         );
     }
 
-    /// `tail_height` and `render_tail_into` agree: painting into a buffer of
-    /// exactly that height lands the status line on the BOTTOM row. Drift
-    /// here silently clips the status line.
+    /// Sizing and painting agree on both status rows, the shortcut row,
+    /// and the bottom margin of the expanded layout.
     #[tokio::test]
     async fn tail_height_matches_tail_layout() {
         let mut app = mk();
         let h = app.tail_height(80, u16::MAX);
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, h));
-        app.render_tail_into(&mut buf, 0);
+        app.render_tail_into(&mut buf, i32::from(u16::MAX - h));
         let row = |y: u16| -> String {
             (0..80)
                 .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
                 .collect()
         };
-        assert!(row(h - 1).contains("shift+tab"), "status on the bottom row");
-        assert!(row(h - 2).starts_with('─'), "composer bottom rule above it");
+        assert!(row(h - 1).trim().is_empty() && row(h - 2).trim().is_empty());
+        assert!(row(h - 3).contains("enter send · ctrl+c quit · shift+tab change mode"));
+        assert!(row(h - 4).contains("workspace-write"));
+        assert!(row(h - 5).contains(&app.model));
+        assert!(
+            row(h - 6).starts_with('─'),
+            "composer bottom rule above status"
+        );
     }
 
     #[tokio::test]
@@ -529,7 +449,10 @@ mod tests {
             let h = app.tail_height(80, 12);
             assert!(h < 12, "leave a transcript row visible");
             let mut buf = Buffer::empty(Rect::new(0, 0, 80, h));
-            assert!(app.render_tail_into(&mut buf, 0).is_some(), "input cursor");
+            assert!(
+                app.render_tail_into(&mut buf, i32::from(12 - h)).is_some(),
+                "input cursor"
+            );
             let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
             assert!(text.contains(command), "selected command: {command}");
             app.on_term_event(k(KeyCode::Up));
@@ -550,7 +473,7 @@ mod tests {
             assert!(h <= height, "the tail fits the terminal");
             let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 30, h));
             let cursor = app
-                .render_tail_into(&mut buf, 0)
+                .render_tail_into(&mut buf, i32::from(height) - i32::from(h))
                 .expect("cursor stays on screen");
             let rows = (0..h)
                 .map(|y| {
@@ -560,8 +483,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert!(
-                rows[h as usize - 1].contains("workspace-write"),
-                "status on the bottom row"
+                rows.iter().any(|r| r.contains("workspace-write")),
+                "mode is visible at every height"
             );
             (rows, cursor)
         };
@@ -601,10 +524,10 @@ mod tests {
             app.model, app.cwd_label
         );
         let mut rows = |width: u16| -> (String, String) {
-            let h = app.tail_height(width, u16::MAX);
+            let h = app.tail_height(width, 24);
             let mut buf =
                 ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, h));
-            app.render_tail_into(&mut buf, 0);
+            app.render_tail_into(&mut buf, i32::from(24 - h));
             let row = |y: u16| -> String {
                 (0..width)
                     .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
@@ -616,13 +539,7 @@ mod tests {
         };
 
         let wide = full_status.width() as u16;
-        assert_eq!(
-            rows(wide),
-            (
-                "› Ask OMS  ·  enter send  ·  ctrl+c quit".into(),
-                full_status.clone()
-            )
-        );
+        assert_eq!(rows(wide), ("› Ask OMS".into(), full_status.clone()));
 
         let (_, status) = rows(wide - 1);
         assert!(
@@ -637,7 +554,7 @@ mod tests {
         );
         let (_, status) = rows(44);
         let (hint, _) = rows(37);
-        assert_eq!(hint, "› Ask OMS  ·  enter send");
+        assert_eq!(hint, "› Ask OMS");
         assert!(
             status.contains('…') && status.ends_with("71afa2 · workspace-write"),
             "{status:?}"
@@ -658,6 +575,68 @@ mod tests {
                 "{width}: {status:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn split_status_omits_missing_usage_and_prioritizes_context() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let mut app = mk();
+        let paint = |app: &mut super::App, width, height| {
+            let h = app.tail_height(width, height);
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
+            let cursor = app
+                .render_tail_into(&mut buf, i32::from(height - h))
+                .unwrap();
+            let rows = (0..h)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buf.cell((x, y)).unwrap().symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            (height - h + cursor.y, rows)
+        };
+        let mut last = 0;
+        for (height, below) in [(24, 2), (28, 4), (36, 5), (40, 6)] {
+            let (y, _) = paint(&mut app, 120, height);
+            assert_eq!(height - y - 1, below);
+            last = y;
+        }
+        app.effort = Some("high".into());
+        app.context_status = Some(super::super::ContextStatus {
+            tokens: Some(2400),
+            window: Some(10000),
+            compact_limit: 8500,
+        });
+        app.web_search = false;
+        let (y, rows) = paint(&mut app, 120, 40);
+        assert_eq!(y, last);
+        let top = rows
+            .iter()
+            .find(|row| row.contains("Context 2400 / 10k (24%) · Auto-compact at 8500"))
+            .unwrap();
+        assert!(top.contains(&app.model) && top.contains("high") && top.contains("no web search"));
+        if let Ok((provider, _)) = sakanacode_core::providers::selection(&app.model) {
+            assert!(top.contains(&provider.id));
+        }
+        app.footer_totals = Some((0, 0, 0));
+        let (_, rows) = paint(&mut app, 120, 40);
+        let mode = rows.iter().find(|r| r.contains("workspace-write")).unwrap();
+        assert!(!mode.contains(" in") && !mode.contains(" out") && !mode.contains("cached"));
+        app.footer_totals = Some((2000, 0, 1));
+        let (_, rows) = paint(&mut app, 120, 40);
+        let mode = rows.iter().find(|r| r.contains("workspace-write")).unwrap();
+        assert!(
+            mode.contains("2000 in")
+                && mode.contains("<1% reported cached")
+                && !mode.contains(" out")
+        );
+        app.switch_model("second".to_owned(), None);
+        let (y, rows) = paint(&mut app, 120, 40);
+        assert_eq!(y, last);
+        assert!(!rows
+            .iter()
+            .any(|r| r.contains("2000 in") || r.contains("Auto-compact")));
     }
 
     /// The live region is two RESERVED lines: going busy fills the words
