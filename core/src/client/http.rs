@@ -572,6 +572,36 @@ mod tests {
     use crate::retry::MaybeRetryable;
 
     #[test]
+    fn minimax_tool_replay_accepts_only_documented_reasoning_input() {
+        let provider = crate::providers::api_login_choices()
+            .into_iter()
+            .find(|p| p.cache_key() == "builtin/minimax")
+            .unwrap();
+        let client = Client::new(provider.resolved_base_url(), "sk-api-fixture", "MiniMax-M4")
+            .with_provider(&provider);
+        let mut response = Message::assistant("").with_response_items([
+            serde_json::json!({"type":"reasoning", "content":[{"type":"reasoning_text","text":"raw-only"}], "summary":[]}),
+            serde_json::json!({"type":"reasoning", "summary":[{"type":"summary_text","text":"actual summary"}]}),
+            serde_json::json!({"type":"function_call","call_id":"fc1","name":"read_file","arguments":"{}"}),
+        ]);
+        response.response_origin = client.response_origin();
+        let body =
+            client.build_request_payload(&[response, Message::tool_result("fc1", "done")], &[]);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            input.len(),
+            3,
+            "output-only reasoning must not be submitted as input"
+        );
+        assert_eq!(
+            input[0],
+            serde_json::json!({"type":"reasoning","summary":[{"type":"summary_text","text":"actual summary"}]})
+        );
+        assert_eq!(input[1]["call_id"], "fc1");
+        assert_eq!(input[2]["call_id"], "fc1");
+    }
+
+    #[test]
     fn minimax_compaction_does_not_prepare_unsupported_tool_choice_none() {
         let provider = crate::providers::api_login_choices()
             .into_iter()

@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 
-from login_picker import terminal
+from login_picker import terminal, visible
 from provider_presets import Loopback, ModelAPI, ephemeral_tls
 
 # These are fake, purposefully distinguishable credentials.
@@ -82,7 +82,7 @@ def exercise(binary, root, server):
     (work / "note.txt").write_text("fixture file data")
     home = root / "home"
     home.mkdir()
-    env = {"HOME": str(home), "PATH": os.defpath, "TERM": "xterm-256color",
+    env = {"HOME": str(home), "PATH": os.defpath, "TERM": "xterm-256color", "SAKANA_THEME": "dark",
            "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}", "SSL_CERT_FILE": str(root / "ca.pem"),
            **{v: k for _, v, k in PROFILES.values()}}
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
@@ -94,7 +94,8 @@ def exercise(binary, root, server):
             ("minimax", 1, "MiniMax International (pay-as-you-go)", 5),
             ("minimax-cn-plan", 0, "MiniMax China (M Plan)", 2)]:
         with terminal(binary, env, work) as (send, see, _, submit, _):
-            see("Ask OMS")
+            see("signed-out prompt or ready composer", matches=lambda frame:
+                visible(frame, "Use /login") or visible(frame, "Ask OMS"))
             submit("/login")
             see("Sign in to OMS")
             if method:
