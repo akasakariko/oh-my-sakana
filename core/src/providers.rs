@@ -263,7 +263,10 @@ impl Provider {
     pub(crate) fn default_effort_for(&self, model_id: &str) -> Option<String> {
         if self.is_chatgpt() {
             crate::chatgpt::default_effort(model_id)
-        } else if matches!(self.preset, Some(Preset::MiniMax(_))) {
+        } else if matches!(
+            self.preset,
+            Some(Preset::MiniMax(_) | Preset::Moonshot | Preset::MoonshotChina)
+        ) {
             self.efforts_for(model_id).last().cloned()
         } else if self.preset == Some(Preset::OpenCodeGo) {
             // Only a live singleton makes the choice unambiguous. A cached
@@ -291,7 +294,7 @@ impl Provider {
         if self.is_chatgpt() {
             return Cow::Owned(crate::chatgpt::reasoning_efforts(model_id));
         }
-        if let Some(efforts) = self.preset.and_then(|p| p.minimax_efforts(model_id)) {
+        if let Some(efforts) = self.preset.and_then(|p| p.offline_efforts(model_id)) {
             return Cow::Owned(efforts);
         }
         if self.preset == Some(Preset::OpenCodeGo) {

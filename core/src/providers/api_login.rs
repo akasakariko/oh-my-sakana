@@ -148,11 +148,11 @@ impl Provider {
             api_login_choices().contains(self),
             "provider not available for login"
         );
-        if let Some(Preset::MiniMax(profile)) = self.preset {
+        if let Some(preset) = self.preset {
             let existing = key.is_none().then(|| self.api_key()).flatten();
-            profile.validate_key(
+            preset.validate_login_key(
                 key.or(existing.as_deref())
-                    .context("missing MiniMax credential")?,
+                    .context("missing provider credential")?,
             )?;
         }
         let slot = self
