@@ -123,7 +123,9 @@ fn buffered_line_to_ansi(
             ratatui::text::Span::styled(label, span.style)
         })
         .collect();
-    Paragraph::new(Line { spans, ..*line }).render(area, &mut buf);
+    Paragraph::new(Line { spans, ..*line })
+        .style(line.style)
+        .render(area, &mut buf);
     if let Some(cols) = selected {
         for x in cols {
             if let Some(cell) = buf.cell_mut((x as u16, 0)) {
