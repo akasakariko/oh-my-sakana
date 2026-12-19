@@ -1,9 +1,12 @@
 """Branch a synthetic session through the real TUI without submitting anything."""
+import http.server
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
+import threading
 import time
 
 from login_picker import terminal
@@ -98,7 +101,88 @@ def exercise(binary, root, baseline):
     assert note.read_text() == "independent file edit"
 
 
+class LessonFixture(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path != "/models":
+            return self.send_error(404)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"local","context_window":10000}]}')
+
+    def do_POST(self):
+        if self.path != "/responses":
+            return self.send_error(404)
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert not request.get("tools")
+        self.server.proposals += 1
+        lesson = dict(kind="rule", reason="The project uses a different runner.",
+                      text="Run the new suite", replace="- Run the old suite")
+        events = [dict(type="response.output_text.delta", delta=json.dumps(lesson)),
+                  dict(type="response.completed", response={"usage": {"input_tokens": 8, "output_tokens": 4}})]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for event in events:
+            self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+
+
+def exercise_checkpoint(binary, root):
+    work, cfg = root / "checkpoint", root / "checkpoint-config"
+    work.mkdir()
+    cfg.mkdir()
+    (work / ".sakana").mkdir()
+    (work / ".sakana/config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), LessonFixture) as fixture:
+        fixture.proposals = 0
+        thread = threading.Thread(target=fixture.serve_forever, daemon=True)
+        thread.start()
+        (cfg / "providers.json").write_text(json.dumps({"providers": [
+            {"id": "fixture", "base_url": f"http://127.0.0.1:{fixture.server_port}"}]}))
+        env = dict(HOME=str(root), PATH=os.defpath, TERM="xterm-256color", SAKANA_HOME=str(cfg),
+                   SAKANA_MODEL="local", SAKANA_PROVIDER="fixture", SAKANA_THEME="dark")
+        if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+            env["XDG_CACHE_HOME"] = cache
+        try:
+            with terminal(binary, env, work, "--no-web-search") as (_, see, _, submit, _):
+                see("enter send")
+                path = work / "AGENTS.md"
+                path.write_bytes(b"Uncommitted note\r\n- Run the old suite\r\n")
+                submit("/rewind files on")
+                see("Checkpoint capture is on")
+                submit("/learn Update the suite rule")
+                codes = []
+                def approval(output):
+                    plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)
+                    matches = re.findall(rb"Apply:/learnapprove([0-9a-f]{8})", b"".join(plain.split()))
+                    codes[:] = matches
+                    return bool(codes)
+                see("local approval id", matches=approval)
+                submit("/learn approve " + codes[-1].decode())
+                see("Lesson saved.")
+                expected = b"Uncommitted note\r\n- Run the new suite\r\n"
+                assert path.read_bytes() == expected
+                submit("/rewind files")
+                see("Current bytes match the approved edit.")
+                see("Recorded change (read only)")
+                path.write_text("new independent edit")
+                submit("/rewind files")
+                see("Current bytes differ from the approved edit")
+                assert path.read_text() == "new independent edit"
+                submit("/rewind files off")
+                see("saved checkpoint was cleared")
+                assert fixture.proposals == 1
+        finally:
+            fixture.shutdown()
+            thread.join()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as base:
-        exercise(str(Path(sys.argv[1]).resolve()), Path(base), "--baseline" in sys.argv)
+        binary = str(Path(sys.argv[1]).resolve())
+        exercise(binary, Path(base), "--baseline" in sys.argv)
+        if "--baseline" not in sys.argv:
+            exercise_checkpoint(binary, Path(base))
     print("Conversation-only rewind PTY passed")

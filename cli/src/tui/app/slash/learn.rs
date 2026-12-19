@@ -67,7 +67,8 @@ pub(super) fn run(app: &mut App, args: &str) {
                 app.note(NOTHING.into());
                 return;
             };
-            match proposal.approve(id, &policy(app)) {
+            let policy = policy(app);
+            match app.file_checkpoints.approve(proposal, id, &policy) {
                 Ok(()) => app.note("Lesson saved. Restart to refresh the skill menu.".into()),
                 Err(e) => app.note(format!("Not saved: {e}")),
             }
