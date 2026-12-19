@@ -1,5 +1,9 @@
-//! Offline inspection of MCP declarations, not a grant to connect or run.
+//! MCP declarations are not a grant to connect or run. The inventory is offline.
 //! Keep raw configuration and TOML errors out of both human and JSON output.
+
+mod tools;
+
+pub(super) use tools::catalog;
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -81,41 +85,45 @@ fn valid_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn parse(text: &str) -> Result<Vec<Server>, &'static str> {
+fn declarations(text: &str) -> Result<toml::Table, &'static str> {
     // The user's config may include credentials in other sections, and even
     // a syntax error can quote its source line. Never forward parser errors.
-    let root: toml::Table = toml::from_str(text).map_err(|_| "invalid TOML")?;
-    let mut table = &root;
+    let mut table: toml::Table = toml::from_str(text).map_err(|_| "invalid TOML")?;
     for key in ["runtime", "mcp", "servers"] {
         if key == "servers" && table.keys().any(|k| k != "servers") {
             return Err("unknown runtime.mcp setting");
         }
-        let Some(value) = table.get(key) else {
-            return Ok(vec![]);
+        let Some(value) = table.remove(key) else {
+            return Ok(toml::Table::new());
         };
-        table = value
-            .as_table()
-            .ok_or("expected runtime.mcp.servers to be a table")?;
+        let toml::Value::Table(next) = value else {
+            return Err("expected runtime.mcp.servers to be a table");
+        };
+        table = next;
     }
     if table.len() > MAX_SERVERS {
         return Err("too many MCP declarations");
     }
-    let mut entries: Vec<_> = table.iter().collect();
-    entries.sort_unstable_by_key(|(a, _)| *a);
-    Ok(entries
+    Ok(table)
+}
+
+fn inventory(table: toml::Table) -> Vec<Server> {
+    let mut entries: Vec<_> = table.into_iter().collect();
+    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    entries
         .into_iter()
         .map(|(name, value)| {
-            if !valid_name(name) {
+            if !valid_name(&name) {
                 return Server {
                     name: None,
                     transport: None,
                     status: "invalid name",
                 };
             }
-            let declaration: Option<Declaration> = value.clone().try_into().ok();
+            let declaration: Option<Declaration> = value.try_into().ok();
             let transport = declaration.as_ref().and_then(Declaration::kind);
             Server {
-                name: Some(name.clone()),
+                name: Some(name),
                 transport,
                 status: if transport.is_some() {
                     "declared"
@@ -124,15 +132,17 @@ fn parse(text: &str) -> Result<Vec<Server>, &'static str> {
                 },
             }
         })
-        .collect())
+        .collect()
 }
 
 /// Use a capability rooted at the chosen scope; a workspace cannot make us
 /// inspect an unrelated file by pointing its config outside the workspace.
-fn read_config(root: &Path, path: &Path, optional_root: bool) -> Result<Vec<Server>, &'static str> {
+fn read_config(root: &Path, path: &Path, optional_root: bool) -> Result<toml::Table, &'static str> {
     let dir = match Dir::open_ambient_dir(root, cap_std::ambient_authority()) {
         Ok(dir) => dir,
-        Err(e) if optional_root && e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if optional_root && e.kind() == io::ErrorKind::NotFound => {
+            return Ok(toml::Table::new())
+        }
         Err(_) => return Err("cannot open configuration directory"),
     };
     let mut options = OpenOptions::new();
@@ -144,7 +154,7 @@ fn read_config(root: &Path, path: &Path, optional_root: bool) -> Result<Vec<Serv
     }
     let file = match dir.open_with(path, &options) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(toml::Table::new()),
         Err(_) => return Err("cannot open configuration"),
     };
     let meta = file
@@ -163,14 +173,14 @@ fn read_config(root: &Path, path: &Path, optional_root: bool) -> Result<Vec<Serv
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err("configuration exceeds 1 MiB");
     }
-    parse(std::str::from_utf8(&bytes).map_err(|_| "configuration is not UTF-8")?)
+    declarations(std::str::from_utf8(&bytes).map_err(|_| "configuration is not UTF-8")?)
 }
 
-fn scope(scope: &'static str, result: Result<Vec<Server>, &'static str>) -> Scope {
+fn scope(scope: &'static str, result: Result<toml::Table, &'static str>) -> Scope {
     match result {
-        Ok(servers) => Scope {
+        Ok(table) => Scope {
             scope,
-            servers,
+            servers: inventory(table),
             error: None,
         },
         Err(error) => Scope {

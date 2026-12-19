@@ -65,7 +65,7 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    // These local commands need no model provider, credentials, or session log.
+    // These commands need no model provider, credentials, or session log.
     match args.command {
         Some(Command::Mcp {
             cmd: cli::McpCmd::List,
@@ -75,6 +75,20 @@ fn main() -> Result<()> {
                 None => std::env::current_dir()?,
             };
             return mcp::list(global_config_path().as_deref(), &cwd, args.json);
+        }
+        Some(Command::Mcp {
+            cmd: cli::McpCmd::Tools { name, port },
+        }) => {
+            anyhow::ensure!(
+                !args.deny_network,
+                "MCP discovery is disabled by --deny-network"
+            );
+            return runtime.block_on(mcp::catalog(
+                global_config_path().as_deref(),
+                &name,
+                port,
+                args.json,
+            ));
         }
         Some(Command::Update { check }) => return runtime.block_on(update::update(check)),
         Some(Command::Install) => {
