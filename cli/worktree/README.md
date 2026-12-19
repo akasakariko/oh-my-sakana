@@ -12,6 +12,11 @@ or remote objects. Consequently, CRLF conversions and other configured filters
 can differ from Git's porcelain. Repository ignore files and info/exclude are
 honored, not user-global ignore files. Linked worktrees, repositories above the
 workspace, sparse/split indexes, and submodule contents are not opened.
+An ordinary `git add -N` (intent-to-add) entry has no staged contents. Its
+working file appears as an unstaged addition, including empty files; a missing
+working file is labeled explicitly. A removal already staged for the same
+HEAD path is shown independently. Non-regular or unreadable intended files
+are not previewed. Other paths remain reviewable.
 Unmerged index paths appear once as `conflicted`, with the stages actually
 present (base, ours, theirs). No side is chosen, previewed, or written. Other
 paths keep their normal staged, unstaged, or untracked comparisons. If a
