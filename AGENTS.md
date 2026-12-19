@@ -51,11 +51,14 @@ supply `SAKANA_API_KEY` if required. `SAKANA_MODEL` and
 # Guidelines
 
 - Follow `CONTRIBUTING.md` / `CONTRIBUTING_JA.md`: confirm scope in an issue
-  first, keep PRs focused, and `git commit -s`. Report security issues via
-  `SECURITY.md`.
-- Add features as standalone modules/plugins, not by changing `core` or
-  `cli`. Don't add general features to `std_modules/`; use `test_modules/`
-  only for test fixtures.
+  first, keep PRs focused, and `git commit -s`. See `SUPPORT.md` for security
+  reporting guidance.
+- Implement built-in OMS features directly in the appropriate layer. Put
+  frontend-independent agent behavior in `core/` and CLI or TUI behavior
+  in `cli/`. Fix bugs and optimize performance where the behavior lives.
+- Prefer standalone plugins for optional extensions when the plugin API
+  supports them. Reserve `std_modules/` for bundled plugins and
+  `test_modules/` for test fixtures.
 - Preserve v0 protocol compatibility; don't hand-edit generated files
   (`core/bindings/*.ts`, `sdk/go/protocol/generated.go`).
 - Add tests and run the relevant `cargo test`. Respect `core`'s Clippy lints.

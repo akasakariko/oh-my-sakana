@@ -72,38 +72,93 @@ pub(crate) fn workspace_dir(path: &Path) -> io::Result<(PathBuf, Dir)> {
     Ok((normalized, dir))
 }
 
-fn subdir(dir: &Dir, p: &Path) -> io::Result<Dir> {
-    let mut dir = dir.try_clone()?;
-    for c in p.components() {
-        let Component::Normal(n) = c else {
+/// Resolve each component for this operation. None means the caller can borrow
+/// its existing anchor (empty path), not a missing directory.
+fn subdir(root: &Dir, path: &Path) -> io::Result<Option<Dir>> {
+    // Ask the kernel to walk the whole relative parent now, not to reuse a
+    // descriptor looked up for a prior file. NO_SYMLINKS covers every component.
+    #[cfg(target_os = "linux")]
+    if path.components().nth(1).is_some()
+        && path.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+        if let Some(fd) = try_linux_parent(|| {
+            openat2(
+                root,
+                path,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            )
+        })? {
+            return Ok(Some(Dir::from_std_file(fd.into())));
+        }
+    }
+    let mut opened = None;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
-        dir = dir.open_dir_nofollow(n)?;
+        opened = Some(opened.as_ref().unwrap_or(root).open_dir_nofollow(name)?);
     }
-    Ok(dir)
+    Ok(opened)
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_parent<T>(
+    mut open: impl FnMut() -> rustix::io::Result<T>,
+) -> rustix::io::Result<Option<T>> {
+    use rustix::io::Errno;
+
+    let mut result = open();
+    // Older kernels, some seccomp profiles and path-length limits can
+    // require the portable component-sized walk.
+    if matches!(result, Err(Errno::NOSYS | Errno::PERM | Errno::NAMETOOLONG)) {
+        return Ok(None);
+    }
+    // The kernel couldn't establish scoped resolution. Retry only the same
+    // call, then preserve the error rather than treating it as a missing path
+    // or choosing the portable walk after an uncertain result.
+    for _ in 0..3 {
+        if !matches!(result, Err(Errno::AGAIN)) {
+            break;
+        }
+        result = open();
+    }
+    result.map(Some)
 }
 
 pub(crate) fn directory_id(dir: &Dir, path: &Path) -> Option<(u64, u64)> {
     use cap_fs_ext::MetadataExt;
-    let metadata = subdir(dir, path).ok()?.dir_metadata().ok()?;
+    let opened = subdir(dir, path).ok()?;
+    let metadata = opened.as_ref().unwrap_or(dir).dir_metadata().ok()?;
     Some((metadata.dev(), metadata.ino()))
 }
 
-pub(crate) struct LocalFile {
-    pub bytes: Vec<u8>,
+pub(crate) struct LocalFile<'a> {
+    pub bytes: &'a [u8],
     /// Git's regular-file mode derived from the opened file, if supported.
     pub mode: Option<u32>,
 }
 
 pub(crate) fn bytes(dir: &Dir, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    Ok(read_file(dir, path, limit)?.bytes)
+    let mut bytes = Vec::new();
+    read_file_into(dir, path, limit, &mut bytes)?;
+    Ok(bytes)
 }
 
-pub(crate) fn read_file(dir: &Dir, path: &Path, limit: usize) -> io::Result<LocalFile> {
+pub(crate) fn read_file_into<'a>(
+    dir: &Dir,
+    path: &Path,
+    limit: usize,
+    buf: &'a mut Vec<u8>,
+) -> io::Result<LocalFile<'a>> {
+    buf.clear();
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let dir = subdir(dir, path.parent().unwrap_or_else(|| Path::new("")))?;
+    let opened = subdir(dir, path.parent().unwrap_or_else(|| Path::new("")))?;
+    let dir = opened.as_ref().unwrap_or(dir);
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let meta = dir.symlink_metadata(name)?;
     if meta.is_dir() {
@@ -132,10 +187,49 @@ pub(crate) fn read_file(dir: &Dir, path: &Path, limit: usize) -> io::Result<Loca
     };
     #[cfg(not(unix))]
     let mode = None;
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.take(limit as u64 + 1).read_to_end(&mut buf)?;
+    buf.reserve(meta.len() as usize);
+    f.take(limit as u64 + 1).read_to_end(buf)?;
     if buf.len() > limit {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(LocalFile { bytes: buf, mode })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::try_linux_parent;
+    use rustix::io::Errno;
+
+    #[test]
+    fn linux_parent_retries_transient_failure() {
+        let mut outcomes = [Err(Errno::AGAIN), Ok(42)].into_iter();
+        assert_eq!(try_linux_parent(|| outcomes.next().unwrap()), Ok(Some(42)));
+        assert!(outcomes.next().is_none());
+    }
+
+    #[test]
+    fn linux_parent_bounds_persistent_uncertainty() {
+        let mut calls = 0;
+        let result = try_linux_parent(|| {
+            calls += 1;
+            Err::<(), _>(Errno::AGAIN)
+        });
+        assert_eq!(result, Err(Errno::AGAIN));
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn linux_parent_preserves_error_classification() {
+        for error in [Errno::NOSYS, Errno::PERM, Errno::NAMETOOLONG] {
+            let mut outcomes = [Err::<(), _>(error)].into_iter();
+            assert_eq!(try_linux_parent(|| outcomes.next().unwrap()), Ok(None));
+
+            let mut outcomes = [Err::<(), _>(Errno::AGAIN), Err(error)].into_iter();
+            assert_eq!(try_linux_parent(|| outcomes.next().unwrap()), Err(error));
+        }
+        for error in [Errno::LOOP, Errno::NOENT] {
+            let mut outcomes = [Err::<(), _>(error)].into_iter();
+            assert_eq!(try_linux_parent(|| outcomes.next().unwrap()), Err(error));
+        }
+    }
 }

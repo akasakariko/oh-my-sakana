@@ -285,6 +285,8 @@ impl Scan<'_> {
         result
     }
     fn worktree_entries(&mut self, dir: &Dir, index: &BTreeMap<String, Entry>) -> Result<()> {
+        // Reuse the allocation, not contents or a filesystem observation.
+        let mut scratch = Vec::new();
         for (n, &entry) in index {
             if !self.room() {
                 break;
@@ -300,7 +302,7 @@ impl Scan<'_> {
             // previous parent handle or failure may describe an older tree.
             // Index stat data can describe a clean, converted checkout (e.g.
             // CRLF), not the raw blob bytes promised by this view.
-            let working = match fs::read_file(dir, Path::new(n), TEXT) {
+            let working = match fs::read_file_into(dir, Path::new(n), TEXT, &mut scratch) {
                 Ok(b) => Some(b),
                 Err(e)
                     if matches!(
@@ -328,7 +330,7 @@ impl Scan<'_> {
                     .filter(|mode| *mode != entry.mode)
                     .map(|mode| mode_detail(entry.mode, mode));
                 self.bytes += file.bytes.len();
-                if gix_object::compute_hash(HASH, Kind::Blob, &file.bytes)? == entry.id {
+                if gix_object::compute_hash(HASH, Kind::Blob, file.bytes)? == entry.id {
                     if let Some(detail) = &mode {
                         self.report
                             .changes
@@ -345,10 +347,7 @@ impl Scan<'_> {
                     "unstaged",
                     n,
                     &a,
-                    working
-                        .as_ref()
-                        .map(|file| file.bytes.as_slice())
-                        .unwrap_or_default(),
+                    working.as_ref().map(|file| file.bytes).unwrap_or_default(),
                     detail.as_deref(),
                 ),
                 Err(_) => Change::summary("unstaged", n, "bounded preview unavailable")

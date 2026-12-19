@@ -7,13 +7,14 @@ from pathlib import Path
 import pty
 import re
 import select
-import signal
 import struct
 import sys
 import tempfile
 import termios
 import threading
 import time
+
+from pty_cleanup import close_pty_child
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -223,12 +224,7 @@ def exercise(binary, root, server):
     finally:
         for gate in server.gates:
             gate.set()
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        os.waitpid(pid, 0)
-        os.close(fd)
+        close_pty_child(pid, fd)
 
     # Reopen a persisted session. Budget data may replay but the new live
     # binding must see a measured prompt before the footer reports usage.
@@ -280,12 +276,7 @@ def exercise(binary, root, server):
                 wait_for("Compacted ")
                 wait_usage(mark, lambda r: "measurement" not in r)
         finally:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            os.waitpid(pid, 0)
-            os.close(fd)
+            close_pty_child(pid, fd)
 
 
 if __name__ == "__main__":
