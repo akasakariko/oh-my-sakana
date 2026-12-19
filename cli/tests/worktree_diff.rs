@@ -637,3 +637,173 @@ fn unmerged_ignore_rules_withhold_only_the_affected_untracked_subtree() {
         ]
     );
 }
+
+#[test]
+fn policy_is_consulted_for_clean_tracked_and_untracked_paths() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    let tracked = root.join("tracked.txt");
+    let untracked = root.join("untracked.txt");
+    fs::write(&tracked, "tracked fixture\n").unwrap();
+    git(root, &["add", "tracked.txt"]);
+    git(root, &["commit", "-qm", "ordinary tracked file"]);
+    fs::write(&untracked, "untracked fixture\n").unwrap();
+    let saw_tracked = std::cell::Cell::new(false);
+    let saw_untracked = std::cell::Cell::new(false);
+    let report = oms_worktree::read(root, &|path| {
+        if path == tracked {
+            saw_tracked.set(true);
+            false
+        } else if path == untracked {
+            saw_untracked.set(true);
+            false
+        } else {
+            true
+        }
+    })
+    .unwrap();
+    assert!(saw_tracked.get() && saw_untracked.get());
+    assert!(report.changes.is_empty() && !report.partial);
+}
+
+#[test]
+fn git_clean_crlf_checkout_is_a_raw_worktree_change() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+    fs::write(root.join("sample.txt"), b"one\r\ntwo\r\n").unwrap();
+    fs::write(root.join("control"), b"unchanged\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "normalized text"]);
+
+    let status = git_output(root, &["status", "--porcelain"]);
+    assert!(status.status.success() && status.stdout.is_empty());
+    let indexed = git_output(root, &["show", ":sample.txt"]);
+    assert!(indexed.status.success());
+    assert_eq!(indexed.stdout, b"one\ntwo\n");
+    assert_eq!(
+        fs::read(root.join("sample.txt")).unwrap(),
+        b"one\r\ntwo\r\n"
+    );
+    // Avoid a racy-index fallback masking a stat-only comparison.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(".git/index"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(!report.partial);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].label, "unstaged  sample.txt  +2 −2");
+}
+
+#[test]
+fn tracked_parent_is_resolved_again_after_directory_replacement() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("repo");
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(nested.join("a.txt"), b"unchanged\n").unwrap();
+    fs::write(nested.join("b.txt"), b"before\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base"]);
+
+    let incoming = temp.path().join("updated");
+    fs::create_dir(&incoming).unwrap();
+    fs::write(incoming.join("a.txt"), b"unchanged\n").unwrap();
+    fs::write(incoming.join("b.txt"), b"after\n").unwrap();
+
+    // Synchronize an ordinary directory replacement between the two reads,
+    // without sleeps or racing the scanner on another thread.
+    let replaced = std::cell::Cell::new(false);
+    let report = oms_worktree::read(&root, &|path| {
+        if path == nested.join("b.txt") && !replaced.replace(true) {
+            fs::rename(&nested, temp.path().join("old")).unwrap();
+            fs::rename(&incoming, &nested).unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert!(replaced.get() && !report.partial);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].label, "unstaged  nested/b.txt  +1 −1");
+}
+
+#[test]
+fn tracked_parent_lookup_retries_a_missing_directory_for_the_next_file() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("repo");
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(nested.join("a.txt"), b"first\n").unwrap();
+    fs::write(nested.join("b.txt"), b"second\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base"]);
+
+    let external = temp.path().join("relocated");
+    fs::rename(&nested, &external).unwrap();
+    let restored = std::cell::Cell::new(false);
+    let report = oms_worktree::read(&root, &|path| {
+        if path == nested.join("b.txt") && !restored.replace(true) {
+            fs::rename(&external, &nested).unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert!(restored.get() && !report.partial);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(
+        report.changes[0].label,
+        "unstaged  nested/a.txt  +0 −1  · deleted file"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_worktree_detects_same_length_and_mode_edits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir_all(root.join("nested/dir")).unwrap();
+    let kept = root.join("nested/dir/kept.txt");
+    let same_len = root.join("nested/dir/same_len.txt");
+    let mode_only = root.join("nested/dir/mode_only.sh");
+    fs::write(&kept, "unchanged\n").unwrap();
+    fs::write(&same_len, "aaaa\n").unwrap();
+    fs::write(&mode_only, "#!/bin/sh\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+
+    // Racy same-second, same-length edit right after writing the index.
+    fs::write(&same_len, "bbbb\n").unwrap();
+    let report = oms_worktree::read(root, &|_| true).unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(
+        report.changes[0].label,
+        "unstaged  nested/dir/same_len.txt  +1 −1"
+    );
+
+    // After staging the contents, a mode-only change and a clean sibling
+    // remain distinguishable.
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "second"]);
+
+    let clean = oms_worktree::read(root, &|_| true).unwrap();
+    assert!(clean.changes.is_empty() && !clean.partial);
+
+    fs::set_permissions(&mode_only, fs::Permissions::from_mode(0o755)).unwrap();
+    let chmod_report = oms_worktree::read(root, &|_| true).unwrap();
+    assert_eq!(chmod_report.changes.len(), 1);
+    assert_eq!(
+        chmod_report.changes[0].label,
+        "unstaged  nested/dir/mode_only.sh  · mode 100644 → 100755"
+    );
+}

@@ -132,7 +132,7 @@ pub(crate) fn read_file(dir: &Dir, path: &Path, limit: usize) -> io::Result<Loca
     };
     #[cfg(not(unix))]
     let mode = None;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(meta.len() as usize);
     f.take(limit as u64 + 1).read_to_end(&mut buf)?;
     if buf.len() > limit {
         return Err(io::ErrorKind::InvalidData.into());
