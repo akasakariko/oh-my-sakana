@@ -253,9 +253,21 @@ pub(super) fn tool_card(
     } else {
         (edits::EDIT_CONTEXT, Some(cwd))
     };
-    let edit = edits::preview(tool, args, context, edit_cwd);
-    let (input, input_is_path) = match &edit {
-        Some(edit) => (edit.header.clone(), true),
+    let (edit, header) = if matches!(detail, Detail::Header) {
+        (None, edits::header(tool, args, cwd))
+    } else {
+        let edit = edits::preview(
+            tool,
+            args,
+            context,
+            edit_cwd,
+            result.filter(|_| status == CardStatus::Ok),
+        );
+        let header = edit.as_ref().map(|e| e.header.clone());
+        (edit, header)
+    };
+    let (input, input_is_path) = match header {
+        Some(header) => (header, true),
         None if open => (every_arg(args), false),
         None => match lead_path(args, cwd) {
             Some(path) => (one_line(&path), true),
@@ -267,7 +279,7 @@ pub(super) fn tool_card(
         input: &input,
         input_is_path,
         result,
-        diff: edit.as_ref().map(|e| e.diff.as_str()),
+        diff: edit.as_ref(),
         status,
         duration,
         width,
@@ -656,7 +668,7 @@ impl App {
             ));
             for lt in &turn.tools {
                 out.push(Line::raw("").into());
-                out.extend(
+                let build = || {
                     tool_card(
                         &lt.tool,
                         &lt.args,
@@ -667,10 +679,22 @@ impl App {
                         Detail::Row,
                         &self.cwd,
                     )
-                    .into_iter()
-                    .enumerate()
-                    .map(tool_transcript_row),
-                );
+                };
+                let rows = if matches!(lt.tool.as_str(), "apply_patch" | "edit_file") {
+                    let mut slot = turn.edit_rows.borrow_mut();
+                    let cache = slot.get_or_insert_with(Default::default);
+                    let entry = cache.entry(lt.seq).or_insert_with(|| (width, build()));
+                    if entry.0 != width {
+                        *entry = (width, build());
+                    }
+                    if let Some(header) = entry.1.first_mut() {
+                        toolcard::repaint_pulse(header, self.anim_frame);
+                    }
+                    entry.1.clone()
+                } else {
+                    build()
+                };
+                out.extend(rows.into_iter().enumerate().map(tool_transcript_row));
             }
             for search in turn.searches.live() {
                 out.push(Line::raw("").into());
@@ -878,9 +902,9 @@ pub(super) fn activity_preview(tool: &str, args: &str, cwd: &Path) -> Option<Str
                 .as_str()
                 .map(command_preview)
         }
-        "apply_patch" => edits::preview(tool, args, 0, Some(cwd))
-            .filter(|edit| !edit.header.chars().any(char::is_control))
-            .map(|edit| one_line_clip(&edit.header, 80)),
+        "apply_patch" => edits::header(tool, args, cwd)
+            .filter(|label| !label.chars().any(char::is_control))
+            .map(|label| one_line_clip(&label, 80)),
         "read_file" | "read_image" | "read_skill" | "edit_file" | "write_file" => {
             lead_path(args, cwd)
                 .filter(|path| !path.chars().any(char::is_control))
@@ -1383,6 +1407,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inline_add_review_paints_blank_lines_and_counts_beyond_the_window() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::widgets::{Paragraph, Widget};
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: demo.rs\n+fn main() {{}}\n+\n{}*** End Patch",
+            "+// next\n".repeat(28)
+        );
+        let args = serde_json::json!({"input": patch}).to_string();
+        let rows = tool_card(
+            "apply_patch",
+            &args,
+            Some("Done"),
+            CardStatus::Ok,
+            None,
+            48,
+            Detail::Row,
+            Path::new("/w"),
+        );
+        let text = flat(&rows);
+        assert!(
+            text.iter()
+                .any(|row| row.contains("demo.rs  30 payload lines")),
+            "{text:?}"
+        );
+        let at = text
+            .iter()
+            .position(|row| row.ends_with("2 +"))
+            .expect("numbered blank insertion");
+        let area = Rect::new(0, 0, 48, 1);
+        let mut buf = Buffer::empty(area);
+        Paragraph::new(rows[at].clone())
+            .style(rows[at].style)
+            .render(area, &mut buf);
+        assert_ne!(buf[(47, 0)].bg, ratatui::style::Color::Reset);
+        assert_eq!(buf[(0, 0)].bg, buf[(47, 0)].bg);
+        assert!(text.last().unwrap().contains("ctrl+o"));
+    }
+
     /// A row names its file relative to the workspace and cuts a long path on
     /// the left, so the filename stays; the open call keeps the path as sent.
     #[test]
@@ -1411,13 +1475,17 @@ mod tests {
         );
 
         let edit = r#"{"file_path":"/home/user/PerceptLens/.worktrees/gl-improvement/src/main.rs","old_string":"a","new_string":"b"}"#;
-        assert!(card("edit_file", edit, 80, Detail::Row).starts_with("◆ Edited  src/main.rs\n"));
+        assert!(card("edit_file", edit, 80, Detail::Row)
+            .starts_with("◆ Edited  src/main.rs  fragment +1 −1\n"));
         assert!(card("edit_file", edit, 80, Detail::Open)
             .contains("/home/user/PerceptLens/.worktrees/gl-improvement/src/main.rs"));
         // What the header says after the path stays after the cut.
         let every = r#"{"file_path":"/elsewhere/deeply/nested/dir/src/main.rs","old_string":"a","new_string":"b","replace_all":true}"#;
-        assert!(card("edit_file", every, 44, Detail::Row)
-            .starts_with("◆ Edited  …/src/main.rs (every occurrence)\n"));
+        assert!(card("edit_file", every, 80, Detail::Row)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("main.rs (every occurrence)  fragment +1 −1 per match"));
     }
 
     /// Only a file path is cut on the left: a URL keeps its host, as any

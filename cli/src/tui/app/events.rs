@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use sakanacode_core::protocol::{Event, EventMsg, QueueMessageState, ToolInterruption};
+use sakanacode_core::session::client::EventDetails;
 
 use super::op::{Finish, Operation, TurnState};
 use super::{usage, App, Block, LiveTool};
@@ -36,6 +37,20 @@ impl App {
         ev: Event,
         interruption: Option<ToolInterruption>,
     ) {
+        self.on_core_event_with_details(
+            ev,
+            EventDetails {
+                interruption,
+                ..EventDetails::default()
+            },
+        );
+    }
+
+    pub(in crate::tui) fn on_core_event_with_details(&mut self, ev: Event, details: EventDetails) {
+        let EventDetails {
+            interruption,
+            shell_job_id,
+        } = details;
         // The core counts a turn when the engine records the prompt, and no
         // event says so: ask on each event until it has.
         if !self.has_turns {
@@ -193,6 +208,7 @@ impl App {
                     t.on_tool_begin(LiveTool {
                         preview: super::transcript::activity_preview(&tool, &args, &self.cwd),
                         call_id,
+                        shell_job_id,
                         tool,
                         args,
                         seq: self.transcript.next_call_seq(),
@@ -206,7 +222,10 @@ impl App {
                 exit_code,
                 ..
             } => {
-                let done = self.op.turn_mut().and_then(|t| t.on_tool_end(&call_id));
+                let done = self
+                    .op
+                    .turn_mut()
+                    .and_then(|t| t.on_tool_end(&call_id, shell_job_id));
                 if let Some(lt) = done {
                     let status = CardStatus::settled(exit_code, interruption);
                     self.commit(Block::Tool {
@@ -393,6 +412,73 @@ mod tests {
     use crossterm::event::KeyCode;
 
     // ── core-event folding ──
+
+    #[tokio::test]
+    async fn shell_job_cards_do_not_follow_duplicated_or_missing_provider_ids() {
+        use sakanacode_core::session::ShellJob;
+        use std::time::Duration;
+
+        for call_id in ["same-provider-id", ""] {
+            let mut app = mk();
+            let turn = "ordinary turn";
+            app.on_core_event(ev(turn, EventMsg::TurnStarted));
+            let job = |id| ShellJob {
+                id,
+                shell: "bash",
+                elapsed: Duration::ZERO,
+                stopping: false,
+            };
+            let began = |command| {
+                ev(
+                    turn,
+                    EventMsg::ToolCallBegin {
+                        call_id: call_id.into(),
+                        tool: "bash".into(),
+                        args: serde_json::json!({"command": command}).to_string(),
+                    },
+                )
+            };
+            let details = |id| EventDetails {
+                shell_job_id: Some(id),
+                ..EventDetails::default()
+            };
+
+            app.on_core_event_with_details(began("printf alpha"), details(1));
+            // A newly admitted job's begin event is still queued. It must
+            // not borrow the preview of the command already on screen.
+            app.show_shell_jobs(&[job(2)]);
+            assert!(matches!(app.transcript.blocks().last(),
+                Some(Block::Raw(line)) if line == "#2  running 0s  bash"));
+
+            app.on_core_event_with_details(began("printf beta"), details(2));
+            app.show_shell_jobs(&[job(1), job(2)]);
+            let blocks = app.transcript.blocks();
+            assert!(matches!(&blocks[blocks.len() - 2], Block::Raw(line)
+                if line == "#1  running 0s  printf alpha"));
+            assert!(matches!(blocks.last(), Some(Block::Raw(line))
+                if line == "#2  running 0s  printf beta"));
+
+            // The second native call finished first despite the same/empty
+            // wire ID: only its card is removed from the live state.
+            app.on_core_event_with_details(
+                ev(
+                    turn,
+                    EventMsg::ToolCallEnd {
+                        call_id: call_id.into(),
+                        output: "exit code 0\nelapsed 0.1s\nbeta".into(),
+                        exit_code: Some(0),
+                        images: vec![],
+                    },
+                ),
+                details(2),
+            );
+            assert!(matches!(app.transcript.blocks().last(),
+                Some(Block::Tool { args, output, .. }) if args.contains("printf beta") && output.ends_with("beta")));
+            app.show_shell_jobs(&[job(1)]);
+            assert!(matches!(app.transcript.blocks().last(),
+                Some(Block::Raw(line)) if line == "#1  running 0s  printf alpha"));
+        }
+    }
 
     /// A usage limit commits our own note, not the server's sentence.
     #[tokio::test]
