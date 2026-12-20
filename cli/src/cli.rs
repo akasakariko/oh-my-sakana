@@ -55,6 +55,19 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_web_search: bool,
 
+    /// Enable only MCP servers and tool calls in this explicit operator profile.
+    #[arg(
+        long,
+        value_name = "ABSOLUTE_PATH",
+        global = true,
+        conflicts_with = "bare"
+    )]
+    pub mcp_profile: Option<PathBuf>,
+
+    /// Pin the exact MCP profile bytes (required on Windows and in full-access mode).
+    #[arg(long, value_name = "SHA256", global = true, requires = "mcp_profile")]
+    pub mcp_profile_sha256: Option<String>,
+
     /// Require a fresh headless run with no extra workspace instructions, disk
     /// skills or plugins. Refuses unclassified context; does not disable policy.
     #[arg(long, global = true)]
@@ -331,6 +344,18 @@ impl Cli {
             }
             error.exit()
         });
+        if args.mcp_profile.is_some()
+            && !matches!(
+                &args.command,
+                None | Some(Command::Resume { .. } | Command::Exec { .. })
+            )
+        {
+            clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--mcp-profile is available only for interactive or headless sessions",
+            )
+            .exit();
+        }
         if args.prompt.is_some() && args.command.is_some() {
             clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
@@ -414,6 +439,25 @@ mod tests {
         let mut full = vec!["oms"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full).expect("expected successful parse")
+    }
+
+    #[test]
+    fn mcp_profile_is_explicit_and_conflicts_with_bare() {
+        let args = parse(&["exec", "--mcp-profile", "/config/mcp.toml", "hello"]);
+        assert_eq!(
+            args.mcp_profile.as_deref(),
+            Some(Path::new("/config/mcp.toml"))
+        );
+        assert!(parse(&["exec", "hello"]).mcp_profile.is_none());
+        assert!(Cli::try_parse_from([
+            "oms",
+            "exec",
+            "--bare",
+            "--mcp-profile",
+            "/config/mcp.toml"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["oms", "exec", "--mcp-profile-sha256", "bad"]).is_err());
     }
 
     fn try_parse(args: &[&str]) -> Result<Cli, clap::Error> {

@@ -42,6 +42,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 serde = { version = "1", features = ["derive"] }
 semver = { version = "1", features = ["serde"] }
 serde_json = "1"
+# User-authorized MCP peers; TLS uses the existing explicit ring provider.
+mcp-http = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rmcp = { version = "3.16", default-features = false, features = ["transport-async-rw", "transport-streamable-http-client-reqwest"] }
 anyhow = "1"
 ts-rs = { version = "11", features = ["serde-json-impl"] }
 keyring = { version = "3", optional = true, features = ["apple-native", "windows-native", "sync-secret-service"] }

@@ -59,7 +59,17 @@ pub struct ParamsSpec {
 pub struct FunctionToolSpec {
     name: String,
     description: String,
-    parameters: ParamsSpec,
+    parameters: FunctionParameters,
+}
+
+// Only a native MCP tool may be constructed with a bounded, sanitized
+// external schema. Ordinary deserialization retains the original validator.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum FunctionParameters {
+    Normal(ParamsSpec),
+    #[serde(skip_deserializing)]
+    Mcp(Value),
 }
 
 /// Tool specification.
@@ -94,8 +104,16 @@ impl ToolSpec {
         Some(Self::Function(FunctionToolSpec {
             name,
             description,
-            parameters,
+            parameters: FunctionParameters::Normal(parameters),
         }))
+    }
+
+    pub(crate) fn mcp(name: &str, description: &str, checked_schema: Value) -> Self {
+        Self::Function(FunctionToolSpec {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            parameters: FunctionParameters::Mcp(checked_schema),
+        })
     }
 
     pub fn name(&self) -> &str {
