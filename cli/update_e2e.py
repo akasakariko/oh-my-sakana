@@ -93,8 +93,10 @@ def exercise(work, web, port, stem, asset, requests):
     candidate = build(ROOT / "cli/Cargo.toml", NEW)
     # This is the unchanged, release-stamped CLI. The startup fixture serves
     # only metadata and errors over loopback TLS, never an executable.
-    subprocess.run([sys.executable, "-u", ROOT / "cli/tests/startup_update.py", candidate],
-                   cwd=ROOT, check=True, timeout=180)
+    args = [sys.executable, "-u", ROOT / "cli/tests/startup_update.py", candidate]
+    if sys.platform == "darwin":
+        args.append("--diagnose-resize-input")
+    subprocess.run(args, cwd=ROOT, check=True, timeout=180)
     package(candidate, newer)
 
     # An isolated copy lets us test the public binary's exact CLI/update path

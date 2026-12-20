@@ -169,7 +169,74 @@ class Metadata(QuietHandler):
             self.wfile.flush()
 
 
-def exercise(binary, source, root, server, deadline):
+@contextlib.contextmanager
+def resize_slave_observer(master):
+    # Only the anonymous synthetic fixture PTY. Do not read the app's input.
+    fd = os.open(os.ptsname(master), os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def pending_input(fd):
+    value, = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, struct.pack("i", 0)))
+    if not 0 <= value <= 65536:
+        raise ValueError("invalid synthetic queue count")
+    return value
+
+
+def calibrate_resize_observer():
+    """Verify on this runner that FIONREAD describes the slave without consuming."""
+    import tty
+    try:
+        master, slave = os.openpty()
+        try:
+            tty.setraw(slave)
+            os.set_blocking(slave, False)
+            with resize_slave_observer(master) as fd:
+                probe = b"1234567"
+                return (os.fstat(slave).st_rdev == os.fstat(fd).st_rdev and
+                        pending_input(fd) == 0 and os.write(master, probe) == len(probe) and
+                        bool(select.select([slave], [], [], .5)[0]) and
+                        pending_input(fd) == pending_input(fd) == len(probe) and
+                        os.read(slave, len(probe)) == probe and pending_input(fd) == 0)
+        finally:
+            os.close(slave)
+            os.close(master)
+    except Exception:
+        return False
+
+
+def observe_failed_resize(master, screen, wait, written, expected):
+    # Diagnostic only AFTER the ordinary timeout. Scores cannot change its result.
+    print(f"resize input probe: original_write={written}/{expected}", flush=True)
+    try:
+        with resize_slave_observer(master) as fd:
+            flags = termios.tcgetattr(fd)[3]
+            if flags & (termios.ICANON | termios.ECHO):
+                print("resize input probe: raw_noecho=false; marker not sent", flush=True)
+                return
+            before = pending_input(fd)
+            mark = len(screen)
+            marker = os.write(master, b"!")
+            until = time.monotonic() + .65
+            print(f"resize input probe: pending_before={before} marker_write={marker}/1", flush=True)
+            try:
+                wait(lambda: time.monotonic() >= until, "post-failure probe observation", timeout=.85)
+            finally:
+                fresh = screen[mark:]
+                draft = visible(fresh, "draft-after-resize")
+                joined = visible(fresh, "draft-after-resize!")
+                print(f"resize input probe: pending_after={pending_input(fd)} "
+                      f"fresh_bytes_capped={min(len(fresh), 65536)} "
+                      f"old_draft={draft} draft_with_marker={joined}", flush=True)
+    except Exception as exc:
+        # No synthetic output text, file paths, or exception messages in diagnostics.
+        print(f"resize input probe: observer unavailable ({type(exc).__name__})", flush=True)
+
+
+def exercise(binary, source, root, server, deadline, *, resize_probe=False):
     binary = os.path.abspath(binary)
     def command_timeout(label):
         return remaining(deadline, 10, label)
@@ -359,20 +426,29 @@ def exercise(binary, source, root, server, deadline):
     # tests hold the actual repaint gate deterministically. This native PTY
     # instead orders real keys before metadata with a visible draft, not a
     # guess that the Python resize thread continuously holds the app's timer.
-    server.wait = threading.Event()
-    count = len(server.requests)
-    with geometry("resized terminal accepts input before held metadata") as (screen, wait, _, master):
-        wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
-             "first frame with metadata blocked")
-        with hold_resize(master):
-            os.write(master, b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~")
-        wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
-        server.wait.set()
-        read_through = time.monotonic() + 3.2
-        wait(lambda: time.monotonic() >= read_through, "read after the held metadata was released")
-        assert not visible(screen, "Skip this version"), "delayed offer took the visible draft"
-        assert server.requests[count:] == [(HOSTS[0], LATEST)], "unpainted offer confirmed"
-    server.wait = None
+    def resize_input_case(label):
+        server.wait = threading.Event()
+        count = len(server.requests)
+        with geometry(label) as (screen, wait, _, master):
+            wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
+                 "first frame with metadata blocked")
+            payload = b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~"
+            with hold_resize(master):
+                written = os.write(master, payload)
+            try:
+                wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+            except AssertionError as failure:
+                if resize_probe and "timed out waiting for draft reached composer" in str(failure):
+                    observe_failed_resize(master, screen, wait, written, len(payload))
+                raise
+            server.wait.set()
+            read_through = time.monotonic() + 3.2
+            wait(lambda: time.monotonic() >= read_through, "read after the held metadata was released")
+            assert not visible(screen, "Skip this version"), "delayed offer took the visible draft"
+            assert server.requests[count:] == [(HOSTS[0], LATEST)], "unpainted offer confirmed"
+        server.wait = None
+
+    resize_input_case("resized terminal accepts input before held metadata")
 
     # Look only at the fresh viewport after a real resize and confirm only
     # once the exact release and selected action are shown. Rust tests above
@@ -439,11 +515,20 @@ def exercise(binary, source, root, server, deadline):
         assert b"Skip this version" not in proc.stdout + proc.stderr and len(server.requests) == count
     assert skip.read_text().strip() == newer
 
+    # All original mandatory assertions run first. Same release binary, same
+    # blocked stub and same limits. Stop on a failed trial; never retry it.
+    if resize_probe:
+        for n in (2, 3):
+            if deadline - time.monotonic() < 24:
+                break
+            resize_input_case(f"resized terminal accepts input before held metadata: trial {n}")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--source")
+    parser.add_argument("--diagnose-resize-input", action="store_true")
     options = parser.parse_args()
     # Finish the assertions before the installer's 180s watchdog. Leave room
     # for the fixture-owned PTY child reap and server/temporary-dir teardown.
@@ -456,7 +541,10 @@ if __name__ == "__main__":
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                exercise(options.binary, options.source, root, server, deadline)
+                probe = options.diagnose_resize_input and calibrate_resize_observer()
+                if options.diagnose_resize_input:
+                    print(f"resize input probe: calibrated={probe}", flush=True)
+                exercise(options.binary, options.source, root, server, deadline, resize_probe=probe)
             finally:
                 checkpoint("stop metadata fixture")
                 server.shutdown()
