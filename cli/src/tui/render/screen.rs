@@ -37,6 +37,11 @@ pub(in crate::tui) struct Screen {
     height: u16,
     /// Counts delivered hard rows, not viewport moves or emulator scrollback.
     committed_rows: usize,
+    /// Width reflow belongs to the terminal and may leave more rows on
+    /// screen than our hard-row count. If the normal editor was empty and
+    /// idle at a shrink, keep it compact rather than guessing physical extent.
+    /// A live draft or palette never switches because of this fallback.
+    compact_after_shrink: bool,
     /// Padding may grow while editing at a fixed size in compact chrome.
     /// Newly committed output can occupy these rows. Do not carry them into
     /// a new terminal size or a modal.
@@ -49,6 +54,7 @@ pub(in crate::tui) struct Screen {
 pub(super) struct DraftLayout {
     pub(super) editable: bool,
     pub(super) compact: bool,
+    pub(super) latch_compact_after_shrink: bool,
 }
 
 impl Screen {
@@ -56,11 +62,19 @@ impl Screen {
         Self::default()
     }
 
-    pub(super) fn history_fills(&self, height: u16, idle_tail: u16, pending_rows: usize) -> bool {
-        // The idle tail itself occupies part of the viewport. A conversation
-        // delivering the remaining rows already has a bottom-aligned footer.
+    pub(super) fn wants_compact_tail(
+        &self,
+        height: u16,
+        idle_tail: u16,
+        pending_rows: usize,
+    ) -> bool {
         let transcript_room = height.saturating_sub(idle_tail).max(1);
-        self.committed_rows.saturating_add(pending_rows) >= usize::from(transcript_room)
+        self.compact_after_shrink
+            || self.committed_rows.saturating_add(pending_rows) >= usize::from(transcript_room)
+    }
+
+    pub(super) fn width_shrinks_with_history(&self, width: u16) -> bool {
+        width < self.width && self.committed_rows != 0
     }
 
     pub(super) fn compact_top_rule(
@@ -224,6 +238,7 @@ impl Screen {
         self.cursor_row = park.y as usize;
         self.last_cursor = cursor;
         self.prev = rows;
+        self.compact_after_shrink |= draft.latch_compact_after_shrink;
         self.width = tw;
         self.height = th;
         self.committed_rows = self.committed_rows.saturating_add(flush.len());
@@ -244,6 +259,7 @@ impl Screen {
         // an explicit clear need not trigger a second clear.
         self.width = 0;
         self.committed_rows = 0;
+        self.compact_after_shrink = false;
         Ok(())
     }
 
@@ -421,6 +437,7 @@ mod tests {
                 DraftLayout {
                     editable: false,
                     compact: false,
+                    latch_compact_after_shrink: false,
                 },
             )
             .unwrap();

@@ -43,8 +43,18 @@ pub(super) fn draw_frame_at<W: Write>(
     }
     let batch = app.peek_unflushed(tw);
     let idle_tail = App::compact_idle_tail_height(th);
-    let compact =
-        app.permits_compact_tail() && screen.history_fills(th, idle_tail, batch.lines.len());
+    let editable = app.has_editable_draft();
+    let normal_composer = app.permits_compact_tail();
+    // A banner is committed too, but shrinking a fresh session must not
+    // replace its expanded editor. Do not change layout mid-draft or turn.
+    let latch_compact_after_shrink = normal_composer
+        && !editable
+        && !app.is_busy()
+        && app.resumable_session().is_some()
+        && screen.width_shrinks_with_history(tw);
+    let compact = normal_composer
+        && (latch_compact_after_shrink
+            || screen.wants_compact_tail(th, idle_tail, batch.lines.len()));
     let short_rule = if compact {
         Screen::compact_top_rule(size, idle_tail, false).or_else(|| {
             Screen::compact_top_rule(size, idle_tail, true)
@@ -63,8 +73,9 @@ pub(super) fn draw_frame_at<W: Write>(
         &buf,
         cursor,
         screen::DraftLayout {
-            editable: app.has_editable_draft(),
+            editable,
             compact,
+            latch_compact_after_shrink,
         },
     )?;
     app.mark_flushed(batch.cursor);
@@ -306,6 +317,55 @@ mod tests {
                 assert_eq!(term.row, resting);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_delivered_idle_shrink_with_a_prior_turn_latches_compact() {
+        const WIDE: u16 = 144;
+        const NARROW: u16 = 40;
+        const HEIGHT: u16 = 56; // Hard rows alone do not fill this screen.
+        let draw = |app: &mut App, screen: &mut Screen, width| {
+            draw_frame_at(app, screen, &mut Vec::new(), (width, HEIGHT)).unwrap();
+        };
+        let compact = |screen: &Screen| {
+            screen.wants_compact_tail(HEIGHT, App::compact_idle_tail_height(HEIGHT), 0)
+        };
+
+        let mut fresh = mk();
+        let mut screen = Screen::new();
+        draw(&mut fresh, &mut screen, WIDE);
+        assert!(screen.width_shrinks_with_history(NARROW)); // Startup banner was emitted.
+        draw(&mut fresh, &mut screen, NARROW);
+        assert!(!compact(&screen), "the banner alone is not a prior turn");
+
+        let mut app = mk();
+        app.show_resumed_session("layout-prior-turn".into());
+        let mut screen = Screen::new();
+        draw(&mut app, &mut screen, WIDE);
+        assert!(!compact(&screen));
+        typ(&mut app, "/");
+        draw(&mut app, &mut screen, WIDE);
+        draw(&mut app, &mut screen, NARROW);
+        assert!(!compact(&screen), "do not switch an open palette");
+        app.on_term_event(ctrl('c'));
+        draw(&mut app, &mut screen, NARROW);
+        assert!(!compact(&screen), "clear at the same width is not a shrink");
+        draw(&mut app, &mut screen, WIDE);
+
+        let mut unwritable = std::io::Cursor::new(&mut [][..]);
+        let failed = draw_frame_at(&mut app, &mut screen, &mut unwritable, (NARROW, HEIGHT));
+        assert!(failed.is_err());
+        assert!(
+            !compact(&screen),
+            "do not latch a frame that did not reach stdout"
+        );
+
+        draw(&mut app, &mut screen, NARROW);
+        assert!(compact(&screen));
+        draw(&mut app, &mut screen, WIDE);
+        assert!(compact(&screen), "never undo reflow based on width alone");
+        screen.hard_clear(&mut Vec::new()).unwrap();
+        assert!(!compact(&screen), "an explicit reset clears the latch");
     }
 
     /// A filled classic viewport has a compact editing strip: editing changes
