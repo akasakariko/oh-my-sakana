@@ -207,22 +207,23 @@ mod tests {
         .is_err());
     }
 
-    #[cfg(windows)]
     #[test]
-    fn full_access_refuses_an_unmanaged_local_server() {
-        let cwd = tempfile::tempdir().unwrap();
+    fn unrestricted_stdio_requires_platform_owned_processes() {
         let policy = Policy::full_access();
         let reason = "local stdio is unavailable in Windows Full Access mode";
-        assert_eq!(policy_unavailable(&policy), Some(reason));
+        assert_eq!(policy_unavailable(&policy), cfg!(windows).then_some(reason));
         assert_eq!(policy_unavailable(&Policy::strict()), None);
+        if cfg!(windows) {
+            // A plain local path tests refusal before starting any process.
+            // Keep this branch type-checked by every target's test build.
+            let cwd = tempfile::tempdir().unwrap();
+            let program = cwd.path().join("fixture.exe");
+            let Err(error) = spawn_io(&program, &[], &policy, cwd.path()) else {
+                panic!("unexpected unmanaged stdio server in Windows Full Access");
+            };
+            assert_eq!(error.to_string(), reason);
+        }
         assert_eq!(policy_unavailable(&policy.allow_network(false)), None);
-        // An ordinary local executable path is sufficient to test refusal
-        // before starting any process; no fixture executable is necessary.
-        let program = cwd.path().join("fixture.exe");
-        let Err(error) = spawn_io(&program, &[], &policy, cwd.path()) else {
-            panic!("unexpected managed stdio server in Windows Full Access");
-        };
-        assert_eq!(error.to_string(), reason);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
