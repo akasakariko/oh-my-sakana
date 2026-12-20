@@ -1,5 +1,7 @@
 # Oh My Sakana User Guide
 
+See [explicit local notes](LOCAL_NOTES.md) for optional, manually saved global and workspace notes.
+
 [English](USER_GUIDE.md) | [日本語](USER_GUIDE_JA.md)
 
 Oh My Sakana (OMS) is a terminal coding agent for macOS, Linux, and x86_64 Windows. Interactive `oms` sessions and headless `oms exec` runs use the same Rust core (`sakanacode-core`), skills, and WebAssembly plugins.
