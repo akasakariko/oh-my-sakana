@@ -28,10 +28,14 @@ use crate::cli::PermissionMode;
 pub(crate) fn pending_effort(model: &str, requested: Option<&str>) -> Option<String> {
     let (provider, slug) = providers::selection(model).ok()?;
     provider.needs_effort_catalog(slug, requested).then(|| {
-        requested.map_or_else(
+        let mut detail = requested.map_or_else(
             || "provider default (no verified effort data)".to_owned(),
             |level| format!("provider default (unverified preference {level} retained)"),
-        )
+        );
+        if provider.is_chatgpt() {
+            detail.push_str(" — run /effort to retry");
+        }
+        detail
     })
 }
 
@@ -159,13 +163,17 @@ impl ClientSettings {
                 "{} doesn't take reasoning effort {requested}; using its default",
                 self.model
             );
-            if let Some(warning) = self.startup_warning.as_mut() {
-                warning.push_str(&format!(". {message}"));
-            } else {
-                self.startup_warning = Some(message);
-            }
+            self.warn(message);
         }
         self.effort = default;
+    }
+
+    fn warn(&mut self, message: String) {
+        if let Some(warning) = self.startup_warning.as_mut() {
+            warning.push_str(&format!(". {message}"));
+        } else {
+            self.startup_warning = Some(message);
+        }
     }
 
     /// Validate the restored model and effort against its own provider.
@@ -209,7 +217,11 @@ impl ClientSettings {
                 }
                 self.model = provider.reference(id);
             }
-            self.validate_effort();
+            if let Some(detail) = pending_effort(&self.model, self.effort.as_deref()) {
+                self.warn(format!("{} · effort {detail}", self.model));
+            } else {
+                self.validate_effort();
+            }
         } else if self.effort.is_some()
             && provider.needs_effort_catalog(slug, self.effort.as_deref())
         {

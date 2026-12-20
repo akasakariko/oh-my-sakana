@@ -188,6 +188,13 @@ impl Client {
 
     fn request_effort(&self) -> Option<Cow<'_, str>> {
         let requested = self.reasoning_effort.as_deref()?;
+        if matches!(self.auth, Auth::ChatGpt) {
+            // A saved preference can outlive discovery or a change in account models.
+            return crate::chatgpt::reasoning_efforts(&self.model)?
+                .iter()
+                .any(|level| level == requested)
+                .then_some(Cow::Borrowed(requested));
+        }
         self.preset.map_or(Some(Cow::Borrowed(requested)), |p| {
             p.request_effort(&self.model, requested)
         })

@@ -115,6 +115,8 @@ pub enum Request {
         String,
         Vec<sakanacode_core::session::side_question::VisibleActivity>,
     ),
+    /// Retry ChatGPT discovery for the current /effort command.
+    RefreshEffort(String),
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }

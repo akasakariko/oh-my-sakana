@@ -12,7 +12,8 @@ use crate::model_catalog::ModelMetadata;
 
 struct ModelDetails {
     name: String,
-    efforts: Vec<String>,
+    // Only an explicit empty array confirms that the model offers no levels.
+    efforts: Option<Vec<String>>,
     default_effort: Option<String>,
 }
 
@@ -23,39 +24,35 @@ pub fn display_name(slug: &str) -> Option<String> {
     DETAILS.read().unwrap().get(slug).map(|m| m.name.clone())
 }
 
-pub fn reasoning_efforts(slug: &str) -> Vec<String> {
-    DETAILS
-        .read()
-        .unwrap()
-        .get(slug)
-        .map_or_default(|m| m.efforts.clone())
+pub fn reasoning_efforts(slug: &str) -> Option<Vec<String>> {
+    DETAILS.read().unwrap().get(slug)?.efforts.clone()
 }
 
 pub fn default_effort(slug: &str) -> Option<String> {
     DETAILS.read().unwrap().get(slug).and_then(|model| {
+        let levels = model.efforts.as_ref()?;
         model
             .default_effort
             .as_ref()
-            .filter(|e| model.efforts.contains(e))
-            .or_else(|| model.efforts.first())
+            .filter(|e| levels.contains(e))
+            .or_else(|| levels.first())
             .cloned()
     })
 }
 
-fn efforts(item: &serde_json::Value) -> Vec<String> {
+fn efforts(item: &serde_json::Value) -> Option<Vec<String>> {
+    let supported = item["supported_reasoning_levels"].as_array()?;
     let mut levels = Vec::new();
-    if let Some(supported) = item["supported_reasoning_levels"].as_array() {
-        for entry in supported {
-            let Some(level) = entry["effort"].as_str().or_else(|| entry.as_str()) else {
-                continue;
-            };
-            let level = level.trim();
-            if !level.is_empty() && !levels.iter().any(|l| l == level) {
-                levels.push(level.to_owned());
-            }
+    for entry in supported {
+        let Some(level) = entry["effort"].as_str().or_else(|| entry.as_str()) else {
+            continue;
+        };
+        let level = level.trim();
+        if !level.is_empty() && !levels.iter().any(|l| l == level) {
+            levels.push(level.to_owned());
         }
     }
-    levels
+    (supported.is_empty() || !levels.is_empty()).then_some(levels)
 }
 
 #[derive(Deserialize)]
@@ -144,9 +141,18 @@ mod tests {
         );
         assert_eq!(models[0].context_window, Some(12000));
         assert_eq!(display_name("z").as_deref(), Some("Model Z"));
-        assert_eq!(reasoning_efforts("z"), ["low", "medium", "high"]);
+        assert_eq!(reasoning_efforts("z").unwrap(), ["low", "medium", "high"]);
         assert_eq!(default_effort("z").as_deref(), Some("medium"));
-        assert!(reasoning_efforts("a").is_empty());
+        assert_eq!(reasoning_efforts("a"), None);
+        assert_eq!(reasoning_efforts("unknown"), None);
+        assert_eq!(
+            efforts(&serde_json::json!({"supported_reasoning_levels":[{}, " "]})),
+            None
+        );
+        assert_eq!(
+            efforts(&serde_json::json!({"supported_reasoning_levels":[]})),
+            Some(vec![])
+        );
 
         // Rejecting an empty catalog on renewal must leave the active picker intact.
         assert!(Catalog { models: vec![] }.visible().is_empty());

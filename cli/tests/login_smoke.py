@@ -322,6 +322,24 @@ def exercise(binary, root, fixture, gateway=None):
     resume("low", ["--effort", "low"])
     resume("medium", ["--model", "fixture-model", "--effort", "retired"], warning=True)
 
+    # Keep a saved preference through missing metadata, but never send it unverified.
+    levels, fixture.efforts = fixture.efforts, None
+    account = dict(env, SAKANA_PROVIDER="chatgpt")
+    with terminal(binary, account, work, "resume", "--last") as (send, see, _, submit, _):
+        see("unverified preference medium retained")
+        submit("before discovery")
+        see("state=done:app=")
+        assert "reasoning" not in fixture.posts[-1]
+        fixture.efforts = levels
+        submit("/effort")
+        see("Reasoning effort for fixture-model")
+        send(b"\x1b[B\r")
+        see("effort low")
+        submit("after discovery")
+        see("state=done:app=")
+        assert fixture.posts[-1]["reasoning"] == {"effort": "low"}
+        assert fixture.session_ids[-1] == original_id
+
 
 def active_registration(binary, root, fixture):
     work, capture, env = setup(root, fixture)

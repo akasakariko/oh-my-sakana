@@ -46,6 +46,16 @@ fn fixed_effort(model: &str, current: Option<&str>, offered: &[String]) -> Optio
 /// `/effort`: bare opens the picker on the effort step for the live model;
 /// `/effort <level>` applies the level without a picker.
 pub(super) fn effort(app: &mut App, args: &str) {
+    if sakanacode_core::providers::selection(&app.model)
+        .is_ok_and(|(p, slug)| p.is_chatgpt() && p.needs_effort_catalog(slug, None))
+    {
+        app.request = Some(Request::RefreshEffort(args.to_owned()));
+        return;
+    }
+    apply_effort(app, args);
+}
+
+fn apply_effort(app: &mut App, args: &str) {
     let offered = model_catalog::reasoning_efforts(&app.model);
     let level = args.to_ascii_lowercase();
     let requested = if args.is_empty() {
@@ -105,6 +115,10 @@ pub(super) fn effort(app: &mut App, args: &str) {
 }
 
 impl App {
+    pub(in crate::tui) fn effort_refreshed(&mut self, args: &str) {
+        apply_effort(self, args);
+    }
+
     /// Run the session on `model` and `effort`. The client binds at session
     /// spawn, so this asks for a respawn — the same dance as a mode change.
     pub(in crate::tui::app) fn switch_model(&mut self, model: String, effort: Option<String>) {

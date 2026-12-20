@@ -461,6 +461,41 @@ impl Runtime {
                     format!("Shell job #{id} is not active in this session.")
                 });
             }
+            Request::RefreshEffort(args) => {
+                let model = self.app.client_settings().model;
+                let (provider, slug) = sakanacode_core::providers::selection(&model)?;
+                let result = {
+                    let mut guard = self.open_provider_panel()?;
+                    super::login::wait(
+                        &mut guard,
+                        &mut self.term_rx,
+                        "Loading ChatGPT reasoning levels · esc cancel",
+                        async {
+                            sakanacode_core::model_catalog::refresh_provider(provider)
+                                .await
+                                .map_err(anyhow::Error::from)
+                        },
+                    )
+                    .await
+                };
+                self.close_provider_panel();
+                match result {
+                    Ok(Some(ids)) if ids.iter().any(|id| id == slug) => {
+                        self.app.catalog_arrived(&provider.id);
+                        self.app.effort_refreshed(&args);
+                    }
+                    Ok(Some(_)) => {
+                        self.app.seed_catalog();
+                        self.app.note(format!(
+                            "· {model} is no longer available — run /model to pick another"
+                        ));
+                    }
+                    Ok(None) => self.app.note("· Effort refresh cancelled".into()),
+                    Err(_) => self.app.note(format!(
+                        "· Could not load reasoning levels for {model} — run /effort to retry"
+                    )),
+                }
+            }
             Request::Usage => {
                 if self.quota_rx.is_none() {
                     let (provider, _) =
@@ -472,18 +507,29 @@ impl Runtime {
         Ok(())
     }
 
-    async fn login(&mut self, direct: Option<bool>) -> Result<()> {
-        use super::login::{api_key, choose, Target};
-        use sakanacode_core::{model_catalog, providers};
+    fn open_provider_panel(&mut self) -> Result<AltScreen> {
         if self.alt.is_some() {
             self.close_alt();
         }
         self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        AltScreen::enter()
+    }
+
+    fn close_provider_panel(&mut self) {
+        // Confirmation on the temporary screen must not submit the composer.
+        self.input.pause();
+        while self.term_rx.try_recv().is_ok() {}
+        self.input.resume();
+        self.resize_hold = None;
+        self.screen.reset();
+        self.refresh_size();
+    }
+
+    async fn login(&mut self, direct: Option<bool>) -> Result<()> {
+        use super::login::{api_key, choose, Target};
+        use sakanacode_core::{model_catalog, providers};
         let result = {
-            // Borrow the alternate screen while RawGuard keeps raw mode,
-            // bracketed paste, stderr redirection, and main-screen keyboard
-            // flags active.
-            let mut guard = AltScreen::enter()?;
+            let mut guard = self.open_provider_panel()?;
             async {
                 let target = match direct {
                     Some(_) => Target::ChatGpt,
@@ -536,13 +582,7 @@ impl Runtime {
             }
             .await
         };
-        // Confirmation on the temporary screen must not submit the composer.
-        self.input.pause();
-        while self.term_rx.try_recv().is_ok() {}
-        self.input.resume();
-        self.resize_hold = None;
-        self.screen.reset();
-        self.refresh_size();
+        self.close_provider_panel();
         match result {
             Ok(message) => self.app.note(format!("· {message}")),
             Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
@@ -885,7 +925,8 @@ impl Runtime {
             if matches!(self.pump().await, Flow::Quit) {
                 return Ok(());
             }
-            if let Some(request) = self.app.take_request() {
+            // A refreshed /effort command may immediately apply a level and request a restart.
+            while let Some(request) = self.app.take_request() {
                 self.handle(request).await?;
             }
         }
