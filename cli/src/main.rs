@@ -26,6 +26,7 @@ mod notes;
 mod prefs;
 mod sessions;
 mod spawn;
+mod telemetry;
 mod tui;
 mod update;
 mod web_search;
@@ -59,10 +60,18 @@ fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
     sakanacode_core::sandbox::enter()?;
-    // Before the runtime below starts its threads.
-    tui::program_resume::take_token();
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
+    if let Some(Command::Telemetry { cmd }) = args.command {
+        if let Err(message) = telemetry::run(cmd) {
+            // Validation failures are fixed diagnostics, even with backtraces enabled.
+            let _ = writeln!(io::stderr().lock(), "Error: {message}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    // Before the runtime below starts its threads.
+    tui::program_resume::take_token();
     if let Some(Command::Notes { cmd }) = args.command {
         return notes::run(cmd, args.cwd.as_deref(), args.json);
     }
@@ -256,7 +265,11 @@ async fn run(args: Cli) -> Result<()> {
             doctor::run(&cwd, mode, allow_network, &client, engine.as_deref()).await
         }
         Some(
-            Command::Update { .. } | Command::Install | Command::Mcp { .. } | Command::Notes { .. },
+            Command::Update { .. }
+            | Command::Install
+            | Command::Mcp { .. }
+            | Command::Notes { .. }
+            | Command::Telemetry { .. },
         ) => {
             unreachable!("handled in main")
         }
