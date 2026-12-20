@@ -10,6 +10,7 @@ mod fish;
 mod input;
 mod login;
 mod markdown;
+mod mcp_approval;
 mod notice;
 // `main` takes the terminal's token through this before any thread starts.
 pub mod program_resume;
@@ -109,6 +110,7 @@ pub enum Resume {
 /// Flags for this interactive launch. JSON output must not run an update check
 /// even if requested on a terminal without a subcommand.
 pub(crate) struct Launch {
+    pub mcp_profile: crate::mcp_admission::McpAdmission,
     pub resume: Resume,
     pub allow_network: bool,
     pub json: bool,

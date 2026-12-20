@@ -115,6 +115,8 @@ pub enum Request {
         String,
         Vec<sakanacode_core::session::side_question::VisibleActivity>,
     ),
+    /// Inspect the current binding's MCP status; never starts or calls a tool.
+    McpStatus,
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }
@@ -513,6 +515,43 @@ impl App {
     /// What the app asked `tui::run` to do since the last call, if anything.
     pub fn take_request(&mut self) -> Option<Request> {
         self.request.take()
+    }
+
+    pub(super) fn open_mcp_status(&mut self, rows: Vec<String>) {
+        self.modal = Some(Modal::new(if rows.is_empty() {
+            modal::Panel::Mcp(crate::mcp::offline_rows(
+                crate::global_config_path().as_deref(),
+                &self.cwd,
+            ))
+        } else {
+            modal::Panel::McpLive(rows)
+        }));
+    }
+
+    pub(super) fn mcp_status_open(&self) -> bool {
+        matches!(
+            self.modal.as_ref().map(|m| &m.panel),
+            Some(modal::Panel::McpLive(_))
+        )
+    }
+
+    /// A status-only wake should repaint only if the open panel changes.
+    pub(super) fn refresh_mcp_status(&mut self, rows: Vec<String>) -> bool {
+        let Some(modal::Panel::McpLive(current)) = self.modal.as_mut().map(|m| &mut m.panel) else {
+            return false;
+        };
+        if *current == rows {
+            return false;
+        }
+        *current = rows;
+        true
+    }
+
+    pub(super) fn can_show_mcp_approval(&self) -> bool {
+        self.modal.is_none()
+            && self.tool_view.is_none()
+            && self.planning.is_none()
+            && !self.should_quit
     }
 
     /// Hand the quota to the `/usage` modal that asked for it (when it
