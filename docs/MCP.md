@@ -94,6 +94,13 @@ Resources, prompts, OAuth and server-initiated sampling are not supported.
   followed. Unsupported schemas/tools are reported without exposing them
   for execution. Credentials, raw configuration and raw server errors are
   not part of the status display.
+- OMS withholds ordinary text or structured results that would expose the
+  configured bearer, including contiguous data split by ordinary response
+  framing. It makes invisible direction-formatting controls visible while
+  preserving ordinary Arabic, Hebrew, Japanese and other text. A service
+  you authorize necessarily receives its credential and can transform or
+  re-encode data; no client can promise to recognize every transformation.
+  Trust the endpoint and give it a narrowly scoped, revocable credential.
 
 ### Which tool schemas work?
 

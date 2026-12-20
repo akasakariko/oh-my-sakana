@@ -38,6 +38,7 @@ const MAX_CALL: usize = 64 * 1024;
 const MAX_RESULT: usize = 64 * 1024;
 const MAX_TOOLS: usize = 256;
 const MAX_PAGES: usize = 16;
+const RESULT_WITHHELD: &str = "MCP result withheld";
 
 // Do not derive Debug: an HTTP peer can hold a user-selected bearer token.
 pub(super) struct Client {
@@ -368,40 +369,120 @@ impl Client {
     }
 }
 
+fn direction_format(c: char) -> bool {
+    // Unicode Bidi_Control plus deprecated directional formatting controls.
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+    )
+}
+
+fn append_result(text: &mut String, part: &str) -> Result<()> {
+    ensure!(part.len() <= MAX_RESULT - text.len(), "{RESULT_WITHHELD}");
+    text.push_str(part);
+    Ok(())
+}
+
+fn render_part(text: &mut String, part: &str, json: bool) -> Result<()> {
+    let mut start = 0;
+    for (index, c) in part.char_indices() {
+        let bidi = direction_format(c);
+        if !bidi && (!c.is_control() || matches!(c, '\n' | '\t')) {
+            continue;
+        }
+        append_result(text, &part[start..index])?;
+        if bidi || json {
+            // A visible escape in the terminal, and still a valid escape in a
+            // JSON string. Ordinary C0 escapes produced by serde stay intact.
+            append_result(text, &format!("\\u{:04x}", c as u32))?;
+        }
+        start = index + c.len_utf8();
+    }
+    append_result(text, &part[start..])
+}
+
+#[derive(Default)]
+struct CredentialView {
+    fields: String,
+    values: String,
+}
+
+impl CredentialView {
+    // Bounded by the successful source budget check for each part. Decoded
+    // string bytes cannot exceed the corresponding JSON encoding. Join
+    // adjacent text/JSON strings with and without field names, so ordinary
+    // response framing cannot obscure an echoed token.
+    fn push(&mut self, part: &str, key: bool) {
+        let visible = part
+            .chars()
+            .filter(|&c| !(c.is_whitespace() || c.is_control() || direction_format(c)));
+        self.fields.extend(visible.clone());
+        if !key {
+            self.values.extend(visible);
+        }
+    }
+
+    fn structured(&mut self, data: &Value) {
+        match data {
+            Value::String(s) => self.push(s, false),
+            Value::Array(items) => items.iter().for_each(|value| self.structured(value)),
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    self.push(name, true);
+                    self.structured(value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn output(result: CallToolResult, bearer: Option<&str>) -> Result<String> {
     ensure!(result.is_error != Some(true), "MCP tool reported an error");
     let mut text = String::new();
-    let mut count = 0usize;
-    let mut push = |part: &str| -> Result<()> {
-        let separator = usize::from(count != 0);
+    let mut source_bytes = 0;
+    let mut has_part = false;
+    let mut credential_view = bearer.map(|_| CredentialView::default());
+    let mut push = |part: &str, json: bool| -> Result<()> {
+        let separator = usize::from(has_part);
         ensure!(
-            text.len() + separator + part.len() <= MAX_RESULT,
-            "MCP result withheld"
+            part.len() + separator <= MAX_RESULT - source_bytes,
+            "{RESULT_WITHHELD}"
         );
-        if separator != 0 {
-            text.push('\n');
+        source_bytes += part.len() + separator;
+        if has_part {
+            append_result(&mut text, "\n")?;
         }
-        text.push_str(part);
-        count += 1;
-        Ok(())
+        has_part = true;
+        render_part(&mut text, part, json)
     };
     for block in result.content {
         // No URLs are followed and no embedded images, resources, prompts,
         // metadata or server instructions are promoted into context.
         match block.as_text() {
-            Some(value) => push(&value.text)?,
-            None => push("[non-text MCP content omitted]")?,
+            Some(value) => {
+                push(&value.text, false)?;
+                if let Some(view) = &mut credential_view {
+                    view.push(&value.text, false);
+                }
+            }
+            None => push("[non-text MCP content omitted]", false)?,
         }
     }
     if let Some(data) = result.structured_content {
+        ensure!(fits_wire(&data, MAX_RESULT), "{RESULT_WITHHELD}");
         let encoded = serde_json::to_string(&data).map_err(|_| anyhow!("invalid MCP result"))?;
-        push(&encoded)?;
+        push(&encoded, true)?;
+        if let Some(view) = &mut credential_view {
+            view.structured(&data);
+        }
     }
-    ensure!(!contains_bearer(&text, bearer), "MCP result withheld");
-    // Keep printable data and ordinary line breaks/tabs; terminals must not
-    // execute control sequences returned by the server.
-    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
-    ensure!(!contains_bearer(&text, bearer), "MCP result withheld");
+    if let (Some(token), Some(view)) = (bearer, credential_view) {
+        ensure!(
+            !text.contains(token) && !view.fields.contains(token) && !view.values.contains(token),
+            "{RESULT_WITHHELD}"
+        );
+    }
     Ok(text)
 }
 
@@ -470,6 +551,66 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
                 "MCP result withheld"
+            );
+        }
+    }
+
+    #[test]
+    fn split_placeholder_in_ordinary_result_framing_is_withheld() {
+        let token = "sample-list-reference";
+        let blocks = CallToolResult::success(vec![
+            ContentBlock::text("sample-list-"),
+            ContentBlock::text("reference"),
+        ]);
+        let mut mixed = CallToolResult::success(vec![ContentBlock::text("sample-")]);
+        mixed.structured_content = Some(json!({"a": "list-\t", "b": ["reference"]}));
+        let mut structured = CallToolResult::success(vec![]);
+        structured.structured_content = Some(json!({"a": ["sample-", "list-"], "b": "reference"}));
+        for result in [blocks, mixed, structured] {
+            assert_eq!(
+                output(result, Some(token)).unwrap_err().to_string(),
+                RESULT_WITHHELD
+            );
+        }
+    }
+
+    #[test]
+    fn direction_formats_are_visible_without_changing_normal_rtl_or_cjk_text() {
+        let mut result = CallToolResult::success(vec![ContentBlock::text(
+            "日本語 שלום \u{2067}مرحبا\u{2069}",
+        )]);
+        let data = json!({"display": "\u{061c}مرحبا\u{200f} 日本語"});
+        result.structured_content = Some(data.clone());
+        let rendered = output(result, Some("example-unrelated")).unwrap();
+        let (text, json) = rendered.split_once('\n').unwrap();
+        assert_eq!(text, "日本語 שלום \\u2067مرحبا\\u2069");
+        assert_eq!(json, r#"{"display":"\u061cمرحبا\u200f 日本語"}"#);
+        assert_eq!(serde_json::from_str::<Value>(json).unwrap(), data);
+        assert!(!rendered.chars().any(direction_format));
+    }
+
+    #[test]
+    fn source_and_visible_escapes_share_the_result_limit() {
+        let fits = "\u{200e}".repeat(MAX_RESULT / 6);
+        let exact = format!("{fits}{}", "a".repeat(MAX_RESULT % 6));
+        assert_eq!(
+            output(
+                CallToolResult::success(vec![ContentBlock::text(exact)]),
+                None
+            )
+            .unwrap()
+            .len(),
+            MAX_RESULT
+        );
+        let mut json = CallToolResult::success(vec![]);
+        json.structured_content = Some(json!({"display": fits}));
+        for result in [
+            json,
+            CallToolResult::success(vec![ContentBlock::text("\u{1b}".repeat(MAX_RESULT + 1))]),
+        ] {
+            assert_eq!(
+                output(result, None).unwrap_err().to_string(),
+                RESULT_WITHHELD
             );
         }
     }

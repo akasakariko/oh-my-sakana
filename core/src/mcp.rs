@@ -33,8 +33,9 @@ use crate::tools::{ToolCapability, ToolRegistry};
 pub use approval::ApprovalView;
 use approval::Approvals;
 
-/// Client builder for the manual, separately confirmed numeric-loopback HTTP
-/// catalog. A TLS-enabled reqwest needs a per-client backend even for plain
+/// Build the manual numeric-loopback catalog client.
+///
+/// A TLS-enabled reqwest needs a per-client backend even for plain
 /// HTTP. Use the same established provider as live MCP; no ambient default,
 /// certificate exceptions, redirects or proxy. The CLI still pins the URL.
 pub fn loopback_catalog_http_builder() -> Result<mcp_http::ClientBuilder> {
