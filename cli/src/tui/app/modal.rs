@@ -161,9 +161,27 @@ impl Modal {
         }
     }
 
+    pub(super) fn side_input_is_open(&self) -> bool {
+        matches!(self.panel, Panel::Side(super::btw::SidePanel::Input(_)))
+    }
+
+    pub(super) fn side_input_frame(
+        &self,
+        width: u16,
+        max_rows: u16,
+    ) -> Option<super::btw::InputFrame> {
+        match &self.panel {
+            Panel::Side(super::btw::SidePanel::Input(input)) => Some(input.frame(width, max_rows)),
+            _ => None,
+        }
+    }
+
     /// The modal's rows at `width`, at most `max_rows` of them: a titled
     /// rule, the panel, and the keys. A panel taller than the room scrolls.
     pub(super) fn lines(&self, width: u16, max_rows: u16) -> Vec<Line<'static>> {
+        if let Some((lines, _)) = self.side_input_frame(width, max_rows) {
+            return lines;
+        }
         let width = width as usize;
         if let Panel::Diff(viewer) = &self.panel {
             return viewer.lines(width, max_rows as usize);

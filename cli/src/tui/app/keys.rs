@@ -198,6 +198,15 @@ impl App {
             return;
         }
 
+        // F6 only overlays the main draft. In particular, keep the saved draft
+        // and the walk index if Up has temporarily recalled an older prompt.
+        // The tool view, history search and keyboard-owning modals come first.
+        if key.code == KeyCode::F(6) && key.modifiers.is_empty() && self.modal.is_none() {
+            self.open_side_question("");
+            self.exit_armed = false;
+            return;
+        }
+
         // Anything that is not a walk step ends the history walk — before the
         // early returns below, so Ctrl+C and the picker end it too.
         if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
@@ -264,7 +273,6 @@ impl App {
             {
                 self.toggle_live_file_group()
             }
-            KeyCode::F(6) if key.modifiers.is_empty() => self.open_side_question(""),
             KeyCode::F(4)
                 if key.modifiers.is_empty()
                     && !self.palette_is_open()
@@ -590,20 +598,15 @@ impl App {
         match (&mut modal.panel, key.code) {
             (_, KeyCode::Esc) => close = true,
             (_, KeyCode::Char('c')) if key.modifiers == KeyModifiers::CONTROL => close = true,
-            (Panel::Side(super::btw::SidePanel::Input(text)), KeyCode::Enter) => {
-                let question = std::mem::take(text);
+            (Panel::Side(super::btw::SidePanel::Input(input)), KeyCode::Enter)
+                if key.modifiers.is_empty() =>
+            {
+                let question = input.take_question();
                 self.open_side_question(&question);
                 return;
             }
-            (Panel::Side(super::btw::SidePanel::Input(text)), KeyCode::Backspace) => {
-                text.pop();
-            }
             (Panel::Side(side @ super::btw::SidePanel::Input(_)), _) => {
-                if let Some(Edit::Insert(c)) = Edit::from_key(&key) {
-                    if !c.is_control() {
-                        side.insert(c.encode_utf8(&mut [0; 4]));
-                    }
-                }
+                side.edit_key(key, self.last_width);
             }
             (Panel::Update { selected, .. }, KeyCode::Up) => *selected = (*selected + 2) % 3,
             (Panel::Update { selected, .. }, KeyCode::Down) => *selected = (*selected + 1) % 3,

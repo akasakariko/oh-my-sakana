@@ -15,6 +15,7 @@ import termios
 import threading
 import time
 
+from inline_grid import InlineGrid
 from pty_cleanup import close_pty_child
 
 
@@ -86,9 +87,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             pass  # The user cancelled this one HTTP response.
 
 
-def exercise(binary, root, server):
+def fixture_workspace(root, server):
     config, work = root / "home", root / "work"
-    config.mkdir()
+    config.mkdir(parents=True)
     (work / ".sakana").mkdir(parents=True)
     (work / ".sakana/config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
     (work / "note.txt").write_text("PRIVATE_TOOL_BODY_CANARY")
@@ -96,6 +97,11 @@ def exercise(binary, root, server):
         "base_url":f"http://127.0.0.1:{server.server_port}","reasoning_efforts":["low"]}]}))
     env = dict(HOME=str(root), PATH=os.defpath, TERM="xterm-256color", SAKANA_HOME=str(config),
                SAKANA_MODEL="local", SAKANA_PROVIDER="fixture", SAKANA_THEME="dark")
+    return work, env
+
+
+def exercise(binary, root, server):
+    work, env = fixture_workspace(root, server)
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(work)
@@ -198,15 +204,107 @@ def exercise(binary, root, server):
         close_pty_child(pid, fd)
 
 
-if __name__ == "__main__":
+def exercise_narrow(binary, root, server):
+    columns, rows = 50, 12
+    work, env = fixture_workspace(root, server)
+    recalled = "restoreprefix previously sent line"
+    (work / ".sakana/history.jsonl").write_text(json.dumps(recalled) + "\n")
+    winsize = struct.pack("HHHH", rows, columns, 0, 0)
+    pid, fd = pty.fork()
+    if pid == 0:
+        # Set geometry before the first frame so grid assertions see one size.
+        fcntl.ioctl(0, termios.TIOCSWINSZ, winsize)
+        os.chdir(work)
+        os.execve(binary, [binary], env)
+
+    try:
+        grid = InlineGrid(rows, columns)
+        def until(test, label):
+            end = time.monotonic() + 20
+            while time.monotonic() < end:
+                if select.select([fd], [], [], 0.05)[0]:
+                    grid.feed(os.read(fd, 65536))
+                if test():
+                    return
+            raise AssertionError(f"{label}: cursor {(grid.r, grid.c, grid.cursor_visible)}, {grid.lines()}")
+
+        def paste(s):
+            os.write(fd, b"\x1b[200~" + s.encode() + b"\x1b[201~")
+
+        def caret_line():
+            return grid.lines()[grid.r] if grid.cursor_visible else ""
+
+        def at_edit(*, before, after):
+            line = grid.rows[grid.r]
+            return grid.cursor_visible and line.get(grid.c - 1) == before and line.get(grid.c) == after
+
+        until(lambda: "Ask OMS" in caret_line(), "main editor")
+        paste("PRIVATE_MAIN_NARROW")
+        os.write(fd, b"\r")
+        until(server.main_started.is_set, "main still blocked on its own response")
+        paste("restoreprefix")
+        until(lambda: caret_line().endswith("restoreprefix"), "original main draft")
+        os.write(fd, b"\x1b[A")
+        until(lambda: caret_line().endswith(recalled), "main history walk")
+        os.write(fd, b"\x1b[17~")
+        until(lambda: any("Type a question" in line for line in grid.lines()), "F6 in history walk")
+
+        # Well within the limit; the last (wide) word and real caret must be
+        # visible even with a main turn and only 12 terminal rows.
+        prompt = "Q_SIDE_NARROW " + "x" * 600 + " 界FINALWORD"
+        paste(prompt)
+        until(lambda: "界FINALWORD" in caret_line() and at_edit(before="D", after=None),
+              "tail and hardware cursor after long paste")
+        assert any("enter send" in line for line in grid.lines()), grid.lines()
+        os.write(fd, b"\x1b[D!")
+        until(lambda: "界FINALWOR!D" in caret_line() and at_edit(before="!", after="D"),
+              "insertion before D at the real cursor")
+        os.write(fd, b"\x1b[A")
+        until(lambda: caret_line().startswith("xxxx"), "Up moves within wrapped side input")
+        os.write(fd, b"\x1b[B")
+        until(lambda: "界FINALWOR!D" in caret_line() and at_edit(before="!", after="D"),
+              "Down returns to the side insertion")
+        os.write(fd, b"\x01")  # Ctrl+A goes to the start and scrolls it into view.
+        until(lambda: "Q_SIDE_NARROW" in caret_line() and grid.c == 2, "side input start")
+        os.write(fd, b"\x05")  # Ctrl+E goes back to the tail.
+        until(lambda: "界FINALWOR!D" in caret_line() and at_edit(before="D", after=None), "side input end")
+        os.write(fd, b"\r")
+        until(lambda: any(key == "Q_SIDE_NARROW" for key, _, _ in server.requests),
+              "the edited question reaches the loopback provider")
+        [wire] = [b for key, b, _ in server.requests if key == "Q_SIDE_NARROW"]
+        assert not wire.get("tools")
+        assert (prompt[:-1] + "!D") in json.dumps(wire["input"], ensure_ascii=False), wire
+        until(lambda: any("SIDE_ANSWER_MARKER" in line for line in grid.lines()), "only the side response completes")
+        os.write(fd, b"\x1b")
+        until(lambda: caret_line().endswith(recalled), "close gives back recalled main line")
+        os.write(fd, b"\x1b[B")
+        until(lambda: caret_line().endswith("restoreprefix") and recalled not in caret_line(),
+              "Down restores the original draft behind history walk")
+        os.write(fd, b"!")
+        until(lambda: caret_line().endswith("restoreprefix!"), "original draft is still editable")
+        assert collections.Counter(k for k, _, _ in server.requests) == {"main": 2, "Q_SIDE_NARROW": 1}
+        server.main_finish.set()
+        until(lambda: any("MAIN_FINISHED_MARKER" in line for line in grid.lines()), "main task still finishes")
+    finally:
+        server.main_finish.set()
+        close_pty_child(pid, fd)
+
+
+def run_fixture(binary, exercise, queries):
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
-        server.queries = ("Q_SIDE_OK", "Q_SIDE_CANCEL", "Q_SIDE_ERROR", "Q_SIDE_NOTOOL", "Q_SIDE_HOLD")
+        server.queries = queries
         server.main_started, server.main_finish, server.cancel_release, server.answer_release = (
             threading.Event() for _ in range(4))
         server.requests = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            exercise(str(Path(sys.argv[1]).resolve()), Path(tmp), server)
+            exercise(binary, Path(tmp), server)
         finally:
             server.shutdown()
-    print("PASS: separate text-only /btw, scoped cancellation/failure/usage and untouched main draft/history")
+
+
+if __name__ == "__main__":
+    binary = str(Path(sys.argv[1]).resolve())
+    run_fixture(binary, exercise, ("Q_SIDE_OK", "Q_SIDE_CANCEL", "Q_SIDE_ERROR", "Q_SIDE_NOTOOL", "Q_SIDE_HOLD"))
+    run_fixture(binary, exercise_narrow, ("Q_SIDE_NARROW",))
+    print("PASS: separate text-only /btw; scoped cancellation/usage; visible side editor and restored main draft/history")
