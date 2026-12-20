@@ -432,7 +432,9 @@ impl CredentialView {
                     self.structured(value);
                 }
             }
-            _ => {}
+            Value::Number(n) => self.push(&n.to_string(), false),
+            Value::Bool(b) => self.push(if *b { "true" } else { "false" }, false),
+            Value::Null => self.push("null", false),
         }
     }
 }
@@ -572,6 +574,16 @@ mod tests {
                 RESULT_WITHHELD
             );
         }
+    }
+
+    #[test]
+    fn ordinary_structured_scalar_parts_share_the_same_display_filter() {
+        let mut result = CallToolResult::success(Vec::new());
+        result.structured_content = Some(json!({"items":["sample",42]}));
+        assert_eq!(
+            output(result, Some("sample42")).unwrap_err().to_string(),
+            RESULT_WITHHELD
+        );
     }
 
     #[test]
