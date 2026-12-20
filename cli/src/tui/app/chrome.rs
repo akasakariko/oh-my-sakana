@@ -32,6 +32,30 @@ fn modal_budget(viewport: u16, live: u16) -> u16 {
         .max(viewport.min(6))
 }
 
+/// Reuse the empty hint row only when the live output already ends with one
+/// blank row. Never resize the tail or overwrite a draft hint or painted row.
+fn center_swimming_fish(visible: &mut [Line<'static>], width: u16) {
+    let [.., output, spacer, hint, fish, _working] = visible else {
+        return;
+    };
+    let has_text = |span: &Span<'_>| span.content.chars().any(|cell| !cell.is_whitespace());
+    let plain = |style: Style| style.bg.is_none() && style.add_modifier.is_empty();
+    let blank = |line: &Line<'_>| {
+        plain(line.style)
+            && line
+                .spans
+                .iter()
+                .all(|span| plain(span.style) && !has_text(span))
+    };
+    if fish.width() <= usize::from(width)
+        && output.spans.iter().any(has_text)
+        && blank(spacer)
+        && blank(hint)
+    {
+        std::mem::swap(hint, fish);
+    }
+}
+
 impl App {
     /// The composer text as wrapped rows at terminal `width`. The caret and
     /// the continuation indent take two columns; a third stays free so the
@@ -131,7 +155,15 @@ impl App {
         let footer = Footer::for_height(screen_height);
         self.last_width = area.width;
 
-        let live = self.live_lines_capped(area.width, Self::LIVE_TEXT_ROWS);
+        let mut live = self.live_lines_capped(area.width, Self::LIVE_TEXT_ROWS);
+        if matches!(self.op, super::op::Operation::Turn(_)) {
+            // The inline screen clips from the top. Don't move the fish into
+            // a clipped row or center it around output that won't be visible.
+            let clipped = usize::from(area.height.saturating_sub(screen_height));
+            if let Some(visible) = live.get_mut(clipped..) {
+                center_swimming_fish(visible, area.width);
+            }
+        }
         // Paint each live line with its own line style so full-width row
         // backgrounds (e.g. inline edit diffs) fill trailing cells too.
         let paint_live = |lines: Vec<Line<'static>>, rect: Rect, buf: &mut Buffer| {
@@ -671,6 +703,88 @@ mod tests {
         let folding = app.activity_lines(80);
         assert_eq!(folding.len(), idle_lines.len());
         assert!(flat(folding.last().unwrap()).contains("Compacting…"));
+    }
+
+    #[tokio::test]
+    async fn swimming_fish_uses_only_existing_empty_rows() {
+        let mut app = mk();
+        let paint = |app: &mut super::App, width, height| {
+            let tail = app.tail_height(width, height);
+            let mut buf = super::Buffer::empty(super::Rect::new(0, 0, width, tail));
+            let cursor = app.render_tail_into(&mut buf, height).unwrap();
+            let rows = (tail.saturating_sub(height)..tail)
+                .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>();
+            (rows, tail - cursor.y - 1)
+        };
+        let fish = |rows: &[String]| {
+            rows.iter()
+                .position(|row| matches!(row.trim(), "><>" | "<><"))
+                .unwrap()
+        };
+        let pos =
+            |rows: &[String], marker: &str| rows.iter().position(|r| r.contains(marker)).unwrap();
+        for (width, height, below) in [(80, 40, 6), (30, 12, 2)] {
+            app.op = Operation::Idle(None);
+            let (idle, idle_below) = paint(&mut app, width, height);
+            assert!(idle[fish(&idle) + 1].trim().is_empty());
+            assert_eq!(idle_below, below);
+
+            app.op = Operation::Turn(TurnState::new("fish-layout".into()));
+            for (suffix, gap) in [("", 0), ("\n", 1), ("\n\n", 0), ("\n\u{a0}\n", 0)] {
+                app.op.turn_mut().unwrap().stream.live = format!("Live output{suffix}");
+                let (rows, cursor_below) = paint(&mut app, width, height);
+                let last_output = pos(&rows, "Live output");
+                let working = pos(&rows, "esc interrupt");
+                let fish_row = fish(&rows);
+                assert_eq!(
+                    working - fish_row - 1,
+                    gap,
+                    "{width}x{height}, {suffix:?}: {rows:?}"
+                );
+                if gap == 1 {
+                    assert_eq!(fish_row - last_output, 2, "one blank on either side");
+                    let fish_column = rows[fish_row].bytes().position(|cell| cell != b' ');
+                    app.on_tick();
+                    let (animated, tick_below) = paint(&mut app, width, height);
+                    assert_eq!(fish(&animated), fish_row);
+                    assert_ne!(
+                        animated[fish_row].bytes().position(|cell| cell != b' '),
+                        fish_column
+                    );
+                    assert_eq!(tick_below, below);
+                }
+                assert_eq!(cursor_below, below);
+                assert!(
+                    rows[working + 1].starts_with('─'),
+                    "keep the input top rule"
+                );
+                assert!(rows[working + 2].contains("Ask OMS"));
+            }
+        }
+
+        app.op.turn_mut().unwrap().stream.live = "Live output\n".into();
+        let (clipped, below) = paint(&mut app, 30, 6);
+        assert!(clipped.iter().all(|row| !row.contains("Live output")));
+        assert_eq!(fish(&clipped) + 1, pos(&clipped, "esc interrupt"));
+        assert_eq!(below, 2);
+
+        app.swim = super::super::super::fish::Swim::default();
+        let (very_narrow, below) = paint(&mut app, 8, 12);
+        assert!(very_narrow[fish(&very_narrow) + 1].contains("esc"));
+        assert_eq!(below, 2);
+
+        app.composer.set("draft to keep".into());
+        app.draft_stash = app.composer.take_draft();
+        let (rows, below) = paint(&mut app, 80, 40);
+        let fish_row = fish(&rows);
+        assert!(rows[fish_row - 1].contains("Draft saved · ctrl+s restore"));
+        assert!(rows[fish_row + 1].contains("esc interrupt"));
+        assert_eq!(below, 6);
+        app.swap_armed = true;
+        let (rows, below) = paint(&mut app, 80, 40);
+        assert!(rows[fish(&rows) - 1].contains("Draft saved · ctrl+s again to swap"));
+        assert_eq!(below, 6);
     }
 
     /// On tall terminals using `Footer::Split`, a tall live region during a
