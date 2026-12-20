@@ -732,6 +732,14 @@ mod tests {
         client: &Client,
         history: &[Message],
     ) -> Result<bool, String> {
+        native_compaction_with_recovery(client, history, None).await
+    }
+
+    async fn native_compaction_with_recovery(
+        client: &Client,
+        history: &[Message],
+        recovery: Option<&mut crate::session::TurnRecovery>,
+    ) -> Result<bool, String> {
         use crate::agent::AgentState;
         use crate::client::LlmClient;
         use crate::engine::common_tasks::run_compaction;
@@ -747,9 +755,13 @@ mod tests {
         run_compaction(
             &session,
             "summary",
-            CompactionReason::Manual,
+            if recovery.is_some() {
+                CompactionReason::Tokens
+            } else {
+                CompactionReason::Manual
+            },
             &CancellationToken::new(),
-            None,
+            recovery,
             None,
         )
         .await
@@ -892,8 +904,35 @@ mod tests {
         }
     }
 
+    enum SummaryRecovery {
+        Manual,
+        Fresh,
+        PriorClip,
+    }
+
     #[tokio::test]
     async fn anthropic_compaction_overflow_trims_only_older_exchange() {
+        assert_compaction_trims_only_older_exchange(
+            "retained B paired evidence",
+            SummaryRecovery::Manual,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_compaction_overflow_preserves_large_retained_tool_result() {
+        // Large enough to trigger the ordinary per-output clipping path.
+        let report = "ordinary report line\n".repeat(768);
+        assert_compaction_trims_only_older_exchange(&report, SummaryRecovery::Fresh).await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_compaction_overflow_ignores_prior_model_step_clips() {
+        let report = "ordinary report line\n".repeat(768);
+        assert_compaction_trims_only_older_exchange(&report, SummaryRecovery::PriorClip).await;
+    }
+
+    async fn assert_compaction_trims_only_older_exchange(evidence: &str, mode: SummaryRecovery) {
         let server = MockServer::start().await;
         for body in [sse(false), sse(true), thinking_only_end()] {
             mount(body).up_to_n_times(1).expect(1).mount(&server).await;
@@ -930,7 +969,7 @@ mod tests {
             .await
             .unwrap();
         history.push(call.message().clone());
-        history.push(Message::tool_result("call_1", "retained B paired evidence"));
+        history.push(Message::tool_result("call_1", evidence));
         let end = c
             .stream(&history, &tools, NullHandler, &cancel)
             .await
@@ -940,9 +979,40 @@ mod tests {
         assert!(!saved.contains("fixture-opaque") && !saved.contains("terminal-signature"));
         let archived: Vec<Message> = serde_json::from_str(&saved).unwrap();
         let reopened = client(&base, TEST_KEY);
-        assert!(actual_native_compaction(&reopened, &archived)
-            .await
-            .unwrap());
+        let mut recovery = crate::session::TurnRecovery::default();
+        if matches!(mode, SummaryRecovery::PriorClip) {
+            // A previous ordinary model step used the shared turn budget and
+            // saved a clip for the same tool output. The summary starts from
+            // archived history, not the previous request's shortened copy.
+            let model = crate::client::LlmClient::new_flaky_mock(
+                1,
+                LlmError::ContextWindowExceeded("ordinary model window".into()),
+                "done",
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let (agent, _events) =
+                crate::agent::AgentState::test_with_cwd_and_event_rx(model, dir.path());
+            let session = crate::session::Session::new("prior-model-fixture", agent);
+            let mut prior_request = vec![Message::tool_result("call_1", evidence)];
+            session
+                .stream_step(
+                    "prior",
+                    &mut prior_request,
+                    crate::session::Step::Model(&[]),
+                    &cancel,
+                    Some(&mut recovery),
+                )
+                .await
+                .unwrap();
+            assert!(prior_request[0].content.as_ref().unwrap().len() < evidence.len());
+        }
+        assert!(native_compaction_with_recovery(
+            &reopened,
+            &archived,
+            (!matches!(mode, SummaryRecovery::Manual)).then_some(&mut recovery),
+        )
+        .await
+        .unwrap());
 
         for (row, delete) in [(2, false), (2, true), (4, false), (4, true)] {
             let mut damaged = archived.clone();
@@ -954,6 +1024,10 @@ mod tests {
             assert!(actual_native_compaction(&reopened, &damaged).await.is_err());
         }
         let requests = server.received_requests().await.unwrap();
+        assert_compaction_retry_wire(&requests, evidence);
+    }
+
+    fn assert_compaction_retry_wire(requests: &[wiremock::Request], evidence: &str) {
         assert_eq!(requests.len(), 5, "three history steps, two summary POSTs");
         assert!(String::from_utf8_lossy(&requests[1].body).contains("older unrelated A opener"));
         for (index, r) in requests.iter().enumerate().skip(3) {
@@ -967,10 +1041,7 @@ mod tests {
             );
             assert_eq!(retained[1]["content"][0]["id"], "call_1");
             assert_eq!(retained[2]["content"][0]["tool_use_id"], "call_1");
-            assert_eq!(
-                retained[2]["content"][0]["content"],
-                "retained B paired evidence"
-            );
+            assert_eq!(retained[2]["content"][0]["content"], evidence);
             assert_eq!(retained[3]["role"], "user");
             assert!(body.get("tools").is_none());
             let raw = String::from_utf8_lossy(&r.body);

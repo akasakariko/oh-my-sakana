@@ -1738,9 +1738,6 @@ impl Session {
         cancel: &CancellationToken,
         mut recovery: Option<&mut TurnRecovery>,
     ) -> Result<Reply, LlmError> {
-        if let Some(state) = recovery.as_deref() {
-            state.clip_tools(messages);
-        }
         let summary = !matches!(step, Step::Model(_));
         let (client, tools, mut preferred) = match step {
             Step::Model(tools) => (self.client(), tools, None),
@@ -1750,6 +1747,14 @@ impl Session {
                 prepared.filter(|_| recovery.as_deref().is_none_or(|r| r.clips.is_empty())),
             ),
         };
+        let can_clip =
+            |messages: &[Message]| !summary || !client.summary_needs_whole_exchanges(messages);
+        if let Some(state) = recovery
+            .as_deref()
+            .filter(|r| !r.clips.is_empty() && can_clip(messages))
+        {
+            state.clip_tools(messages);
+        }
         loop {
             self.live_progress.lock().unwrap().begin(id, summary);
             let mut handler = EventEmitter {
@@ -1805,7 +1810,8 @@ impl Session {
             {
                 return Err(err);
             }
-            let Some(reason) = state.recover_step(&handler, &err, messages) else {
+            let clip_allowed = can_clip(messages);
+            let Some(reason) = state.recover_step(&handler, &err, messages, clip_allowed) else {
                 return Err(err);
             };
             crate::local_trace::Span::start(crate::local_trace::Kind::RetryRecovery)
@@ -2119,6 +2125,7 @@ impl TurnRecovery {
         handler: &EventEmitter<'_>,
         err: &LlmError,
         messages: &mut Vec<Message>,
+        clip_allowed: bool,
     ) -> Option<&'static str> {
         let reason = if handler.output_limit && !self.regenerated {
             self.regenerated = true;
@@ -2130,7 +2137,10 @@ impl TurnRecovery {
                      Do not repeat work already completed."
             }));
             "Output limit reached. Requesting a shorter response."
-        } else if matches!(err, LlmError::ContextWindowExceeded(_)) && self.try_clip(messages) {
+        } else if clip_allowed
+            && matches!(err, LlmError::ContextWindowExceeded(_))
+            && self.try_clip(messages)
+        {
             "Context limit reached. Retrying with shorter tool results."
         } else if handler.summary
             && matches!(err, LlmError::ContextWindowExceeded(_))

@@ -20,6 +20,7 @@ ROUTER_KEY = "synthetic-router-key"
 LEGACY_KEY = "synthetic-legacy-key"
 BASE = f"https://{GATE}/tenant-a/v1"
 MODEL = "claude-fixture"
+NATIVE_ALT = "claude-fixture-alternate"
 ALT = "anthropic/claude-fixture-alternate"
 OFFICIAL_KEY = "synthetic-official-key"
 GATE_KEY = "synthetic-gateway-key"
@@ -63,6 +64,8 @@ class Claude(ModelAPI):
             if host == GATE and state.gateway_tools != "absent":
                 current["capabilities"]["tools"] = {"supported": state.gateway_tools}
             rows = [dict(current, id="retired", lifecycle="retired"), current]
+            if host == DIRECT and state.phase in ("text", "model-switch-continued"):
+                rows.append(dict(current, id=NATIVE_ALT, display_name="Native alternate fixture"))
             return self.body(json.dumps({"data": rows, "has_more": False}).encode(), "application/json")
         assert self.path == base + "/messages"
         payload = self.rfile.read(int(self.headers["Content-Length"]))
@@ -90,7 +93,7 @@ class Claude(ModelAPI):
         fresh = signed_round and not results
         if signed_round:
             assert req.get("thinking") == {"type": "adaptive"}
-        if phase == "native-identity-resume":
+        if phase in ("native-identity-resume", "model-switch-continued"):
             assert any(b.get("text") == "fixture-complete" for b in blocks)
         if phase == "resume":
             assert len(results) == 2 and any(b.get("text") == "fixture-complete" for b in blocks)
@@ -132,7 +135,10 @@ class Claude(ModelAPI):
         elif phase == "tools-private-end":
             block(0, {"type": "redacted_thinking", "data": TERMINAL_PRIVATE})
         else:
-            output = COMPACT_SUMMARY if phase == "compact-private-end" else "fixture-complete"
+            output = {
+                "compact-private-end": COMPACT_SUMMARY,
+                "model-switch-continued": "fixture-original-chat-continued",
+            }.get(phase, "fixture-complete")
             block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": output}])
         events += [{"type": "message_delta", "delta": {"stop_reason": "tool_use" if fresh else "end_turn"},
                     "usage": {"output_tokens": 3}}, {"type": "message_stop"}]
@@ -222,19 +228,39 @@ def run_case(binary, root, server):
         see(MODEL)
         send(b"\x1b")  # exercise discovery; select by the exact provider/ID
         time.sleep(.25)
-        submit("/model anthropic/" + MODEL)
-        def saved(_):
-            path = home / ".sakana/state.json"
-            if not path.exists():
-                return False
-            state = json.loads(path.read_text())
-            return state.get("provider") == "builtin/anthropic" and state.get("model") == MODEL
-        see("persisted native model", matches=saved)
+        state_path = home / ".sakana/state.json"
+
+        def select_native(model):
+            submit("/model anthropic/" + model)
+
+            def saved(_):
+                try:
+                    state = json.loads(state_path.read_text())
+                except (FileNotFoundError, json.JSONDecodeError):
+                    return False
+                return state.get("provider") == "builtin/anthropic" and state.get("model") == model
+
+            see("persisted native model " + model, timeout=15, matches=saved)
+
+        # Fresh chats can change models before their first prompt.
+        select_native(MODEL)
+        select_native(NATIVE_ALT)
+        select_native(MODEL)
         assert not server.posts
         submit("Give me a greeting.")
         see("fixture-complete")
         assert OFFICIAL_KEY.encode() not in screen
-    assert server.posts == [DIRECT]
+
+        # Even an ordinary visible conversation follows the documented native
+        # UI restriction. Keep its selection, defaults and live history intact.
+        before = state_path.read_bytes()
+        submit("/model anthropic/" + NATIVE_ALT)
+        see("This chat stays on its current Anthropic model.", timeout=10)
+        assert state_path.read_bytes() == before and server.posts == [DIRECT]
+        server.phase = "model-switch-continued"
+        submit("Continue in this chat.")
+        see("fixture-original-chat-continued", timeout=30)
+    assert server.posts == [DIRECT, DIRECT]
 
     server.posts.clear()
     server.phase = "tools"

@@ -510,6 +510,36 @@ fn sse_multiline_dispatch_requires_blank_line_and_consistent_event_name() {
 }
 
 #[test]
+fn sse_event_budget_counts_utf8_and_separators_and_resets_after_dispatch() {
+    let mut a = fixture(NullHandler, MODEL, Some(ORIGIN));
+    // JSON permits whitespace between the opening brace and the first key.
+    a.ingest("data: {").unwrap();
+    let rest = r#""type":"ping","note":"魚"}"#;
+    let padding = MAX_EVENT_DATA_BYTES - a.data.len() - rest.len() - 1;
+    let line = format!("data: {}{rest}", " ".repeat(padding));
+    assert!(!a.ingest(&line).unwrap());
+    assert_eq!(a.data.len(), MAX_EVENT_DATA_BYTES);
+    assert!(!a.ingest("").unwrap());
+    assert!(a.data.is_empty());
+    assert!(!a.ingest(r#"data: {"type":"ping"}"#).unwrap());
+    assert!(!a.ingest("").unwrap());
+}
+
+#[test]
+fn sse_event_budget_rejects_before_appending_and_poisons_the_frame() {
+    let mut a = fixture(NullHandler, MODEL, Some(ORIGIN));
+    let remaining = "魚".len();
+    a.data = " ".repeat(MAX_EVENT_DATA_BYTES - remaining);
+    let error = a.ingest("data: 魚").unwrap_err();
+    assert!(
+        matches!(error, LlmError::Stream(ref reason) if reason == "Invalid Anthropic Messages stream: event data exceeds size limit")
+    );
+    assert_eq!(a.data.len(), MAX_EVENT_DATA_BYTES - remaining);
+    assert!(a.failed);
+    assert!(a.ingest("").is_err());
+}
+
+#[test]
 fn dropping_open_thinking_clears_indicator_and_does_not_print_bytes() {
     let signals = Arc::new(Mutex::new(Signals::default()));
     {

@@ -1,6 +1,6 @@
 //! `/model` and `/effort` — pick the session's model and reasoning effort.
 
-use sakanacode_core::model_catalog;
+use sakanacode_core::{model_catalog, providers};
 
 use super::super::modal::{Modal, Panel};
 use super::super::picker::{self, ModelPicker};
@@ -153,15 +153,26 @@ impl App {
 
     /// Apply an explicitly chosen level or the result of a model-only pick.
     pub(in crate::tui::app) fn apply_model_pick(&mut self, model: String, effort: Option<String>) {
-        if sakanacode_core::providers::selection(&model)
-            .is_ok_and(|(p, slug)| p.excludes_model(slug))
-        {
+        let next_provider = providers::selection(&model).ok();
+        if next_provider.is_some_and(|(p, slug)| p.excludes_model(slug)) {
             self.note(format!("· Cannot select {model}: it is not in this key's current tool-capable model catalog. Choose another model from /model."));
             return;
         }
-        if sakanacode_core::providers::configured().len() > 1
-            || self.provider_blocked.is_some()
-            || self.signed_out()
+        // A native Messages conversation may not carry its history into
+        // another model. Keep an existing chat on its model rather than
+        // rebinding it and discovering that only at the next turn.
+        if self.has_turns
+            && next_provider.is_some_and(|(next, next_slug)| {
+                next.is_anthropic()
+                    && providers::selection(&self.model).is_ok_and(|(current, current_slug)| {
+                        current.is_anthropic() && current.id == next.id && current_slug != next_slug
+                    })
+            })
+        {
+            self.note("· This chat stays on its current Anthropic model. To switch, start a new chat with /clear, then use /model.".to_owned());
+            return;
+        }
+        if providers::configured().len() > 1 || self.provider_blocked.is_some() || self.signed_out()
         {
             let mut next = self.client_settings();
             next.model.clone_from(&model);

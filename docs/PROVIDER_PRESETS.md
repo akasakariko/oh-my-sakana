@@ -214,6 +214,9 @@ model from your account. This uses metered API access, not a Claude subscription
 If native Anthropic and OpenRouter are both registered, use
 `anthropic/<model>` for native Messages and `openrouter/anthropic/<model>`
 for OpenRouter's full wire ID. A saved session keeps its own provider.
+To switch between models on the same native Anthropic profile, start a new chat
+with `/clear` or open a separate OMS session, then use `/model`. Once a chat has
+a turn, OMS keeps it on the original model, even for text-only conversations.
 For a headless smoke test, select the same exact model shown by your catalog:
 
 ```sh

@@ -18,6 +18,10 @@ fn invalid(reason: &str) -> LlmError {
     LlmError::Stream(format!("Invalid Anthropic Messages stream: {reason}"))
 }
 
+/// Limit the buffered data of a single SSE event, including the newline
+/// appended for each data field. Completed events start a fresh budget.
+const MAX_EVENT_DATA_BYTES: usize = 512 * 1024;
+
 /// Bound how much untrusted error data can influence classification. No raw
 /// message or request ID becomes part of the resulting diagnostic.
 pub(super) const MAX_ERROR_BYTES: usize = 8192;
@@ -867,6 +871,11 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             match field {
                 "event" => value.clone_into(&mut self.name),
                 "data" => {
+                    // Reserve one byte for the SSE separator before growing the buffer.
+                    if value.len() >= MAX_EVENT_DATA_BYTES.saturating_sub(self.data.len()) {
+                        self.failed = true;
+                        return Err(invalid("event data exceeds size limit"));
+                    }
                     self.data.push_str(value);
                     self.data.push('\n');
                 }

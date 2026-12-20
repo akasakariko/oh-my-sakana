@@ -265,7 +265,8 @@ impl Provider {
         matches!(self.preset, Some(Preset::MiniMax(p)) if p.is_plan())
     }
 
-    pub(crate) fn is_anthropic(&self) -> bool {
+    /// This profile uses the native Anthropic Messages protocol.
+    pub fn is_anthropic(&self) -> bool {
         self.preset == Some(Preset::Anthropic)
     }
 

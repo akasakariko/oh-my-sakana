@@ -115,6 +115,15 @@ impl LlmClient {
         }
     }
 
+    /// The native summary validates completed empty-end exchanges against their
+    /// original tool outputs. Shorten such a request only by whole exchanges.
+    pub(crate) fn summary_needs_whole_exchanges(&self, messages: &[Message]) -> bool {
+        matches!(self, Self::Http(client) if client.native_messages())
+            && messages
+                .iter()
+                .any(|m| m.anthropic_state().empty_end.is_some())
+    }
+
     pub(crate) fn for_compaction(self) -> Self {
         match self {
             Self::Http(client) => Self::Http(client.for_compaction()),
