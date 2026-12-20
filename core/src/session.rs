@@ -9,6 +9,7 @@ mod error;
 mod headless;
 mod progress;
 pub(crate) mod shell_jobs;
+pub mod side_question;
 pub mod store;
 pub mod task_checklist;
 mod trusted_repos;

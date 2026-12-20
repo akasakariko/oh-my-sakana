@@ -366,6 +366,20 @@ impl Conversation {
         })
     }
 
+    /// Start one provider-only question outside the engine, history, queue and
+    /// turn accounting. Dropping the future abandons only this request.
+    pub fn side_question(
+        &self,
+        question: String,
+        activity: Vec<super::side_question::VisibleActivity>,
+    ) -> super::side_question::SideRequest {
+        let client = self
+            .session
+            .upgrade()
+            .and_then(|s| s.client().for_side_question());
+        Box::pin(super::side_question::ask(client, question, activity))
+    }
+
     /// A clonable submit handle, for driving the conversation from other tasks.
     pub fn submitter(&self) -> Submitter {
         self.sub.clone()

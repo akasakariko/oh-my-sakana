@@ -100,6 +100,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | Command | Description |
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
+| `/btw QUESTION`, `/btw`, F6 | Ask the current provider one temporary, tool-free side question, even during a running turn. F6 keeps an existing draft; Esc or Ctrl+C closes only the side panel. It sends your typed question and up to 12 recent **activity categories**, not chat text, filenames, tool results or attachments. Include any non-sensitive details you want explained yourself. Side usage, if reported, appears in the panel, not the main counter. OMS does not save the question or answer to prompt/session history; your provider may still bill or retain the request. |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
 | `/jobs`, `/jobs status ID`, `/jobs stop ID` | List active foreground Bash/PowerShell calls, check one by ID, or request its cancellation without interrupting its turn or siblings. The ID is local, not an OS PID. See [foreground shell jobs](#foreground-shell-jobs). |
 | `/login` | Choose subscription or API-key sign-in |

@@ -65,6 +65,10 @@ impl Retryable {
         }
     }
 
+    pub(super) fn into_inner(self) -> LlmClient {
+        *self.inner
+    }
+
     pub fn stream<'a, H>(
         &'a self,
         messages: &[Message],

@@ -6,6 +6,7 @@
 //! folding in `events`, painting in `transcript`/`chrome`, permission modes
 //! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`.
 
+mod btw;
 mod checklist;
 mod chrome;
 mod clipboard;
@@ -109,6 +110,11 @@ pub enum Request {
     ShellJobStatus(u64),
     /// Install only the stable release selected in the launch prompt.
     Update(semver::Version),
+    /// Ask the already-bound provider without submitting to the conversation.
+    SideQuestion(
+        String,
+        Vec<sakanacode_core::session::side_question::VisibleActivity>,
+    ),
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }
@@ -580,6 +586,7 @@ impl App {
     }
 
     pub fn rebind(&mut self, submitter: Submitter) {
+        self.dismiss_side_question();
         self.footer_totals = None;
         self.learning = Default::default();
         self.file_checkpoints = Default::default();
@@ -609,6 +616,7 @@ impl App {
 
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
+        self.dismiss_side_question();
         self.learning = Default::default();
         self.file_checkpoints = Default::default();
         self.planning = None;

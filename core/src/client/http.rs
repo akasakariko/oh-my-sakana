@@ -151,6 +151,12 @@ impl Client {
         })
     }
 
+    pub(super) fn for_side_question(mut self) -> Self {
+        self.summary_body = None;
+        self.metadata.clear();
+        self.with_web_search(false)
+    }
+
     /// Attach (or drop) the provider's `web_search` tool on every request.
     /// Defaults to on.
     #[must_use]
