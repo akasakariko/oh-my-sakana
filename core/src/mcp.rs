@@ -139,17 +139,6 @@ impl ServerStatus {
 type Catalog = Vec<(String, Value)>;
 type SessionPeer = (Arc<peer::Client>, Catalog);
 
-impl Runtime {
-    pub(crate) fn new(grants: Vec<ServerGrant>, interactive: bool) -> Self {
-        Self {
-            grants,
-            interactive,
-            snapshot: OnceCell::new(),
-            approvals: Arc::new(Approvals::default()),
-            closed: CancellationToken::new(),
-        }
-    }
-}
 impl Binding for Runtime {
     fn close(&self) {
         self.closed.cancel();
@@ -209,6 +198,16 @@ impl Binding for Runtime {
     }
 }
 impl Runtime {
+    pub(crate) fn new(grants: Vec<ServerGrant>, interactive: bool) -> Self {
+        Self {
+            grants,
+            interactive,
+            snapshot: OnceCell::new(),
+            approvals: Arc::new(Approvals::default()),
+            closed: CancellationToken::new(),
+        }
+    }
+
     async fn discover(
         &self,
         policy: &Policy,
