@@ -255,6 +255,13 @@ impl SwarmHandle {
         self.cancel.cancel();
     }
 
+    /// Clone the cooperative cancellation token so callers (e.g. signal
+    /// handlers) can stop the swarm even while an output stream is blocked.
+    #[must_use]
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
     /// Post a targeted (or broadcast) user correction onto the shared board
     /// and wake waiting workers.
     pub fn send_correction(&self, target_worker: Option<String>, message: String) -> BoardEntry {
@@ -737,17 +744,9 @@ impl RunnerContext {
                 return exhausted;
             }
 
-            // Compute current diff off the async executor thread.
-            let diff = {
-                let snap = Arc::clone(baseline);
-                let policy = self.request.policy.clone();
-                tokio::task::spawn_blocking(move || snap.unified_diff_since_baseline(&policy))
-                    .await
-                    .unwrap_or_default()
-            };
-
-            // Run concrete verification checks BEFORE fresh independent review
-            // so the reviewer sees actual current-round check evidence and outputs.
+            // Run concrete verification checks BEFORE capturing the review diff
+            // and invoking the fresh independent reviewer so the reviewer sees
+            // both current-round check evidence and any files mutated by checks.
             let checks = match self.execute_verification_checks(state, round).await {
                 Ok(c) => c,
                 Err(early) => return early,
@@ -755,6 +754,15 @@ impl RunnerContext {
             if let Some(exhausted) = self.check_budget(state) {
                 return exhausted;
             }
+
+            // Compute current diff off the async executor thread after checks.
+            let diff = {
+                let snap = Arc::clone(baseline);
+                let policy = self.request.policy.clone();
+                tokio::task::spawn_blocking(move || snap.unified_diff_since_baseline(&policy))
+                    .await
+                    .unwrap_or_default()
+            };
 
             let verdict = match self
                 .execute_fresh_review(state, round, &diff, &checks)
@@ -1151,9 +1159,7 @@ impl RunnerContext {
         state.latest_checks = records.clone();
         self.sync_snapshot(state);
         if let Some(outcome) = abort_outcome {
-            if matches!(outcome, SwarmOutcome::Cancelled) {
-                self.set_worker_state(state, "verifier", WorkerState::Cancelled, None);
-            }
+            self.set_worker_state(state, "verifier", worker_state_for_outcome(&outcome), None);
             return Err(outcome);
         }
         self.set_worker_state(state, "verifier", WorkerState::Done, None);
@@ -1561,6 +1567,18 @@ fn make_unique(base: String, seen: &mut HashSet<String>, sep: char) -> String {
             return candidate;
         }
         suffix += 1;
+    }
+}
+
+fn worker_state_for_outcome(outcome: &SwarmOutcome) -> WorkerState {
+    match outcome {
+        SwarmOutcome::Cancelled => WorkerState::Cancelled,
+        SwarmOutcome::Paused { .. } => WorkerState::Paused,
+        SwarmOutcome::Verified
+        | SwarmOutcome::Blocked { .. }
+        | SwarmOutcome::BudgetExhausted { .. }
+        | SwarmOutcome::MaxRoundsReached { .. }
+        | SwarmOutcome::NoProgress { .. } => WorkerState::Failed,
     }
 }
 

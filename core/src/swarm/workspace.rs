@@ -171,8 +171,19 @@ impl WorkspaceSnapshot {
             {
                 continue;
             }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
+            let text = match std::str::from_utf8(&bytes) {
+                Ok(text) => text,
+                Err(err) => {
+                    if err.error_len().is_some() {
+                        // Invalid UTF-8 byte sequence (likely binary); skip.
+                        continue;
+                    }
+                    // Cut landed mid-character at `limit + 1`; keep the valid prefix.
+                    let Ok(prefix) = std::str::from_utf8(&bytes[..err.valid_up_to()]) else {
+                        continue;
+                    };
+                    prefix
+                }
             };
             let header = format!("--- file: {rel} ---\n");
             if out.len() + header.len() >= max_bytes {

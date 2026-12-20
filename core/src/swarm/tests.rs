@@ -26,7 +26,9 @@ use super::orchestrator::{
     CallUsage, PlanOutput, ReviewInput, ReviewOutput, StepError, SwarmBackend, SwarmRequest,
     VerifyOutput, WorkerInput, WorkerOutput,
 };
-use super::workspace::{WorkspaceSnapshot, WriteCoordinator};
+#[cfg(unix)]
+use super::workspace::WorkspaceSnapshot;
+use super::workspace::WriteCoordinator;
 use crate::client::mock::completion_response;
 use crate::client::LlmClient;
 use crate::policy::Policy;
@@ -1182,6 +1184,11 @@ fn role_routing_presets_overrides_cross_provider_guard_and_cost_accounting() {
     assert!(matches!(
         parse_swarm_slash_args("fix the --verbose flag").unwrap(),
         SwarmSlashAction::Run { prompt, .. } if prompt == "fix the --verbose flag"
+    ));
+    assert!(matches!(
+        parse_swarm_slash_args("--agents 2 fix user's login").unwrap(),
+        SwarmSlashAction::Run { prompt, overrides }
+            if prompt == "fix user's login" && overrides.max_agents == Some(2)
     ));
 }
 

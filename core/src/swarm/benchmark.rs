@@ -23,6 +23,7 @@ use crate::client::LlmClient;
 use crate::engine::EngineBuilder;
 use crate::policy::Policy;
 use crate::project_config::{MiddlewareActivation, ToolActivation};
+use crate::protocol::EventMsg;
 use crate::session::Session;
 
 /// Measured metrics for one strategy on one task.
@@ -97,10 +98,12 @@ impl SingleAgentRunner for AgentSingleAgentRunner {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, (bool, CallUsage)> {
         Box::pin(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let policy = Policy::workspace_write([cwd.to_path_buf()]);
             let agent = Arc::new(
                 AgentState::new(self.client.clone(), cwd)
                     .with_policy(policy)
+                    .with_event_sender(tx)
                     .with_tool_activation(&ToolActivation::load_global())
                     .with_engine_builder(EngineBuilder::builtin())
                     .with_middleware_activation_config(MiddlewareActivation {
@@ -119,7 +122,7 @@ impl SingleAgentRunner for AgentSingleAgentRunner {
             };
             let session_id = format!("bench_single_{:08x}", rand::random::<u32>());
             let session = Arc::new(Session::new(&session_id, Arc::clone(&agent)).into_subagent());
-            let run_ok = crate::local_trace::without_foreground_trace(engine.run_single_turn(
+            let mut run_ok = crate::local_trace::without_foreground_trace(engine.run_single_turn(
                 Arc::clone(&session),
                 String::new(),
                 prompt.to_owned(),
@@ -127,6 +130,11 @@ impl SingleAgentRunner for AgentSingleAgentRunner {
             ))
             .await
             .is_ok();
+            while let Ok(event) = rx.try_recv() {
+                if matches!(event.msg, EventMsg::Error { .. }) {
+                    run_ok = false;
+                }
+            }
             let summary = session.token_usage_summary();
             let usage = CallUsage {
                 input_tokens: summary.input_tokens,

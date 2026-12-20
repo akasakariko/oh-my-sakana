@@ -803,30 +803,27 @@ pub fn parse_swarm_slash_args(raw: &str) -> anyhow::Result<SwarmSlashAction> {
     if trimmed == "stop" {
         return Ok(SwarmSlashAction::Stop);
     }
-    let tokens = shell_split(trimmed)?;
-    let Some(first) = tokens.first().map(String::as_str) else {
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some(&first) = words.first() else {
         return Ok(SwarmSlashAction::Status);
     };
     match first {
-        "status" if tokens.len() == 1 => Ok(SwarmSlashAction::Status),
-        "board" if tokens.len() == 1 => Ok(SwarmSlashAction::Board),
-        "stop" if tokens.len() == 1 => Ok(SwarmSlashAction::Stop),
-        "preset" | "presets" if is_preset_subcommand(&tokens[1..]) => {
-            parse_preset_subcommand(&tokens[1..])
+        "preset" | "presets" if is_preset_subcommand(&words[1..]) => {
+            parse_preset_subcommand(&words[1..])
         }
-        "role" | "roles" if is_role_subcommand(&tokens[1..]) => parse_role_subcommand(&tokens[1..]),
-        _ => parse_run_tokens(&tokens),
+        "role" | "roles" if is_role_subcommand(&words[1..]) => parse_role_subcommand(&words[1..]),
+        _ => parse_run_input(trimmed),
     }
 }
 
-fn is_preset_subcommand(args: &[String]) -> bool {
+fn is_preset_subcommand(args: &[&str]) -> bool {
     match args {
         [] => true,
         [first, ..] => first.parse::<SwarmPreset>().is_ok(),
     }
 }
 
-fn is_role_subcommand(args: &[String]) -> bool {
+fn is_role_subcommand(args: &[&str]) -> bool {
     match args {
         [] => true,
         [first] | [first, _] => first.parse::<SwarmRole>().is_ok(),
@@ -834,8 +831,8 @@ fn is_role_subcommand(args: &[String]) -> bool {
     }
 }
 
-fn parse_preset_subcommand(args: &[String]) -> anyhow::Result<SwarmSlashAction> {
-    let Some(preset_token) = args.first() else {
+fn parse_preset_subcommand(args: &[&str]) -> anyhow::Result<SwarmSlashAction> {
+    let Some(&preset_token) = args.first() else {
         return Ok(SwarmSlashAction::PresetShow);
     };
     let preset: SwarmPreset = preset_token.parse()?;
@@ -847,7 +844,7 @@ fn parse_preset_subcommand(args: &[String]) -> anyhow::Result<SwarmSlashAction> 
     let mut token_budget = None;
     let mut idx = 1;
     while idx < args.len() {
-        let flag = args[idx].as_str();
+        let flag = args[idx];
         let next = args
             .get(idx + 1)
             .with_context(|| format!("missing value for {flag}"))?;
@@ -867,12 +864,12 @@ fn parse_preset_subcommand(args: &[String]) -> anyhow::Result<SwarmSlashAction> 
     })
 }
 
-fn parse_role_subcommand(args: &[String]) -> anyhow::Result<SwarmSlashAction> {
-    let Some(role_token) = args.first() else {
+fn parse_role_subcommand(args: &[&str]) -> anyhow::Result<SwarmSlashAction> {
+    let Some(&role_token) = args.first() else {
         return Ok(SwarmSlashAction::RoleShow);
     };
     let role: SwarmRole = role_token.parse()?;
-    let model = args.get(1).map(String::as_str);
+    let model = args.get(1).copied();
     let value = match model {
         None | Some("reset" | "default" | "inherit") => None,
         Some(spec) => Some(spec.to_owned()),
@@ -880,126 +877,100 @@ fn parse_role_subcommand(args: &[String]) -> anyhow::Result<SwarmSlashAction> {
     Ok(SwarmSlashAction::RoleSet { role, model: value })
 }
 
-fn parse_run_tokens(tokens: &[String]) -> anyhow::Result<SwarmSlashAction> {
+fn take_leading_word(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    Some(
+        s.find(char::is_whitespace)
+            .map_or((s, ""), |end| (&s[..end], s[end..].trim_start())),
+    )
+}
+
+fn parse_run_input(input: &str) -> anyhow::Result<SwarmSlashAction> {
     let mut overrides = SwarmRunOverrides::default();
-    let mut prompt_parts = Vec::new();
-    let mut idx = 0;
-    while idx < tokens.len() {
-        let token = tokens[idx].as_str();
-        // Once prompt text begins, preserve all remaining tokens (including `--flags`) verbatim.
-        if !prompt_parts.is_empty() {
-            prompt_parts.push(token.to_owned());
-            idx += 1;
-            continue;
-        }
+    let mut rest = input.trim();
+    while let Some((token, after)) = take_leading_word(rest) {
         match token {
             "--preset" => {
-                let value = tokens.get(idx + 1).context("missing value for --preset")?;
+                let (value, next) =
+                    take_leading_word(after).context("missing value for --preset")?;
                 overrides.preset = Some(value.parse()?);
-                idx += 2;
+                rest = next;
             }
             "--agents" => {
-                let value = tokens.get(idx + 1).context("missing value for --agents")?;
+                let (value, next) =
+                    take_leading_word(after).context("missing value for --agents")?;
                 overrides.max_agents = Some(value.parse().context("invalid --agents")?);
-                idx += 2;
+                rest = next;
             }
             "--rounds" => {
-                let value = tokens.get(idx + 1).context("missing value for --rounds")?;
+                let (value, next) =
+                    take_leading_word(after).context("missing value for --rounds")?;
                 overrides.max_rounds = Some(value.parse().context("invalid --rounds")?);
-                idx += 2;
+                rest = next;
             }
             "--budget" => {
-                let value = tokens.get(idx + 1).context("missing value for --budget")?;
+                let (value, next) =
+                    take_leading_word(after).context("missing value for --budget")?;
                 overrides.token_budget = Some(value.parse().context("invalid --budget")?);
-                idx += 2;
+                rest = next;
             }
             "--coordinator-model" => {
-                let value = tokens
-                    .get(idx + 1)
-                    .context("missing value for --coordinator-model")?;
+                let (value, next) =
+                    take_leading_word(after).context("missing value for --coordinator-model")?;
                 overrides
                     .role_models
-                    .set(SwarmRole::Coordinator, Some(value.clone()));
-                idx += 2;
+                    .set(SwarmRole::Coordinator, Some(value.to_owned()));
+                rest = next;
             }
             "--worker-model" => {
-                let value = tokens
-                    .get(idx + 1)
-                    .context("missing value for --worker-model")?;
+                let (value, next) =
+                    take_leading_word(after).context("missing value for --worker-model")?;
                 overrides
                     .role_models
-                    .set(SwarmRole::Worker, Some(value.clone()));
-                idx += 2;
+                    .set(SwarmRole::Worker, Some(value.to_owned()));
+                rest = next;
             }
             "--reviewer-model" => {
-                let value = tokens
-                    .get(idx + 1)
-                    .context("missing value for --reviewer-model")?;
+                let (value, next) =
+                    take_leading_word(after).context("missing value for --reviewer-model")?;
                 overrides
                     .role_models
-                    .set(SwarmRole::Reviewer, Some(value.clone()));
-                idx += 2;
+                    .set(SwarmRole::Reviewer, Some(value.to_owned()));
+                rest = next;
             }
             "--verifier-model" => {
-                let value = tokens
-                    .get(idx + 1)
-                    .context("missing value for --verifier-model")?;
+                let (value, next) =
+                    take_leading_word(after).context("missing value for --verifier-model")?;
                 overrides
                     .role_models
-                    .set(SwarmRole::Verifier, Some(value.clone()));
-                idx += 2;
+                    .set(SwarmRole::Verifier, Some(value.to_owned()));
+                rest = next;
             }
             "--allow-cross-provider" => {
                 overrides.allow_cross_provider_context = true;
-                idx += 1;
+                rest = after;
             }
             "--" => {
-                prompt_parts.extend(tokens[idx + 1..].iter().cloned());
+                rest = after;
                 break;
             }
             other if other.starts_with("--") => {
                 anyhow::bail!("unknown /swarm flag '{other}'");
             }
-            text => {
-                prompt_parts.push(text.to_owned());
-                idx += 1;
+            _ => {
+                // Prompt text starts here; preserve the remainder verbatim so
+                // apostrophes, quotes, and embedded flags stay intact.
+                break;
             }
         }
     }
-    let prompt = prompt_parts.join(" ").trim().to_owned();
+    let prompt = rest.trim().to_owned();
     anyhow::ensure!(
         !prompt.is_empty(),
         "usage: /swarm [--preset eco|balanced|deep] [--agents N] [--rounds N] [--budget N] <task>"
     );
     Ok(SwarmSlashAction::Run { prompt, overrides })
-}
-
-fn shell_split(input: &str) -> anyhow::Result<Vec<String>> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = input.chars();
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) if ch == '\\' => {
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-            }
-            Some(_) => current.push(ch),
-            None if ch == '\'' || ch == '"' => quote = Some(ch),
-            None if ch.is_whitespace() => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            None => current.push(ch),
-        }
-    }
-    anyhow::ensure!(quote.is_none(), "unterminated quote in /swarm command");
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    Ok(tokens)
 }

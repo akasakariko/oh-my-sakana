@@ -235,6 +235,13 @@ async fn run(args: Cli) -> Result<()> {
             .await
         }
         Some(Command::Swarm(swarm_args)) => {
+            if let Some(ref requested_engine) = engine {
+                if !requested_engine.eq_ignore_ascii_case("builtin") {
+                    anyhow::bail!(
+                        "oms swarm supports only the builtin engine (got --engine {requested_engine})"
+                    );
+                }
+            }
             swarm::run(
                 cwd,
                 swarm_args,

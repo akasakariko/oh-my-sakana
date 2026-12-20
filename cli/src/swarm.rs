@@ -106,38 +106,22 @@ pub async fn run(
         frontend_version: crate::update::VERSION.to_owned(),
     })?;
 
-    // Cooperative Ctrl-C cancellation.
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    // Cooperative Ctrl-C cancellation immediately triggers the swarm token even
+    // if stdout is blocked; a second Ctrl-C forces exit.
+    let cancel_token = handle.cancel_token();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = stop_tx.send(());
+            cancel_token.cancel();
+        }
+        if tokio::signal::ctrl_c().await.is_ok() {
+            std::process::exit(130);
         }
     });
-    tokio::pin!(stop_rx);
-    let mut cancel_handle = stop_rx;
 
     let mut out = tokio::io::stdout();
     let mut final_report = None;
-    let mut ctrl_c_armed = true;
 
-    loop {
-        let maybe_event = if ctrl_c_armed {
-            tokio::select! {
-                ev = handle.events.recv() => ev,
-                _ = &mut cancel_handle => {
-                    ctrl_c_armed = false;
-                    handle.stop();
-                    continue;
-                }
-            }
-        } else {
-            handle.events.recv().await
-        };
-
-        let Some(event) = maybe_event else {
-            break;
-        };
-
+    while let Some(event) = handle.events.recv().await {
         if json_mode {
             let line = serde_json::to_string(&event)?;
             out.write_all(line.as_bytes()).await?;

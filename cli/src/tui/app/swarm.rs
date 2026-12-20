@@ -935,9 +935,54 @@ fn short_tokens(n: u64) -> String {
     }
 }
 
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // Skip ANSI CSI sequence up to final byte (0x40..=0x7E).
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // Skip ANSI OSC sequence up to BEL or ST (ESC \).
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek().copied() == Some('\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn clip_to_width(text: &str, max_cols: usize) -> String {
-    if ui::cols(text) <= max_cols {
-        return text.to_owned();
+    let clean = sanitize_terminal_text(text);
+    if ui::cols(&clean) <= max_cols {
+        return clean;
     }
     if max_cols <= 1 {
         return String::new();
@@ -945,7 +990,7 @@ fn clip_to_width(text: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut cols = 0usize;
     let limit = max_cols.saturating_sub(1);
-    for ch in text.chars() {
+    for ch in clean.chars() {
         let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
         if cols + w > limit {
             break;
@@ -981,6 +1026,13 @@ impl App {
                 self.open_swarm_board();
             }
             SwarmSlashAction::Stop => {
+                if self.is_busy() {
+                    self.note(
+                        "· Wait for the current turn to finish before starting a new /swarm"
+                            .to_owned(),
+                    );
+                    return;
+                }
                 if self.swarm.active {
                     self.request = Some(Request::StopSwarm);
                     self.note("· Stopping active swarm…".to_owned());
@@ -1084,6 +1136,13 @@ impl App {
                 }
                 if self.signed_out() {
                     self.note(super::LOGIN_HINT.to_owned());
+                    return;
+                }
+                if self.is_busy() {
+                    self.note(
+                        "· Wait for the current turn to finish before starting a new /swarm"
+                            .to_owned(),
+                    );
                     return;
                 }
                 if self.swarm.active {
