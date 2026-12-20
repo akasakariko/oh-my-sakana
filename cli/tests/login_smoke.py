@@ -10,6 +10,7 @@ from pathlib import Path
 import pty
 import select
 import signal
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -89,13 +90,49 @@ class OpenAI(QuietHandler):
         self.send_error(404)
 
     def authorized(self):
-        return self.headers.get("Authorization") == "Bearer fixture-access"
+        auth = self.headers.get("Authorization")
+        if renewal := getattr(self.server, "renewal", None):
+            renewal.events.append((self.path, auth))
+            return auth == "Bearer fixture-renewed"
+        return auth == "Bearer fixture-access"
+
+    def renew(self, form):
+        renewal = self.server.renewal
+        if (form.get("client_id") != ["fixture"]
+                or form.get("refresh_token") != ["fixture-unused"]
+                or form.get("resource") != ["https://" + API + "/v1"]):
+            return self.send_error(400)
+        outcome = renewal.outcome
+        renewal.events.append(("renewal", outcome))
+        if outcome == "disconnect":
+            # Simulate an interrupted local transport before the stand-in
+            # consumes the refresh grant or sends response headers.
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.close_connection = True
+            return
+        if outcome in (401, 403):
+            return self.send_error(outcome)
+        if outcome == "invalid-grant":
+            data = b'{"error":"invalid_grant"}'
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if outcome == "malformed":
+            return self.reply({"unexpected": "fixture"})
+        assert outcome == 200
+        return self.reply({"token_type": "Bearer", "expires_in": 3600,
+                           "access_token": "fixture-renewed", "refresh_token": "fixture-next"})
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         host = self.headers.get("Host", "").removesuffix(":443")
         if (host, self.path) == (AUTH, "/api/accounts/oauth/token"):
             form = urllib.parse.parse_qs(body.decode())
+            if form.get("grant_type") == ["refresh_token"]:
+                return self.renew(form) if getattr(self.server, "renewal", None) else self.send_error(400)
             if (form["code"] != ["fixture-grant"]
                     or form["client_id"] != ["fixture-registered"]
                     or b64(hashlib.sha256(form["code_verifier"][0].encode()).digest()) != self.server.challenge):
@@ -598,6 +635,10 @@ EFFORT_RECOVERY = {
     "retry-denied": (["low", "high"], "high", "/effort high", 503),
     "sign-in-401": (["low", "high"], "high", "/effort high", 401),
     "sign-in-403": (["low", "high"], "high", "/effort high", 403),
+    **{case: (["low", "high"], "high", "/effort high", 503) for case in (
+        "renewal-disconnect", "renewal-401", "renewal-403", "renewal-invalid-grant",
+        "renewal-malformed", "renewal-expired", "renewal-retry-403",
+    )},
 }
 
 
@@ -712,6 +753,90 @@ def missing_levels_after_recovery(see, submit, fixture, state, before):
     assert fixture.posts[-1]["model"] == "fixture-model" and fixture.posts[-1]["reasoning"] == {"effort": "high"}
 
 
+def resume_near_renewal(binary, env, work, fixture, case):
+    # Seed a valid saved conversation; only the access token is near expiry.
+    fixture.effort_recovery_ready.set()
+    with terminal(binary, env, work) as (_, see, _, submit, _):
+        see("Ask OMS")
+        submit("seed-before-renewal")
+        see("state=done:app=")
+        original = fixture.session_ids[-1]
+    before = len(fixture.posts)
+    vault = Path(env["SAKANA_HOME"]) / "credentials.json"
+    key = "system/chatgpt-account-recovery"
+
+    def saved_tokens():
+        return json.loads(json.loads(vault.read_text())["credentials"][key])["tokens"]
+
+    content = json.loads(vault.read_text())
+    session = json.loads(content["credentials"][key])
+    session["tokens"]["expires_at"] = int(time.time()) + 5
+    if case == "renewal-expired":
+        session["tokens"]["refresh_expires_at"] = int(time.time()) - 1
+    old = session["tokens"]
+    content["credentials"][key] = json.dumps(session)
+    vault.write_text(json.dumps(content))
+
+    outcome = {
+        "renewal-401": 401, "renewal-403": 403, "renewal-invalid-grant": "invalid-grant",
+        "renewal-malformed": "malformed",
+    }.get(case, "disconnect")
+    renewal = fixture.renewal = SimpleNamespace(outcome=outcome, events=[])
+    try:
+        with terminal(binary, env, work, "resume", "--last") as (send, see, _, submit, _):
+            if case == "renewal-expired" or outcome != "disconnect":
+                see("cannot resume with the saved destination")
+                assert len(fixture.posts) == before
+                assert renewal.events == ([] if case == "renewal-expired" else [("renewal", outcome)])
+                assert saved_tokens() == (None if outcome == "invalid-grant" else old)
+                return
+
+            see("Provider unavailable:")
+            submit("blocked-until-renewal")
+            see("Provider unavailable:")
+            send(b"\x15")
+            submit("/effort high")
+            see("Could not load reasoning levels for")
+            assert len(renewal.events) >= 2 and set(renewal.events) == {("renewal", "disconnect")}
+            assert len(fixture.posts) == before and saved_tokens() == old
+
+            if case == "renewal-retry-403":
+                renewal.outcome = 403
+                submit("/effort high")
+                see("Could not confirm")
+                assert ("renewal", 403) in renewal.events
+                prior = renewal.events[:]
+                renewal.outcome = 200
+                submit("/effort high")
+                see("Could not confirm")
+                submit("blocked-after-denial")
+                see("Could not confirm")
+                assert renewal.events == prior and len(fixture.posts) == before
+                assert saved_tokens() == old
+                return
+
+            renewal.outcome = 200
+            submit("/effort high")
+            see("Reasoning effort is already high")
+            assert saved_tokens()["refresh_token"] == "fixture-next"
+            assert len(fixture.posts) == before
+            submit("after-lawful-renewal")
+            see("state=done:app=")
+            assert len(fixture.posts) == before + 1 and fixture.session_ids[-1] == original
+            request = fixture.posts[-1]
+            assert request["model"] == "fixture-model" and request["reasoning"] == {"effort": "high"}
+            inputs = json.dumps(request["input"])
+            assert "seed-before-renewal" in inputs and "after-lawful-renewal" in inputs
+            assert "blocked-until-renewal" not in inputs
+            assert renewal.events.count(("renewal", 200)) == 1
+            rotation = renewal.events.index(("renewal", 200))
+            assert all(event == ("renewal", "disconnect") for event in renewal.events[:rotation])
+            assert ("/v1/models", "Bearer fixture-renewed") in renewal.events[rotation + 1:]
+            assert renewal.events[-1] == ("/v1/responses", "Bearer fixture-renewed")
+    finally:
+        fixture.renewal = None
+
+
 def recover_blocked_effort(binary, root, fixture, case):
     levels, saved, command, status = EFFORT_RECOVERY[case]
     work, _, env = setup(root, fixture)
@@ -737,6 +862,9 @@ def recover_blocked_effort(binary, root, fixture, case):
     try:
         if case.startswith("resumed-"):
             resumed_effort(binary, env, work, fixture, case)
+            return
+        if case.startswith("renewal-"):
+            resume_near_renewal(binary, env, work, fixture, case)
             return
         with terminal(binary, env, work) as (_, see, _, submit, _):
             see("Provider unavailable:")

@@ -5,7 +5,7 @@ use std::sync::{LazyLock, RwLock};
 
 use serde::Deserialize;
 
-use super::{authorize, http, RESOURCE};
+use super::{authorize_request, http, RefreshTransport, RESOURCE};
 use crate::client::LlmError;
 use crate::constants::llm_api::LIST_MODELS_TIMEOUT;
 use crate::model_catalog::ModelMetadata;
@@ -113,8 +113,15 @@ pub async fn list_models() -> Result<Vec<ModelMetadata>, LlmError> {
     let request = client
         .get(format!("{RESOURCE}/models"))
         .timeout(LIST_MODELS_TIMEOUT);
-    let response = authorize(request)
-        .await?
+    let response = authorize_request(request)
+        .await
+        .map_err(|error| {
+            if error.is::<RefreshTransport>() {
+                LlmError::Transport(error.to_string())
+            } else {
+                LlmError::Other(error.to_string())
+            }
+        })?
         .send()
         .await
         .map_err(|e| LlmError::Transport(e.to_string()))?;
