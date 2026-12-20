@@ -127,6 +127,14 @@ oms exec "generate release notes" --json -o RELEASE_NOTES.md
 
 Headless resume selects an indexed session from the current workspace (or `-C DIR`) by ID, unambiguous partial ID, or name. It uses the recorded provider, account, and model, not the defaults for a new chat. The JSONL `thread.started.thread_id` is the original ID. An unavailable, ambiguous, busy, damaged, or queued session fails without starting another one. Scripts can distinguish selection failures via `error.code` (`session.no_match`, `session.ambiguous`, `session.missing_transcript`, or `session.locked`). Use interactive resume to resolve pending input or change the destination.
 
+### Guarded startup for scripts (`--bare`)
+
+`oms exec --bare "summarize the fixture"` and `printf 'summarize the fixture' | oms --bare -p --json` start a **fresh, sandboxed** run only if no additional instruction or plugin inputs are detected. A clean run uses the same base prompt, bundled skills, built-in tools and configured permissions as a normal run. The base prompt still includes the actual workspace, model and date; this is not byte-for-byte reproducibility across machines.
+
+**What is skipped?** No existing rule or plugin is silently disabled. If the workspace has `AGENTS.md`, `CLAUDE.md`, a repository skill root, or middleware activation overrides, startup is refused. User skill roots, custom component parameters, configured disk tools and nonempty plugin installation directories also cause a refusal, even if their contents might be optional. Use normal headless mode to honor those inputs. In JSON mode a startup refusal emits a single `turn.failed` event. External engines, full access and session resume aren't supported with `--bare`.
+
+This checks the inputs at startup. It does not freeze the filesystem, change the environment, replace repository trust or sandbox policy, guarantee provider determinism, or suppress configured protection during a turn.
+
 ### Global & headless flags
 
 | Flag | Description |

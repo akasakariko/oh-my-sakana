@@ -44,6 +44,7 @@
 
 pub mod agent;
 pub mod attachments;
+pub mod bare;
 pub mod chatgpt;
 pub mod client;
 pub mod constants;

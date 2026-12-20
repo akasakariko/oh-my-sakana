@@ -998,7 +998,7 @@ impl DiscoveredWasmToolModule {
 
 /// Directories holding bundled or externally-installed tool modules, each a
 /// parent of per-module manifest directories.
-fn std_tool_dirs() -> Vec<PathBuf> {
+pub(crate) fn std_tool_dirs() -> Vec<PathBuf> {
     std::env::var_os(ENV_STD_TOOLS_DIR)
         .map_or_default(|value| std::env::split_paths(&value).collect())
 }
@@ -1006,7 +1006,7 @@ fn std_tool_dirs() -> Vec<PathBuf> {
 /// The optional copy-only tool installation directory:
 /// `<config dir>/ai.sakana.sakanacode/wasm_tools`. New installations can
 /// register their manifest path in the user config instead.
-fn wasm_tools_dir() -> PathBuf {
+pub(crate) fn wasm_tools_dir() -> PathBuf {
     let mut tools_dir = if cfg!(test) {
         std::env::temp_dir()
     } else {

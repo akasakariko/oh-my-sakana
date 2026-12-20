@@ -436,6 +436,7 @@ mod tests {
         use serde_json::Value;
 
         let opts = Options {
+            bare: false,
             json: true,
             output_last_message: None,
             store: std::sync::Arc::new(sakanacode_core::session::store::SessionStore::in_memory()),
@@ -520,6 +521,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut log = EventLog::beside(&dir.path().join("session.jsonl"));
         let opts = Options {
+            bare: false,
             json: false,
             output_last_message: None,
             store: std::sync::Arc::new(sakanacode_core::session::store::SessionStore::in_memory()),

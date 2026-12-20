@@ -341,7 +341,7 @@ impl Row {
 }
 
 /// Whether the core's middleware kill-switch is set to off.
-fn kill_switch_off() -> bool {
+pub(crate) fn kill_switch_off() -> bool {
     matches!(
         std::env::var("SAKANA_MIDDLEWARE").as_deref(),
         Ok("0") | Ok("off") | Ok("false")
