@@ -191,9 +191,9 @@ fn scope(scope: &'static str, result: Result<toml::Table, &'static str>) -> Scop
     }
 }
 
-pub(super) fn list(user: Option<&Path>, cwd: &Path, json: bool) -> Result<()> {
+fn scopes(user: Option<&Path>, cwd: &Path) -> [Scope; 2] {
     let user = user.and_then(|p| Some((p.parent()?, Path::new(p.file_name()?))));
-    let scopes = [
+    [
         scope(
             "user",
             user.map_or(Err("no user configuration directory"), |(root, path)| {
@@ -204,7 +204,36 @@ pub(super) fn list(user: Option<&Path>, cwd: &Path, json: bool) -> Result<()> {
             "workspace",
             read_config(cwd, Path::new(".sakana/config.toml"), false),
         ),
-    ];
+    ]
+}
+
+pub(super) fn offline_rows(user: Option<&Path>, cwd: &Path) -> Vec<String> {
+    let mut rows = vec!["Configuration only; connections not checked.".to_owned()];
+    for scope in scopes(user, cwd) {
+        if let Some(error) = scope.error {
+            rows.push(format!("{}: {error}", scope.scope));
+        } else if scope.servers.is_empty() {
+            rows.push(format!("{}: no servers declared", scope.scope));
+        }
+        for server in scope.servers {
+            rows.push(format!(
+                "{}: {}  {}  {}",
+                scope.scope,
+                server.name.as_deref().unwrap_or("<invalid name>"),
+                server.transport.unwrap_or("-"),
+                if server.transport.is_some() {
+                    "configured"
+                } else {
+                    server.status
+                }
+            ));
+        }
+    }
+    rows
+}
+
+pub(super) fn list(user: Option<&Path>, cwd: &Path, json: bool) -> Result<()> {
+    let scopes = scopes(user, cwd);
     crate::ignore_broken_pipe(write_report(&mut io::stdout().lock(), &scopes, json))?;
     if scopes
         .iter()

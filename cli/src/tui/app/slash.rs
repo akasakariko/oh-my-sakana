@@ -109,6 +109,20 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: status,
     },
     SlashCmd {
+        name: "mcp",
+        aliases: &[],
+        desc: "Show configured MCP servers without connecting",
+        needs_idle: false,
+        run: |app, args| {
+            if !args.is_empty() {
+                app.note("Usage: /mcp".into());
+                return;
+            }
+            let rows = crate::mcp::offline_rows(crate::global_config_path().as_deref(), &app.cwd);
+            app.modal = Some(Modal::new(Panel::Mcp(rows)));
+        },
+    },
+    SlashCmd {
         name: "jobs",
         aliases: &[],
         desc: "List foreground shells; /jobs status ID or /jobs stop ID",
