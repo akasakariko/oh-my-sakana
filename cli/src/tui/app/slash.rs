@@ -279,6 +279,7 @@ impl App {
                     | "status"
                     | "jobs"
                     | "diff"
+                    | "mcp"
                     | "btw"
                     | "exit"
             ) {
@@ -302,7 +303,7 @@ impl App {
         if self.planning.is_some()
             && !matches!(
                 cmd.name,
-                "plan" | "help" | "status" | "jobs" | "diff" | "btw" | "copy" | "exit"
+                "plan" | "help" | "status" | "jobs" | "diff" | "mcp" | "btw" | "copy" | "exit"
             )
         {
             self.note(format!(

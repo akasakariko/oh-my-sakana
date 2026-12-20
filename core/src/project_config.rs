@@ -542,16 +542,16 @@ pub fn resolve_manifest_path(base_dir: &Path, manifest: &Path) -> PathBuf {
 // location, never the parser's display text, in startup diagnostics.
 fn parse_root_table(text: &str) -> Result<toml::Table, ConfigError> {
     toml::from_str(text).map_err(|error| {
-        let message = match error
+        let message = error
             .span()
             .and_then(|span| text.as_bytes().get(..span.start))
-        {
-            Some(prefix) => {
-                let line = 1 + prefix.iter().filter(|&&b| b == b'\n').count();
-                format!("invalid TOML at line {line}")
-            }
-            None => "invalid TOML".to_owned(),
-        };
+            .map_or_else(
+                || "invalid TOML".to_owned(),
+                |prefix| {
+                    let line = 1 + prefix.iter().filter(|&&b| b == b'\n').count();
+                    format!("invalid TOML at line {line}")
+                },
+            );
         ConfigError::Parse(message)
     })
 }
