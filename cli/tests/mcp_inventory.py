@@ -19,7 +19,7 @@ def exercise(binary, base):
         '[runtime.mcp.servers.local]\ntransport="streamable-http"\nurl="http://127.0.0.1/private-path"\n')
     env = dict(HOME=str(home), SAKANA_HOME=str(user), PATH=os.defpath,
                TERM="xterm-256color", SAKANA_THEME="dark")
-    with terminal(binary, env, work) as (send, see, _, submit, stream):
+    with terminal(binary, env, work) as (send, see, paste, submit, stream):
         see("Use /login")
         submit("/mcp")
         see("MCP inventory (offline)")
@@ -30,7 +30,12 @@ def exercise(binary, base):
         assert not visible(stream, "private-fixture-command")
         assert not visible(stream, "private-path")
         send(b"\x1b")
-        submit("/status")
+        # Wait for the actual composer footer to return before emitting
+        # another escape-prefixed bracketed paste sequence.
+        see("/login (ctrl+l) or /model")
+        paste("/status")
+        see("/status")
+        send(b"\r")
         see("Status")
     for transcript in user.rglob("*.jsonl"):
         assert "private-fixture-command" not in transcript.read_text()
