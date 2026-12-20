@@ -409,6 +409,14 @@ impl App {
             },
         }
     }
+
+    /// Exit cuts a running turn short and no settling event follows: commit
+    /// what it streamed, so the last frame prints it before the tail goes.
+    pub(in crate::tui) fn settle_for_exit(&mut self) {
+        if matches!(self.op, Operation::Turn(_)) {
+            self.finish(Finish::Aborted);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -574,10 +582,8 @@ mod tests {
 
     /// The pending messages' text, as the live region paints it.
     fn live_text(app: &App) -> String {
-        app.live_lines(80)
+        app.live_lines_capped(80, usize::MAX)
             .into_iter()
-            .map(|row| row.line)
-            .chain(app.activity_lines(80))
             .chain(app.pending_lines(8))
             .flat_map(|l| l.spans.into_iter().map(|s| s.content.into_owned()))
             .collect()
@@ -616,7 +622,7 @@ mod tests {
             Some(Block::Assistant(t)) if t == "Searching."
         ));
         let live = live_text(&app);
-        assert!(live.contains("◆ Web search"), "running row: {live:?}");
+        assert!(live.contains("><> Web search"), "running row: {live:?}");
         assert!(
             live.contains("Searching the web…"),
             "working line: {live:?}"
@@ -626,7 +632,7 @@ mod tests {
         // what it looked for, but no longer reads as searching.
         app.on_core_event(ev(&id, search("ws_1", "completed", None)));
         let live = live_text(&app);
-        assert!(live.contains("◆ Web search") && live.contains("Working…"));
+        assert!(live.contains("><> Web search") && live.contains("Working…"));
         let action = serde_json::json!({"type": "search", "query": "michael telloyan"});
         app.on_core_event(ev(&id, search("ws_1", "completed", Some(action.clone()))));
         // Repeated after the item, it adds nothing.
@@ -666,7 +672,7 @@ mod tests {
         app.on_term_event(k(KeyCode::Enter));
         let id = turn_id(&app).expect("turn id tracked");
         app.on_core_event(ev(&id, search("ws_1", "completed", None)));
-        assert!(live_text(&app).contains("◆ Web search"));
+        assert!(live_text(&app).contains("><> Web search"));
         app.on_core_event(ev(&id, delta("Answer.")));
         assert!(matches!(
             app.transcript.blocks().last(),

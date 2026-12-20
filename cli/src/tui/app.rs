@@ -23,12 +23,9 @@ mod op;
 mod pending;
 mod picker;
 mod plan;
-mod prompt_mouse;
 mod replay;
 mod rewind;
 mod rewind_files;
-mod scrollback;
-mod selection;
 mod slash;
 mod stream;
 mod tool;
@@ -92,7 +89,7 @@ pub enum Request {
         id: String,
         edit: bool,
     },
-    /// Start a new chat (`/clear`).
+    /// Hard-wipe the terminal and start a new chat (`/clear`).
     Clear,
     /// Run the session selector, which takes the whole screen.
     Resume,
@@ -124,8 +121,6 @@ pub struct App {
 
     // ── committed transcript ──
     transcript: transcript::Transcript,
-    scrollback: scrollback::Scrollback,
-    selection: selection::Selection,
 
     // ── live (current operation) ──
     /// What the session is doing right now (see [`op::Operation`]).
@@ -196,7 +191,6 @@ pub struct App {
     /// The composer buffer and cursor (see [`composer::Composer`]).
     composer: Composer,
     mentions: mentions::Mentions,
-    prompt_mouse: prompt_mouse::PromptMouse,
     /// First composer row on screen, once the text outgrows the visible rows.
     composer_top: usize,
     /// Session-local stashed prompt draft (`Ctrl+S`), kept out of model history.
@@ -301,15 +295,12 @@ impl App {
             history_search: None,
             cwd,
             transcript: transcript::Transcript::new(),
-            scrollback: Default::default(),
-            selection: selection::Selection::new(selection::CopyOnSelect::load()),
             op: op::Operation::Idle(None),
             anim_frame: 0,
             swim: fish::Swim::default(),
             last_width: 80,
             composer: Composer::new(),
             mentions: Default::default(),
-            prompt_mouse: prompt_mouse::PromptMouse::default(),
             composer_top: 0,
             draft_stash: None,
             learning: Default::default(),
@@ -557,13 +548,11 @@ impl App {
     /// Drop the transcript back to just the banner (`/clear`).
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
+        self.tool_view = None;
         self.checklist = Default::default();
         self.context_tokens = None;
         self.context_status = None;
         self.footer_totals = None;
-        self.scrollback = Default::default();
-        self.selection.cancel();
-        self.selection.rows.clear();
         self.last_reply = None;
     }
 
@@ -688,19 +677,12 @@ impl App {
     /// The next visible hint to clear. Keep a past deadline armed until it
     /// has been processed, in case it elapsed between painting and waiting.
     pub(super) fn feedback_deadline(&self) -> Option<Instant> {
-        [
-            self.selection.feedback.deadline(),
-            self.tool_view
-                .as_ref()
-                .and_then(|view| view.notice.deadline()),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        self.tool_view
+            .as_ref()
+            .and_then(|view| view.notice.deadline())
     }
 
     pub(super) fn expire_feedback(&mut self, now: Instant) {
-        self.selection.feedback.expire(now);
         if let Some(view) = &mut self.tool_view {
             view.notice.expire(now);
         }
@@ -805,11 +787,12 @@ impl App {
         // Only a session with a turn is listed, or accepted by `resume`.
         self.has_turns = true;
         self.reset_transcript();
+        let label = self.session_label();
+        self.note(format!("· Opening saved session {label}"));
         let replayed = self.replay_session();
         // Says which session, and nothing more. The conversation is on the
         // screen above; narrating that it is back reads as an apology for
         // having worked.
-        let label = self.session_label();
         self.commit(Block::Raw(if replayed == 0 {
             // The one case worth a second clause: an empty screen otherwise
             // looks like the replay failed.

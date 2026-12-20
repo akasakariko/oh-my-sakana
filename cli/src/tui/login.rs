@@ -5,22 +5,22 @@ pub(super) use picker::{api_key, choose, Target};
 
 use std::future::Future;
 
-use super::input::TerminalEvents;
 use anyhow::{Context, Result};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::widgets::{Paragraph, Wrap};
 use sakanacode_core::{chatgpt, providers};
+use tokio::sync::mpsc;
 
-use super::terminal::TerminalGuard;
+use super::terminal::FullScreen;
 
 /// An explicit /login may reuse a previous CLI sign-in. A rejected session
 /// falls through to browser approval without deleting saved credentials.
 pub(super) async fn run(
-    guard: &mut TerminalGuard,
-    input: &mut TerminalEvents,
+    guard: &mut impl FullScreen,
+    input: &mut mpsc::UnboundedReceiver<Event>,
     renew: bool,
 ) -> Result<Vec<String>> {
-    guard.prepare_picker()?;
+    guard.clear()?;
     if !renew && chatgpt::check().is_ok() {
         let result = wait(
             guard,
@@ -72,8 +72,8 @@ fn saved_models(
 }
 
 pub(super) async fn wait<T>(
-    guard: &mut TerminalGuard,
-    input: &mut TerminalEvents,
+    guard: &mut impl FullScreen,
+    input: &mut mpsc::UnboundedReceiver<Event>,
     message: &str,
     task: impl Future<Output = Result<T>>,
 ) -> Result<Option<T>> {

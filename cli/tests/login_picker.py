@@ -9,15 +9,16 @@ import pty
 import re
 import secrets
 import select
-import signal
 import struct
 import sys
 import tempfile
 import termios
 import threading
 import time
+import unicodedata
 
 from provider_presets import Loopback, SERVICES, ephemeral_tls
+from pty_cleanup import close_pty_child
 
 
 def visible(stream, label):
@@ -27,19 +28,144 @@ def visible(stream, label):
     return b"".join(label.encode().split()) in b"".join(plain.split())
 
 
+class _AltGrid:
+    """Minimal VT screen tracker for ratatui cell-diff frames on AltScreen."""
+
+    _TOKEN = re.compile(
+        rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b[@-Z\\^_]"
+    )
+
+    def __init__(self):
+        self.active = False
+        self.rows = {}
+        self.r = 1
+        self.c = 1
+        self.touched = set()
+        self._pending = bytearray()
+
+    def clone(self):
+        copy = _AltGrid()
+        copy.active = self.active
+        copy.rows = {r: dict(cols) for r, cols in self.rows.items()}
+        copy.r = self.r
+        copy.c = self.c
+        copy._pending = bytearray(self._pending)
+        return copy
+
+    def feed(self, data):
+        buf = self._pending + data
+        self._pending.clear()
+        pos = 0
+        n = len(buf)
+        while pos < n:
+            esc = buf.find(b"\x1b", pos)
+            if esc < 0:
+                self._write_text(buf[pos:])
+                break
+            if esc > pos:
+                self._write_text(buf[pos:esc])
+            m = self._TOKEN.match(buf, esc)
+            if not m:
+                # Incomplete escape sequence at end of read chunk: keep for next feed.
+                limit = 65536 if buf[esc:esc + 2] == b"\x1b]" else 64
+                if n - esc < limit:
+                    self._pending.extend(buf[esc:])
+                    break
+                pos = esc + 1
+                continue
+            seq = m.group(0)
+            if seq == b"\x1b[?1049h":
+                self.active = True
+                self.rows.clear()
+                self.r = self.c = 1
+            elif seq == b"\x1b[?1049l":
+                self.active = False
+                self.rows.clear()
+            elif self.active and m.group(3):
+                params = m.group(1)
+                final = m.group(3)
+                if final in (b"H", b"f"):
+                    parts = params.split(b";") if params else []
+                    self.r = int(parts[0]) if parts and parts[0].isdigit() else 1
+                    self.c = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+                elif final == b"J" and params in (b"2", b"3"):
+                    self.rows.clear()
+                elif final == b"K":
+                    row = self.rows.setdefault(self.r, {})
+                    if params == b"2":
+                        row.clear()
+                    elif params in (b"", b"0"):
+                        for col in [col for col in row if col >= self.c]:
+                            del row[col]
+                    self.touched.add(self.r)
+            pos = m.end()
+
+    def _write_text(self, chunk):
+        if not self.active:
+            return
+        # Hold back an incomplete trailing UTF-8 multibyte sequence.
+        end = len(chunk)
+        for back in range(1, min(4, end) + 1):
+            b = chunk[end - back]
+            if b < 0x80:
+                break
+            if b >= 0xC0:
+                expected = 2 if b < 0xE0 else (3 if b < 0xF0 else 4)
+                if back < expected:
+                    self._pending.extend(chunk[end - back:])
+                    chunk = chunk[:end - back]
+                break
+        text = chunk.decode("utf-8", errors="ignore")
+        for ch in text:
+            if ch == "\r":
+                self.c = 1
+            elif ch == "\n":
+                self.r += 1
+            elif ch >= " ":
+                row = self.rows.setdefault(self.r, {})
+                row[self.c] = ch
+                self.touched.add(self.r)
+                w = 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
+                if w == 2:
+                    row[self.c + 1] = ""
+                self.c += w
+
+    def row_bytes(self, r):
+        row = self.rows.get(r)
+        if not row:
+            return b""
+        max_c = max(row)
+        return "".join(row.get(col, " ") for col in range(1, max_c + 1)).encode()
+
+    def visible_touched(self, label):
+        if not self.active:
+            return False
+        return any(visible(self.row_bytes(r), label) for r in self.touched)
+
+
 def see_notice_expire(see, notice):
-    # The same terminal row must first show the notice and then be erased and
-    # replaced without any more input. Match complete row writes, even when
-    # both writes arrived in the same PTY read.
-    row_update = re.compile(
-        rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|\x1b\[\?2026l)", re.S)
+    # A synchronized frame must first paint the notice on a row, and a later
+    # synchronized frame must update that same row without the notice, with no
+    # further input. Replays ratatui cell-diff frames against the alt-screen
+    # state from when the triggering key was sent.
+    frame_re = re.compile(rb"\x1b\[\?2026h(.*?)\x1b\[\?2026l", re.S)
 
     def expired(output):
+        grid = see._mark_grid()
         notice_row = None
-        for row, content in row_update.findall(output):
-            if visible(content, notice):
-                notice_row = row
-            elif row == notice_row:
+        pos = 0
+        for m in frame_re.finditer(output):
+            if m.start() > pos:
+                grid.feed(output[pos:m.start()])
+            grid.touched.clear()
+            grid.feed(m.group(1))
+            pos = m.end()
+            if notice_row is None:
+                for row in grid.touched:
+                    if visible(grid.row_bytes(row), notice):
+                        notice_row = row
+                        break
+            elif notice_row in grid.touched and not visible(grid.row_bytes(notice_row), notice):
                 return True
         return False
 
@@ -47,32 +173,93 @@ def see_notice_expire(see, notice):
 
 
 @contextlib.contextmanager
-def terminal(binary, env, work, *args, columns=155):
+def terminal(binary, env, work, *args, columns=155, before_launch=b""):
     pid, fd = pty.fork()
     if not pid:
         os.chdir(work)
+        if before_launch:
+            os.write(1, before_launch)
         os.execve(binary, [binary, *args], env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 36, columns, 0, 0))
     stream = bytearray()
     mark = 0
+    grid = _AltGrid()
+    mark_grid = grid.clone()
+    # Continuously drain the PTY master into a side queue so small kernel PTY
+    # buffers (1 KiB on macOS) cannot stall the child during sleeps/polls, while
+    # keeping `stream` mutations strictly on the caller thread.
+    wake_r, wake_w = os.pipe()
+    inbox = []
+    eof = False
+    cond = threading.Condition()
+
+    def reader():
+        nonlocal eof
+        try:
+            while True:
+                try:
+                    ready, _, _ = select.select([fd, wake_r], [], [])
+                except OSError:
+                    break
+                if wake_r in ready:
+                    break
+                if fd in ready:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    with cond:
+                        inbox.append(chunk)
+                        cond.notify_all()
+        finally:
+            with cond:
+                eof = True
+                cond.notify_all()
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+
+    def drain():
+        with cond:
+            chunks = inbox[:]
+            inbox.clear()
+        for chunk in chunks:
+            stream.extend(chunk)
+            grid.feed(chunk)
 
     def send(data):
-        nonlocal mark
+        nonlocal mark, mark_grid
+        drain()
         mark = len(stream)
+        mark_grid = grid.clone()
+        grid.touched.clear()
         os.write(fd, data)
 
     def see(text, *, timeout=180, matches=None):
         deadline = time.monotonic() + timeout
 
         def ready():
+            drain()
             output = stream[mark:]
-            return visible(output, text) if matches is None else matches(output)
+            if matches is not None:
+                return matches(output)
+            return visible(output, text) or grid.visible_touched(text)
 
         while not ready():
-            if time.monotonic() > deadline:
+            left = deadline - time.monotonic()
+            if left <= 0:
                 raise AssertionError("Missing terminal result: " + text + f" ({len(stream)} bytes received)")
-            if select.select([fd], [], [], .1)[0]:
-                stream.extend(os.read(fd, 65536))
+            with cond:
+                if not inbox:
+                    if eof:
+                        raise AssertionError(
+                            "Child exited before terminal result: " + text + f" ({len(stream)} bytes received)"
+                        )
+                    cond.wait(min(left, .1))
+
+    see._mark_grid = lambda: mark_grid.clone()
 
     def paste(text):
         send(b"\x1b[200~" + text.encode() + b"\x1b[201~")
@@ -85,9 +272,19 @@ def terminal(binary, env, work, *args, columns=155):
     try:
         yield send, see, paste, submit, stream
     finally:
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-        os.close(fd)
+        try:
+            try:
+                os.write(wake_w, b"x")
+            except OSError:
+                pass
+            thread.join(timeout=1)
+            for pipe_fd in (wake_r, wake_w):
+                try:
+                    os.close(pipe_fd)
+                except OSError:
+                    pass
+        finally:
+            close_pty_child(pid, fd)
 
 
 def exercise(binary, root, server, baseline):

@@ -1,5 +1,6 @@
-//! Interactive terminal UI. The chat and its views share the alternate screen.
-//! The shell buffer is never used as a transcript.
+//! Interactive terminal UI. Chat renders inline on the main screen so
+//! finalized turns land in the terminal's native scrollback; full-screen
+//! pickers and the Ctrl+O tool view borrow the alternate screen temporarily.
 
 mod app;
 mod banner;
@@ -14,7 +15,6 @@ mod notice;
 pub mod program_resume;
 mod progress;
 mod render;
-mod row;
 mod runtime;
 mod session_picker;
 mod status;

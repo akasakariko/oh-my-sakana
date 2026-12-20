@@ -85,10 +85,11 @@ oms resume --last --fork   # Continue in a copy of a session (by name, ID, or --
 
 Session transcripts are stored in `~/.sakana/sessions/` by default. Run `oms resume` in the same project to reopen a session.
 
-Interactive sessions use the terminal’s alternate screen. The prompt and status
-stay at the bottom. Scroll up to read earlier messages without being pulled
-back as new text arrives. Press `Ctrl+End` to follow the latest output again.
-Quitting restores the shell without clearing its scrollback.
+Interactive sessions run inline on the main terminal screen without mouse
+capture. Finalized messages flow into your terminal's native scrollback so you
+can scroll, search, and copy text natively; the prompt and status stay updated
+at the bottom and are cleared cleanly on exit. Temporary overlays such as
+`Ctrl+O`, `/resume`, and `/login` borrow the alternate screen while open.
 
 ### Slash Commands
 
@@ -110,9 +111,9 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/compact` | Compact conversation history to free up context window space |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the current prompt draft in `$VISUAL` or `$EDITOR` |
-| `/clear` | Clear the terminal screen and start a fresh chat session |
-| `/resume` | Open the session picker to switch to a past session in this workspace |
-| `/rewind` | Fork the conversation **before** the selected prompt and enter a different one. Double Esc on an empty, idle composer opens the same picker. The original remains in `/resume`. Project files and shell side effects are not restored. Prompts inside a pending tool call cannot be used as branch points; transcripts over 32 MiB are not opened by the picker. |
+| `/clear` | Clear the terminal screen **and its scrollback** (including earlier shell output), then start a fresh chat session. Saved sessions are not deleted. |
+| `/resume` | Open the session picker to switch to a past session in this workspace; keep terminal scrollback |
+| `/rewind` | Fork the conversation **before** the selected prompt and enter a different one. Double Esc on an empty, idle composer opens the same picker. The original remains in `/resume`, and terminal scrollback is preserved. Project files and shell side effects are not restored. Prompts inside a pending tool call cannot be used as branch points; transcripts over 32 MiB are not opened by the picker. |
 | `/rewind files [on\|off]` | Inspect the last approved project `/learn` edit without restoring anything. Capture is off until enabled. |
 | `/fork` | Copy the current session into a new one and continue there; the original stays in `/resume` |
 | `/rename <name>` | Give the current session a memorable name for `/resume` (empty clears the name) |
@@ -184,7 +185,7 @@ single block with surrounding commentary, only the block is offered. Empty,
 broken or multiple blocks can't be approved; use `/plan reformat` to ask
 the planner to restate one complete proposal.
 
-Use Page Up/Page Down to review a long proposal. Type `/plan` to reopen the
+Scroll with your terminal's native scrollback to review a long proposal. Type `/plan` to reopen the
 choices or `/plan cancel` to leave without running anything. Implementation
 restores the permissions you started with, including read-only restrictions.
 If OMS cannot verify the saved discussion, neither implementation choice
@@ -289,14 +290,17 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor backward / forward by word |
-| Mouse wheel / `Page Up` / `Page Down` | Scroll through the conversation |
-| `Ctrl+Home` / `Ctrl+End` | Jump to the first / latest message (also `Home` / `End` with an empty prompt) |
-| `Ctrl+A` / `Ctrl+E` (or `Home` / `End` while editing) | Jump to the start / end of the line |
+| `Ctrl+A` / `Ctrl+E` (or `Home` / `End`) | Jump to the start / end of the line |
 | `Ctrl+W` / `Alt+Backspace` | Delete word before cursor |
 | `Ctrl+U` / `Ctrl+K` | Delete to start / end of line |
 | `Esc` | Interrupt a running turn, close an open modal panel, or press twice to clear the composer draft |
 | `Ctrl+C` | Interrupt a running turn, clear non-empty input, or press twice on empty input to quit |
 | `Ctrl+D` | Interrupt a running turn, or quit immediately when composer is empty |
+
+Tool call rows start with a right-facing `><>`. If the card has fewer than
+40 columns available, or the console needs a compact marker, it shows `◆`
+instead. The tool name stays in the same column as a call changes state;
+failed and cancelled calls are labeled even without color.
 
 ### Permission Modes & Sandboxing
 

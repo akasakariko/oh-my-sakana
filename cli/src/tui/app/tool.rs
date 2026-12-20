@@ -34,7 +34,7 @@ impl Item<'_> {
         matches!(
             self,
             Item::Tool {
-                status: CardStatus::Running(_),
+                status: CardStatus::Running(_) | CardStatus::WaitingForApproval(_),
                 ..
             }
         )
@@ -61,6 +61,7 @@ impl Item<'_> {
             } => {
                 let status = match status {
                     CardStatus::Running(_) => CardStatus::Running(frame),
+                    CardStatus::WaitingForApproval(_) => CardStatus::WaitingForApproval(frame),
                     settled => settled,
                 };
                 tool_card(tool, args, output, status, duration, width, detail, cwd)

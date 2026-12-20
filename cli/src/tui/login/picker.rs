@@ -1,12 +1,12 @@
 //! Login screens own terminal input. In particular a secret is never a
 //! composer draft, a slash argument, a transcript block or a history entry.
-use super::super::input::TerminalEvents;
 use anyhow::{Context, Result};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::{Paragraph, Wrap};
 use sakanacode_core::providers::{self, Provider};
+use tokio::sync::mpsc;
 
-use super::TerminalGuard;
+use super::FullScreen;
 
 pub(in crate::tui) enum Target {
     ChatGpt,
@@ -14,8 +14,8 @@ pub(in crate::tui) enum Target {
 }
 
 pub(in crate::tui) async fn choose(
-    guard: &mut TerminalGuard,
-    input: &mut TerminalEvents,
+    guard: &mut impl FullScreen,
+    input: &mut mpsc::UnboundedReceiver<Event>,
 ) -> Result<Target> {
     let method = menu(
         guard,
@@ -124,12 +124,12 @@ async fn ollama_host(guard: &mut TerminalGuard, input: &mut TerminalEvents) -> R
 }
 
 async fn menu(
-    guard: &mut TerminalGuard,
-    input: &mut TerminalEvents,
+    guard: &mut impl FullScreen,
+    input: &mut mpsc::UnboundedReceiver<Event>,
     title: &str,
     options: &[impl AsRef<str>],
 ) -> Result<usize> {
-    guard.prepare_picker()?;
+    guard.clear()?;
     let mut selected: usize = 0;
     loop {
         guard.draw(|frame| {
@@ -154,7 +154,7 @@ async fn menu(
     }
 }
 
-async fn event(input: &mut TerminalEvents) -> Result<Event> {
+async fn event(input: &mut mpsc::UnboundedReceiver<Event>) -> Result<Event> {
     loop {
         let event = input.recv().await.context("Sign-in cancelled")?;
         if let Event::Key(KeyEvent {
@@ -181,11 +181,11 @@ async fn event(input: &mut TerminalEvents) -> Result<Event> {
 /// not copy it into another store. Pasting malformed text never closes this
 /// screen and never spills the rest of the paste into the conversation.
 pub(in crate::tui) async fn api_key(
-    guard: &mut TerminalGuard,
-    input: &mut TerminalEvents,
+    guard: &mut impl FullScreen,
+    input: &mut mpsc::UnboundedReceiver<Event>,
     provider: &Provider,
 ) -> Result<String> {
-    guard.prepare_picker()?;
+    guard.clear()?;
     let endpoint = provider.login_endpoint()?;
     if provider.is_ollama() {
         let origin = endpoint

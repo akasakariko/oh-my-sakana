@@ -1,8 +1,8 @@
 //! The Ctrl+O tool call view: the session's tool calls on the alternate
 //! screen, the selected one open with its whole input and result.
 //!
-//! The session keeps running while this view replaces chat in the same
-//! screen. Closing it returns to the previous scroll position.
+//! The session keeps running while this view temporarily borrows the alternate
+//! screen. Closing it returns to the inline chat on the main screen.
 //!
 //! The list ([`super::tool`]) is read from the transcript and the running turn
 //! on every frame, so a resumed session lists what the live one did. The view
@@ -10,6 +10,7 @@
 
 mod browse;
 
+use std::mem::{discriminant, Discriminant};
 use std::path::Path;
 
 use super::{clipboard, composer::Edit, feedback::Feedback};
@@ -22,11 +23,13 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
-use super::super::toolcard::{clip_text, Detail};
+use super::super::toolcard::{clip_text, CardStatus, Detail};
 use super::super::{theme, ui, working};
 use super::op::Operation;
 use super::tool::{tool_items, Item};
 use super::{App, Block};
+
+type WrapKey = (usize, usize, Discriminant<CardStatus>);
 
 /// Where the reader is: the call that is open and the rows on screen.
 pub(super) struct ToolView {
@@ -50,10 +53,10 @@ pub(super) struct ToolView {
     paged: bool,
     /// List rows the last frame showed, the size of a page.
     page: usize,
-    /// The open call's rows, with the call, width and running state they
+    /// The open call's rows, with the call, width and status they
     /// were wrapped for. A finished call never changes, so the redraw every
     /// tick reuses them instead of wrapping a long result again.
-    wrapped: Option<((usize, usize, bool), Vec<Line<'static>>)>,
+    wrapped: Option<(WrapKey, Vec<Line<'static>>)>,
 }
 
 impl ToolView {
@@ -98,19 +101,20 @@ impl ToolView {
                     prompt_at = Some(total + blank);
                     1 + blank
                 }
-                Item::Tool { seq, .. } => {
+                Item::Tool { seq, status, .. } => {
                     let is_sel = Some(*seq) == sel;
                     let height = if is_sel && open {
                         // A running call's header moves with the frame.
-                        let key = (*seq, width, item.is_running());
+                        let key = (*seq, width, discriminant(status));
                         let running_edit = matches!(
                             item,
                             Item::Tool {
                                 tool: "apply_patch" | "edit_file",
+                                status: CardStatus::Running(_),
                                 ..
                             }
-                        ) && key.2;
-                        if (key.2 && !running_edit)
+                        );
+                        if (item.is_running() && !running_edit)
                             || self.wrapped.as_ref().map(|(k, _)| *k) != Some(key)
                         {
                             let rows = call_rows(item, frame, width, true, Detail::Open, cwd);
@@ -579,6 +583,39 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn cached_edit_header_tracks_approval_running_and_resize() {
+        let mut app = mk();
+        app.open_tool_view();
+        let view = app.tool_view.as_mut().unwrap();
+        view.selected = Some(1);
+        let mut header = |status, width, frame| {
+            let edit = Item::Tool {
+                seq: 1,
+                tool: "edit_file",
+                args: r#"{"path":"a.rs","old_string":"old","new_string":"new"}"#,
+                output: None,
+                status,
+                duration: None,
+            };
+            view.window(&[edit], frame, width, 20, Path::new("."))
+                .remove(0)
+        };
+        // Rendering-only approval phase: the host does not currently send it.
+        let waiting = header(CardStatus::WaitingForApproval(0), 80, 10);
+        assert!(waiting.to_string().contains("waiting for approval"));
+        assert_eq!(waiting.spans[1].content, "   ");
+        for (width, mark) in [(80, "><>"), (39, "◆"), (80, "><>")] {
+            let start = header(CardStatus::Running(0), width, 0);
+            let next = header(CardStatus::Running(0), width, 6);
+            assert!(!start.to_string().contains("waiting for approval"));
+            assert_eq!(start.spans[1].content, mark);
+            assert_eq!(next.spans[1].content, mark);
+            assert_eq!(next.spans[1].style.fg, Some(theme::running_soft()));
+            assert_eq!(start.spans[0], next.spans[0]); // selection stays brand colored
+        }
+    }
+
     fn begin(app: &mut App, id: &str, command: &str) {
         app.on_core_event(ev(
             "s",
@@ -632,11 +669,11 @@ mod tests {
         );
         assert!(text.contains("▌ run the tests"), "{text}");
         assert!(
-            text.contains("◆ Ran  cargo test"),
+            text.contains("><> Ran  cargo test"),
             "the other call is its row: {text}"
         );
         assert!(
-            text.contains("><> ◆ Ran"),
+            text.contains("><> ><> Ran"),
             "the fish marks the running call: {text}"
         );
         assert_eq!(
@@ -679,7 +716,7 @@ mod tests {
 
         app.on_term_event(k(KeyCode::End));
         let text = screen(&mut app, 80, 24).join("\n");
-        assert!(text.contains("><> ◆ Ran"), "back on the newest: {text}");
+        assert!(text.contains("><> ><> Ran"), "back on the newest: {text}");
     }
 
     /// Enter folds the open call; the keys stay in the view, out of the
@@ -779,7 +816,7 @@ mod tests {
         end(&mut app, "b", "fast");
         let text = screen(&mut app, 80, 24).join("\n");
         assert!(
-            text.contains("><> ◆ Ran"),
+            text.contains("><> ><> Ran"),
             "still on the running call: {text}"
         );
         let (slow, fast) = (
@@ -861,7 +898,7 @@ mod tests {
         app.on_term_event(k(KeyCode::Home));
         let rows = screen(&mut app, 80, 24);
         assert_eq!(rows[3], "  ▌ prompt 1", "{rows:#?}");
-        assert!(rows[4].starts_with("  ><> ◆ Ran"), "{rows:#?}");
+        assert!(rows[4].starts_with("  ><> ><> Ran"), "{rows:#?}");
         assert_eq!(rows[5].trim(), "echo 1", "{rows:#?}");
         assert!(rows.iter().any(|r| r.ends_with("│ out 1")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.ends_with("▌ prompt 2")), "{rows:#?}");

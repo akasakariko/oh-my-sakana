@@ -21,6 +21,8 @@ struct Palette {
     dim: Color,
     tool: Color,
     link: Color,
+    running: Color,
+    running_soft: Color,
     success: Color,
     error: Color,
     warn: Color,
@@ -35,6 +37,8 @@ const DARK: Palette = Palette {
     dim: Color::Rgb(0x6B, 0x72, 0x80),
     tool: Color::Rgb(0x7F, 0xA6, 0xDC),
     link: Color::Rgb(0x6E, 0x9B, 0xF2),
+    running: Color::Rgb(0x3B, 0xC9, 0xDB),
+    running_soft: Color::Rgb(0x28, 0x94, 0xA4),
     success: Color::Rgb(0x4F, 0xB4, 0x77),
     error: Color::Rgb(0xFF, 0x51, 0x47),
     warn: Color::Rgb(0xE0, 0xA3, 0x3C),
@@ -50,6 +54,8 @@ const LIGHT: Palette = Palette {
     dim: DARK.dim,
     tool: Color::Rgb(0x2D, 0x5F, 0xA6),
     link: Color::Rgb(0x1D, 0x55, 0xD0),
+    running: Color::Rgb(0x0B, 0x72, 0x85),
+    running_soft: Color::Rgb(0x25, 0x85, 0x96),
     success: Color::Rgb(0x1F, 0x7A, 0x45),
     error: Color::Rgb(0xB3, 0x16, 0x0D),
     warn: Color::Rgb(0x94, 0x62, 0x00),
@@ -67,6 +73,8 @@ const PLAIN: Palette = Palette {
     dim: Color::Reset,
     tool: Color::Reset,
     link: Color::Reset,
+    running: Color::Reset,
+    running_soft: Color::Reset,
     success: Color::Reset,
     error: Color::Reset,
     warn: Color::Reset,
@@ -74,6 +82,7 @@ const PLAIN: Palette = Palette {
 };
 
 static PALETTE: OnceLock<&'static Palette> = OnceLock::new();
+static PREFERRED_CALL_MARKER: OnceLock<CallMarker> = OnceLock::new();
 
 /// Choose the palette for this run: none under `NO_COLOR`, else
 /// `SAKANA_THEME` (`dark` / `light`) when set, else the terminal's own
@@ -97,6 +106,62 @@ pub fn init() {
     ) || std::env::var("TERM").is_ok_and(|term| term.ends_with("-direct"));
     let _ = DIFF_RGB.set(rgb);
     let _ = PALETTE.set(palette);
+    let _ = PREFERRED_CALL_MARKER.set(call_marker_for(
+        |key| std::env::var(key).ok(),
+        cfg!(windows),
+    ));
+}
+
+/// All phases of a tool call share the same gutter. The blank phase and
+/// the rail below the mark are measured in display columns, not UTF-8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CallMarker {
+    pub symbol: &'static str,
+    pub blank: &'static str,
+    pub rail: &'static str,
+    pub indent: &'static str,
+}
+
+const FISH_MARKER: CallMarker = CallMarker {
+    symbol: glyph::FISH,
+    blank: "   ",
+    rail: "  │ ",
+    indent: "    ",
+};
+const COMPACT_MARKER: CallMarker = CallMarker {
+    symbol: glyph::COMPACT_CALL,
+    blank: " ",
+    rail: "│ ",
+    indent: "  ",
+};
+
+/// A 40-column card fits the fish, a tool name and "waiting for approval".
+/// Below that, prefer two extra columns for the diagnostic. Re-evaluate on
+/// every layout; only the terminal's compatibility preference is cached.
+pub(super) fn call_marker(card_width: usize) -> CallMarker {
+    if card_width < 40 {
+        COMPACT_MARKER
+    } else {
+        PREFERRED_CALL_MARKER.get().copied().unwrap_or(FISH_MARKER)
+    }
+}
+
+fn call_marker_for(env: impl Fn(&str) -> Option<String>, windows: bool) -> CallMarker {
+    if matches!(
+        env("TERM").as_deref(),
+        Some("dumb" | "linux" | "vt100" | "vt220" | "cons25" | "ansi")
+    ) {
+        return COMPACT_MARKER;
+    }
+    if windows
+        && env("WT_SESSION").is_none()
+        && env("TERM_PROGRAM").is_none()
+        && env("TERM").is_none()
+        && env("ConEmuANSI").as_deref() != Some("ON")
+    {
+        return COMPACT_MARKER;
+    }
+    FISH_MARKER
 }
 
 /// Whether this run paints no color: a non-empty `NO_COLOR`, or a dumb
@@ -158,6 +223,14 @@ pub fn tool() -> Color {
 pub fn link() -> Color {
     palette().link
 }
+/// Running tool-call fish, bright pulse phase.
+pub fn running() -> Color {
+    palette().running
+}
+/// Running tool-call fish, soft pulse phase.
+pub fn running_soft() -> Color {
+    palette().running_soft
+}
 /// Success mark.
 pub fn success() -> Color {
     palette().success
@@ -185,9 +258,8 @@ pub mod glyph {
     pub const LEAD: &str = "…";
     /// Reply marker: the first row of an assistant message.
     pub const REPLY: &str = "●";
-    /// Tool calls always use the same single-column diamond; their state is
-    /// conveyed by color and a diagnostic label, not by changing glyphs.
-    pub const CALL: &str = "◆";
+    /// One-column tool status marker for compact cards or minimal terminals.
+    pub const COMPACT_CALL: &str = "◆";
     /// Something is weaker than asked for, and still runs.
     pub const WARN: &str = "▲";
     pub const FAIL: &str = "✗";
@@ -286,6 +358,12 @@ mod tests {
             // The soft accent is neither the loud brand nor an error.
             assert_ne!(p.brand_soft, p.brand);
             assert_ne!(p.brand_soft, p.error);
+            // The running cyan pulse stays distinct from settled and warning roles.
+            assert_ne!(p.running, p.running_soft);
+            assert_ne!(p.running, p.success);
+            assert_ne!(p.running, p.error);
+            assert_ne!(p.running, p.warn);
+            assert_ne!(p.running, p.muted);
             // The in-flight amber never reads as settled success/error.
             assert_ne!(p.warn, p.success);
             assert_ne!(p.warn, p.error);
@@ -310,6 +388,8 @@ mod tests {
                 p.dim,
                 p.tool,
                 p.link,
+                p.running,
+                p.running_soft,
                 p.success,
                 p.error,
                 p.warn,
@@ -327,8 +407,43 @@ mod tests {
 
     #[test]
     fn marks_differ() {
-        assert_ne!(glyph::CALL, glyph::FAIL);
-        assert_ne!(glyph::REPLY, glyph::CALL);
+        use unicode_width::UnicodeWidthStr;
+
+        assert_ne!(FISH_MARKER.symbol, glyph::FAIL);
+        assert_ne!(glyph::REPLY, FISH_MARKER.symbol);
+        assert_ne!(FISH_MARKER.symbol, COMPACT_MARKER.symbol);
+        assert_eq!(FISH_MARKER.symbol.width(), 3);
+        assert_eq!(COMPACT_MARKER.symbol.width(), 1);
+        for marker in [FISH_MARKER, COMPACT_MARKER] {
+            assert_eq!(marker.blank.width(), marker.symbol.width());
+            assert_eq!(marker.indent.width(), marker.symbol.width() + 1);
+            assert_eq!(marker.rail.width(), marker.indent.width());
+        }
+
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        assert_eq!(
+            call_marker_for(env(&[("TERM", "xterm-256color")]), false),
+            FISH_MARKER
+        );
+        assert_eq!(
+            call_marker_for(env(&[("WT_SESSION", "1")]), true),
+            FISH_MARKER
+        );
+        assert_eq!(
+            call_marker_for(env(&[("TERM", "dumb")]), false),
+            COMPACT_MARKER
+        );
+        assert_eq!(
+            call_marker_for(env(&[("TERM", "linux")]), false),
+            COMPACT_MARKER
+        );
+        assert_eq!(call_marker_for(env(&[]), true), COMPACT_MARKER);
     }
 
     #[test]
