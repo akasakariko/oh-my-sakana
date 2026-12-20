@@ -108,6 +108,7 @@ impl App {
             || !self.has_turns
             || self.modal.is_some()
             || self.tool_view.is_some()
+            || self.swarm_board.is_some()
             || self.history_search.is_some()
             || self.planning.is_some()
         {

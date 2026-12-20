@@ -61,9 +61,17 @@ define_tool!(
         let started = std::time::Instant::now();
         // kill_on_drop: if cancel wins the select, the run future drops the child
         // and the OS process is killed instead of leaking past the interrupt.
+        // Propagate the cross-process recursion guard inside the shell script
+        // itself rather than via Command::env, because Linux `bwrap` clears the
+        // pre-confinement environment before execing `bash`.
+        let script = if crate::swarm::is_inside_swarm() {
+            format!("export {}=1\n{}", crate::swarm::SWARM_ENV_GUARD, args.command)
+        } else {
+            args.command.clone()
+        };
         let mut child = sandbox::command(&policy, &workdir, "bash")?
             .arg("-c")
-            .arg(&args.command)
+            .arg(&script)
             .current_dir(&workdir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -435,8 +435,14 @@ impl AgentState {
     /// inspection tools. In particular, extensions cannot intercept a call,
     /// run a command at turn end, or continue a goal during deliberation.
     pub fn planner(client: LlmClient, cwd: &Path) -> Self {
+        Self::planner_with_policy(client, cwd, Policy::planning(cwd))
+    }
+
+    /// Read-only planning profile bound to an explicit policy (never widening
+    /// an inherited strict policy).
+    pub(crate) fn planner_with_policy(client: LlmClient, cwd: &Path, policy: Policy) -> Self {
         let mut agent = Self::new(client.with_web_search(false), cwd)
-            .with_policy(Policy::planning(cwd))
+            .with_policy(policy)
             .with_tool_activation(&ToolActivation::load_global())
             .with_middleware_activation_config(MiddlewareActivation {
                 enabled: false,

@@ -28,6 +28,7 @@ mod rewind;
 mod rewind_files;
 mod slash;
 mod stream;
+mod swarm;
 mod tool;
 mod tool_view;
 mod transcript;
@@ -121,6 +122,18 @@ pub enum Request {
     McpStatus,
     /// Fetch the quota for the `/usage` panel.
     Usage,
+    /// Launch a background `/swarm` run with explicit overrides.
+    StartSwarm {
+        prompt: String,
+        overrides: sakanacode_core::swarm::SwarmRunOverrides,
+    },
+    /// Cooperatively stop the running `/swarm`.
+    StopSwarm,
+    /// Post a targeted (or broadcast) user correction to the shared swarm board.
+    SwarmCorrection {
+        target: Option<String>,
+        message: String,
+    },
 }
 
 /// Why inference is blocked pending a usable destination.
@@ -263,6 +276,10 @@ pub struct App {
     /// The Ctrl+O tool call view. While open it owns the keyboard and the
     /// whole screen (see [`tool_view`]).
     tool_view: Option<tool_view::ToolView>,
+    /// Live `/swarm` progress and shared board state.
+    swarm: swarm::SwarmUiState,
+    /// Interactive `/swarm board` view (borrowed alternate screen while open).
+    swarm_board: Option<swarm::SwarmBoardView>,
     /// Models the endpoint offers, fetched once at startup. `None` until
     /// discovery answers; the picker falls back to its static list meanwhile.
     known_models: Option<Vec<String>>,
@@ -340,6 +357,8 @@ impl App {
             ext_cmds: Vec::new(),
             modal: None,
             tool_view: None,
+            swarm: Default::default(),
+            swarm_board: None,
             known_models: None,
             model_due: None,
             store,
@@ -510,6 +529,7 @@ impl App {
             && self.composer.images().next().is_none()
             && self.history_search.is_none()
             && self.tool_view.is_none()
+            && self.swarm_board.is_none()
         {
             self.modal = Some(Modal::new(modal::Panel::Update {
                 version,
@@ -582,6 +602,7 @@ impl App {
     pub(super) fn can_show_mcp_approval(&self) -> bool {
         self.modal.is_none()
             && self.tool_view.is_none()
+            && self.swarm_board.is_none()
             && self.planning.is_none()
             && !self.should_quit
     }
@@ -614,6 +635,7 @@ impl App {
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
         self.tool_view = None;
+        self.swarm_board = None;
         self.checklist = Default::default();
         self.context_tokens = None;
         self.context_status = None;

@@ -52,6 +52,8 @@ struct Runtime {
     quota_rx: Option<oneshot::Receiver<Quota>>,
     // Owned/polled here, not spawned: dropping it closes only this transport.
     side_request: Option<sakanacode_core::session::side_question::SideRequest>,
+    /// Live background `/swarm` handle (structured event stream + stop + corrections).
+    swarm_handle: Option<sakanacode_core::swarm::SwarmHandle>,
     tick: tokio::time::Interval,
     /// Interactive drag-resize delivers a burst of Resize events, and every
     /// intermediate width invalidates the live tail. Hold repaints until
@@ -215,13 +217,14 @@ async fn hand_off_approved(
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
-    /// Paint either the borrowed alternate-screen tool view or one inline chat
-    /// frame (unless a resize debounce is holding repaints).
+    /// Paint either the borrowed alternate-screen overlay (tool view or swarm
+    /// board) or one inline chat frame (unless a resize debounce holds repaints).
     fn draw(&mut self) -> Result<()> {
-        match (self.app.tool_view_open(), self.alt.is_some()) {
+        let wants_alt = self.app.tool_view_open() || self.app.swarm_board_open();
+        match (wants_alt, self.alt.is_some()) {
             (true, false) => {
                 // Wipe the tail before the alt screen takes over; returning
-                // from Ctrl+O repaints it cleanly from the same row.
+                // from Ctrl+O or /swarm board repaints it cleanly from the same row.
                 self.screen.erase_tail(&mut std::io::stdout().lock())?;
                 self.alt = Some(AltScreen::enter()?);
             }
@@ -234,7 +237,11 @@ impl Runtime {
                 let app = &mut self.app;
                 alt.draw(|frame| {
                     let area = frame.area();
-                    app.render_tool_view(area, frame.buffer_mut());
+                    if app.swarm_board_open() {
+                        app.render_swarm_board(area, frame.buffer_mut());
+                    } else {
+                        app.render_tool_view(area, frame.buffer_mut());
+                    }
                 })
             }
             None => self.draw_if_ready(),
@@ -368,6 +375,28 @@ impl Runtime {
                 self.side_request = None;
                 self.app.show_side_answer(answer);
             },
+            maybe_swarm = async {
+                self.swarm_handle
+                    .as_mut()
+                    .expect("guarded")
+                    .events
+                    .recv()
+                    .await
+            }, if self.swarm_handle.is_some() => {
+                match maybe_swarm {
+                    Some(event) => {
+                        let finished = matches!(event, sakanacode_core::swarm::SwarmEvent::Finished { .. });
+                        self.app.on_swarm_event(event);
+                        if finished {
+                            self.swarm_handle = None;
+                        }
+                    }
+                    None => {
+                        self.swarm_handle = None;
+                        self.app.on_swarm_disconnected();
+                    }
+                }
+            },
             quota = async { self.quota_rx.as_mut().expect("guarded").await },
                 if self.quota_rx.is_some() =>
             {
@@ -433,6 +462,37 @@ impl Runtime {
                     None => return Flow::Quit,
                 },
                 _ = std::future::ready(()) => break,
+            }
+        }
+        // Coalesce bursts of swarm worker events into a single differential
+        // redraw rather than repainting on every worker update.
+        let mut clear_handle = false;
+        let mut disconnected = false;
+        if let Some(handle) = self.swarm_handle.as_mut() {
+            for _ in 0..256 {
+                match handle.events.try_recv() {
+                    Ok(event) => {
+                        let finished =
+                            matches!(event, sakanacode_core::swarm::SwarmEvent::Finished { .. });
+                        self.app.on_swarm_event(event);
+                        if finished {
+                            clear_handle = true;
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        clear_handle = true;
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if clear_handle {
+            self.swarm_handle = None;
+            if disconnected {
+                self.app.on_swarm_disconnected();
             }
         }
         Flow::Continue
@@ -593,6 +653,41 @@ impl Runtime {
                     let (provider, _) =
                         sakanacode_core::providers::selection(&self.app.client_settings().model)?;
                     self.quota_rx = Some(super::spawn_quota_query(provider));
+                }
+            }
+            Request::StartSwarm { prompt, overrides } => {
+                if self.swarm_handle.is_some() {
+                    self.app
+                        .note("· A swarm is already running — use /swarm stop first".to_owned());
+                    return Ok(());
+                }
+                let settings = self.app.client_settings();
+                let policy = spawn::policy_for(self.app.mode(), &self.cwd, self.allow_network);
+                let req = sakanacode_core::swarm::SwarmRequest {
+                    prompt,
+                    cwd: self.cwd.clone(),
+                    policy,
+                    session_model: settings.model,
+                    session_effort: settings.effort,
+                    web_search: settings.web_search,
+                    user_config: sakanacode_core::swarm::SwarmUserConfig::load_global(),
+                    overrides,
+                    frontend_name: "oms-cli-swarm".to_owned(),
+                    frontend_version: crate::update::VERSION.to_owned(),
+                };
+                match sakanacode_core::swarm::start_swarm(req) {
+                    Ok(handle) => self.swarm_handle = Some(handle),
+                    Err(err) => self.app.note(format!("· Failed to start /swarm: {err:#}")),
+                }
+            }
+            Request::StopSwarm => {
+                if let Some(handle) = &self.swarm_handle {
+                    handle.stop();
+                }
+            }
+            Request::SwarmCorrection { target, message } => {
+                if let Some(handle) = &self.swarm_handle {
+                    handle.send_correction(target, message);
                 }
             }
         }
@@ -1056,6 +1151,9 @@ impl Runtime {
     /// Best-effort: a dying stdout must not skip the restore. Returns the
     /// app for the exit notes.
     fn shutdown(mut self) -> App {
+        if let Some(handle) = self.swarm_handle.take() {
+            handle.stop();
+        }
         if self.alt.is_some() {
             self.close_alt();
         }
@@ -1360,6 +1458,7 @@ pub(crate) async fn run(
         mcp_status_watch: McpStatusWatch::default(),
         quota_rx: None,
         side_request: None,
+        swarm_handle: None,
         tick,
         resize_hold: None,
         program: std::env::current_exe().ok(),

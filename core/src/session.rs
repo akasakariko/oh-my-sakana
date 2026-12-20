@@ -1013,6 +1013,11 @@ impl Session {
         self.token_count.current_context_tokens()
     }
 
+    /// Cumulative token usage recorded for this session.
+    pub(crate) fn token_usage_summary(&self) -> TokenUsageSummary {
+        self.token_count.summary()
+    }
+
     /// Compaction signal: the last measured prompt plus an estimate of everything
     /// recorded since, the reply included (a cancelled reply carries no usage).
     pub(crate) fn compaction_tokens(&self) -> u64 {
