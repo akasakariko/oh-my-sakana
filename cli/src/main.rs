@@ -126,6 +126,38 @@ fn main() -> Result<()> {
 }
 
 async fn run(args: Cli) -> Result<()> {
+    // `-C/--cwd`: the workspace subcommands report on (and, later, the
+    // directory the agent's tools run in). Defaults to the process cwd.
+    let cwd = args
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    // Absolute, once: the sandbox changes root before it enters the folder,
+    // where a relative `-C project` would name `/project`.
+    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+    if args.bare {
+        let resumed = match &args.command {
+            Some(Command::Exec { resume_args, .. }) => resume_args.resume.is_some(),
+            _ => args.resume_args.resume.is_some(),
+        };
+        anyhow::ensure!(!resumed, "--bare requires a fresh headless session");
+        anyhow::ensure!(
+            !matches!(args.sandbox_mode(), cli::PermissionMode::FullAccess),
+            "--bare requires a sandboxed permission mode"
+        );
+        anyhow::ensure!(
+            args.engine
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|engine| engine.is_empty() || engine == "builtin"),
+            "--bare cannot run an external engine"
+        );
+        anyhow::ensure!(
+            !module::kill_switch_off(),
+            "--bare requires the configured standard middleware"
+        );
+        sakanacode_core::bare::verify_startup(&cwd)?;
+    }
     prefs::initialize_provider();
     providers::check()?;
 
@@ -141,15 +173,6 @@ async fn run(args: Cli) -> Result<()> {
             .and_then(|config| config.web_search)
             .unwrap_or(true);
 
-    // `-C/--cwd`: the workspace subcommands report on (and, later, the
-    // directory the agent's tools run in). Defaults to the process cwd.
-    let cwd = args
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    // Absolute, once: the sandbox changes root before it enters the folder,
-    // where a relative `-C project` would name `/project`.
-    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
     // Resolve before looking up the default provider: a session may belong
     // to a different account, and a missing target needs no provider at all.
     let resume = headless::saved_session(&args, &cwd, web_search).await?;
@@ -181,6 +204,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 headless::Options {
+                    bare: args.bare,
                     json: args.json,
                     output_last_message: args.output_last_message,
                     store: store.unwrap_or_else(|| open_store(args.json)),
