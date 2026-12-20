@@ -39,6 +39,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::PermissionMode;
+use crate::mcp_admission::McpAdmission;
 use crate::spawn::{self, ClientSettings};
 use event_log::EventLog;
 use schema::outcome_word;
@@ -66,7 +67,7 @@ pub fn startup_failure(error: &anyhow::Error) -> serde_json::Value {
 pub struct Options {
     /// Use the checked fresh-session entry point after validating the bare profile.
     pub bare: bool,
-    pub mcp_grants: Vec<sakanacode_core::mcp::ServerGrant>,
+    pub(crate) mcp_profile: McpAdmission,
     /// Emit codex-aligned JSON Lines instead of human text.
     pub json: bool,
     /// Write the final assistant message to this path before exiting.
@@ -159,8 +160,9 @@ pub async fn run(
         builder: engine,
         label: engine_label,
     } = spawn::resolve_engine(engine.as_deref(), &cwd)?;
+    let mcp_grants = opts.mcp_profile.grants_for(mode, allow_network)?;
     anyhow::ensure!(
-        opts.mcp_grants.is_empty() || engine_label == "builtin",
+        mcp_grants.is_empty() || engine_label == "builtin",
         "native MCP requires the built-in engine"
     );
     let model = client.model.clone();
@@ -191,9 +193,9 @@ pub async fn run(
     );
     // Grants are resolved once, before starting a conversation. A script never
     // waits for a terminal confirmation or inherits a prior process's approvals.
-    let mcp_enabled = !opts.mcp_grants.is_empty();
+    let mcp_enabled = !mcp_grants.is_empty();
     let agent = if mcp_enabled {
-        agent.with_mcp(std::mem::take(&mut opts.mcp_grants), false)
+        agent.with_mcp(mcp_grants.to_vec(), false)
     } else {
         agent
     }

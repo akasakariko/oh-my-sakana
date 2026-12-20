@@ -95,6 +95,33 @@ Resources, prompts, OAuth and server-initiated sampling are not supported.
   for execution. Credentials, raw configuration and raw server errors are
   not part of the status display.
 
+### Which tool schemas work?
+
+OMS advertises **self-contained input schemas declaring `type: "object"`**,
+not every JSON Schema dialect. The original constraints must fit the subset;
+an unsupported constraint makes that tool unavailable, not less restrictive.
+Other compatible tools on the same server still work.
+
+- Primitive types and type unions, boolean subschemas; `properties`, `required`,
+  `additionalProperties`; `items`, `prefixItems`, `uniqueItems`; `not`, `allOf`,
+  `anyOf`, `oneOf`; `const` and `enum` with scalar literals.
+- Numeric `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+  `multipleOf`; `minLength/maxLength`, `minItems/maxItems`, and
+  `minProperties/maxProperties`. Identifier-valued `format` is passed through.
+- References can point to one local `#/$defs/NAME` or `#/definitions/NAME`.
+  They are expanded within bounds; a cyclic reference, external reference or
+  simultaneous `$ref` and `allOf` on one node is not supported. No schema or
+  URL is fetched. Names and string literal choices use ASCII letters, digits,
+  `_`, `-`, or `.` (empty string choices are also accepted).
+- Maximum schema size is 16 KiB before **and** after expansion, nesting depth
+  10 and 256 visited nodes. Objects, required lists and enums have up to 64
+  entries; combination/tuple arrays have up to 32.
+- In particular, regex `pattern` / `patternProperties`, conditional schemas
+  (`if/then/else`) and `unevaluatedProperties` are not supported. Server prose,
+  examples, defaults and annotations do not become model instructions.
+  When an enabled tool cannot be safely described, `/mcp` reports its schema
+  as unsupported or withheld; that tool is neither advertised nor callable.
+
 ## Inspect declarations without connecting
 
 Use `oms mcp list` or `oms mcp list --json` to check which Model Context

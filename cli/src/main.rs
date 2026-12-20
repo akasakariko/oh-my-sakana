@@ -21,6 +21,7 @@ mod history;
 mod licenses;
 mod logger;
 mod mcp;
+mod mcp_admission;
 mod module;
 mod notes;
 mod prefs;
@@ -47,6 +48,7 @@ use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{chatgpt, model_catalog, providers};
 
 use cli::{Cli, Command, ModuleCmd};
+use mcp_admission::McpAdmission;
 
 /// A pipeline consumer may already have all it needs. Other I/O errors
 /// (such as a full output file) should still reach the caller.
@@ -139,24 +141,19 @@ async fn run(args: Cli) -> Result<()> {
     // Absolute, once: the sandbox changes root before it enters the folder,
     // where a relative `-C project` would name `/project`.
     let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
-    let mcp_grants = if let Some(profile) = args.mcp_profile.as_deref() {
-        anyhow::ensure!(
-            args.sandbox_mode() != cli::PermissionMode::FullAccess
-                || args.mcp_profile_sha256.is_some(),
-            "full-access MCP requires an explicit --mcp-profile-sha256 pin"
-        );
-        anyhow::ensure!(
-            !args.deny_network || args.sandbox_mode() != cli::PermissionMode::FullAccess,
-            "cannot enforce --deny-network for MCP in full-access mode; select a confined mode"
-        );
-        mcp::profile::load(
+    let mode = args.sandbox_mode();
+    let allow_network = !args.deny_network;
+    let mcp_profile = if let Some(profile) = args.mcp_profile.as_deref() {
+        McpAdmission::load(
             profile,
             global_config_path().as_deref(),
             &cwd,
             args.mcp_profile_sha256.as_deref(),
+            mode,
+            allow_network,
         )?
     } else {
-        Vec::new()
+        McpAdmission::default()
     };
     if args.bare {
         let resumed = match &args.command {
@@ -204,8 +201,6 @@ async fn run(args: Cli) -> Result<()> {
     } else {
         (None, None, client_settings(&args, web_search).await?)
     };
-    let mode = args.sandbox_mode();
-    let allow_network = !args.deny_network;
     let engine = args.engine.clone();
     // `-p [PROMPT]` is the exec shorthand; clap rejects combining it with a
     // subcommand, so it never replaces one.
@@ -228,7 +223,7 @@ async fn run(args: Cli) -> Result<()> {
                 engine,
                 headless::Options {
                     bare: args.bare,
-                    mcp_grants,
+                    mcp_profile,
                     json: args.json,
                     output_last_message: args.output_last_message,
                     store: store.unwrap_or_else(|| open_store(args.json)),
@@ -316,7 +311,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
-                    mcp_grants,
+                    mcp_profile,
                     resume,
                     allow_network,
                     json: args.json,
@@ -333,7 +328,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
-                    mcp_grants,
+                    mcp_profile,
                     resume: tui::Resume::Fresh,
                     allow_network,
                     json: args.json,

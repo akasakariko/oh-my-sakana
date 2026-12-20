@@ -26,13 +26,14 @@ use super::status;
 use super::terminal::{AltScreen, RawGuard, TerminalGuard};
 use super::theme;
 use crate::cli::{self, PermissionMode};
+use crate::mcp_admission::{McpAdmission, PolicyDenial};
 use crate::spawn::{self, ClientSettings};
 
 /// Owns the terminal and the current conversation for the session loop.
 struct Runtime {
     app: App,
-    /// Immutable startup grants. A rebind builds a fresh session, not fresh approvals.
-    mcp_grants: Vec<sakanacode_core::mcp::ServerGrant>,
+    /// Immutable startup authorization, re-checked against each binding's policy.
+    mcp_profile: McpAdmission,
     convo: Conversation,
     screen: Screen,
     size: (u16, u16),
@@ -204,7 +205,8 @@ impl Runtime {
         // drawing the frame and entering select cannot strand "connecting".
         self.mcp_poll = self.app.mcp_status_open() && self.convo.mcp_connecting();
         if self.app.mcp_status_open() {
-            self.app.refresh_mcp_status(self.convo.mcp_status());
+            let rows = self.mcp_status_rows();
+            self.app.refresh_mcp_status(rows);
         }
         match &mut self.alt {
             Some(alt) => {
@@ -418,6 +420,9 @@ impl Runtime {
             Request::Restart => {
                 self.quota_rx = None;
                 self.respawn_with(self.client()?).await;
+                if let Some(denial) = self.mcp_policy_denial() {
+                    self.app.note(format!("· MCP disabled: {denial}"));
+                }
             }
             Request::StartPlan(task) => {
                 let planner =
@@ -461,8 +466,10 @@ impl Runtime {
             Request::Edit(seed) => self.edit(&seed)?,
             Request::LoginPicker => self.login(None).await?,
             Request::Login { renew } => self.login(Some(renew)).await?,
-            // A second `/usage` while one is in flight is answered by the first.
-            Request::McpStatus => self.app.open_mcp_status(self.convo.mcp_status()),
+            Request::McpStatus => {
+                let rows = self.mcp_status_rows();
+                self.app.open_mcp_status(rows);
+            }
             Request::ShellJobs(None) => self.app.show_shell_jobs(&self.convo.shell_jobs()),
             Request::ShellJobStatus(id) => self
                 .app
@@ -474,6 +481,7 @@ impl Runtime {
                     format!("Shell job #{id} is not active in this session.")
                 });
             }
+            // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
                     let (provider, _) =
@@ -614,10 +622,23 @@ impl Runtime {
                 self.engine.builder.clone(),
                 Arc::clone(&self.store),
             ),
-            &self.mcp_grants,
+            &self.mcp_profile,
             self.app.mode(),
             self.allow_network,
         )
+    }
+
+    fn mcp_policy_denial(&self) -> Option<PolicyDenial> {
+        self.mcp_profile
+            .grants_for(self.app.mode(), self.allow_network)
+            .err()
+    }
+
+    fn mcp_status_rows(&self) -> Vec<String> {
+        match self.mcp_policy_denial() {
+            Some(denial) => vec![format!("MCP disabled: {denial}")],
+            None => self.convo.mcp_status(),
+        }
     }
 
     /// `/clear`, Codex semantics: hard-wipe the terminal — visible screen AND
@@ -877,11 +898,7 @@ impl Runtime {
     /// An MCP decision is bound to this exact in-memory Conversation and request.
     /// Do not steal an open picker or consume queued chat input as authorization.
     async fn review_mcp(&mut self) -> Result<()> {
-        if self.mcp_grants.is_empty()
-            || self.alt.is_some()
-            || !self.app.can_show_mcp_approval()
-            || !self.term_rx.is_empty()
-        {
+        if self.alt.is_some() || !self.app.can_show_mcp_approval() || !self.term_rx.is_empty() {
             return Ok(());
         }
         let Some(request) = self.convo.mcp_approval() else {
@@ -940,15 +957,14 @@ impl Runtime {
 /// Rebind the immutable operator profile only under a compatible policy.
 fn interactive_agent(
     agent: sakanacode_core::agent::AgentState,
-    grants: &[sakanacode_core::mcp::ServerGrant],
+    profile: &McpAdmission,
     mode: PermissionMode,
     allow_network: bool,
 ) -> sakanacode_core::agent::AgentState {
     let agent = agent.with_task_checklist();
-    if grants.is_empty() || (mode == PermissionMode::FullAccess && !allow_network) {
-        agent
-    } else {
-        agent.with_mcp(grants.to_vec(), true)
+    match profile.grants_for(mode, allow_network) {
+        Ok(grants) if !grants.is_empty() => agent.with_mcp(grants.to_vec(), true),
+        _ => agent,
     }
 }
 
@@ -978,7 +994,7 @@ pub(crate) async fn run(
     store: Arc<SessionStore>,
 ) -> Result<()> {
     let super::Launch {
-        mcp_grants,
+        mcp_profile,
         resume,
         allow_network,
         json,
@@ -986,7 +1002,10 @@ pub(crate) async fn run(
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     anyhow::ensure!(
-        mcp_grants.is_empty() || engine.label == "builtin",
+        engine.label == "builtin"
+            || !mcp_profile
+                .grants_for(mode, allow_network)
+                .is_ok_and(|grants| !grants.is_empty()),
         "native MCP requires the built-in engine"
     );
     let middleware_notes = super::middleware_notes(&cwd);
@@ -1094,7 +1113,7 @@ pub(crate) async fn run(
                 engine.builder.clone(),
                 Arc::clone(&store),
             ),
-            &mcp_grants,
+            &mcp_profile,
             mode,
             allow_network,
         );
@@ -1167,7 +1186,7 @@ pub(crate) async fn run(
     let size = crossterm::terminal::size()?;
     let mut rt = Runtime {
         app,
-        mcp_grants,
+        mcp_profile,
         convo,
         screen: Screen::new(),
         size,
@@ -1210,6 +1229,55 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mcp_admission_matches_fresh_bind_and_permission_rebind() {
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::in_memory());
+        let builder = spawn::resolve_engine(Some("builtin"), workspace.path())
+            .unwrap()
+            .builder;
+        for pinned in [false, true] {
+            for allow_network in [false, true] {
+                // The test grants a status-only fixture, with no transport.
+                let profile = McpAdmission::fixture(pinned);
+                let bind = |mode| {
+                    interactive_agent(
+                        spawn::agent_state(
+                            LlmClient::new_null(),
+                            workspace.path(),
+                            mode,
+                            allow_network,
+                            builder.clone(),
+                            Arc::clone(&store),
+                        ),
+                        &profile,
+                        mode,
+                        allow_network,
+                    )
+                };
+                let mut live = Conversation::spawn(bind(PermissionMode::ReadOnly)).unwrap();
+                assert!(live.mcp_has_profile());
+                let session_id = live.session_id().to_owned();
+                // Test the binding under both policies even though Shift+Tab
+                // is deliberately not allowed to enter FullAccess.
+                for (mode, enabled) in [
+                    (PermissionMode::FullAccess, pinned && allow_network),
+                    (PermissionMode::WorkspaceWrite, true),
+                ] {
+                    let mut fresh = Conversation::spawn(bind(mode)).unwrap();
+                    assert_eq!(fresh.mcp_has_profile(), enabled);
+                    fresh.shutdown().await;
+
+                    live.rebind_agent(bind(mode)).await.unwrap();
+                    assert_eq!(live.session_id(), session_id);
+                    assert_eq!(live.mcp_has_profile(), enabled);
+                    assert_eq!(!live.mcp_status().is_empty(), enabled);
+                }
+                live.shutdown().await;
+            }
+        }
+    }
 
     #[tokio::test]
     async fn fresh_approved_plan_is_handed_off_even_if_the_next_display_flush_fails() {

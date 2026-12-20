@@ -143,6 +143,18 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn unsupported_constraints_withhold_the_tool_instead_of_widening_its_schema() {
+        let ordinary =
+            json!({"type":"object","properties":{"tag":{"type":"string","pattern":"^[ab]+$"}}});
+        assert!(parameters(&ordinary).is_none());
+        assert!(parameters(
+            &json!({"type":"object","properties":{"tag":{"type":"string","maxLength":8}}})
+        )
+        .is_some());
+        assert!(parameters(&Value::Null).is_none());
+    }
+
+    #[test]
     fn keeps_constraints_and_expands_local_refs_without_copying_prose() {
         let raw = json!({"type":"object", "description":"not model instructions", "properties":{"text":{"$ref":"#/$defs/t"}},
             "required":["text"],"additionalProperties":false,"$defs":{"t":{"type":"string","title":"private","maxLength":10}}});

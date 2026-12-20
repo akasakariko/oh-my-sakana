@@ -316,14 +316,13 @@ impl Client {
                     // The SDK frame limit already bounds the parsed schema.
                     let encoded = serde_json::to_string(&schema)
                         .map_err(|_| anyhow!("invalid MCP tool schema"))?;
-                    if encoded.len() > MAX_SCHEMA
-                        || contains_bearer(&encoded, self.bearer.as_deref())
-                    {
-                        continue;
-                    }
-                    bytes += name.len() + encoded.len();
+                    let usable = encoded.len() <= MAX_SCHEMA
+                        && !contains_bearer(&encoded, self.bearer.as_deref());
+                    // Preserve a safe tool name for /mcp even if its schema is
+                    // withheld. Null is never accepted as a tool input schema.
+                    bytes += name.len() + if usable { encoded.len() } else { 0 };
                     ensure!(bytes <= MAX_CATALOG, "MCP catalog exceeds the size limit");
-                    tools.push((name, schema));
+                    tools.push((name, if usable { schema } else { Value::Null }));
                 }
                 let Some(cursor) = page.next_cursor else {
                     return Ok(tools);

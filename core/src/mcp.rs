@@ -261,7 +261,7 @@ impl Runtime {
                             continue;
                         }
                         let Some(parameters) = schema::parameters(&schema) else {
-                            status.names.push(format!("{native} (unsupported schema)"));
+                            status.names.push(format!("{native} (input schema unsupported or withheld; bounded, self-contained objects only; see docs/MCP.md)"));
                             continue;
                         };
                         let spec = ToolSpec::mcp(
@@ -303,13 +303,27 @@ impl Runtime {
                             ToolImpl::from_async_fn(move |args| Arc::clone(&tool).run(args)),
                             vec![cap],
                         );
-                        status.names.push(format!("{native} -> {name}"));
+                        status.names.push(status_tool(&native, &name, activation));
                     }
                     snapshot.servers.push(status);
                 }
             }
         }
         snapshot
+    }
+}
+
+// An installed tool may still be disabled in this session. Rendering a status
+// row must not grant or remove anything from the authoritative registry.
+fn status_tool(
+    native: &str,
+    wire: &str,
+    activation: &crate::project_config::ToolActivation,
+) -> String {
+    if activation.tool_disabled(wire) {
+        format!("{native} (disabled by session settings)")
+    } else {
+        format!("{native} -> {wire}")
     }
 }
 
@@ -443,6 +457,22 @@ impl Invocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_distinguishes_session_disabled_names_even_when_the_profile_enables_both() {
+        let river = wire_name("user", "river", "echo");
+        let lake = wire_name("workspace", "lake", "echo");
+        let mut activation = crate::project_config::ToolActivation::default();
+        activation.disable_tool(&river);
+        assert_eq!(
+            status_tool("echo", &river, &activation),
+            "echo (disabled by session settings)"
+        );
+        assert_eq!(
+            status_tool("echo", &lake, &activation),
+            format!("echo -> {lake}")
+        );
+    }
+
     #[test]
     fn stable_wire_names_disambiguate_scopes_servers_and_normalized_names() {
         let names = [
