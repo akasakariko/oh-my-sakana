@@ -102,6 +102,18 @@ impl LlmClient {
         }
     }
 
+    /// The already-selected transport, stripped of retries, search, metadata
+    /// and any prepared live-history prompt. No provider discovery or fallback.
+    pub(crate) fn for_side_question(self) -> Option<http::Client> {
+        match self {
+            Self::Http(client) => Some(client.for_side_question()),
+            Self::Retryable(client) => client.into_inner().for_side_question(),
+            Self::Null => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
     pub(crate) fn for_summary(
         self,
         prefix: http::PreparedPrefix,

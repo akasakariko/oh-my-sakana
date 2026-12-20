@@ -126,6 +126,10 @@ impl App {
             // The modal and the tool view own the input while open.
             CtEvent::Paste(s) if self.tool_view.is_some() => self.paste_tool_query(&s),
             CtEvent::Paste(text) if self.modal.is_some() => {
+                if let Some(Panel::Side(side)) = self.modal.as_mut().map(|m| &mut m.panel) {
+                    side.insert(&text);
+                    return;
+                }
                 if let Some(Panel::Model(picker)) = self.modal.as_mut().map(|m| &mut m.panel) {
                     picker.edit_filter(|query| {
                         query.extend(text.chars().filter(|c| !c.is_control()))
@@ -158,6 +162,12 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        // A side panel owns its keystrokes, including Esc/Ctrl+C. Never let
+        // those touch the main turn, its pending controls, or draft history.
+        if matches!(self.modal.as_ref().map(|m| &m.panel), Some(Panel::Side(_))) {
+            self.on_modal_key(key);
+            return;
+        }
         // A key means the user has seen how the last operation ended.
         if let Operation::Idle(outcome) = &mut self.op {
             *outcome = None;
@@ -254,6 +264,7 @@ impl App {
             {
                 self.toggle_live_file_group()
             }
+            KeyCode::F(6) if key.modifiers.is_empty() => self.open_side_question(""),
             KeyCode::F(4)
                 if key.modifiers.is_empty()
                     && !self.palette_is_open()
@@ -444,7 +455,7 @@ impl App {
             // signed out, the composer is the only copy of a rejected /learn.
             let learning = name == "learn";
             // Even a mistaken /login <key> must not reach prompt history.
-            if !learning && !matches!(name.as_str(), "login" | "diff" | "jobs") {
+            if !learning && !matches!(name.as_str(), "login" | "diff" | "jobs" | "btw") {
                 self.remember(&text);
             }
             if !learning || !self.signed_out() {
@@ -579,6 +590,21 @@ impl App {
         match (&mut modal.panel, key.code) {
             (_, KeyCode::Esc) => close = true,
             (_, KeyCode::Char('c')) if key.modifiers == KeyModifiers::CONTROL => close = true,
+            (Panel::Side(super::btw::SidePanel::Input(text)), KeyCode::Enter) => {
+                let question = std::mem::take(text);
+                self.open_side_question(&question);
+                return;
+            }
+            (Panel::Side(super::btw::SidePanel::Input(text)), KeyCode::Backspace) => {
+                text.pop();
+            }
+            (Panel::Side(side @ super::btw::SidePanel::Input(_)), _) => {
+                if let Some(Edit::Insert(c)) = Edit::from_key(&key) {
+                    if !c.is_control() {
+                        side.insert(c.encode_utf8(&mut [0; 4]));
+                    }
+                }
+            }
             (Panel::Update { selected, .. }, KeyCode::Up) => *selected = (*selected + 2) % 3,
             (Panel::Update { selected, .. }, KeyCode::Down) => *selected = (*selected + 1) % 3,
             (Panel::Update { version, selected }, KeyCode::Enter) => {

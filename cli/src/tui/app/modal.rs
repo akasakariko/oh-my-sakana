@@ -26,6 +26,7 @@ pub(super) enum Panel {
     /// `/usage`; `None` until the provider answers.
     Usage(Option<Quota>),
     Diff(super::diff::Viewer),
+    Side(super::btw::SidePanel),
     Rewind(super::rewind::Picker),
     /// `/status`, with the facts captured when the command ran.
     Status(StatusInfo),
@@ -109,6 +110,7 @@ impl Modal {
             Panel::Update { version, .. } => {
                 format!("OMS update: {} → {version}", crate::update::VERSION)
             }
+            Panel::Side(_) => "Side question".into(),
             Panel::Diff(_) => "Working tree diff".into(),
             Panel::Rewind(_) => "Rewind conversation".into(),
             Panel::Usage(_) => "Usage".to_string(),
@@ -139,6 +141,7 @@ impl Modal {
                     ])
                 })
                 .collect(),
+            Panel::Side(panel) => panel.lines(width),
             Panel::Usage(None) => quiet("Checking usage…"),
             // Core reports a provider without a quota API and a failed query
             // alike as an empty quota, so one line covers both.
@@ -265,6 +268,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
         "Previous / next prompt (by line in a multi-line draft)",
     ),
     ("ctrl+r", "Search prompt history; repeat for older matches"),
+    ("F6", "Ask a side question without replacing the draft"),
     ("shift+enter / ctrl+j", "New line without sending"),
     ("shift+tab", "Change the permission mode"),
     ("ctrl+w", "Delete the word before the cursor"),

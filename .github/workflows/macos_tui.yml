@@ -77,7 +77,7 @@ jobs:
         run: perl -e 'alarm shift; exec @ARGV' 240 python3 -u cli/tests/headless_limits.py cli/target/debug/oms
       - name: Exercise provider switching and turn progress in a native PTY
         run: |
-          for script in provider_switch turn_progress; do
+          for script in provider_switch turn_progress side_question; do
             echo "::group::$script"
             perl -e 'alarm shift; exec @ARGV' 240 \
               python3 -u "cli/tests/$script.py" cli/target/debug/oms
