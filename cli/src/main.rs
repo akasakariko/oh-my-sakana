@@ -22,6 +22,7 @@ mod licenses;
 mod logger;
 mod mcp;
 mod module;
+mod notes;
 mod prefs;
 mod sessions;
 mod spawn;
@@ -62,6 +63,9 @@ fn main() -> Result<()> {
     tui::program_resume::take_token();
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
+    if let Some(Command::Notes { cmd }) = args.command {
+        return notes::run(cmd, args.cwd.as_deref(), args.json);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -251,7 +255,9 @@ async fn run(args: Cli) -> Result<()> {
             }
             doctor::run(&cwd, mode, allow_network, &client, engine.as_deref()).await
         }
-        Some(Command::Update { .. } | Command::Install | Command::Mcp { .. }) => {
+        Some(
+            Command::Update { .. } | Command::Install | Command::Mcp { .. } | Command::Notes { .. },
+        ) => {
             unreachable!("handled in main")
         }
         Some(Command::ShowLicense) => licenses::print().map_err(Into::into),
