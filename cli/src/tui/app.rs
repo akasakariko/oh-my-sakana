@@ -115,8 +115,31 @@ pub enum Request {
         String,
         Vec<sakanacode_core::session::side_question::VisibleActivity>,
     ),
+    /// Retry ChatGPT discovery for the current /effort command.
+    RefreshEffort(String),
+    /// Inspect the current binding's MCP status; never starts or calls a tool.
+    McpStatus,
     /// Fetch the quota for the `/usage` panel.
     Usage,
+}
+
+/// Why inference is blocked pending a usable destination.
+pub(super) enum ProviderBlock {
+    ChooseModel(String),
+    ChatGptCatalog {
+        model: String,
+        binding: String,
+        message: String,
+    },
+}
+
+impl std::fmt::Display for ProviderBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::ChooseModel(message) | Self::ChatGptCatalog { message, .. } => message,
+        };
+        f.write_str(message)
+    }
 }
 
 /// The TUI state: composer, transcript, and the live turn.
@@ -146,7 +169,7 @@ pub struct App {
     /// [`ClientSettings::model_named`]).
     model_named: bool,
     /// Fresh unconfigured sessions can still choose a provider without sending inference.
-    pub(super) provider_blocked: Option<String>,
+    pub(super) provider_blocked: Option<ProviderBlock>,
     /// Reasoning effort sent with every request; `None` only when the model
     /// offers none. Changed with `/model`.
     effort: Option<String>,
@@ -349,7 +372,8 @@ impl App {
                     .collect();
                 if self.model_named && provider.excludes_model(slug) {
                     let message = format!("{current} is no longer available for this OpenRouter key. Use /model to select another model before sending a prompt.");
-                    self.provider_blocked.get_or_insert_with(|| message.clone());
+                    self.provider_blocked
+                        .get_or_insert_with(|| ProviderBlock::ChooseModel(message.clone()));
                     self.note(format!("· {message}"));
                 }
                 self.set_known_models(offered, Some(&current));
@@ -360,6 +384,16 @@ impl App {
 
     pub fn signed_out(&self) -> bool {
         self.pending_login.is_some()
+    }
+
+    fn can_retry_chatgpt_effort(&self) -> bool {
+        !self.signed_out()
+            && matches!(
+                &self.provider_blocked,
+                Some(ProviderBlock::ChatGptCatalog { model, binding, .. })
+                    if model == &self.model && sakanacode_core::providers::selection(model)
+                        .is_ok_and(|(p, _)| p.is_chatgpt() && p.session_key() == *binding)
+            )
     }
 
     pub(super) fn login_keeps_destination(&self) -> bool {
@@ -513,6 +547,43 @@ impl App {
     /// What the app asked `tui::run` to do since the last call, if anything.
     pub fn take_request(&mut self) -> Option<Request> {
         self.request.take()
+    }
+
+    pub(super) fn open_mcp_status(&mut self, rows: Vec<String>) {
+        self.modal = Some(Modal::new(if rows.is_empty() {
+            modal::Panel::Mcp(crate::mcp::offline_rows(
+                crate::global_config_path().as_deref(),
+                &self.cwd,
+            ))
+        } else {
+            modal::Panel::McpLive(rows)
+        }));
+    }
+
+    pub(super) fn mcp_status_open(&self) -> bool {
+        matches!(
+            self.modal.as_ref().map(|m| &m.panel),
+            Some(modal::Panel::McpLive(_))
+        )
+    }
+
+    /// A status-only wake should repaint only if the open panel changes.
+    pub(super) fn refresh_mcp_status(&mut self, rows: Vec<String>) -> bool {
+        let Some(modal::Panel::McpLive(current)) = self.modal.as_mut().map(|m| &mut m.panel) else {
+            return false;
+        };
+        if *current == rows {
+            return false;
+        }
+        *current = rows;
+        true
+    }
+
+    pub(super) fn can_show_mcp_approval(&self) -> bool {
+        self.modal.is_none()
+            && self.tool_view.is_none()
+            && self.planning.is_none()
+            && !self.should_quit
     }
 
     /// Hand the quota to the `/usage` modal that asked for it (when it

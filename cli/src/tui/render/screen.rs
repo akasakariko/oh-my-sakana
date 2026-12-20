@@ -50,12 +50,16 @@ pub(in crate::tui) struct Screen {
     height: u16,
     /// Counts delivered hard rows, not viewport moves or emulator scrollback.
     committed_rows: usize,
+    /// Cumulative encoded size of delivered hard rows. This deliberately
+    /// overbounds display cells (including alignment, styling and links)
+    /// without retaining their contents or dropping older rows.
+    committed_wire_bytes: usize,
     /// Recent numeric display widths only. No committed source text is
     /// retained here, and this estimate never authorizes cursor moves.
     recent_committed_widths: VecDeque<u16>,
     /// Width reflow belongs to the terminal and may leave more rows on
     /// screen than our hard-row count. If the normal editor was empty and
-    /// idle at a shrink, keep it compact rather than guessing physical extent.
+    /// idle at a shrink that could fill the viewport, keep it compact.
     /// A live draft or palette never switches because of this fallback.
     compact_after_shrink: bool,
     /// Compaction was needed before delivering a tall editor, not merely
@@ -102,6 +106,43 @@ impl Screen {
 
     pub(super) fn width_shrinks_with_history(&self, width: u16) -> bool {
         width < self.width && self.committed_rows != 0
+    }
+
+    /// Only waive the idle-shrink fallback if all the delivered OMS rows and
+    /// the idle editor fit, even counting styling bytes as display cells.
+    /// This selects a layout, never an offset into the terminal's history.
+    pub(super) fn room_for_idle_reflow(
+        &self,
+        (width, height): (u16, u16),
+        pending: usize,
+        next_idle_rows: u16,
+    ) -> bool {
+        if !Self::supports_width(width)
+            || height != self.height
+            || pending != 0
+            || self.prev.is_empty()
+            || self.last_editable
+            || self.last_guarded_idle
+            || self.compact_padding.is_some()
+        {
+            return false;
+        }
+        // Each extra soft row needs at least width - 1 cells (a double-width
+        // character may leave the last cell unused). UTF-8 terminal text
+        // uses at least as many encoded bytes as cells; escapes only enlarge
+        // the bound. Include the old tail's real caret even on trailing blanks.
+        let cells_per_wrap = usize::from(width - 1);
+        let prior_tail = self.prev.iter().enumerate().fold(0usize, |rows, (y, row)| {
+            let caret = self.last_cursor.filter(|p| usize::from(p.y) == y);
+            let bytes = row.len().max(caret.map_or(0, |p| usize::from(p.x) + 1));
+            rows.saturating_add(1 + bytes.saturating_sub(1) / cells_per_wrap)
+        });
+        self.committed_rows
+            .saturating_add(self.committed_wire_bytes / cells_per_wrap)
+            // Do not assume the emulator reclaims any of the old tail.
+            .saturating_add(prior_tail)
+            .saturating_add(usize::from(next_idle_rows))
+            < usize::from(height)
     }
 
     pub(super) fn has_deferred_active_shrink(&self) -> bool {
@@ -434,14 +475,17 @@ impl Screen {
             esc::write_up(&mut self.out, self.cursor_row);
         }
 
+        let mut committed_bytes = 0;
         let cur = if full {
             // Wipe the old tail, emit committed lines (they scroll into the
             // terminal's native history), then repaint the whole tail under them.
             self.out.push_str(esc::ERASE_BELOW);
+            let before_flush = self.out.len();
             for line in flush {
                 self.out.push_str(&line_to_ansi(line, tw));
                 self.out.push_str("\r\n");
             }
+            committed_bytes = self.out.len() - before_flush;
             if drop_blank != 0 {
                 esc::write_down(&mut self.out, rows.len() - 1 + drop_blank);
                 esc::write_up(&mut self.out, rows.len() - 1);
@@ -482,6 +526,7 @@ impl Screen {
         self.prev = rows;
         self.width = tw;
         self.height = th;
+        self.committed_wire_bytes = self.committed_wire_bytes.saturating_add(committed_bytes);
         self.record_committed_widths(flush, tw);
         self.remember_draft_layout(draft, padding);
         Ok(())
@@ -500,6 +545,7 @@ impl Screen {
         // an explicit clear need not trigger a second clear.
         self.width = 0;
         self.committed_rows = 0;
+        self.committed_wire_bytes = 0;
         self.recent_committed_widths.clear();
         self.compact_after_shrink = false;
         self.compact_due_to_pressure = false;

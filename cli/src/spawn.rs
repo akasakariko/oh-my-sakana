@@ -23,15 +23,29 @@ use sakanacode_core::session::OpenSessionError;
 
 use crate::cli::PermissionMode;
 
+/// The signed-in ChatGPT destination could not load its live model catalog.
+#[derive(Debug)]
+pub(crate) struct ChatGptCatalogError;
+
+impl std::fmt::Display for ChatGptCatalogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("loading the ChatGPT model catalog")
+    }
+}
+
 /// A retained preference is not necessarily the value being sent: if
 /// discovery is unavailable, the wire client safely leaves effort unspecified.
 pub(crate) fn pending_effort(model: &str, requested: Option<&str>) -> Option<String> {
     let (provider, slug) = providers::selection(model).ok()?;
     provider.needs_effort_catalog(slug, requested).then(|| {
-        requested.map_or_else(
+        let mut detail = requested.map_or_else(
             || "provider default (no verified effort data)".to_owned(),
             |level| format!("provider default (unverified preference {level} retained)"),
-        )
+        );
+        if provider.is_chatgpt() {
+            detail.push_str(" — run /effort to retry");
+        }
+        detail
     })
 }
 
@@ -159,13 +173,17 @@ impl ClientSettings {
                 "{} doesn't take reasoning effort {requested}; using its default",
                 self.model
             );
-            if let Some(warning) = self.startup_warning.as_mut() {
-                warning.push_str(&format!(". {message}"));
-            } else {
-                self.startup_warning = Some(message);
-            }
+            self.warn(message);
         }
         self.effort = default;
+    }
+
+    fn warn(&mut self, message: String) {
+        if let Some(warning) = self.startup_warning.as_mut() {
+            warning.push_str(&format!(". {message}"));
+        } else {
+            self.startup_warning = Some(message);
+        }
     }
 
     /// Validate the restored model and effort against its own provider.
@@ -196,7 +214,9 @@ impl ClientSettings {
         }
         if provider.is_chatgpt() {
             chatgpt::check()?;
-            let ids = model_catalog::refresh_provider(provider).await?;
+            let ids = model_catalog::refresh_provider(provider)
+                .await
+                .context(ChatGptCatalogError)?;
             if !ids.iter().any(|id| id == slug) {
                 // Never change the saved model on resume, or a model explicitly
                 // chosen to rebind an existing session.
@@ -209,7 +229,11 @@ impl ClientSettings {
                 }
                 self.model = provider.reference(id);
             }
-            self.validate_effort();
+            if let Some(detail) = pending_effort(&self.model, self.effort.as_deref()) {
+                self.warn(format!("{} · effort {detail}", self.model));
+            } else {
+                self.validate_effort();
+            }
         } else if self.effort.is_some()
             && provider.needs_effort_catalog(slug, self.effort.as_deref())
         {
@@ -414,95 +438,8 @@ fn read_small(path: &Path) -> Option<String> {
 /// Room for one path line: `PATH_MAX` is 4096 on Linux.
 const POINTER_FILE_LIMIT: u64 = 8 * 1024;
 
-/// Spawn a fresh conversation whose tools run in `cwd`.
-pub fn spawn(
-    client: LlmClient,
-    cwd: &Path,
-    mode: PermissionMode,
-    allow_network: bool,
-    engine: EngineBuilder,
-    store: Arc<SessionStore>,
-) -> Conversation {
-    Conversation::spawn_unchecked(
-        agent_state(client, cwd, mode, allow_network, engine, store).with_task_checklist(),
-    )
-}
-
-/// Rebuild the conversation under a different `mode`, RESUMING `session_id` so
-/// the transcript carries the context across the change. Used when the user
-/// cycles the permission mode (policy binds at spawn, so a mode change is a
-/// resume-respawn). The engine binds at spawn too, so the respawn carries it.
-///
-/// # Errors
-/// [`OpenSessionError::SessionInUse`] while another process, or a conversation
-/// here that has not shut down yet, holds the session.
-pub fn respawn(
-    client: LlmClient,
-    cwd: &Path,
-    mode: PermissionMode,
-    allow_network: bool,
-    engine: EngineBuilder,
-    session_id: String,
-    store: Arc<SessionStore>,
-) -> Result<Conversation, OpenSessionError> {
-    Conversation::resume_unchecked(
-        &session_id,
-        agent_state(client, cwd, mode, allow_network, engine, store).with_task_checklist(),
-    )
-}
-
-/// Spawn a fresh conversation, asking for repository trust when core requires it.
-pub fn spawn_with_trust(
-    client: LlmClient,
-    cwd: &Path,
-    mode: PermissionMode,
-    allow_network: bool,
-    engine: EngineBuilder,
-    store: Arc<SessionStore>,
-) -> Result<Conversation> {
-    with_trust(cwd, || {
-        Conversation::spawn(
-            agent_state(
-                client.clone(),
-                cwd,
-                mode,
-                allow_network,
-                engine.clone(),
-                Arc::clone(&store),
-            )
-            .with_task_checklist(),
-        )
-    })
-}
-
-/// Reopen `session_id`, asking for repository trust when core requires it.
-pub fn respawn_with_trust(
-    client: LlmClient,
-    cwd: &Path,
-    mode: PermissionMode,
-    allow_network: bool,
-    engine: EngineBuilder,
-    session_id: &str,
-    store: Arc<SessionStore>,
-) -> Result<Conversation> {
-    with_trust(cwd, || {
-        Conversation::resume(
-            session_id,
-            agent_state(
-                client.clone(),
-                cwd,
-                mode,
-                allow_network,
-                engine.clone(),
-                Arc::clone(&store),
-            )
-            .with_task_checklist(),
-        )
-    })
-}
-
 /// Run `open`, asking the user to trust the project and retrying on `TrustRequired`.
-fn with_trust(
+pub(crate) fn with_trust(
     cwd: &Path,
     mut open: impl FnMut() -> Result<Conversation, OpenSessionError>,
 ) -> Result<Conversation> {

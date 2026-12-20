@@ -21,6 +21,7 @@ mod history;
 mod licenses;
 mod logger;
 mod mcp;
+mod mcp_admission;
 mod module;
 mod notes;
 mod prefs;
@@ -47,6 +48,7 @@ use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{chatgpt, model_catalog, providers};
 
 use cli::{Cli, Command, ModuleCmd};
+use mcp_admission::McpAdmission;
 
 /// A pipeline consumer may already have all it needs. Other I/O errors
 /// (such as a full output file) should still reach the caller.
@@ -70,7 +72,11 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    // Before the runtime below starts its threads.
+    // Before the runtime below starts any threads.
+    // Without a profile, discard these dedicated values rather than pass
+    // them on to an unrelated process. Only an enabled profile can use one.
+    // SAFETY: main has not spawned a runtime, worker or child.
+    unsafe { sakanacode_core::mcp::capture_bearers_before_threads(args.mcp_profile.is_some()) };
     tui::program_resume::take_token();
     if let Some(Command::Notes { cmd }) = args.command {
         return notes::run(cmd, args.cwd.as_deref(), args.json);
@@ -135,6 +141,20 @@ async fn run(args: Cli) -> Result<()> {
     // Absolute, once: the sandbox changes root before it enters the folder,
     // where a relative `-C project` would name `/project`.
     let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+    let mode = args.sandbox_mode();
+    let allow_network = !args.deny_network;
+    let mcp_profile = if let Some(profile) = args.mcp_profile.as_deref() {
+        McpAdmission::load(
+            profile,
+            global_config_path().as_deref(),
+            &cwd,
+            args.mcp_profile_sha256.as_deref(),
+            mode,
+            allow_network,
+        )?
+    } else {
+        McpAdmission::default()
+    };
     if args.bare {
         let resumed = match &args.command {
             Some(Command::Exec { resume_args, .. }) => resume_args.resume.is_some(),
@@ -181,8 +201,6 @@ async fn run(args: Cli) -> Result<()> {
     } else {
         (None, None, client_settings(&args, web_search).await?)
     };
-    let mode = args.sandbox_mode();
-    let allow_network = !args.deny_network;
     let engine = args.engine.clone();
     // `-p [PROMPT]` is the exec shorthand; clap rejects combining it with a
     // subcommand, so it never replaces one.
@@ -205,6 +223,7 @@ async fn run(args: Cli) -> Result<()> {
                 engine,
                 headless::Options {
                     bare: args.bare,
+                    mcp_profile,
                     json: args.json,
                     output_last_message: args.output_last_message,
                     store: store.unwrap_or_else(|| open_store(args.json)),
@@ -292,6 +311,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    mcp_profile,
                     resume,
                     allow_network,
                     json: args.json,
@@ -308,6 +328,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    mcp_profile,
                     resume: tui::Resume::Fresh,
                     allow_network,
                     json: args.json,
@@ -396,6 +417,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         spawn::require_catalog_effort(target, slug, level).await?;
     } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
         && requested.is_some()
+        && !target.is_chatgpt() // startup_catalog already fetched this account
         && target.needs_effort_catalog(slug, requested)
         && spawn::model_api_key(target).is_ok()
     {
@@ -646,7 +668,13 @@ fn resolve_model(
         .iter()
         .filter_map(Option::as_deref)
         .find(|e| !e.trim().is_empty());
-    let (effort, warning) = resolve_effort(&model, requested);
+    let (effort, warning) = match spawn::pending_effort(&model, requested) {
+        Some(detail) => (
+            requested.map(str::to_owned),
+            Some(format!("{model} · effort {detail}")),
+        ),
+        None => resolve_effort(&model, requested),
+    };
     (model, effort, named, warning)
 }
 

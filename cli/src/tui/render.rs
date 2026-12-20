@@ -52,7 +52,14 @@ pub(super) fn draw_frame_at<W: Write>(
     let supports_active_reflow = settled_conversation && Screen::supports_width(tw);
     let mut hold_reflow_footprint =
         supports_active_reflow && screen.has_deferred_full_tail_at(size);
-    let mut latch_compact = !editable && (shrinks || hold_reflow_footprint);
+    let mut latch_compact = !editable
+        && (hold_reflow_footprint
+            || shrinks
+                && !screen.room_for_idle_reflow(
+                    size,
+                    batch.lines.len(),
+                    app.tail_height_with_layout(tw, th, false),
+                ));
     let mut compact = normal_composer
         && (latch_compact || screen.wants_compact_tail(th, idle_tail, batch.lines.len()));
     hold_reflow_footprint |= supports_active_reflow
@@ -373,7 +380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_delivered_idle_shrink_with_a_prior_turn_latches_compact() {
+    async fn only_a_delivered_idle_shrink_that_might_fill_the_viewport_latches_compact() {
         const WIDE: u16 = 144;
         const NARROW: u16 = 40;
         const HEIGHT: u16 = 160; // Neither hard rows nor an expanded menu fill it.
@@ -405,6 +412,20 @@ mod tests {
         assert!(!compact(&screen), "clear at the same width is not a shrink");
         draw(&mut app, &mut screen, WIDE);
 
+        // A short earlier turn in a tall terminal still leaves editing room
+        // after narrowing. Widening must not require an explicit /clear.
+        app.commit(Block::Raw("短い返事".into()));
+        draw(&mut app, &mut screen, WIDE);
+        draw(&mut app, &mut screen, NARROW);
+        assert!(!compact(&screen), "sparse idle shrink");
+        draw(&mut app, &mut screen, WIDE);
+        assert!(!compact(&screen), "sparse editor after widening");
+
+        // Fewer hard rows than the viewport, but their delivered CJK cells
+        // can genuinely fill it once the terminal wraps them at 40 columns.
+        app.commit(Block::Raw(vec!["界".repeat(65); 45].join("\n")));
+        draw(&mut app, &mut screen, WIDE);
+        assert!(!compact(&screen));
         let mut unwritable = std::io::Cursor::new(&mut [][..]);
         let failed = draw_frame_at(&mut app, &mut screen, &mut unwritable, (NARROW, HEIGHT));
         assert!(failed.is_err());

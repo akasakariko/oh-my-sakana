@@ -27,6 +27,7 @@ pub(super) enum Panel {
     Usage(Option<Quota>),
     Diff(super::diff::Viewer),
     Mcp(Vec<String>),
+    McpLive(Vec<String>),
     Side(super::btw::SidePanel),
     Rewind(super::rewind::Picker),
     /// `/status`, with the facts captured when the command ran.
@@ -117,6 +118,7 @@ impl Modal {
             Panel::Usage(_) => "Usage".to_string(),
             Panel::Status(_) => "Status".to_string(),
             Panel::Mcp(_) => "MCP inventory (offline)".into(),
+            Panel::McpLive(_) => "MCP session".into(),
             Panel::Help(_) => "Help".to_string(),
             Panel::Model(picker) => picker.title(),
             Panel::Plan(..) => "Implement this plan?".into(),
@@ -157,7 +159,7 @@ impl Modal {
                 width,
             ),
             Panel::Status(info) => status_lines(info, width),
-            Panel::Mcp(rows) => rows
+            Panel::Mcp(rows) | Panel::McpLive(rows) => rows
                 .iter()
                 .flat_map(|row| markdown::wrap_plain(row, width.max(1)))
                 .map(Line::from)

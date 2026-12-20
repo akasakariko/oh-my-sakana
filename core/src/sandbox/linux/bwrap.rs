@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::process::Command;
 
-use super::{seccomp, ENTERS, INNER_STEP};
+use super::{seccomp, Environment, ENTERS, INNER_STEP};
 use crate::policy::Policy;
 use crate::providers;
 
@@ -164,11 +164,12 @@ fn unusable(version: &[u8], help: &[u8]) -> Option<String> {
 /// - `--die-with-parent`: `bwrap` stays as the command's parent, so killing
 ///   it on a timeout would otherwise leave the command running.
 /// - `--chdir`: `bwrap` would start in home.
-pub fn confine(
+pub(super) fn confine(
     policy: &Policy,
     cwd: &Path,
     ruleset: OwnedFd,
     program: &str,
+    environment: Environment,
 ) -> io::Result<Command> {
     if !ENTERS.load(Ordering::Relaxed) {
         let why = "this program does not run the sandbox's inner step";
@@ -194,7 +195,10 @@ pub fn confine(
     // can be replaced (an update, or the agent when a writable root holds
     // it), and the step runs before Landlock confines anything.
     let image = File::open("/proc/self/exe")?;
-    let environment = inherited(std::env::vars_os())?;
+    let environment = match environment {
+        Environment::Shell => inherited(std::env::vars_os())?,
+        Environment::Isolated => inherited(std::iter::empty())?,
+    };
     launch
         .arg(format!("/proc/self/fd/{}", image.as_raw_fd()))
         .arg(INNER_STEP)

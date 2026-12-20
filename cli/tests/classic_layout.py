@@ -59,8 +59,7 @@ class Responses(http.server.BaseHTTPRequestHandler):
         if self.server.turns == 0:
             self.server.turns += 1
             send("response.created", response={"id": "classic-seed"})
-            text = "\n\n".join(f"Classic output marker {i:02}" for i in MARKERS)
-            send("response.output_text.delta", delta=text + " LAST")
+            send("response.output_text.delta", delta=self.server.first_reply)
             self.server.finish.wait(20)
         else:
             send("response.created", response={"id": "classic-echo"})
@@ -215,6 +214,7 @@ def session(binary, module, width, height):
         ("127.0.0.1", 0), Responses
     ) as fixture:
         fixture.requests, fixture.finish, fixture.turns = queue.Queue(), threading.Event(), 0
+        fixture.first_reply = "\n\n".join(f"Classic output marker {i:02}" for i in MARKERS) + " LAST"
         worker = threading.Thread(target=fixture.serve_forever, daemon=True)
         worker.start()
         instance = None
@@ -269,6 +269,41 @@ def check_rest(session, start, state, step):
         (start["cursor"] + 1, footer(start), True))
     assert state["type"] == "normal"
     transcript_once(state)
+    assert b"\x1b[3J" not in session.wire and b"\x1b[?1049h" not in session.wire
+
+
+def sparse_idle_shrink(session):
+    # One real, completed short turn in a roomy primary-screen terminal.
+    shell, prompt, reply = "Pre-OMS shell line", "One short turn", "Small CJK reply さかな"
+    session.terminal(bytes=base64.b64encode((shell + "\r\n").encode()).decode())
+    session.server.first_reply = reply
+    session.wait(is_idle, "startup")
+    session.paste(prompt)
+    session.wait(caret_has(prompt), "short prompt")
+    session.key(b"\r")
+    session.wait(lambda s: has(s, reply) and has(s, "esc interrupt"), "streaming short reply")
+    session.server.finish.set()
+    session.wait(lambda s: is_idle(s) and has(s, reply) and not has(s, "esc interrupt"),
+                 "short reply settled")
+    for width in (40, 144):
+        session.terminal(size=[width, session.height])
+        session.set_pty_size(width, session.height)
+        session.wait(lambda s: is_idle(s) and has(s, "─" * width), "idle resize")
+    draft = ["First draft row", "中間の行", "Last draft row"]
+    session.paste("\n".join(draft))
+    editing = session.wait(caret_has(draft[-1]), "multiline after widening")
+    visible = [line for line in draft if has(editing, line)]
+    assert visible == draft, f"expected all draft rows after idle resize; saw {visible!r}"
+    session.key(CLEAR)
+    session.wait(is_idle, "clear multiline")
+    session.key(b"/")
+    menu = session.wait(lambda s: caret_has("› /")(s) and has(s, "/help"), "full slash menu")
+    assert has(menu, "/status") and has(menu, "/mcp"), "only the selected slash match is visible"
+    for state in (editing, menu):
+        assert state["type"] == "normal" and state["base"] == 0
+        for marker in (shell, prompt, reply):
+            count = sum(marker in row for row in rows(state))
+            assert count == 1, f"{marker!r} occurred {count} times"
     assert b"\x1b[3J" not in session.wire and b"\x1b[?1049h" not in session.wire
 
 
@@ -462,9 +497,11 @@ def scrolled_and_resized(session):
 
 def main(binary, module):
     failed = 0
-    for width, height in [(120, 40), (80, 24), (45, 15), (120, 12), (120, 15), (120, 16)]:
+    for width, height in [(144, 160), (120, 40), (80, 24), (45, 15), (120, 12), (120, 15), (120, 16)]:
         cases = ((slash_case, multiline_case) if width == 120 and height <= 16
                  else (slash_case, multiline_case, scrolled_and_resized))
+        if (width, height) == (144, 160):
+            cases = (sparse_idle_shrink,)
         if (width, height) == (120, 12):
             cases += (stash_wide_short_case,)
         for case in cases:

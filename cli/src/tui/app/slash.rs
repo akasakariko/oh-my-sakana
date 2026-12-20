@@ -111,15 +111,14 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         name: "mcp",
         aliases: &[],
-        desc: "Show configured MCP servers without connecting",
+        desc: "Show MCP session status and tools, or the offline configuration",
         needs_idle: false,
         run: |app, args| {
             if !args.is_empty() {
                 app.note("Usage: /mcp".into());
                 return;
             }
-            let rows = crate::mcp::offline_rows(crate::global_config_path().as_deref(), &app.cwd);
-            app.modal = Some(Modal::new(Panel::Mcp(rows)));
+            app.request = Some(Request::McpStatus);
         },
     },
     SlashCmd {
@@ -269,7 +268,7 @@ impl App {
             return;
         };
         if let Some(message) = &self.provider_blocked {
-            if !matches!(
+            let can_run = matches!(
                 cmd.name,
                 "login"
                     | "model"
@@ -282,7 +281,8 @@ impl App {
                     | "mcp"
                     | "btw"
                     | "exit"
-            ) {
+            ) || (cmd.name == "effort" && self.can_retry_chatgpt_effort());
+            if !can_run {
                 self.note(format!("· {message}"));
                 return;
             }
