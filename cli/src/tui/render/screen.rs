@@ -15,7 +15,7 @@ use ratatui::layout::Position;
 use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
 
-use super::ansi::{line_to_ansi, row_to_ansi};
+use super::ansi::{line_to_ansi, line_to_ansi_with_width, row_to_ansi};
 use super::esc;
 use crate::tui::markdown::split_link;
 
@@ -50,10 +50,10 @@ pub(in crate::tui) struct Screen {
     height: u16,
     /// Counts delivered hard rows, not viewport moves or emulator scrollback.
     committed_rows: usize,
-    /// Cumulative encoded size of delivered hard rows. This deliberately
-    /// overbounds display cells (including alignment, styling and links)
-    /// without retaining their contents or dropping older rows.
-    committed_wire_bytes: usize,
+    /// Cell extents from the actual encoders; no transcript copy or native
+    /// coordinates. Include every delivered commit, not just the recent ring.
+    committed_cells: usize,
+    prev_tail_cells: usize,
     /// Recent numeric display widths only. No committed source text is
     /// retained here, and this estimate never authorizes cursor moves.
     recent_committed_widths: VecDeque<u16>,
@@ -109,7 +109,7 @@ impl Screen {
     }
 
     /// Only waive the idle-shrink fallback if all the delivered OMS rows and
-    /// the idle editor fit, even counting styling bytes as display cells.
+    /// the idle editor fit after accounting for all their painted cells.
     /// This selects a layout, never an offset into the terminal's history.
     pub(super) fn room_for_idle_reflow(
         &self,
@@ -127,20 +127,14 @@ impl Screen {
         {
             return false;
         }
-        // Each extra soft row needs at least width - 1 cells (a double-width
-        // character may leave the last cell unused). UTF-8 terminal text
-        // uses at least as many encoded bytes as cells; escapes only enlarge
-        // the bound. Include the old tail's real caret even on trailing blanks.
+        // A double-width glyph can leave the last cell unused. Dividing the
+        // total by width - 1 bounds the sum of extra wraps across hard rows.
         let cells_per_wrap = usize::from(width - 1);
-        let prior_tail = self.prev.iter().enumerate().fold(0usize, |rows, (y, row)| {
-            let caret = self.last_cursor.filter(|p| usize::from(p.y) == y);
-            let bytes = row.len().max(caret.map_or(0, |p| usize::from(p.x) + 1));
-            rows.saturating_add(1 + bytes.saturating_sub(1) / cells_per_wrap)
-        });
         self.committed_rows
-            .saturating_add(self.committed_wire_bytes / cells_per_wrap)
+            .saturating_add(self.committed_cells / cells_per_wrap)
+            .saturating_add(self.prev.len())
+            .saturating_add(self.prev_tail_cells / cells_per_wrap)
             // Do not assume the emulator reclaims any of the old tail.
-            .saturating_add(prior_tail)
             .saturating_add(usize::from(next_idle_rows))
             < usize::from(height)
     }
@@ -276,7 +270,7 @@ impl Screen {
         let upper_bound = usize::from(tail.area.width.saturating_sub(1)) / MIN_CELLS_PER_SOFT_ROW
             * (usize::from(caret.y) + 1);
         usize::from(tail.area.height) + upper_bound >= usize::from(height)
-            && clip_rows(tail, height, cursor, true, 0, 0, None).0.len() >= usize::from(height)
+            && clip_rows(tail, height, cursor, true, 0, 0, None).rows.len() >= usize::from(height)
     }
 
     pub(super) fn compact_top_rule(
@@ -305,6 +299,7 @@ impl Screen {
     /// alt-screen flow when foreign output moved the cursor.
     pub(in crate::tui) fn reset(&mut self) {
         self.prev.clear();
+        self.prev_tail_cells = 0;
         self.cursor_row = 0;
         self.last_cursor = None;
         self.last_editable = false;
@@ -412,7 +407,13 @@ impl Screen {
                     .saturating_sub(self.projected_history_rows(guard_width, flush.len()))
             }
         });
-        let (mut rows, mut cursor, mut padding, natural_padding) = clip_rows(
+        let ClippedTail {
+            mut rows,
+            mut cursor,
+            mut padding,
+            natural_padding,
+            cells,
+        } = clip_rows(
             tail,
             th,
             cursor,
@@ -475,17 +476,17 @@ impl Screen {
             esc::write_up(&mut self.out, self.cursor_row);
         }
 
-        let mut committed_bytes = 0;
+        let mut new_cells = 0usize;
         let cur = if full {
             // Wipe the old tail, emit committed lines (they scroll into the
             // terminal's native history), then repaint the whole tail under them.
             self.out.push_str(esc::ERASE_BELOW);
-            let before_flush = self.out.len();
             for line in flush {
-                self.out.push_str(&line_to_ansi(line, tw));
+                let (encoded, cells) = line_to_ansi_with_width(line, tw);
+                self.out.push_str(&encoded);
                 self.out.push_str("\r\n");
+                new_cells = new_cells.saturating_add(cells);
             }
-            committed_bytes = self.out.len() - before_flush;
             if drop_blank != 0 {
                 esc::write_down(&mut self.out, rows.len() - 1 + drop_blank);
                 esc::write_up(&mut self.out, rows.len() - 1);
@@ -526,7 +527,8 @@ impl Screen {
         self.prev = rows;
         self.width = tw;
         self.height = th;
-        self.committed_wire_bytes = self.committed_wire_bytes.saturating_add(committed_bytes);
+        self.prev_tail_cells = cells;
+        self.committed_cells = self.committed_cells.saturating_add(new_cells);
         self.record_committed_widths(flush, tw);
         self.remember_draft_layout(draft, padding);
         Ok(())
@@ -545,7 +547,7 @@ impl Screen {
         // an explicit clear need not trigger a second clear.
         self.width = 0;
         self.committed_rows = 0;
-        self.committed_wire_bytes = 0;
+        self.committed_cells = 0;
         self.recent_committed_widths.clear();
         self.compact_after_shrink = false;
         self.compact_due_to_pressure = false;
@@ -661,6 +663,14 @@ fn whole_tail_guard_rows(cells: impl Iterator<Item = usize> + Clone, caret: Posi
     )
 }
 
+struct ClippedTail {
+    rows: Vec<String>,
+    cursor: Option<Position>,
+    padding: usize,
+    natural_padding: usize,
+    cells: usize,
+}
+
 fn clip_rows(
     tail: &Buffer,
     th: u16,
@@ -669,13 +679,19 @@ fn clip_rows(
     retained_padding: usize,
     min_rows: usize,
     guard_at: Option<usize>,
-) -> (Vec<String>, Option<Position>, usize, usize) {
+) -> ClippedTail {
     let max_rows = th.max(1) as usize;
     let cut = usize::from(tail.area.height).saturating_sub(max_rows);
-    let rows: Vec<_> = (cut as u16..tail.area.height)
-        .map(|y| row_to_ansi(tail, y, &[]))
-        .collect();
     let mut cursor = visible_cursor(tail, cursor, cut as u16);
+    let mut cells = 0usize;
+    let rows: Vec<_> = (cut as u16..tail.area.height)
+        .map(|y| {
+            let row = row_to_ansi(tail, y, &[]);
+            let caret = cursor.filter(|p| p.y == y - cut as u16);
+            cells = cells.saturating_add(row.1.max(caret.map_or(0, |p| usize::from(p.x) + 1)));
+            row
+        })
+        .collect();
     let reserve = cursor.map_or(0, |caret| {
         let cells = rows.iter().map(|(_, cells)| *cells);
         let before = if editable_draft {
@@ -707,7 +723,13 @@ fn clip_rows(
         .take(reserve)
         .chain(rows.into_iter().map(|(text, _)| text))
         .collect();
-    (rows, cursor, reserve, natural)
+    ClippedTail {
+        rows,
+        cursor,
+        padding: reserve,
+        natural_padding: natural,
+        cells,
+    }
 }
 
 /// Print the tail rows, `\r\n`-separated, assuming the cursor sits at the
@@ -851,19 +873,19 @@ mod tests {
         let wide = "─".repeat(120);
         let buf = tail_buf(&["", "palette row", "› /", &wide, &wide], 120);
         let caret = Some(Position::new(3, 2));
-        let (_, before, old_padding, _) = clip_rows(&buf, 24, caret, true, 0, 0, None);
-        let (protected, after, padding, _) = clip_rows(&buf, 24, caret, true, 0, 0, Some(0));
-        assert_eq!(old_padding, 0);
+        let before = clip_rows(&buf, 24, caret, true, 0, 0, None);
+        let after = clip_rows(&buf, 24, caret, true, 0, 0, Some(0));
+        assert_eq!(before.padding, 0);
         assert_eq!(
-            padding, 5,
+            after.padding, 5,
             "two three-row wraps minus the existing leading blank"
         );
-        assert_eq!(protected.len(), 10);
-        assert_eq!(after.unwrap().y - before.unwrap().y, 5);
+        assert_eq!(after.rows.len(), 10);
+        assert_eq!(after.cursor.unwrap().y - before.cursor.unwrap().y, 5);
         // If the complete reserve cannot fit with one transcript row, keep
         // the old safe lower bound instead of pushing everything offscreen.
-        let (_, _, tiny_padding, _) = clip_rows(&buf, 10, caret, true, 0, 0, Some(0));
-        assert_eq!(tiny_padding, 0);
+        let tiny = clip_rows(&buf, 10, caret, true, 0, 0, Some(0));
+        assert_eq!(tiny.padding, 0);
     }
 
     /// `/clear` hard-wipes the screen AND the scrollback in ONE write

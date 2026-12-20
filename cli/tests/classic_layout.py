@@ -276,7 +276,9 @@ def sparse_idle_shrink(session):
     # One real, completed short turn in a roomy primary-screen terminal.
     shell, prompt, reply = "Pre-OMS shell line", "One short turn", "Small CJK reply さかな"
     session.terminal(bytes=base64.b64encode((shell + "\r\n").encode()).decode())
-    session.server.first_reply = reply
+    # A large OSC link target is not visible terminal content.
+    url = "https://example.com/" + "path/" * 100
+    session.server.first_reply = f"**Styled** [link]({url}) {reply}"
     session.wait(is_idle, "startup")
     session.paste(prompt)
     session.wait(caret_has(prompt), "short prompt")
@@ -285,7 +287,7 @@ def sparse_idle_shrink(session):
     session.server.finish.set()
     session.wait(lambda s: is_idle(s) and has(s, reply) and not has(s, "esc interrupt"),
                  "short reply settled")
-    for width in (40, 144):
+    for width in (40, session.width):
         session.terminal(size=[width, session.height])
         session.set_pty_size(width, session.height)
         session.wait(lambda s: is_idle(s) and has(s, "─" * width), "idle resize")
@@ -296,9 +298,13 @@ def sparse_idle_shrink(session):
     assert visible == draft, f"expected all draft rows after idle resize; saw {visible!r}"
     session.key(CLEAR)
     session.wait(is_idle, "clear multiline")
-    session.key(b"/")
-    menu = session.wait(lambda s: caret_has("› /")(s) and has(s, "/help"), "full slash menu")
-    assert has(menu, "/status") and has(menu, "/mcp"), "only the selected slash match is visible"
+    # The full catalog fits at 160 rows. At more ordinary heights compare
+    # a small filtered menu, not a catalog that itself can cause pressure.
+    token, matches = (("/", ("/help", "/status", "/mcp")) if session.height >= 160
+                      else ("/re", ("/resume", "/rewind", "/rename")))
+    session.paste(token)
+    menu = session.wait(caret_has("› " + token), "open slash menu")
+    assert all(has(menu, name) for name in matches), "only the selected slash match is visible"
     for state in (editing, menu):
         assert state["type"] == "normal" and state["base"] == 0
         for marker in (shell, prompt, reply):
@@ -497,10 +503,11 @@ def scrolled_and_resized(session):
 
 def main(binary, module):
     failed = 0
-    for width, height in [(144, 160), (120, 40), (80, 24), (45, 15), (120, 12), (120, 15), (120, 16)]:
+    sparse_sizes = [(144, 160), (120, 80), (144, 100)]
+    for width, height in sparse_sizes + [(120, 40), (80, 24), (45, 15), (120, 12), (120, 15), (120, 16)]:
         cases = ((slash_case, multiline_case) if width == 120 and height <= 16
                  else (slash_case, multiline_case, scrolled_and_resized))
-        if (width, height) == (144, 160):
+        if (width, height) in sparse_sizes:
             cases = (sparse_idle_shrink,)
         if (width, height) == (120, 12):
             cases += (stash_wide_short_case,)
