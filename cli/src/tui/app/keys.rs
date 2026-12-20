@@ -463,8 +463,7 @@ impl App {
             // signed out, the composer is the only copy of a rejected /learn.
             let learning = name == "learn";
             // Even a mistaken /login <key> must not reach prompt history.
-            if !learning && !matches!(name.as_str(), "login" | "diff" | "jobs" | "btw" | "mcp")
-            {
+            if !learning && !matches!(name.as_str(), "login" | "diff" | "jobs" | "btw" | "mcp") {
                 self.remember(&text);
             }
             if !learning || !self.signed_out() {
