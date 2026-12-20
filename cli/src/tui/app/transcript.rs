@@ -1,6 +1,7 @@
 //! The transcript: committed blocks and their rendering.
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ratatui::style::{Modifier, Style};
@@ -286,17 +287,120 @@ fn reply_gutter(opens_reply: bool) -> Span<'static> {
     }
 }
 
-/// Whether `block` is a successful `read_file` call. Consecutive ones share
-/// a transcript row (see [`render_read_group`]).
-fn is_ok_read_file(block: &Block) -> bool {
-    matches!(
-        block,
-        Block::Tool {
-            tool,
-            status: CardStatus::Ok,
-            ..
-        } if tool == "read_file"
-    )
+/// Only completed, successful calls whose arguments identify one file. Never
+/// infer a kind from a display label, shell command or tool-output text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileGroup {
+    Read,
+    Write,
+    Edit,
+}
+
+fn file_group(block: &Block) -> Option<FileGroup> {
+    let Block::Tool {
+        tool,
+        status: CardStatus::Ok,
+        ..
+    } = block
+    else {
+        return None;
+    };
+    match tool.as_str() {
+        "read_file" => Some(FileGroup::Read),
+        "write_file" => Some(FileGroup::Write),
+        "edit_file" => Some(FileGroup::Edit),
+        _ => None,
+    }
+}
+
+/// A display key for an ordinary, reported file path; never touch the
+/// filesystem. Drop only redundant separators and "." components. Do not
+/// resolve "..", case, symlinks or hard links. Keep nonportable leading //
+/// and verbatim Windows paths literal rather than reinterpret their meaning.
+fn group_path_key(raw: &str) -> String {
+    use std::path::Component;
+    let path = Path::new(raw);
+    if raw.starts_with("//") {
+        return raw.to_owned();
+    }
+    #[cfg(windows)]
+    if matches!(path.components().next(), Some(Component::Prefix(p)) if p.kind().is_verbatim()) {
+        return raw.to_owned();
+    }
+    let clean: PathBuf = path
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .collect();
+    if clean.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        clean.to_string_lossy().into_owned()
+    }
+}
+
+fn path_count_label<'a>(mut paths: impl Iterator<Item = &'a str>) -> &'static str {
+    // Distinct spellings that traverse ".." cannot establish distinct files
+    // by lexical inspection alone; do not simplify through a possible link.
+    if paths.any(|s| {
+        Path::new(s)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    }) {
+        "paths"
+    } else {
+        "files"
+    }
+}
+
+fn render_file_group(
+    kind: FileGroup,
+    blocks: &[Block],
+    width: u16,
+    cwd: &Path,
+) -> Vec<Line<'static>> {
+    let name = match kind {
+        FileGroup::Read => return render_read_group(blocks, width, cwd),
+        FileGroup::Write => "write_file",
+        FileGroup::Edit => "edit_file",
+    };
+    // Count distinct reported paths, not calls (two edits can touch one
+    // file). Never infer net line deltas from replacement fragments, writes
+    // with unknown preimages, or repeated edits to the same lines.
+    let paths = blocks
+        .iter()
+        .map(|block| match block {
+            Block::Tool { args, .. } => lead_path(args, cwd)
+                .filter(|p| !p.is_empty())
+                .map(|p| (group_path_key(&p), p)),
+            _ => None,
+        })
+        .collect::<Option<std::collections::BTreeMap<_, _>>>();
+    let input = match paths {
+        Some(paths) if paths.len() == 1 => format!(
+            "{} calls · {}",
+            blocks.len(),
+            one_line(paths.first_key_value().unwrap().0)
+        ),
+        Some(paths) => format!(
+            "{} {}",
+            paths.len(),
+            path_count_label(paths.values().map(String::as_str))
+        ),
+        None => format!("{} calls", blocks.len()),
+    };
+    let mut lines = vec![Line::raw("")];
+    lines.extend(toolcard::render(CardView {
+        tool: row_name(name),
+        input: &input,
+        input_is_path: false,
+        result: None,
+        diff: None,
+        status: CardStatus::Ok,
+        duration: None,
+        width: width.into(),
+        detail: Detail::Header,
+    }));
+    lines
 }
 
 /// A run of consecutive successful `read_file` blocks as one activity row:
@@ -307,11 +411,16 @@ fn is_ok_read_file(block: &Block) -> bool {
 fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'static>> {
     let mut paths: Vec<String> = Vec::new();
     let mut outputs: Vec<&str> = Vec::new();
+    let mut known_paths = true;
+    let mut seen = std::collections::HashSet::new();
     for block in blocks {
         if let Block::Tool { args, output, .. } = block {
-            let path = lead_path(args, cwd).unwrap_or_else(|| summarize_args("read_file", args));
-            if !paths.contains(&path) {
-                paths.push(path);
+            if let Some(path) = lead_path(args, cwd).filter(|p| !p.is_empty()) {
+                if seen.insert(group_path_key(&path)) {
+                    paths.push(path);
+                }
+            } else {
+                known_paths = false;
             }
             // The card counts the lines; an empty read adds none.
             let output = output.trim_end();
@@ -321,6 +430,7 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'stat
         }
     }
     let input = match paths.as_slice() {
+        _ if !known_paths => format!("{} calls", blocks.len()),
         [path] => one_line(path),
         _ => {
             // Two files of one name say their directory too.
@@ -334,7 +444,12 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'stat
                 one_line(if shared { path_tail(path, 2) } else { name })
             });
             let names: Vec<String> = names.collect();
-            format!("{} files ({})", paths.len(), names.join(", "))
+            format!(
+                "{} {} ({})",
+                paths.len(),
+                path_count_label(paths.iter().map(String::as_str)),
+                names.join(", ")
+            )
         }
     };
     let combined = outputs.join("\n");
@@ -342,7 +457,7 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'stat
     out.extend(toolcard::render(CardView {
         tool: row_name("read_file"),
         input: &input,
-        input_is_path: paths.len() == 1,
+        input_is_path: known_paths && paths.len() == 1,
         result: Some(&combined),
         diff: None,
         status: CardStatus::Ok,
@@ -370,6 +485,18 @@ pub(in crate::tui) struct FlushBatch {
 
 pub(in crate::tui) struct FlushCursor(usize);
 
+// An inline viewport cannot scroll hundreds of expanded rows. Keep its
+// repaint work bounded; the complete originals are always in Ctrl+O.
+const MAX_LIVE_FILE_CARDS: usize = 16;
+
+struct LiveFileRows {
+    range: std::ops::Range<usize>,
+    width: u16,
+    cwd: PathBuf,
+    expanded: bool,
+    rows: Vec<Line<'static>>,
+}
+
 /// Source blocks can always be rendered again at a different width.
 pub(super) struct Transcript {
     blocks: Vec<Block>,
@@ -379,6 +506,14 @@ pub(super) struct Transcript {
     /// when it ends, so this is what places a prompt among the calls in the
     /// order they started (the Ctrl+O view's order).
     started_before: Vec<usize>,
+    /// Start indices of turns in this display, even when no message block or
+    /// terminal frame separates them. Never serialized into the session.
+    turn_breaks: Vec<usize>,
+    /// Start of the one repaintable group the user explicitly unfolded.
+    expanded_live: Option<usize>,
+    /// The layout pass and draw, including subsequent animation frames,
+    /// reuse settled cards rather than decoding and aligning file contents.
+    live_file_rows: RefCell<Option<LiveFileRows>>,
     /// The first block not yet flushed into native scrollback.
     flushed: usize,
 }
@@ -389,6 +524,9 @@ impl Transcript {
             blocks: vec![Block::Banner],
             calls_started: 0,
             started_before: vec![0],
+            turn_breaks: Vec::new(),
+            expanded_live: None,
+            live_file_rows: RefCell::new(None),
             flushed: 0,
         }
     }
@@ -427,11 +565,15 @@ impl Transcript {
         self.blocks.push(Block::Banner);
         self.calls_started = 0;
         self.started_before = vec![0];
+        self.live_file_rows.get_mut().take();
+        self.turn_breaks.clear();
+        self.expanded_live = None;
         self.flushed = 0;
     }
 
     /// Forget how long the calls from block `from` on took.
     pub(super) fn clear_durations(&mut self, from: usize) {
+        self.live_file_rows.get_mut().take();
         for block in &mut self.blocks[from..] {
             if let Block::Tool { duration, .. } | Block::WebSearch { duration, .. } = block {
                 *duration = None;
@@ -446,24 +588,41 @@ impl Transcript {
         &self.blocks
     }
 
-    /// Where the reads a running turn may still add to start: the trailing
-    /// successful `read_file` blocks not yet flushed. These wait in the live
-    /// region so a run of reads stays together across multiple frames.
-    fn open_reads_from(&self) -> usize {
-        let open = self.reads_ending_at(self.blocks.len());
-        (self.blocks.len() - open).max(self.flushed)
+    pub(super) fn begin_display_turn(&mut self) {
+        self.live_file_rows.get_mut().take();
+        let at = self.blocks.len();
+        if self.turn_breaks.last() != Some(&at) {
+            self.turn_breaks.push(at);
+        }
+        self.expanded_live = None;
     }
 
-    /// How many consecutive successful reads end just before block `end`.
-    fn reads_ending_at(&self, end: usize) -> usize {
-        self.blocks[..end]
+    /// The only possible group still owned by the inline viewport. The
+    /// flushed prefix, previous turns and other call kinds are immutable.
+    fn open_group_from(&self) -> usize {
+        let end = self.blocks.len();
+        let Some(kind) = self.blocks.last().and_then(file_group) else {
+            return end;
+        };
+        let start = self
+            .flushed
+            .max(self.turn_breaks.last().copied().unwrap_or(0));
+        end - self.blocks[start..]
             .iter()
             .rev()
-            .take_while(|block| is_ok_read_file(block))
+            .take_while(|b| file_group(b) == Some(kind))
             .count()
     }
 
-    /// Paint-ready lines for blocks `from..to`, a run of reads as one row.
+    fn toggle_live_group(&mut self) {
+        let at = self.open_group_from();
+        if self.blocks.len() - at >= 2 {
+            self.expanded_live = (self.expanded_live != Some(at)).then_some(at);
+        }
+    }
+
+    /// The committed prefix is always collapsed. Only the live copy may
+    /// expand, so F3 never rewrites the terminal's native history.
     fn lines(
         &self,
         from: usize,
@@ -471,32 +630,87 @@ impl Transcript {
         width: u16,
         recent: &[(String, String)],
         cwd: &Path,
+        live: bool,
     ) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let mut at = from;
+        let mut breaks = self.turn_breaks[self.turn_breaks.partition_point(|&b| b <= at)..]
+            .iter()
+            .copied()
+            .peekable();
         while at < to {
-            let reads = self.blocks[at..to]
-                .iter()
-                .take_while(|block| is_ok_read_file(block))
-                .count();
-            if reads > 1 {
-                lines.extend(render_read_group(&self.blocks[at..at + reads], width, cwd));
-            } else {
-                let opens_reply = self.opens_reply(at);
-                lines.extend(render_block(
-                    &self.blocks[at],
-                    opens_reply,
-                    width,
-                    recent,
-                    cwd,
-                ));
+            if breaks.peek() == Some(&at) {
+                breaks.next();
             }
-            at += reads.max(1);
+            let boundary = breaks.peek().copied().unwrap_or(to).min(to);
+            if let Some(kind) = file_group(&self.blocks[at]) {
+                let len = self.blocks[at..boundary]
+                    .iter()
+                    .take_while(|b| file_group(b) == Some(kind))
+                    .count();
+                if len >= 2 {
+                    if live && self.expanded_live == Some(at) {
+                        let skipped = len.saturating_sub(MAX_LIVE_FILE_CARDS);
+                        if skipped > 0 {
+                            lines.push(Line::raw(format!(
+                                "  {skipped} earlier calls · ctrl+o for all"
+                            )));
+                        }
+                        for block in &self.blocks[at + skipped..at + len] {
+                            lines.extend(render_block(block, false, width, recent, cwd));
+                        }
+                    } else {
+                        lines.extend(render_file_group(
+                            kind,
+                            &self.blocks[at..at + len],
+                            width,
+                            cwd,
+                        ));
+                    }
+                    at += len;
+                    continue;
+                }
+            }
+            lines.extend(render_block(
+                &self.blocks[at],
+                self.opens_reply(at),
+                width,
+                recent,
+                cwd,
+            ));
+            at += 1;
         }
         lines
     }
 
-    /// While a turn runs, keep the reads it may still add to in the
+    fn live_file_lines(&self, width: u16, cwd: &Path) -> Vec<Line<'static>> {
+        let range = self.open_group_from()..self.blocks.len();
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let expanded = self.expanded_live == Some(range.start);
+        let mut slot = self.live_file_rows.borrow_mut();
+        if let Some(hit) = &*slot {
+            if hit.range == range
+                && hit.width == width
+                && hit.cwd == cwd
+                && hit.expanded == expanded
+            {
+                return hit.rows.clone();
+            }
+        }
+        let rows = self.lines(range.start, range.end, width, &[], cwd, true);
+        *slot = Some(LiveFileRows {
+            range,
+            width,
+            cwd: cwd.to_owned(),
+            expanded,
+            rows: rows.clone(),
+        });
+        rows
+    }
+
+    /// While a turn runs, keep the file calls it may still add to in the
     /// live region. The rest are ready to flush once into scrollback.
     fn unflushed_lines(
         &self,
@@ -506,22 +720,38 @@ impl Transcript {
         in_turn: bool,
     ) -> FlushBatch {
         let end = if in_turn {
-            self.open_reads_from()
+            self.open_group_from()
         } else {
             self.blocks.len()
         };
         FlushBatch {
-            lines: self.lines(self.flushed.min(end), end, width, recent, cwd),
+            lines: self.lines(self.flushed.min(end), end, width, recent, cwd, false),
             cursor: FlushCursor(end),
         }
     }
 
     fn mark_flushed(&mut self, cursor: FlushCursor) {
         self.flushed = self.flushed.max(cursor.0.min(self.blocks.len()));
+        if self
+            .live_file_rows
+            .get_mut()
+            .as_ref()
+            .is_some_and(|cache| cache.range.end <= self.flushed)
+        {
+            self.live_file_rows.get_mut().take();
+        }
     }
 }
 
 impl App {
+    pub(super) fn toggle_live_file_group(&mut self) {
+        if matches!(self.op, Operation::Turn(_)) {
+            self.transcript.toggle_live_group();
+        } else {
+            self.transient_note = Some("Past tool calls: ctrl+o");
+        }
+    }
+
     /// See [`Transcript::unflushed_lines`] — inspect without mutating.
     pub(in crate::tui) fn peek_unflushed(&self, width: u16) -> FlushBatch {
         let in_turn = matches!(self.op, Operation::Turn(_));
@@ -557,15 +787,8 @@ impl App {
         // The in-flight reply streams under the committed blocks, so it reads
         // as one continuous document that settles into scrollback on finalize.
         if let Operation::Turn(turn) = &self.op {
-            // The reads held back from the flush: the row a next read joins.
-            let transcript = &self.transcript;
-            out.extend(transcript.lines(
-                transcript.open_reads_from(),
-                transcript.blocks.len(),
-                width,
-                &self.recent_sessions,
-                &self.cwd,
-            ));
+            // The successful file calls held back so a later one can join them.
+            out.extend(self.transcript.live_file_lines(width, &self.cwd));
             for lt in &turn.tools {
                 out.push(Line::raw(""));
                 let build = || {
@@ -1439,6 +1662,243 @@ mod tests {
             flushed.last().unwrap(),
             "><> Read  4 files (tui/mod.rs, app/mod.rs, a b.rs, a b.rs)  4 lines"
         );
+    }
+
+    fn file_call(tool: &str, path: &str, output: &str, status: CardStatus, seq: usize) -> Block {
+        let args = match tool {
+            "edit_file" => {
+                serde_json::json!({"file_path": path, "old_string": "old", "new_string": "new"})
+            }
+            _ => serde_json::json!({"path": path}),
+        };
+        Block::Tool {
+            tool: tool.into(),
+            args: args.to_string(),
+            output: output.into(),
+            status,
+            duration: None,
+            seq,
+        }
+    }
+
+    #[tokio::test]
+    async fn file_groups_expand_only_in_the_live_view_and_retain_each_original_result() {
+        use super::super::tool::{tool_items, Item};
+        let mut app = mk();
+        app.on_core_event(ev("t", EventMsg::TurnStarted));
+        let _ = app.take_unflushed_lines(80);
+        for (i, name) in ["a.txt", "b.txt", "b.txt"].iter().enumerate() {
+            app.commit(file_call(
+                "edit_file",
+                name,
+                &format!("result-{i}"),
+                CardStatus::Ok,
+                i,
+            ));
+        }
+        let visible = |app: &App| flat(&app.live_lines_capped(80, App::LIVE_TEXT_ROWS)).join("\n");
+        assert!(visible(&app).contains("><> Edited  2 files"));
+        app.toggle_live_file_group();
+        let expanded = visible(&app);
+        assert!(
+            expanded.contains("Edited  a.txt") && expanded.matches("Edited  b.txt").count() == 2,
+            "{expanded}"
+        );
+        assert!(
+            !expanded.contains("2 files") && expanded.contains("old") && expanded.contains("new")
+        );
+        assert!(app.take_unflushed_lines(80).is_empty());
+        app.toggle_live_file_group();
+        assert!(visible(&app).contains("><> Edited  2 files"));
+        app.toggle_live_file_group();
+        // A new kind ends the group, even if the live copy was unfolded.
+        app.commit(file_call(
+            "write_file",
+            "c.txt",
+            "wrote content",
+            CardStatus::Ok,
+            3,
+        ));
+        assert_eq!(
+            flat(&app.take_unflushed_lines(80)),
+            ["", "><> Edited  2 files"]
+        );
+        assert!(!visible(&app).contains("Edited"));
+        let outputs: Vec<_> = tool_items(&app.transcript, &app.op)
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Tool {
+                    seq,
+                    output: Some(o),
+                    ..
+                } => Some((seq, o)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                (0, "result-0"),
+                (1, "result-1"),
+                (2, "result-2"),
+                (3, "wrote content")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn expanding_a_large_run_bounds_the_live_view_not_the_record() {
+        use super::super::tool::tool_items;
+        let mut app = mk();
+        app.on_core_event(ev("t", EventMsg::TurnStarted));
+        for i in 0..MAX_LIVE_FILE_CARDS + 4 {
+            app.commit(file_call(
+                "write_file",
+                &format!("p{i}"),
+                "done",
+                CardStatus::Ok,
+                i,
+            ));
+        }
+        app.toggle_live_file_group();
+        let rows = flat(&app.live_lines_capped(80, App::LIVE_TEXT_ROWS)).join("\n");
+        assert!(rows.contains("4 earlier calls · ctrl+o for all"));
+        assert_eq!(rows.matches("><> Wrote").count(), MAX_LIVE_FILE_CARDS);
+        assert_eq!(
+            tool_items(&app.transcript, &app.op)
+                .iter()
+                .filter(|item| item.is_call())
+                .count(),
+            MAX_LIVE_FILE_CARDS + 4
+        );
+        // Width is part of the cached rendering; the compact marker must switch.
+        assert!(flat(&app.live_lines_capped(32, App::LIVE_TEXT_ROWS))
+            .join("\n")
+            .contains("◆ Wrote"));
+    }
+
+    #[tokio::test]
+    async fn no_group_crosses_turns_messages_or_unsuccessful_calls_even_without_a_draw() {
+        let mut app = mk();
+        let _ = app.take_unflushed_lines(80);
+        let ok = |app: &mut App, path, seq| {
+            app.commit(file_call(
+                "write_file",
+                path,
+                "written",
+                CardStatus::Ok,
+                seq,
+            ))
+        };
+        app.on_core_event(ev("old", EventMsg::TurnStarted));
+        ok(&mut app, "a", 0);
+        ok(&mut app, "a", 1);
+        app.on_core_event(ev("old", EventMsg::TurnComplete));
+        app.on_core_event(ev("new", EventMsg::TurnStarted));
+        ok(&mut app, "b", 2);
+        ok(&mut app, "c", 3);
+        app.commit(file_call(
+            "write_file",
+            "bad",
+            "disk full",
+            CardStatus::Error,
+            4,
+        ));
+        ok(&mut app, "d", 5);
+        app.commit(Block::Assistant("reply boundary".into()));
+        ok(&mut app, "e", 6);
+        app.commit(Block::User("user boundary".into()));
+        ok(&mut app, "f", 7);
+        app.commit(file_call(
+            "write_file",
+            "cancelled",
+            "stopped here",
+            CardStatus::Cancelled,
+            8,
+        ));
+        app.commit(file_call(
+            "write_file",
+            "unknown",
+            "no verdict",
+            CardStatus::OutcomeUnknown,
+            9,
+        ));
+        ok(&mut app, "g", 10);
+        app.on_core_event(ev("new", EventMsg::TurnComplete));
+        let rows = flat(&app.take_unflushed_lines(80)).join("\n");
+        assert_eq!(rows.matches("Wrote  2 files").count(), 1, "{rows}");
+        for needle in [
+            "Wrote  2 calls · a",
+            "Wrote  failed",
+            "disk full",
+            "Wrote  d",
+            "reply boundary",
+            "Wrote  e",
+            "user boundary",
+            "Wrote  f",
+            "Wrote  cancelled",
+            "Wrote  outcome unknown",
+            "Wrote  g",
+        ] {
+            assert!(rows.contains(needle), "{needle}: {rows}");
+        }
+        assert!(app.take_unflushed_lines(80).is_empty());
+    }
+
+    #[test]
+    fn grouped_file_paths_normalize_only_safe_lexical_aliases() {
+        let cwd = Path::new("/project");
+        for (kind, tool) in [
+            (FileGroup::Read, "read_file"),
+            (FileGroup::Write, "write_file"),
+            (FileGroup::Edit, "edit_file"),
+        ] {
+            let render = |a: &str, b: &str| {
+                flat(&render_file_group(
+                    kind,
+                    &[
+                        file_call(tool, a, "one", CardStatus::Ok, 0),
+                        file_call(tool, b, "two", CardStatus::Ok, 1),
+                    ],
+                    80,
+                    cwd,
+                ))
+                .join("\n")
+            };
+            let simple = render("same.txt", "./same.txt");
+            assert!(
+                !simple.contains("2 files") && simple.contains("same.txt"),
+                "{simple}"
+            );
+            assert!(!render("sub//./same.txt", "sub/same.txt").contains("2 files"));
+            assert!(render("dir/../same.txt", "same.txt").contains("2 paths"));
+        }
+    }
+
+    #[test]
+    fn file_groups_use_calls_not_invented_counts_for_missing_historical_paths() {
+        for (kind, tool) in [
+            (FileGroup::Read, "read_file"),
+            (FileGroup::Write, "write_file"),
+            (FileGroup::Edit, "edit_file"),
+        ] {
+            let first = file_call(tool, "known", "", CardStatus::Ok, 0);
+            let mut second = file_call(tool, "unknown", "", CardStatus::Ok, 1);
+            if let Block::Tool { args, .. } = &mut second {
+                *args = "{}".into();
+            }
+            let rows = flat(&render_file_group(
+                kind,
+                &[first, second],
+                80,
+                Path::new(""),
+            ))
+            .join("\n");
+            assert!(
+                rows.contains("2 calls") && !rows.contains("files"),
+                "{rows}"
+            );
+        }
     }
 
     /// A flushed row is the terminal's, so a running turn keeps its latest

@@ -188,9 +188,12 @@ Enter `/help` in an interactive session to see commands and shortcuts.
 | `Shift+Tab` | Switch permission mode |
 | `Ctrl+J` | Insert a newline |
 | `Ctrl+G` | Edit the draft in an external editor |
-| `Ctrl+O` | Inspect tool calls and output |
+| `F3` | Expand/collapse the current group of successful file calls during a turn |
+| `Ctrl+O` | Inspect each original tool call and its output, including past groups |
 | `Ctrl+L` | Sign in to ChatGPT without losing the draft |
 | `Esc` | Interrupt the current turn |
+
+Consecutive successful `read_file`, `write_file`, or `edit_file` calls of the same kind share one chat row. During a turn, F3 shows its individual cards in place while that group is live (the latest 16 for long runs). Once it scrolls into terminal history, use Ctrl+O; OMS does not erase or repaint historical rows. Failed or interrupted calls stay separate and keep their diagnostics. Counts use reported paths: redundant `./` and separators do not inflate a count; OMS does not resolve links or inspect files to group them. Grouping does not change the stored conversation.
 
 ## Scripting
 

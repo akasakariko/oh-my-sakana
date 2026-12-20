@@ -75,6 +75,9 @@ impl App {
         if !self.accept_plan_event(&ev.msg, matches_active) {
             return;
         }
+        if matches!(ev.msg, EventMsg::TurnStarted) {
+            self.transcript.begin_display_turn();
+        }
         match ev.msg {
             // Only the continuation's own turn closes the gap: a user message
             // queued ahead of it starts first.
