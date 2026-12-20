@@ -1,0 +1,888 @@
+//! Explicit native transport construction. No generic API-key fallback and no
+//! account-scoped model admission for CLI and embedded consumers.
+use super::{
+    check_timeout_and_cancel, parse_retry_after, Auth, Client, LlmError, TimeoutOrCancelled,
+};
+use crate::client::anthropic::{self, Options};
+use crate::client::message::{Message, Reply};
+use crate::client::protocol::ToolSpec;
+use crate::client::LlmStreamHandler;
+use crate::providers::Provider;
+use reqwest::header::{HeaderValue, USER_AGENT};
+use reqwest::Url;
+use tokio_util::sync::CancellationToken;
+
+use crate::providers::anthropic::{OFFICIAL, VERSION};
+
+#[derive(Clone)]
+pub(super) struct Native {
+    key: HeaderValue,
+    origin_key: String,
+    endpoint: String,
+    model: String,
+    selection: Selection,
+    valid: bool,
+}
+
+#[derive(Clone)]
+enum Selection {
+    Live(Box<Provider>),
+    #[cfg(test)]
+    Fixture(Options),
+}
+
+impl Native {
+    pub(super) fn bind(
+        provider: &Provider,
+        base: &str,
+        input: &Auth,
+        model: &str,
+    ) -> Result<Self, LlmError> {
+        let Auth::ApiKey(key) = input else {
+            return Err(config("expected an explicitly scoped API key"));
+        };
+        if provider.api_key().as_deref() != Some(key)
+            || base != provider.resolved_base_url()
+            || !provider.is_anthropic()
+        {
+            return Err(config(
+                "endpoint or credential changed; use /login for this destination",
+            ));
+        }
+        let scope = if provider.anthropic_gateway() {
+            ScopedKey::explicit(base, key)?
+        } else {
+            ScopedKey::official(key)?
+        };
+        Self::scoped(
+            provider,
+            scope,
+            model,
+            Selection::Live(Box::new(provider.clone())),
+        )
+    }
+
+    async fn options(&self, effort: Option<&str>) -> Result<Options, LlmError> {
+        match &self.selection {
+            Selection::Live(provider) => {
+                let key = self
+                    .key
+                    .to_str()
+                    .map_err(|_| config("invalid key header"))?;
+                let (max_tokens, mode) =
+                    crate::providers::anthropic::options(provider, key, &self.model, effort)
+                        .await?;
+                let thinking = match mode.as_deref() {
+                    Some("adaptive") => Some(anthropic::Thinking::Adaptive),
+                    Some("disabled") => Some(anthropic::Thinking::Disabled),
+                    Some("enabled") if max_tokens > 1024 => {
+                        Some(anthropic::Thinking::Budget(2048.min(max_tokens - 1)))
+                    }
+                    Some(_) => return Err(config("unsupported thinking mode")),
+                    None => None,
+                };
+                Ok(Options {
+                    max_tokens,
+                    thinking,
+                })
+            }
+            #[cfg(test)]
+            Selection::Fixture(opts) => {
+                if effort.is_none() {
+                    Ok(opts.clone())
+                } else {
+                    Err(config("unexpected effort on a fixed native configuration"))
+                }
+            }
+        }
+    }
+
+    pub(super) fn session_key(&self) -> &str {
+        &self.origin_key
+    }
+
+    pub(super) fn invalidate_binding(&mut self) {
+        // A Provider alone does not identify the next credential. Only a
+        // newly constructed ScopedKey can authorize changing a login.
+        self.valid = false;
+    }
+    /// Only the new preset's explicit native path calls this constructor.
+    /// Model capabilities must come from a trusted local/catalog decision.
+    fn scoped(
+        provider: &Provider,
+        credential: ScopedKey,
+        model: &str,
+        selection: Selection,
+    ) -> Result<Self, LlmError> {
+        if (!provider.is_anthropic() && provider.id != "anthropic") || model.trim().is_empty() {
+            return Err(config(
+                "native provider and explicitly selected model required",
+            ));
+        }
+        if Url::parse(&provider.resolved_base_url())
+            .ok()
+            .as_ref()
+            .is_none_or(|url| url.as_str().trim_end_matches('/') != credential.endpoint)
+        {
+            return Err(config("credential belongs to a different API base URL"));
+        }
+        let key = credential
+            .key
+            .to_str()
+            .map_err(|_| config("invalid API key header"))?;
+        // Reuse OMS's established account+endpoint binding, with a separate
+        // native namespace so older generic profiles cannot claim its state.
+        let origin = provider.session_key_for(&credential.endpoint, Some(key));
+        let origin_key = if provider.is_anthropic() {
+            origin
+        } else {
+            format!("anthropic-messages/{origin}")
+        };
+        Ok(Self {
+            key: credential.key,
+            origin_key,
+            endpoint: credential.endpoint,
+            model: model.into(),
+            selection,
+            valid: true,
+        })
+    }
+}
+
+/// Constructed from an explicit endpoint and that endpoint's key. Neither
+/// Debug nor Clone exposes credentials. A custom endpoint has no ambient key
+/// fallback, including the official Anthropic or any OpenAI key.
+pub(in crate::client) struct ScopedKey {
+    endpoint: String,
+    key: HeaderValue,
+}
+
+fn config(why: &str) -> LlmError {
+    LlmError::Other(format!("Anthropic configuration: {why}"))
+}
+
+impl ScopedKey {
+    pub(in crate::client) fn official(key: &str) -> Result<Self, LlmError> {
+        Self::explicit(OFFICIAL, key)
+    }
+
+    pub(in crate::client) fn explicit(base: &str, key: &str) -> Result<Self, LlmError> {
+        let url = Url::parse(base).map_err(|_| config("invalid API base URL"))?;
+        let test_loopback = cfg!(test)
+            && url.scheme() == "http"
+            && url
+                .host_str()
+                .and_then(|host| {
+                    host.trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .ok()
+                })
+                .is_some_and(|ip| ip.is_loopback());
+        if (url.scheme() != "https" && !test_loopback)
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(config(
+                "expected HTTPS API base URL without credentials, query or fragment",
+            ));
+        }
+        if key.trim().is_empty() || key != key.trim() {
+            return Err(config("supply a nonempty key for this endpoint"));
+        }
+        let mut key = HeaderValue::from_str(key).map_err(|_| config("invalid API key header"))?;
+        key.set_sensitive(true);
+        Ok(Self {
+            endpoint: url.as_str().trim_end_matches('/').to_owned(),
+            key,
+        })
+    }
+}
+
+#[cfg(test)]
+fn fixture_client(
+    provider: &Provider,
+    credential: ScopedKey,
+    model: &str,
+    options: Options,
+) -> Result<Client, LlmError> {
+    let native = Native::scoped(provider, credential, model, Selection::Fixture(options))?;
+    let origin = native.origin_key.clone();
+    let mut c = Client::build(
+        native.endpoint.clone(),
+        Auth::NativeAnthropic(native),
+        model.into(),
+    );
+    c.provider_key = Some(origin);
+    c.catalog_ref = Some(format!("{}/{model}", provider.id));
+    c.enable_web_search = false;
+    Ok(c)
+}
+
+fn native_body(
+    client: &Client,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    options: &Options,
+) -> Result<anthropic::Request, LlmError> {
+    let origin = client
+        .response_origin()
+        .ok_or_else(|| config("missing response origin"))?;
+    // After resume a native tool continuation must never silently discard
+    // private state; completed earlier human turns use portable history.
+    let recovered: Vec<_> = messages
+        .iter()
+        .map(|m| {
+            m.anthropic_state()
+                .empty_end
+                .as_ref()
+                .map(anthropic::EmptyEnd::replay)
+        })
+        .collect();
+    let history: Vec<_> = messages
+        .iter()
+        .zip(&recovered)
+        .map(|(m, r)| (m, m.anthropic_state().replay.as_deref().or(r.as_ref())))
+        .collect();
+    let active = anthropic::active_from(&history, &client.model, Some(&origin));
+    let mode = crate::client::message::AnthropicToolMode::from(options.thinking);
+    for m in &messages[active..] {
+        if m.role == "assistant"
+            && m.response_origin.as_deref() == Some(&origin)
+            && m.anthropic_state().tool_mode.is_some_and(|old| old != mode)
+        {
+            return Err(config("thinking mode changed during an active tool round"));
+        }
+        if m.role == "assistant"
+            && m.anthropic_state().requires_private_replay
+            && m.anthropic_state().replay.is_none()
+            && m.response_origin.as_deref() == Some(&origin)
+        {
+            return Err(config(
+                "native tool continuation lost its private replay; start a new turn",
+            ));
+        }
+    }
+    anthropic::request(&client.model, history, tools, Some(&origin), options)
+}
+
+pub(super) async fn stream<H: LlmStreamHandler>(
+    client: &Client,
+    native: &Native,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    handler: H,
+    cancel: &CancellationToken,
+) -> Result<Reply, LlmError> {
+    if cancel.is_cancelled() {
+        return Ok(Reply::cancelled_empty());
+    }
+    if !native.valid
+        || client.base_url != native.endpoint
+        || client.provider_key.as_ref() != Some(&native.origin_key)
+        || client.model != native.model
+        || client.summary_body.is_some()
+    {
+        return Err(config(
+            "model, effort or endpoint changed; reselect the native provider configuration",
+        ));
+    }
+    let options = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(Reply::cancelled_empty()),
+        result = native.options(client.reasoning_effort.as_deref()) => result?,
+    };
+    let body = native_body(client, messages, tools, &options)?;
+    let request = client
+        .http
+        .post(format!("{}/messages", native.endpoint))
+        .header("anthropic-version", VERSION)
+        .header("x-api-key", native.key.clone())
+        .header(USER_AGENT, client.user_agent())
+        .json(&body.body);
+    crate::local_trace::model_request(cancel, async {
+        let resp = match check_timeout_and_cancel(|| request.send(), cancel, client.headers_timeout)
+            .await
+        {
+            Err(TimeoutOrCancelled::Cancelled) => return Ok(Reply::cancelled_empty()),
+            Err(TimeoutOrCancelled::Timeout) => {
+                return Err(LlmError::Timeout {
+                    waited_event_id: "headers".into(),
+                    waited_time_millis: client.headers_timeout.as_millis(),
+                })
+            }
+            Ok(Err(_)) => return Err(LlmError::Transport("Anthropic request failed".into())),
+            Ok(Ok(resp)) => resp,
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let retry_after = parse_retry_after(resp.headers());
+            // Do not log, serialize or return untrusted bodies or headers:
+            // a gateway can echo prompts or credentials on error.
+            let body = match status.as_u16() {
+                401 => "Anthropic authentication failed",
+                403 => "Anthropic permission denied",
+                429 => "Anthropic rate limited",
+                _ => "Anthropic request failed",
+            };
+            return Err(LlmError::from_http_status(
+                status.as_u16(),
+                body.into(),
+                retry_after,
+            ));
+        }
+        let mut acc = anthropic::Accumulator::new(handler, &body);
+        client
+            .read_lines(resp, cancel, |line| acc.ingest(line))
+            .await?;
+        let done = acc.finish(cancel.is_cancelled())?;
+        if let Some(usage) = done.reply.usage() {
+            crate::local_trace::reported(Some(usage.prompt_tokens), Some(usage.completion_tokens));
+        }
+        Ok(done
+            .reply
+            .with_anthropic_replay(done.replay, options.thinking))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::NullHandler;
+    use serde_json::{json, Value};
+    use wiremock::{
+        matchers::{header, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    const TEST_KEY: &str = "native-fixture-key";
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn anthropic_observed_catalog_denial_revokes_inference() {
+        // The parent Python fixture supplies local TLS and checks the exact
+        // ordered GET/POST sequence. The child is the real core test binary.
+        if std::env::var_os("OMS_NATIVE_CORE_REFRESH_FIXTURE").is_none() {
+            let driver = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../cli/tests/anthropic_provider.py");
+            let home = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new("python3")
+                .env_clear()
+                .env(
+                    "PATH",
+                    std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+                )
+                .env("HOME", home.path())
+                .env("TMPDIR", home.path())
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .arg(driver)
+                .arg("--core-refresh")
+                .arg(std::env::current_exe().unwrap())
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "synthetic native catalog refresh fixture failed"
+            );
+            return;
+        }
+        let p = crate::providers::active();
+        assert!(
+            p.anthropic_gateway()
+                && p.resolved_base_url() == "https://native-gateway.invalid/tenant-a/v1"
+        );
+        assert!(
+            std::env::var("OMS_ANTHROPIC_GATEWAY_API_KEY").as_deref()
+                == Ok("synthetic-gateway-key")
+        );
+        let proxy = Url::parse(&std::env::var("HTTPS_PROXY").unwrap()).unwrap();
+        assert!(
+            proxy.scheme() == "http"
+                && proxy.host_str() == Some("127.0.0.1")
+                && proxy.port().is_some()
+        );
+        let key = p.api_key().unwrap();
+        let client = Client::new(p.resolved_base_url(), key, "claude-fixture").with_provider(p);
+        let messages = [Message::user("Native catalog fixture")];
+        let cancel = CancellationToken::new();
+        let send = || client.stream(&messages, &[], NullHandler, &cancel);
+        let refresh = || crate::model_catalog::refresh_provider(p);
+        refresh().await.unwrap();
+        assert_eq!(
+            send().await.unwrap().message().content.as_deref(),
+            Some("fixture-complete")
+        );
+        let (older, newer) = tokio::join!(biased; refresh(), refresh());
+        older.unwrap();
+        assert!(matches!(newer, Err(LlmError::Http { status: 403, .. })));
+        assert!(matches!(
+            send().await,
+            Err(LlmError::Http { status: 403, .. })
+        ));
+        refresh().await.unwrap();
+        assert_eq!(
+            send().await.unwrap().message().content.as_deref(),
+            Some("fixture-complete")
+        );
+    }
+
+    // The process-wide registry and credential snapshot intentionally outlive a
+    // session. A child tests normal startup without mutating the test runner's
+    // environment, home or credentials. No HTTP requests are made.
+    #[test]
+    fn registered_native_key_and_resume_binding() {
+        const CHILD: &str = "OMS_NATIVE_BINDING_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let p = crate::providers::active();
+            let url = p.resolved_base_url();
+            let current = p.api_key().unwrap();
+            assert!(current == TEST_KEY, "expected the synthetic profile key");
+            let valid = Client::new(&url, &current, "chosen").with_provider(p);
+            assert!(matches!(valid.auth, Auth::NativeAnthropic(_)));
+            assert_eq!(valid.provider_key(), Some(p.session_key().as_str()));
+            assert!(!valid.web_search());
+            assert!(matches!(
+                Client::new(&url, "previous-provider-key", "chosen")
+                    .with_provider(p)
+                    .auth,
+                Auth::InvalidNative
+            ));
+            assert!(matches!(
+                Client::new("https://other.invalid/v1", &current, "chosen")
+                    .with_provider(p)
+                    .auth,
+                Auth::InvalidNative
+            ));
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        for (provider, key_var) in [
+            ("anthropic", "ANTHROPIC_API_KEY"),
+            (
+                "anthropic-gateway",
+                crate::providers::anthropic::GATEWAY_KEY,
+            ),
+        ] {
+            let base = "https://gateway.invalid/account/v1";
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.env_clear();
+            #[cfg(windows)]
+            if let Some(system_root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", system_root);
+            }
+            command
+                .env_remove("ANTHROPIC_API_KEY")
+                .env_remove(crate::providers::anthropic::GATEWAY_KEY)
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("SAKANA_HOME", home.path())
+                .env("SAKANA_PROVIDER", provider)
+                .env(key_var, TEST_KEY)
+                .env(CHILD, "1")
+                .arg("registered_native_key_and_resume_binding")
+                .arg("--nocapture");
+            if provider == "anthropic-gateway" {
+                std::fs::write(
+                    home.path().join("providers.json"),
+                    json!({"providers":[{"builtin":provider,"base_url":base}]}).to_string(),
+                )
+                .unwrap();
+                command
+                    .env(crate::providers::anthropic::KEY_ENDPOINT, base)
+                    .env("ANTHROPIC_API_KEY", "not-the-gateway-key");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated native binding test failed for {provider}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    fn provider(base: &str) -> Provider {
+        serde_json::from_value(json!({"id":"anthropic","base_url":base,"reasoning_efforts":[]}))
+            .unwrap()
+    }
+    fn client(base: &str, key: &str) -> Client {
+        fixture_client(
+            &provider(base),
+            ScopedKey::explicit(base, key).unwrap(),
+            "fixture-model",
+            Options {
+                max_tokens: 2048,
+                thinking: None,
+            },
+        )
+        .unwrap()
+    }
+    fn sse(tool: bool) -> String {
+        let mut frames = vec![
+            json!({"type":"message_start","message":{"type":"message","role":"assistant",
+            "id":"fixture-id","content":[],"usage":{"input_tokens":2}}}),
+        ];
+        let mut blocks = vec![];
+        if tool {
+            blocks.push(json!({"type":"thinking","thinking":"fixture-private","signature":"fixture-opaque"}));
+            blocks.push(
+                json!({"type":"tool_use","id":"call_1","name":"read_file","input":{"path":"a"}}),
+            );
+        } else {
+            blocks.push(json!({"type":"text","text":"fixture reply"}));
+        }
+        for (i, b) in blocks.into_iter().enumerate() {
+            frames.push(json!({"type":"content_block_start","index":i,"content_block":b}));
+            frames.push(json!({"type":"content_block_stop","index":i}));
+        }
+        frames.push(json!({"type":"message_delta","delta":{"stop_reason":if tool {"tool_use"}else{"end_turn"}},"usage":{"output_tokens":3}}));
+        frames.push(json!({"type":"message_stop"}));
+        frames
+            .into_iter()
+            .map(|f| format!("event: {}\ndata: {f}\n\n", f["type"].as_str().unwrap()))
+            .collect()
+    }
+    fn mount(body: String) -> Mock {
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", TEST_KEY))
+            .and(header("anthropic-version", VERSION))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+    }
+    #[tokio::test]
+    async fn native_http_tool_turn_resumes_only_live_private_context() {
+        let server = MockServer::start().await;
+        mount(sse(true))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount(sse(false)).expect(1).mount(&server).await;
+        let c = client(&format!("{}/v1", server.uri()), TEST_KEY);
+        let token = CancellationToken::new();
+        let question = Message::user("Inspect.");
+        let first = c
+            .stream(std::slice::from_ref(&question), &[], NullHandler, &token)
+            .await
+            .unwrap();
+        assert!(first.message().anthropic_state().requires_private_replay);
+        let serialized = serde_json::to_string(first.message()).unwrap();
+        for private in [TEST_KEY, "fixture-private", "fixture-opaque"] {
+            assert!(!serialized.contains(private));
+            assert!(!format!("{first:?}").contains(private));
+        }
+        let result = Message::tool_result("call_1", "result");
+        let restored: Message = serde_json::from_str(&serialized).unwrap();
+        let lost = [
+            question.clone(),
+            restored,
+            result.clone(),
+            Message::user("Also explain"),
+        ];
+        assert!(matches!(
+            c.stream(&lost, &[], NullHandler, &token).await,
+            Err(LlmError::Other(_))
+        ));
+        let live = [question, first.message().clone(), result];
+        let second = c.stream(&live, &[], NullHandler, &token).await.unwrap();
+        assert_eq!(second.message().content.as_deref(), Some("fixture reply"));
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        for r in &received {
+            assert!(!r.headers.contains_key("authorization"));
+            assert!(!r.headers.contains_key("x-session-id"));
+        }
+        let native: Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert_eq!(
+            native["messages"][1]["content"][0]["signature"],
+            "fixture-opaque"
+        );
+        assert_eq!(native["messages"][2]["content"][0]["tool_use_id"], "call_1");
+    }
+
+    #[tokio::test]
+    async fn restart_after_genuine_empty_end_can_change_mode_for_new_user_prompt() {
+        let server = MockServer::start().await;
+        mount(sse(true))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let empty=[
+            json!({"type":"message_start","message":{"type":"message","role":"assistant","id":"confirmed-empty","content":[]}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ].iter().map(|e|format!("data: {e}\n\n")).collect();
+        mount(empty).up_to_n_times(1).expect(1).mount(&server).await;
+        mount(sse(false)).expect(1).mount(&server).await;
+        let base = format!("{}/v1", server.uri());
+        let first = client(&base, TEST_KEY);
+        let cancel = CancellationToken::new();
+        let mut h = vec![Message::user("inspect")];
+        let call = first.stream(&h, &[], NullHandler, &cancel).await.unwrap();
+        h.push(call.message().clone());
+        h.push(Message::tool_result("call_1", "ok"));
+        let end = first.stream(&h, &[], NullHandler, &cancel).await.unwrap();
+        h.push(end.message().clone());
+        let text = serde_json::to_string(&h).unwrap();
+        assert!(!text.contains("fixture-opaque"));
+        let mut resumed: Vec<Message> = serde_json::from_str(&text).unwrap();
+        resumed.push(Message::user("another question"));
+        let second = fixture_client(
+            &provider(&base),
+            ScopedKey::explicit(&base, TEST_KEY).unwrap(),
+            "fixture-model",
+            Options {
+                max_tokens: 2048,
+                thinking: Some(anthropic::Thinking::Adaptive),
+            },
+        )
+        .unwrap();
+        second
+            .stream(&resumed, &[], NullHandler, &cancel)
+            .await
+            .unwrap();
+        let received = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[2].body).unwrap();
+        assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(
+            body["messages"][3]["content"][0]["text"],
+            "another question"
+        );
+        assert!(body["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["type"] != "thinking"));
+    }
+
+    #[tokio::test]
+    async fn native_errors_redact_echoed_bodies_and_do_not_follow_redirects() {
+        let destination = MockServer::start().await;
+        for code in [401, 403, 429, 307] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(code)
+                        .insert_header("location", format!("{}/v1/messages", destination.uri()))
+                        .insert_header("retry-after", "4")
+                        .set_body_string(TEST_KEY),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let c = client(&format!("{}/v1", server.uri()), TEST_KEY);
+            let e = c
+                .stream(
+                    &[Message::user("q")],
+                    &[],
+                    NullHandler,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&e,LlmError::Http{status,body,retry_after} if *status==code && !body.contains(TEST_KEY)
+                && *retry_after==Some(std::time::Duration::from_secs(4)))
+            );
+        }
+        assert!(destination.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn changing_binding_model_or_cancelling_cannot_forward_key() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        let c = client(&format!("{}/v1", a.uri()), TEST_KEY);
+        let wrong = c
+            .clone()
+            .with_provider(&provider(&format!("{}/v1", b.uri())));
+        let same = c
+            .clone()
+            .with_provider(&provider(&format!("{}/v1", a.uri())));
+        let q = [Message::user("inspect")];
+        assert!(same
+            .stream(&q, &[], NullHandler, &CancellationToken::new())
+            .await
+            .is_err());
+        assert!(wrong
+            .stream(&q, &[], NullHandler, &CancellationToken::new())
+            .await
+            .is_err());
+        assert!(c
+            .clone()
+            .with_model("other")
+            .stream(&q, &[], NullHandler, &CancellationToken::new())
+            .await
+            .is_err());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(c
+            .stream(&q, &[], NullHandler, &cancel)
+            .await
+            .unwrap()
+            .message()
+            .tool_calls
+            .is_none());
+        assert!(
+            a.received_requests().await.unwrap().is_empty()
+                && b.received_requests().await.unwrap().is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn real_session_counts_both_consumed_calls_on_output_limit_recovery() {
+        use crate::agent::AgentState;
+        use crate::client::LlmClient;
+        use crate::protocol::EventMsg;
+        use crate::session::{Session, Step, TurnRecovery};
+        let server = MockServer::start().await;
+        let frames = [
+            json!({"type":"message_start","message":{"type":"message","role":"assistant","id":"cut","content":[],
+            "usage":{"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":3}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"cut_call","name":"read_file","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"truncated"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}),
+            json!({"type":"message_stop"}),
+        ];
+        let body = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
+        mount(body).up_to_n_times(1).expect(1).mount(&server).await;
+        mount(sse(false)).expect(1).mount(&server).await;
+        let c = client(&format!("{}/v1", server.uri()), TEST_KEY);
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, mut events) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::Http(c), dir.path());
+        let session = Session::new("native-billing-fixture", agent);
+        let mut messages = vec![Message::user("inspect")];
+        let done = session
+            .stream_step(
+                "native-fixture",
+                &mut messages,
+                Step::Model(&[]),
+                &CancellationToken::new(),
+                Some(&mut TurnRecovery::default()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.message().content.as_deref(), Some("fixture reply"));
+        assert!(done.message().tool_calls.is_none());
+        session.emit_turn_complete("native-fixture");
+        let mut totals = None;
+        while let Ok(e) = events.try_recv() {
+            if let EventMsg::TokenUsage {
+                total_input_tokens,
+                total_output_tokens,
+                total_cached_input_tokens,
+                ..
+            } = e.msg
+            {
+                totals = Some((
+                    total_input_tokens,
+                    total_output_tokens,
+                    total_cached_input_tokens,
+                ));
+            }
+        }
+        assert_eq!(totals, Some((17, 12, 3))); // incomplete (15,9,3) plus successful (2,3,0).
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        let retry: Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert!(!retry.to_string().contains("cut_call"));
+        assert!(!retry.to_string().contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_after_real_socket_delivers_partial_arguments_returns_no_calls() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        struct Reached(Option<oneshot::Sender<()>>);
+        impl LlmStreamHandler for Reached {
+            fn on_message_delta(&mut self, text: &str) -> anyhow::Result<()> {
+                if text == "fixture-ready" {
+                    self.0.take().unwrap().send(()).unwrap();
+                }
+                Ok(())
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (release, held) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut read = BufReader::new(&mut sock);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(read.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut response = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            for event in [
+                json!({"type":"message_start","message":{"type":"message","role":"assistant","id":"mid","content":[]}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"never","name":"noop","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"fixture-ready"}}),
+            ] {
+                use std::fmt::Write;
+                writeln!(response, "data: {event}\n").unwrap();
+            }
+            sock.write_all(response.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            let _ = held.await;
+        });
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let (tx, rx) = oneshot::channel();
+        let c = client(&base, TEST_KEY);
+        let request = tokio::spawn(async move {
+            c.stream(&[Message::user("inspect")], &[], Reached(Some(tx)), &token)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        cancel.cancel();
+        let reply = request.await.unwrap().unwrap();
+        assert!(
+            reply.message().tool_calls.is_none()
+                && reply.message().anthropic_state().replay.is_none()
+        );
+        let _ = release.send(());
+        peer.await.unwrap();
+    }
+
+    #[test]
+    fn official_and_explicit_keys_have_no_ambient_fallback() {
+        let k = ScopedKey::official(TEST_KEY).unwrap();
+        assert_eq!(k.endpoint, OFFICIAL);
+        assert!(k.key.is_sensitive());
+        assert!(fixture_client(
+            &provider("https://custom.invalid/v1"),
+            k,
+            "fixture",
+            Options {
+                max_tokens: 100,
+                thinking: None
+            }
+        )
+        .is_err());
+        assert!(ScopedKey::explicit("https://custom.invalid/v1", "").is_err());
+        for bad in [
+            "https://user:password@custom.invalid/v1",
+            "https://custom.invalid/v1?key=echo",
+            "https://custom.invalid/v1#secret",
+            "http://nonlocal.invalid/v1",
+        ] {
+            assert!(ScopedKey::explicit(bad, TEST_KEY).is_err());
+        }
+    }
+}

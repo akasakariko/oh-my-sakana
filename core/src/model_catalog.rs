@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Once, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, Once, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +67,9 @@ pub struct ModelMetadata {
 pub(crate) struct CatalogEntry {
     #[serde(flatten)]
     pub(crate) model: ModelMetadata,
+    /// Fresh native output bound. Never authorize a request from a disk catalog.
+    #[serde(skip)]
+    pub(crate) anthropic_output: Option<u32>,
     /// Optional human-readable catalog name, independent of the wire ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
@@ -81,6 +84,7 @@ impl From<ModelMetadata> for CatalogEntry {
     fn from(model: ModelMetadata) -> Self {
         Self {
             model,
+            anthropic_output: None,
             name: None,
             reasoning_efforts: None,
             default_effort: None,
@@ -130,6 +134,7 @@ impl CatalogEntry {
             reasoning_efforts
         });
         Ok(Self {
+            anthropic_output: None,
             model: ModelMetadata {
                 id: item.id.trim().to_owned(),
                 context_window: item.context_window.as_u64().filter(|&w| w > 0),
@@ -175,6 +180,42 @@ pub async fn refresh_provider(provider: &providers::Provider) -> Result<Vec<Stri
     store_fetch(provider, &provider.api_key().unwrap_or_default()).await
 }
 
+// Only native Messages catalogs gate inference by this explicit revocation
+// policy. One async gate per (account, endpoint), never across providers.
+// Weak entries avoid retaining every credential ever rotated in this process.
+type NativeGate = tokio::sync::Mutex<()>;
+static NATIVE_DISCOVERY: Mutex<BTreeMap<String, Weak<NativeGate>>> = Mutex::new(BTreeMap::new());
+
+fn native_gate(scope: &str) -> Arc<NativeGate> {
+    let mut gates = NATIVE_DISCOVERY.lock().unwrap();
+    gates.retain(|_, guard| guard.strong_count() != 0);
+    if let Some(gate) = gates.get(scope).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(NativeGate::new(()));
+    gates.insert(scope.to_owned(), Arc::downgrade(&gate));
+    gate
+}
+
+/// Mark old rows display-only before the request. A denial, timeout or
+/// cancellation can never leave the last successful lookup as an admission.
+/// Serializing the full refresh through publication prevents a slow older
+/// success from overwriting a newer rejection for the same account.
+pub(crate) async fn discover_anthropic(
+    provider: &providers::Provider,
+    key: &str,
+) -> Result<Vec<CatalogEntry>, LlmError> {
+    let scope = catalog_key(provider, Some(key));
+    let gate = native_gate(&scope);
+    let _refresh = gate.lock().await;
+    if let Some(previous) = MODELS.write().unwrap().get_mut(scope.as_ref()) {
+        previous.live = false;
+    }
+    let rows = providers::anthropic::list(provider, key).await?;
+    update_provider(scope, rows.clone());
+    Ok(rows)
+}
+
 pub(crate) async fn store_fetch(
     provider: &providers::Provider,
     key: &str,
@@ -186,7 +227,11 @@ pub(crate) async fn store_fetch(
         ));
     }
     let ids = fetched.iter().map(|m| m.model.id.clone()).collect();
-    update_provider(catalog_key(provider, Some(key)), fetched);
+    // Native rows are published under their serialized refresh guard, not
+    // here after the guard has been released.
+    if !provider.is_anthropic() {
+        update_provider(catalog_key(provider, Some(key)), fetched);
+    }
     Ok(ids)
 }
 
@@ -204,7 +249,7 @@ fn catalog_key<'a>(
     provider: &'a providers::Provider,
     key: Option<&str>,
 ) -> std::borrow::Cow<'a, str> {
-    if provider.preset == Some(providers::Preset::OpenRouter) {
+    if provider.requires_live_model_catalog() {
         std::borrow::Cow::Owned(key.map_or_else(
             || provider.session_key(),
             |k| provider.session_key_for(&provider.resolved_base_url(), Some(k)),

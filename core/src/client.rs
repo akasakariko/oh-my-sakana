@@ -8,6 +8,7 @@ use anyhow::Context;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+mod anthropic;
 pub(crate) mod error;
 mod glm;
 pub(crate) mod http;
@@ -325,6 +326,11 @@ impl LlmClient {
     }
 
     pub fn with_retry_schedule(self, retry_schedule: StdSchedule) -> Self {
+        // A native Messages POST is not idempotent, even if the connection
+        // breaks before OMS sees the first response event.
+        if matches!(&self, Self::Http(client) if client.native_messages()) {
+            return self;
+        }
         Self::Retryable(retryable::Retryable::from_parts(
             Box::new(self),
             retry_schedule,
@@ -332,6 +338,11 @@ impl LlmClient {
     }
 
     pub fn with_retry(self) -> Self {
+        // A native Messages POST is not idempotent, even if the connection
+        // breaks before OMS sees the first response event.
+        if matches!(&self, Self::Http(client) if client.native_messages()) {
+            return self;
+        }
         Self::Retryable(retryable::Retryable::new(self))
     }
 

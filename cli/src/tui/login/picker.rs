@@ -36,6 +36,8 @@ pub(in crate::tui) async fn choose(
                 "builtin/glm" => "GLM / Z.AI International (standard API)",
                 "builtin/glm-cn" => "GLM / Zhipu China (standard API)",
                 "builtin/openrouter" => "OpenRouter API",
+                "builtin/anthropic" => "Anthropic API",
+                "builtin/anthropic-gateway" => "Anthropic-compatible gateway",
                 "builtin/openai" => "OpenAI API",
                 "builtin/deepseek" => "DeepSeek",
                 "builtin/vercel-token-pass" => "Vercel Token Pass",

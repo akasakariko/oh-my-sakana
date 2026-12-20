@@ -3,7 +3,7 @@
 mod api_login;
 mod presets;
 pub use api_login::api_login_choices;
-pub(crate) use presets::Preset;
+pub(crate) use presets::{anthropic, Preset};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -196,6 +196,8 @@ impl Provider {
                 "chatgpt-{}",
                 crate::chatgpt::account().unwrap_or_default()
             ))
+        } else if self.anthropic_gateway() {
+            Cow::Borrowed("builtin/anthropic-gateway")
         } else if let Some(preset) = self.preset {
             Cow::Borrowed(preset.cache_key())
         } else {
@@ -228,7 +230,12 @@ impl Provider {
         h.update([0]);
         h.update(endpoint);
         h.update(key.as_bytes());
-        format!("{namespace}@api-v1:{:x}", h.finalize())
+        let protocol = if self.is_anthropic() {
+            "anthropic-messages/"
+        } else {
+            ""
+        };
+        format!("{protocol}{namespace}@api-v1:{:x}", h.finalize())
     }
 
     /// A safe initial wire slug for explicitly enabled built-ins.
@@ -238,7 +245,7 @@ impl Provider {
 
     /// This provider authorizes the model and its selectable efforts using the key's live catalog.
     pub fn requires_live_model_catalog(&self) -> bool {
-        self.preset == Some(Preset::OpenRouter)
+        matches!(self.preset, Some(Preset::OpenRouter | Preset::Anthropic))
     }
 
     /// A live, account-scoped negative is authoritative, even if a disk picker entry remains.
@@ -258,9 +265,24 @@ impl Provider {
         matches!(self.preset, Some(Preset::MiniMax(p)) if p.is_plan())
     }
 
+    pub(crate) fn is_anthropic(&self) -> bool {
+        self.preset == Some(Preset::Anthropic)
+    }
+
+    pub(crate) fn anthropic_gateway(&self) -> bool {
+        self.is_anthropic()
+            && self.id == "anthropic-gateway"
+            && self.env_keys.api_key.as_deref() == Some(anthropic::GATEWAY_KEY)
+            && self.base_url != anthropic::OFFICIAL
+    }
+
     /// Dedicated API key required by this built-in; custom endpoints may be keyless.
     pub fn required_api_key_env(&self) -> Option<&'static str> {
-        self.preset.map(Preset::key_env)
+        if self.anthropic_gateway() {
+            Some(anthropic::GATEWAY_KEY)
+        } else {
+            self.preset.map(Preset::key_env)
+        }
     }
 
     /// Qualified picker/persistence reference in multi-provider setups.
@@ -312,8 +334,10 @@ impl Provider {
 
     /// An old or absent Go cache is not evidence against an explicit preference.
     pub fn needs_effort_catalog(&self, model_id: &str, level: Option<&str>) -> bool {
-        matches!(self.preset, Some(Preset::OpenCodeGo | Preset::OpenRouter))
-            && crate::model_catalog::effort_needs_discovery(self, model_id, level)
+        matches!(
+            self.preset,
+            Some(Preset::OpenCodeGo | Preset::OpenRouter | Preset::Anthropic)
+        ) && crate::model_catalog::effort_needs_discovery(self, model_id, level)
     }
 
     /// The efforts `model_id` accepts: its own list, else the provider's.
@@ -324,7 +348,10 @@ impl Provider {
         if let Some(efforts) = self.preset.and_then(|p| p.offline_efforts(model_id)) {
             return Cow::Owned(efforts);
         }
-        if matches!(self.preset, Some(Preset::OpenCodeGo | Preset::OpenRouter)) {
+        if matches!(
+            self.preset,
+            Some(Preset::OpenCodeGo | Preset::OpenRouter | Preset::Anthropic)
+        ) {
             return Cow::Owned(
                 crate::model_catalog::read_provider_model(self, model_id, |entry| {
                     entry.reasoning_efforts.clone()
@@ -389,6 +416,9 @@ impl Provider {
                     }
                 })
                 .collect());
+        }
+        if self.is_anthropic() {
+            return crate::model_catalog::discover_anthropic(self, api_key).await;
         }
         if let Some(entries) = self.preset.and_then(Preset::offline_catalog) {
             return Ok(entries);
@@ -528,6 +558,18 @@ impl Provider {
 
     /// Return API key from the environment variable, if configured.
     pub fn api_key_from_env(&self) -> Option<String> {
+        if self.anthropic_gateway()
+            && std::env::var(anthropic::KEY_ENDPOINT).as_deref() != Ok(self.base_url.as_str())
+        {
+            return None;
+        }
+        // Never use an official key with a changed/pseudo-native destination.
+        if self.is_anthropic()
+            && !self.anthropic_gateway()
+            && (self.id != "anthropic" || self.resolved_base_url() != anthropic::OFFICIAL)
+        {
+            return None;
+        }
         self.env_keys
             .api_key
             .as_ref()
@@ -716,6 +758,21 @@ pub fn check_startup_preference() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Before native Anthropic was registered, OpenRouter already accepted
+// `anthropic/<model>` as an exact wire ID. Only a selected pinned router or
+// an explicitly declared literal on a selected custom profile proves that
+// legacy destination. An unrelated singleton or stale disk catalog does not.
+fn owns_native_looking_literal(
+    p: &Provider,
+    prefix: &str,
+    reference: &str,
+    selected: bool,
+) -> bool {
+    selected
+        && (p.preset == Some(Preset::OpenRouter) && prefix == "anthropic"
+            || p.preset.is_none() && !p.is_chatgpt() && p.model_override.contains_key(reference))
+}
+
 /// Split the provider prefix only once; the rest is the exact wire slug.
 pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
     check()?;
@@ -729,6 +786,15 @@ pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
         // A configured ID (including a pre-existing custom "openrouter" alias)
         // is an explicit destination. Only an unmatched prefix could otherwise
         // fall through to an unrelated singleton as a literal wire slug.
+        if matches!(prefix, "anthropic" | "anthropic-gateway") {
+            let selected = active();
+            let explicit_target = configured().len() == 1
+                || std::env::var("SAKANA_PROVIDER").as_deref() == Ok(selected.id.as_str())
+                || preferred_provider().is_some_and(|p| p == selected);
+            anyhow::ensure!(!slug.is_empty() && owns_native_looking_literal(selected,prefix,reference,explicit_target),
+                "No unambiguous Anthropic destination. Choose /model, enable Anthropic API, or qualify the full literal ID with the intended gateway's provider ID.");
+            return Ok((selected, reference));
+        }
         anyhow::ensure!(
             prefix != Preset::OpenRouter.id(),
             "OpenRouter is not enabled; choose /login → OpenRouter API or set SAKANA_PROVIDER=openrouter. For a literal gateway model ID, qualify it with that gateway's provider ID."
@@ -741,6 +807,42 @@ pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
     Ok((active(), reference))
 }
 
+/// Resolve an explicit interactive `/model` against the session on screen.
+/// A restored conversation's provider is not the process startup default.
+pub fn resolve_session_input<'a>(
+    current: &str,
+    reference: &'a str,
+) -> anyhow::Result<(&'static Provider, &'a str)> {
+    check()?;
+    let text = reference.trim();
+    let Some((prefix, remainder)) = text.split_once('/') else {
+        return resolve_input(text);
+    };
+    if !matches!(prefix, "anthropic" | "anthropic-gateway")
+        || configured().iter().any(|p| p.id == prefix)
+    {
+        // A registered provider prefix is an intentional switch.
+        return resolve_input(text);
+    }
+    // Slash-bearing wire slugs are recorded with the provider's prefix. An
+    // old bare model in a multi-provider UI cannot establish an account.
+    let bound = current
+        .split_once('/')
+        .and_then(|(id, slug)| configured().iter().find(|p| p.id == id).map(|p| (p, slug)))
+        .or_else(|| match configured() {
+            [only] => Some((only, current)),
+            _ => None,
+        });
+    if let Some((provider, prior)) = bound {
+        if !remainder.is_empty()
+            && (prior == text || owns_native_looking_literal(provider, prefix, text, true))
+        {
+            return Ok((provider, text));
+        }
+    }
+    anyhow::bail!("Cannot attribute this model to the current session. Choose /model or qualify the full wire ID with its provider.")
+}
+
 /// Resolve human input before converting it into an unambiguous internal
 /// reference. Older configurations sent the entire model string on the wire.
 pub fn resolve_input(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
@@ -748,10 +850,12 @@ pub fn resolve_input(reference: &str) -> anyhow::Result<(&'static Provider, &str
     let text = reference.trim();
     if slug != text {
         if slug.starts_with("openrouter/") && provider.id != Preset::OpenRouter.id() {
-            // Explicit generic/openrouter/author/model forces this gateway;
-            // do not reattach the already-consumed generic provider prefix.
+            // Preserve the pre-existing OpenRouter qualification behavior.
             return Ok((provider, slug));
         }
+        let nested_native = ["anthropic", "anthropic-gateway"].iter().any(|id| {
+            provider.id != *id && slug.strip_prefix(id).is_some_and(|s| s.starts_with('/'))
+        });
         let catalog = crate::model_catalog::model_ids_for(provider);
         let known =
             |id: &str| catalog.iter().any(|s| s == id) || provider.model_override.contains_key(id);
@@ -760,7 +864,8 @@ pub fn resolve_input(reference: &str) -> anyhow::Result<(&'static Provider, &str
         // A repeated provider prefix explicitly qualifies that literal slug.
         if !known(slug)
             && (known(text)
-                || configured().len() == 1
+                || !nested_native
+                    && configured().len() == 1
                     && provider.preset.is_none()
                     && !provider.is_chatgpt()
                     && catalog.is_empty()
@@ -782,6 +887,7 @@ pub(crate) fn api_key_envs() -> &'static [String] {
             .flatten()
             .flat_map(api_key_envs_in)
             .chain(Preset::ALL.into_iter().map(|p| p.key_env().to_owned()))
+            .chain(std::iter::once(anthropic::GATEWAY_KEY.to_owned()))
             .collect()
     });
     &NAMES
@@ -847,7 +953,9 @@ fn parse_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
     anyhow::ensure!(!entries.is_empty(), "it lists no providers");
     let mut providers = Vec::<Provider>::with_capacity(entries.len());
     for entry in entries {
-        let provider: Provider = if let Some(builtin) = entry.get("builtin") {
+        let provider: Provider = if entry["builtin"] == "anthropic-gateway" {
+            anthropic::gateway(&entry)?
+        } else if let Some(builtin) = entry.get("builtin") {
             let name = builtin.as_str().context("builtin must name a provider")?;
             anyhow::ensure!(
                 entry.as_object().is_some_and(|o| o.len() == 1),
@@ -879,6 +987,10 @@ fn parse_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
         );
         if let Some(key) = &provider.env_keys.api_key {
             anyhow::ensure!(
+                (!key.eq_ignore_ascii_case("ANTHROPIC_API_KEY") && !key.eq_ignore_ascii_case(anthropic::GATEWAY_KEY)) || provider.is_anthropic(),
+                "Anthropic credential variables are reserved for their explicitly bound native profiles"
+            );
+            anyhow::ensure!(
                 !providers
                     .iter()
                     .any(|p| p.env_keys.api_key.as_ref() == Some(key)),
@@ -906,6 +1018,52 @@ mod tests {
         let path = dir.path().join(PROVIDERS_FILE);
         std::fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn anthropic_namespace_requires_current_native_or_proven_legacy_destination() {
+        let literal = "anthropic/claude-example";
+        let router = Preset::OpenRouter.provider();
+        assert!(owns_native_looking_literal(
+            &router,
+            "anthropic",
+            literal,
+            true
+        ));
+        assert!(!owns_native_looking_literal(
+            &router,
+            "anthropic",
+            literal,
+            false
+        ));
+        let mut gateway = bundled().clone();
+        assert!(!owns_native_looking_literal(
+            &gateway,
+            "anthropic",
+            literal,
+            true
+        ));
+        gateway
+            .model_override
+            .insert(literal.into(), serde_json::json!({}));
+        assert!(owns_native_looking_literal(
+            &gateway,
+            "anthropic",
+            literal,
+            true
+        ));
+        assert!(!owns_native_looking_literal(
+            &gateway,
+            "anthropic",
+            "anthropic/other",
+            true
+        ));
+        assert!(!owns_native_looking_literal(
+            &gateway,
+            "anthropic",
+            literal,
+            false
+        ));
     }
 
     #[test]

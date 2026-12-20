@@ -1,6 +1,7 @@
 //! Opt-in, pinned integrations for coding coding providers.
 //! Keep routing quirks here: no CLI switch should guess a provider from a model name.
 
+pub mod anthropic;
 mod glm;
 mod minimax;
 mod moonshot;
@@ -16,6 +17,7 @@ use crate::client::LlmError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Preset {
+    Anthropic,
     OpenAi,
     MiniMax(Profile),
     Moonshot,
@@ -30,7 +32,7 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 14] = [
+    pub(super) const ALL: [Self; 15] = [
         Self::OpenAi,
         Self::DeepSeek,
         Self::OpenCodeGo,
@@ -45,6 +47,7 @@ impl Preset {
         Self::Glm,
         Self::GlmChina,
         Self::OpenRouter,
+        Self::Anthropic,
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -53,6 +56,7 @@ impl Preset {
 
     pub(super) const fn id(self) -> &'static str {
         match self {
+            Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::MiniMax(profile) => profile.id(),
             Self::Moonshot => "moonshot",
@@ -71,6 +75,7 @@ impl Preset {
     /// cannot populate the pinned service's model cache or saved selection.
     pub(super) const fn cache_key(self) -> &'static str {
         match self {
+            Self::Anthropic => "builtin/anthropic",
             Self::OpenAi => "builtin/openai",
             Self::MiniMax(profile) => profile.namespace(),
             Self::Moonshot => "builtin/moonshot",
@@ -91,6 +96,7 @@ impl Preset {
 
     pub(super) const fn key_env(self) -> &'static str {
         match self {
+            Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::OpenAi => "OPENAI_API_KEY",
             Self::MiniMax(profile) => profile.key_env(),
             Self::Moonshot => "MOONSHOT_API_KEY",
@@ -107,6 +113,7 @@ impl Preset {
 
     const fn base_url(self) -> &'static str {
         match self {
+            Self::Anthropic => anthropic::OFFICIAL,
             Self::OpenAi => "https://api.openai.com/v1",
             Self::MiniMax(profile) => profile.base_url(),
             Self::Moonshot => "https://api.moonshot.ai/v1",
@@ -123,6 +130,7 @@ impl Preset {
 
     pub(super) const fn default_model(self) -> &'static str {
         match self {
+            Self::Anthropic => "claude-sonnet-5-5",
             Self::OpenAi => "gpt-5",
             Self::MiniMax(_) => minimax::MODELS[0],
             Self::Moonshot | Self::MoonshotChina => moonshot::MODELS[0],
@@ -148,6 +156,7 @@ impl Preset {
                 | Self::MoonshotChina
                 | Self::Glm
                 | Self::GlmChina
+                | Self::Anthropic
                 | Self::OpenAi
                 | Self::OpenCodeGo
                 | Self::CommandCodeGoat
@@ -170,7 +179,8 @@ impl Preset {
             Self::MiniMax(_) => Some(minimax::catalog()),
             Self::Moonshot | Self::MoonshotChina => Some(moonshot::catalog()),
             Self::Glm | Self::GlmChina => Some(glm::catalog()),
-            Self::OpenAi
+            Self::Anthropic
+            | Self::OpenAi
             | Self::DeepSeek
             | Self::OpenCodeGo
             | Self::CommandCodeGoat
@@ -184,7 +194,8 @@ impl Preset {
             Self::MiniMax(_) => (&minimax::MODELS, &minimax::EFFORTS),
             Self::Moonshot | Self::MoonshotChina => (&moonshot::MODELS, &moonshot::EFFORTS),
             Self::Glm | Self::GlmChina => (&glm::MODELS, &glm::EFFORTS),
-            Self::OpenAi
+            Self::Anthropic
+            | Self::OpenAi
             | Self::DeepSeek
             | Self::OpenCodeGo
             | Self::CommandCodeGoat
@@ -207,6 +218,7 @@ impl Preset {
             | Self::MoonshotChina
             | Self::Glm
             | Self::GlmChina
+            | Self::Anthropic
             | Self::OpenAi
             | Self::DeepSeek
             | Self::CommandCodeGoat
@@ -217,6 +229,7 @@ impl Preset {
     /// Translate live provider catalog records into the common /models shape.
     pub(super) fn normalize_model(self, item: &mut Value) -> bool {
         let window = match self {
+            Self::Anthropic => return false, // Native Models API uses x-api-key.
             Self::OpenAi | Self::DeepSeek => return true,
             Self::MiniMax(_)
             | Self::Moonshot
@@ -316,6 +329,7 @@ impl Preset {
             Self::Moonshot | Self::MoonshotChina => moonshot::validate_key(key),
             Self::Glm
             | Self::GlmChina
+            | Self::Anthropic
             | Self::OpenAi
             | Self::DeepSeek
             | Self::OpenCodeGo
@@ -351,6 +365,7 @@ impl Preset {
             | Self::MoonshotChina
             | Self::Glm
             | Self::GlmChina
+            | Self::Anthropic
             | Self::OpenAi
             | Self::DeepSeek
             | Self::CommandCodeGoat
@@ -378,6 +393,11 @@ impl Preset {
         key: &str,
         effort: Option<&str>,
     ) -> Result<(), LlmError> {
+        if self == Self::Anthropic {
+            return Err(LlmError::Other(
+                "Anthropic requires the native Messages transport".into(),
+            ));
+        }
         if self == Self::OpenRouter {
             return openrouter::validate_model(&self.provider(), model, key, effort).await;
         }

@@ -23,8 +23,13 @@ use crate::constants::llm_api::HTTP2_RESPONSE_HEADERS_TIMEOUT as RESPONSE_HEADER
 use crate::constants::llm_api::STREAM_IDLE_TIMEOUT;
 use crate::retry::TimeoutOrCancelled;
 
+#[path = "anthropic_transport.rs"]
+pub(in crate::client) mod anthropic_transport;
+
 #[derive(Clone)]
 enum Auth {
+    NativeAnthropic(anthropic_transport::Native),
+    InvalidNative,
     ApiKey(String),
     ChatGpt,
 }
@@ -33,6 +38,7 @@ impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ApiKey(_) => "ApiKey",
+            Self::InvalidNative | Self::NativeAnthropic(_) => "AnthropicApiKey",
             Self::ChatGpt => "ChatGPT",
         })
     }
@@ -167,7 +173,8 @@ impl Client {
 
     /// Whether the `web_search` tool rides each request.
     pub fn web_search(&self) -> bool {
-        self.enable_web_search
+        !self.native_messages()
+            && self.enable_web_search
             && self
                 .preset
                 .is_none_or(|p| p.supports_web_search(&self.model))
@@ -193,12 +200,42 @@ impl Client {
         })
     }
 
+    pub(super) fn native_messages(&self) -> bool {
+        matches!(self.auth, Auth::NativeAnthropic(_) | Auth::InvalidNative)
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         Some(&self.model)
     }
 
     pub fn with_provider(mut self, provider: &crate::providers::Provider) -> Self {
+        if matches!(self.auth, Auth::InvalidNative) {
+            return self;
+        }
+        if let Auth::NativeAnthropic(native) = &mut self.auth {
+            // Never turn an already scoped native key into generic Bearer auth or
+            // transfer it when a stale client is rebound by a frontend.
+            native.invalidate_binding();
+            return self;
+        }
         self.preset = provider.preset;
+        if provider.is_anthropic() {
+            self.catalog_ref = Some(format!("{}/{}", provider.id, self.model));
+            self.provider_key = None;
+            self.auth = match anthropic_transport::Native::bind(
+                provider,
+                &self.base_url,
+                &self.auth,
+                &self.model,
+            ) {
+                Ok(native) => {
+                    self.provider_key = Some(native.session_key().to_owned());
+                    Auth::NativeAnthropic(native)
+                }
+                Err(_) => Auth::InvalidNative,
+            };
+            return self;
+        }
         if let Some(preset) = self.preset {
             // Embedded clients may not have a parent conversation. Each bound
             // client gets its own stable fallback; sessions override it on every turn.
@@ -209,7 +246,7 @@ impl Client {
         self.catalog_ref = Some(format!("{}/{}", provider.id, self.model));
         let api_key = match &self.auth {
             Auth::ApiKey(key) => Some(key.as_str()),
-            Auth::ChatGpt => None,
+            Auth::ChatGpt | Auth::InvalidNative | Auth::NativeAnthropic(_) => None,
         };
         self.provider_key = Some(provider.session_key_for(&self.base_url, api_key));
         self
@@ -428,6 +465,18 @@ impl Client {
             messages.to_vec()
         };
         Box::pin(async move {
+            if matches!(self.auth, Auth::InvalidNative) {
+                return Err(LlmError::Other(
+                    "Anthropic endpoint or credentials changed; select the matching /login profile"
+                        .into(),
+                ));
+            }
+            if let Auth::NativeAnthropic(native) = &self.auth {
+                return anthropic_transport::stream(
+                    self, native, &messages, &tools, handler, &cancel,
+                )
+                .await;
+            }
             if let (Some(preset), Auth::ApiKey(key)) = (self.preset, &self.auth) {
                 tokio::select! {
                     biased;
@@ -453,6 +502,9 @@ impl Client {
                 Auth::ChatGpt => crate::chatgpt::authorize(request).await?,
                 Auth::ApiKey(key) if !key.trim().is_empty() => request.bearer_auth(key),
                 Auth::ApiKey(_) => request,
+                Auth::InvalidNative | Auth::NativeAnthropic(_) => {
+                    return Err(LlmError::Other("invalid native transport binding".into()))
+                }
             };
             let request = self.with_session_headers(request);
             let mut reply = crate::local_trace::model_request(

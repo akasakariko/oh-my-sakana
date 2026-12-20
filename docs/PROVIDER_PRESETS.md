@@ -1,10 +1,11 @@
 # Named API providers
 
-Use a provider's own API key. These are opt-in Responses integrations, not
+Use a provider's own API key. These are opt-in API integrations, not
 browser sign-ins. No additional proxy, SDK, or API key in a config file is needed.
 
 | Built-in ID | API key variable | Example model (wire ID) |
 | --- | --- | --- |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
 | `vercel-token-pass` | `AI_GATEWAY_API_KEY` | `zai/glm-5.3` |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
 | `opencode-go` | `OPENCODE_API_KEY` | `kimi-k3` |
@@ -204,3 +205,56 @@ If a saved model disappears, OMS keeps its identity and prompts you to use
 `/model`. An explicit `--effort` that is not offered fails before inference. Each new process verifies the chosen model for the current key before
 sending a prompt. An unavailable catalog or unsupported model is an error, not
 a reason to drop tools, switch models, or use another provider's credentials.
+
+## Anthropic Messages
+
+Select **/login → API key → Anthropic API**. Confirm `ANTHROPIC_API_KEY`
+or type a key at the masked prompt; then use **/model** to select a Claude
+model from your account. This uses metered API access, not a Claude subscription.
+If native Anthropic and OpenRouter are both registered, use
+`anthropic/<model>` for native Messages and `openrouter/anthropic/<model>`
+for OpenRouter's full wire ID. A saved session keeps its own provider.
+For a headless smoke test, select the same exact model shown by your catalog:
+
+```sh
+export SAKANA_PROVIDER=anthropic
+# Set ANTHROPIC_API_KEY through your usual secret manager.
+oms --model claude-sonnet-5-5 exec 'Read README.md and summarize it in one sentence.'
+oms exec --resume SESSION_ID 'Which file did you read?'
+```
+
+The [native catalog](https://platform.claude.com/docs/en/api/models/list)
+must report a non-retired Claude model, its input and output limits, and thinking
+capabilities. Unknown model lines and incomplete records are excluded rather than
+guessed. OMS caps output at the smaller of the reported limit and 8,192 tokens.
+It omits `thinking` by default. When offered for the selected model, use
+`/effort adaptive`, `enabled` (a manual budget of up to 2,048 tokens), or
+`disabled`. These are [thinking modes](https://platform.claude.com/docs/en/build-with-claude/thinking),
+not qualitative effort levels. Private blocks and signatures are kept in memory
+for the tool round, not saved as reasoning text. A fresh process can replay the
+visible history and tool results of a **completed** round. If it would need
+lost private state from an unfinished round, OMS refuses the continuation;
+start a fresh session. This profile supports text and local function tools, not
+image inputs or hosted web search.
+
+### Anthropic-compatible HTTPS gateway
+
+Add a **separate** entry to the `providers` array in `~/.sakana/providers.json`.
+Replace the sample URL with the exact API base, including the complete path
+up to (but excluding) `/messages`, with no trailing slash:
+
+```json
+{"builtin":"anthropic-gateway","base_url":"https://gateway.example/tenant-a/v1"}
+```
+
+Choose **/login → API key → Anthropic-compatible gateway** and enter the
+gateway's key. Alternatively set `SAKANA_PROVIDER=anthropic-gateway`,
+`OMS_ANTHROPIC_GATEWAY_KEY_ENDPOINT=https://gateway.example/tenant-a/v1`
+and `OMS_ANTHROPIC_GATEWAY_API_KEY` through your secret manager. Changing the
+host, port or path requires reauthorizing the destination. Gateway inference
+and its `/models` discovery both require Anthropic's native protocol. Gateway
+catalog entries must additionally declare `capabilities.tools.supported: true`
+for **client-defined function tools**. This is an OMS gateway requirement,
+not a field required of the official Models API. A server-tool flag or a missing
+or malformed declaration does not authorize inference. The official API key, generic `SAKANA_BASE_URL`, unrelated provider keys and HTTP
+redirects are never used as a fallback.

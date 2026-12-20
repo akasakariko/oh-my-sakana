@@ -180,7 +180,7 @@ impl Provider {
                 "no existing credential for this provider"
             );
         }
-        if let Some(preset) = self.preset {
+        if let Some(preset) = self.preset.filter(|_| !self.anthropic_gateway()) {
             remember_activation(preset.id())?;
         }
         register_login(self)
@@ -200,6 +200,24 @@ fn persist_keys() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn anthropic_key_slots_isolate_official_and_each_gateway_path() {
+        let official = Preset::Anthropic.provider();
+        let configured = |base| {
+            super::super::anthropic::gateway(
+                &serde_json::json!({"builtin":"anthropic-gateway","base_url":base}),
+            )
+            .unwrap()
+        };
+        let a = configured("https://gateway.invalid/tenant-a/v1");
+        let b = configured("https://gateway.invalid/tenant-b/v1");
+        let c = configured("https://gateway.invalid:8443/tenant-a/v1");
+        let slots: std::collections::BTreeSet<_> = [official, a, b, c]
+            .map(|p| p.login_slot().unwrap())
+            .into_iter()
+            .collect();
+        assert_eq!(slots.len(), 4);
+    }
     #[test]
     fn credentials_follow_transport_not_display_name() {
         let pinned = Preset::DeepSeek.provider();

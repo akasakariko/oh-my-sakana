@@ -13,7 +13,7 @@ use super::{App, Block};
 /// spawn, like the policy), which would kill the running turn.
 pub(super) fn run(app: &mut App, args: &str) {
     if !args.is_empty() {
-        match sakanacode_core::providers::resolve_input(args) {
+        match sakanacode_core::providers::resolve_session_input(&app.model, args) {
             Ok((provider, slug)) => {
                 app.apply_model_choice(provider.reference(slug));
             }
@@ -156,7 +156,7 @@ impl App {
         if sakanacode_core::providers::selection(&model)
             .is_ok_and(|(p, slug)| p.excludes_model(slug))
         {
-            self.note(format!("· Cannot select {model}: it is not in this key's tool-capable Responses catalog. Choose another model from /model."));
+            self.note(format!("· Cannot select {model}: it is not in this key's current tool-capable model catalog. Choose another model from /model."));
             return;
         }
         if sakanacode_core::providers::configured().len() > 1
