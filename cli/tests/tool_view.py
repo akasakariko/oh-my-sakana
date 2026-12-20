@@ -161,6 +161,79 @@ def markers(binary, root, port):
             see(f"{list_marker} Ran  cancelled")
 
 
+class GroupFixture(Fixture):
+    """Pause the provider between responses so the inline group stays live for F3."""
+    def do_POST(self):
+        if self.path != "/responses":
+            return self.send_error(404)
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.step += 1
+
+        def tool(index, call_id, name, **args):
+            return {"type": "response.output_item.done", "output_index": index, "item": {
+                "type": "function_call", "call_id": call_id, "name": name,
+                "arguments": json.dumps(args)}}
+
+        if self.server.step == 1:
+            events = [tool(0, "write-a", "write_file", path="alpha.txt", content="first"),
+                      tool(1, "write-b", "write_file", path="beta.txt", content="second")]
+        elif self.server.step == 2:
+            self.server.results = {i["call_id"]: i["output"] for i in body["input"]
+                                   if i.get("type") == "function_call_output"}
+            if not self.server.release.wait(90):
+                return self.send_error(504)
+            events = [tool(0, "missing", "read_file", path="missing.txt")]
+        else:
+            events = [{"type": "response.output_text.delta", "delta": "group-finished"}]
+        events.append({"type": "response.completed", "response": {}})
+        self.reply("text/event-stream", "".join("data: " + json.dumps(e) + "\n\n"
+                                                for e in events).encode())
+
+
+def groups(binary, root, server):
+    work, config = root / "work", root / "config"
+    work.mkdir()
+    config.mkdir()
+    (work / ".sakana").mkdir()
+    (work / ".sakana/config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
+    (config / "providers.json").write_text(json.dumps({"providers": [{
+        "id": "local", "base_url": f"http://127.0.0.1:{server.server_port}",
+        "reasoning_efforts": ["low"]}]}))
+    env = {"HOME": str(root), "PATH": os.defpath, "SAKANA_HOME": str(config),
+           "TERM": "xterm-256color", "SAKANA_THEME": "dark"}
+    if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+        env["XDG_CACHE_HOME"] = cache
+    opts = ("--model", "local/local", "--no-web-search", "--permission-mode", "workspace-write")
+    with terminal(binary, env, work, *opts, columns=80) as (send, see, _, submit, _):
+        see("Ask")
+        submit("file groups fixture")
+        see("><> Wrote  2 files")
+        send(b"\x1bOR")  # xterm F3: expand the running turn's completed file calls
+        see("wrote 5 bytes to alpha.txt")
+        see("wrote 6 bytes to beta.txt")
+        send(b"\x1bOR")
+        see("><> Wrote  2 files")
+        server.release.set()
+        see("group-finished")
+        see("Read  failed")
+        send(b"\x0f")
+        see("Tool calls")
+        send(b"/alpha.txt")
+        see("alpha.txt")
+    # UI folding must not send a summary to the model or rewrite either file.
+    assert server.results == {"write-a": "wrote 5 bytes to alpha.txt",
+                              "write-b": "wrote 6 bytes to beta.txt"}, server.results
+    assert (work / "alpha.txt").read_text() == "first" and (work / "beta.txt").read_text() == "second"
+    session = next((work / ".sakana/sessions").glob("*.jsonl"))
+    with terminal(binary, env, work, *opts, "resume", session.stem, columns=32) as (send, see, *_):
+        see("◆ Wrote  2 files")
+        see("Read  failed")
+        send(b"\x0f")
+        see("Tool calls")
+        send(b"/beta.txt")
+        see("beta.txt")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Fixture) as server:
@@ -177,4 +250,14 @@ if __name__ == "__main__":
         try:
             markers(str(Path(sys.argv[1]).resolve()), Path(tmp), server.server_port)
         finally:
+            server.shutdown()
+
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), GroupFixture) as server:
+        server.step, server.release = 0, threading.Event()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            groups(str(Path(sys.argv[1]).resolve()), Path(tmp), server)
+        finally:
+            server.release.set()
             server.shutdown()

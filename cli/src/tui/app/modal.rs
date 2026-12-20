@@ -273,6 +273,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("alt+left / right", "Move by word"),
     ("ctrl+z", "Undo the last edit"),
     ("ctrl+s", "Stash or restore the current prompt draft"),
+    ("f3", "Expand or collapse the live group of file calls"),
     ("f4", "Review local changes without clearing the draft"),
     ("ctrl+g", "Edit the prompt in $VISUAL or $EDITOR"),
     ("ctrl+o", "Show every tool call in full"),
