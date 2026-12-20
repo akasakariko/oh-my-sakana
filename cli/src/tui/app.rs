@@ -126,7 +126,11 @@ pub enum Request {
 /// Why inference is blocked pending a usable destination.
 pub(super) enum ProviderBlock {
     ChooseModel(String),
-    ChatGptCatalog { model: String, message: String },
+    ChatGptCatalog {
+        model: String,
+        binding: String,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for ProviderBlock {
@@ -386,7 +390,9 @@ impl App {
         !self.signed_out()
             && matches!(
                 &self.provider_blocked,
-                Some(ProviderBlock::ChatGptCatalog { model, .. }) if model == &self.model
+                Some(ProviderBlock::ChatGptCatalog { model, binding, .. })
+                    if model == &self.model && sakanacode_core::providers::selection(model)
+                        .is_ok_and(|(p, _)| p.is_chatgpt() && p.session_key() == *binding)
             )
     }
 

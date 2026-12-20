@@ -10,6 +10,7 @@ from pathlib import Path
 import pty
 import select
 import signal
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -76,12 +77,15 @@ class OpenAI(QuietHandler):
             ready = getattr(self.server, "effort_recovery_ready", None)
             if ready is not None and not ready.is_set():
                 return self.send_error(self.server.effort_recovery_status)
-            return self.reply({"models": [{
-                "slug": slug, "visibility": "list",
-                "display_name": "Fixture Subscription " + slug,
-                "default_reasoning_level": "medium",
-                "supported_reasoning_levels": self.server.efforts,
-            } for slug in self.server.slugs]})
+            models = []
+            for slug in self.server.slugs:
+                model = {"slug": slug, "visibility": "list", "display_name": "Fixture Subscription " + slug,
+                         "default_reasoning_level": "medium"}
+                levels = getattr(self.server, "levels_by_slug", {}).get(slug, self.server.efforts)
+                if levels is not None:
+                    model["supported_reasoning_levels"] = levels
+                models.append(model)
+            return self.reply({"models": models})
         self.send_error(404)
 
     def authorized(self):
@@ -583,9 +587,129 @@ EFFORT_RECOVERY = {
     "direct": (["low", "high"], "high", "/effort high", 503),
     "singleton": (["high"], "high", "/effort", 503),
     "default": ([], None, "/effort", 503),
+    "missing-levels": (None, "high", "/effort high", 503),
+    "resumed-models": (["low", "high"], "high", "/effort high", 503),
+    "resumed-withdrawn": (["low", "high"], "high", "/effort high", 503),
+    "resumed-denied": (["low", "high"], "high", "/effort high", 403),
+    "resumed-unbound": (["low", "high"], "high", "/effort high", 503),
+    "resumed-unknown-model": (["low", "high"], "high", "/effort high", 503),
+    "resumed-other-account": (["low", "high"], "high", "/effort high", 503),
+    "resumed-empty-catalog": (["low", "high"], "high", "/effort high", 503),
+    "retry-denied": (["low", "high"], "high", "/effort high", 503),
     "sign-in-401": (["low", "high"], "high", "/effort high", 401),
     "sign-in-403": (["low", "high"], "high", "/effort high", 403),
 }
+
+
+def resumed_effort(binary, env, work, fixture, case):
+    # Give the real CLI a known recorded account, wire model, and session.
+    fixture.slugs = ["fixture-model", "fixture-other"]
+    fixture.levels_by_slug = {"fixture-other": ["medium", "max"]}
+    fixture.effort_recovery_ready.set()
+    before = len(fixture.posts)
+    with terminal(binary, env, work) as (_, see, _, submit, _):
+        see("Ask OMS")
+        submit("seed-exact-destination")
+        see("state=done:app=")
+        assert len(fixture.posts) == before + 1
+        assert fixture.posts[-1]["model"] == "fixture-model"
+        assert fixture.posts[-1]["reasoning"] == {"effort": "high"}
+        original = fixture.session_ids[-1]
+        assert original
+    fixture.effort_recovery_ready.clear()
+    if case in ("resumed-unbound", "resumed-unknown-model"):
+        # Model an older/incomplete local session index, not a live account.
+        with sqlite3.connect(Path(env["SAKANA_HOME"]) / "sessions.db") as db:
+            if case == "resumed-unbound":
+                db.execute("UPDATE sessions SET provider = NULL WHERE id = ?", (original,))
+            else:
+                db.execute("UPDATE sessions SET model = '' WHERE id = ?", (original,))
+    if case == "resumed-other-account":
+        env = dict(env, SAKANA_CHATGPT_ACCOUNT="another-fixture-account")
+    with terminal(binary, env, work, "resume", "--last") as (send, see, _, submit, _):
+        if case == "resumed-unbound":
+            see("no recorded provider")
+            fixture.effort_recovery_ready.set()
+            submit("/effort high")
+            see("no recorded provider")
+            submit("no-destination")
+            see("no recorded provider")
+            assert len(fixture.posts) == before + 1
+            return
+        if case == "resumed-other-account":
+            see("different credentials")
+            assert len(fixture.posts) == before + 1
+            return
+        if case in ("resumed-denied", "resumed-unknown-model"):
+            see("cannot resume with the saved destination")
+            assert len(fixture.posts) == before + 1
+            return
+        see("Provider unavailable:")
+        submit("never-send-before-catalog")
+        see("Provider unavailable:")
+        send(b"\x15")  # A blocked submission deliberately retains the draft.
+        # An attempted refresh during the outage does not bind a real client.
+        submit("/effort high")
+        see("Could not load reasoning levels for")
+        assert len(fixture.posts) == before + 1
+        if case in ("resumed-withdrawn", "resumed-empty-catalog"):
+            fixture.slugs = ["fixture-other"] if case == "resumed-withdrawn" else []
+            rejection = "is no longer available" if fixture.slugs else "Could not confirm"
+            fixture.effort_recovery_ready.set()
+            submit("/effort high")
+            see(rejection)
+            submit("never-send-to-substitute")
+            see(rejection)
+            assert len(fixture.posts) == before + 1
+            return
+        fixture.effort_recovery_ready.set()
+        submit("/effort high")
+        see("Reasoning effort is already high")
+        submit("after-exact-restore")
+        see("state=done:app=")
+        assert len(fixture.posts) == before + 2 and fixture.session_ids[-1] == original
+        request = fixture.posts[-1]
+        assert request["model"] == "fixture-model" and request["reasoning"] == {"effort": "high"}
+        inputs = json.dumps(request["input"])
+        assert "after-exact-restore" in inputs and "seed-exact-destination" in inputs
+        assert "never-send-before-catalog" not in inputs
+        # A different model on the same account has disjoint advertised levels.
+        # Neither the saved level nor the first model's catalog may leak across.
+        submit("/model fixture-other")
+        see("Model →")
+        submit("/effort high")
+        see("doesn't take reasoning effort high")
+        submit("other-default")
+        see("state=done:app=")
+        assert fixture.posts[-1]["model"] == "fixture-other"
+        assert fixture.posts[-1]["reasoning"] == {"effort": "medium"}
+        submit("/effort max")
+        see("effort max")
+        submit("other-explicit")
+        see("state=done:app=")
+        assert len(fixture.posts) == before + 4 and fixture.session_ids[-2:] == [original, original]
+        assert fixture.posts[-1]["model"] == "fixture-other"
+        assert fixture.posts[-1]["reasoning"] == {"effort": "max"}
+
+
+def missing_levels_after_recovery(see, submit, fixture, state, before):
+    submit("/effort high")
+    see("Cannot verify reasoning effort high")
+    assert len(fixture.posts) == before
+    submit("model-confirmed-without-levels")
+    see("state=done:app=")
+    request = fixture.posts[-1]
+    assert len(fixture.posts) == before + 1
+    assert request["model"] == "fixture-model" and "reasoning" not in request
+    assert json.loads(state.read_text())["reasoningEffort"] == "high"
+    original = fixture.session_ids[-1]
+    fixture.efforts = ["low", "high"]
+    submit("/effort high")
+    see("Reasoning effort is already high")
+    submit("levels-now-confirmed")
+    see("state=done:app=")
+    assert len(fixture.posts) == before + 2 and fixture.session_ids[-1] == original
+    assert fixture.posts[-1]["model"] == "fixture-model" and fixture.posts[-1]["reasoning"] == {"effort": "high"}
 
 
 def recover_blocked_effort(binary, root, fixture, case):
@@ -611,6 +735,9 @@ def recover_blocked_effort(binary, root, fixture, case):
     fixture.effort_recovery_ready = threading.Event()
     before = len(fixture.posts)
     try:
+        if case.startswith("resumed-"):
+            resumed_effort(binary, env, work, fixture, case)
+            return
         with terminal(binary, env, work) as (_, see, _, submit, _):
             see("Provider unavailable:")
             if status in (401, 403):
@@ -630,7 +757,21 @@ def recover_blocked_effort(binary, root, fixture, case):
             see(f"{case}: unavailable catalog did not bind a client", matches=lambda out:
                 visible(out, "Could not load reasoning levels for") or visible(out, "Provider unavailable:"))
             assert len(fixture.posts) == before
+            if case == "retry-denied":
+                fixture.effort_recovery_status = 401
+                submit(command)
+                see("ChatGPT authorization is required")
+                fixture.effort_recovery_ready.set()
+                submit(command)
+                see("ChatGPT authorization is required")
+                submit("still-denied")
+                see("ChatGPT authorization is required")
+                assert len(fixture.posts) == before
+                return
             fixture.effort_recovery_ready.set()
+            if case == "missing-levels":
+                missing_levels_after_recovery(see, submit, fixture, state, before)
+                return
             submit(command)
             see(f"{case}: effort command completed", matches=lambda out: any(
                 visible(out, notice) for notice in (
@@ -654,6 +795,7 @@ def recover_blocked_effort(binary, root, fixture, case):
                 assert len(fixture.posts) == before + 1
     finally:
         fixture.effort_recovery_ready = None
+        fixture.levels_by_slug = {}
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use crossterm::event::Event as CtEvent;
-use sakanacode_core::client::LlmClient;
+use sakanacode_core::client::{LlmClient, LlmError};
 use sakanacode_core::protocol::Event;
 use sakanacode_core::providers::Quota;
 use sakanacode_core::session::client::{Conversation, EventDetails};
@@ -538,15 +538,50 @@ impl Runtime {
                 match result {
                     Ok(Some(ids)) if ids.iter().any(|id| id == slug) => {
                         self.app.catalog_arrived(&provider.id);
-                        self.app.effort_refreshed(&args);
+                        if let Some(block) = self.app.effort_refreshed(&args) {
+                            // Keep this session's locked writer and history. A
+                            // deferred resume must not fall back to a fresh ID.
+                            let rebound = async {
+                                let agent = self.agent_state()?;
+                                self.convo.rebind_agent(agent).await
+                            }
+                            .await;
+                            match rebound {
+                                Ok(()) => {
+                                    self.quota_rx = None;
+                                    self.app.rebind(self.convo.submitter());
+                                }
+                                Err(error) => {
+                                    self.app.provider_blocked = Some(block);
+                                    self.app.note(format!(
+                                        "· Could not bind the saved destination: {error:#}"
+                                    ));
+                                }
+                            }
+                        }
                     }
                     Ok(Some(_)) => {
                         self.app.seed_catalog();
-                        self.app.note(format!(
-                            "· {model} is no longer available — run /model to pick another"
-                        ));
+                        let message =
+                            format!("{model} is no longer available — run /model to pick another");
+                        self.app.provider_blocked =
+                            Some(ProviderBlock::ChooseModel(message.clone()));
+                        self.app.note(format!("· {message}"));
                     }
                     Ok(None) => self.app.note("· Effort refresh cancelled".into()),
+                    Err(error) if crate::needs_chatgpt_login(&error) => {
+                        let message = "ChatGPT authorization is required. Use /login or /model to choose another provider.";
+                        self.app.provider_blocked =
+                            Some(ProviderBlock::ChooseModel(message.into()));
+                        self.app.note(format!("· {message}"));
+                    }
+                    Err(error) if !transient_catalog_failure(&error) => {
+                        // Includes a successful catalog response with no available models.
+                        let message = format!("Could not confirm {model}: {error}. Use /model to choose a destination.");
+                        self.app.provider_blocked =
+                            Some(ProviderBlock::ChooseModel(message.clone()));
+                        self.app.note(format!("· {message}"));
+                    }
                     Err(_) => self.app.note(format!(
                         "· Could not load reasoning levels for {model} — run /effort to retry"
                     )),
@@ -1055,6 +1090,20 @@ fn interactive_agent(
 /// provider's credentials or prevent resuming a working session.
 const LEGACY_DESTINATION: &str = "This legacy conversation has no recorded provider. Use /model provider/model to choose where its history may be sent.";
 
+fn transient_catalog_failure(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<LlmError>(),
+        Some(
+            LlmError::Transport(_)
+                | LlmError::Timeout { .. }
+                | LlmError::Http {
+                    status: 408 | 429 | 500..=599,
+                    ..
+                }
+        )
+    )
+}
+
 async fn prepare_client(settings: &mut ClientSettings, fresh: bool) -> Result<LlmClient> {
     settings.prepare_destination(fresh).await?;
     let client = super::client(settings)?;
@@ -1150,6 +1199,21 @@ pub(crate) async fn run(
         _ => settings,
     };
     let fresh = matches!(&resume, super::Resume::Fresh);
+    // A transient catalog failure can defer validation, not destination
+    // selection. A resume may only retry the binding and wire model actually
+    // recorded for this session, never a launch default or explicit rebind.
+    let catalog_binding = match sakanacode_core::providers::selection(&settings.model) {
+        Ok((p, slug)) if p.is_chatgpt() => match &resume {
+            super::Resume::Fresh => Some(p.session_key()),
+            super::Resume::Session(id) if !settings.resume_override && !unknown => store
+                .get(id)?
+                .filter(|row| !slug.is_empty() && row.model == slug && row.id == *id)
+                .and_then(|row| row.provider)
+                .filter(|binding| *binding == p.session_key()),
+            _ => None,
+        },
+        _ => None,
+    };
     let (client, provider_error) = if unknown {
         settings.pending_login = None;
         (
@@ -1157,9 +1221,19 @@ pub(crate) async fn run(
             Some(ProviderBlock::ChooseModel(LEGACY_DESTINATION.into())),
         )
     } else {
-        match prepare_client(&mut settings, fresh).await {
-            Ok(client) => (client, None),
-            Err(error) if fresh => {
+        match (prepare_client(&mut settings, fresh).await, catalog_binding) {
+            (Ok(client), _) => (client, None),
+            (Err(error), Some(binding)) if settings.pending_login.is_none()
+                && error.is::<spawn::ChatGptCatalogError>()
+                && transient_catalog_failure(&error) => {
+                let block = ProviderBlock::ChatGptCatalog {
+                    model: settings.model.clone(),
+                    binding,
+                    message: format!("Provider unavailable: {error:#}. Use /effort to retry loading the catalog or /model to choose another provider."),
+                };
+                (LlmClient::new_null(), Some(block))
+            }
+            (Err(error), _) if fresh => {
                 let chatgpt = sakanacode_core::providers::selection(&settings.model)
                     .is_ok_and(|(p, _)| p.is_chatgpt());
                 if chatgpt && crate::needs_chatgpt_login(&error) {
@@ -1169,20 +1243,10 @@ pub(crate) async fn run(
                         ..Default::default()
                     });
                 }
-                let block = if chatgpt
-                    && settings.pending_login.is_none()
-                    && error.is::<spawn::ChatGptCatalogError>()
-                {
-                    ProviderBlock::ChatGptCatalog {
-                        model: settings.model.clone(),
-                        message: format!("Provider unavailable: {error:#}. Use /effort to retry loading the catalog or /model to choose another provider."),
-                    }
-                } else {
-                    ProviderBlock::ChooseModel(format!("Provider unavailable: {error:#}. Use /model to choose another provider, or configure the account and retry."))
-                };
+                let block = ProviderBlock::ChooseModel(format!("Provider unavailable: {error:#}. Use /model to choose another provider, or configure the account and retry."));
                 (LlmClient::new_null(), Some(block))
             }
-            Err(error) => anyhow::bail!("cannot resume with the saved destination: {error:#}. Restore its credentials or explicitly use --model provider/model."),
+            (Err(error), _) => anyhow::bail!("cannot resume with the saved destination: {error:#}. Restore its credentials or explicitly use --model provider/model."),
         }
     };
 

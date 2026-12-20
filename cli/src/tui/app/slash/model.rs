@@ -4,7 +4,7 @@ use sakanacode_core::model_catalog;
 
 use super::super::modal::{Modal, Panel};
 use super::super::picker::{self, ModelPicker};
-use super::super::Request;
+use super::super::{ProviderBlock, Request};
 use super::{App, Block};
 
 /// Open the two-step picker (model, then effort).
@@ -46,8 +46,9 @@ fn fixed_effort(model: &str, current: Option<&str>, offered: &[String]) -> Optio
 /// `/effort`: bare opens the picker on the effort step for the live model;
 /// `/effort <level>` applies the level without a picker.
 pub(super) fn effort(app: &mut App, args: &str) {
-    if sakanacode_core::providers::selection(&app.model)
-        .is_ok_and(|(p, slug)| p.is_chatgpt() && p.needs_effort_catalog(slug, None))
+    if app.can_retry_chatgpt_effort()
+        || sakanacode_core::providers::selection(&app.model)
+            .is_ok_and(|(p, slug)| p.is_chatgpt() && p.needs_effort_catalog(slug, None))
     {
         app.request = Some(Request::RefreshEffort(args.to_owned()));
         return;
@@ -116,8 +117,24 @@ fn apply_effort(app: &mut App, args: &str) {
 }
 
 impl App {
-    pub(in crate::tui) fn effort_refreshed(&mut self, args: &str) {
+    /// Called only after this explicit refresh returned the exact wire model.
+    /// Model availability and effort availability are separate: a legitimate
+    /// model with missing effort data still accepts provider-default requests.
+    pub(in crate::tui) fn effort_refreshed(&mut self, args: &str) -> Option<ProviderBlock> {
+        if self.provider_blocked.is_some() && !self.can_retry_chatgpt_effort() {
+            self.note(
+                "· The saved destination changed; use /model to choose a destination.".into(),
+            );
+            return None;
+        }
+        let deferred = self.provider_blocked.take();
         apply_effort(self, args);
+        // The runtime binds the final choice against the existing locked
+        // conversation, even for a no-op preference or a still-open picker.
+        if deferred.is_some() && matches!(self.request, Some(Request::Restart)) {
+            self.request = None;
+        }
+        deferred
     }
 
     /// Run the session on `model` and `effort`. The client binds at session
