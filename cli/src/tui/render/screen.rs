@@ -35,14 +35,53 @@ pub(in crate::tui) struct Screen {
     last_cursor: Option<Position>,
     width: u16,
     height: u16,
+    /// Counts delivered hard rows, not viewport moves or emulator scrollback.
+    committed_rows: usize,
+    /// Padding may grow while editing at a fixed size in compact chrome.
+    /// Newly committed output can occupy these rows. Do not carry them into
+    /// a new terminal size or a modal.
+    compact_padding: Option<usize>,
     /// Some bytes from a failed frame may already be in the user's terminal.
     /// Neither its cursor nor which transcript lines reached it is then known.
     delivery_unknown: bool,
 }
 
+pub(super) struct DraftLayout {
+    pub(super) editable: bool,
+    pub(super) compact: bool,
+}
+
 impl Screen {
     pub(in crate::tui) fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn history_fills(&self, height: u16, idle_tail: u16, pending_rows: usize) -> bool {
+        // The idle tail itself occupies part of the viewport. A conversation
+        // delivering the remaining rows already has a bottom-aligned footer.
+        let transcript_room = height.saturating_sub(idle_tail).max(1);
+        self.committed_rows.saturating_add(pending_rows) >= usize::from(transcript_room)
+    }
+
+    pub(super) fn compact_top_rule(
+        size: (u16, u16),
+        idle_tail: u16,
+        idle_hint: bool,
+    ) -> Option<u16> {
+        let (width, height) = size;
+        // In the idle strip the composer rule, settled fish and the caret
+        // can each reach the right edge. The idle hint above the fish is a
+        // leading blank, so it already absorbs one reflow row. Use that
+        // geometry to keep one transcript row. A right-aligned idle note
+        // adds another potentially wide hard row, without hiding the note.
+        // Neither this estimate nor the paint fallback weakens the actual
+        // reserve derived from the resulting cells.
+        let extra_per_row = usize::from(width.saturating_sub(1)) / MIN_CELLS_PER_SOFT_ROW;
+        let wide_rows = 3 + usize::from(idle_hint);
+        let projected_guard = (wide_rows * extra_per_row).saturating_sub(1);
+        let transcript_room = usize::from(height.saturating_sub(idle_tail));
+        (extra_per_row > 0 && transcript_room <= projected_guard)
+            .then_some(MIN_CELLS_PER_SOFT_ROW as u16)
     }
 
     /// Forget everything painted. The next draw repaints the whole tail from
@@ -53,6 +92,7 @@ impl Screen {
         self.cursor_row = 0;
         self.last_cursor = None;
         self.height = 0;
+        self.compact_padding = None;
     }
 
     fn known(&self) -> io::Result<()> {
@@ -105,11 +145,20 @@ impl Screen {
         flush: &[Line<'static>],
         tail: &Buffer,
         cursor: Option<Position>,
-        editable_draft: bool,
+        draft: DraftLayout,
     ) -> std::io::Result<()> {
         self.known()?;
         let (tw, th) = size;
-        let (rows, cursor) = clip_rows(tail, th, cursor, editable_draft);
+        let retained_padding = if draft.compact && tw == self.width && th == self.height {
+            // Committed lines occupy the leading reserve without moving
+            // any existing transcript or pulling the footer upward.
+            self.compact_padding
+                .unwrap_or_default()
+                .saturating_sub(flush.len())
+        } else {
+            0
+        };
+        let (rows, cursor, padding) = clip_rows(tail, th, cursor, draft.editable, retained_padding);
 
         let full = !flush.is_empty()
             || tw != self.width
@@ -117,6 +166,7 @@ impl Screen {
             || rows.len() != self.prev.len();
 
         if !full && rows == self.prev && cursor == self.last_cursor {
+            self.compact_padding = draft.compact.then_some(padding);
             return Ok(());
         }
 
@@ -176,6 +226,8 @@ impl Screen {
         self.prev = rows;
         self.width = tw;
         self.height = th;
+        self.committed_rows = self.committed_rows.saturating_add(flush.len());
+        self.compact_padding = draft.compact.then_some(padding);
         Ok(())
     }
 
@@ -191,6 +243,7 @@ impl Screen {
         // Nothing remains in scrollback at the old width, so a resize across
         // an explicit clear need not trigger a second clear.
         self.width = 0;
+        self.committed_rows = 0;
         Ok(())
     }
 
@@ -264,7 +317,8 @@ fn clip_rows(
     th: u16,
     cursor: Option<Position>,
     editable_draft: bool,
-) -> (Vec<String>, Option<Position>) {
+    retained_padding: usize,
+) -> (Vec<String>, Option<Position>, usize) {
     let max_rows = th.max(1) as usize;
     let cut = usize::from(tail.area.height).saturating_sub(max_rows);
     let rows: Vec<_> = (cut as u16..tail.area.height)
@@ -283,9 +337,13 @@ fn clip_rows(
             .sum::<usize>();
         // Existing leading blank rows already form part of this reserve.
         let blank = before.iter().take_while(|(_, cells)| *cells == 0).count();
-        let room = max_rows - rows.len();
-        added.saturating_sub(blank).min(room)
+        added.saturating_sub(blank)
     });
+    // Do not move the footer up when clearing/folding a draft. This is a
+    // floor derived from actual padding in the previous compact frame, not
+    // an estimate reserved for every possible draft. Cap it to real room in
+    // the viewport and forget it on resize, modals or surface resets.
+    let reserve = reserve.max(retained_padding).min(max_rows - rows.len());
     if let Some(caret) = &mut cursor {
         caret.y += reserve as u16;
     }
@@ -293,7 +351,7 @@ fn clip_rows(
         .take(reserve)
         .chain(rows.into_iter().map(|(text, _)| text))
         .collect();
-    (rows, cursor)
+    (rows, cursor, reserve)
 }
 
 /// Print the tail rows, `\r\n`-separated, assuming the cursor sits at the
@@ -324,6 +382,17 @@ mod tests {
     use ratatui::layout::Rect;
     use ratatui::style::Style;
 
+    #[test]
+    fn shortening_keeps_one_history_row_at_the_three_wide_row_boundary() {
+        // 120 columns: full rule + settled fish + caret need up to 3
+        // extra rows each, minus one leading blank, leaving eight.
+        assert_eq!(Screen::compact_top_rule((120, 12), 7, false), Some(31));
+        assert_eq!(Screen::compact_top_rule((120, 15), 7, false), Some(31));
+        assert_eq!(Screen::compact_top_rule((120, 16), 7, false), None);
+        assert_eq!(Screen::compact_top_rule((45, 15), 7, false), None);
+        assert_eq!(Screen::compact_top_rule((120, 16), 7, true), Some(31));
+    }
+
     fn tail_buf(rows: &[&str], width: u16) -> Buffer {
         let area = Rect::new(0, 0, width, rows.len() as u16);
         let mut buf = Buffer::empty(area);
@@ -343,7 +412,17 @@ mod tests {
         let mut out = Vec::new();
         let buf = tail_buf(rows, size.0);
         screen
-            .draw(&mut out, size, flush, &buf, cursor, false)
+            .draw(
+                &mut out,
+                size,
+                flush,
+                &buf,
+                cursor,
+                DraftLayout {
+                    editable: false,
+                    compact: false,
+                },
+            )
             .unwrap();
         String::from_utf8(out).unwrap()
     }
