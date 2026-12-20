@@ -111,9 +111,7 @@ async fn tool_names(peer: &Peer<RoleClient>) -> Result<BTreeSet<String>> {
 }
 
 async fn fetch(endpoint: String) -> Result<BTreeSet<String>> {
-    let http = mcp_http::Client::builder()
-        .no_proxy()
-        .redirect(mcp_http::redirect::Policy::none())
+    let http: mcp_http::Client = sakanacode_core::mcp::loopback_catalog_http_builder()?
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(5))
         .build()

@@ -64,7 +64,7 @@ fn lifecycle() -> ClientLifecycleMode {
 
 // Use the existing ring provider explicitly for this client only. An opt-in
 // MCP session must not select a different TLS provider for OMS or its plugins.
-fn tls_config(https: bool) -> Result<rustls::ClientConfig> {
+pub(super) fn tls_config(https: bool) -> Result<rustls::ClientConfig> {
     static TLS: OnceLock<Option<rustls::ClientConfig>> = OnceLock::new();
     static PLAINTEXT: OnceLock<Option<rustls::ClientConfig>> = OnceLock::new();
     (if https { &TLS } else { &PLAINTEXT })
