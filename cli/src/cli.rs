@@ -160,6 +160,11 @@ pub enum Command {
         #[arg(long, requires = "target")]
         fork: bool,
     },
+    /// Manage explicitly saved, opt-in local notes (no model or session required).
+    Notes {
+        #[command(subcommand)]
+        cmd: crate::notes::NotesCommand,
+    },
     /// Inspect MCP declarations or query one explicitly confirmed local catalog.
     Mcp {
         #[command(subcommand)]

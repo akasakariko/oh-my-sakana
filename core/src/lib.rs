@@ -65,6 +65,7 @@ pub mod protocol;
 pub mod providers;
 pub(crate) mod retry;
 pub mod sandbox;
+pub mod saved_notes;
 pub mod session;
 mod sliceutils;
 pub mod tools;
