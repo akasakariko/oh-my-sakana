@@ -313,6 +313,45 @@ fn file_group(block: &Block) -> Option<FileGroup> {
     }
 }
 
+/// A display key for an ordinary, reported file path; never touch the
+/// filesystem. Drop only redundant separators and "." components. Do not
+/// resolve "..", case, symlinks or hard links. Keep nonportable leading //
+/// and verbatim Windows paths literal rather than reinterpret their meaning.
+fn group_path_key(raw: &str) -> String {
+    use std::path::Component;
+    let path = Path::new(raw);
+    if raw.starts_with("//") {
+        return raw.to_owned();
+    }
+    #[cfg(windows)]
+    if matches!(path.components().next(), Some(Component::Prefix(p)) if p.kind().is_verbatim()) {
+        return raw.to_owned();
+    }
+    let clean: PathBuf = path
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .collect();
+    if clean.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        clean.to_string_lossy().into_owned()
+    }
+}
+
+fn path_count_label<'a>(mut paths: impl Iterator<Item = &'a str>) -> &'static str {
+    // Distinct spellings that traverse ".." cannot establish distinct files
+    // by lexical inspection alone; do not simplify through a possible link.
+    if paths.any(|s| {
+        Path::new(s)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    }) {
+        "paths"
+    } else {
+        "files"
+    }
+}
+
 fn render_file_group(
     kind: FileGroup,
     blocks: &[Block],
@@ -330,17 +369,23 @@ fn render_file_group(
     let paths = blocks
         .iter()
         .map(|block| match block {
-            Block::Tool { args, .. } => lead_path(args, cwd).filter(|path| !path.is_empty()),
+            Block::Tool { args, .. } => lead_path(args, cwd)
+                .filter(|p| !p.is_empty())
+                .map(|p| (group_path_key(&p), p)),
             _ => None,
         })
-        .collect::<Option<std::collections::BTreeSet<_>>>();
+        .collect::<Option<std::collections::BTreeMap<_, _>>>();
     let input = match paths {
         Some(paths) if paths.len() == 1 => format!(
             "{} calls · {}",
             blocks.len(),
-            one_line(&paths.into_iter().next().unwrap())
+            one_line(paths.first_key_value().unwrap().0)
         ),
-        Some(paths) => format!("{} files", paths.len()),
+        Some(paths) => format!(
+            "{} {}",
+            paths.len(),
+            path_count_label(paths.values().map(String::as_str))
+        ),
         None => format!("{} calls", blocks.len()),
     };
     let mut lines = vec![Line::raw("")];
@@ -367,10 +412,11 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'stat
     let mut paths: Vec<String> = Vec::new();
     let mut outputs: Vec<&str> = Vec::new();
     let mut known_paths = true;
+    let mut seen = std::collections::HashSet::new();
     for block in blocks {
         if let Block::Tool { args, output, .. } = block {
             if let Some(path) = lead_path(args, cwd).filter(|p| !p.is_empty()) {
-                if !paths.contains(&path) {
+                if seen.insert(group_path_key(&path)) {
                     paths.push(path);
                 }
             } else {
@@ -398,7 +444,12 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'stat
                 one_line(if shared { path_tail(path, 2) } else { name })
             });
             let names: Vec<String> = names.collect();
-            format!("{} files ({})", paths.len(), names.join(", "))
+            format!(
+                "{} {} ({})",
+                paths.len(),
+                path_count_label(paths.iter().map(String::as_str)),
+                names.join(", ")
+            )
         }
     };
     let combined = outputs.join("\n");
@@ -1792,6 +1843,36 @@ mod tests {
             assert!(rows.contains(needle), "{needle}: {rows}");
         }
         assert!(app.take_unflushed_lines(80).is_empty());
+    }
+
+    #[test]
+    fn grouped_file_paths_normalize_only_safe_lexical_aliases() {
+        let cwd = Path::new("/project");
+        for (kind, tool) in [
+            (FileGroup::Read, "read_file"),
+            (FileGroup::Write, "write_file"),
+            (FileGroup::Edit, "edit_file"),
+        ] {
+            let render = |a: &str, b: &str| {
+                flat(&render_file_group(
+                    kind,
+                    &[
+                        file_call(tool, a, "one", CardStatus::Ok, 0),
+                        file_call(tool, b, "two", CardStatus::Ok, 1),
+                    ],
+                    80,
+                    cwd,
+                ))
+                .join("\n")
+            };
+            let simple = render("same.txt", "./same.txt");
+            assert!(
+                !simple.contains("2 files") && simple.contains("same.txt"),
+                "{simple}"
+            );
+            assert!(!render("sub//./same.txt", "sub/same.txt").contains("2 files"));
+            assert!(render("dir/../same.txt", "same.txt").contains("2 paths"));
+        }
     }
 
     #[test]

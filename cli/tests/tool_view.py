@@ -233,6 +233,35 @@ def groups(binary, root, server):
         send(b"/beta.txt")
         see("beta.txt")
 
+    # An archived, ordinary attachment-only user input is still a boundary.
+    # Supply only metadata: the renderer has no reason to open any attachment.
+    def call(call_id, path):
+        return [{"type": "message", "ts": 1, "role": "assistant", "content": "", "tool_calls": [
+                    {"id": call_id, "type": "function", "function": {"name": "write_file",
+                     "arguments": json.dumps({"path": path, "content": call_id})}}]},
+                {"type": "message", "ts": 1, "role": "tool", "tool_call_id": call_id,
+                 "exit_code": 0, "content": "recorded " + call_id}]
+    archived = session.with_name("0000000017000-a61bb123.jsonl")
+    secret_label = "not-on-screen-or-needed.png"
+    records = [{"type": "message", "ts": 1, "role": "user", "content": "archive fixture"},
+               *call("a", "same.txt"), *call("b", "./same.txt"),
+               {"type": "message", "ts": 1, "role": "user", "content": "",
+                "attachments": [{"name": secret_label, "mime": "image/png", "size": 7,
+                                 "sha256": "0" * 64, "path": "absent/" + secret_label}]},
+               *call("c", "after-a.txt"), *call("d", "after-b.txt"),
+               {"type": "message", "ts": 1, "role": "assistant", "content": "archive-finished"}]
+    archived.write_text("".join(json.dumps(row) + "\n" for row in records))
+    with terminal(binary, env, work, *opts, "resume", archived.stem, columns=80) as (send, see, _, _, stream):
+        see("><> Wrote  2 calls · same.txt")
+        see("▌ [1 attachment]")
+        see("><> Wrote  2 files")
+        see("archive-finished")
+        assert secret_label.encode() not in stream
+        send(b"\x0f")
+        see("Tool calls")
+        send(b"/after-b.txt")
+        see("after-b.txt")
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
