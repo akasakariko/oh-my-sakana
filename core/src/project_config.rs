@@ -490,7 +490,7 @@ pub fn runtime_section_from_toml<T: serde::de::DeserializeOwned>(
     text: &str,
     key: &str,
 ) -> Result<Option<T>, ConfigError> {
-    let root: toml::Table = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    let root = parse_root_table(text)?;
     take_runtime_section(root, key)
 }
 
@@ -538,10 +538,28 @@ pub fn resolve_manifest_path(base_dir: &Path, manifest: &Path) -> PathBuf {
     }
 }
 
+// TOML errors may include original source lines and values. Keep only the
+// location, never the parser's display text, in startup diagnostics.
+fn parse_root_table(text: &str) -> Result<toml::Table, ConfigError> {
+    toml::from_str(text).map_err(|error| {
+        let message = error
+            .span()
+            .and_then(|span| text.as_bytes().get(..span.start))
+            .map_or_else(
+                || "invalid TOML".to_owned(),
+                |prefix| {
+                    let line = 1 + prefix.iter().filter(|&&b| b == b'\n').count();
+                    format!("invalid TOML at line {line}")
+                },
+            );
+        ConfigError::Parse(message)
+    })
+}
+
 /// The whole document as one table; a missing file is an empty document.
 fn read_root_table(path: &Path) -> Result<toml::Table, ConfigError> {
     match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).map_err(|e| ConfigError::Parse(e.to_string())),
+        Ok(text) => parse_root_table(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
         Err(e) => Err(ConfigError::Io(e.to_string())),
     }
@@ -560,7 +578,7 @@ fn take_runtime_section<T: serde::de::DeserializeOwned>(
     section
         .try_into()
         .map(Some)
-        .map_err(|e| ConfigError::Parse(e.to_string()))
+        .map_err(|_| ConfigError::Parse(format!("invalid [runtime.{key}] section")))
 }
 
 const fn default_true() -> bool {
