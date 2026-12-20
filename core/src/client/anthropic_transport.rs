@@ -1,15 +1,15 @@
 //! Explicit native transport construction. No generic API-key fallback and no
 //! account-scoped model admission for CLI and embedded consumers.
 use super::{
-    Auth, Client, LlmError, TimeoutOrCancelled, check_timeout_and_cancel, parse_retry_after,
+    check_timeout_and_cancel, parse_retry_after, Auth, Client, LlmError, TimeoutOrCancelled,
 };
-use crate::client::LlmStreamHandler;
 use crate::client::anthropic::{self, Options};
 use crate::client::message::{Message, Reply};
 use crate::client::protocol::ToolSpec;
+use crate::client::LlmStreamHandler;
 use crate::providers::Provider;
-use reqwest::Url;
 use reqwest::header::{HeaderValue, USER_AGENT};
+use reqwest::Url;
 use tokio_util::sync::CancellationToken;
 
 use crate::providers::anthropic::{OFFICIAL, VERSION};
@@ -407,10 +407,10 @@ pub(super) async fn stream<H: LlmStreamHandler>(
 mod tests {
     use super::*;
     use crate::client::NullHandler;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use wiremock::{
-        Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path},
+        Mock, MockServer, ResponseTemplate,
     };
 
     const TEST_KEY: &str = "native-fixture-key";
@@ -706,13 +706,11 @@ mod tests {
             body["messages"][3]["content"][0]["text"],
             "another question"
         );
-        assert!(
-            body["messages"][1]["content"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|b| b["type"] != "thinking")
-        );
+        assert!(body["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["type"] != "thinking"));
     }
 
     fn thinking_only_end() -> String {
@@ -868,12 +866,10 @@ mod tests {
         // a closed signed exchange across an intentional summary schema change.
         let mut ordinary_tool_free = h.clone();
         ordinary_tool_free.push(Message::user("ordinary tool-free prompt"));
-        assert!(
-            first
-                .stream(&ordinary_tool_free, &[], NullHandler, &cancel)
-                .await
-                .is_err()
-        );
+        assert!(first
+            .stream(&ordinary_tool_free, &[], NullHandler, &cancel)
+            .await
+            .is_err());
         assert!(actual_native_compaction(&first, &h).await.unwrap());
         assert!(actual_native_compaction(&next, &restored).await.unwrap());
         let mut edited = restored;
@@ -944,11 +940,9 @@ mod tests {
         assert!(!saved.contains("fixture-opaque") && !saved.contains("terminal-signature"));
         let archived: Vec<Message> = serde_json::from_str(&saved).unwrap();
         let reopened = client(&base, TEST_KEY);
-        assert!(
-            actual_native_compaction(&reopened, &archived)
-                .await
-                .unwrap()
-        );
+        assert!(actual_native_compaction(&reopened, &archived)
+            .await
+            .unwrap());
 
         for (row, delete) in [(2, false), (2, true), (4, false), (4, true)] {
             let mut damaged = archived.clone();
@@ -1285,34 +1279,29 @@ mod tests {
             .clone()
             .with_provider(&provider(&format!("{}/v1", a.uri())));
         let q = [Message::user("inspect")];
-        assert!(
-            same.stream(&q, &[], NullHandler, &CancellationToken::new())
-                .await
-                .is_err()
-        );
-        assert!(
-            wrong
-                .stream(&q, &[], NullHandler, &CancellationToken::new())
-                .await
-                .is_err()
-        );
-        assert!(
-            c.clone()
-                .with_model("other")
-                .stream(&q, &[], NullHandler, &CancellationToken::new())
-                .await
-                .is_err()
-        );
+        assert!(same
+            .stream(&q, &[], NullHandler, &CancellationToken::new())
+            .await
+            .is_err());
+        assert!(wrong
+            .stream(&q, &[], NullHandler, &CancellationToken::new())
+            .await
+            .is_err());
+        assert!(c
+            .clone()
+            .with_model("other")
+            .stream(&q, &[], NullHandler, &CancellationToken::new())
+            .await
+            .is_err());
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert!(
-            c.stream(&q, &[], NullHandler, &cancel)
-                .await
-                .unwrap()
-                .message()
-                .tool_calls
-                .is_none()
-        );
+        assert!(c
+            .stream(&q, &[], NullHandler, &cancel)
+            .await
+            .unwrap()
+            .message()
+            .tool_calls
+            .is_none());
         assert!(
             a.received_requests().await.unwrap().is_empty()
                 && b.received_requests().await.unwrap().is_empty()
@@ -1452,18 +1441,16 @@ mod tests {
         let k = ScopedKey::official(TEST_KEY).unwrap();
         assert_eq!(k.endpoint, OFFICIAL);
         assert!(k.key.is_sensitive());
-        assert!(
-            fixture_client(
-                &provider("https://custom.invalid/v1"),
-                k,
-                "fixture",
-                Options {
-                    max_tokens: 100,
-                    thinking: None
-                }
-            )
-            .is_err()
-        );
+        assert!(fixture_client(
+            &provider("https://custom.invalid/v1"),
+            k,
+            "fixture",
+            Options {
+                max_tokens: 100,
+                thinking: None
+            }
+        )
+        .is_err());
         assert!(ScopedKey::explicit("https://custom.invalid/v1", "").is_err());
         for bad in [
             "https://user:password@custom.invalid/v1",

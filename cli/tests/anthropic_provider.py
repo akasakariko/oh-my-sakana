@@ -25,6 +25,9 @@ OFFICIAL_KEY = "synthetic-official-key"
 GATE_KEY = "synthetic-gateway-key"
 PRIVATE = "fixture-private-block"
 SIG = "fixture-opaque-block"
+TERMINAL_PRIVATE = "fixture-terminal-private"
+COMPACT_INPUT = 1536
+COMPACT_SUMMARY = "fixture-closed-round-summary"
 ROW = {"type": "model", "id": MODEL, "display_name": "Native fixture", "line": "sonnet",
        "lifecycle": "active", "max_input_tokens": 32000, "max_tokens": 4096,
        "capabilities": {"thinking": {"supported": True, "types": {
@@ -62,11 +65,14 @@ class Claude(ModelAPI):
             rows = [dict(current, id="retired", lifecycle="retired"), current]
             return self.body(json.dumps({"data": rows, "has_more": False}).encode(), "application/json")
         assert self.path == base + "/messages"
-        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        payload = self.rfile.read(int(self.headers["Content-Length"]))
+        req = json.loads(payload)
         assert req["model"] == MODEL and req["stream"] and req["max_tokens"] == 4096
         assert {"responses", "input", "reasoning", "metadata", "previous_response_id"}.isdisjoint(req)
         if state.phase == "compact-private-end":
             assert "tools" not in req
+            assert all(secret.encode() not in payload for secret in (
+                PRIVATE, SIG, TERMINAL_PRIVATE, OFFICIAL_KEY, GATE_KEY, ROUTER_KEY, LEGACY_KEY))
         elif state.phase != "refresh":
             assert any(tool["name"] == "read_file" and "input_schema" in tool for tool in req["tools"])
         blocks = [b for msg in req["messages"] for b in msg["content"]]
@@ -106,8 +112,11 @@ class Claude(ModelAPI):
                 state.parked.set()
                 state.release.wait(30)
                 return
+        # /compact needs a real settled context count of at least 1,024.
+        # Leave the separate, small usage-accounting fixture unchanged.
+        input_tokens = COMPACT_INPUT if phase in ("tools-private-end", "compact-seed") else 4
         start = {"type": "message", "id": f"fixture-{len(state.posts)}", "role": "assistant", "content": [],
-                 "usage": {"input_tokens": 4, "cache_read_input_tokens": 2}}
+                 "usage": {"input_tokens": input_tokens, "cache_read_input_tokens": 2}}
         events = [{"type": "message_start", "message": start}]
 
         def block(index, content, deltas=()):
@@ -121,9 +130,9 @@ class Claude(ModelAPI):
                       [{"type": "input_json_delta", "partial_json": p} for p in
                        ('{"path":', f'"part{i}.txt"'+ '}')])
         elif phase == "tools-private-end":
-            block(0, {"type": "redacted_thinking", "data": "fixture-terminal-private"})
+            block(0, {"type": "redacted_thinking", "data": TERMINAL_PRIVATE})
         else:
-            output = "fixture-closed-round-summary" if phase == "compact-private-end" else "fixture-complete"
+            output = COMPACT_SUMMARY if phase == "compact-private-end" else "fixture-complete"
             block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": output}])
         events += [{"type": "message_delta", "delta": {"stop_reason": "tool_use" if fresh else "end_turn"},
                     "usage": {"output_tokens": 3}}, {"type": "message_stop"}]
@@ -186,7 +195,7 @@ def run_case(binary, root, server):
         proc = subprocess.run([binary, "--json", *args], cwd=work, env=e, capture_output=True, timeout=60)
         assert (proc.returncode == 0) == ok, (proc.returncode, server.errors, server.posts)
         data = proc.stdout + proc.stderr
-        for secret in [OFFICIAL_KEY, GATE_KEY, ROUTER_KEY, LEGACY_KEY, SIG, PRIVATE]:
+        for secret in [OFFICIAL_KEY, GATE_KEY, ROUTER_KEY, LEGACY_KEY, SIG, PRIVATE, TERMINAL_PRIVATE]:
             assert secret.encode() not in data
         return [json.loads(line) for line in proc.stdout.splitlines()] if ok else []
 
@@ -238,17 +247,28 @@ def run_case(binary, root, server):
     execute(env, ["exec", "--resume", original, "What did those files say?"])
     assert server.posts == [DIRECT] * 3
 
+    def compact_context(archive):
+        data = archive.read_bytes()
+        assert all(secret.encode() not in data for secret in (PRIVATE, SIG, TERMINAL_PRIVATE))
+        records = [json.loads(line) for line in data.splitlines()]
+        usage = [row for row in records if row.get("type") == "token_usage"][-1]
+        expected = COMPACT_INPUT + 2
+        assert usage["context_tokens"] == expected
+        assert usage["measurement"]["tokens"] == expected
+        return records
+
     def completed_private_round():
         server.phase = "tools-private-end"
         mark = len(server.posts)
         rows = execute(env, ["--effort", "adaptive", "exec", "Read both files before completing privately."])
         assert server.posts[mark:] == [DIRECT, DIRECT]
-        assert any(e["type"] == "turn.completed" for e in rows)
+        usage = next(e["usage"] for e in rows if e["type"] == "turn.completed")
+        assert (usage["input_tokens"], usage["cached_input_tokens"], usage["output_tokens"]) == (
+            2 * (COMPACT_INPUT + 2), 4, 6)
         started = next(e for e in rows if e["type"] == "thread.started")
         path = Path(started["transcript"])
-        records = path.read_bytes()
-        assert b"empty_end" in records
-        assert b"fixture-terminal-private" not in records
+        compact_context(path)
+        assert b"empty_end" in path.read_bytes()
         return started["thread_id"], path
 
     closed, _ = completed_private_round()
@@ -258,25 +278,78 @@ def run_case(binary, root, server):
     assert server.posts[before:] == [DIRECT]
 
     closed, archive = completed_private_round()
+    def posts_since(mark):
+        return [entry for entry in server.traffic[mark:] if entry[0] == "POST"]
+
+    def appended_rows(path, offset):
+        with path.open("rb") as log:
+            log.seek(offset)
+            return [json.loads(line) for line in log]
+
+    def compact_result(see, label, committed, mark, errors):
+        observed = {"record": False, "tui": False}
+
+        def attempted(output):
+            grid = see._mark_grid()
+            grid.touched.clear()
+            grid.feed(output)
+
+            def on_screen(text):
+                return visible(output, text) or grid.visible_touched(text)
+
+            for refusal in ("Nothing to compact yet", "context is too small to compact"):
+                assert not on_screen(refusal), f"/compact refused at the size gate: {refusal}"
+            assert len(server.errors) == errors, f"mock rejected /compact: {server.errors[errors:]}"
+            observed["tui"] = on_screen(label)
+            try:
+                observed["record"] = committed()
+            except (FileNotFoundError, json.JSONDecodeError):
+                observed["record"] = False
+            return all(observed.values())
+
+        try:
+            see(f"{label} with matching new transcript record", timeout=45, matches=attempted)
+        except AssertionError as error:
+            assert all(secret not in str(error) for secret in (PRIVATE, SIG, TERMINAL_PRIVATE, OFFICIAL_KEY))
+            raise AssertionError(f"{error}; observed {observed}; mock POSTs: {posts_since(mark)}") from None
+
     server.phase = "compact-private-end"
     before = len(server.posts)
+    mark, errors = len(server.traffic), len(server.errors)
     with terminal(binary, env, work, "resume", closed) as (send, see, _, submit, _):
         see("composer", matches=lambda o: visible(o, "Ask OMS"))
+        summary_start = archive.stat().st_size
         submit("/compact")
-        def durable_compaction(_):
-            try:
-                return any(row.get("type") == "compaction"
-                           and "fixture-closed-round-summary" in json.dumps(row)
-                           for row in map(json.loads, archive.read_text().splitlines()))
-            except (FileNotFoundError, json.JSONDecodeError):
-                return False
-        see("committed compacted history", timeout=45, matches=durable_compaction)
-    assert server.posts[before:] == [DIRECT]
 
-    # Abruptly stop only this synthetic child after its first two tool results
-    # have been written and while the signed continuation is waiting for data.
+        def summaries():
+            return [row["summary"] for row in appended_rows(archive, summary_start)
+                    if row.get("type") == "compaction"]
+
+        def durable_compaction():
+            found = summaries()
+            assert not found or found == [COMPACT_SUMMARY], "unexpected summary or duplicate compaction records"
+            return bool(found)
+
+        compact_result(see, "Compacted", durable_compaction, mark, errors)
+    assert summaries() == [COMPACT_SUMMARY]
+    assert server.posts[before:] == [DIRECT]
+    assert posts_since(mark) == [("POST", DIRECT, "/v1/messages")]
+
+    # Keep an actual settled context count on the session before abruptly
+    # stopping the later signed continuation. Replay restores the gate count,
+    # not the private thinking. This makes /compact reach the intended guard.
+    server.phase = "compact-seed"
+    before = len(server.posts)
+    rows = execute(env, ["--effort", "adaptive", "exec", "Settle a turn before the interrupted tool round."])
+    assert server.posts[before:] == [DIRECT]
+    started = next(e for e in rows if e["type"] == "thread.started")
+    interrupted, interrupted_archive = started["thread_id"], Path(started["transcript"])
+    compact_context(interrupted_archive)
+
     server.phase = "interrupt"
-    with subprocess.Popen([binary, "--json", "--effort", "adaptive", "exec", "Read both files again."],
+    before = len(server.posts)
+    with subprocess.Popen([binary, "--json", "--effort", "adaptive", "exec", "--resume",
+                           interrupted, "Read both files again."],
                           cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
             assert server.parked.wait(45), "did not reach the private continuation"
@@ -284,18 +357,37 @@ def run_case(binary, root, server):
             child.kill()
             partial, _ = child.communicate(timeout=10)
             server.release.set()
-    interrupted = sid([json.loads(line) for line in partial.splitlines()])
+    assert sid([json.loads(line) for line in partial.splitlines()]) == interrupted
+    assert server.posts[before:] == [DIRECT, DIRECT]
+    records = compact_context(interrupted_archive)
+    assert {row["tool_call_id"] for row in records if row.get("role") == "tool"} == {"call-0", "call-1"}
+
     prior = len(server.posts)
+    mark, errors = len(server.traffic), len(server.errors)
     server.phase = "text"
-    result = subprocess.run([binary, "--json", "exec", "--resume", interrupted, "Continue the unfinished round."],
-                            cwd=work, env=env, capture_output=True, timeout=60)
-    assert result.returncode != 0 and len(server.posts) == prior
-    assert b"private replay" in result.stdout + result.stderr
-    with terminal(binary, env, work, "resume", interrupted) as (send, see, _, submit, _):
+
+    def durable_refusal():
+        for row in appended_rows(interrupted_archive, refusal_start):
+            if row.get("type") == "turn_failed":
+                message = row["message"]
+                assert "compaction failed" in message and "private replay" in message, (
+                    "compaction failed for an unexpected reason")
+                return True
+        return False
+
+    # Match the archived tool batch's effort. A mode mismatch is a different
+    # local error and does not demonstrate that missing private replay is safe.
+    with terminal(binary, env, work, "--effort", "adaptive", "resume", interrupted) as (send, see, _, submit, _):
         see("composer", matches=lambda o: visible(o, "Ask OMS"))
+        refusal_start = interrupted_archive.stat().st_size
         submit("/compact")
-        see("private replay", timeout=45)
-    assert len(server.posts) == prior
+        compact_result(see, "private replay", durable_refusal, mark, errors)
+    assert not posts_since(mark) and len(server.posts) == prior
+    result = subprocess.run([binary, "--json", "--effort", "adaptive", "exec", "--resume",
+                             interrupted, "Continue the unfinished round."],
+                            cwd=work, env=env, capture_output=True, timeout=60)
+    assert result.returncode != 0 and len(server.posts) == prior and not posts_since(mark)
+    assert b"private replay" in result.stdout + result.stderr
     for status in (401, 429, 307):
         server.phase = status
         prior = len(server.posts)
