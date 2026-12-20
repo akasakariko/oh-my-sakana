@@ -169,7 +169,7 @@ class Metadata(QuietHandler):
             self.wfile.flush()
 
 
-def exercise(binary, source, root, server, deadline):
+def exercise(binary, source, root, server, deadline, *, trace_resize_failure=False):
     binary = os.path.abspath(binary)
     def command_timeout(label):
         return remaining(deadline, 10, label)
@@ -364,9 +364,33 @@ def exercise(binary, source, root, server, deadline):
     with geometry("resized terminal accepts input before held metadata") as (screen, wait, _, master):
         wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
              "first frame with metadata blocked")
+        read_offset = len(screen)
+        keys = b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~"
         with hold_resize(master):
-            os.write(master, b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~")
-        wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+            written = os.write(master, keys)
+        try:
+            wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+        except AssertionError:
+            if not trace_resize_failure:
+                raise
+            # Keep terminal controls and the synthetic marker, not arbitrary
+            # text (even a fixture may render a host-specific path).
+            import re
+
+            raw = screen[max(read_offset, len(screen) - 2048):]
+            safe_tail = re.sub(
+                rb"(\x1b\[[0-9:;?]*[ABCDEFGHJKSTfhlm]|\r|\n|draft-after-resize)|.",
+                lambda match: match[1] or b".",
+                raw,
+            )
+            with contextlib.suppress(OSError):
+                checkpoint(
+                    f"resize input wrote {written}/{len(keys)} bytes; "
+                    f"post-write read={len(screen) - read_offset} bytes; "
+                    f"literal draft={screen.find(b'draft-after-resize', read_offset) != -1}; "
+                    f"tail ({len(raw)} bytes, text masked)={safe_tail!r}"
+                )
+            raise
         server.wait.set()
         read_through = time.monotonic() + 3.2
         wait(lambda: time.monotonic() >= read_through, "read after the held metadata was released")
@@ -444,6 +468,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--source")
+    parser.add_argument("--trace-resize-failure", action="store_true",
+                        help="log a masked PTY snapshot if the startup resize check fails")
     options = parser.parse_args()
     # Finish the assertions before the installer's 180s watchdog. Leave room
     # for the fixture-owned PTY child reap and server/temporary-dir teardown.
@@ -456,7 +482,8 @@ if __name__ == "__main__":
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                exercise(options.binary, options.source, root, server, deadline)
+                exercise(options.binary, options.source, root, server, deadline,
+                         trace_resize_failure=options.trace_resize_failure)
             finally:
                 checkpoint("stop metadata fixture")
                 server.shutdown()
