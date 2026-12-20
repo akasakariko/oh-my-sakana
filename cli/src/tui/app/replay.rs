@@ -51,6 +51,16 @@ impl App {
                 EventMsg::UserMessage(input) => {
                     if !input.text().trim().is_empty() {
                         self.commit(Block::User(input.text().to_owned()));
+                    } else if !input.attachments().is_empty() {
+                        // This was still a user message and must split tool runs.
+                        // Neither open the files nor put names/paths/data in history.
+                        let count = input.attachments().len();
+                        let noun = if count == 1 {
+                            "attachment"
+                        } else {
+                            "attachments"
+                        };
+                        self.commit(Block::User(format!("[{count} {noun}]")));
                     }
                 }
                 EventMsg::WebSearchCall { status, action, .. } => {
@@ -110,6 +120,36 @@ mod tests {
     /// What the replay put on screen, under the banner.
     fn shown(app: &App) -> &[Block] {
         &app.transcript.blocks()[1..]
+    }
+
+    #[tokio::test]
+    async fn attachment_only_replay_keeps_the_user_boundary_without_opening_or_naming_files() {
+        let file = serde_json::json!({
+            "name": "private-name.png", "mime": "image/png", "size": 7, "sha256": "0".repeat(64),
+            "path": "not-required-to-exist/private-image.png"
+        });
+        let attachment = |items: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "type": "message", "ts": 1, "role": "user", "content": "", "attachments": items
+            })
+            .to_string()
+        };
+        let (cwd, id) = seed(
+            "group_attachment_boundary",
+            &[
+                calls("", "a", "write_file", r#"{"path":"before"}"#),
+                result("a", Some(0), "before result"),
+                attachment(vec![file.clone()]),
+                calls("", "b", "write_file", r#"{"path":"after"}"#),
+                result("b", Some(0), "after result"),
+                attachment(vec![file.clone(), file]),
+            ],
+        );
+        let app = replayed(&cwd, &id);
+        assert!(matches!(shown(&app),
+            [Block::Tool { output: a, .. }, Block::User(one), Block::Tool { output: b, .. }, Block::User(two)]
+            if a == "before result" && b == "after result" && one == "[1 attachment]" && two == "[2 attachments]"));
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[tokio::test]

@@ -247,6 +247,13 @@ impl App {
             // suspend-and-edit flow as `/edit`, seeded with what is in the
             // composer.
             KeyCode::Char('g') if ctrl => self.request_edit(),
+            KeyCode::F(3)
+                if key.modifiers.is_empty()
+                    && !self.palette_is_open()
+                    && self.mentions.height() == 0 =>
+            {
+                self.toggle_live_file_group()
+            }
             KeyCode::F(4)
                 if key.modifiers.is_empty()
                     && !self.palette_is_open()
