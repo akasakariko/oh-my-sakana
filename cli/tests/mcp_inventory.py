@@ -37,6 +37,29 @@ def exercise(binary, base):
         assert "user: fixture" not in transcript.read_text()
 
 
+def exercise_malformed(binary, base):
+    work, home = base / "work", base / "home"
+    user = home / ".sakana"
+    user.mkdir(parents=True)
+    workspace = work / ".sakana"
+    workspace.mkdir(parents=True)
+    for root, marker in ((user, "user-synthetic-config-marker"),
+                         (workspace, "workspace-synthetic-config-marker")):
+        (root / "config.toml").write_text(f'title = "fixture"\ninvalid = "{marker}\n')
+    env = dict(HOME=str(home), SAKANA_HOME=str(user), PATH=os.defpath,
+               TERM="xterm-256color", SAKANA_THEME="dark", RUST_LOG="warn")
+    with terminal(binary, env, work) as (_, see, _, submit, stream):
+        see("invalid TOML at line 2")
+        see("Use /login")
+        submit("/mcp")
+        see("user: invalid TOML")
+        see("workspace: invalid TOML")
+        assert not visible(stream, "user-synthetic-config-marker")
+        assert not visible(stream, "workspace-synthetic-config-marker")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(str(Path(sys.argv[1]).resolve()), Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        exercise_malformed(str(Path(sys.argv[1]).resolve()), Path(tmp))
