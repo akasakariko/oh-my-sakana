@@ -1,5 +1,6 @@
 //! Offline inspection of a proposed aggregate format. Nothing in this module
 //! is called during a session. Neither subcommand accepts a path or endpoint.
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 
 use clap::Subcommand;
@@ -10,10 +11,16 @@ pub(crate) enum TelemetryCommand {
     /// Print a fixed, synthetic example as JSON (never the current machine's data).
     Preview,
     /// Check one synthetic JSON object piped to stdin; never echo its contents.
-    Validate,
+    Validate {
+        // Capture stray tokens so clap never prints a supplied document or
+        // filename as an unexpected positional. These values are not input.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
+        unexpected: Vec<OsString>,
+    },
 }
 
 const MAX_BYTES: usize = 4096;
+const PIPE_STDIN: &str = "pipe one synthetic JSON object to stdin";
 const INVALID: &str = "invalid synthetic telemetry v1 object; see docs/TELEMETRY_PREVIEW.md";
 
 // No flatten/extension map, optional fields, strings supplied by a user,
@@ -105,10 +112,10 @@ pub(crate) fn run(cmd: TelemetryCommand) -> Result<(), &'static str> {
                 .map_err(|_| "could not format the synthetic example")?;
             print_line(&json)
         }
-        TelemetryCommand::Validate => {
+        TelemetryCommand::Validate { unexpected } => {
             let stdin = io::stdin();
-            if stdin.is_terminal() {
-                return Err("pipe one synthetic JSON object to stdin");
+            if !unexpected.is_empty() || stdin.is_terminal() {
+                return Err(PIPE_STDIN);
             }
             let mut bytes = Vec::new();
             stdin

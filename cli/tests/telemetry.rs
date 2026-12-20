@@ -1,4 +1,5 @@
 //! Exercise the actual binary. All inputs and directories here are synthetic.
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -7,13 +8,17 @@ use serde_json::{json, Value};
 use tempfile::tempdir;
 
 fn run(cwd: &Path, trace: &str, op: &str, input: &[u8]) -> Output {
+    run_argv(cwd, trace, &["--deny-network", "telemetry", op], input)
+}
+
+fn run_argv(cwd: &Path, trace: &str, args: &[impl AsRef<OsStr>], input: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_oms"))
         .current_dir(cwd)
         .env("SAKANA_HOME", cwd.join("unused-home"))
         .env("SAKANA_PROVIDER", "deliberately-unusable-example")
         .env("OMS_LOCAL_TRACE", trace)
         .env("RUST_BACKTRACE", "1")
-        .args(["--deny-network", "telemetry", op])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -137,4 +142,82 @@ fn reject_duplicates_nonobject_extra_records_and_oversize_without_echoing_input(
     max.push(b' ');
     rejects(d.path(), &max, "Error: synthetic JSON exceeds 4096 bytes");
     assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn positional_input_is_rejected_without_echoing_any_tokens() {
+    let d = tempdir().unwrap();
+    for args in [
+        vec!["telemetry", "validate", "synthetic-example.json"],
+        vec![
+            "--deny-network",
+            "telemetry",
+            "validate",
+            "--json",
+            r#"{"sample":"synthetic coral"}"#,
+        ],
+        vec![
+            "telemetry",
+            "validate",
+            "--",
+            r#"{"sample":"synthetic salmon"}"#,
+            "a-second-example",
+        ],
+        vec!["telemetry", "validate", "--unknown-sample", "mock-value"],
+        vec!["telemetry", "validate", "synthetic-example.json", "--help"],
+    ] {
+        let o = run_argv(d.path(), "1", &args, b"");
+        assert_stdin_instruction(&o);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let args = [
+            OsStr::new("telemetry"),
+            OsStr::new("validate"),
+            OsStr::from_bytes(b"\xff-synthetic-example.json"),
+        ];
+        assert_stdin_instruction(&run_argv(d.path(), "1", &args, b""));
+    }
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+}
+
+fn assert_stdin_instruction(o: &Output) {
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&o.stderr).unwrap().trim(),
+        "Error: pipe one synthetic JSON object to stdin",
+    );
+}
+
+#[test]
+fn validate_help_and_other_commands_still_use_clap_normally() {
+    let d = tempdir().unwrap();
+    for help in ["--help", "-h"] {
+        let o = run_argv(d.path(), "", &["telemetry", "validate", help], b"");
+        assert!(o.status.success());
+        assert!(o.stderr.is_empty());
+        let help = std::str::from_utf8(&o.stdout).unwrap();
+        assert!(help.contains("Usage: oms telemetry validate"));
+        assert!(help.contains("stdin"));
+        assert!(!help.to_ascii_lowercase().contains("unexpected"));
+    }
+
+    let version = run_argv(d.path(), "", &["--version"], b"");
+    assert!(version.status.success());
+    assert!(version.stdout.starts_with(b"oms "));
+    assert!(version.stderr.is_empty());
+
+    let unrelated = run_argv(
+        d.path(),
+        "",
+        &["telemetry", "preview", "mock-extra-token"],
+        b"",
+    );
+    assert_eq!(unrelated.status.code(), Some(2));
+    assert!(std::str::from_utf8(&unrelated.stderr)
+        .unwrap()
+        .contains("unexpected argument"));
 }

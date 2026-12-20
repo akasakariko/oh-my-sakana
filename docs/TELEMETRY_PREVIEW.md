@@ -20,9 +20,13 @@ oms telemetry validate < example.json
 
 Do not feed this command logs or personal data. It checks a shape, not the
 origin or anonymity of your input. It does not redact or convert other formats.
-Success prints `{"valid":true,"schema_version":1}`; failure exits nonzero with
-a generic reason, without printing input bytes, field names or values. No
-input file is opened by OMS. Only your shell creates the example file above.
+Success prints `{"valid":true,"schema_version":1}`; malformed standard input
+exits nonzero with a generic reason, without printing input bytes, field names
+or values. Use a pipe or shell redirection: the validator does not accept a
+filename or JSON as a positional argument, and reports that mistake without
+echoing the argument. Don't put report contents on the command line: your shell
+or operating system can record arguments. Only your shell opens the example
+file above; OMS reads standard input.
 
 ## Draft v1: exact fields
 
