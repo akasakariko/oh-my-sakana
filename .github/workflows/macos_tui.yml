@@ -77,6 +77,8 @@ jobs:
         run: perl -e 'alarm shift; exec @ARGV' 240 python3 -u cli/tests/headless_limits.py cli/target/debug/oms
       - name: Exercise the shipped skills component with local relative links
         run: perl -e 'alarm shift; exec @ARGV' 360 python3 -u cli/tests/skill_links.py cli/target/debug/oms
+      - name: Exercise native MCP tools in headless and interactive sessions
+        run: perl -e 'alarm shift; exec @ARGV' 420 python3 -u cli/tests/mcp_session.py cli/target/debug/oms
       - name: Exercise provider switching and turn progress in a native PTY
         run: |
           for script in provider_switch turn_progress side_question; do

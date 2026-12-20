@@ -198,6 +198,7 @@ jobs:
         python3 cli/tests/turn_progress.py cli/target/debug/oms
         python3 cli/tests/side_question.py cli/target/debug/oms
         python3 cli/tests/mcp_inventory.py cli/target/debug/oms
+        python3 -u cli/tests/mcp_session.py cli/target/debug/oms
         python3 cli/tests/pending_messages.py cli/target/debug/oms
         python3 cli/tests/scroll_profile.py cli/target/debug/oms
         python3 cli/tests/tool_view.py cli/target/debug/oms

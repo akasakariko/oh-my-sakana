@@ -5,6 +5,14 @@ on:
     paths:
       - '.github/workflows/windows_mxc.yml'
       - '.cargo/config.toml'
+      - 'cli/src/headless*'
+      - 'cli/src/headless/**'
+      - 'cli/src/mcp*'
+      - 'cli/src/mcp/**'
+      - 'cli/tests/mcp_session*.py'
+      - 'core/src/mcp*'
+      - 'core/src/mcp/**'
+      - 'core/src/session/client.rs'
       - 'core/src/sandbox*'
       - 'core/src/sandbox/**'
       - 'core/src/policy.rs'
@@ -54,6 +62,9 @@ jobs:
       - name: Require live MXC and test its permission boundaries
         run: |
           cargo test --locked --manifest-path core/Cargo.toml --lib sandbox::windows:: -- --nocapture
+      - name: Check Windows MCP stdio policy combinations
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml --lib mcp::stdio:: -- --nocapture
       - name: Test the PowerShell tool under restricted and explicit Full Access modes
         run: |
           cargo test --locked --manifest-path core/Cargo.toml --lib builtins::powershell:: -- --nocapture
@@ -64,6 +75,9 @@ jobs:
           $report = cargo run --locked --manifest-path cli/Cargo.toml -- --permission-mode read-only --deny-network doctor
           $report
           if ($LASTEXITCODE -ne 0 -or !(($report -join "`n").Contains("enforced by MXC ProcessContainer"))) { throw "doctor did not confirm live MXC" }
+      - name: Run a native MCP tool through headless OMS in the live MXC sandbox
+        timeout-minutes: 4
+        run: python -B -u cli/tests/mcp_session_windows.py "$env:CARGO_TARGET_DIR/debug/oms.exe"
 
   reproduce-parent:
     if: github.event_name == 'pull_request' && github.head_ref == 'port/windows-mxc-37'

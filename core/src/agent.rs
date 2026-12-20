@@ -250,6 +250,7 @@ pub struct AgentState {
     /// Additional slash commands that middleware can handle.
     ext_cmds: Mutex<Vec<ExtCmd>>,
     pub(crate) task_checklist: Option<TaskChecklist>,
+    pub(crate) mcp: Option<Box<dyn crate::mcp::Binding>>,
 }
 
 impl AgentState {
@@ -292,6 +293,7 @@ impl AgentState {
             // Users cannot type slash commands to a sub-agent.
             ext_cmds: Mutex::new(Vec::new()),
             task_checklist: None,
+            mcp: None,
         })
     }
 
@@ -326,6 +328,7 @@ impl AgentState {
             session_store: None,
             ext_cmds: Mutex::new(Vec::new()),
             task_checklist: None,
+            mcp: None,
         }
     }
 
@@ -373,6 +376,7 @@ impl AgentState {
                 session_store: None,
                 ext_cmds: Mutex::new(Vec::new()),
                 task_checklist: None,
+                mcp: None,
             }),
             rx,
         )
@@ -413,6 +417,7 @@ impl AgentState {
                 session_store: None,
                 ext_cmds: Mutex::new(Vec::new()),
                 task_checklist: None,
+                mcp: None,
             }),
             rx,
         )
@@ -439,6 +444,23 @@ impl AgentState {
             });
         agent.planning = true;
         agent
+    }
+
+    /// Attach only operator-authorized MCP capabilities to this conversation.
+    /// Never inherited by a subagent or available to a planning/side turn.
+    #[must_use]
+    pub fn with_mcp(mut self, grants: Vec<crate::mcp::ServerGrant>, interactive: bool) -> Self {
+        if !self.planning && self.parent_agent.is_none() && self.engine_builder.is_builtin() {
+            self.mcp = Some(Box::new(crate::mcp::Runtime::new(grants, interactive)));
+        }
+        self
+    }
+
+    pub(crate) async fn initialize_mcp(&self) {
+        if let Some(mcp) = self.mcp.as_ref().filter(|_| !self.planning) {
+            mcp.initialize(&self.policy, &self.cwd, &self.tool_activation)
+                .await;
+        }
     }
 
     /// Hide the tool named `name` from this agent and refuse calls to it.
@@ -573,6 +595,10 @@ impl AgentState {
     ///
     /// Currently this collects the slash commands offered by middleware.
     pub(crate) async fn initialize(&self) {
+        tokio::join!(self.initialize_mcp(), self.initialize_slash_commands());
+    }
+
+    async fn initialize_slash_commands(&self) {
         let slash_commands = self
             .middleware_host
             .collect_ext_commands(&self.ui_kind)
@@ -670,16 +696,34 @@ impl AgentState {
     /// Specs of the tools this agent's activation enables.
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         // this needs copy because root_registry is a mutex and can be invalidated.
-        self.registry()
+        let mut specs: Vec<_> = self
+            .registry()
             .specs(&self.tool_activation, &self.tool_services)
             .cloned()
-            .collect()
+            .collect();
+        if let Some(mcp) = self.mcp_registry() {
+            specs.extend(
+                mcp.specs(&self.tool_activation, &self.tool_services)
+                    .cloned(),
+            );
+        }
+        specs
+    }
+
+    fn mcp_registry(&self) -> Option<&ToolRegistry> {
+        if self.planning || self.parent_agent.is_some() {
+            return None;
+        }
+        self.mcp.as_ref()?.registry()
     }
 
     /// Returns what kind of ops does this tool with `name` may perform.
     ///
     /// Empty for a tool this agent cannot call.
     pub fn declared_tool_capabilities(&self, name: &str) -> Vec<ToolCapability> {
+        if let Some(mcp) = self.mcp_registry().filter(|r| r.contains_name(name)) {
+            return mcp.declared_for(name, &self.tool_activation, &self.tool_services);
+        }
         self.registry()
             .declared_for(name, &self.tool_activation, &self.tool_services)
     }
@@ -738,8 +782,15 @@ impl AgentState {
         // a tool that is off (from older history, or by guessing), and a
         // default-off module must stay uncallable.
         let tool = self
-            .registry()
-            .get_impl(name, &self.tool_activation, &self.tool_services);
+            .mcp_registry()
+            .filter(|r| r.contains_name(name))
+            .map_or_else(
+                || {
+                    self.registry()
+                        .get_impl(name, &self.tool_activation, &self.tool_services)
+                },
+                |mcp| mcp.get_impl(name, &self.tool_activation, &self.tool_services),
+            );
         let Some(tool) = tool else {
             anyhow::bail!("unknown tool: {name}")
         };

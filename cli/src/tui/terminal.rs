@@ -130,6 +130,14 @@ impl AltScreen {
     pub fn draw<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
         draw_synced(&mut self.terminal, render)
     }
+
+    /// An actionable consent surface must not proceed on a best-effort flush.
+    pub fn draw_approval<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
+        execute!(io::stdout(), EndSynchronizedUpdate)?;
+        self.terminal.draw(render)?;
+        io::stdout().flush()?;
+        Ok(())
+    }
 }
 
 impl FullScreen for AltScreen {

@@ -490,6 +490,42 @@ impl Conversation {
         agent.task_checklist.as_ref()?.take_for(event)
     }
 
+    /// Live, redacted rows for this binding only. Empty means no MCP profile.
+    pub fn mcp_status(&self) -> Vec<String> {
+        self.session
+            .upgrade()
+            .and_then(|s| s.agent_state.mcp.as_ref().map(|m| m.status()))
+            .unwrap_or_default()
+    }
+    pub fn mcp_has_profile(&self) -> bool {
+        self.session
+            .upgrade()
+            .is_some_and(|s| s.agent_state.mcp.is_some())
+    }
+    pub fn mcp_connecting(&self) -> bool {
+        self.session
+            .upgrade()
+            .is_some_and(|s| s.agent_state.mcp.as_ref().is_some_and(|m| m.connecting()))
+    }
+    pub fn mcp_approval(&self) -> Option<crate::mcp::ApprovalView> {
+        self.session.upgrade()?.agent_state.mcp.as_ref()?.approval()
+    }
+    pub fn decide_mcp(&self, id: u64, allow: bool) -> bool {
+        self.session.upgrade().is_some_and(|s| {
+            s.agent_state
+                .mcp
+                .as_ref()
+                .is_some_and(|m| m.decide(id, allow))
+        })
+    }
+    fn close_mcp(&self) {
+        if let Some(s) = self.session.upgrade() {
+            if let Some(m) = &s.agent_state.mcp {
+                m.close();
+            }
+        }
+    }
+
     /// List admitted foreground native shell invocations in this binding.
     /// Being listed does not confirm that the shell process started.
     pub fn shell_jobs(&self) -> Vec<super::ShellJob> {
@@ -517,6 +553,7 @@ impl Conversation {
     /// End the session and wait until its engine loop and running turn are gone.
     /// Events emitted on the way out can still be drained afterwards.
     pub async fn shutdown(&mut self) {
+        self.close_mcp();
         self.sub.interrupt();
         self.sub.submit(Op::End);
         if let Some(main_loop) = self.main_loop.take() {
@@ -538,6 +575,7 @@ impl Drop for Conversation {
     /// Nobody can read the session's events any more, so end it.
     fn drop(&mut self) {
         if self.main_loop.is_some() {
+            self.close_mcp();
             self.sub.interrupt();
             self.sub.submit(Op::End);
         }
@@ -591,6 +629,17 @@ mod handoff_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_shutdown_marks_the_mcp_binding_closed_even_with_a_retained_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = execution(LlmClient::new_null(), tmp.path()).with_mcp(vec![], false);
+        let mut convo = Conversation::spawn_unchecked(agent);
+        let retained = convo.session.upgrade().unwrap();
+        convo.shutdown().await;
+        let status = retained.agent_state.mcp.as_ref().unwrap().status();
+        assert_eq!(status, ["MCP session closed"]);
     }
 
     #[tokio::test]
