@@ -1,10 +1,10 @@
 # Explicit local notes
 
 Use `oms notes` to save a test command for one workspace or a preference you want
-to look up later. Notes are **disabled by default**. Enable the commands in a
-shell with `export OMS_LOCAL_NOTES=1` (PowerShell: `$env:OMS_LOCAL_NOTES = '1'`).
-No workspace settings can opt you in. Turning this off disables access but does
-not erase previously saved notes.
+to look up later. The **`oms notes` commands are off by default**. Enable them in
+a shell with `export OMS_LOCAL_NOTES=1` (PowerShell: `$env:OMS_LOCAL_NOTES = '1'`).
+No workspace settings can opt you in. Unsetting the variable disables the
+commands; any existing database and saved notes stay on disk.
 
 ```sh
 # Use global for a name available in any workspace:
@@ -31,10 +31,17 @@ Add `--json` for machine-readable results. `show` without JSON prints only the
 saved text. `set` accepts UTF-8 stdin (8 KiB maximum, CRLF normalized to LF);
 each scope holds up to 64 names.
 
-Storage is a local SQLite file, `$SAKANA_HOME/local-notes.sqlite3` (normally
-`~/.sakana/local-notes.sqlite3`). Set an **absolute** `SAKANA_HOME` if
-overriding it. Notes are not encrypted; do not use them as a credential store.
+All scopes share one local SQLite file, `$SAKANA_HOME/local-notes.sqlite3`
+(normally `~/.sakana/local-notes.sqlite3`). Set an **absolute** `SAKANA_HOME`
+if overriding it. Scope controls what `oms notes` selects, not who can read the
+file. Local processes running as your OS account, including tools that already
+have file access, may be able to read the unencrypted database even when
+`oms notes` is off. This feature does not change file access permissions for
+tools or guarantee secrecy. Do not save credentials or other secrets.
+Deleting a note removes it from the commands' results; it is not secure
+erasure and does not remove backups.
+
 Empty reads never create storage. Only explicit `set` commands save text:
-no conversation history, tool output, sync, or telemetry is collected.
-These commands are for **manual lookup**; notes are not automatically inserted
-into model prompts and cannot change tool permissions.
+no conversation history or tool output is collected, and notes are not synced
+or sent as telemetry. These commands are for **manual lookup**: OMS does not
+automatically insert notes into model prompts or treat them as instructions.
