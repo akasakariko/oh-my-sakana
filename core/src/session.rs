@@ -1742,7 +1742,7 @@ impl Session {
         let (client, tools, mut preferred) = match step {
             Step::Model(tools) => (self.client(), tools, None),
             Step::Summary(prepared) => (
-                self.client().with_web_search(false),
+                self.client().for_compaction(),
                 &[][..],
                 prepared.filter(|_| recovery.as_deref().is_none_or(|r| r.clips.is_empty())),
             ),

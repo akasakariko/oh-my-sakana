@@ -115,6 +115,16 @@ impl LlmClient {
         }
     }
 
+    pub(crate) fn for_compaction(self) -> Self {
+        match self {
+            Self::Http(client) => Self::Http(client.for_compaction()),
+            Self::Retryable(client) => Self::Retryable(client.with_web_search(false)),
+            Self::Null => Self::Null,
+            #[cfg(test)]
+            Self::Mock(_) => self,
+        }
+    }
+
     pub(crate) fn for_summary(
         self,
         prefix: http::PreparedPrefix,

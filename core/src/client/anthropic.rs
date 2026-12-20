@@ -18,6 +18,33 @@ fn invalid(reason: &str) -> LlmError {
     LlmError::Stream(format!("Invalid Anthropic Messages stream: {reason}"))
 }
 
+/// Bound how much untrusted error data can influence classification. No raw
+/// message or request ID becomes part of the resulting diagnostic.
+pub(super) const MAX_ERROR_BYTES: usize = 8192;
+
+pub(super) fn context_overflow(v: &Value) -> Option<LlmError> {
+    const LABEL: &str = "prompt is too long";
+    let msg = v["error"]["message"].as_str()?;
+    if v["type"] != "error" || v["error"]["type"] != "invalid_request_error" {
+        return None;
+    }
+    let has_counts = || {
+        msg.strip_prefix(LABEL)
+            .and_then(|tail| tail.strip_prefix(": "))
+            .and_then(|tail| tail.split_once(" tokens > "))
+            .and_then(|(used, limit)| {
+                Some((
+                    used.parse::<u64>().ok()?,
+                    limit.strip_suffix(" maximum")?.parse::<u64>().ok()?,
+                ))
+            })
+            .is_some_and(|(used, limit)| used > limit && limit > 0)
+    };
+    (msg == LABEL || has_counts()).then(|| {
+        LlmError::ContextWindowExceeded("Anthropic: prompt is too long for this model".into())
+    })
+}
+
 /// A catalog selection, not a guess based on a model name. None omits the
 /// option altogether; the provider owns feature discovery and model limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +66,7 @@ pub(super) struct Options {
 #[derive(Clone)]
 struct Source {
     portable_prefix: [u8; 32],
+    summary_exchange: Option<[u8; 32]>,
     thinking: Option<Thinking>,
     model: String,
     origin: Option<String>,
@@ -58,6 +86,10 @@ pub(super) struct EmptyEnd {
     model: String,
     id: String,
     portable_prefix: [u8; 32],
+    /// Separate domain around this closed public exchange, not earlier
+    /// independent exchanges or the system/tool schema. Missing on older receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_exchange: Option<[u8; 32]>,
 }
 impl std::fmt::Debug for EmptyEnd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,6 +102,8 @@ impl EmptyEnd {
             thinking: None,
             prefix: [0; 32],
             portable_prefix: self.portable_prefix,
+            summary_exchange: self.summary_exchange,
+            empty_completion: true,
             model: self.model.clone(),
             origin: self.origin.clone(),
             id: self.id.clone(),
@@ -80,6 +114,8 @@ impl EmptyEnd {
 
 pub(super) struct Replay {
     portable_prefix: [u8; 32],
+    summary_exchange: Option<[u8; 32]>,
+    empty_completion: bool,
     thinking: Option<Thinking>,
     prefix: [u8; 32],
     origin: String,
@@ -124,11 +160,12 @@ impl std::fmt::Debug for Replay {
 
 impl Replay {
     pub(super) fn empty_end(&self) -> Option<EmptyEnd> {
-        self.blocks.is_empty().then(|| EmptyEnd {
+        self.empty_completion.then(|| EmptyEnd {
             origin: self.origin.clone(),
             model: self.model.clone(),
             id: self.id.clone(),
             portable_prefix: self.portable_prefix,
+            summary_exchange: self.summary_exchange,
         })
     }
     fn bound(&self, model: &str, origin: Option<&str>, m: &Message) -> bool {
@@ -138,9 +175,7 @@ impl Replay {
             && m.response_id.as_deref() == Some(&self.id)
     }
     pub(super) fn has_private_blocks(&self) -> bool {
-        self.blocks
-            .iter()
-            .any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+        self.blocks.iter().any(is_private_block)
     }
 
     fn select(
@@ -176,6 +211,13 @@ impl Replay {
         }
         Ok(Some(&self.blocks))
     }
+}
+
+fn is_private_block(block: &Value) -> bool {
+    matches!(
+        block["type"].as_str(),
+        Some("thinking" | "redacted_thinking")
+    )
 }
 
 #[derive(serde::Serialize)]
@@ -241,15 +283,63 @@ pub(super) fn active_from(
     history
         .iter()
         .rposition(|(m, r)| {
-            m.role == "assistant"
-                && m.tool_calls.as_deref().is_none_or(<[ToolCall]>::is_empty)
-                && (m.content.as_deref().is_some_and(|s| !s.is_empty())
-                    || r.is_some_and(|r| {
-                        r.bound(model, origin, m)
-                            && r.blocks.iter().all(|b| b["type"] != "tool_use")
-                    }))
+            visible_end(m)
+                || (m.role == "assistant"
+                    && m.tool_calls.as_deref().is_none_or(<[ToolCall]>::is_empty)
+                    && r.is_some_and(|r| r.empty_completion && r.bound(model, origin, m)))
         })
         .map_or(0, |i| i + 1)
+}
+
+fn visible_end(m: &Message) -> bool {
+    m.role == "assistant"
+        && m.tool_calls.as_deref().is_none_or(<[ToolCall]>::is_empty)
+        && m.content.as_deref().is_some_and(|s| !s.is_empty())
+}
+
+/// The summary-only proof binds one complete exchange. A turn may include
+/// other user-role rows mid-tool (including steering), so merely seeing
+/// another user-role message must never restart its proof.
+struct PublicExchange {
+    waiting_for_opener: bool,
+    hash: Option<Sha256>,
+}
+
+impl PublicExchange {
+    fn new() -> Self {
+        Self {
+            waiting_for_opener: true,
+            hash: None,
+        }
+    }
+
+    fn push<T: serde::Serialize>(
+        &mut self,
+        message: &Message,
+        record: &T,
+        closes: bool,
+    ) -> Result<(), LlmError> {
+        if closes {
+            *self = Self::new();
+        } else {
+            if self.waiting_for_opener {
+                self.waiting_for_opener = false;
+                if message.is_human_input() && !message.is_cmd {
+                    self.hash = Some(Sha256::new_with_prefix(
+                        b"oh-my-sakana/anthropic-public-closed-exchange/v1\0",
+                    ));
+                }
+            }
+            if let Some(hash) = &mut self.hash {
+                Prefix::record(hash, record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn digest(&self) -> Option<[u8; 32]> {
+        self.hash.clone().map(|hash| hash.finalize().into())
+    }
 }
 
 fn validate_target(
@@ -285,6 +375,34 @@ pub(super) fn request<'a, I>(
 where
     I: IntoIterator<Item = (&'a Message, Option<&'a Replay>)>,
 {
+    lower(model, messages, tools, origin, options, false)
+}
+
+/// Only the host's explicit summary step uses the portable closed-history
+/// projection. A plain tool-free inference is still an ordinary request.
+pub(super) fn summary_request<'a, I>(
+    model: &str,
+    messages: I,
+    origin: Option<&str>,
+    options: &Options,
+) -> Result<Request, LlmError>
+where
+    I: IntoIterator<Item = (&'a Message, Option<&'a Replay>)>,
+{
+    lower(model, messages, &[], origin, options, true)
+}
+
+fn lower<'a, I>(
+    model: &str,
+    messages: I,
+    tools: &[ToolSpec],
+    origin: Option<&str>,
+    options: &Options,
+    summary: bool,
+) -> Result<Request, LlmError>
+where
+    I: IntoIterator<Item = (&'a Message, Option<&'a Replay>)>,
+{
     validate_target(model, tools, origin, options)?;
     let messages: Vec<_> = messages.into_iter().collect();
     let system: Vec<_> = messages
@@ -304,6 +422,8 @@ where
         origin,
         options,
         lineage: prefix.hash.clone(),
+        public_exchange: PublicExchange::new(),
+        summary,
         prefix,
         turns: Vec::new(),
         pending: BTreeSet::new(),
@@ -327,6 +447,8 @@ struct History<'a, 'cfg> {
     pending: BTreeSet<&'a str>,
     boundary: bool,
     lineage: Sha256,
+    public_exchange: PublicExchange,
+    summary: bool,
     prefix: Prefix,
 }
 impl<'a> History<'a, '_> {
@@ -382,19 +504,19 @@ impl<'a> History<'a, '_> {
             "assistant" => self.assistant(m, replay, active)?,
             _ => return Err(bad_request("unsupported message role")),
         }
-        Prefix::record(
-            &mut self.lineage,
-            &(
-                &m.role,
-                &m.content,
-                &m.tool_calls,
-                &m.tool_call_id,
-                m.exit_code,
-                m.tool_interruption.is_some(),
-                &m.response_origin,
-                &m.response_id,
-            ),
-        )
+        let record = (
+            &m.role,
+            &m.content,
+            &m.tool_calls,
+            &m.tool_call_id,
+            m.exit_code,
+            m.tool_interruption.is_some(),
+            &m.response_origin,
+            &m.response_id,
+        );
+        Prefix::record(&mut self.lineage, &record)?;
+        self.public_exchange
+            .push(m, &record, self.boundary || visible_end(m))
     }
 
     fn assistant(
@@ -404,6 +526,32 @@ impl<'a> History<'a, '_> {
         active: bool,
     ) -> Result<(), LlmError> {
         let mut blocks = assistant_blocks(m)?;
+        if self.summary {
+            let state = m.anthropic_state();
+            let matching = replay.filter(|raw| raw.bound(self.model, self.origin, m));
+            let signed =
+                state.requires_private_replay || replay.is_some_and(Replay::has_private_blocks);
+            // An empty/private-only completion is the separator between
+            // finished tool results and the next user-role summary. A
+            // legacy private marker alone cannot establish that boundary.
+            let needs_empty_receipt = state.empty_end.is_some()
+                || replay.is_some_and(|raw| raw.empty_completion)
+                || (blocks.is_empty() && signed);
+            if needs_empty_receipt && !matching.is_some_and(|raw| raw.empty_completion) {
+                return Err(bad_request(
+                    "empty completion cannot authorize compaction for this account or model",
+                ));
+            }
+            if active
+                && signed
+                && m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+                && matching.is_none()
+            {
+                return Err(bad_request(
+                    "cannot summarize an unfinished signed tool round without matching private replay",
+                ));
+            }
+        }
         for call in m.tool_calls.as_deref().unwrap_or_default() {
             if !self.seen.insert(call.id.as_str()) {
                 return Err(bad_request("duplicate tool call ID"));
@@ -417,18 +565,44 @@ impl<'a> History<'a, '_> {
                         "thinking configuration changed during an active tool round",
                     ));
                 }
-                if raw.has_private_blocks() && self.prefix.through(&self.turns)? != raw.prefix {
-                    return Err(bad_request("system instructions, tool definitions or earlier messages changed since native thinking; cannot continue this tool round"));
-                }
-                if native.is_empty() {
-                    if raw.portable_prefix != <[u8; 32]>::from(self.lineage.clone().finalize()) {
+                if raw.empty_completion {
+                    let valid = if self.summary {
+                        raw.summary_exchange.is_some()
+                            && raw.summary_exchange == self.public_exchange.digest()
+                    } else {
+                        raw.portable_prefix == <[u8; 32]>::from(self.lineage.clone().finalize())
+                    };
+                    if !valid || !blocks.is_empty() {
                         return Err(bad_request(
                             "empty terminal receipt belongs to different history",
                         ));
                     }
+                    // An accepted private-only terminal is a local boundary,
+                    // not an empty assistant block or another signed call.
                     self.boundary = true;
+                    return Ok(());
                 }
-                blocks = native.to_vec();
+                let portable_summary = self.summary && !active;
+                if !portable_summary
+                    && raw.has_private_blocks()
+                    && self.prefix.through(&self.turns)? != raw.prefix
+                {
+                    return Err(bad_request("system instructions, tool definitions or earlier messages changed since native thinking; cannot continue this tool round"));
+                }
+                if self.summary && active && !self.pending.is_empty() && raw.has_private_blocks() {
+                    return Err(bad_request(
+                        "cannot summarize an unfinished signed tool round",
+                    ));
+                }
+                blocks = if portable_summary {
+                    native
+                        .iter()
+                        .filter(|b| !is_private_block(b))
+                        .cloned()
+                        .collect()
+                } else {
+                    native.to_vec()
+                };
             }
         }
         append(&mut self.turns, "assistant", blocks);
@@ -451,6 +625,7 @@ impl<'a> History<'a, '_> {
         }
         let source = Source {
             portable_prefix: self.lineage.finalize().into(),
+            summary_exchange: self.public_exchange.digest(),
             thinking: self.options.thinking,
             prefix: self.prefix.through(&self.turns)?,
             model: self.model.to_owned(),
@@ -706,14 +881,14 @@ impl<H: LlmStreamHandler> Accumulator<H> {
         }
         let result = serde_json::from_str::<Value>(&data)
             .map_err(|_| invalid("malformed event JSON"))
-            .and_then(|v| self.event(&name, &v));
+            .and_then(|v| self.event(&name, &v, data.len() <= MAX_ERROR_BYTES));
         if result.is_err() {
             self.failed = true;
         }
         result
     }
 
-    fn event(&mut self, name: &str, v: &Value) -> Result<bool, LlmError> {
+    fn event(&mut self, name: &str, v: &Value, bounded_error: bool) -> Result<bool, LlmError> {
         let kind = field(v, "type")?;
         if !name.is_empty() && name != kind {
             return Err(invalid("SSE event name disagrees with payload"));
@@ -722,6 +897,9 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             "ping" => {}
             "error" => {
                 // An untrusted error body can echo prompts, keys or opaque data.
+                if let Some(error) = bounded_error.then(|| context_overflow(v)).flatten() {
+                    return Err(error);
+                }
                 let (code, why) = match v["error"]["type"].as_str() {
                     Some("authentication_error") => ("invalid_api_key", "authentication failed"),
                     Some("permission_error") => ("invalid_request_error", "permission denied"),
@@ -924,6 +1102,11 @@ impl<H: LlmStreamHandler> Accumulator<H> {
         if tool_stop && opaque && self.source.origin.is_none() {
             return Err(bad_request("cannot bind native replay to this login"));
         }
+        let empty_completion = blocks.is_empty()
+            || (self.stop.as_deref() == Some("end_turn")
+                && !tool_stop
+                && text.is_empty()
+                && blocks.iter().all(is_private_block));
         let mut message = Message::assistant(text).with_response_id(self.id.clone());
         message.response_origin = self.source.origin.clone();
         if !calls.is_empty() {
@@ -934,6 +1117,8 @@ impl<H: LlmStreamHandler> Accumulator<H> {
                 thinking: self.source.thinking,
                 prefix: self.source.prefix,
                 portable_prefix: self.source.portable_prefix,
+                summary_exchange: self.source.summary_exchange,
+                empty_completion,
                 model: self.source.model,
                 origin,
                 id,

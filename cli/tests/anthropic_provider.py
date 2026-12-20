@@ -65,7 +65,9 @@ class Claude(ModelAPI):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert req["model"] == MODEL and req["stream"] and req["max_tokens"] == 4096
         assert {"responses", "input", "reasoning", "metadata", "previous_response_id"}.isdisjoint(req)
-        if state.phase != "refresh":
+        if state.phase == "compact-private-end":
+            assert "tools" not in req
+        elif state.phase != "refresh":
             assert any(tool["name"] == "read_file" and "input_schema" in tool for tool in req["tools"])
         blocks = [b for msg in req["messages"] for b in msg["content"]]
         results = {b["tool_use_id"]: b["content"] for b in blocks if b["type"] == "tool_result"}
@@ -78,17 +80,28 @@ class Claude(ModelAPI):
             self.end_headers()
             self.wfile.write(key.encode())
             return
-        fresh = phase in ("tools", "interrupt") and not results
-        if phase in ("tools", "interrupt"):
+        signed_round = phase in ("tools", "tools-private-end", "interrupt")
+        fresh = signed_round and not results
+        if signed_round:
             assert req.get("thinking") == {"type": "adaptive"}
         if phase == "native-identity-resume":
             assert any(b.get("text") == "fixture-complete" for b in blocks)
         if phase == "resume":
             assert len(results) == 2 and any(b.get("text") == "fixture-complete" for b in blocks)
             assert not any(b["type"] in ("thinking", "redacted_thinking") for b in blocks)
-        if not fresh and phase in ("tools", "interrupt"):
+        if phase in ("resume-private-end", "compact-private-end"):
+            assert [b["id"] for b in blocks if b["type"] == "tool_use"] == ["call-0", "call-1"]
+            assert list(results) == state.original_result_order
+            assert all("fixture-value-" + str(i) in results["call-" + str(i)] for i in range(2))
+            assert all(m["content"] for m in req["messages"])
+            assert not any(b["type"] in ("thinking", "redacted_thinking") for b in blocks)
+            # Do not append generated summary text to the preceding tool result message.
+            assert all(b["type"] == "text" for b in req["messages"][-1]["content"])
+        if not fresh and signed_round:
             assert {b.get("signature") for b in blocks if b["type"] == "thinking"} == {SIG}
             assert all("fixture-value-" + str(i) in results["call-" + str(i)] for i in range(2))
+            if phase == "tools-private-end":
+                state.original_result_order = list(results)
             if phase == "interrupt":
                 state.parked.set()
                 state.release.wait(30)
@@ -107,8 +120,11 @@ class Claude(ModelAPI):
                 block(i + 1, {"type": "tool_use", "id": "call-" + str(i), "name": "read_file", "input": {}},
                       [{"type": "input_json_delta", "partial_json": p} for p in
                        ('{"path":', f'"part{i}.txt"'+ '}')])
+        elif phase == "tools-private-end":
+            block(0, {"type": "redacted_thinking", "data": "fixture-terminal-private"})
         else:
-            block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": "fixture-complete"}])
+            output = "fixture-closed-round-summary" if phase == "compact-private-end" else "fixture-complete"
+            block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": output}])
         events += [{"type": "message_delta", "delta": {"stop_reason": "tool_use" if fresh else "end_turn"},
                     "usage": {"output_tokens": 3}}, {"type": "message_stop"}]
         return self.body("".join("data: " + json.dumps(e) + "\n\n" for e in events).encode(),
@@ -221,6 +237,42 @@ def run_case(binary, root, server):
     server.phase = "resume"
     execute(env, ["exec", "--resume", original, "What did those files say?"])
     assert server.posts == [DIRECT] * 3
+
+    def completed_private_round():
+        server.phase = "tools-private-end"
+        mark = len(server.posts)
+        rows = execute(env, ["--effort", "adaptive", "exec", "Read both files before completing privately."])
+        assert server.posts[mark:] == [DIRECT, DIRECT]
+        assert any(e["type"] == "turn.completed" for e in rows)
+        started = next(e for e in rows if e["type"] == "thread.started")
+        path = Path(started["transcript"])
+        records = path.read_bytes()
+        assert b"empty_end" in records
+        assert b"fixture-terminal-private" not in records
+        return started["thread_id"], path
+
+    closed, _ = completed_private_round()
+    server.phase = "resume-private-end"
+    before = len(server.posts)
+    execute(env, ["exec", "--resume", closed, "Continue the verified closed exchange."])
+    assert server.posts[before:] == [DIRECT]
+
+    closed, archive = completed_private_round()
+    server.phase = "compact-private-end"
+    before = len(server.posts)
+    with terminal(binary, env, work, "resume", closed) as (send, see, _, submit, _):
+        see("composer", matches=lambda o: visible(o, "Ask OMS"))
+        submit("/compact")
+        def durable_compaction(_):
+            try:
+                return any(row.get("type") == "compaction"
+                           and "fixture-closed-round-summary" in json.dumps(row)
+                           for row in map(json.loads, archive.read_text().splitlines()))
+            except (FileNotFoundError, json.JSONDecodeError):
+                return False
+        see("committed compacted history", timeout=45, matches=durable_compaction)
+    assert server.posts[before:] == [DIRECT]
+
     # Abruptly stop only this synthetic child after its first two tool results
     # have been written and while the signed continuation is waiting for data.
     server.phase = "interrupt"
@@ -239,6 +291,11 @@ def run_case(binary, root, server):
                             cwd=work, env=env, capture_output=True, timeout=60)
     assert result.returncode != 0 and len(server.posts) == prior
     assert b"private replay" in result.stdout + result.stderr
+    with terminal(binary, env, work, "resume", interrupted) as (send, see, _, submit, _):
+        see("composer", matches=lambda o: visible(o, "Ask OMS"))
+        submit("/compact")
+        see("private replay", timeout=45)
+    assert len(server.posts) == prior
     for status in (401, 429, 307):
         server.phase = status
         prior = len(server.posts)

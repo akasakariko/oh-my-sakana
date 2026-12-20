@@ -1,15 +1,15 @@
 //! Explicit native transport construction. No generic API-key fallback and no
 //! account-scoped model admission for CLI and embedded consumers.
 use super::{
-    check_timeout_and_cancel, parse_retry_after, Auth, Client, LlmError, TimeoutOrCancelled,
+    Auth, Client, LlmError, TimeoutOrCancelled, check_timeout_and_cancel, parse_retry_after,
 };
+use crate::client::LlmStreamHandler;
 use crate::client::anthropic::{self, Options};
 use crate::client::message::{Message, Reply};
 use crate::client::protocol::ToolSpec;
-use crate::client::LlmStreamHandler;
 use crate::providers::Provider;
-use reqwest::header::{HeaderValue, USER_AGENT};
 use reqwest::Url;
+use reqwest::header::{HeaderValue, USER_AGENT};
 use tokio_util::sync::CancellationToken;
 
 use crate::providers::anthropic::{OFFICIAL, VERSION};
@@ -22,6 +22,7 @@ pub(super) struct Native {
     model: String,
     selection: Selection,
     valid: bool,
+    compaction: bool,
 }
 
 #[derive(Clone)]
@@ -101,6 +102,10 @@ impl Native {
         &self.origin_key
     }
 
+    pub(super) fn mark_compaction(&mut self) {
+        self.compaction = true;
+    }
+
     pub(super) fn invalidate_binding(&mut self) {
         // A Provider alone does not identify the next credential. Only a
         // newly constructed ScopedKey can authorize changing a login.
@@ -145,6 +150,7 @@ impl Native {
             model: model.into(),
             selection,
             valid: true,
+            compaction: false,
         })
     }
 }
@@ -226,6 +232,7 @@ fn native_body(
     messages: &[Message],
     tools: &[ToolSpec],
     options: &Options,
+    compaction: bool,
 ) -> Result<anthropic::Request, LlmError> {
     let origin = client
         .response_origin()
@@ -265,7 +272,32 @@ fn native_body(
             ));
         }
     }
-    anthropic::request(&client.model, history, tools, Some(&origin), options)
+    if compaction && !tools.is_empty() {
+        return Err(config("compaction must not advertise tool definitions"));
+    }
+    if compaction {
+        anthropic::summary_request(&client.model, history, Some(&origin), options)
+    } else {
+        anthropic::request(&client.model, history, tools, Some(&origin), options)
+    }
+}
+
+/// A 400 may carry the documented typed context error. Never consume large
+/// bodies, wait indefinitely for a server, or surface the contents.
+async fn bounded_context_overflow(mut resp: reqwest::Response) -> Option<LlmError> {
+    const LIMIT: usize = anthropic::MAX_ERROR_BYTES;
+    if resp.content_length().is_some_and(|n| n > LIMIT as u64) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if bytes.len().saturating_add(chunk.len()) > LIMIT {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let error = serde_json::from_slice(&bytes).ok()?;
+    anthropic::context_overflow(&error)
 }
 
 pub(super) async fn stream<H: LlmStreamHandler>(
@@ -294,7 +326,7 @@ pub(super) async fn stream<H: LlmStreamHandler>(
         _ = cancel.cancelled() => return Ok(Reply::cancelled_empty()),
         result = native.options(client.reasoning_effort.as_deref()) => result?,
     };
-    let body = native_body(client, messages, tools, &options)?;
+    let body = native_body(client, messages, tools, &options, native.compaction)?;
     let request = client
         .http
         .post(format!("{}/messages", native.endpoint))
@@ -311,14 +343,33 @@ pub(super) async fn stream<H: LlmStreamHandler>(
                 return Err(LlmError::Timeout {
                     waited_event_id: "headers".into(),
                     waited_time_millis: client.headers_timeout.as_millis(),
-                })
+                });
             }
             Ok(Err(_)) => return Err(LlmError::Transport("Anthropic request failed".into())),
             Ok(Ok(resp)) => resp,
         };
+        if cancel.is_cancelled() {
+            return Ok(Reply::cancelled_empty());
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let retry_after = parse_retry_after(resp.headers());
+            if status == reqwest::StatusCode::BAD_REQUEST {
+                let classified = check_timeout_and_cancel(
+                    || bounded_context_overflow(resp),
+                    cancel,
+                    client
+                        .headers_timeout
+                        .min(std::time::Duration::from_secs(2)),
+                )
+                .await;
+                if cancel.is_cancelled() {
+                    return Ok(Reply::cancelled_empty());
+                }
+                if let Ok(Some(error)) = classified {
+                    return Err(error);
+                }
+            }
             // Do not log, serialize or return untrusted bodies or headers:
             // a gateway can echo prompts or credentials on error.
             let body = match status.as_u16() {
@@ -334,10 +385,14 @@ pub(super) async fn stream<H: LlmStreamHandler>(
             ));
         }
         let mut acc = anthropic::Accumulator::new(handler, &body);
-        client
+        let read = client
             .read_lines(resp, cancel, |line| acc.ingest(line))
-            .await?;
-        let done = acc.finish(cancel.is_cancelled())?;
+            .await;
+        if cancel.is_cancelled() {
+            return Ok(Reply::cancelled_empty());
+        }
+        read?;
+        let done = acc.finish(false)?;
         if let Some(usage) = done.reply.usage() {
             crate::local_trace::reported(Some(usage.prompt_tokens), Some(usage.completion_tokens));
         }
@@ -352,10 +407,10 @@ pub(super) async fn stream<H: LlmStreamHandler>(
 mod tests {
     use super::*;
     use crate::client::NullHandler;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use wiremock::{
-        matchers::{header, method, path},
         Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
     };
 
     const TEST_KEY: &str = "native-fixture-key";
@@ -651,11 +706,538 @@ mod tests {
             body["messages"][3]["content"][0]["text"],
             "another question"
         );
-        assert!(body["messages"][1]["content"]
-            .as_array()
+        assert!(
+            body["messages"][1]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b["type"] != "thinking")
+        );
+    }
+
+    fn thinking_only_end() -> String {
+        [
+            json!({"type":"message_start","message":{"type":"message","role":"assistant","id":"confirmed-private-end","content":[]}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"terminal-private","signature":"terminal-signature"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"terminal-redacted"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ]
+        .iter()
+        .map(|e| format!("data: {e}\n\n"))
+        .collect()
+    }
+
+    async fn actual_native_compaction(
+        client: &Client,
+        history: &[Message],
+    ) -> Result<bool, String> {
+        use crate::agent::AgentState;
+        use crate::client::LlmClient;
+        use crate::engine::common_tasks::run_compaction;
+        use crate::session::Session;
+        use crate::transcript::CompactionReason;
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, _events) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::Http(client.clone()), dir.path());
+        let session = Session::new("native-compaction-fixture", agent);
+        for message in history {
+            session.record(message.clone());
+        }
+        run_compaction(
+            &session,
+            "summary",
+            CompactionReason::Manual,
+            &CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn anthropic_native_completed_signed_history_compacts_without_raw_prefix() {
+        let server = MockServer::start().await;
+        mount(sse(true))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount(sse(false)).expect(2).mount(&server).await;
+        let c = client(&format!("{}/v1", server.uri()), TEST_KEY);
+        let tools =
+            [
+                ToolSpec::function("read_file".into(), "Read".into(), json!({"type":"object"}))
+                    .unwrap(),
+            ];
+        let cancel = CancellationToken::new();
+        let mut history = vec![Message::user("inspect the file")];
+        let call = c
+            .stream(&history, &tools, NullHandler, &cancel)
+            .await
+            .unwrap();
+        history.push(call.message().clone());
+        history.push(Message::tool_result("call_1", "visible paired result"));
+        let done = c
+            .stream(&history, &tools, NullHandler, &cancel)
+            .await
+            .unwrap();
+        history.push(done.message().clone());
+        assert!(actual_native_compaction(&c, &history).await.unwrap());
+        let all = server.received_requests().await.unwrap();
+        assert_eq!(all.len(), 3);
+        let summary = &all[2].body;
+        let body: Value = serde_json::from_slice(summary).unwrap();
+        assert!(body.get("tools").is_none());
+        let turns = body["messages"].as_array().unwrap();
+        assert_eq!(turns[1]["content"][0]["id"], "call_1");
+        assert_eq!(turns[2]["content"][0]["content"], "visible paired result");
+        assert_eq!(turns[3]["content"][0]["text"], "fixture reply");
+        let raw = String::from_utf8_lossy(summary);
+        assert!(!raw.contains("fixture-private") && !raw.contains("fixture-opaque"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_private_only_terminal_restores_signed_results_and_compacts() {
+        let server = MockServer::start().await;
+        for body in [sse(true), thinking_only_end()] {
+            mount(body).up_to_n_times(1).expect(1).mount(&server).await;
+        }
+        mount(sse(false)).expect(3).mount(&server).await;
+        let base = format!("{}/v1", server.uri());
+        let first = client(&base, TEST_KEY);
+        let tools =
+            [
+                ToolSpec::function("read_file".into(), "Read".into(), json!({"type":"object"}))
+                    .unwrap(),
+            ];
+        let cancel = CancellationToken::new();
+        let mut h = vec![
+            Message::system("assembly instructions"),
+            Message::user("inspect"),
+        ];
+        let call = first
+            .stream(&h, &tools, NullHandler, &cancel)
+            .await
+            .unwrap();
+        h.push(call.message().clone());
+        h.push(Message::tool_result("call_1", "ordered tool evidence"));
+
+        let restored: Vec<Message> =
+            serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+        let mut attempted = restored;
+        attempted.push(Message::user(
+            "must not continue an unfinished signed round",
+        ));
+        let next = client(&base, TEST_KEY);
+        let err = next
+            .stream(&attempted, &tools, NullHandler, &cancel)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("private replay"));
+        assert!(actual_native_compaction(&first, &h).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        let end = first
+            .stream(&h, &tools, NullHandler, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(end.message().content.as_deref(), Some(""));
+        h.push(end.message().clone());
+        let saved = serde_json::to_string(&h).unwrap();
+        for hidden in [
+            "fixture-private",
+            "fixture-opaque",
+            "terminal-private",
+            "terminal-signature",
+            "terminal-redacted",
+        ] {
+            assert!(!saved.contains(hidden));
+        }
+        let restored: Vec<Message> = serde_json::from_str(&saved).unwrap();
+        let mut ordinary = restored.clone();
+        ordinary.push(Message::user("new ordinary prompt"));
+        next.stream(&ordinary, &tools, NullHandler, &cancel)
+            .await
+            .unwrap();
+
+        // A generic tool-free request has not been authorized to re-project
+        // a closed signed exchange across an intentional summary schema change.
+        let mut ordinary_tool_free = h.clone();
+        ordinary_tool_free.push(Message::user("ordinary tool-free prompt"));
+        assert!(
+            first
+                .stream(&ordinary_tool_free, &[], NullHandler, &cancel)
+                .await
+                .is_err()
+        );
+        assert!(actual_native_compaction(&first, &h).await.unwrap());
+        assert!(actual_native_compaction(&next, &restored).await.unwrap());
+        let mut edited = restored;
+        edited[3].content = Some("changed tool evidence".into());
+        assert!(actual_native_compaction(&next, &edited).await.is_err());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(String::from_utf8_lossy(&requests[1].body).contains("fixture-opaque"));
+        for (idx, r) in requests.iter().enumerate().skip(2) {
+            let b: Value = serde_json::from_slice(&r.body).unwrap();
+            let turns = b["messages"].as_array().unwrap();
+            assert_eq!(turns.len(), 4, "do not invent an empty assistant turn");
+            assert_eq!(turns[1]["content"][0]["id"], "call_1");
+            assert_eq!(turns[2]["content"][0]["tool_use_id"], "call_1");
+            assert_eq!(turns[2]["content"][0]["content"], "ordered tool evidence");
+            assert_eq!(turns[3]["content"][0]["type"], "text");
+            assert_eq!(b.get("tools").is_some(), idx == 2);
+            let raw = String::from_utf8_lossy(&r.body);
+            assert!(!raw.contains("fixture-opaque") && !raw.contains("terminal-signature"));
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_compaction_overflow_trims_only_older_exchange() {
+        let server = MockServer::start().await;
+        for body in [sse(false), sse(true), thinking_only_end()] {
+            mount(body).up_to_n_times(1).expect(1).mount(&server).await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", TEST_KEY))
+            .and(header("anthropic-version", VERSION))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount(sse(false)).expect(1).mount(&server).await;
+        let base = format!("{}/v1", server.uri());
+        let c = client(&base, TEST_KEY);
+        let tools =
+            [
+                ToolSpec::function("read_file".into(), "Read".into(), json!({"type":"object"}))
+                    .unwrap(),
+            ];
+        let cancel = CancellationToken::new();
+        let mut history = vec![Message::user("older unrelated A opener")];
+        let visible = c
+            .stream(&history, &tools, NullHandler, &cancel)
+            .await
+            .unwrap();
+        history.push(visible.message().clone());
+        history.push(Message::user("retained B genuine opener"));
+        let call = c
+            .stream(&history, &tools, NullHandler, &cancel)
+            .await
+            .unwrap();
+        history.push(call.message().clone());
+        history.push(Message::tool_result("call_1", "retained B paired evidence"));
+        let end = c
+            .stream(&history, &tools, NullHandler, &cancel)
+            .await
+            .unwrap();
+        history.push(end.message().clone());
+        let saved = serde_json::to_string(&history).unwrap();
+        assert!(!saved.contains("fixture-opaque") && !saved.contains("terminal-signature"));
+        let archived: Vec<Message> = serde_json::from_str(&saved).unwrap();
+        let reopened = client(&base, TEST_KEY);
+        assert!(
+            actual_native_compaction(&reopened, &archived)
+                .await
+                .unwrap()
+        );
+
+        for (row, delete) in [(2, false), (2, true), (4, false), (4, true)] {
+            let mut damaged = archived.clone();
+            if delete {
+                damaged.remove(row);
+            } else {
+                damaged[row].content = Some("altered retained step".into());
+            }
+            assert!(actual_native_compaction(&reopened, &damaged).await.is_err());
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 5, "three history steps, two summary POSTs");
+        assert!(String::from_utf8_lossy(&requests[1].body).contains("older unrelated A opener"));
+        for (index, r) in requests.iter().enumerate().skip(3) {
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            let turns = body["messages"].as_array().unwrap();
+            let retained = &turns[if index == 3 { 2 } else { 0 }..];
+            assert_eq!(retained.len(), 4);
+            assert_eq!(
+                retained[0]["content"][0]["text"],
+                "retained B genuine opener"
+            );
+            assert_eq!(retained[1]["content"][0]["id"], "call_1");
+            assert_eq!(retained[2]["content"][0]["tool_use_id"], "call_1");
+            assert_eq!(
+                retained[2]["content"][0]["content"],
+                "retained B paired evidence"
+            );
+            assert_eq!(retained[3]["role"], "user");
+            assert!(body.get("tools").is_none());
+            let raw = String::from_utf8_lossy(&r.body);
+            assert_eq!(raw.contains("older unrelated A opener"), index == 3);
+            assert!(!raw.contains("fixture-opaque") && !raw.contains("terminal-signature"));
+        }
+    }
+
+    async fn archived_signed_round(
+        client: &Client,
+        tools: &[ToolSpec],
+        cancel: &CancellationToken,
+        opener: &str,
+    ) -> Vec<Message> {
+        let mut history = vec![Message::user(opener)];
+        let call = client
+            .stream(&history, tools, NullHandler, cancel)
+            .await
+            .unwrap();
+        history.push(call.message().clone());
+        history.push(Message::tool_result("call_1", "portable visible result"));
+        let done = client
+            .stream(&history, tools, NullHandler, cancel)
+            .await
+            .unwrap();
+        history.push(done.message().clone());
+        serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap()
+    }
+
+    async fn assert_anthropic_summary_refusals(
+        server: &MockServer,
+        cases: &[(&str, Client, Vec<Message>)],
+    ) {
+        let mut observations = Vec::new();
+        for (label, client, messages) in cases {
+            let before = server.received_requests().await.unwrap().len();
+            let compacted = actual_native_compaction(client, messages).await;
+            let sent = server.received_requests().await.unwrap().len() - before;
+            observations.push((label, sent, compacted));
+        }
+        assert!(
+            observations.iter().all(|(_, sent, result)| {
+                *sent == 0
+                    && result.as_ref().is_err_and(|reason| {
+                        reason.contains("cannot authorize compaction")
+                            || reason.contains("unfinished signed tool round")
+                    })
+            }),
+            "{observations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_compaction_refuses_foreign_empty_boundary_only() {
+        const OTHER_KEY: &str = "different-native-fixture-key";
+        let server = MockServer::start().await;
+        for body in [sse(true), thinking_only_end(), sse(true), sse(false)] {
+            mount(body).up_to_n_times(1).expect(1).mount(&server).await;
+        }
+        let base = format!("{}/v1", server.uri());
+        let original = client(&base, TEST_KEY);
+        let foreign = |key, model| {
+            fixture_client(
+                &provider(&base),
+                ScopedKey::explicit(&base, key).unwrap(),
+                model,
+                Options {
+                    max_tokens: 2048,
+                    thinking: None,
+                },
+            )
             .unwrap()
-            .iter()
-            .all(|b| b["type"] != "thinking"));
+        };
+        let tools =
+            [
+                ToolSpec::function("read_file".into(), "Read".into(), json!({"type":"object"}))
+                    .unwrap(),
+            ];
+        let cancel = CancellationToken::new();
+        let private =
+            archived_signed_round(&original, &tools, &cancel, "private-only terminal").await;
+        let visible = archived_signed_round(&original, &tools, &cancel, "visible terminal").await;
+        let other_key = foreign(OTHER_KEY, "fixture-model");
+        let other_model = foreign(TEST_KEY, "other-fixture-model");
+        let mut legacy_empty = serde_json::to_value(private.last().unwrap()).unwrap();
+        legacy_empty["anthropic"]
+            .as_object_mut()
+            .unwrap()
+            .remove("empty_end")
+            .unwrap();
+        let legacy_only = vec![
+            Message::user("legacy authentic opener"),
+            serde_json::from_value(legacy_empty).unwrap(),
+        ];
+        let pending_foreign = private[..3].to_vec();
+        let mut pending_missing = pending_foreign.clone();
+        pending_missing[1].response_origin = None;
+        assert_anthropic_summary_refusals(
+            &server,
+            &[
+                ("foreign receipt key", other_key.clone(), private.clone()),
+                ("foreign receipt model", other_model, private),
+                (
+                    "legacy private marker, no receipt",
+                    other_key.clone(),
+                    legacy_only,
+                ),
+                ("foreign active signed batch", other_key, pending_foreign),
+                (
+                    "missing origin active signed batch",
+                    original,
+                    pending_missing,
+                ),
+            ],
+        )
+        .await;
+
+        // Visible completed portable history can still be summarized on the
+        // explicitly selected different profile, without its former signatures.
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", OTHER_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse(false), "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            actual_native_compaction(&foreign(OTHER_KEY, "other-fixture-model"), &visible)
+                .await
+                .unwrap()
+        );
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 5);
+        let body: Value = serde_json::from_slice(&reqs[4].body).unwrap();
+        assert_eq!(body["model"], "other-fixture-model");
+        assert!(body.get("tools").is_none());
+        assert_eq!(body["messages"][1]["content"][0]["id"], "call_1");
+        assert_eq!(
+            body["messages"][2]["content"][0]["content"],
+            "portable visible result"
+        );
+        assert!(!String::from_utf8_lossy(&reqs[4].body).contains("fixture-opaque"));
+        assert!(!String::from_utf8_lossy(&reqs[4].body).contains("terminal-signature"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_native_overflow_recognizes_only_typed_bounded_errors() {
+        let reported = |kind, message: &str| {
+            json!({"type":"error","error":{"type":kind,"message":message}}).to_string()
+        };
+        let close = reported("invalid_request_error", "prompt is too long");
+        let numbered = reported(
+            "invalid_request_error",
+            "prompt is too long: 200001 tokens > 200000 maximum",
+        );
+        let unrelated = reported(
+            "invalid_request_error",
+            &format!("bad parameters: {TEST_KEY}"),
+        );
+        let misleading = reported(
+            "invalid_request_error",
+            &format!("prompt is too long: {TEST_KEY}"),
+        );
+        let wrong_kind = reported("authentication_error", "prompt is too long");
+        let oversized = json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"},
+            "pad": TEST_KEY.repeat(1024)}).to_string();
+        for (status, body, should_overflow, streamed) in [
+            (400, close.clone(), true, false),
+            (400, numbered, true, false),
+            (400, unrelated.clone(), false, false),
+            (400, misleading, false, false),
+            (400, wrong_kind, false, false),
+            (400, format!("{{malformed {TEST_KEY}"), false, false),
+            (400, oversized.clone(), false, false),
+            (413, close.clone(), false, false),
+            (200, close, true, true),
+            (200, unrelated, false, true),
+            (200, oversized, false, true),
+        ] {
+            let response = if streamed {
+                ResponseTemplate::new(status).set_body_raw(
+                    format!("event: error\ndata: {body}\n\n"),
+                    "text/event-stream",
+                )
+            } else {
+                ResponseTemplate::new(status).set_body_raw(body, "application/json")
+            };
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let c = client(&format!("{}/v1", server.uri()), TEST_KEY);
+            let err = c
+                .stream(
+                    &[Message::user("query")],
+                    &[],
+                    NullHandler,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                matches!(&err, LlmError::ContextWindowExceeded(_)),
+                should_overflow,
+                "{err:?}"
+            );
+            assert!(!format!("{err:?}").contains(TEST_KEY));
+            if !should_overflow {
+                if streamed {
+                    assert!(matches!(err, LlmError::Api { .. }));
+                } else {
+                    assert!(
+                        matches!(err, LlmError::Http { status: actual, .. } if actual == status)
+                    );
+                }
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_native_overflow_body_wait_obeys_cancellation() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (headers, observed) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut read = BufReader::new(&mut socket);
+            let mut line = String::new();
+            assert!(read.read_line(&mut line).await.unwrap() > 0);
+            assert!(line.starts_with("POST /v1/messages"));
+            loop {
+                line.clear();
+                assert!(read.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 512\r\nConnection: close\r\n\r\n").await.unwrap();
+            headers.send(()).unwrap();
+            let _ = held.await;
+        });
+        let c = client(&format!("http://{address}/v1"), TEST_KEY);
+        let cancel = CancellationToken::new();
+        let (reply, ()) = tokio::join!(
+            c.stream(&[Message::user("query")], &[], NullHandler, &cancel),
+            async {
+                observed.await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                cancel.cancel();
+            }
+        );
+        release.send(()).unwrap();
+        server.await.unwrap();
+        assert!(reply.unwrap().message().tool_calls.is_none());
     }
 
     #[tokio::test]
@@ -703,29 +1285,34 @@ mod tests {
             .clone()
             .with_provider(&provider(&format!("{}/v1", a.uri())));
         let q = [Message::user("inspect")];
-        assert!(same
-            .stream(&q, &[], NullHandler, &CancellationToken::new())
-            .await
-            .is_err());
-        assert!(wrong
-            .stream(&q, &[], NullHandler, &CancellationToken::new())
-            .await
-            .is_err());
-        assert!(c
-            .clone()
-            .with_model("other")
-            .stream(&q, &[], NullHandler, &CancellationToken::new())
-            .await
-            .is_err());
+        assert!(
+            same.stream(&q, &[], NullHandler, &CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            wrong
+                .stream(&q, &[], NullHandler, &CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            c.clone()
+                .with_model("other")
+                .stream(&q, &[], NullHandler, &CancellationToken::new())
+                .await
+                .is_err()
+        );
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert!(c
-            .stream(&q, &[], NullHandler, &cancel)
-            .await
-            .unwrap()
-            .message()
-            .tool_calls
-            .is_none());
+        assert!(
+            c.stream(&q, &[], NullHandler, &cancel)
+                .await
+                .unwrap()
+                .message()
+                .tool_calls
+                .is_none()
+        );
         assert!(
             a.received_requests().await.unwrap().is_empty()
                 && b.received_requests().await.unwrap().is_empty()
@@ -865,16 +1452,18 @@ mod tests {
         let k = ScopedKey::official(TEST_KEY).unwrap();
         assert_eq!(k.endpoint, OFFICIAL);
         assert!(k.key.is_sensitive());
-        assert!(fixture_client(
-            &provider("https://custom.invalid/v1"),
-            k,
-            "fixture",
-            Options {
-                max_tokens: 100,
-                thinking: None
-            }
-        )
-        .is_err());
+        assert!(
+            fixture_client(
+                &provider("https://custom.invalid/v1"),
+                k,
+                "fixture",
+                Options {
+                    max_tokens: 100,
+                    thinking: None
+                }
+            )
+            .is_err()
+        );
         assert!(ScopedKey::explicit("https://custom.invalid/v1", "").is_err());
         for bad in [
             "https://user:password@custom.invalid/v1",

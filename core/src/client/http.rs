@@ -163,6 +163,15 @@ impl Client {
         self.with_web_search(false)
     }
 
+    /// Mark only the host's compaction transport. Side questions and normal
+    /// requests with an empty tool list never receive this authorization.
+    pub(super) fn for_compaction(mut self) -> Self {
+        if let Auth::NativeAnthropic(native) = &mut self.auth {
+            native.mark_compaction();
+        }
+        self.with_web_search(false)
+    }
+
     /// Attach (or drop) the provider's `web_search` tool on every request.
     /// Defaults to on.
     #[must_use]
