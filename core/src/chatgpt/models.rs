@@ -35,7 +35,10 @@ pub fn default_effort(slug: &str) -> Option<String> {
             .default_effort
             .as_ref()
             .filter(|e| levels.contains(e))
-            .or_else(|| levels.first())
+            .or(match levels.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            })
             .cloned()
     })
 }
@@ -90,9 +93,16 @@ impl Catalog {
                 disabled: false,
             });
         }
-        // Activation rejects an empty list. Keep the last usable picker intact.
-        if !models.is_empty() {
-            *DETAILS.write().unwrap() = details;
+        let mut cached = DETAILS.write().unwrap();
+        if models.is_empty() {
+            // The picker can retain its last model list and display names, but a
+            // successful refresh no longer confirms any effort for these models.
+            for model in cached.values_mut() {
+                model.efforts = None;
+                model.default_effort = None;
+            }
+        } else {
+            *cached = details;
         }
         models
     }
@@ -154,8 +164,45 @@ mod tests {
             Some(vec![])
         );
 
-        // Rejecting an empty catalog on renewal must leave the active picker intact.
-        assert!(Catalog { models: vec![] }.visible().is_empty());
-        assert_eq!(default_effort("z").as_deref(), Some("medium"));
+        check_effort_after_empty_renewal();
+        check_declared_defaults();
+    }
+
+    // Run the catalog transitions in the same test: the live snapshot is process-wide.
+    fn check_effort_after_empty_renewal() {
+        use serde_json::json;
+        let listed = json!({"slug":"z", "visibility":"list", "display_name":"Model Z",
+                            "supported_reasoning_levels":["low","high"],
+                            "default_reasoning_level":"high"});
+        let publish = |rows| Catalog { models: rows }.visible();
+        assert_eq!(publish(vec![listed.clone()]).len(), 1);
+        for rows in [vec![], vec![json!({"slug":"z", "visibility":"hide"})]] {
+            assert!(publish(rows).is_empty());
+            assert_eq!(display_name("z").as_deref(), Some("Model Z"));
+            assert_eq!(reasoning_efforts("z"), None, "stale levels are not current");
+            assert_eq!(default_effort("z"), None, "stale default is not current");
+            assert_eq!(publish(vec![listed.clone()]).len(), 1);
+            assert_eq!(reasoning_efforts("z").unwrap(), ["low", "high"]);
+            assert_eq!(default_effort("z").as_deref(), Some("high"));
+        }
+    }
+
+    fn check_declared_defaults() {
+        use serde_json::json;
+        for (levels, default, expected) in [
+            (vec!["low", "high"], None, None),
+            (vec!["low", "high"], Some("medium"), None),
+            (vec!["low", "high"], Some("high"), Some("high")),
+            (vec!["high"], None, Some("high")),
+            (vec![], None, None),
+        ] {
+            let mut row =
+                json!({"slug":"z", "visibility":"list", "supported_reasoning_levels":levels});
+            if let Some(default) = default {
+                row["default_reasoning_level"] = default.into();
+            }
+            assert_eq!(Catalog { models: vec![row] }.visible().len(), 1);
+            assert_eq!(default_effort("z").as_deref(), expected);
+        }
     }
 }
