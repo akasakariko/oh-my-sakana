@@ -43,7 +43,10 @@ const MAX_PAGES: usize = 16;
 pub(super) struct Client {
     session: RunningService<RoleClient, ClientConfig>,
     // Dropping the owner also tears down the confined child; it is not global.
-    _child: Option<stdio::ChildGuard>,
+    // A Windows native job owns a Send (not Sync) handle. Only the owner
+    // drops it. Never share or mark that handle Sync merely because multiple
+    // session tools hold an Arc to this client.
+    _child: Option<std::sync::Mutex<stdio::ChildGuard>>,
     gate: Mutex<()>,
     bearer: Option<String>,
 }
@@ -239,7 +242,7 @@ pub(super) async fn connect(endpoint: &Endpoint, policy: &Policy, cwd: &Path) ->
         );
         Ok(Client {
             session,
-            _child: child,
+            _child: child.map(std::sync::Mutex::new),
             gate: Mutex::new(()),
             bearer,
         })

@@ -58,9 +58,8 @@ impl Drop for NativeGuard {
 
 #[cfg(windows)]
 struct ContainerGuard {
-    // MxcProcess is Send, not Sync. No concurrent operations are needed; the
-    // guard's owner releases it (including the container and its children).
-    _child: std::sync::Mutex<sandbox::Sandboxed>,
+    // All process owners are kept private behind the live client's guard.
+    _child: sandbox::Sandboxed,
     stderr: tokio::task::JoinHandle<()>,
 }
 
@@ -177,7 +176,7 @@ fn in_container(
         guard: ChildGuard {
             _owner: Owner::Mxc {
                 _guard: ContainerGuard {
-                    _child: std::sync::Mutex::new(child),
+                    _child: child,
                     stderr,
                 },
             },
