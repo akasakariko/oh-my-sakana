@@ -1559,6 +1559,9 @@ impl Session {
         let history = self.with_current_default_prompt(self.messages());
         let history_len = history.len();
         let mut prior = None;
+        // Normal first turn waits at most one bounded discovery window.
+        // On interruption the regular cancel path remains authoritative.
+        tokio::select! {biased; ()=cancel.cancelled()=>(), ()=agent_state.initialize_mcp()=>()}
         let mut tool_specs = agent_state.tool_specs();
         let (mut messages, short_circuit, request_audit) = self
             .middleware_host()

@@ -1,6 +1,7 @@
 //! MCP declarations are not a grant to connect or run. The inventory is offline.
 //! Keep raw configuration and TOML errors out of both human and JSON output.
 
+pub(super) mod profile;
 mod tools;
 
 pub(super) use tools::catalog;

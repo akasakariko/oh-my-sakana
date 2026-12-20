@@ -87,6 +87,11 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    /// Reserve names belonging to disabled modules as well as enabled ones.
+    pub(crate) fn contains_name(&self, name: &str) -> bool {
+        self.all_tools.contains_key(name)
+    }
+
     /// Specs of the tools `activation` and `services` enable, in name order.
     pub fn specs<'a>(
         &'a self,
