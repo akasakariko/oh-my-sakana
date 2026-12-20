@@ -408,6 +408,19 @@ All global flags can be used with interactive `oms`, `oms resume`, or headless `
 
 For skills with the same name, project skills take priority over user skills; within each scope, `.agents/skills` takes priority over `.sakana/skills`.
 
+**If a linked skill is missing:** a link is not permission to open a new location. The
+built-in WASI loader can read a relative link that resolves inside an existing
+read-only mount. For a shared checkout outside those mounts, copy the needed skill
+into one of the user skill directories above. There is no additional trusted-root
+setting in this change.
+
+Check the CLI log (the `log` line of `oms doctor`) for `skills_loader:` warnings.
+It names the logical scope (for example, `project .agents/skills`) and reports a
+visible but unavailable root, or a count of unavailable entries; it does not
+record link targets. A root the sandbox cannot see at all is indistinguishable
+from an absent optional root. A missing or unreadable declaration does not hide
+readable siblings or a readable copy at lower precedence.
+
 ---
 
 ## 3. Configuration Reference (`config.toml`)
