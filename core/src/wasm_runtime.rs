@@ -17,11 +17,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
-use wasmtime_wasi::{
-    DirPerms, FilePerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView,
-};
-use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
+use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::WasiHttpCtx;
+use wasmtime_wasi_http::{WasiHttpCtxView, WasiHttpView};
 
 pub mod http_hooks;
 use http_hooks::NativeCertHooks;
@@ -373,10 +371,10 @@ impl WasiResources {
             let roots: Vec<PathBuf> = preopens.iter().map(|p| p.path.clone()).collect();
             for dir in mountable(&roots) {
                 let writable = preopens.iter().any(|p| p.path == dir && p.writable);
-                let (dir_perms, file_perms) = if writable {
-                    (DirPerms::all(), FilePerms::all())
+                let perms = if writable {
+                    FsPerms::ReadWrite
                 } else {
-                    (DirPerms::READ, FilePerms::READ)
+                    FsPerms::ReadOnly
                 };
                 let guest = dir.to_string_lossy();
 
@@ -388,7 +386,7 @@ impl WasiResources {
                     .filter(|path| !path.is_empty() && *path != guest);
 
                 for guest in std::iter::once(guest.as_ref()).chain(aliases.as_deref()) {
-                    if let Err(error) = builder.preopened_dir(dir, guest, dir_perms, file_perms) {
+                    if let Err(error) = builder.preopened_dir(dir, guest, perms) {
                         log::warn!("module preopen {} failed: {error}", dir.display());
                     }
                 }
@@ -445,7 +443,7 @@ impl WasmLinkConfig {
         linker: &mut Linker<T>,
     ) -> Result<(), wasmtime::Error>
     where
-        T: wasmtime_wasi_http::p2::WasiHttpView + wasmtime_wasi::WasiView,
+        T: WasiHttpView + WasiView,
     {
         if self.wasi {
             wasmtime_wasi::p2::add_to_linker_sync(linker)?;
@@ -461,7 +459,7 @@ impl WasmLinkConfig {
         linker: &mut Linker<T>,
     ) -> Result<(), wasmtime::Error>
     where
-        T: wasmtime_wasi_http::p2::WasiHttpView + wasmtime_wasi::WasiView,
+        T: WasiHttpView + WasiView,
     {
         if self.wasi {
             wasmtime_wasi::p2::add_to_linker_async(linker)?;
@@ -485,15 +483,18 @@ pub struct ManifestLimits {
     pub max_output_bytes: Option<u64>,
 }
 
-static DEFAULT_WASM_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+fn cached_engine(cache: wasmtime::Cache) -> wasmtime::Result<Engine> {
     let mut config = Config::new();
     config.wasm_component_model(true);
     config.epoch_interruption(true);
-    config.cache(Some(
-        wasmtime::Cache::new(wasmtime::CacheConfig::default())
-            .expect("initial engine creation (cache initialization) should not fail"),
-    ));
-    let engine = Engine::new(&config).expect("initial engine creation should not fail.");
+    config.cache(Some(cache));
+    Engine::new(&config)
+}
+
+static DEFAULT_WASM_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+    let cache = wasmtime::Cache::new(wasmtime::CacheConfig::default())
+        .expect("initial engine creation (cache initialization) should not fail");
+    let engine = cached_engine(cache).expect("initial engine creation should not fail.");
     {
         let engine = engine.clone();
         thread::spawn(move || loop {
@@ -571,6 +572,39 @@ pub fn best_effort_name(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_engine_hits_disk_cache_for_component_and_quickjs() {
+        let dir = tempfile::tempdir().unwrap();
+        for warm in [false, true] {
+            // Both the engine and its counters are new; only the directory
+            // survives between passes. No timing-based assertion.
+            let mut cfg = wasmtime::CacheConfig::default();
+            cfg.with_directory(dir.path());
+            let cache = wasmtime::Cache::new(cfg).unwrap();
+            let engine = cached_engine(cache.clone()).unwrap();
+            let count = || {
+                if warm {
+                    cache.cache_hits()
+                } else {
+                    cache.cache_misses()
+                }
+            };
+            let before = count();
+            Component::new(&engine, crate::std_modules::OUTPUT_LIMIT_WASM).unwrap();
+            assert!(count() > before, "component (warm={warm})");
+            let before = count();
+            wasmtime::Module::from_binary(
+                &engine,
+                include_bytes!("tools/builtins/code/vendor/quickjs.wasm"),
+            )
+            .unwrap();
+            assert!(count() > before, "QuickJS (warm={warm})");
+            if warm {
+                assert_eq!(cache.cache_misses(), 0);
+            }
+        }
+    }
 
     #[derive(Deserialize)]
     struct VersionManifest {
