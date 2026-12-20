@@ -586,15 +586,15 @@ fn read_skill_content(cwd: &str, home: &str, id: &str) -> Result<String, String>
         }
         for dir in SKILLS_DIRS.into_iter().rev() {
             let entry = Path::new(base).join(dir).join(id);
-            if let Ok(content) = std::fs::read_to_string(entry.join(SKILL_FILE)) {
-                return Ok(format!(
+            let manifest = entry.join(SKILL_FILE);
+            match std::fs::read_to_string(&manifest) {
+                Ok(content) => return Ok(format!(
                     "SKILL.md read from {scope} {dir}/{id}/{SKILL_FILE} is pasted below.\n---\n{content}"
-                ));
+                )),
+                // A failed declaration must not shadow a readable lower-priority copy.
+                Err(error) if !declared => declared = unavailable_declaration(&entry, &manifest, &error),
+                Err(_) => {}
             }
-            // Stay within the guest's existing mounts. A missing or unreadable declaration
-            // must not shadow a readable copy of the same skill in a lower-priority root.
-            declared |= std::fs::symlink_metadata(&entry)
-                .is_ok_and(|meta| meta.is_dir() || meta.is_symlink());
         }
     }
     if declared {
@@ -630,6 +630,17 @@ fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink())
 }
 
+/// A linked entry is a visible declaration even if its target is missing. An unrelated
+/// ordinary directory without a manifest is not. Use the same rule in both discovery
+/// and read_skill, and never read a link target name.
+fn unavailable_declaration(dir: &Path, manifest: &Path, error: &std::io::Error) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| {
+        meta.is_symlink()
+            || (meta.is_dir()
+                && (error.kind() != std::io::ErrorKind::NotFound || is_link(manifest)))
+    })
+}
+
 /// Scan one already-mounted root. Count failed declarations without logging their
 /// targets, paths or raw errors. A normal missing optional root remains quiet.
 fn scan_skills(fs_base: &str, path_prefix: &str, runtime: &MiddlewareContext) -> SkillScan {
@@ -657,11 +668,7 @@ fn scan_skills(fs_base: &str, path_prefix: &str, runtime: &MiddlewareContext) ->
         let content = match std::fs::read_to_string(&manifest) {
             Ok(content) => content,
             Err(error) => {
-                // Ignore plain auxiliary directories without a skill manifest.
-                if error.kind() != std::io::ErrorKind::NotFound
-                    || is_link(&dir)
-                    || is_link(&manifest)
-                {
+                if unavailable_declaration(&dir, &manifest, &error) {
                     scan.unavailable_entries += 1;
                 }
                 continue;

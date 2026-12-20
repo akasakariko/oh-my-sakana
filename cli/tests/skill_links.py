@@ -92,18 +92,22 @@ def check(binary, tmp, server):
     missing_doc = skills / "missingdoc"
     missing_doc.mkdir()
     (missing_doc / "SKILL.md").symlink_to("absent-document")
+    damaged = skills / "damaged"
+    damaged.mkdir()
+    (damaged / "SKILL.md").write_bytes(b"\xff")  # unreadable as UTF-8, even as root
     (skills / "extras").mkdir()  # an ordinary non-skill directory is not a warning
     lower = work / ".sakana/skills"
     write_skill(lower, "shadowed", "FALLBACK")
-    index, bodies, warnings = run(["alias", "ordinary", "gone", "missingdoc", "shadowed", "absent"])
+    index, bodies, warnings = run(["alias", "ordinary", "gone", "missingdoc", "damaged", "shadowed", "absent", "extras"])
     for name, marker in [("alias", "SIBLING"), ("ordinary", "SIBLING"), ("shadowed", "FALLBACK")]:
         assert f"`{name}`: {marker} description" in index, index
         assert marker + " body" in bodies[name], bodies
-    for name in ("gone", "missingdoc"):
+    for name in ("gone", "missingdoc", "damaged"):
         assert f"`{name}`:" not in index and "declared but" in bodies[name], (name, bodies)
-    assert "skill not found: absent" in bodies["absent"], bodies
+    for name in ("absent", "extras"):
+        assert f"skill not found: {name}" in bodies[name], bodies
     assert warnings and set(warnings) == {
-        "project .agents/skills: 3 unavailable skill entries skipped; check linked directories and their SKILL.md"
+        "project .agents/skills: 4 unavailable skill entries skipped; check linked directories and their SKILL.md"
     }, warnings
 
     link.unlink()
