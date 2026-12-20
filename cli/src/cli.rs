@@ -27,7 +27,7 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 /// `oms` — a terminal coding agent over sakanacode-core.
 #[derive(Debug, Parser)]
@@ -312,7 +312,25 @@ impl Cli {
     /// errors — and on `-p` combined with a subcommand, which clap cannot
     /// express as a conflict itself.
     pub fn parse_args() -> Self {
-        let args = Self::parse();
+        let args = Self::try_parse().unwrap_or_else(|error| {
+            // Only the failing invocation is parsed again. Clap's own
+            // partial matches distinguish subcommands from option values;
+            // they are never used to dispatch a command or accept an option.
+            if error.use_stderr()
+                && Self::command().ignore_errors(true).try_get_matches().is_ok_and(|matches| {
+                    matches
+                        .subcommand_matches("telemetry")
+                        .is_some_and(|telemetry| telemetry.subcommand_matches("validate").is_some())
+                })
+            {
+                clap::Error::raw(
+                    error.kind(),
+                    "invalid options for 'oms telemetry validate'; pipe one synthetic JSON object to stdin (see --help)\n",
+                )
+                .exit();
+            }
+            error.exit()
+        });
         if args.prompt.is_some() && args.command.is_some() {
             clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,

@@ -24,9 +24,12 @@ Success prints `{"valid":true,"schema_version":1}`; malformed standard input
 exits nonzero with a generic reason, without printing input bytes, field names
 or values. Use a pipe or shell redirection: the validator does not accept a
 filename or JSON as a positional argument, and reports that mistake without
-echoing the argument. Don't put report contents on the command line: your shell
-or operating system can record arguments. Only your shell opens the example
-file above; OMS reads standard input.
+echoing the argument. Invalid options also receive a generic message once
+the parser has identified `telemetry validate`. Other commands and errors
+before the subcommand is identified still use normal CLI diagnostics.
+Don't put report contents on the command line: your shell or operating system
+can record arguments. Only your shell opens the example file above; OMS reads
+standard input.
 
 ## Draft v1: exact fields
 

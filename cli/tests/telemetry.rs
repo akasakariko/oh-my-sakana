@@ -221,3 +221,80 @@ fn validate_help_and_other_commands_still_use_clap_normally() {
         .unwrap()
         .contains("unexpected argument"));
 }
+
+#[test]
+fn validate_option_errors_do_not_repeat_values_and_valid_global_options_work() {
+    let d = tempdir().unwrap();
+    for args in [
+        &[
+            "telemetry",
+            "validate",
+            "--permission-mode",
+            "synthetic-option-value",
+        ][..],
+        &[
+            "--json",
+            "telemetry",
+            "validate",
+            "--permission-mode=synthetic-option-value",
+        ],
+        &[
+            "telemetry",
+            "validate",
+            "--deny-network=synthetic-option-value",
+        ],
+    ] {
+        let o = run_argv(d.path(), "1", args, b"");
+        assert_eq!(o.status.code(), Some(2));
+        assert!(o.stdout.is_empty());
+        let stderr = std::str::from_utf8(&o.stderr).unwrap().trim();
+        assert!(
+            stderr.contains("invalid options for 'oms telemetry validate'; pipe one synthetic JSON object to stdin"),
+            "{stderr:?}"
+        );
+        assert!(!stderr.contains("synthetic-option-value"), "{stderr:?}");
+    }
+
+    let bytes = preview(d.path());
+    let o = run_argv(
+        d.path(),
+        "1",
+        &[
+            "--deny-network",
+            "telemetry",
+            "--json",
+            "validate",
+            "--permission-mode",
+            "read-only",
+        ],
+        &bytes,
+    );
+    assert!(o.status.success(), "{:?}", o.stderr);
+    assert!(o.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&o.stdout).unwrap(),
+        json!({"valid":true,"schema_version":1})
+    );
+
+    // These tokens are an option value and a positional under a different
+    // command, not a telemetry invocation. Preserve the usual Clap error.
+    let o = run_argv(
+        d.path(),
+        "1",
+        &[
+            "--model",
+            "telemetry",
+            "resume",
+            "validate",
+            "--permission-mode",
+            "unrelated-example",
+        ],
+        b"",
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(o.stdout.is_empty());
+    let stderr = std::str::from_utf8(&o.stderr).unwrap();
+    assert!(stderr.contains("unrelated-example"), "{stderr:?}");
+    assert!(!stderr.contains("synthetic JSON object"), "{stderr:?}");
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+}
