@@ -564,6 +564,12 @@ preparation and admission; once an atomic write starts, OMS waits for its
 actual result. There is no shell, test runner, network, arbitrary tool
 dispatch, or multi-file transaction. Use normal tools for those workflows.
 
+### Offline usage-report preview
+
+Run `oms telemetry preview` to inspect a fixed, synthetic example or pipe it to
+`oms telemetry validate` to check its format. Neither command collects or
+sends data. See the [exact fields and privacy boundaries](TELEMETRY_PREVIEW.md).
+
 ### Local turn tracing (opt-in)
 
 Run the same read-only task in two new sessions, with the same model and

@@ -165,6 +165,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: crate::notes::NotesCommand,
     },
+    /// Inspect the proposed usage-data format offline. Never collects or sends usage.
+    Telemetry {
+        #[command(subcommand)]
+        cmd: crate::telemetry::TelemetryCommand,
+    },
     /// Inspect MCP declarations or query one explicitly confirmed local catalog.
     Mcp {
         #[command(subcommand)]
