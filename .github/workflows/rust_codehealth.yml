@@ -188,6 +188,7 @@ jobs:
     - name: Exercise the headless CLI and terminal
       if: matrix.dir == 'cli'
       run: |
+        python3 cli/tests/skill_links.py cli/target/debug/oms
         python3 cli/tests/headless_resume.py cli/target/debug/oms
         python3 cli/tests/headless_bare.py cli/target/debug/oms
         python3 cli/tests/headless_shutdown.py cli/target/debug/oms

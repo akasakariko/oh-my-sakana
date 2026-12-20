@@ -75,6 +75,8 @@ jobs:
           done
       - name: Exercise headless limit recovery against a local Responses server
         run: perl -e 'alarm shift; exec @ARGV' 240 python3 -u cli/tests/headless_limits.py cli/target/debug/oms
+      - name: Exercise the shipped skills component with local relative links
+        run: perl -e 'alarm shift; exec @ARGV' 360 python3 -u cli/tests/skill_links.py cli/target/debug/oms
       - name: Exercise provider switching and turn progress in a native PTY
         run: |
           for script in provider_switch turn_progress side_question; do

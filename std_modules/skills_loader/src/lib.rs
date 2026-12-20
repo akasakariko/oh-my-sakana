@@ -547,20 +547,25 @@ fn discover_skills(cwd: &str, home: &str, runtime: &MiddlewareContext) -> Vec<Sk
         }
     }
 
-    // User-level first (lower precedence). Its path is absolute so a template
-    // that prints it stays meaningful regardless of the session cwd.
-    if !home.is_empty() {
-        for dir in SKILLS_DIRS {
-            let path = format!("{home}/{dir}");
-            for skill in scan_skills(&path, &path, runtime) {
-                by_id.insert(skill.id.clone(), skill);
-            }
+    // Keep the documented template paths, but use only logical scope names for diagnostics.
+    for (base, scope, project_relative) in [(home, "user", false), (cwd, "project", true)] {
+        if base.is_empty() {
+            continue;
         }
-    }
-    // Project-level overrides. Its `read_file` path is relative to the cwd.
-    if !cwd.is_empty() {
         for dir in SKILLS_DIRS {
-            for skill in scan_skills(&format!("{cwd}/{dir}"), dir, runtime) {
+            let root = format!("{base}/{dir}");
+            let scan = scan_skills(&root, if project_relative { dir } else { &root }, runtime);
+            if scan.root_unavailable {
+                host::log("warn", &format!(
+                    "skills_loader: {scope} {dir}: declared skills root unavailable; other roots still scanned"
+                ));
+            } else if scan.unavailable_entries != 0 {
+                host::log("warn", &format!(
+                    "skills_loader: {scope} {dir}: {} unavailable skill entries skipped; check linked directories and their SKILL.md",
+                    scan.unavailable_entries
+                ));
+            }
+            for skill in scan.skills {
                 by_id.insert(skill.id.clone(), skill);
             }
         }
@@ -574,20 +579,31 @@ fn read_skill_content(cwd: &str, home: &str, id: &str) -> Result<String, String>
     if !is_valid_skill_id(id) {
         return Err(format!("invalid skill id: {id:?}"));
     }
-    for base in [cwd, home] {
+    let mut declared = false;
+    for (base, scope) in [(cwd, "project"), (home, "user")] {
         if base.is_empty() {
             continue;
         }
         for dir in SKILLS_DIRS.into_iter().rev() {
-            let path = format!("{base}/{dir}/{id}/{SKILL_FILE}");
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                return Ok(format!(
-                    "SKILL.md read from {path} is pasted below.\n---\n{content}"
-                ));
+            let entry = Path::new(base).join(dir).join(id);
+            let manifest = entry.join(SKILL_FILE);
+            match std::fs::read_to_string(&manifest) {
+                Ok(content) => return Ok(format!(
+                    "SKILL.md read from {scope} {dir}/{id}/{SKILL_FILE} is pasted below.\n---\n{content}"
+                )),
+                // A failed declaration must not shadow a readable lower-priority copy.
+                Err(error) if !declared => declared = unavailable_declaration(&entry, &manifest, &error),
+                Err(_) => {}
             }
         }
     }
-    Err(format!("skill not found: {id}"))
+    if declared {
+        Err(format!(
+            "skill {id:?} is declared but its SKILL.md is unavailable to the loader"
+        ))
+    } else {
+        Err(format!("skill not found: {id}"))
+    }
 }
 
 /// Check whether `id` is one normal path segment with no separators.
@@ -603,42 +619,76 @@ fn is_valid_skill_id(id: &str) -> bool {
         && !id.contains('\\')
 }
 
-/// Scan one `<...>/skills` directory.
-///
-/// `fs_base` is the real filesystem path to
-/// `read_dir`; `path_prefix` is the prefix used to build each skill's
-/// listed path (relative for the project, absolute for the home dir).
-fn scan_skills(fs_base: &str, path_prefix: &str, runtime: &MiddlewareContext) -> Vec<SkillMeta> {
-    let mut skills = Vec::new();
+#[derive(Default)]
+struct SkillScan {
+    skills: Vec<SkillMeta>,
+    root_unavailable: bool,
+    unavailable_entries: usize,
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink())
+}
+
+/// A linked entry is a visible declaration even if its target is missing. An unrelated
+/// ordinary directory without a manifest is not. Use the same rule in both discovery
+/// and read_skill, and never read a link target name.
+fn unavailable_declaration(dir: &Path, manifest: &Path, error: &std::io::Error) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| {
+        meta.is_symlink()
+            || (meta.is_dir()
+                && (error.kind() != std::io::ErrorKind::NotFound || is_link(manifest)))
+    })
+}
+
+/// Scan one already-mounted root. Count failed declarations without logging their
+/// targets, paths or raw errors. A normal missing optional root remains quiet.
+fn scan_skills(fs_base: &str, path_prefix: &str, runtime: &MiddlewareContext) -> SkillScan {
+    let mut scan = SkillScan::default();
     let Ok(entries) = std::fs::read_dir(fs_base) else {
-        return skills;
+        scan.root_unavailable = std::fs::symlink_metadata(fs_base).is_ok();
+        return scan;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            scan.unavailable_entries += 1;
+            continue;
+        };
         let dir = entry.path();
+        // The happy path has the same WASI metadata/read operations as before.
+        // Only inspect the declaration itself after a failure. Never read a link target name.
         if !dir.is_dir() {
+            scan.unavailable_entries += usize::from(is_link(&dir));
             continue;
         }
         let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
             continue;
         };
-        let Ok(content) = std::fs::read_to_string(dir.join(SKILL_FILE)) else {
-            continue;
+        let manifest = dir.join(SKILL_FILE);
+        let content = match std::fs::read_to_string(&manifest) {
+            Ok(content) => content,
+            Err(error) => {
+                if unavailable_declaration(&dir, &manifest, &error) {
+                    scan.unavailable_entries += 1;
+                }
+                continue;
+            }
         };
         if let Ok(Some(frontmatter)) = Frontmatter::read_from_md(&content) {
             if frontmatter.check_context(runtime) {
                 let path = Some(format!("{path_prefix}/{id}/{SKILL_FILE}"));
-                skills.push(SkillMeta::new(id, path, frontmatter));
+                scan.skills.push(SkillMeta::new(id, path, frontmatter));
             } else {
                 host::log("info", &format!("skills_loader: skipped {id}"));
             }
         } else {
             host::log(
                 "warn",
-                &format!("skills_loader: failed to parse fronmatter of SKILL {id}"),
+                &format!("skills_loader: failed to parse frontmatter of skill {id:?}"),
             );
         }
     }
-    skills
+    scan
 }
 
 /// Render the skills index from a MiniJinja `template` and the `skills` list.
