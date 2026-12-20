@@ -310,8 +310,11 @@ impl Provider {
         }
     }
 
-    /// An old or absent Go cache is not evidence against an explicit preference.
+    /// Missing capability data is not evidence against an explicit preference.
     pub fn needs_effort_catalog(&self, model_id: &str, level: Option<&str>) -> bool {
+        if self.is_chatgpt() {
+            return crate::chatgpt::reasoning_efforts(model_id).is_none();
+        }
         matches!(self.preset, Some(Preset::OpenCodeGo | Preset::OpenRouter))
             && crate::model_catalog::effort_needs_discovery(self, model_id, level)
     }
@@ -319,7 +322,7 @@ impl Provider {
     /// The efforts `model_id` accepts: its own list, else the provider's.
     pub fn efforts_for(&self, model_id: &str) -> Cow<'_, [String]> {
         if self.is_chatgpt() {
-            return Cow::Owned(crate::chatgpt::reasoning_efforts(model_id));
+            return Cow::Owned(crate::chatgpt::reasoning_efforts(model_id).unwrap_or_default());
         }
         if let Some(efforts) = self.preset.and_then(|p| p.offline_efforts(model_id)) {
             return Cow::Owned(efforts);

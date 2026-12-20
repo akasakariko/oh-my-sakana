@@ -417,6 +417,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         spawn::require_catalog_effort(target, slug, level).await?;
     } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
         && requested.is_some()
+        && !target.is_chatgpt() // startup_catalog already fetched this account
         && target.needs_effort_catalog(slug, requested)
         && spawn::model_api_key(target).is_ok()
     {
@@ -667,7 +668,13 @@ fn resolve_model(
         .iter()
         .filter_map(Option::as_deref)
         .find(|e| !e.trim().is_empty());
-    let (effort, warning) = resolve_effort(&model, requested);
+    let (effort, warning) = match spawn::pending_effort(&model, requested) {
+        Some(detail) => (
+            requested.map(str::to_owned),
+            Some(format!("{model} · effort {detail}")),
+        ),
+        None => resolve_effort(&model, requested),
+    };
     (model, effort, named, warning)
 }
 

@@ -10,6 +10,8 @@ from pathlib import Path
 import pty
 import select
 import signal
+import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -73,22 +75,64 @@ class OpenAI(QuietHandler):
         if (host, self.path) == (AUTH, "/.well-known/jwks.json"):
             return self.reply({"keys": [self.server.jwk]})
         if (host, self.path) == (API, "/v1/models") and self.authorized():
-            return self.reply({"models": [{
-                "slug": slug, "visibility": "list",
-                "display_name": "Fixture Subscription " + slug,
-                "default_reasoning_level": "medium",
-                "supported_reasoning_levels": self.server.efforts,
-            } for slug in self.server.slugs]})
+            ready = getattr(self.server, "effort_recovery_ready", None)
+            if ready is not None and not ready.is_set():
+                return self.send_error(self.server.effort_recovery_status)
+            models = []
+            for slug in self.server.slugs:
+                model = {"slug": slug, "visibility": "list", "display_name": "Fixture Subscription " + slug,
+                         "default_reasoning_level": "medium"}
+                levels = getattr(self.server, "levels_by_slug", {}).get(slug, self.server.efforts)
+                if levels is not None:
+                    model["supported_reasoning_levels"] = levels
+                models.append(model)
+            return self.reply({"models": models})
         self.send_error(404)
 
     def authorized(self):
-        return self.headers.get("Authorization") == "Bearer fixture-access"
+        auth = self.headers.get("Authorization")
+        if renewal := getattr(self.server, "renewal", None):
+            renewal.events.append((self.path, auth))
+            return auth == "Bearer fixture-renewed"
+        return auth == "Bearer fixture-access"
+
+    def renew(self, form):
+        renewal = self.server.renewal
+        if (form.get("client_id") != ["fixture"]
+                or form.get("refresh_token") != ["fixture-unused"]
+                or form.get("resource") != ["https://" + API + "/v1"]):
+            return self.send_error(400)
+        outcome = renewal.outcome
+        renewal.events.append(("renewal", outcome))
+        if outcome == "disconnect":
+            # Simulate an interrupted local transport before the stand-in
+            # consumes the refresh grant or sends response headers.
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.close_connection = True
+            return
+        if outcome in (401, 403):
+            return self.send_error(outcome)
+        if outcome == "invalid-grant":
+            data = b'{"error":"invalid_grant"}'
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if outcome == "malformed":
+            return self.reply({"unexpected": "fixture"})
+        assert outcome == 200
+        return self.reply({"token_type": "Bearer", "expires_in": 3600,
+                           "access_token": "fixture-renewed", "refresh_token": "fixture-next"})
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         host = self.headers.get("Host", "").removesuffix(":443")
         if (host, self.path) == (AUTH, "/api/accounts/oauth/token"):
             form = urllib.parse.parse_qs(body.decode())
+            if form.get("grant_type") == ["refresh_token"]:
+                return self.renew(form) if getattr(self.server, "renewal", None) else self.send_error(400)
             if (form["code"] != ["fixture-grant"]
                     or form["client_id"] != ["fixture-registered"]
                     or b64(hashlib.sha256(form["code_verifier"][0].encode()).digest()) != self.server.challenge):
@@ -321,6 +365,24 @@ def exercise(binary, root, fixture, gateway=None):
     resume("medium", warning=True)
     resume("low", ["--effort", "low"])
     resume("medium", ["--model", "fixture-model", "--effort", "retired"], warning=True)
+
+    # Keep a saved preference through missing metadata, but never send it unverified.
+    levels, fixture.efforts = fixture.efforts, None
+    account = dict(env, SAKANA_PROVIDER="chatgpt")
+    with terminal(binary, account, work, "resume", "--last") as (send, see, _, submit, _):
+        see("unverified preference medium retained")
+        submit("before discovery")
+        see("state=done:app=")
+        assert "reasoning" not in fixture.posts[-1]
+        fixture.efforts = levels
+        submit("/effort")
+        see("Reasoning effort for fixture-model")
+        send(b"\x1b[B\r")
+        see("effort low")
+        submit("after discovery")
+        see("state=done:app=")
+        assert fixture.posts[-1]["reasoning"] == {"effort": "low"}
+        assert fixture.session_ids[-1] == original_id
 
 
 def active_registration(binary, root, fixture):
@@ -558,6 +620,312 @@ def delayed_catalog_registration(binary, root, fixture):
         go.release_catalog.set()
 
 
+EFFORT_RECOVERY = {
+    "direct": (["low", "high"], "high", "/effort high", 503),
+    "singleton": (["high"], "high", "/effort", 503),
+    "default": ([], None, "/effort", 503),
+    "missing-levels": (None, "high", "/effort high", 503),
+    "resumed-models": (["low", "high"], "high", "/effort high", 503),
+    "resumed-withdrawn": (["low", "high"], "high", "/effort high", 503),
+    "resumed-denied": (["low", "high"], "high", "/effort high", 403),
+    "resumed-unbound": (["low", "high"], "high", "/effort high", 503),
+    "resumed-unknown-model": (["low", "high"], "high", "/effort high", 503),
+    "resumed-other-account": (["low", "high"], "high", "/effort high", 503),
+    "resumed-empty-catalog": (["low", "high"], "high", "/effort high", 503),
+    "retry-denied": (["low", "high"], "high", "/effort high", 503),
+    "sign-in-401": (["low", "high"], "high", "/effort high", 401),
+    "sign-in-403": (["low", "high"], "high", "/effort high", 403),
+    **{case: (["low", "high"], "high", "/effort high", 503) for case in (
+        "renewal-disconnect", "renewal-401", "renewal-403", "renewal-invalid-grant",
+        "renewal-malformed", "renewal-expired", "renewal-retry-403",
+    )},
+}
+
+
+def resumed_effort(binary, env, work, fixture, case):
+    # Give the real CLI a known recorded account, wire model, and session.
+    fixture.slugs = ["fixture-model", "fixture-other"]
+    fixture.levels_by_slug = {"fixture-other": ["medium", "max"]}
+    fixture.effort_recovery_ready.set()
+    before = len(fixture.posts)
+    with terminal(binary, env, work) as (_, see, _, submit, _):
+        see("Ask OMS")
+        submit("seed-exact-destination")
+        see("state=done:app=")
+        assert len(fixture.posts) == before + 1
+        assert fixture.posts[-1]["model"] == "fixture-model"
+        assert fixture.posts[-1]["reasoning"] == {"effort": "high"}
+        original = fixture.session_ids[-1]
+        assert original
+    fixture.effort_recovery_ready.clear()
+    if case in ("resumed-unbound", "resumed-unknown-model"):
+        # Model an older/incomplete local session index, not a live account.
+        with sqlite3.connect(Path(env["SAKANA_HOME"]) / "sessions.db") as db:
+            if case == "resumed-unbound":
+                db.execute("UPDATE sessions SET provider = NULL WHERE id = ?", (original,))
+            else:
+                db.execute("UPDATE sessions SET model = '' WHERE id = ?", (original,))
+    if case == "resumed-other-account":
+        env = dict(env, SAKANA_CHATGPT_ACCOUNT="another-fixture-account")
+    with terminal(binary, env, work, "resume", "--last") as (send, see, _, submit, _):
+        if case == "resumed-unbound":
+            see("no recorded provider")
+            fixture.effort_recovery_ready.set()
+            submit("/effort high")
+            see("no recorded provider")
+            submit("no-destination")
+            see("no recorded provider")
+            assert len(fixture.posts) == before + 1
+            return
+        if case == "resumed-other-account":
+            see("different credentials")
+            assert len(fixture.posts) == before + 1
+            return
+        if case in ("resumed-denied", "resumed-unknown-model"):
+            see("cannot resume with the saved destination")
+            assert len(fixture.posts) == before + 1
+            return
+        see("Provider unavailable:")
+        submit("never-send-before-catalog")
+        see("Provider unavailable:")
+        send(b"\x15")  # A blocked submission deliberately retains the draft.
+        # An attempted refresh during the outage does not bind a real client.
+        submit("/effort high")
+        see("Could not load reasoning levels for")
+        assert len(fixture.posts) == before + 1
+        if case in ("resumed-withdrawn", "resumed-empty-catalog"):
+            fixture.slugs = ["fixture-other"] if case == "resumed-withdrawn" else []
+            rejection = "is no longer available" if fixture.slugs else "Could not confirm"
+            fixture.effort_recovery_ready.set()
+            submit("/effort high")
+            see(rejection)
+            submit("never-send-to-substitute")
+            see(rejection)
+            assert len(fixture.posts) == before + 1
+            return
+        fixture.effort_recovery_ready.set()
+        submit("/effort high")
+        see("Reasoning effort is already high")
+        submit("after-exact-restore")
+        see("state=done:app=")
+        assert len(fixture.posts) == before + 2 and fixture.session_ids[-1] == original
+        request = fixture.posts[-1]
+        assert request["model"] == "fixture-model" and request["reasoning"] == {"effort": "high"}
+        inputs = json.dumps(request["input"])
+        assert "after-exact-restore" in inputs and "seed-exact-destination" in inputs
+        assert "never-send-before-catalog" not in inputs
+        # A different model on the same account has disjoint advertised levels.
+        # Neither the saved level nor the first model's catalog may leak across.
+        submit("/model fixture-other")
+        see("Model →")
+        submit("/effort high")
+        see("doesn't take reasoning effort high")
+        submit("other-default")
+        see("state=done:app=")
+        assert fixture.posts[-1]["model"] == "fixture-other"
+        assert fixture.posts[-1]["reasoning"] == {"effort": "medium"}
+        submit("/effort max")
+        see("effort max")
+        submit("other-explicit")
+        see("state=done:app=")
+        assert len(fixture.posts) == before + 4 and fixture.session_ids[-2:] == [original, original]
+        assert fixture.posts[-1]["model"] == "fixture-other"
+        assert fixture.posts[-1]["reasoning"] == {"effort": "max"}
+
+
+def missing_levels_after_recovery(see, submit, fixture, state, before):
+    submit("/effort high")
+    see("Cannot verify reasoning effort high")
+    assert len(fixture.posts) == before
+    submit("model-confirmed-without-levels")
+    see("state=done:app=")
+    request = fixture.posts[-1]
+    assert len(fixture.posts) == before + 1
+    assert request["model"] == "fixture-model" and "reasoning" not in request
+    assert json.loads(state.read_text())["reasoningEffort"] == "high"
+    original = fixture.session_ids[-1]
+    fixture.efforts = ["low", "high"]
+    submit("/effort high")
+    see("Reasoning effort is already high")
+    submit("levels-now-confirmed")
+    see("state=done:app=")
+    assert len(fixture.posts) == before + 2 and fixture.session_ids[-1] == original
+    assert fixture.posts[-1]["model"] == "fixture-model" and fixture.posts[-1]["reasoning"] == {"effort": "high"}
+
+
+def resume_near_renewal(binary, env, work, fixture, case):
+    # Seed a valid saved conversation; only the access token is near expiry.
+    fixture.effort_recovery_ready.set()
+    with terminal(binary, env, work) as (_, see, _, submit, _):
+        see("Ask OMS")
+        submit("seed-before-renewal")
+        see("state=done:app=")
+        original = fixture.session_ids[-1]
+    before = len(fixture.posts)
+    vault = Path(env["SAKANA_HOME"]) / "credentials.json"
+    key = "system/chatgpt-account-recovery"
+
+    def saved_tokens():
+        return json.loads(json.loads(vault.read_text())["credentials"][key])["tokens"]
+
+    content = json.loads(vault.read_text())
+    session = json.loads(content["credentials"][key])
+    session["tokens"]["expires_at"] = int(time.time()) + 5
+    if case == "renewal-expired":
+        session["tokens"]["refresh_expires_at"] = int(time.time()) - 1
+    old = session["tokens"]
+    content["credentials"][key] = json.dumps(session)
+    vault.write_text(json.dumps(content))
+
+    outcome = {
+        "renewal-401": 401, "renewal-403": 403, "renewal-invalid-grant": "invalid-grant",
+        "renewal-malformed": "malformed",
+    }.get(case, "disconnect")
+    renewal = fixture.renewal = SimpleNamespace(outcome=outcome, events=[])
+    try:
+        with terminal(binary, env, work, "resume", "--last") as (send, see, _, submit, _):
+            if case == "renewal-expired" or outcome != "disconnect":
+                see("cannot resume with the saved destination")
+                assert len(fixture.posts) == before
+                assert renewal.events == ([] if case == "renewal-expired" else [("renewal", outcome)])
+                assert saved_tokens() == (None if outcome == "invalid-grant" else old)
+                return
+
+            see("Provider unavailable:")
+            submit("blocked-until-renewal")
+            see("Provider unavailable:")
+            send(b"\x15")
+            submit("/effort high")
+            see("Could not load reasoning levels for")
+            assert len(renewal.events) >= 2 and set(renewal.events) == {("renewal", "disconnect")}
+            assert len(fixture.posts) == before and saved_tokens() == old
+
+            if case == "renewal-retry-403":
+                renewal.outcome = 403
+                submit("/effort high")
+                see("Could not confirm")
+                assert ("renewal", 403) in renewal.events
+                prior = renewal.events[:]
+                renewal.outcome = 200
+                submit("/effort high")
+                see("Could not confirm")
+                submit("blocked-after-denial")
+                see("Could not confirm")
+                assert renewal.events == prior and len(fixture.posts) == before
+                assert saved_tokens() == old
+                return
+
+            renewal.outcome = 200
+            submit("/effort high")
+            see("Reasoning effort is already high")
+            assert saved_tokens()["refresh_token"] == "fixture-next"
+            assert len(fixture.posts) == before
+            submit("after-lawful-renewal")
+            see("state=done:app=")
+            assert len(fixture.posts) == before + 1 and fixture.session_ids[-1] == original
+            request = fixture.posts[-1]
+            assert request["model"] == "fixture-model" and request["reasoning"] == {"effort": "high"}
+            inputs = json.dumps(request["input"])
+            assert "seed-before-renewal" in inputs and "after-lawful-renewal" in inputs
+            assert "blocked-until-renewal" not in inputs
+            assert renewal.events.count(("renewal", 200)) == 1
+            rotation = renewal.events.index(("renewal", 200))
+            assert all(event == ("renewal", "disconnect") for event in renewal.events[:rotation])
+            assert ("/v1/models", "Bearer fixture-renewed") in renewal.events[rotation + 1:]
+            assert renewal.events[-1] == ("/v1/responses", "Bearer fixture-renewed")
+    finally:
+        fixture.renewal = None
+
+
+def recover_blocked_effort(binary, root, fixture, case):
+    levels, saved, command, status = EFFORT_RECOVERY[case]
+    work, _, env = setup(root, fixture)
+    cfg = Path(env["SAKANA_HOME"])
+    cfg.mkdir()
+    env.update(SAKANA_PROVIDER="chatgpt", SAKANA_CHATGPT_ACCOUNT="recovery")
+    (cfg / "providers.json").write_text(json.dumps({"providers": [{"builtin": "chatgpt"}]}))
+    now = int(time.time())
+    session = {"client_id": "fixture", "subject": "fixture", "tokens": {
+        "access_token": "fixture-access", "refresh_token": "fixture-unused",
+        "expires_at": now + 3600, "refresh_expires_at": now + 86400,
+        "scope": "chatgpt.tokens.use.direct",
+    }}
+    (cfg / "credentials.json").write_text(json.dumps({"version": 1, "credentials": {
+        "system/chatgpt-account-recovery": json.dumps(session),
+    }}))
+    state = cfg / "state-chatgpt-recovery.json"
+    state.write_text(json.dumps({"model": "fixture-model", "reasoningEffort": saved}))
+    fixture.slugs, fixture.efforts = ["fixture-model"], levels
+    fixture.effort_recovery_status = status
+    fixture.effort_recovery_ready = threading.Event()
+    before = len(fixture.posts)
+    try:
+        if case.startswith("resumed-"):
+            resumed_effort(binary, env, work, fixture, case)
+            return
+        if case.startswith("renewal-"):
+            resume_near_renewal(binary, env, work, fixture, case)
+            return
+        with terminal(binary, env, work) as (_, see, _, submit, _):
+            see("Provider unavailable:")
+            if status in (401, 403):
+                # Even if the endpoint later responds, login failures must
+                # still require provider/model selection or a new sign-in.
+                fixture.effort_recovery_ready.set()
+                submit(command)
+                see("Provider unavailable:")
+                submit(f"sign-in-still-required-{status}")
+                see("Provider unavailable:")
+                assert len(fixture.posts) == before
+                return
+
+            # The initial synchronous discovery and any background fetches
+            # are both rejected until we deliberately allow fresh data.
+            submit(command)
+            see(f"{case}: unavailable catalog did not bind a client", matches=lambda out:
+                visible(out, "Could not load reasoning levels for") or visible(out, "Provider unavailable:"))
+            assert len(fixture.posts) == before
+            if case == "retry-denied":
+                fixture.effort_recovery_status = 401
+                submit(command)
+                see("ChatGPT authorization is required")
+                fixture.effort_recovery_ready.set()
+                submit(command)
+                see("ChatGPT authorization is required")
+                submit("still-denied")
+                see("ChatGPT authorization is required")
+                assert len(fixture.posts) == before
+                return
+            fixture.effort_recovery_ready.set()
+            if case == "missing-levels":
+                missing_levels_after_recovery(see, submit, fixture, state, before)
+                return
+            submit(command)
+            see(f"{case}: effort command completed", matches=lambda out: any(
+                visible(out, notice) for notice in (
+                    "Model →", "Reasoning effort is already high",
+                    "only available level", "no adjustable level advertised", "Provider unavailable:",
+                )
+            ))
+            submit(f"prompt-after-effort-recovery-{case}")
+            see(f"{case}: prompt reached the model or was blocked", matches=lambda out:
+                visible(out, "mock-answer") or visible(out, "Provider unavailable:"))
+            assert len(fixture.posts) == before + 1, f"{case}: session remained blocked after /effort"
+            request = fixture.posts[-1]
+            assert request["model"] == "fixture-model"
+            assert request.get("reasoning") == ({"effort": saved} if saved else None)
+            assert f"prompt-after-effort-recovery-{case}" in json.dumps(request["input"])
+            assert json.loads(state.read_text()).get("reasoningEffort") == saved
+
+            if case == "direct":
+                submit(command)
+                see("Reasoning effort is already high")
+                assert len(fixture.posts) == before + 1
+    finally:
+        fixture.effort_recovery_ready = None
+        fixture.levels_by_slug = {}
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -577,23 +945,30 @@ if __name__ == "__main__":
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             try:
                 binary = os.path.abspath(sys.argv[1])
-                exercise(binary, root / "signed-out", fixture)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                with Endpoint("local", 16000, "low") as gateway:
-                    exercise(binary, root / "api-default", fixture, gateway)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                active_registration(binary, root / "active-go", fixture)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                sole_provider_registration(binary, root / "sole-provider", fixture)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                stale_effort_registration(binary, root / "stale-effort", fixture)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                delayed_catalog_registration(binary, root / "delayed-catalog", fixture)
+                cases = sys.argv[2:]
+                if not cases:
+                    exercise(binary, root / "signed-out", fixture)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    with Endpoint("local", 16000, "low") as gateway:
+                        exercise(binary, root / "api-default", fixture, gateway)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    active_registration(binary, root / "active-go", fixture)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    sole_provider_registration(binary, root / "sole-provider", fixture)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    stale_effort_registration(binary, root / "stale-effort", fixture)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    delayed_catalog_registration(binary, root / "delayed-catalog", fixture)
+                for case in cases or EFFORT_RECOVERY:
+                    recover_blocked_effort(binary, root / f"effort-recovery-{case}", fixture, case)
             finally:
                 fixture.shutdown()
-    print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume, active Go registration, model preselection, and delayed catalog discovery")
+    if cases:
+        print("PASS: blocked effort recovery:", ", ".join(cases))
+    else:
+        print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume, active Go registration, model preselection, delayed catalog discovery, and blocked effort recovery")
