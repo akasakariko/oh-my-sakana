@@ -45,27 +45,72 @@ pub(super) fn draw_frame_at<W: Write>(
     let idle_tail = App::compact_idle_tail_height(th);
     let editable = app.has_editable_draft();
     let normal_composer = app.permits_compact_tail();
-    // A banner is committed too, but shrinking a fresh session must not
-    // replace its expanded editor. Do not change layout mid-draft or turn.
-    let latch_compact_after_shrink = normal_composer
-        && !editable
-        && !app.is_busy()
-        && app.resumable_session().is_some()
-        && screen.width_shrinks_with_history(tw);
-    let compact = normal_composer
-        && (latch_compact_after_shrink
-            || screen.wants_compact_tail(th, idle_tail, batch.lines.len()));
-    let short_rule = if compact {
-        Screen::compact_top_rule(size, idle_tail, false).or_else(|| {
-            Screen::compact_top_rule(size, idle_tail, true)
-                .filter(|_| app.has_compact_idle_hint(tw))
-        })
-    } else {
-        None
+    // A banner is committed too, but is not an earlier conversation.
+    let settled_conversation =
+        normal_composer && !app.is_busy() && app.resumable_session().is_some();
+    let shrinks = settled_conversation && screen.width_shrinks_with_history(tw);
+    let supports_active_reflow = settled_conversation && Screen::supports_width(tw);
+    let mut hold_reflow_footprint =
+        supports_active_reflow && screen.has_deferred_full_tail_at(size);
+    let mut latch_compact = !editable && (shrinks || hold_reflow_footprint);
+    let mut compact = normal_composer
+        && (latch_compact || screen.wants_compact_tail(th, idle_tail, batch.lines.len()));
+    hold_reflow_footprint |= supports_active_reflow
+        && if editable {
+            screen.active_width_only(size)
+        } else {
+            screen.guarded_idle_width_only(size)
+        };
+    let paint = |app: &mut App, compact, short_both| {
+        let shallow_rule = if compact {
+            Screen::compact_top_rule(size, idle_tail, false).or_else(|| {
+                Screen::compact_top_rule(size, idle_tail, true)
+                    .filter(|_| app.has_compact_idle_hint(tw))
+            })
+        } else {
+            None
+        };
+        // The pressure-only rule change must not move the real idle fish or
+        // its hint. Only the existing shallow geometry enables that paint.
+        let short_rule = if short_both {
+            Some((Screen::safe_rule_width(), true, shallow_rule.is_some()))
+        } else {
+            shallow_rule.map(|width| (width, false, true))
+        };
+        let tail_h = app.tail_height_with_layout(tw, th, compact);
+        let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
+        let cursor = app.render_tail_with_layout_into(&mut buf, th, compact, short_rule);
+        (buf, cursor)
     };
-    let tail_h = app.tail_height_with_layout(tw, th, compact);
-    let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
-    let cursor = app.render_tail_with_layout_into(&mut buf, th, compact, short_rule);
+    let (mut buf, mut cursor) = paint(app, compact, false);
+    // Use one compact editor when the *expanded* display would crowd the
+    // latest reply out now or on a supported shrink. Make that layout choice
+    // before delivering a tall edit, never for the first time during resize.
+    let compact_due_to_pressure = supports_active_reflow
+        && editable
+        && !compact
+        && screen.at_size(size)
+        && (Screen::tail_occupies_viewport(&buf, th, cursor)
+            || screen.future_layout_pressure(
+                Screen::projected_tail_rows(&buf, th, cursor),
+                th,
+                batch.lines.len(),
+            ));
+    if compact_due_to_pressure {
+        compact = true;
+        latch_compact = true;
+        hold_reflow_footprint = true;
+        (buf, cursor) = paint(app, compact, false);
+    }
+    if supports_active_reflow
+        && compact
+        && (editable && Screen::projected_tail_rows(&buf, th, cursor) >= usize::from(th)
+            || tw >= 80 && (compact_due_to_pressure || screen.pressure_compact()))
+    {
+        // Decorative rules must not consume the last available transcript
+        // row. The actual composer width and visible caret are unchanged.
+        (buf, cursor) = paint(app, compact, true);
+    }
     screen.draw(
         w,
         (tw, th),
@@ -75,7 +120,15 @@ pub(super) fn draw_frame_at<W: Write>(
         screen::DraftLayout {
             editable,
             compact,
-            latch_compact_after_shrink,
+            latch_compact_after_shrink: latch_compact,
+            defer_active_shrink: supports_active_reflow
+                && editable
+                && !compact
+                && (shrinks || screen.has_deferred_active_shrink()),
+            hold_reflow_footprint,
+            guard_whole_tail: supports_active_reflow,
+            compact_due_to_pressure,
+            expanded_slash: supports_active_reflow && !compact && app.has_inline_slash_menu(),
         },
     )?;
     app.mark_flushed(batch.cursor);
@@ -323,7 +376,7 @@ mod tests {
     async fn only_a_delivered_idle_shrink_with_a_prior_turn_latches_compact() {
         const WIDE: u16 = 144;
         const NARROW: u16 = 40;
-        const HEIGHT: u16 = 56; // Hard rows alone do not fill this screen.
+        const HEIGHT: u16 = 160; // Neither hard rows nor an expanded menu fill it.
         let draw = |app: &mut App, screen: &mut Screen, width| {
             draw_frame_at(app, screen, &mut Vec::new(), (width, HEIGHT)).unwrap();
         };

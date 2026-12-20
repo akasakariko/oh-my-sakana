@@ -115,6 +115,10 @@ impl App {
                 .is_some_and(|line| line.width() != 0)
     }
 
+    pub(in crate::tui) fn has_inline_slash_menu(&self) -> bool {
+        self.permits_compact_tail() && slash::is_open(&self.composer.text, &self.ext_cmds)
+    }
+
     /// Rows the inline tail occupies at `width`: live region (in-flight tools,
     /// windowed streamed text, activity), palette/checklist/pending, composer,
     /// and footer — or live region and modal while one is open. Keep at least
@@ -184,7 +188,7 @@ impl App {
         buf: &mut Buffer,
         screen_height: u16,
         compact: bool,
-        short_rule: Option<u16>,
+        short_rule: Option<(u16, bool, bool)>,
     ) -> Option<Position> {
         let area = buf.area;
         let footer = Footer::for_height(screen_height);
@@ -199,7 +203,9 @@ impl App {
                 center_swimming_fish(visible, area.width);
             }
         } else if matches!(self.op, super::op::Operation::Idle(_)) {
-            if let (Some(width), [_, idle_fish, idle_note]) = (short_rule, live.as_mut_slice()) {
+            if let (Some((width, _, true)), [_, idle_fish, idle_note]) =
+                (short_rule, live.as_mut_slice())
+            {
                 // In a shallow, wide editor paint the existing idle strip
                 // without long left padding. Keep the fish's real position
                 // for the next turn and keep the note's text and style.
@@ -352,7 +358,7 @@ impl App {
         outer: Rect,
         compact_footer: bool,
         compact: bool,
-        short_rule: Option<u16>,
+        short_rule: Option<(u16, bool, bool)>,
     ) -> Option<Position> {
         let mut boxed = WidgetBlock::default()
             .borders(Borders::TOP | Borders::BOTTOM)
@@ -361,7 +367,7 @@ impl App {
             boxed = boxed.title_bottom(" Ctrl+R older · Enter recall · Esc cancel ");
         }
         let area = boxed.inner(outer);
-        if let Some(width) = short_rule {
+        if let Some((width, shorten_bottom, _)) = short_rule {
             // Keep the editor row at the same offset. Only the top rule and
             // its existing title are narrower, reducing real reflow cells.
             let width = width.min(outer.width);
@@ -375,10 +381,15 @@ impl App {
                     rule = rule.title(label);
                 }
                 rule.render(top, buf);
+                let bottom = if shorten_bottom {
+                    Rect::new(outer.x, outer.y + outer.height - 1, width, 1)
+                } else {
+                    outer
+                };
                 WidgetBlock::default()
                     .borders(Borders::BOTTOM)
                     .border_style(style)
-                    .render(outer, buf);
+                    .render(bottom, buf);
             }
         } else {
             if compact {
@@ -493,10 +504,15 @@ mod tests {
         for _ in 0..bound {
             app.swim.tick(true, bound);
         }
-        let row = |app: &mut App, height, short_rule| {
+        let row = |app: &mut App, height, short_rule: Option<u16>| {
             let tail = app.tail_height_with_layout(width, height, true);
             let mut buf = Buffer::empty(Rect::new(0, 0, width, tail));
-            let cursor = app.render_tail_with_layout_into(&mut buf, height, true, short_rule);
+            let cursor = app.render_tail_with_layout_into(
+                &mut buf,
+                height,
+                true,
+                short_rule.map(|width| (width, false, true)),
+            );
             let cells = (0..width).map(|x| buf[(x, 1)].symbol()).collect::<String>();
             (cells, cursor.unwrap().y)
         };
