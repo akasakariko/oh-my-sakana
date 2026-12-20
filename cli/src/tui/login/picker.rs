@@ -78,14 +78,17 @@ pub(in crate::tui) async fn choose(
 }
 
 /// The host is entered only here. Never reuse a generic provider URL or key.
-async fn ollama_host(guard: &mut TerminalGuard, input: &mut TerminalEvents) -> Result<Provider> {
+async fn ollama_host(
+    guard: &mut impl FullScreen,
+    input: &mut mpsc::UnboundedReceiver<Event>,
+) -> Result<Provider> {
     let saved = providers::saved_ollama()?;
     let current = saved
         .base_url
         .strip_suffix("/v1")
         .context("invalid saved Ollama endpoint")?;
     let mut value = String::new();
-    guard.prepare_picker()?;
+    guard.clear()?;
     loop {
         let origin = if value.is_empty() { current } else { &value };
         let candidate = providers::local_ollama(origin);
