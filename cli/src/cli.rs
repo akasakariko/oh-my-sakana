@@ -161,6 +161,9 @@ pub enum Command {
         #[command(flatten)]
         resume_args: ExecResume,
     },
+    /// Run a task with multi-worker /swarm orchestration, independent review,
+    /// verification checks, and bounded repair rounds.
+    Swarm(crate::swarm::SwarmArgs),
     /// Reopen a past session of this workspace in the terminal UI.
     ///
     /// With no argument the session picker opens; `--last` takes the most

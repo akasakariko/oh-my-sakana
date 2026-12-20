@@ -47,7 +47,7 @@ impl Preset {
         Self::OpenRouter,
     ];
 
-    pub(super) fn named(name: &str) -> Option<Self> {
+    pub(crate) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|preset| preset.id() == name)
     }
 

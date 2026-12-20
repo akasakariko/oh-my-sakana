@@ -263,6 +263,15 @@ impl Provider {
         self.preset.map(Preset::key_env)
     }
 
+    /// API key environment variable declared in `providers.json` (if any).
+    pub(crate) fn declared_api_key_env(&self) -> Option<&str> {
+        self.env_keys
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     /// Qualified picker/persistence reference in multi-provider setups.
     pub fn reference(&self, slug: &str) -> String {
         if configured().len() > 1 || slug.contains('/') {

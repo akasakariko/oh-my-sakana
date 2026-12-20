@@ -28,6 +28,7 @@ pub(super) enum Panel {
     Diff(super::diff::Viewer),
     Mcp(Vec<String>),
     McpLive(Vec<String>),
+    SwarmStatus(Vec<String>),
     Side(super::btw::SidePanel),
     Rewind(super::rewind::Picker),
     /// `/status`, with the facts captured when the command ran.
@@ -119,6 +120,7 @@ impl Modal {
             Panel::Status(_) => "Status".to_string(),
             Panel::Mcp(_) => "MCP inventory (offline)".into(),
             Panel::McpLive(_) => "MCP session".into(),
+            Panel::SwarmStatus(_) => "Swarm status".into(),
             Panel::Help(_) => "Help".to_string(),
             Panel::Model(picker) => picker.title(),
             Panel::Plan(..) => "Implement this plan?".into(),
@@ -159,7 +161,7 @@ impl Modal {
                 width,
             ),
             Panel::Status(info) => status_lines(info, width),
-            Panel::Mcp(rows) | Panel::McpLive(rows) => rows
+            Panel::Mcp(rows) | Panel::McpLive(rows) | Panel::SwarmStatus(rows) => rows
                 .iter()
                 .flat_map(|row| markdown::wrap_plain(row, width.max(1)))
                 .map(Line::from)
@@ -296,6 +298,10 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ),
     ("ctrl+r", "Search prompt history; repeat for older matches"),
     ("F6", "Ask a side question without replacing the draft"),
+    (
+        "F7",
+        "Open the live /swarm board without replacing the draft",
+    ),
     ("shift+enter / ctrl+j", "New line without sending"),
     ("shift+tab", "Change the permission mode"),
     ("ctrl+w", "Delete the word before the cursor"),

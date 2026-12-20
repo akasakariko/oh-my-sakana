@@ -123,7 +123,8 @@ impl App {
             // Release/Repeat, which would double-fire every keystroke.
             CtEvent::Key(k) if k.kind == KeyEventKind::Press => self.on_key(control_key(k)),
             CtEvent::Key(_) => {}
-            // The modal and the tool view own the input while open.
+            // The modal, swarm board, and the tool view own the input while open.
+            CtEvent::Paste(s) if self.swarm_board.is_some() => self.paste_swarm_board(&s),
             CtEvent::Paste(s) if self.tool_view.is_some() => self.paste_tool_query(&s),
             CtEvent::Paste(text) if self.modal.is_some() => {
                 if let Some(Panel::Side(side)) = self.modal.as_mut().map(|m| &mut m.panel) {
@@ -179,6 +180,14 @@ impl App {
         let ctrl_d_armed = std::mem::take(&mut self.ctrl_d_armed);
         self.transient_note = None;
 
+        // The interactive /swarm board owns the keyboard while open (including
+        // Esc); handle before rewind_shortcut so Esc always closes the board.
+        if self.swarm_board.is_some() {
+            self.on_swarm_board_key(key);
+            self.exit_armed = false;
+            return;
+        }
+
         if self.rewind_shortcut(key) {
             self.exit_armed = false;
             return;
@@ -203,6 +212,13 @@ impl App {
         // The tool view, history search and keyboard-owning modals come first.
         if key.code == KeyCode::F(6) && key.modifiers.is_empty() && self.modal.is_none() {
             self.open_side_question("");
+            self.exit_armed = false;
+            return;
+        }
+
+        // F7 opens the live /swarm board without touching the active composer draft.
+        if key.code == KeyCode::F(7) && key.modifiers.is_empty() && self.modal.is_none() {
+            self.open_swarm_board();
             self.exit_armed = false;
             return;
         }

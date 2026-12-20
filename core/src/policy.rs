@@ -176,6 +176,13 @@ impl Policy {
         }
     }
 
+    /// Deny writes while preserving all existing read and network restrictions.
+    /// Never widens `Policy::strict()`.
+    pub(crate) fn into_read_only(mut self) -> Self {
+        self.write_mode = WriteMode::Denied;
+        self
+    }
+
     /// Build a workspace-write policy confined to workspace roots.
     pub fn workspace_write<I>(roots: I) -> Self
     where

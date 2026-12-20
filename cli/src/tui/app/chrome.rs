@@ -125,8 +125,15 @@ impl App {
         };
         let extra = if matches == 0 && self.history_search.is_none() {
             let limit = room.min(usize::from(height / 4));
-            let pending = self.pending_rows(limit);
-            pending + self.checklist.rows(limit - pending)
+            let swarm_rows = usize::from(
+                limit > 0 && self.swarm.compact_status_line(usize::from(width)).is_some(),
+            );
+            let pending = self.pending_rows(limit.saturating_sub(swarm_rows));
+            swarm_rows
+                + pending
+                + self
+                    .checklist
+                    .rows(limit.saturating_sub(swarm_rows + pending))
         } else {
             matches.min(room)
         };
@@ -197,15 +204,25 @@ impl App {
 
         let above = if palette.is_empty() && self.history_search.is_none() {
             let room = available.saturating_sub(self.composer_height(area.width));
-            let pending = self.pending_rows(usize::from(room));
+            let swarm_line = if room > 0 {
+                self.swarm.compact_status_line(usize::from(area.width))
+            } else {
+                None
+            };
+            let swarm_rows = usize::from(swarm_line.is_some());
+            let rem = usize::from(room).saturating_sub(swarm_rows);
+            let pending = self.pending_rows(rem);
             let turn_secs = match &self.op {
                 super::op::Operation::Turn(turn) => Some(turn.started.elapsed().as_secs()),
                 _ => None,
             };
             let mut lines =
                 self.checklist
-                    .lines(usize::from(room) - pending, area.width.into(), turn_secs);
+                    .lines(rem.saturating_sub(pending), area.width.into(), turn_secs);
             lines.extend(self.pending_lines(pending));
+            if let Some(line) = swarm_line {
+                lines.push(line);
+            }
             lines
         } else {
             palette

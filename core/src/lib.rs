@@ -70,6 +70,7 @@ pub mod sandbox;
 pub mod saved_notes;
 pub mod session;
 mod sliceutils;
+pub mod swarm;
 pub mod tools;
 pub mod transcript;
 pub(crate) mod wasm_runtime;

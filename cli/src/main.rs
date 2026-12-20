@@ -27,6 +27,7 @@ mod notes;
 mod prefs;
 mod sessions;
 mod spawn;
+mod swarm;
 mod telemetry;
 mod tui;
 mod update;
@@ -117,8 +118,9 @@ fn main() -> Result<()> {
         _ => {}
     }
     logger::init();
-    let json_exec =
-        args.json && (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })));
+    let json_exec = args.json
+        && (args.prompt.is_some()
+            || matches!(args.command, Some(Command::Exec { .. } | Command::Swarm(_))));
     match runtime
         .block_on(run(args))
         .inspect_err(|error| log::error!("{error:#}"))
@@ -229,6 +231,25 @@ async fn run(args: Cli) -> Result<()> {
                     store: store.unwrap_or_else(|| open_store(args.json)),
                     resume: target,
                 },
+            )
+            .await
+        }
+        Some(Command::Swarm(swarm_args)) => {
+            if let Some(ref requested_engine) = engine {
+                if !requested_engine.eq_ignore_ascii_case("builtin") {
+                    anyhow::bail!(
+                        "oms swarm supports only the builtin engine (got --engine {requested_engine})"
+                    );
+                }
+            }
+            swarm::run(
+                cwd,
+                swarm_args,
+                mode,
+                allow_network,
+                client,
+                args.json,
+                args.output_last_message,
             )
             .await
         }
@@ -353,7 +374,7 @@ fn startup_model<'a>(
         .find(|m| !m.is_empty());
     if matches!(
         args.command,
-        None | Some(Command::Doctor | Command::Exec { .. })
+        None | Some(Command::Doctor | Command::Exec { .. } | Command::Swarm(_))
     ) {
         if let Err(unavailable) = providers::check_startup_preference() {
             // There is no default to attach a bare slug to. Use the strict
@@ -415,7 +436,8 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         .filter(|_| !interactive && target.requires_live_model_catalog());
     if let Some(level) = strict_effort {
         spawn::require_catalog_effort(target, slug, level).await?;
-    } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
+    } else if (args.prompt.is_some()
+        || matches!(args.command, Some(Command::Exec { .. } | Command::Swarm(_))))
         && requested.is_some()
         && !target.is_chatgpt() // startup_catalog already fetched this account
         && target.needs_effort_catalog(slug, requested)
@@ -487,7 +509,8 @@ fn saved_for_launch() -> prefs::ModelPrefs {
 
 async fn startup_catalog(provider: &providers::Provider, args: &Cli) -> Result<Vec<String>> {
     let mut models = if provider.is_chatgpt()
-        && (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
+        && (args.prompt.is_some()
+            || matches!(args.command, Some(Command::Exec { .. } | Command::Swarm(_))))
     {
         model_catalog::refresh_provider(provider).await?
     } else {

@@ -182,6 +182,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: super::plan::run,
     },
     SlashCmd {
+        name: "swarm",
+        aliases: &[],
+        desc: "Run multi-worker swarm with review & checks; /swarm board|status|stop|preset|role",
+        needs_idle: false,
+        run: App::run_swarm_slash,
+    },
+    SlashCmd {
         name: "init",
         aliases: &[],
         desc: "Create an AGENTS.md guide for this workspace",
@@ -280,6 +287,7 @@ impl App {
                     | "diff"
                     | "mcp"
                     | "btw"
+                    | "swarm"
                     | "exit"
             ) || (cmd.name == "effort" && self.can_retry_chatgpt_effort());
             if !can_run {
@@ -303,7 +311,16 @@ impl App {
         if self.planning.is_some()
             && !matches!(
                 cmd.name,
-                "plan" | "help" | "status" | "jobs" | "diff" | "mcp" | "btw" | "copy" | "exit"
+                "plan"
+                    | "help"
+                    | "status"
+                    | "jobs"
+                    | "diff"
+                    | "mcp"
+                    | "btw"
+                    | "swarm"
+                    | "copy"
+                    | "exit"
             )
         {
             self.note(format!(
