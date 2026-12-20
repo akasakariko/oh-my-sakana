@@ -286,3 +286,65 @@ fn user_home_alias_refers_to_the_same_local_notes() {
         "blue"
     );
 }
+
+#[test]
+fn limit_counts_bytes_before_checking_utf8() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("notes-home");
+    let args = ["set", "--scope", "global", "example"];
+    let exact = format!("{}中", "a".repeat(8189));
+    assert_eq!(exact.len(), 8192);
+    data(&run(
+        &home,
+        root.path(),
+        true,
+        &args,
+        Some(exact.as_bytes()),
+    ));
+
+    // The 8193-byte bounded read ends inside an otherwise valid character.
+    let too_long = format!("{}中", "a".repeat(8191));
+    error(
+        &run(&home, root.path(), true, &args, Some(too_long.as_bytes())),
+        "note input exceeds 8192 bytes",
+    );
+    error(
+        &run(&home, root.path(), true, &args, Some(&[0xff])),
+        "note input must be valid UTF-8",
+    );
+    assert_eq!(
+        data(&run(
+            &home,
+            root.path(),
+            true,
+            &["show", "--scope", "global", "example"],
+            None,
+        ))["body"],
+        exact
+    );
+}
+
+#[test]
+fn plain_show_reports_a_failed_flush() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("notes-home");
+    data(&run(
+        &home,
+        root.path(),
+        true,
+        &["set", "--scope", "global", "example"],
+        Some(b"small note with no line ending"),
+    ));
+    let (reader, writer) = std::io::pipe().unwrap();
+    // Close the only reader before spawning for a deterministic write failure.
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_oms"))
+        .current_dir(root.path())
+        .env("SAKANA_HOME", &home)
+        .env("OMS_LOCAL_NOTES", "1")
+        .args(["notes", "show", "--scope", "global", "example"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    error(&output, "could not write note to stdout");
+}

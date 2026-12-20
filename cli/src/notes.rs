@@ -83,7 +83,7 @@ fn list(store: &Store, requested: Option<ScopeArg>, cwd: Option<&Path>, json: bo
     if json {
         writeln!(out, "{}", json!(records))?;
     }
-    Ok(())
+    out.flush().context("could not write note list to stdout")
 }
 
 pub(crate) fn run(cmd: NotesCommand, cwd: Option<&Path>, json: bool) -> Result<()> {
@@ -111,31 +111,40 @@ pub(crate) fn run(cmd: NotesCommand, cwd: Option<&Path>, json: bool) -> Result<(
             let body = store
                 .show(&scope, name)?
                 .context("no note with that name in the selected scope")?;
-            if json {
+            let mut out = io::stdout().lock();
+            let written = if json {
                 info["body"] = json!(body);
-                return writeln!(io::stdout().lock(), "{info}").map_err(Into::into);
-            }
-            return io::stdout()
-                .lock()
-                .write_all(body.as_bytes())
-                .map_err(Into::into);
+                writeln!(out, "{info}")
+            } else {
+                out.write_all(body.as_bytes())
+            };
+            return written
+                .and_then(|()| out.flush())
+                .context("could not write note to stdout");
         }
         NotesCommand::Set(_) => {
-            eprintln!("Saving {name} to {}.", label(&scope));
             let stdin = io::stdin();
-            if stdin.is_terminal() {
-                eprintln!("Enter UTF-8 text, then end input with EOF; cancel to leave the note unchanged.");
+            {
+                let mut err = io::stderr().lock();
+                writeln!(err, "Saving {name} to {}.", label(&scope))?;
+                if stdin.is_terminal() {
+                    writeln!(err, "Enter UTF-8 text, then end input with EOF; cancel to leave the note unchanged.")?;
+                }
+                err.flush()?;
             }
-            let mut input = String::new();
+            let mut input = Vec::new();
             stdin
                 .lock()
                 .take(MAX_NOTE_BYTES as u64 + 1)
-                .read_to_string(&mut input)
-                .context("note input must be valid UTF-8")?;
+                .read_to_end(&mut input)
+                .context("could not read note input")?;
             ensure!(
                 input.len() <= MAX_NOTE_BYTES,
                 "note input exceeds 8192 bytes"
             );
+            // At the byte limit the bounded read may end inside a UTF-8
+            // character. Report size overflow before examining text encoding.
+            let input = String::from_utf8(input).context("note input must be valid UTF-8")?;
             store.set(&scope, name, &input.replace("\r\n", "\n"))?;
             "saved"
         }
@@ -152,5 +161,5 @@ pub(crate) fn run(cmd: NotesCommand, cwd: Option<&Path>, json: bool) -> Result<(
     } else {
         writeln!(out, "{message} {name} ({})", label(&scope))?;
     }
-    Ok(())
+    out.flush().context("could not write note status to stdout")
 }
