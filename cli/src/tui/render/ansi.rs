@@ -1,4 +1,4 @@
-//! Encode styled rows, preserving safe OSC 8 links. The fullscreen diff
+//! Encode styled rows, preserving safe OSC 8 links. The inline diff
 //! compares these bytes, so the encoding must be deterministic.
 
 use std::fmt::Write as _;
@@ -27,7 +27,7 @@ const BLANK_PAINTING_MODS: Modifier = Modifier::UNDERLINED
 /// terminals disagree with it (emoji + VS16, East-Asian-ambiguous in "wide"
 /// configs) can render wider than counted; a row that then overflows the
 /// terminal width can wrap into the next physical row. pi-tui and Codex share this limit.
-pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> String {
+pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> (String, usize) {
     let area = buf.area;
     // Rightmost cell that actually shows something: a glyph, a background,
     // or a modifier that paints blank cells (underline/reverse/strike).
@@ -77,38 +77,30 @@ pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> Strin
         out.push_str(CLOSE_LINK);
     }
     out.push_str(esc::RESET);
-    out
+    (out, usize::from(end))
 }
 
 /// One `Line` as an ANSI string, clipped to `width`.
 ///
-/// Unaligned, unselected rows without control characters encode directly from
-/// spans in a single pass; aligned, selected, or control-bearing rows fall back
-/// to a 1-row ratatui `Buffer` so style and selection handling match exactly.
+/// Unaligned rows without control characters encode directly from spans in a
+/// single pass; aligned or control-bearing rows fall back to a 1-row ratatui
+/// `Buffer` so style handling matches exactly.
 ///
 /// The clip is a LAST-RESORT safety net, not the wrapping strategy:
 /// producers pre-wrap to the width (markdown, user prompts, notices, the
 /// streamed window), so a stray over-wide line cannot desync row accounting.
-pub(super) fn line_to_ansi(
-    line: &Line<'static>,
-    width: u16,
-    selected: Option<std::ops::Range<usize>>,
-) -> String {
+pub(super) fn line_to_ansi(line: &Line<'static>, width: u16) -> String {
     let line_paints_blank = line.style.bg.is_some_and(|c| c != Color::Reset)
         || line.style.add_modifier.intersects(BLANK_PAINTING_MODS);
-    if line.alignment.is_none() && selected.is_none() && !line_paints_blank {
+    if line.alignment.is_none() && !line_paints_blank {
         if let Some(encoded) = direct_line_to_ansi(line, width) {
             return encoded;
         }
     }
-    buffered_line_to_ansi(line, width, selected)
+    buffered_line_to_ansi(line, width)
 }
 
-fn buffered_line_to_ansi(
-    line: &Line<'static>,
-    width: u16,
-    selected: Option<std::ops::Range<usize>>,
-) -> String {
+fn buffered_line_to_ansi(line: &Line<'static>, width: u16) -> String {
     let area = Rect::new(0, 0, width.max(1), 1);
     let mut buf = Buffer::empty(area);
     let mut links = Vec::new();
@@ -126,14 +118,7 @@ fn buffered_line_to_ansi(
     Paragraph::new(Line { spans, ..*line })
         .style(line.style)
         .render(area, &mut buf);
-    if let Some(cols) = selected {
-        for x in cols {
-            if let Some(cell) = buf.cell_mut((x as u16, 0)) {
-                cell.modifier.insert(Modifier::REVERSED);
-            }
-        }
-    }
-    row_to_ansi(&buf, 0, &links)
+    row_to_ansi(&buf, 0, &links).0
 }
 
 /// Single-pass span encoder matching `buffered_line_to_ansi` byte-for-byte for
@@ -349,7 +334,7 @@ mod tests {
                 .fg(Color::Rgb(1, 2, 3))
                 .add_modifier(Modifier::BOLD),
         )]);
-        let s = line_to_ansi(&line, 10, None);
+        let s = line_to_ansi(&line, 10);
         assert!(
             s.contains("\x1b[0;1;38;2;1;2;3m"),
             "bold + truecolor: {s:?}"
@@ -360,11 +345,11 @@ mod tests {
     /// Trailing unstyled blanks are dropped; a styled background survives.
     #[test]
     fn trailing_blanks_drop_but_backgrounds_survive() {
-        let plain = line_to_ansi(&Line::raw("ab"), 10, None);
+        let plain = line_to_ansi(&Line::raw("ab"), 10);
         assert!(!plain.contains("ab   "), "no trailing spaces: {plain:?}");
 
         let styled = Line::from(vec![Span::styled("x ", Style::default().bg(Color::Blue))]);
-        let s = line_to_ansi(&styled, 10, None);
+        let s = line_to_ansi(&styled, 10);
         assert!(s.contains("x "), "background-painted blank kept: {s:?}");
     }
 
@@ -376,7 +361,7 @@ mod tests {
             "[file](file:///tmp/file) [control](https://example.com/\u{1b}\\) [space](https://example.com/a b)",
             80,
         );
-        let raw = line_to_ansi(&lines[0], 80, None);
+        let raw = line_to_ansi(&lines[0], 80);
         assert!(!raw.contains("\x1b]8;;"), "{raw:?}");
         for label in ["file", "control", "space"] {
             assert!(raw.contains(label), "{raw:?}");
@@ -385,8 +370,8 @@ mod tests {
 
     #[test]
     fn single_column_keeps_text_after_an_overwide_grapheme() {
-        let visible = line_to_ansi(&Line::raw("A"), 1, None);
-        assert_eq!(line_to_ansi(&Line::raw("界A"), 1, None), visible);
+        let visible = line_to_ansi(&Line::raw("A"), 1);
+        assert_eq!(line_to_ansi(&Line::raw("界A"), 1), visible);
     }
 
     #[test]
@@ -436,8 +421,8 @@ mod tests {
         for line in &cases {
             for width in [1, 2, 3, 4, 7, 10, 40] {
                 assert_eq!(
-                    line_to_ansi(line, width, None),
-                    buffered_line_to_ansi(line, width, None),
+                    line_to_ansi(line, width),
+                    buffered_line_to_ansi(line, width),
                     "width={width}, line={line:?}"
                 );
             }

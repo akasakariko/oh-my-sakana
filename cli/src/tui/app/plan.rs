@@ -228,7 +228,6 @@ impl App {
             return;
         };
         if matches!(candidate, Planning::Manual(_)) {
-            self.scrollback.follow();
             self.commit(super::Block::PlanPreview(plan.clone()));
         }
         // Bind the picker to what the user reviewed, never a later response.
@@ -261,7 +260,6 @@ impl App {
     /// Submit to the restored agent, bypassing command parsing and prompt
     /// history. A fresh session gets only the reviewed plan, not prior turns.
     pub(in crate::tui) fn implement_plan(&mut self, plan: String, fresh: bool) {
-        self.scrollback.follow();
         if fresh {
             self.reset_transcript();
             self.note(
@@ -687,9 +685,7 @@ mod checklist_tests {
     fn paint(app: &mut App, height: u16) -> (u16, String, bool) {
         let h = app.tail_height(74, height);
         let mut buf = Buffer::empty(Rect::new(0, 0, 74, h));
-        let cursor = app
-            .render_tail_into(&mut buf, i32::from(height) - i32::from(h))
-            .is_some();
+        let cursor = app.render_tail_into(&mut buf, height).is_some();
         let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
         (h, text, cursor)
     }

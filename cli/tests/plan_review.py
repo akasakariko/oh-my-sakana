@@ -10,6 +10,7 @@ import threading
 import time
 from unittest.mock import patch
 
+from inline_grid import InlineGrid
 from login_picker import terminal, visible
 from provider_presets import Loopback, ModelAPI, SERVICES, ephemeral_tls
 
@@ -87,8 +88,14 @@ def run(binary, root, fixture, fresh, baseline):
         see(PICKER)
         send(b"\x1b[A" if fresh else b"\x1b[B")
         time.sleep(.15)
+        before_approval = len(stream)
         send(b"\r")
         see("implementation response")
+        if fresh:
+            painted = stream[before_approval:]
+            assert b"\x1b[2J" not in painted and b"\x1b[3J" not in painted, (
+                "fresh approval replaced the shell's native screen or scrollback"
+            )
         header = "0/2 steps"
         if "--before-checklist" not in sys.argv:
             see(header)
@@ -196,32 +203,36 @@ def exercise_reopen(binary, root, fixture):
     calls = [{"id": f"check{i}", "steps": report} for i, report in enumerate(reports)]
     fixture.answers = [calls[0], *zip(gates, [*calls[1:], "Reopen fixture finished."])]
     fixture.requests = []
-    row_write = re.compile(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|\x1b\[\?2026l)", re.S)
-    ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
     try:
         with terminal(binary, env, work, "--model", "opencode-go/" + MODEL, columns=62) as (
-                _send, see, _paste, submit, _stream):
+                _send, see, _paste, submit, stream):
             see("enter send")
             submit("Show the fixture checklist and revisit the implementation during review.")
-            at = None
+            grid = InlineGrid(36, 62)
+            fed = 0
+            rule = "─" * 62
             for i, marks in enumerate(("✓✓✓✓✓●", "✓✓●✓✓○", "✓✓●✓○○", "✓✓✓✓●○", "✓✓✓✓✓●", "✓✓✓✓✓✓")):
                 count = f"{marks.count('✓')}/6 steps"
                 activity = labels[marks.index("●")] if "●" in marks else "All steps complete"
                 def drawn(data):
-                    nonlocal at
-                    rows = {int(n): ansi.sub(b"", content).decode(errors="replace").strip()
-                            for n, content in row_write.findall(data)}
-                    headers = [n for n, text in rows.items()
+                    nonlocal fed
+                    grid.feed(bytes(stream[fed:]))
+                    fed = len(stream)
+                    rows = grid.lines()
+                    headers = [n for n, text in enumerate(rows)
                                if re.fullmatch(re.escape(count + " · " + activity) + r"\s+\d+(?:m \d+)?s", text)]
                     if len(headers) != 1:
                         return False
                     n, = headers
                     expected = [f"{mark} {label}" for mark, label in zip(marks, labels)]
-                    if [rows.get(n + k + 1) for k in range(6)] != expected:
+                    if [rows[n + k + 1] if n + k + 1 < len(rows) else None
+                            for k in range(6)] != expected:
                         return False
-                    assert at is None or n == at, "checklist moved during a status-only update"
-                    assert all(list(rows.values()).count(row) == 1 for row in expected)
-                    at = n
+                    # The checklist stays directly above the composer rule
+                    # while transcript growth may scroll the tail down.
+                    if n + 7 >= len(rows) or rows[n + 7] != rule:
+                        return False
+                    assert all(rows.count(row) == 1 for row in expected)
                     return True
                 see(f"current ordered {count} ({activity})", matches=drawn, timeout=45)
                 gates[i].set()

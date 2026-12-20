@@ -95,59 +95,12 @@ impl App {
             _ => None,
         }
     }
-
-    /// Modal and tool views use wheel reports for navigation, not scrolling
-    /// the transcript; let each of those input events follow its normal path.
-    pub(in crate::tui) fn transcript_wheel(
-        &self,
-        event: &CtEvent,
-    ) -> Option<crossterm::event::MouseEvent> {
-        match event {
-            CtEvent::Mouse(m)
-                if self.modal.is_none()
-                    && self.tool_view.is_none()
-                    && self.history_search.is_none()
-                    && matches!(
-                        m.kind,
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    ) =>
-            {
-                Some(*m)
-            }
-            _ => None,
-        }
-    }
-
     pub fn on_term_event(&mut self, ev: CtEvent) {
-        // Non-chat surfaces keep their existing wheel/navigation behavior.
-        let steps = if self.transcript_wheel(&ev).is_some() {
-            1
-        } else {
-            3
-        };
-        self.on_term_event_with_steps(ev, steps);
-    }
-
-    pub(in crate::tui) fn on_term_event_with_steps(&mut self, ev: CtEvent, wheel_steps: isize) {
-        if matches!(
-            ev,
-            CtEvent::Resize(..)
-                | CtEvent::Paste(_)
-                | CtEvent::Key(KeyEvent {
-                    kind: KeyEventKind::Press,
-                    ..
-                })
-        ) {
-            self.prompt_mouse.invalidate();
-        }
-        if !matches!(ev, CtEvent::Mouse(_)) {
-            self.selection.cancel();
-        }
-        self.route_term_event(ev, wheel_steps);
+        self.route_term_event(ev);
         self.sync_mentions();
     }
 
-    fn route_term_event(&mut self, ev: CtEvent, wheel_steps: isize) {
+    fn route_term_event(&mut self, ev: CtEvent) {
         // The startup offer may arrive just as typing starts. Navigation keys
         // choose a row; typing, pasting or using a shortcut continues normally.
         if matches!(
@@ -181,51 +134,6 @@ impl App {
             }
             CtEvent::Paste(s) if self.history_search.is_some() => self.paste_history_query(&s),
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
-            CtEvent::Mouse(mouse) => {
-                let up = match mouse.kind {
-                    MouseEventKind::ScrollUp => true,
-                    MouseEventKind::ScrollDown => false,
-                    _ => {
-                        if self.modal.is_none() && self.tool_view.is_none() {
-                            if let Some(text) = self.mouse_selection(mouse) {
-                                self.selection.report(match clipboard::copy_text(&text) {
-                                    Ok(clipboard::Delivery::Local) => "Copied ",
-                                    Ok(clipboard::Delivery::Terminal) => {
-                                        "Sent to terminal clipboard (OSC 52) "
-                                    }
-                                    Err(_) => "Clipboard unavailable ",
-                                });
-                            }
-                        } else {
-                            self.prompt_mouse.invalidate();
-                            self.selection.cancel();
-                        }
-                        return;
-                    }
-                };
-                self.prompt_mouse.invalidate();
-                self.selection.cancel();
-                if self.tool_view.is_some() {
-                    let key = if up {
-                        KeyCode::PageUp
-                    } else {
-                        KeyCode::PageDown
-                    };
-                    self.on_tool_view_key(KeyEvent::new(key, KeyModifiers::NONE));
-                } else if self
-                    .modal
-                    .as_ref()
-                    .is_some_and(|m| !matches!(m.panel, Panel::Plan(..)))
-                {
-                    self.on_modal_key(KeyEvent::new(
-                        if up { KeyCode::Up } else { KeyCode::Down },
-                        KeyModifiers::NONE,
-                    ));
-                } else {
-                    self.scrollback
-                        .scroll(if up { wheel_steps } else { -wheel_steps });
-                }
-            }
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
             _ => {}
         }
@@ -250,8 +158,6 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-
         // A key means the user has seen how the last operation ended.
         if let Operation::Idle(outcome) = &mut self.op {
             *outcome = None;
@@ -302,15 +208,7 @@ impl App {
             return;
         }
 
-        // Keep plain Home/End available for editing a draft.
-        match key.code {
-            KeyCode::PageUp => self.scrollback.page(true),
-            KeyCode::PageDown => self.scrollback.page(false),
-            KeyCode::Home if ctrl || self.composer.is_empty() => self.scrollback.first(),
-            KeyCode::End if ctrl || self.composer.is_empty() => self.scrollback.follow(),
-            _ => return self.on_composer_key(key, clear_armed, swap_armed, ctrl_d_armed),
-        }
-        self.exit_armed = false;
+        self.on_composer_key(key, clear_armed, swap_armed, ctrl_d_armed);
     }
 
     fn on_composer_key(
@@ -522,7 +420,6 @@ impl App {
         if text.is_empty() {
             return;
         }
-        self.scrollback.follow();
         // Built-ins run locally; middleware commands go to the session marked
         // as commands so middleware can handle them instead of treating them
         // as ordinary prompts.
@@ -696,10 +593,6 @@ impl App {
             (Panel::Plan(choice, plan), KeyCode::Enter) => {
                 decision = Some((*choice, std::mem::take(plan)))
             }
-            (Panel::Plan(..), KeyCode::PageUp) => self.scrollback.page(true),
-            (Panel::Plan(..), KeyCode::PageDown) => self.scrollback.page(false),
-            (Panel::Plan(..), KeyCode::Home) => self.scrollback.first(),
-            (Panel::Plan(..), KeyCode::End) => self.scrollback.follow(),
             (Panel::Plan(..), _) => {}
             (Panel::Model(picker), KeyCode::Up) => picker.move_sel(-1),
             (Panel::Model(picker), KeyCode::Down) => picker.move_sel(1),
@@ -1313,7 +1206,7 @@ mod tests {
     fn words_row(app: &mut App) -> String {
         let (w, h) = (40, app.tail_height(40, u16::MAX));
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, w, h));
-        app.render_tail_into(&mut buf, i32::from(u16::MAX - h));
+        app.render_tail_into(&mut buf, u16::MAX);
         let row = |y: u16| -> String {
             (0..w)
                 .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
@@ -1519,7 +1412,7 @@ mod tests {
     }
 
     /// /clear drops the transcript to the banner, resets the context gate,
-    /// and requests a new chat without touching the shell's scrollback.
+    /// and requests a new chat (which hard-clears the terminal and scrollback).
     #[tokio::test]
     async fn slash_clear_resets_and_requests_a_new_chat() {
         let mut app = mk();
@@ -2440,7 +2333,7 @@ mod tests {
         assert!(app.draft_stash.is_some());
         let h = app.tail_height(80, u16::MAX);
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, h));
-        app.render_tail_into(&mut buf, i32::from(u16::MAX - h));
+        app.render_tail_into(&mut buf, u16::MAX);
         let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(rendered.contains("ctrl+d again to quit (discards saved draft)"));
 
@@ -2489,27 +2382,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_turn_swap_confirmation_prioritizes_over_copy_feedback() {
+    async fn active_turn_swap_confirmation_shows_swap_hint() {
         let mut app = mk();
         app.op = Operation::Turn(TurnState::new("t".into()));
 
         typ(&mut app, "draft a");
         app.on_term_event(ctrl('s'));
         typ(&mut app, "draft b");
-        app.selection.report("Copied ");
 
-        // Before swap is armed, clipboard feedback is shown on the top row.
         let before: String = app.activity_lines(80)[0]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(before.contains("Copied "), "{before:?}");
+        assert!(
+            before.contains("Draft saved · ctrl+s restore"),
+            "{before:?}"
+        );
 
-        // Arming swap during the 2-second copy window must show the swap hint instead.
         app.on_term_event(ctrl('s'));
         assert!(app.swap_armed);
-        assert!(app.selection.feedback().is_some());
 
         let after: String = app.activity_lines(80)[0]
             .spans
@@ -2520,6 +2412,5 @@ mod tests {
             after.contains("Draft saved · ctrl+s again to swap"),
             "{after:?}"
         );
-        assert!(!after.contains("Copied "), "{after:?}");
     }
 }

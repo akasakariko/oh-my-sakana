@@ -271,7 +271,7 @@ mod tests {
     fn footer_text_at_width(app: &mut App, width: u16) -> String {
         let height = app.tail_height(width, 24);
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
-        assert!(app.render_tail_into(&mut buf, 0).is_some());
+        assert!(app.render_tail_into(&mut buf, 24).is_some());
         buf.content.iter().map(|cell| cell.symbol()).collect()
     }
 

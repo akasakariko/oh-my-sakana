@@ -1,21 +1,23 @@
-//! Terminal lifecycle + panic safety. `TerminalGuard` enters raw mode + the
-//! alternate screen on construction and restores them on `Drop`, and a panic
-//! hook runs the same restore before the default hook prints — so a panic can
-//! never leave the terminal wedged in raw/alt-screen.
+//! Terminal lifecycle + panic safety.
 //!
-//! While the alt screen is active, STDERR IS REDIRECTED to the log file
+//! Chat runs on the main screen under [`RawGuard`] (raw mode + bracketed paste,
+//! no alternate screen and no mouse capture), so the terminal handles scrolling
+//! and selection natively. The standalone launch picker (`oms resume`) uses
+//! [`TerminalGuard`], while in-session views (`Ctrl+O`, `/resume`, `/login`)
+//! borrow [`AltScreen`]. A panic hook restores the terminal before printing, so
+//! a panic can never leave raw mode or the alternate screen active.
+//!
+//! While any guard is active, STDERR IS REDIRECTED to the log file
 //! ([`crate::logger::path`]): any `eprintln!` from the core or a dependency
-//! would otherwise write raw bytes over the TUI — and because ratatui diffs
-//! against its own model of the screen, such corruption is never repainted.
-//! Restore puts stderr back FIRST, so panic messages reach the user's
-//! terminal, not the log file.
+//! would otherwise corrupt real scrollback or the TUI. Restore puts stderr back
+//! FIRST, so panic messages reach the user's terminal, not the log file.
 
 use std::io::{self, IsTerminal, Stdout, Write};
 
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -27,15 +29,23 @@ use ratatui::{Frame, Terminal};
 
 pub type Tui = Terminal<CrosstermBackend<Stdout>>;
 
+/// Full-screen ratatui surface shared by [`TerminalGuard`] (the standalone
+/// launch picker) and [`AltScreen`] (in-session pickers and views).
+pub(super) trait FullScreen {
+    fn clear(&mut self) -> Result<()>;
+    fn draw<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()>;
+}
+
 /// RAII guard: raw mode + alt screen on `new`, reversed on `Drop`.
+/// Used by the standalone launch session picker (`oms resume`) before
+/// [`RawGuard`] exists.
 pub struct TerminalGuard {
     terminal: Tui,
 }
 
 impl TerminalGuard {
     pub fn new() -> Result<Self> {
-        static HOOK: std::sync::Once = std::sync::Once::new();
-        HOOK.call_once(install_panic_hook);
+        install_panic_hook();
         enable_raw_mode()?;
         // Past this point raw mode is ON. If any later setup step fails we must
         // `restore()` before returning the error — the guard is never built, so
@@ -56,29 +66,20 @@ impl TerminalGuard {
     fn setup() -> Result<Tui> {
         let mut stdout = io::stdout();
         // Bracketed paste delivers an OS paste as ONE atomic Paste event
-        // instead of a burst of key events the composer would mis-read.
+        // instead of a burst of key events the picker would mis-read.
         enter_alt_screen(&mut stdout)?;
+        execute!(stdout, EnableBracketedPaste)?;
         Ok(Terminal::new(CrosstermBackend::new(stdout))?)
     }
+}
 
-    /// The editor borrows the main screen. Reopen a fresh alternate screen
-    /// and invalidate ratatui's idea of what it previously painted.
-    pub fn resume(&mut self) -> Result<()> {
-        enable_raw_mode()?;
-        self.terminal = Self::setup()?;
-        redirect_stderr_to_log();
-        Ok(())
-    }
-
-    /// Chat paints ANSI rows directly (including OSC 8 links). Before handing
-    /// that same screen to the ratatui picker, invalidate its diff buffer.
-    pub fn prepare_picker(&mut self) -> Result<()> {
+impl FullScreen for TerminalGuard {
+    fn clear(&mut self) -> Result<()> {
         self.terminal.clear()?;
         Ok(())
     }
 
-    /// Draw one frame (see [`draw_synced`]).
-    pub fn draw<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
+    fn draw<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
         draw_synced(&mut self.terminal, render)
     }
 }
@@ -98,82 +99,204 @@ fn draw_synced<F: FnOnce(&mut Frame)>(terminal: &mut Tui, render: F) -> Result<(
     Ok(())
 }
 
+/// The alternate screen, borrowed by an in-session full-screen view (`Ctrl+O`,
+/// `/resume`, `/login`) while [`RawGuard`] stays active. Raw mode, bracketed
+/// paste, stderr redirection, and the main screen's keyboard enhancement stack
+/// remain untouched. Dropping it returns cleanly to the chat on the main screen.
+pub struct AltScreen {
+    terminal: Tui,
+}
+
+impl AltScreen {
+    pub fn enter() -> Result<Self> {
+        enter_alt_screen(&mut io::stdout())?;
+        match Terminal::new(CrosstermBackend::new(io::stdout())) {
+            Ok(terminal) => Ok(Self { terminal }),
+            Err(e) => {
+                leave_alt_screen(&mut io::stdout());
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Clear ratatui's diff buffer (e.g. after `SIGCONT` or when switching
+    /// picker screens).
+    pub fn clear(&mut self) -> Result<()> {
+        self.terminal.clear()?;
+        Ok(())
+    }
+
+    /// Draw one frame (see [`draw_synced`]).
+    pub fn draw<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
+        draw_synced(&mut self.terminal, render)
+    }
+}
+
+impl FullScreen for AltScreen {
+    fn clear(&mut self) -> Result<()> {
+        AltScreen::clear(self)
+    }
+
+    fn draw<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
+        AltScreen::draw(self, render)
+    }
+}
+
+impl Drop for AltScreen {
+    fn drop(&mut self) {
+        leave_alt_screen(&mut io::stdout());
+    }
+}
+
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore();
     }
 }
 
-/// Ask for the kitty keyboard protocol, so Shift+Enter and Ctrl+Enter arrive
-/// as Enter with a modifier instead of a bare `\r`. Best-effort: terminals
-/// without it ignore the sequence, and crossterm refuses it on Windows.
-fn push_keyboard_enhancement(stdout: &mut impl Write) {
-    use std::sync::atomic::Ordering;
-    if KEYBOARD_PUSHED.swap(true, Ordering::SeqCst) {
-        return; // already pushed
+/// RAII guard for the session: raw mode + bracketed paste, but NO alternate
+/// screen and NO mouse capture — the chat shares the main buffer with the
+/// shell so finalized output lands in real scrollback and the terminal owns
+/// scrolling and text selection natively.
+pub struct RawGuard;
+
+impl RawGuard {
+    pub fn new() -> Result<Self> {
+        install_panic_hook();
+        enable_raw_mode()?;
+        // Raw is ON: mirror TerminalGuard::new's failure discipline.
+        match execute!(io::stdout(), EnableBracketedPaste) {
+            Ok(()) => {
+                push_keyboard_enhancement(&mut io::stdout());
+                redirect_stderr_to_log();
+                Ok(Self)
+            }
+            Err(e) => {
+                restore();
+                Err(e.into())
+            }
+        }
     }
-    let _ = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    );
+
+    /// Re-enter raw mode after `$EDITOR` returns (which ran under
+    /// [`restore`]).
+    pub fn resume(&mut self) -> Result<()> {
+        enable_raw_mode()?;
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        push_keyboard_enhancement(&mut io::stdout());
+        redirect_stderr_to_log();
+        Ok(())
+    }
 }
 
-/// Whether this process has a keyboard-flags push to pop. `restore` also runs
-/// with none (e.g. a setup error, or a panic hook after a guard
-/// drop), and a pop there would take the flags of whatever launched us.
-static KEYBOARD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+impl Drop for RawGuard {
+    fn drop(&mut self) {
+        restore();
+    }
+}
 
-/// Whether the alternate screen (`CSI ? 1049 h`) is currently active.
-///
-/// `CSI ? 1049 l` (`DECRST 1049`) combines leaving the alternate screen with
-/// restoring the saved cursor (`DECRC`). Emitting it while already on the
-/// main buffer causes `tmux` and `xterm` to jump the cursor back to wherever
-/// the last `EnterAlternateScreen` (e.g. the `oms resume` picker) saved it.
-static ALT_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The alternate screen and the keyboard stack belong to the same terminal
+/// but the stack is per screen. Serialize their small writes so a racing
+/// panic hook never mistakes a leave in progress for a confirmed main screen.
+#[derive(Default)]
+struct ScreenModes {
+    alt: bool,
+    keyboard_pushed: bool,
+}
+
+static MODES: std::sync::Mutex<ScreenModes> = std::sync::Mutex::new(ScreenModes {
+    alt: false,
+    keyboard_pushed: false,
+});
+
+fn with_modes<T>(f: impl FnOnce(&mut ScreenModes) -> T) -> Option<T> {
+    use std::sync::TryLockError;
+    // A panic hook can re-enter on the very thread holding this lock. It
+    // must never block: leave the flags pending for the guard's next restore.
+    let mut guard = match MODES.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    Some(f(&mut guard))
+}
+
+/// Ask for the kitty keyboard protocol on the main screen only.
+fn push_keyboard_enhancement(stdout: &mut impl Write) {
+    with_modes(|m| m.push_keyboard(stdout));
+}
 
 fn enter_alt_screen(stdout: &mut impl Write) -> io::Result<()> {
-    execute!(stdout, EnterAlternateScreen)?;
-    ALT_SCREEN.store(true, std::sync::atomic::Ordering::SeqCst);
-    execute!(stdout, EnableBracketedPaste, EnableMouseCapture)?;
-    push_keyboard_enhancement(stdout);
-    Ok(())
+    with_modes(|m| {
+        // A partial command cannot enter the alternate screen. After the
+        // full sequence is accepted, even a failed flush may have entered:
+        // require a confirmed leave before a main-stack pop.
+        crossterm::queue!(stdout, EnterAlternateScreen)?;
+        m.alt = true;
+        stdout.flush()
+    })
+    .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
 }
 
-/// The swap claims the leave, so a restore racing this one (the panic hook
-/// on another thread) cannot send a second; a failed write hands the flag
-/// back for the next restore to retry.
+impl ScreenModes {
+    fn push_keyboard(&mut self, stdout: &mut impl Write) {
+        if self.alt || self.keyboard_pushed {
+            return;
+        }
+        if crossterm::queue!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+        {
+            // If the complete push was accepted, even a late flush error
+            // may have changed the main stack. Keep exactly one pending pop.
+            self.keyboard_pushed = true;
+            let _ = stdout.flush();
+        }
+    }
+
+    /// A repeated leave on a known main screen can restore an unrelated saved
+    /// cursor on xterm/tmux. A failed leave retains the cleanup obligation.
+    fn leave_alt(&mut self, stdout: &mut impl Write) -> bool {
+        if self.alt {
+            let _ = execute!(stdout, EndSynchronizedUpdate);
+            self.alt = execute!(stdout, LeaveAlternateScreen).is_err();
+        }
+        !self.alt
+    }
+
+    fn restore(&mut self, stdout: &mut impl Write) {
+        let on_main = self.leave_alt(stdout);
+        let _ = execute!(stdout, EndSynchronizedUpdate, DisableBracketedPaste);
+        if on_main
+            && self.keyboard_pushed
+            && crossterm::queue!(stdout, PopKeyboardEnhancementFlags).is_ok()
+        {
+            // A pop is not idempotent: after accepting the complete sequence
+            // a failed final flush must not pop our launcher's stack on retry.
+            self.keyboard_pushed = false;
+            let _ = stdout.flush();
+        }
+    }
+}
+
 fn leave_alt_screen(stdout: &mut impl Write) {
-    use std::sync::atomic::Ordering;
-    if !ALT_SCREEN.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    let _ = execute!(
-        stdout,
-        EndSynchronizedUpdate,
-        DisableMouseCapture,
-        DisableBracketedPaste
-    );
-    // Keyboard enhancement is per screen; pop before restoring the shell.
-    if KEYBOARD_PUSHED.swap(false, Ordering::SeqCst)
-        && execute!(stdout, PopKeyboardEnhancementFlags).is_err()
-    {
-        KEYBOARD_PUSHED.store(true, Ordering::SeqCst);
-    }
-    if execute!(stdout, LeaveAlternateScreen).is_err() {
-        ALT_SCREEN.store(true, Ordering::SeqCst);
-    }
+    with_modes(|m| m.leave_alt(stdout));
 }
 
-/// Reverse the terminal setup. Best-effort: ignore errors during teardown.
-/// Stderr comes back FIRST so whatever prompted the restore (a panic message)
-/// reaches the user's terminal, not the log file.
+/// Reverse setup. A failed/in-progress screen transition can defer the
+/// per-screen keyboard pop, but never restoring stderr or raw mode.
 pub fn restore() {
     restore_stderr();
-    // A tab left pulsing after exit or a panic would never clear.
     super::progress::set(false);
     super::status::rest();
     let mut stdout = io::stdout();
-    leave_alt_screen(&mut stdout);
+    if with_modes(|m| m.restore(&mut stdout)).is_none() {
+        // The racing owner retains the per-screen flags; independent cleanup
+        // is still safe even when the panic hook could not acquire them.
+        let _ = execute!(stdout, EndSynchronizedUpdate, DisableBracketedPaste);
+    }
     let _ = disable_raw_mode();
     let _ = crossterm::execute!(stdout, crossterm::cursor::Show);
 }
@@ -196,11 +319,14 @@ pub(super) fn try_emit(sequence: &str) -> io::Result<()> {
 /// Restore the terminal BEFORE the default panic hook prints, so the backtrace
 /// is readable and the terminal isn't left raw.
 fn install_panic_hook() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore();
-        prev(info);
-    }));
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore();
+            prev(info);
+        }));
+    });
 }
 
 /// Saved dup of the real stderr fd while redirection is active; `-1` when not.
@@ -208,8 +334,8 @@ fn install_panic_hook() {
 static SAVED_STDERR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// Point fd 2 at the log file (append; `/dev/null` fallback) so a
-/// stray `eprintln!` from the core or any dependency can't paint over the alt
-/// screen. Idempotent; best-effort.
+/// stray `eprintln!` from the core or a dependency can't corrupt real
+/// scrollback or the TUI. Idempotent; best-effort.
 #[cfg(unix)]
 fn redirect_stderr_to_log() {
     use std::os::unix::io::IntoRawFd;
@@ -289,15 +415,126 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_alternate_leave_preserves_the_main_keyboard_pop_until_retry() {
+        // End sync is the first flush, leaving the alternate screen the second.
+        // Accept its bytes but fail that flush. The current buffer is unknown;
+        // even a writer that accepts subsequent operations must see no pop.
+        struct FailLeave {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for FailLeave {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == 2 {
+                    Err(io::Error::other("failed alternate leave"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut modes = ScreenModes {
+            alt: true,
+            keyboard_pushed: true,
+        };
+        let mut uncertain = FailLeave {
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        modes.restore(&mut uncertain);
+        let first = String::from_utf8(uncertain.bytes).unwrap();
+        assert!(first.contains("\x1b[?1049l") && !first.contains("\x1b[<1u"));
+        assert!(modes.alt && modes.keyboard_pushed);
+        let mut restored = Vec::new();
+        modes.restore(&mut restored);
+        let restored = String::from_utf8(restored).unwrap();
+        assert!(restored.find("\x1b[?1049l").unwrap() < restored.find("\x1b[<1u").unwrap());
+        assert!(!modes.alt && !modes.keyboard_pushed);
+        let mut again = Vec::new();
+        modes.restore(&mut again);
+        let again = String::from_utf8(again).unwrap();
+        assert!(!again.contains("\x1b[?1049l") && !again.contains("\x1b[<1u"));
+    }
+
+    #[test]
+    fn pop_is_owed_only_for_an_accepted_complete_push() {
+        struct PushWriter {
+            bytes: Vec<u8>,
+            allowance: usize,
+        }
+        impl Write for PushWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = self.allowance.min(buf.len());
+                if n == 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.bytes.extend_from_slice(&buf[..n]);
+                self.allowance -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        for (allowance, owes_pop) in [(0, false), (2, false), (32, true)] {
+            let mut modes = ScreenModes::default();
+            let mut w = PushWriter {
+                bytes: Vec::new(),
+                allowance,
+            };
+            modes.push_keyboard(&mut w);
+            assert_eq!(modes.keyboard_pushed, owes_pop);
+            let mut retry = Vec::new();
+            modes.restore(&mut retry);
+            assert_eq!(
+                String::from_utf8(retry).unwrap().contains("\x1b[<1u"),
+                owes_pop
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_pop_delivery_never_pops_the_launchers_stack_on_retry() {
+        struct LateFlush(Vec<u8>);
+        impl Write for LateFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.0.ends_with(b"\x1b[<1u") {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut modes = ScreenModes {
+            alt: false,
+            keyboard_pushed: true,
+        };
+        let mut writer = LateFlush(Vec::new());
+        modes.restore(&mut writer);
+        modes.restore(&mut writer);
+        let out = String::from_utf8(writer.0).unwrap();
+        assert_eq!(out.matches("\x1b[<1u").count(), 1);
+        assert!(!out.contains("\x1b[?1049l"));
+    }
+
     /// Leaving the alternate screen emits `CSI ? 1049 l` (`DECRST 1049`),
     /// which also restores the saved cursor (`DECRC`) in `tmux` and `xterm`.
-    /// On the main buffer, `leave_alt_screen` must be a no-op;
-    /// a leave that failed to write is sent again by the next one.
+    /// On the main buffer (`RawGuard`), `leave_alt_screen` must be a no-op;
+    /// a leave that failed to write is sent again by the next one. Mouse
+    /// capture is never enabled.
     ///
-    /// One test, because `ALT_SCREEN` is shared by every test thread.
     #[test]
     fn leave_alt_screen_emits_only_when_alt_screen_is_active() {
-        ALT_SCREEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        with_modes(|m| *m = ScreenModes::default());
 
         let mut main_buf = Vec::new();
         leave_alt_screen(&mut main_buf);
@@ -306,10 +543,8 @@ mod tests {
         let mut entered = Vec::new();
         enter_alt_screen(&mut entered).unwrap();
         let entered = String::from_utf8(entered).unwrap();
-        assert!(entered.starts_with("\x1b[?1049h"));
-        assert!(entered.contains("\x1b[?1006h"));
-        assert!(entered.contains("\x1b[?2004h"));
-        assert!(entered.contains("\x1b[>1u"));
+        assert_eq!(entered, "\x1b[?1049h");
+        assert!(!entered.contains("\x1b[?1000h") && !entered.contains("\x1b[?1006h"));
 
         leave_alt_screen(&mut Refusing);
 
@@ -318,11 +553,8 @@ mod tests {
         let left = String::from_utf8(left).unwrap();
         assert!(
             left.ends_with("\x1b[?1049l"),
-            "retried after the failed write"
+            "retried after the failed write: {left:?}"
         );
-        assert!(left.contains("\x1b[?1006l"));
-        assert!(left.contains("\x1b[?2004l"));
-        assert!(left.contains("\x1b[<1u"));
 
         let mut after = Vec::new();
         leave_alt_screen(&mut after);

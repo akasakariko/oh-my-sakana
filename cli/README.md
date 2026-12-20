@@ -31,10 +31,14 @@ oms module build guard/manifest.toml
 Running `oms` (or `oms resume`) opens the interactive terminal UI in the
 current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 
-Interactive sessions use the terminal’s alternate screen. The prompt and status
-stay at the bottom. Scroll up to read earlier messages without being pulled
-back as new text arrives. Press `Ctrl+End` to follow the latest output again.
-Quitting restores the shell without clearing its scrollback.
+Interactive sessions run inline on the main terminal screen without mouse
+capture. Finalized turns scroll into the terminal's native scrollback, while
+the prompt and status stay repainted in place at the bottom. Scroll, search,
+and select text natively with your terminal; use `/copy` to copy the entire
+last reply. Local clipboard tools confirm writes; over SSH (or without a local
+tool), OMS sends OSC 52, which your terminal must allow. Temporary views such
+as `Ctrl+O`, `/resume`, and `/login` briefly borrow the alternate screen and
+return to the main screen when closed.
 
 When you approve a plan containing top-level numbered steps or Markdown task
 items, OMS shows a compact checklist. Numbered steps start pending. Explicit
@@ -43,30 +47,6 @@ skipped `[-]`. Only `[x]` increases the completed count. The panel shows
 the plan as approved; finishing a command or a turn does not change its
 steps. Text-only proposals and plans with raw HTML still work without a
 panel.
-
-Drag over part of the transcript and release to copy it. A click alone does
-nothing. Visual line wraps and decorative gutters aren't copied. A drag within
-one table cell copies the cell text without its padding or neighboring cells.
-Fully selected tabs in code stay tabs; selecting only some of the tab's
-display columns copies spaces. Use `/copy` for the entire last reply. Local clipboard tools confirm writes; over SSH (or
-without a local tool), OMS sends OSC 52, which your terminal must allow.
-
-You can also drag over an unsent prompt to select text. Releasing copies the
-selection when drag-to-copy is enabled; typing replaces it and Backspace
-deletes it even when automatic copying is disabled. A folded text paste
-copies its contents, not its label; attached images aren't copied as text.
-
-Set the behavior in `$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`):
-
-```toml
-[runtime.tui]
-copy_on_select = "auto"  # auto | always | never
-```
-
-`auto` enables drag-to-copy except on `TERM=dumb`; `always` forces it there
-too. Use `never` to disable it. Mouse-wheel scrolling and your terminal's
-native selection modifier (often Shift while dragging) remain available.
-Non-interactive commands such as `oms -p` do not enter fullscreen.
 
 ### Slash commands
 
@@ -108,9 +88,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor by word |
-| Mouse wheel / `Page Up` / `Page Down` | Scroll through the conversation |
-| `Ctrl+Home` / `Ctrl+End` | Jump to the first / latest message (also `Home` / `End` with an empty prompt) |
-| `Ctrl+A` / `Ctrl+E` (or `Home` / `End` while editing) | Jump to the start / end of the line |
+| `Ctrl+A` / `Ctrl+E` (or `Home` / `End`) | Jump to the start / end of the line |
 | `Ctrl+W` / `Alt+Backspace` | Delete the word before the cursor |
 | `Ctrl+U` / `Ctrl+K` | Delete to the start / end of the line |
 | `Esc` | Stop the running response, close an open modal, or press twice to clear what you typed |

@@ -25,9 +25,10 @@ def exercise(binary, root, port):
     (config / "providers.json").write_text(json.dumps({"providers": [{
         "id": "local", "base_url": f"http://127.0.0.1:{port}", "reasoning_efforts": ["low"],
     }]}))
-    helper = root / "wl-copy"
-    helper.write_text('#!/bin/sh\ncat > "$HOME/clipboard.tmp" && mv "$HOME/clipboard.tmp" "$HOME/clipboard"\n')
-    helper.chmod(0o700)
+    for name in ("wl-copy", "pbcopy"):
+        helper = root / name
+        helper.write_text('#!/bin/sh\ncat > "$HOME/clipboard.tmp" && mv "$HOME/clipboard.tmp" "$HOME/clipboard"\n')
+        helper.chmod(0o700)
     env = {"PATH": str(root) + ":" + os.defpath, "TERM": "xterm-256color", "HOME": str(root),
            "SAKANA_HOME": str(config), "SAKANA_THEME": "dark"}
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):

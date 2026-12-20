@@ -1,60 +1,81 @@
-//! A single fullscreen surface for chat and tool details. The transcript
-//! scrolls inside the app; the footer stays at the bottom of the terminal.
+//! The inline surface: main-buffer rendering with native scrollback.
+//!
+//! Instead of owning the alternate screen, this surface prints finalized
+//! transcript blocks ONCE — they scroll into the terminal's real scrollback
+//! and become the terminal's own rows — and keeps only a small live tail
+//! (running tools, windowed streamed text, activity, palette/checklist,
+//! composer, footer) repainted in place at the bottom. The user scrolls,
+//! searches, and selects natively with their terminal; the transcript survives
+//! exit in the shell.
 
 mod ansi;
 mod esc;
 mod screen;
 
 use std::io::Write;
-use std::rc::Rc;
 
 use anyhow::Result;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 
 use super::app::App;
-use ansi::{line_to_ansi, row_to_ansi};
 pub(super) use screen::Screen;
 
-/// Size is injected so callers can pass cached resize dimensions or test without a tty.
-pub(super) fn draw_frame_at(
+/// One frame with the size injected (cached from resize events, or testable
+/// without a tty).
+///
+/// Transcript delivery is a TRANSACTION owned here: pending blocks are
+/// inspected without mutation, and the watermark advances only after the
+/// write succeeded. A definite zero-byte failure can retry at its prior anchor;
+/// uncertain delivery is never replayed on this terminal.
+///
+/// On resize the terminal owns its history and its reflow. Only the live tail
+/// is repainted; previously delivered blocks are never replayed.
+pub(super) fn draw_frame_at<W: Write>(
     app: &mut App,
     screen: &mut Screen,
-    w: &mut impl Write,
-    (width, height): (u16, u16),
+    w: &mut W,
+    size: (u16, u16),
 ) -> Result<()> {
-    if width == 0 || height == 0 {
-        screen.reset();
+    let (tw, th) = size;
+    if tw == 0 || th == 0 {
         return Ok(());
     }
-    if app.tool_view_open() {
-        let area = Rect::new(0, 0, width, height);
-        let mut buf = Buffer::empty(area);
-        app.render_tool_view(area, &mut buf);
-        let rows = (0..height)
-            .map(|y| Rc::from(row_to_ansi(&buf, y, &[])))
-            .collect();
-        return Ok(screen.draw(w, width, rows, None)?);
+    let tail_h = app.tail_height(tw, th);
+    let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
+    let cursor = app.render_tail_into(&mut buf, th);
+    let batch = app.peek_unflushed(tw);
+    screen.draw(
+        w,
+        (tw, th),
+        &batch.lines,
+        &buf,
+        cursor,
+        app.has_editable_draft(),
+    )?;
+    app.mark_flushed(batch.cursor);
+    Ok(())
+}
+
+/// The last frame before exit: settle a turn cut short, flush what is
+/// pending directly into scrollback, and wipe the prior tail without painting
+/// a throwaway composer, so the shell prompt starts directly under the
+/// transcript.
+pub(super) fn draw_exit_frame_at<W: Write>(
+    app: &mut App,
+    screen: &mut Screen,
+    w: &mut W,
+    size: (u16, u16),
+) -> Result<()> {
+    app.settle_for_exit();
+    let (tw, th) = size;
+    if tw == 0 || th == 0 {
+        return Ok(());
     }
-    let footer = app.tail_height(width, height);
-    let chat = height.saturating_sub(footer);
-    let mut rows = app.chat_ansi_rows(width, chat, |line, selected| {
-        line_to_ansi(line, width, selected)
-    });
-    if rows.len() < usize::from(chat) {
-        let empty: Rc<str> = Rc::from("");
-        rows.resize_with(usize::from(chat), || Rc::clone(&empty));
-    }
-    let mut buf = Buffer::empty(Rect::new(0, 0, width, footer));
-    // A very short terminal may not even fit the footer. Keep its bottom
-    // rows and never place the cursor outside the physical screen.
-    let clipped = footer.saturating_sub(height);
-    let cursor = app
-        .render_tail_into(&mut buf, i32::from(chat) - i32::from(clipped))
-        .filter(|p| p.x < width && (clipped..footer).contains(&p.y))
-        .map(|p| Position::new(p.x, chat + (p.y - clipped)));
-    rows.extend((clipped..footer).map(|y| Rc::from(row_to_ansi(&buf, y, &[]))));
-    Ok(screen.draw(w, width, rows, cursor)?)
+    let batch = app.peek_unflushed(tw);
+    screen.flush_and_erase(w, tw, &batch.lines)?;
+    app.mark_flushed(batch.cursor);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -135,6 +156,20 @@ mod tests {
                     '\r' => self.col = 0,
                     '\n' => self.linefeed(),
                     '\x1b' => {
+                        if it.peek() == Some(&']') {
+                            // Skip OSC sequence terminated by ST (`ESC \`) or BEL.
+                            it.next();
+                            while let Some(ch) = it.next() {
+                                if ch == '\x07' {
+                                    break;
+                                }
+                                if ch == '\x1b' && it.peek() == Some(&'\\') {
+                                    it.next();
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         if it.peek() != Some(&'[') {
                             continue;
                         }
@@ -176,12 +211,20 @@ mod tests {
                                     r.clear();
                                 }
                             }
+                            'J' if n == 2 => {
+                                for r in &mut self.rows {
+                                    r.clear();
+                                }
+                            }
+                            'J' if n == 3 => {
+                                self.scrolled.clear();
+                            }
                             'K' => {
                                 let (row, col) = (self.row, self.col);
                                 let keep: String = self.rows[row].chars().take(col).collect();
                                 self.rows[row] = keep;
                             }
-                            _ => {} // SGR, modes, 2K handled below via n? no-op
+                            _ => {}
                         }
                         if fin == 'K' && n == 2 {
                             self.rows[self.row].clear();
@@ -229,10 +272,6 @@ mod tests {
                 term.feed(std::str::from_utf8(&out).unwrap());
             };
             paint(&mut app, &mut term);
-            println!(
-                "--- {width}×{height} ---\n{}\n--- end frame ---",
-                term.rows.join("\n")
-            );
             assert_eq!(term.row, expected_y, "input row at {width}×{height}");
             assert_eq!(term.rows[term.row].trim_end(), "› Ask OMS");
             assert_eq!(term.col, 2);
@@ -292,23 +331,36 @@ mod tests {
 
         for (width, height) in [(80, 24), (120, 40)] {
             let mut app = mk();
+            app.commit(Block::Raw(
+                (1..=48).map(|i| format!("Line {i:02}\n")).collect(),
+            ));
             let mut term = MiniTerm::at(width, height);
             let mut screen = Screen::new();
             let mut paint = |app: &mut App, term: &mut MiniTerm| {
                 let mut out = Vec::new();
                 draw_frame_at(app, &mut screen, &mut out, (width as u16, height as u16)).unwrap();
                 term.feed(std::str::from_utf8(&out).unwrap());
-                // The new/changed shortcut is shown below the composer's rule,
-                // not elsewhere in the transcript or in a history preview.
-                let first = if height == 24 { height - 1 } else { height - 3 };
-                term.rows[first].to_owned()
+                let rule = term
+                    .rows
+                    .iter()
+                    .rposition(|r| r.trim_end().ends_with('─'))
+                    .unwrap();
+                let shortcut_row = rule + if height == 24 { 1 } else { 3 };
+                term.rows[shortcut_row].to_owned()
             };
 
             typ(&mut app, "unsent draft");
             let draft_hint = paint(&mut app, &mut term);
             assert!(draft_hint.contains("ctrl+c clear draft"), "{draft_hint}");
             assert!(!draft_hint.contains("quit"), "{draft_hint}");
-            let draft_row = term.row;
+            let draft_row = |term: &MiniTerm| {
+                term.rows
+                    .iter()
+                    .position(|row| row.contains("unsent draft"))
+                    .unwrap()
+            };
+            let input_row = draft_row(&term);
+            let anchor_row = term.row;
 
             app.on_core_event(ev("fixture-turn", EventMsg::TurnStarted));
             let busy_hint = paint(&mut app, &mut term);
@@ -316,7 +368,8 @@ mod tests {
             for wrong in ["quit", "clear draft", "enter send", "change mode"] {
                 assert!(!busy_hint.contains(wrong), "{busy_hint}");
             }
-            assert_eq!(term.row, draft_row);
+            assert_eq!(term.row, anchor_row);
+            assert_eq!(draft_row(&term), input_row);
             app.on_core_event(ev("fixture-turn", EventMsg::TurnComplete));
 
             app.on_term_event(ctrl('r'));
@@ -327,9 +380,22 @@ mod tests {
             }
             assert!(term.rows[term.row].contains("History:"));
             app.on_term_event(ctrl('c'));
-            paint(&mut app, &mut term);
-            assert_eq!(term.row, draft_row);
-            assert!(term.rows[term.row].contains("unsent draft"));
+            let restored_hint = paint(&mut app, &mut term);
+            assert!(
+                restored_hint.contains("ctrl+c clear draft"),
+                "{restored_hint}"
+            );
+            assert!(
+                term.row <= draft_row(&term),
+                "anchor must not enter the editable draft"
+            );
+            assert_eq!(
+                term.rows
+                    .iter()
+                    .filter(|row| row.contains("unsent draft"))
+                    .count(),
+                1
+            );
         }
     }
 
@@ -397,7 +463,7 @@ mod tests {
     }
 
     /// With blank-line boundaries in the stream, finished paragraphs flow
-    /// into the transcript while streaming, and each lands exactly
+    /// into real terminal scrollback while streaming, and each lands exactly
     /// once after finalize reconciles against the committed prefix.
     #[tokio::test]
     async fn streaming_paragraphs_flow_into_history_incrementally() {
@@ -413,13 +479,11 @@ mod tests {
             frame(&mut app, &mut screen, &mut term);
         }
 
-        // Early paragraphs are already scrollable while the turn is running.
-        app.on_term_event(k(KeyCode::Home));
-        frame(&mut app, &mut screen, &mut term);
-        let all = term.everything();
+        // Early paragraphs have already scrolled into native terminal history.
+        let scrolled = term.scrolled.join("\n");
         assert!(
-            all.contains("paragraph number 0 content"),
-            "first paragraph already in the record: {all}"
+            scrolled.contains("paragraph number 0 content"),
+            "first paragraph already in scrollback: {scrolled}"
         );
 
         let full: String = (0..12).map(para).collect();
@@ -433,9 +497,7 @@ mod tests {
         app.on_core_event(ev("s", EventMsg::TurnComplete));
         frame(&mut app, &mut screen, &mut term);
 
-        let all = app
-            .chat_rows(W as u16, 200, |line, _| line.to_string())
-            .join("\n");
+        let all = term.everything();
         for i in 0..12 {
             assert_eq!(
                 all.matches(&format!("paragraph number {i} content"))
@@ -447,10 +509,9 @@ mod tests {
     }
 
     /// A block committed during a resize must still reach the record: the
-    /// reflow frame repaints flushed content only, and the pending block
-    /// flushes on the next stable frame — exactly once.
+    /// resized frame still flushes the pending block exactly once.
     #[tokio::test]
-    async fn commit_during_resize_survives_the_reflow() {
+    async fn commit_during_resize_is_delivered_once() {
         let mut app = mk();
         let mut screen = Screen::new();
         let mut term = MiniTerm::new();
@@ -474,56 +535,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn markdown_hyperlinks_survive_scrollback_reflow() {
+    async fn native_history_is_not_rewritten_on_resize_or_on_exit_after_resize() {
         let mut app = mk();
         let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        term.feed("BEFORE-OMS: shell line\r\n");
+        frame(&mut app, &mut screen, &mut term);
+        term.width = 42;
+        frame_at(&mut app, &mut screen, &mut term, 42);
+        assert!(term.rows.iter().any(|l| l.contains("BEFORE-OMS")));
+        term.width = W;
         app.commit(Block::Assistant(
-            "| Link | Status |\n|---|---|\n| [Project docs](https://example.com/Docs_(API)) | Ready<br>Verified |\n\nhttps://example.org/bare"
-                .into(),
+            "[project](https://example.org/docs)".into(),
         ));
-
-        for width in [60, 18] {
-            let size = (width, H as u16);
-            let mut out = Vec::new();
-            draw_frame_at(&mut app, &mut screen, &mut out, size).unwrap();
-            let raw = String::from_utf8(out).unwrap();
-            let url = "https://example.com/Docs_(API)";
-            let open = format!("\x1b]8;;{url}\x1b\\");
-            let close = "\x1b]8;;\x1b\\";
-            assert!(raw.contains("\x1b]8;;https://example.org/bare\x1b\\"));
-            assert!(!raw.contains("click_events="));
-            let labels: &[_] = if width == 60 {
-                &["Project docs"]
-            } else {
-                &["Project", "docs"]
-            };
-            for label in labels {
-                assert!(raw.contains(&format!("{open}{label}{close}")), "{raw:?}");
-            }
-            assert!(raw.contains("Ready") && raw.contains("Verified") && !raw.contains("<br>"));
+        app.commit(Block::Raw("old chat row".into()));
+        for n in 0..3100 {
+            app.commit(Block::Raw(format!("history {n}")));
         }
-    }
+        let original = frame(&mut app, &mut screen, &mut term);
+        assert!(original.contains("\x1b]8;;https://example.org/docs\x1b\\project"));
+        let initial_history = term.scrolled.clone();
+        assert!(initial_history.iter().any(|l| l.contains("BEFORE-OMS")));
+        assert!(initial_history.iter().any(|l| l.contains("old chat row")));
 
-    #[tokio::test]
-    async fn reflow_repaints_without_erasing_shell_history() {
-        let mut app = mk();
-        let mut screen = Screen::new();
-        app.commit(Block::Raw("an earlier line".into()));
-        draw_frame_at(&mut app, &mut screen, &mut Vec::new(), (80, H as u16)).unwrap();
-        for width in [50, 70] {
-            let mut out = Vec::new();
-            draw_frame_at(&mut app, &mut screen, &mut out, (width, H as u16)).unwrap();
-            let out = String::from_utf8(out).unwrap();
-            assert!(!out.contains("\x1b[3J") && !out.contains('\n'));
-            assert_eq!(out.matches("an earlier line").count(), 1);
-            screen.reset(); // e.g. an external editor
+        for width in [42, 70] {
+            term.width = width;
+            let out = frame_at(&mut app, &mut screen, &mut term, width as u16);
+            assert!(!out.contains("\x1b[2J") && !out.contains("\x1b[3J"));
+            assert!(!out.contains("history ") && !out.contains("example.org"));
+            assert!(term.scrolled.starts_with(&initial_history));
+            assert!(
+                term.rows[term.row].contains("Ask OMS"),
+                "parked on composer"
+            );
         }
+        app.commit(Block::Raw("new on exit".into()));
+        let mut out = Vec::new();
+        draw_exit_frame_at(&mut app, &mut screen, &mut out, (55, H as u16)).unwrap();
+        let out = std::str::from_utf8(&out).unwrap();
+        assert!(!out.contains("\x1b[2J") && !out.contains("\x1b[3J"));
+        assert!(!out.contains("old chat row") && !out.contains("history "));
+        term.feed(out);
+        assert!(term.scrolled.starts_with(&initial_history));
+        assert_eq!(term.everything().matches("new on exit").count(), 1);
     }
 
     /// The delivery transaction: ONE `draw_frame_at` call — reflow or not —
-    /// flushes pending blocks exactly once. Quitting inside a resize
-    /// debounce is the case that used to need caller-coordinated follow-up
-    /// frames; now the exit path's single draw covers it.
+    /// flushes pending blocks exactly once.
     #[tokio::test]
     async fn one_frame_flushes_pending_blocks_even_through_a_reflow() {
         let mut app = mk();
@@ -535,8 +593,6 @@ mod tests {
         }
         frame(&mut app, &mut screen, &mut term);
 
-        // The final response lands during the debounce (width changed since
-        // the last paint, no stable frame yet); the app quits.
         app.commit(Block::Raw("final response during debounce".into()));
         let mut out = Vec::new();
         draw_frame_at(&mut app, &mut screen, &mut out, (50, H as u16)).unwrap();
@@ -549,8 +605,6 @@ mod tests {
             "the final response reaches the record before exit: {all}"
         );
 
-        // And on a quiet quit (no resize pending) the same single call
-        // flushes normally.
         app.commit(Block::Raw("quiet quit note".into()));
         let mut out = Vec::new();
         draw_frame_at(&mut app, &mut screen, &mut out, (50, H as u16)).unwrap();
@@ -558,39 +612,97 @@ mod tests {
         assert_eq!(term.everything().matches("quiet quit note").count(), 1);
     }
 
-    /// A failed write invalidates the diff without losing cached rows.
+    /// Exercise the actual error → shutdown path. Only a definitely unstarted
+    /// frame is retryable; its previous geometry must remain valid. A partial
+    /// write or failed final flush may already have delivered committed bytes.
     #[tokio::test]
-    async fn failed_write_repaints_cached_blocks_on_the_next_frame() {
-        struct FailingWriter;
-        impl std::io::Write for FailingWriter {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("pipe died"))
+    async fn output_failures_never_blindly_replay_or_forget_the_known_tail() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Fault {
+            Zero,
+            Partial,
+            Flush,
+        }
+        struct Writer {
+            fault: Fault,
+            bytes: Vec<u8>,
+            calls: usize,
+            failed_flush: bool,
+        }
+        impl std::io::Write for Writer {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                match (self.fault, self.calls) {
+                    (Fault::Zero, 1) => Ok(0),
+                    (Fault::Partial, 1) => {
+                        let label = b"approved prefix";
+                        let n = data.windows(label.len()).position(|s| s == label).unwrap()
+                            + label.len();
+                        self.bytes.extend_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    (Fault::Partial, 2) => {
+                        Err(std::io::Error::other("short write then disconnect"))
+                    }
+                    _ => self.bytes.write(data),
+                }
             }
             fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::other("pipe died"))
+                if self.fault == Fault::Flush && !self.failed_flush {
+                    self.failed_flush = true;
+                    return Err(std::io::Error::other("late flush"));
+                }
+                Ok(())
             }
         }
 
-        let mut app = mk();
-        let mut screen = Screen::new();
-        let mut term = MiniTerm::new();
-        frame(&mut app, &mut screen, &mut term);
-
-        app.commit(Block::Raw("must not be lost".into()));
-        let failed = draw_frame_at(
-            &mut app,
-            &mut screen,
-            &mut FailingWriter,
-            (W as u16, H as u16),
-        );
-        assert!(failed.is_err(), "the write failure surfaces");
-
-        // Screen state may be torn; a fresh paint (as after a reconnect or
-        // simply the next loop frame) must still deliver the block.
-        let out = frame(&mut app, &mut screen, &mut term);
-        assert!(out.contains("must not be lost"), "delivered on retry");
-        let all = term.everything();
-        assert_eq!(all.matches("must not be lost").count(), 1, "{all}");
+        for fault in [Fault::Zero, Fault::Partial, Fault::Flush] {
+            let mut app = mk();
+            let mut screen = Screen::new();
+            let mut term = MiniTerm::new();
+            term.feed("original shell output\r\n");
+            frame(&mut app, &mut screen, &mut term);
+            app.commit(Block::Raw("approved prefix".into()));
+            app.commit(Block::Raw("end of batch".into()));
+            let mut broken = Writer {
+                fault,
+                bytes: vec![],
+                calls: 0,
+                failed_flush: false,
+            };
+            let size = (W as u16, H as u16);
+            assert!(draw_frame_at(&mut app, &mut screen, &mut broken, size).is_err());
+            let mut shutdown = vec![];
+            if fault == Fault::Zero {
+                assert!(broken.bytes.is_empty());
+                draw_exit_frame_at(&mut app, &mut screen, &mut shutdown, size).unwrap();
+                term.feed(std::str::from_utf8(&shutdown).unwrap());
+                let all = term.everything();
+                assert!(
+                    !all.contains("Ask OMS"),
+                    "old live tail was not erased: {all}"
+                );
+                assert!(all.contains("original shell output") && all.contains("end of batch"));
+                assert_eq!(all.matches("approved prefix").count(), 1);
+            } else {
+                assert_eq!(
+                    String::from_utf8(broken.bytes)
+                        .unwrap()
+                        .matches("approved prefix")
+                        .count(),
+                    1
+                );
+                // Even a reset (e.g. after closing an overlay) does not make
+                // that byte stream's cursor or delivery watermark knowable.
+                screen.reset();
+                assert!(draw_frame_at(&mut app, &mut screen, &mut shutdown, size).is_err());
+                assert!(draw_exit_frame_at(&mut app, &mut screen, &mut shutdown, size).is_err());
+                assert!(
+                    shutdown.is_empty(),
+                    "shutdown rewrote an uncertain terminal"
+                );
+            }
+        }
     }
 
     /// A retry after committed paragraphs marks the discontinuity and the
@@ -650,17 +762,16 @@ mod tests {
         assert_eq!(all.matches("attempt two full").count(), 1);
     }
 
-    /// The `/compact` lifecycle on the alternate screen: the start note
-    /// flushes once, the working line shows the compaction words while it
-    /// runs, and the outcome lands exactly once with no stray notes.
+    /// The `/compact` lifecycle on the inline surface: the start note flushes
+    /// once, the working line shows the compaction words while it runs, and
+    /// the outcome lands exactly once with no stray notes.
     #[tokio::test]
-    async fn compaction_flow_renders_fullscreen() {
+    async fn compaction_flow_renders_inline() {
         let mut app = mk();
         let mut screen = Screen::new();
         let mut term = MiniTerm::new();
         frame(&mut app, &mut screen, &mut term);
 
-        // The context signal gates /compact; seed it like the core would.
         app.on_core_event(ev(
             "seed",
             EventMsg::TokenUsage {
@@ -677,8 +788,6 @@ mod tests {
         app.on_term_event(k(KeyCode::Enter));
         frame(&mut app, &mut screen, &mut term);
 
-        // Twice while running: the committed start note AND the live
-        // working line both carry the phrase.
         let visible = term.rows.join("\n");
         assert_eq!(
             visible.matches("Compacting").count(),
@@ -710,8 +819,6 @@ mod tests {
             1,
             "start note exactly once: {all}"
         );
-        // Once after settle: only the committed note remains — the live
-        // working line has cleared.
         assert_eq!(
             term.rows
                 .join("\n")
@@ -801,117 +908,95 @@ mod tests {
         assert_eq!(all.matches("tool-output-line").count(), 1);
     }
 
+    /// Exit settles an active turn, flushes it into native scrollback, and
+    /// wipes the composer/status tail so the shell starts cleanly beneath it.
     #[tokio::test]
-    async fn scrolling_anchors_history_and_keeps_input_at_the_bottom() {
-        use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
+    async fn exit_frame_flushes_transcript_and_erases_tail() {
         let mut app = mk();
         let mut screen = Screen::new();
         let mut term = MiniTerm::new();
-        app.commit(Block::Raw(
-            (0..50).map(|i| format!("line {i:02}\n")).collect(),
-        ));
-        app.on_core_event(ev("s", EventMsg::TurnStarted));
-        let delta = |rows| ev("s", EventMsg::AgentMessageDelta { delta: rows });
         frame(&mut app, &mut screen, &mut term);
-        let bottom = term.rows[0].clone();
-        assert!(term.everything().contains("line 49"));
-        let wheel = |kind| {
-            Event::Mouse(MouseEvent {
-                kind,
-                column: 5,
-                row: 4,
-                modifiers: KeyModifiers::NONE,
-            })
-        };
-        app.on_term_event(wheel(MouseEventKind::ScrollUp));
-        frame(&mut app, &mut screen, &mut term);
-        assert_ne!(term.rows[0], bottom);
-        assert!(term.everything().contains("1 below"));
-        assert!(term.everything().contains("Ctrl+End"));
-        app.on_term_event(wheel(MouseEventKind::ScrollDown));
-        frame(&mut app, &mut screen, &mut term);
-        assert_eq!(term.rows[0], bottom);
-        app.on_term_event(k(KeyCode::PageUp));
-        frame(&mut app, &mut screen, &mut term);
-        let anchored = term.rows[..10].to_vec();
-        app.on_core_event(delta("line 50\nline 51\n".into()));
-        frame(&mut app, &mut screen, &mut term);
-        assert_eq!(term.rows[..10], anchored);
-        app.on_core_event(delta("\nnext paragraph".into()));
-        frame(&mut app, &mut screen, &mut term);
-        assert_eq!(term.rows[..10], anchored);
-        assert!(term.rows[H - 3].contains("Ask OMS"));
-        assert_eq!(term.row, H - 3);
-        app.on_term_event(k(KeyCode::PageDown));
-        frame(&mut app, &mut screen, &mut term);
-        assert_ne!(term.rows[..10], anchored);
-        app.on_term_event(k(KeyCode::End));
-        frame(&mut app, &mut screen, &mut term);
-        assert!(term.everything().contains("next paragraph"));
-        assert!(!term.everything().contains("Ctrl+End"));
-        assert!(term.scrolled.is_empty());
-    }
 
-    #[tokio::test]
-    async fn plain_end_edits_a_draft_while_ctrl_end_follows_the_live_stream() {
-        use super::super::app::test_support::kmod;
-        use crossterm::event::KeyModifiers;
-        let mut app = mk();
-        let mut screen = Screen::new();
-        let mut term = MiniTerm::new();
         app.on_core_event(ev("s", EventMsg::TurnStarted));
-        let delta = |rows| ev("s", EventMsg::AgentMessageDelta { delta: rows });
-        app.on_core_event(delta((0..50).map(|i| format!("line {i:02}\n")).collect()));
-        frame(&mut app, &mut screen, &mut term);
-        app.on_term_event(k(KeyCode::PageUp));
-        frame(&mut app, &mut screen, &mut term);
-        let top = term.rows[0].clone();
-        assert!(top.contains("line "));
-        app.on_core_event(delta("line 50\nline 51".into()));
-        typ(&mut app, "draft");
-        app.on_term_event(k(KeyCode::Home));
-        app.on_term_event(k(KeyCode::End));
-        frame(&mut app, &mut screen, &mut term);
-        assert_eq!(term.rows[0], top);
-        assert!(!term.everything().contains("line 51"));
-        app.on_term_event(kmod(KeyCode::End, KeyModifiers::CONTROL));
-        frame(&mut app, &mut screen, &mut term);
-        assert!(term.everything().contains("line 51"));
-        assert!(term.everything().contains("draft"));
-    }
-
-    #[tokio::test]
-    async fn history_is_not_limited_to_the_cache_and_clear_discards_it() {
-        let mut app = mk();
-        let mut screen = Screen::new();
-        let mut term = MiniTerm::new();
-        app.commit(Block::Raw(
-            (0..3500).map(|i| format!("item {i}\n")).collect(),
+        app.on_core_event(ev(
+            "s",
+            EventMsg::AgentMessageDelta {
+                delta: "partial reply before exit".into(),
+            },
         ));
         frame(&mut app, &mut screen, &mut term);
-        assert!(term.everything().contains("item 3499"));
-        app.on_term_event(k(KeyCode::Home));
+
+        let mut out = Vec::new();
+        draw_exit_frame_at(&mut app, &mut screen, &mut out, (W as u16, H as u16)).unwrap();
+        let raw = std::str::from_utf8(&out).unwrap();
+        assert!(
+            !raw.contains("Ask OMS"),
+            "exit frame must not flash a throwaway composer: {raw:?}"
+        );
+        term.feed(raw);
+
+        let all = term.everything();
+        assert!(all.contains("partial reply before exit"), "{all}");
+        assert!(all.contains("Interrupted"), "{all}");
+        assert!(!all.contains("Ask OMS"), "composer erased on exit: {all}");
+    }
+
+    /// A transient `(0, 0)` size event must leave `Screen`'s cursor tracking
+    /// intact so returning to the same size does not orphan earlier tail rows
+    /// in scrollback.
+    #[tokio::test]
+    async fn transient_zero_size_does_not_orphan_tail_rows() {
+        let mut app = mk();
+        let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
         frame(&mut app, &mut screen, &mut term);
-        assert!(term.everything().contains("item 0\n"));
-        app.commit(Block::Raw("later".into()));
+
+        let mut out = Vec::new();
+        draw_frame_at(&mut app, &mut screen, &mut out, (0, 0)).unwrap();
+        assert!(out.is_empty());
+
+        typ(&mut app, "after zero");
         frame(&mut app, &mut screen, &mut term);
-        assert!(term.everything().contains("item 0\n"));
-        typ(&mut app, "/clear");
-        app.on_term_event(k(KeyCode::Enter));
-        let out = frame(&mut app, &mut screen, &mut term);
-        assert!(!out.contains("\x1b[3J"));
-        assert!(!term.everything().contains("item "));
-        assert!(term.everything().contains("Ask OMS"));
+        let all = term.everything();
+        assert_eq!(
+            all.matches("› after zero").count(),
+            1,
+            "single composer: {all}"
+        );
+        assert!(
+            !all.contains("Ask OMS"),
+            "old placeholder must not be orphaned in scrollback: {all}"
+        );
     }
 
     #[tokio::test]
     async fn small_terminal_keeps_cursor_in_bounds() {
         let mut app = mk();
         let mut screen = Screen::new();
-        for size in [(0, 0), (1, 1), (2, 3), (10, 4), (30, 7), (80, 20)] {
+        for (w, h) in [(0u16, 0u16), (1, 1), (2, 3), (10, 4), (30, 7), (80, 20)] {
             let mut out = Vec::new();
-            draw_frame_at(&mut app, &mut screen, &mut out, size).unwrap();
-            assert!(!String::from_utf8(out).unwrap().contains("\x1b[3J"));
+            draw_frame_at(&mut app, &mut screen, &mut out, (w, h)).unwrap();
+            if w > 0 && h > 0 {
+                let mut term = MiniTerm::at(w as usize, h as usize);
+                let mut fresh = Screen::new();
+                let mut raw = Vec::new();
+                draw_frame_at(&mut app, &mut fresh, &mut raw, (w, h)).unwrap();
+                term.feed(std::str::from_utf8(&raw).unwrap());
+                assert!(
+                    term.col < w as usize && term.row < h as usize,
+                    "cursor ({}, {}) out of bounds for {w}x{h}",
+                    term.col,
+                    term.row
+                );
+                let th = app.tail_height(w, h);
+                let mut buf = Buffer::empty(Rect::new(0, 0, w, th));
+                let cursor = app.render_tail_into(&mut buf, h);
+                if w <= 2 {
+                    assert_eq!(cursor, None, "no cursor past right edge on {w}x{h}");
+                } else if let Some(pos) = cursor {
+                    assert!(pos.x < w && pos.y < th, "{pos:?} out of {w}x{th}");
+                }
+            }
         }
     }
 }

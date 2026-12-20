@@ -10,7 +10,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use sakanacode_core::sandbox::Warning;
 
-use super::row::Row;
 use super::theme::{self, glyph};
 use super::{banner, markdown, ui};
 
@@ -63,7 +62,7 @@ impl Notice {
 
     /// A filled badge, then the text over the detail. The badge is reversed,
     /// so it reads under `NO_COLOR` too.
-    pub(super) fn render(&self, width: usize) -> Vec<Row> {
+    pub(super) fn render(&self, width: usize) -> Vec<Line<'static>> {
         let (mark, color) = self.level.mark();
         let badge = Span::styled(
             format!(" {mark} {} ", self.label),
@@ -79,7 +78,7 @@ impl Notice {
         } else {
             ui::MARGIN.len()
         };
-        let mut lines = vec![Row::from(Line::from(vec![Span::raw(ui::MARGIN), badge]))];
+        let mut lines = vec![Line::from(vec![Span::raw(ui::MARGIN), badge])];
         for (i, (text, color)) in [
             (self.text.as_str(), theme::ink()),
             (self.detail, theme::muted()),
@@ -87,19 +86,15 @@ impl Notice {
         .into_iter()
         .enumerate()
         {
-            for (j, (join, text)) in markdown::word_rows(text, width.saturating_sub(indent))
+            for (j, text) in markdown::wrap_words(text, width.saturating_sub(indent))
                 .into_iter()
                 .enumerate()
             {
                 let words = Span::styled(text, Style::default().fg(color));
                 if beside && i == 0 && j == 0 {
-                    lines[0].line.spans.extend([Span::raw(ui::MARGIN), words]);
+                    lines[0].spans.extend([Span::raw(ui::MARGIN), words]);
                 } else {
-                    lines.push(Row::new(
-                        Line::from(vec![Span::raw(" ".repeat(indent)), words]),
-                        join,
-                        indent,
-                    ));
+                    lines.push(Line::from(vec![Span::raw(" ".repeat(indent)), words]));
                 }
             }
         }
@@ -117,11 +112,7 @@ mod tests {
 
     fn rows(width: usize, notice: &Notice) -> Vec<String> {
         let plain = |line: &Line| line.spans.iter().map(|s| s.content.as_ref()).collect();
-        notice
-            .render(width)
-            .iter()
-            .map(|row| plain(&row.line))
-            .collect()
+        notice.render(width).iter().map(plain).collect()
     }
 
     #[test]
