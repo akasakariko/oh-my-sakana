@@ -18,6 +18,7 @@ mod keys;
 mod mentions;
 mod modal;
 mod modes;
+mod ollama_catalog;
 mod op;
 mod pending;
 mod picker;
@@ -236,6 +237,10 @@ pub struct App {
     tool_view: Option<tool_view::ToolView>,
     /// Models the endpoint offers, fetched once at startup. `None` until
     /// discovery answers; the picker falls back to its static list meanwhile.
+    ollama_catalog: ollama_catalog::Discovery,
+    // Distinguish a withdrawn model on the confirmed host from a provider,
+    // identity, or legacy-session error. Only the former may refresh in-place.
+    missing_ollama_model: Option<(&'static sakanacode_core::providers::Provider, String)>,
     known_models: Option<Vec<String>>,
     /// The model the discovered list gave this session, until it is idle and
     /// moves to it.
@@ -266,6 +271,8 @@ impl App {
         Self {
             submitter,
             pending_login,
+            ollama_catalog: ollama_catalog::Discovery::for_model(&model),
+            missing_ollama_model: None,
             model,
             model_named,
             provider_blocked: None,
@@ -342,8 +349,13 @@ impl App {
                     })
                     .collect();
                 if self.model_named && provider.excludes_model(slug) {
-                    let message = format!("{current} is no longer available for this OpenRouter key. Use /model to select another model before sending a prompt.");
-                    self.provider_blocked.get_or_insert_with(|| message.clone());
+                    let message = format!("{current} is no longer available from {}. Use /model to select another model before sending a prompt.", provider.id);
+                    if self.provider_blocked.is_none() {
+                        if provider.is_ollama() {
+                            self.missing_ollama_model = Some((provider, message.clone()));
+                        }
+                        self.provider_blocked = Some(message.clone());
+                    }
                     self.note(format!("· {message}"));
                 }
                 self.set_known_models(offered, Some(&current));
@@ -571,6 +583,8 @@ impl App {
             self.context_status = None;
             self.footer_totals = None;
         }
+        self.missing_ollama_model = None;
+        self.ollama_catalog = ollama_catalog::Discovery::for_model(&settings.model);
         self.model = settings.model;
         self.effort = settings.effort;
         self.model_named = settings.model_named;
@@ -676,7 +690,8 @@ impl App {
 
     /// Whether any background UI worker (`/diff`, `@` mentions, `/learn`) is still in flight.
     pub fn needs_background_poll(&self) -> bool {
-        self.learning.is_waiting()
+        self.ollama_catalog.pending()
+            || self.learning.is_waiting()
             || self.mentions.is_busy()
             || matches!(
                 self.modal.as_ref().map(|m| &m.panel),
@@ -686,6 +701,20 @@ impl App {
 
     /// Poll background UI workers without advancing the fish animation frame.
     pub fn poll_background(&mut self) {
+        if self.ollama_catalog.pending() {
+            let model_only = self
+                .missing_ollama_model
+                .as_ref()
+                .is_some_and(|(bound, reason)| {
+                    self.provider_blocked.as_ref() == Some(reason)
+                        && sakanacode_core::providers::selection(&self.model)
+                            .is_ok_and(|(current, _)| current == *bound)
+                });
+            let eligible = (self.provider_blocked.is_none() || model_only) && !self.signed_out();
+            if self.ollama_catalog.poll(&self.model, eligible) {
+                self.catalog_arrived("ollama");
+            }
+        }
         slash::learn::poll(self);
         self.sync_mentions();
         if let Some(modal) = &mut self.modal {

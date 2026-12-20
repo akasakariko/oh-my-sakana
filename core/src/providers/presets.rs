@@ -4,6 +4,7 @@
 mod glm;
 mod minimax;
 mod moonshot;
+pub(super) mod ollama;
 mod openrouter;
 mod vercel;
 
@@ -27,10 +28,11 @@ pub enum Preset {
     CommandCodeGoat,
     VercelTokenPass,
     OpenRouter,
+    Ollama,
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 14] = [
+    pub(super) const ALL: [Self; 15] = [
         Self::OpenAi,
         Self::DeepSeek,
         Self::OpenCodeGo,
@@ -45,6 +47,7 @@ impl Preset {
         Self::Glm,
         Self::GlmChina,
         Self::OpenRouter,
+        Self::Ollama,
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -63,6 +66,7 @@ impl Preset {
             Self::OpenCodeGo => "opencode-go",
             Self::CommandCodeGoat => "commandcode-goat",
             Self::OpenRouter => "openrouter",
+            Self::Ollama => "ollama",
             Self::VercelTokenPass => "vercel-token-pass",
         }
     }
@@ -81,6 +85,7 @@ impl Preset {
             Self::OpenCodeGo => "builtin/opencode-go",
             Self::CommandCodeGoat => "builtin/commandcode-goat",
             Self::OpenRouter => "builtin/openrouter",
+            Self::Ollama => "builtin/ollama",
             Self::VercelTokenPass => "builtin/vercel-token-pass",
         }
     }
@@ -89,8 +94,9 @@ impl Preset {
         matches!(self, Self::CommandCodeGoat | Self::VercelTokenPass)
     }
 
-    pub(super) const fn key_env(self) -> &'static str {
-        match self {
+    pub(super) const fn key_env(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Ollama => return None,
             Self::OpenAi => "OPENAI_API_KEY",
             Self::MiniMax(profile) => profile.key_env(),
             Self::Moonshot => "MOONSHOT_API_KEY",
@@ -102,7 +108,7 @@ impl Preset {
             Self::CommandCodeGoat => "CMD_API_KEY",
             Self::OpenRouter => "OPENROUTER_API_KEY",
             Self::VercelTokenPass => "AI_GATEWAY_API_KEY",
-        }
+        })
     }
 
     const fn base_url(self) -> &'static str {
@@ -117,12 +123,14 @@ impl Preset {
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
             Self::CommandCodeGoat => "https://api.commandcode.ai/provider/v1",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Ollama => "http://127.0.0.1:11434/v1",
             Self::VercelTokenPass => "https://ai-gateway.vercel.sh/v1",
         }
     }
 
-    pub(super) const fn default_model(self) -> &'static str {
-        match self {
+    pub(super) const fn default_model(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Ollama => return None,
             Self::OpenAi => "gpt-5",
             Self::MiniMax(_) => minimax::MODELS[0],
             Self::Moonshot | Self::MoonshotChina => moonshot::MODELS[0],
@@ -132,7 +140,7 @@ impl Preset {
             Self::CommandCodeGoat => "deepseek/deepseek-v4-flash",
             Self::OpenRouter => "openai/gpt-4o-mini",
             Self::VercelTokenPass => "zai/glm-5.3",
-        }
+        })
     }
 
     pub(super) fn provider(self) -> Provider {
@@ -151,12 +159,13 @@ impl Preset {
                 | Self::OpenAi
                 | Self::OpenCodeGo
                 | Self::CommandCodeGoat
+                | Self::Ollama
                 | Self::OpenRouter
                 | Self::VercelTokenPass => Vec::new(),
             },
             model_override: Default::default(),
             env_keys: EnvKeys {
-                api_key: Some(self.key_env().into()),
+                api_key: self.key_env().map(str::to_owned),
                 ..Default::default()
             },
             model_list: ModelListOp::default(),
@@ -174,6 +183,7 @@ impl Preset {
             | Self::DeepSeek
             | Self::OpenCodeGo
             | Self::CommandCodeGoat
+            | Self::Ollama
             | Self::OpenRouter
             | Self::VercelTokenPass => None,
         }
@@ -188,6 +198,7 @@ impl Preset {
             | Self::DeepSeek
             | Self::OpenCodeGo
             | Self::CommandCodeGoat
+            | Self::Ollama
             | Self::OpenRouter
             | Self::VercelTokenPass => return None,
         };
@@ -200,6 +211,7 @@ impl Preset {
 
     pub(super) const fn models_url_override(self) -> Option<&'static str> {
         match self {
+            Self::Ollama => None,
             Self::OpenRouter => Some("https://openrouter.ai/api/v1/models/user"),
             Self::OpenCodeGo => Some("https://opencode.ai/inference/go/v1/models"),
             Self::MiniMax(_)
@@ -223,6 +235,7 @@ impl Preset {
             | Self::MoonshotChina
             | Self::Glm
             | Self::GlmChina => return false, // uses its offline catalog
+            Self::Ollama => return false, // uses native discovery
             Self::OpenRouter => return openrouter::normalize(item),
             Self::VercelTokenPass => return item["id"].as_str().is_some_and(vercel::featured),
             Self::OpenCodeGo => {
@@ -320,6 +333,7 @@ impl Preset {
             | Self::DeepSeek
             | Self::OpenCodeGo
             | Self::CommandCodeGoat
+            | Self::Ollama
             | Self::OpenRouter
             | Self::VercelTokenPass => Ok(()),
         }
@@ -333,6 +347,7 @@ impl Preset {
                 | Self::MoonshotChina
                 | Self::Glm
                 | Self::GlmChina
+                | Self::Ollama
                 | Self::OpenRouter
         )
     }
@@ -354,6 +369,7 @@ impl Preset {
             | Self::OpenAi
             | Self::DeepSeek
             | Self::CommandCodeGoat
+            | Self::Ollama
             | Self::OpenRouter
             | Self::VercelTokenPass => None,
         }
@@ -374,10 +390,14 @@ impl Preset {
 
     pub(crate) async fn validate_model(
         self,
+        base: &str,
         model: &str,
         key: &str,
         effort: Option<&str>,
     ) -> Result<(), LlmError> {
+        if self == Self::Ollama {
+            return ollama::validate_model(base, model, effort).await;
+        }
         if self == Self::OpenRouter {
             return openrouter::validate_model(&self.provider(), model, key, effort).await;
         }

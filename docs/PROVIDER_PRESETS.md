@@ -1,7 +1,6 @@
 # Named API providers
 
-Use a provider's own API key. These are opt-in Responses integrations, not
-browser sign-ins. No additional proxy, SDK, or API key in a config file is needed.
+Cloud profiles use the provider’s own credentials; the [local Ollama profile](#ollama-local-or-self-hosted-no-api-key) needs no key. No additional proxy, SDK, or API key in a config file is needed.
 
 | Built-in ID | API key variable | Example model (wire ID) |
 | --- | --- | --- |
@@ -13,6 +12,7 @@ browser sign-ins. No additional proxy, SDK, or API key in a config file is neede
 | `minimax-cn` | `MINIMAX_CN_API_KEY` | `MiniMax-M4` |
 | `minimax-plan` | `MINIMAX_PLAN_KEY` | `MiniMax-M4` |
 | `minimax-cn-plan` | `MINIMAX_CN_PLAN_KEY` | `MiniMax-M4` |
+| `ollama` | None | An installed tag, e.g. `qwen3:8b:local` |
 
 With no providers file, set the API key in your environment, then run e.g.
 `SAKANA_PROVIDER=deepseek oms --model deepseek-flash`. To use more than one,
@@ -204,3 +204,34 @@ If a saved model disappears, OMS keeps its identity and prompts you to use
 `/model`. An explicit `--effort` that is not offered fails before inference. Each new process verifies the chosen model for the current key before
 sending a prompt. An unavailable catalog or unsupported model is an error, not
 a reason to drop tools, switch models, or use another provider's credentials.
+
+### Ollama (local or self-hosted, no API key)
+
+With your Ollama server already running and a tool-capable model installed,
+open **/login → Local Ollama (no API key)**. Leave the host blank for
+`http://127.0.0.1:11434` on first setup, or enter the origin of your own
+server. Confirm the displayed host, then use **/model** to search your installed
+models. For example, if `qwen3:8b` is installed and advertises tools:
+
+```sh
+# First headless run against the loopback default, or your saved host:
+SAKANA_PROVIDER=ollama oms --model ollama/qwen3:8b -p 'Explain this project'
+# After choosing /model in the TUI, future runs use that saved host and model:
+oms -p 'Summarize these files'
+```
+
+Loopback HTTP and explicitly configured HTTPS origins are supported; use a
+trusted server because it receives the prompt and tool results. Changing the
+host of an already registered provider takes effect on the next launch and
+does not move existing conversations. No bearer key, browser sign-in, proxy,
+automatic server startup, model pull or cloud fallback is used. Model names
+may include a namespace and tag; only the first `ollama/` is the provider ID.
+
+OMS reads [installed tags](https://docs.ollama.com/api/tags) and
+[model capabilities](https://docs.ollama.com/api-reference/show-model-details).
+It requires local completion and function tools; only explicitly reported
+named effort levels appear. Cloud aliases and embedding-only models are not
+eligible. Use Ollama **v0.18.0 or later**: the [v0.18.0 server](https://github.com/ollama/ollama/blob/v0.18.0/server/routes.go) supports explicit `:local` routing for metadata and [stateless Responses](https://docs.ollama.com/api/openai-responses). Older servers with Responses but without local-source selection are not supported.
+OMS pins discovery and inference to local source, sends full history with
+matching function-call IDs, and never retries without this restriction. To
+disable cloud features for all clients, see [Ollama’s local-only setting](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features).
