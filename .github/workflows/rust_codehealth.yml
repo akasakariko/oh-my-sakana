@@ -189,6 +189,7 @@ jobs:
       if: matrix.dir == 'cli'
       run: |
         python3 cli/tests/headless_resume.py cli/target/debug/oms
+        python3 cli/tests/headless_bare.py cli/target/debug/oms
         python3 cli/tests/headless_shutdown.py cli/target/debug/oms
         python3 cli/tests/headless_tool_status.py cli/target/debug/oms
         python3 cli/tests/local_trace.py cli/target/debug/oms

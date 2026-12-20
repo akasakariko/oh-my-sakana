@@ -64,6 +64,8 @@ pub fn startup_failure(error: &anyhow::Error) -> serde_json::Value {
 
 /// Headless run options.
 pub struct Options {
+    /// Use the checked fresh-session entry point after validating the bare profile.
+    pub bare: bool,
     /// Emit codex-aligned JSON Lines instead of human text.
     pub json: bool,
     /// Write the final assistant message to this path before exiting.
@@ -189,7 +191,14 @@ pub async fn run(
         let log = EventLog::from_file(convo.transcript_path(), sidecars.open_events().ok());
         (convo, log)
     } else {
-        let convo = Conversation::spawn_unchecked(agent);
+        let convo = if opts.bare {
+            // Startup/configuration and provider preparation may have taken time.
+            // Never turn a newly appearing rule into permission to omit it.
+            sakanacode_core::bare::verify_startup(&cwd)?;
+            Conversation::spawn(agent)?
+        } else {
+            Conversation::spawn_unchecked(agent)
+        };
         let log = EventLog::beside(convo.transcript_path());
         (convo, log)
     };
