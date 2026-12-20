@@ -25,6 +25,13 @@ use super::App;
 /// Composer text rows on screen at once; a longer prompt scrolls.
 const COMPOSER_MAX_ROWS: usize = 10;
 
+fn modal_budget(viewport: u16, live: u16) -> u16 {
+    viewport
+        .saturating_sub(live)
+        .max(viewport / 2)
+        .max(viewport.min(6))
+}
+
 impl App {
     /// The composer text as wrapped rows at terminal `width`. The caret and
     /// the continuation indent take two columns; a third stays free so the
@@ -74,11 +81,8 @@ impl App {
             // Keep active keyboard-owning modals usable even during tall turns
             // or on very short terminals; `Screen::clip_rows` clips the top of
             // `live` so the modal remains visible at the bottom.
-            let modal_budget = height
-                .saturating_sub(live)
-                .max(height / 2)
-                .max(height.min(6));
-            return live.saturating_add(modal.lines(width, modal_budget).len() as u16);
+            return live
+                .saturating_add(modal.lines(width, modal_budget(height, live)).len() as u16);
         }
         let footer = Footer::for_height(height);
         let min_tail = live.saturating_add(3).saturating_add(footer.height());
@@ -108,13 +112,16 @@ impl App {
     /// Reserve reflow space only for an editable draft, without moving
     /// the idle footer, modal or command-history query.
     pub(in crate::tui) fn has_editable_draft(&self) -> bool {
-        !self.composer.is_empty() && self.history_search.is_none()
+        self.modal
+            .as_ref()
+            .is_some_and(super::modal::Modal::side_input_is_open)
+            || (!self.composer.is_empty() && self.history_search.is_none())
     }
 
     /// Paint the inline tail (live region, palette/checklist/pending, composer,
     /// footer) into `buf`, which must be sized `width x tail_height(width, screen_height)`.
-    /// The composer takes the rows the other parts leave. Returns the
-    /// composer's cursor position within the buffer, when visible.
+    /// The composer takes the rows the other parts leave. Returns the active
+    /// editor's cursor position within the buffer, when visible.
     pub(in crate::tui) fn render_tail_into(
         &mut self,
         buf: &mut Buffer,
@@ -135,15 +142,21 @@ impl App {
             }
         };
         // The modal stands in for the palette, the composer and the status
-        // line; with no composer on screen there is no cursor to place.
+        // line. Only the side question's editor has its own real cursor.
         if let Some(modal) = &self.modal {
             let chunks =
                 Layout::vertical([Constraint::Length(live.len() as u16), Constraint::Min(0)])
                     .split(area);
-            let lines = modal.lines(area.width, chunks[1].height);
+            let modal_area = chunks[1];
+            let (lines, caret) = modal
+                .side_input_frame(
+                    modal_area.width,
+                    modal_budget(screen_height, live.len() as u16),
+                )
+                .unwrap_or_else(|| (modal.lines(modal_area.width, modal_area.height), None));
             paint_live(live, chunks[0], buf);
-            Paragraph::new(lines).render(chunks[1], buf);
-            return None;
+            Paragraph::new(lines).render(modal_area, buf);
+            return caret.map(|p| Position::new(modal_area.x + p.x, modal_area.y + p.y));
         }
         let available = area
             .height

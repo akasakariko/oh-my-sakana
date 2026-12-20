@@ -45,6 +45,8 @@ struct Runtime {
     painted_update: Option<UpdatePaint>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
+    // Owned/polled here, not spawned: dropping it closes only this transport.
+    side_request: Option<sakanacode_core::session::side_question::SideRequest>,
     tick: tokio::time::Interval,
     /// Interactive drag-resize delivers a burst of Resize events, and every
     /// intermediate width invalidates the live tail. Hold repaints until
@@ -260,6 +262,9 @@ impl Runtime {
     /// already queued, so a token burst costs ONE repaint instead of one per
     /// token (the flood shows as tearing mid-stream).
     async fn pump(&mut self) -> Flow {
+        if !self.app.waiting_for_side_answer() {
+            self.side_request = None;
+        }
         let tick_active = self.app.needs_tick();
         let bg_poll = self.app.needs_background_poll();
         let resize_until = self.resize_hold.map(tokio::time::Instant::from_std);
@@ -321,6 +326,11 @@ impl Runtime {
                 if let Ok(version) = version {
                     self.app.offer_update(version, self.size);
                 }
+            },
+            answer = async { self.side_request.as_mut().expect("guarded").await },
+                if self.side_request.is_some() => {
+                self.side_request = None;
+                self.app.show_side_answer(answer);
             },
             quota = async { self.quota_rx.as_mut().expect("guarded").await },
                 if self.quota_rx.is_some() =>
@@ -386,6 +396,13 @@ impl Runtime {
             // A permission-mode change or a `/model` pick: rebuild the
             // conversation, keeping the session id so the transcript context
             // carries over.
+            Request::SideQuestion(question, activity) => {
+                // A main event (e.g. a plan decision) can supersede the panel
+                // while we drain events. Never start an invisible request.
+                if self.app.waiting_for_side_answer() {
+                    self.side_request = Some(self.convo.side_question(question, activity));
+                }
+            }
             Request::Restart => {
                 self.quota_rx = None;
                 self.respawn_with(self.client()?).await;
@@ -1115,6 +1132,7 @@ pub(crate) async fn run(
         startup_update: crate::update::check_at_launch(allow_network && !json),
         painted_update: None,
         quota_rx: None,
+        side_request: None,
         tick,
         resize_hold: None,
         program: std::env::current_exe().ok(),

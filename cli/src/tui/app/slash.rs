@@ -116,6 +116,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: jobs::run,
     },
     SlashCmd {
+        name: "btw",
+        aliases: &[],
+        desc: "Ask a temporary, tool-free side question (F6 keeps a draft)",
+        needs_idle: false,
+        run: App::open_side_question,
+    },
+    SlashCmd {
         name: "diff",
         aliases: &[],
         desc: "Review local working tree changes",
@@ -258,6 +265,7 @@ impl App {
                     | "status"
                     | "jobs"
                     | "diff"
+                    | "btw"
                     | "exit"
             ) {
                 self.note(format!("· {message}"));
@@ -280,7 +288,7 @@ impl App {
         if self.planning.is_some()
             && !matches!(
                 cmd.name,
-                "plan" | "help" | "status" | "jobs" | "diff" | "copy" | "exit"
+                "plan" | "help" | "status" | "jobs" | "diff" | "btw" | "copy" | "exit"
             )
         {
             self.note(format!(
