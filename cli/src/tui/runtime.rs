@@ -17,7 +17,7 @@ use sakanacode_core::session::OpenSessionError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::app::{App, Block, Request};
+use super::app::{App, Block, ProviderBlock, Request};
 use super::notice::Notice;
 use super::program_resume;
 use super::progress;
@@ -610,9 +610,9 @@ impl Runtime {
                             .is_ok_and(|(current, _)| current.id == provider.id);
                         let stored = api_key(&mut guard, &mut self.term_rx, &provider).await?;
                         if same_provider || self.app.signed_out() {
-                            self.app.provider_blocked = Some(
+                            self.app.provider_blocked = Some(ProviderBlock::ChooseModel(
                                 "Use /model to select a model before sending a prompt.".into(),
-                            );
+                            ));
                         }
                         // Only a catalog GET, never an inference call. Don't print
                         // provider-supplied error bodies next to credential prompts.
@@ -828,7 +828,8 @@ impl Runtime {
                             self.app.note(format!("· {warning}"));
                         }
                         if unknown {
-                            self.app.provider_blocked = Some(LEGACY_DESTINATION.into());
+                            self.app.provider_blocked =
+                                Some(ProviderBlock::ChooseModel(LEGACY_DESTINATION.into()));
                             self.app.note(format!("· {LEGACY_DESTINATION}"));
                         }
                     }
@@ -1151,21 +1152,35 @@ pub(crate) async fn run(
     let fresh = matches!(&resume, super::Resume::Fresh);
     let (client, provider_error) = if unknown {
         settings.pending_login = None;
-        (LlmClient::new_null(), Some(LEGACY_DESTINATION.into()))
+        (
+            LlmClient::new_null(),
+            Some(ProviderBlock::ChooseModel(LEGACY_DESTINATION.into())),
+        )
     } else {
         match prepare_client(&mut settings, fresh).await {
             Ok(client) => (client, None),
             Err(error) if fresh => {
-                if sakanacode_core::providers::selection(&settings.model)
-                    .is_ok_and(|(p, _)| p.is_chatgpt()) && crate::needs_chatgpt_login(&error)
-                {
+                let chatgpt = sakanacode_core::providers::selection(&settings.model)
+                    .is_ok_and(|(p, _)| p.is_chatgpt());
+                if chatgpt && crate::needs_chatgpt_login(&error) {
                     settings.pending_login.get_or_insert_with(|| crate::prefs::ModelPrefs {
                         model: settings.model_named.then(|| settings.model.clone()),
                         reasoning_effort: settings.effort.clone(),
                         ..Default::default()
                     });
                 }
-                (LlmClient::new_null(), Some(format!("Provider unavailable: {error:#}. Use /model to choose another provider, or configure the account and retry.")))
+                let block = if chatgpt
+                    && settings.pending_login.is_none()
+                    && error.is::<spawn::ChatGptCatalogError>()
+                {
+                    ProviderBlock::ChatGptCatalog {
+                        model: settings.model.clone(),
+                        message: format!("Provider unavailable: {error:#}. Use /effort to retry loading the catalog or /model to choose another provider."),
+                    }
+                } else {
+                    ProviderBlock::ChooseModel(format!("Provider unavailable: {error:#}. Use /model to choose another provider, or configure the account and retry."))
+                };
+                (LlmClient::new_null(), Some(block))
             }
             Err(error) => anyhow::bail!("cannot resume with the saved destination: {error:#}. Restore its credentials or explicitly use --model provider/model."),
         }

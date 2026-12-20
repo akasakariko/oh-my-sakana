@@ -56,6 +56,7 @@ pub(super) fn effort(app: &mut App, args: &str) {
 }
 
 fn apply_effort(app: &mut App, args: &str) {
+    let needs_binding = app.provider_blocked.is_some() || app.signed_out();
     let offered = model_catalog::reasoning_efforts(&app.model);
     let level = args.to_ascii_lowercase();
     let requested = if args.is_empty() {
@@ -75,7 +76,7 @@ fn apply_effort(app: &mut App, args: &str) {
     }
     if args.is_empty() {
         if let Some(detail) = fixed_effort(&app.model, app.effort.as_deref(), &offered) {
-            if app.effort.as_ref() == offered.first()
+            if (!needs_binding && app.effort.as_ref() == offered.first())
                 || crate::spawn::pending_effort(&app.model, None).is_some()
             {
                 app.note(format!("· {} · effort {detail}", app.model));
@@ -103,8 +104,8 @@ fn apply_effort(app: &mut App, args: &str) {
         return;
     }
     let effort = Some(level);
-    // An unchanged pick applies silently, which would read as a dropped command.
-    if effort == app.effort {
+    // A matching preference is only a no-op when it is already bound to a client.
+    if !needs_binding && effort == app.effort {
         app.note(format!(
             "· Reasoning effort is already {}",
             picker::effort_label(effort.as_deref()),

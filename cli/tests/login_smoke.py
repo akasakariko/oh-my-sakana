@@ -73,6 +73,9 @@ class OpenAI(QuietHandler):
         if (host, self.path) == (AUTH, "/.well-known/jwks.json"):
             return self.reply({"keys": [self.server.jwk]})
         if (host, self.path) == (API, "/v1/models") and self.authorized():
+            ready = getattr(self.server, "effort_recovery_ready", None)
+            if ready is not None and not ready.is_set():
+                return self.send_error(self.server.effort_recovery_status)
             return self.reply({"models": [{
                 "slug": slug, "visibility": "list",
                 "display_name": "Fixture Subscription " + slug,
@@ -576,6 +579,83 @@ def delayed_catalog_registration(binary, root, fixture):
         go.release_catalog.set()
 
 
+EFFORT_RECOVERY = {
+    "direct": (["low", "high"], "high", "/effort high", 503),
+    "singleton": (["high"], "high", "/effort", 503),
+    "default": ([], None, "/effort", 503),
+    "sign-in-401": (["low", "high"], "high", "/effort high", 401),
+    "sign-in-403": (["low", "high"], "high", "/effort high", 403),
+}
+
+
+def recover_blocked_effort(binary, root, fixture, case):
+    levels, saved, command, status = EFFORT_RECOVERY[case]
+    work, _, env = setup(root, fixture)
+    cfg = Path(env["SAKANA_HOME"])
+    cfg.mkdir()
+    env.update(SAKANA_PROVIDER="chatgpt", SAKANA_CHATGPT_ACCOUNT="recovery")
+    (cfg / "providers.json").write_text(json.dumps({"providers": [{"builtin": "chatgpt"}]}))
+    now = int(time.time())
+    session = {"client_id": "fixture", "subject": "fixture", "tokens": {
+        "access_token": "fixture-access", "refresh_token": "fixture-unused",
+        "expires_at": now + 3600, "refresh_expires_at": now + 86400,
+        "scope": "chatgpt.tokens.use.direct",
+    }}
+    (cfg / "credentials.json").write_text(json.dumps({"version": 1, "credentials": {
+        "system/chatgpt-account-recovery": json.dumps(session),
+    }}))
+    state = cfg / "state-chatgpt-recovery.json"
+    state.write_text(json.dumps({"model": "fixture-model", "reasoningEffort": saved}))
+    fixture.slugs, fixture.efforts = ["fixture-model"], levels
+    fixture.effort_recovery_status = status
+    fixture.effort_recovery_ready = threading.Event()
+    before = len(fixture.posts)
+    try:
+        with terminal(binary, env, work) as (_, see, _, submit, _):
+            see("Provider unavailable:")
+            if status in (401, 403):
+                # Even if the endpoint later responds, login failures must
+                # still require provider/model selection or a new sign-in.
+                fixture.effort_recovery_ready.set()
+                submit(command)
+                see("Provider unavailable:")
+                submit(f"sign-in-still-required-{status}")
+                see("Provider unavailable:")
+                assert len(fixture.posts) == before
+                return
+
+            # The initial synchronous discovery and any background fetches
+            # are both rejected until we deliberately allow fresh data.
+            submit(command)
+            see(f"{case}: unavailable catalog did not bind a client", matches=lambda out:
+                visible(out, "Could not load reasoning levels for") or visible(out, "Provider unavailable:"))
+            assert len(fixture.posts) == before
+            fixture.effort_recovery_ready.set()
+            submit(command)
+            see(f"{case}: effort command completed", matches=lambda out: any(
+                visible(out, notice) for notice in (
+                    "Model →", "Reasoning effort is already high",
+                    "only available level", "no adjustable level advertised", "Provider unavailable:",
+                )
+            ))
+            submit(f"prompt-after-effort-recovery-{case}")
+            see(f"{case}: prompt reached the model or was blocked", matches=lambda out:
+                visible(out, "mock-answer") or visible(out, "Provider unavailable:"))
+            assert len(fixture.posts) == before + 1, f"{case}: session remained blocked after /effort"
+            request = fixture.posts[-1]
+            assert request["model"] == "fixture-model"
+            assert request.get("reasoning") == ({"effort": saved} if saved else None)
+            assert f"prompt-after-effort-recovery-{case}" in json.dumps(request["input"])
+            assert json.loads(state.read_text()).get("reasoningEffort") == saved
+
+            if case == "direct":
+                submit(command)
+                see("Reasoning effort is already high")
+                assert len(fixture.posts) == before + 1
+    finally:
+        fixture.effort_recovery_ready = None
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -595,23 +675,30 @@ if __name__ == "__main__":
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             try:
                 binary = os.path.abspath(sys.argv[1])
-                exercise(binary, root / "signed-out", fixture)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                with Endpoint("local", 16000, "low") as gateway:
-                    exercise(binary, root / "api-default", fixture, gateway)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                active_registration(binary, root / "active-go", fixture)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                sole_provider_registration(binary, root / "sole-provider", fixture)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                stale_effort_registration(binary, root / "stale-effort", fixture)
-                fixture.posts.clear()
-                fixture.session_ids.clear()
-                delayed_catalog_registration(binary, root / "delayed-catalog", fixture)
+                cases = sys.argv[2:]
+                if not cases:
+                    exercise(binary, root / "signed-out", fixture)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    with Endpoint("local", 16000, "low") as gateway:
+                        exercise(binary, root / "api-default", fixture, gateway)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    active_registration(binary, root / "active-go", fixture)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    sole_provider_registration(binary, root / "sole-provider", fixture)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    stale_effort_registration(binary, root / "stale-effort", fixture)
+                    fixture.posts.clear()
+                    fixture.session_ids.clear()
+                    delayed_catalog_registration(binary, root / "delayed-catalog", fixture)
+                for case in cases or EFFORT_RECOVERY:
+                    recover_blocked_effort(binary, root / f"effort-recovery-{case}", fixture, case)
             finally:
                 fixture.shutdown()
-    print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume, active Go registration, model preselection, and delayed catalog discovery")
+    if cases:
+        print("PASS: blocked effort recovery:", ", ".join(cases))
+    else:
+        print("PASS: signed-out and API-default login, draft safety, cold-catalog effort resume, active Go registration, model preselection, delayed catalog discovery, and blocked effort recovery")

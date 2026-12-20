@@ -23,6 +23,16 @@ use sakanacode_core::session::OpenSessionError;
 
 use crate::cli::PermissionMode;
 
+/// The signed-in ChatGPT destination could not load its live model catalog.
+#[derive(Debug)]
+pub(crate) struct ChatGptCatalogError;
+
+impl std::fmt::Display for ChatGptCatalogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("loading the ChatGPT model catalog")
+    }
+}
+
 /// A retained preference is not necessarily the value being sent: if
 /// discovery is unavailable, the wire client safely leaves effort unspecified.
 pub(crate) fn pending_effort(model: &str, requested: Option<&str>) -> Option<String> {
@@ -204,7 +214,9 @@ impl ClientSettings {
         }
         if provider.is_chatgpt() {
             chatgpt::check()?;
-            let ids = model_catalog::refresh_provider(provider).await?;
+            let ids = model_catalog::refresh_provider(provider)
+                .await
+                .context(ChatGptCatalogError)?;
             if !ids.iter().any(|id| id == slug) {
                 // Never change the saved model on resume, or a model explicitly
                 // chosen to rebind an existing session.
