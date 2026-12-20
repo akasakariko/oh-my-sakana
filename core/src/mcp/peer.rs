@@ -2,10 +2,11 @@
 //! request sampling, resources, credentials, roots, or additional tool calls.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -15,8 +16,10 @@ use rmcp::model::{
 };
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{
-    async_rw::AsyncRwTransport, common::client_side_sse::NeverRetry,
-    streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport,
+    async_rw::AsyncRwTransport,
+    common::client_side_sse::NeverRetry,
+    streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpClientWorker},
+    WorkerTransport,
 };
 use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use serde::Serialize;
@@ -39,15 +42,18 @@ const MAX_RESULT: usize = 64 * 1024;
 const MAX_TOOLS: usize = 256;
 const MAX_PAGES: usize = 16;
 const RESULT_WITHHELD: &str = "MCP result withheld";
+const DISCONNECTED: &str = "MCP server is disconnected";
 
 // Do not derive Debug: an HTTP peer can hold a user-selected bearer token.
 pub(super) struct Client {
     session: RunningService<RoleClient, ClientConfig>,
-    // Dropping the owner also tears down the confined child; it is not global.
-    // A Windows native job owns a Send (not Sync) handle. Only the owner
+    // The Windows container owns a Send (not Sync) handle. Only the owner
     // drops it. Never share or mark that handle Sync merely because multiple
-    // session tools hold an Arc to this client.
-    _child: Option<std::sync::Mutex<stdio::ChildGuard>>,
+    // tools hold an Arc to this client. Close takes the guard exactly once.
+    child: SyncMutex<Option<stdio::ChildGuard>>,
+    // Owns the HTTP worker and interrupts pending catalog/call futures. The
+    // SDK service exposes a separate cancellation handle after handshake.
+    closed: CancellationToken,
     gate: Mutex<()>,
     bearer: Option<String>,
 }
@@ -201,6 +207,8 @@ async fn start_stdio(
 
 pub(super) async fn connect(endpoint: &Endpoint, policy: &Policy, cwd: &Path) -> Result<Client> {
     timeout(HANDSHAKE, async {
+        let closed = CancellationToken::new();
+        let startup = closed.clone().drop_guard();
         let (session, child, bearer) = match endpoint {
             Endpoint::Stdio { program, args } => {
                 let io = start_stdio(program, args, policy, cwd).await?;
@@ -227,7 +235,10 @@ pub(super) async fn connect(endpoint: &Endpoint, policy: &Policy, cwd: &Path) ->
                     .control_request_timeout(Duration::from_secs(1))
                     .reinit_on_expired_session(false);
                 config.retry_config = Arc::new(NeverRetry::default());
-                let transport = StreamableHttpClientTransport::with_client(http, config);
+                let transport = WorkerTransport::spawn_with_ct(
+                    StreamableHttpClientWorker::new(http, config),
+                    closed.child_token(),
+                );
                 let session = identity()
                     .serve_with_lifecycle(transport, lifecycle())
                     .await
@@ -243,7 +254,8 @@ pub(super) async fn connect(endpoint: &Endpoint, policy: &Policy, cwd: &Path) ->
         );
         Ok(Client {
             session,
-            _child: child.map(std::sync::Mutex::new),
+            child: SyncMutex::new(child),
+            closed: startup.disarm(),
             gate: Mutex::new(()),
             bearer,
         })
@@ -284,14 +296,44 @@ fn fits_wire<T: Serialize>(value: &T, limit: usize) -> bool {
 }
 
 impl Client {
+    pub(super) fn close(&self) {
+        // Signal the SDK even when an Invocation still owns this Client.
+        // Its normal async shutdown drops the transport; it may send the
+        // protocol's bounded, same-endpoint HTTP session cleanup.
+        self.closed.cancel();
+        self.session.cancellation_token().cancel();
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(child);
+    }
+
     // A local observation, not an extra network probe. Stateless HTTP may
     // have no open connection between operations.
     pub(super) fn is_closed(&self) -> bool {
-        self.session.is_closed() || self.session.peer().is_transport_closed()
+        self.closed.is_cancelled()
+            || self.session.is_closed()
+            || self.session.peer().is_transport_closed()
+    }
+
+    async fn while_open<T>(
+        &self,
+        limit: Duration,
+        timeout_error: &'static str,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        ensure!(!self.is_closed(), "{DISCONNECTED}");
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => bail!("{DISCONNECTED}"),
+            result = timeout(limit, work) => result.map_err(|_| anyhow!(timeout_error))?,
+        }
     }
 
     pub(super) async fn list(&self) -> Result<Vec<(String, Value)>> {
-        timeout(LIST, async {
+        self.while_open(LIST, "MCP tool discovery timed out", async {
             let _permit = self.gate.lock().await;
             let mut tools = Vec::new();
             let mut names = BTreeSet::new();
@@ -340,7 +382,6 @@ impl Client {
             bail!("MCP catalog exceeds the page limit")
         })
         .await
-        .map_err(|_| anyhow!("MCP tool discovery timed out"))?
     }
 
     pub(super) async fn call(&self, name: &str, args: Map<String, Value>) -> Result<String> {
@@ -348,7 +389,7 @@ impl Client {
             valid_name(name) && fits_wire(&args, MAX_CALL),
             "invalid or oversized MCP call"
         );
-        timeout(CALL, async {
+        self.while_open(CALL, "MCP tool call timed out", async {
             let _permit = self.gate.lock().await;
             let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
             // One call, never an automatic follow-up, task poll, or replay when
@@ -365,7 +406,12 @@ impl Client {
             output(result, self.bearer.as_deref())
         })
         .await
-        .map_err(|_| anyhow!("MCP tool call timed out"))?
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -492,8 +538,113 @@ fn output(result: CallToolResult, bearer: Option<&str>) -> Result<String> {
 mod tests {
     use rmcp::model::ContentBlock;
     use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, DuplexStream};
 
     use super::*;
+
+    fn memory_client(child: Option<stdio::ChildGuard>) -> (Arc<Client>, DuplexStream) {
+        let (pipe, remote) = tokio::io::duplex(4096);
+        let (stdout, stdin) = tokio::io::split(pipe);
+        let closed = CancellationToken::new();
+        let session = rmcp::service::serve_directly(
+            identity(),
+            AsyncRwTransport::<RoleClient, _, _>::new(stdout, stdin),
+            None,
+        );
+        let client = Arc::new(Client {
+            session,
+            child: SyncMutex::new(child),
+            closed,
+            gate: Mutex::new(()),
+            bearer: None,
+        });
+        (client, remote)
+    }
+
+    #[tokio::test]
+    async fn close_disconnects_a_retained_client_and_ends_an_in_flight_call() {
+        let (client, remote) = memory_client(None);
+        let retained = Arc::clone(&client);
+        assert!(!retained.is_closed());
+        let invocation = tokio::spawn({
+            let retained = Arc::clone(&retained);
+            async move { retained.call("echo", Map::new()).await }
+        });
+        let mut remote = BufReader::new(remote);
+        let mut request = String::new();
+        let bound = Duration::from_secs(5);
+        timeout(bound, remote.read_line(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&request).unwrap()["method"],
+            "tools/call"
+        );
+        // The ordinary fixture has not replied yet. A retained tool handle
+        // must not keep the call or transport alive after the binding closes.
+        client.close();
+        retained.close();
+        assert!(retained.is_closed());
+        assert_eq!(
+            timeout(bound, invocation)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .to_string(),
+            DISCONNECTED
+        );
+        assert_eq!(retained.list().await.unwrap_err().to_string(), DISCONNECTED);
+        assert_eq!(
+            retained
+                .call("echo", Map::new())
+                .await
+                .unwrap_err()
+                .to_string(),
+            DISCONNECTED
+        );
+        let mut remaining = String::new();
+        timeout(bound, remote.read_to_string(&mut remaining))
+            .await
+            .unwrap()
+            .unwrap();
+        // SDK cancellation notices are allowed, but there must be no second
+        // request while the original Arc and the retained tool still exist.
+        assert!(!remaining.contains("tools/call"));
+        assert!(!remaining.contains("tools/list"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn close_drops_the_stdio_guard_while_the_client_is_retained() {
+        let ws = tempfile::tempdir().unwrap();
+        let policy = Policy::read_only([ws.path().to_owned()]);
+        let io = stdio::spawn_io(Path::new("/bin/cat"), &[], &policy, ws.path());
+        if crate::sandbox::warning(&policy).is_some() {
+            assert!(io.is_err(), "no unconfined fallback");
+            return;
+        }
+        let stdio::ServerIo {
+            stdin: _keep_stdin_open,
+            mut stdout,
+            guard,
+        } = io.unwrap();
+        let (client, _keep_sdk_pipe_open) = memory_client(Some(guard));
+        let retained = Arc::clone(&client);
+        client.close();
+        // EOF while the fixture's input is still open verifies that release
+        // comes from the process guard, not a pipe or client being dropped.
+        assert_eq!(
+            timeout(Duration::from_secs(5), stdout.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(retained.is_closed());
+        drop(retained);
+    }
 
     #[test]
     fn fixed_errors_and_dedicated_credential_names() {

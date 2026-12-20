@@ -632,6 +632,17 @@ mod handoff_tests {
     }
 
     #[tokio::test]
+    async fn explicit_shutdown_marks_the_mcp_binding_closed_even_with_a_retained_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = execution(LlmClient::new_null(), tmp.path()).with_mcp(vec![], false);
+        let mut convo = Conversation::spawn_unchecked(agent);
+        let retained = convo.session.upgrade().unwrap();
+        convo.shutdown().await;
+        let status = retained.agent_state.mcp.as_ref().unwrap().status();
+        assert_eq!(status, ["MCP session closed"]);
+    }
+
+    #[tokio::test]
     async fn a_pristine_legacy_session_still_contains_only_its_initial_prompt() {
         let tmp = tempfile::tempdir().unwrap();
         let id = "legacy-pristine";

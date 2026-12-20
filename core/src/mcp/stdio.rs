@@ -3,13 +3,16 @@
 //! inherited secrets or model-selected executable/arguments.
 use std::path::{Component, Path};
 use std::pin::Pin;
+#[cfg(not(windows))]
 use std::process::Stdio;
 
 use anyhow::{ensure, Context as _};
 use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(not(windows))]
 use tokio::process::{Child, Command};
 
 use crate::policy::Policy;
+#[cfg(not(windows))]
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 
@@ -26,20 +29,19 @@ pub(super) struct ChildGuard {
 }
 
 enum Owner {
-    Native {
-        _guard: NativeGuard,
-    },
+    #[cfg(not(windows))]
+    Native { _guard: NativeGuard },
     #[cfg(windows)]
-    Mxc {
-        _guard: ContainerGuard,
-    },
+    Mxc { _guard: ContainerGuard },
 }
 
+#[cfg(not(windows))]
 struct NativeGuard {
     tree: Option<ProcessTree>,
     child: Option<Child>,
 }
 
+#[cfg(not(windows))]
 impl Drop for NativeGuard {
     fn drop(&mut self) {
         // Kill the group while the child is ours, before waiting/reaping it.
@@ -70,6 +72,15 @@ impl Drop for ContainerGuard {
     }
 }
 
+/// A policy combination we cannot implement with session-owned stdio.
+///
+/// Windows' native shell attaches a job after spawn and cannot prove ownership
+/// at launch. MXC supplies that ownership, but runs a restricted process.
+pub(super) fn policy_unavailable(policy: &Policy) -> Option<&'static str> {
+    (cfg!(windows) && policy.is_unrestricted())
+        .then_some("local stdio is unavailable in Windows Full Access mode")
+}
+
 pub(super) fn spawn_io(
     program: &Path,
     args: &[String],
@@ -92,6 +103,10 @@ pub(super) fn spawn_io(
                 .all(|arg| arg.len() <= 4096 && !arg.contains('\0')),
         "invalid stdio arguments"
     );
+    if let Some(reason) = policy_unavailable(policy) {
+        anyhow::bail!(reason);
+    }
+
     #[cfg(windows)]
     {
         // A native local drive executable only. In particular .bat/.cmd are
@@ -104,27 +119,19 @@ pub(super) fn spawn_io(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
             "expected a local Windows executable"
         );
-        if !policy.is_unrestricted() {
-            return in_container(program, args, policy, cwd);
-        }
+        in_container(program, args, policy, cwd)
     }
 
     #[cfg(not(windows))]
-    let mut cmd = sandbox::stdio_command(policy, cwd, text)
-        .map_err(|_| anyhow::anyhow!("stdio server sandbox unavailable"))?;
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut cmd = Command::new(program);
-        cmd.current_dir(cwd)
-            .env_clear()
-            .envs(sandbox::mcp_environment()?)
-            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        cmd
-    };
-    cmd.args(args);
-    native(cmd)
+    {
+        let mut cmd = sandbox::stdio_command(policy, cwd, text)
+            .map_err(|_| anyhow::anyhow!("stdio server sandbox unavailable"))?;
+        cmd.args(args);
+        native(cmd)
+    }
 }
 
+#[cfg(not(windows))]
 fn native(mut cmd: Command) -> anyhow::Result<ServerIo> {
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -198,6 +205,24 @@ mod tests {
             &cwd
         )
         .is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_access_refuses_an_unmanaged_local_server() {
+        let cwd = tempfile::tempdir().unwrap();
+        let policy = Policy::full_access();
+        let reason = "local stdio is unavailable in Windows Full Access mode";
+        assert_eq!(policy_unavailable(&policy), Some(reason));
+        assert_eq!(policy_unavailable(&Policy::strict()), None);
+        assert_eq!(policy_unavailable(&policy.allow_network(false)), None);
+        // An ordinary local executable path is sufficient to test refusal
+        // before starting any process; no fixture executable is necessary.
+        let program = cwd.path().join("fixture.exe");
+        let Err(error) = spawn_io(&program, &[], &policy, cwd.path()) else {
+            panic!("unexpected managed stdio server in Windows Full Access");
+        };
+        assert_eq!(error.to_string(), reason);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

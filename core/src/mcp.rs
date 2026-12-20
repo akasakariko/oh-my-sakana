@@ -5,6 +5,7 @@
 //! No process-global registration or ambient subagent/Plan inheritance.
 mod approval;
 mod credentials;
+mod ownership;
 use credentials::bearer_value;
 pub use credentials::capture_bearers_before_threads;
 mod peer;
@@ -116,6 +117,7 @@ pub(crate) struct Runtime {
     grants: Vec<ServerGrant>,
     interactive: bool,
     snapshot: OnceCell<Snapshot>,
+    owners: ownership::SessionPeers<peer::Client>,
     approvals: Arc<Approvals>,
     closed: CancellationToken,
 }
@@ -155,6 +157,7 @@ type SessionPeer = (Arc<peer::Client>, Catalog);
 impl Binding for Runtime {
     fn close(&self) {
         self.closed.cancel();
+        self.owners.finish(peer::Client::close);
     }
     fn connecting(&self) -> bool {
         !self.closed.is_cancelled() && self.snapshot.get().is_none()
@@ -210,12 +213,19 @@ impl Binding for Runtime {
         })
     }
 }
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl Runtime {
     pub(crate) fn new(grants: Vec<ServerGrant>, interactive: bool) -> Self {
         Self {
             grants,
             interactive,
             snapshot: OnceCell::new(),
+            owners: ownership::SessionPeers::default(),
             approvals: Arc::new(Approvals::default()),
             closed: CancellationToken::new(),
         }
@@ -247,7 +257,7 @@ impl Runtime {
         let catalogs = join_all(
             self.grants
                 .iter()
-                .map(|g| discover_one(g, policy, cwd, activation)),
+                .map(|g| discover_one(g, policy, cwd, activation, &self.owners)),
         )
         .await;
         for (grant, result) in self.grants.iter().zip(catalogs) {
@@ -345,6 +355,7 @@ async fn discover_one(
     policy: &Policy,
     cwd: &Path,
     activation: &crate::project_config::ToolActivation,
+    owners: &ownership::SessionPeers<peer::Client>,
 ) -> Result<SessionPeer, &'static str> {
     if !activation.module_enabled(&format!("@mcp/{}/{}", g.scope, g.name), true) {
         return Err("disabled by session settings");
@@ -353,6 +364,11 @@ async fn discover_one(
         .endpoint
         .as_ref()
         .ok_or("declaration does not match the operator profile")?;
+    if matches!(endpoint, Endpoint::Stdio { .. }) {
+        if let Some(reason) = stdio::policy_unavailable(policy) {
+            return Err(reason);
+        }
+    }
     if matches!(endpoint, Endpoint::Http { .. }) && !policy.allows_network() {
         return Err("network denied by session policy");
     }
@@ -364,6 +380,10 @@ async fn discover_one(
     }
     let result = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
         let client = Arc::new(peer::connect(endpoint, policy, cwd).await?);
+        ensure!(
+            owners.attach(&client, peer::Client::close),
+            "MCP session closed"
+        );
         let tools = client.list().await?;
         ensure!(
             tools.len() <= MAX_TOOLS_PER_SERVER

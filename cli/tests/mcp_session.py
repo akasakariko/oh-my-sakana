@@ -17,9 +17,7 @@ import tempfile
 import threading
 from urllib.request import Request, urlopen
 
-from login_picker import terminal
 from mcp_session_fixture import HttpMcp, NOTE
-from provider_presets import ephemeral_tls
 
 DONE = "MCP_fixture_turn_finished"
 FIXTURE = Path(__file__).resolve().with_name("mcp_session_fixture.py")
@@ -48,6 +46,10 @@ class Model(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def tool_output(self, item):
+        self.server.receipts.update(re.findall(r"(?:stdio|http) says ping / ([a-f0-9]{24})",
+                                               json.dumps(item.get("output", ""))))
+
     def do_POST(self):
         if self.path != "/responses":
             return self.send_error(404)
@@ -63,8 +65,7 @@ class Model(BaseHTTPRequestHandler):
         # final message thereby proves it can convey each receipt to the user.
         for item in body.get("input", []):
             if item.get("type") == "function_call_output":
-                model.receipts.update(re.findall(r"(?:stdio|http) says ping / ([a-f0-9]{24})",
-                                                 json.dumps(item.get("output", ""))))
+                self.tool_output(item)
         # Even on a wrong tool count, finish quickly; the harness checks the
         # count, the actual server receipts and every resulting model input.
         if n < len(model.names):
@@ -125,7 +126,7 @@ def workspace(base, journal, model, server, allow, case, http_only=False):
                                     ("outage", "workspace", down)):
         if name == "river" and http_only:
             continue
-        grant = f'[[server]]\nscope="{scope}"\nname="{name}"\ntools=["echo"]\n' + definition
+        grant = f'[[server]]\nscope="{scope}"\nname="{name}"\ntools=["echo","bad_schema"]\n' + definition
         if case == "scoped-auth" and name == "lake":
             grant += 'bearer_env="OMS_MCP_LAKE_TOKEN"\n'
         if name in allow:
@@ -151,7 +152,11 @@ def run(binary, case, base, journal, cache, http_only=False):
     selected = case != "no-profile"
     # In TUI cases, the stdio call always needs an explicit user decision.
     allow = {"river", "lake"} if not interactive else (set() if http_only else {"lake"})
-    tls = ephemeral_tls(base, ("localhost",)) if case == "scoped-auth" else None
+    tls = None
+    if case == "scoped-auth":
+        from provider_presets import ephemeral_tls
+
+        tls = ephemeral_tls(base, ("localhost",))
     with listener(HttpMcp, tls) as mcp, listener(Model) as model:
         mcp.journal = journal
         model.argument = "different" if case == "headless-mismatch" else "ping"
@@ -171,6 +176,8 @@ def run(binary, case, base, journal, cache, http_only=False):
         if selected:
             args += ["--mcp-profile", str(profile)]
         if interactive:
+            from login_picker import terminal
+
             with terminal(binary, env, work, *args) as (send, see, _, submit, _):
                 see("Ask OMS", timeout=60)
                 submit(PROMPT)
@@ -194,6 +201,7 @@ def run(binary, case, base, journal, cache, http_only=False):
                 see("workspace/lake: connected", timeout=15)
                 see("workspace/outage: unavailable", timeout=15)
                 see("echo", timeout=15)
+                see("bad_schema (input schema unsupported", timeout=15)
         else:
             result = subprocess.run([binary, *args, "exec", "--json", PROMPT],
                                     cwd=work, env=env, text=True,

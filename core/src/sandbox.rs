@@ -29,7 +29,7 @@ pub use windows::warning;
 #[cfg(target_os = "windows")]
 use windows::{confine, name};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{mcp_environment, mcp_stdio, powershell_prefix, spawn, Sandboxed};
+pub(crate) use windows::{mcp_stdio, powershell_prefix, spawn, Sandboxed};
 
 /// What confines the shell under `policy` in `cwd`, proven by running a no-op
 /// there the way a confined tool call does; the error is why such calls are

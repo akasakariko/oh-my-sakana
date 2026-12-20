@@ -535,10 +535,16 @@ impl App {
         )
     }
 
-    pub(super) fn refresh_mcp_status(&mut self, rows: Vec<String>) {
-        if let Some(modal::Panel::McpLive(current)) = self.modal.as_mut().map(|m| &mut m.panel) {
-            *current = rows;
+    /// A status-only wake should repaint only if the open panel changes.
+    pub(super) fn refresh_mcp_status(&mut self, rows: Vec<String>) -> bool {
+        let Some(modal::Panel::McpLive(current)) = self.modal.as_mut().map(|m| &mut m.panel) else {
+            return false;
+        };
+        if *current == rows {
+            return false;
         }
+        *current = rows;
+        true
     }
 
     pub(super) fn can_show_mcp_approval(&self) -> bool {

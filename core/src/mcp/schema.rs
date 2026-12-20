@@ -39,7 +39,19 @@ fn node(root: &Value, input: &Value, depth: usize, budget: &mut usize) -> Option
             // Descriptions are supplied by OMS. Definitions are expanded only
             // when referenced. No links or schemas are ever fetched.
             "description" | "title" | "$comment" | "$schema" | "examples" | "default"
-            | "deprecated" | "readOnly" | "writeOnly" | "$defs" | "definitions" => continue,
+            | "deprecated" | "readOnly" | "writeOnly" => continue,
+            "$defs" | "definitions" => {
+                // Unused definitions are not exposed or followed. A definition
+                // entry must still have the outer shape of a schema.
+                if !v
+                    .as_object()?
+                    .values()
+                    .all(|entry| entry.is_object() || entry.is_boolean())
+                {
+                    return None;
+                }
+                continue;
+            }
             "$ref" => {
                 let reference = v.as_str()?;
                 let (prefix, name) = reference.rsplit_once('/')?;
@@ -54,31 +66,24 @@ fn node(root: &Value, input: &Value, depth: usize, budget: &mut usize) -> Option
             }
             "type" => {
                 if !is_type(v)
-                    && !v
-                        .as_array()
-                        .is_some_and(|ts| !ts.is_empty() && ts.len() <= 7 && ts.iter().all(is_type))
+                    && !v.as_array().is_some_and(|ts| {
+                        !ts.is_empty()
+                            && ts.len() <= 7
+                            && ts.iter().all(is_type)
+                            && unique_literals(ts)
+                    })
                 {
                     return None;
                 }
                 v.clone()
             }
-            "properties" => {
-                let obj = v.as_object()?;
-                if obj.len() > 64 {
-                    return None;
-                }
-                let mut props = Map::new();
-                for (name, value) in obj {
-                    if !identifier(name) {
-                        return None;
-                    }
-                    props.insert(name.clone(), node(root, value, depth + 1, budget)?);
-                }
-                Value::Object(props)
-            }
+            "properties" => properties(root, v, depth, budget)?,
             "required" => {
                 let names = v.as_array()?;
-                if names.len() > 64 || !names.iter().all(|v| v.as_str().is_some_and(identifier)) {
+                if names.len() > 64
+                    || !names.iter().all(|v| v.as_str().is_some_and(identifier))
+                    || !unique_literals(names)
+                {
                     return None;
                 }
                 v.clone()
@@ -86,7 +91,10 @@ fn node(root: &Value, input: &Value, depth: usize, budget: &mut usize) -> Option
             "items" | "additionalProperties" | "not" => node(root, v, depth + 1, budget)?,
             "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
                 let values = v.as_array()?;
-                if values.len() > 32 || (k == "allOf" && input.get("$ref").is_some()) {
+                if values.is_empty()
+                    || values.len() > 32
+                    || (k == "allOf" && input.get("$ref").is_some())
+                {
                     return None;
                 }
                 Value::Array(
@@ -98,23 +106,24 @@ fn node(root: &Value, input: &Value, depth: usize, budget: &mut usize) -> Option
             }
             "enum" => {
                 let values = v.as_array()?;
-                if values.is_empty() || values.len() > 64 || !values.iter().all(literal) {
+                // 2020-12 recommends nonempty, unique enum values. Require
+                // both in this bounded scalar-only subset.
+                if values.is_empty()
+                    || values.len() > 64
+                    || !values.iter().all(literal)
+                    || !unique_literals(values)
+                {
                     return None;
                 }
                 v.clone()
             }
             "const" if literal(v) => v.clone(),
             "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
-            | "maxProperties"
-                if v.is_u64() =>
-            {
+            | "maxProperties" => Value::from(u64::try_from(integer_value(v)?).ok()?),
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" if v.is_number() => {
                 v.clone()
             }
-            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
-                if v.is_number() =>
-            {
-                v.clone()
-            }
+            "multipleOf" if v.as_f64().is_some_and(|n| n > 0.0) => v.clone(),
             "uniqueItems" if v.is_boolean() => v.clone(),
             "format" if v.as_str().is_some_and(identifier) => v.clone(),
             _ => return None,
@@ -124,11 +133,54 @@ fn node(root: &Value, input: &Value, depth: usize, budget: &mut usize) -> Option
     Some(Value::Object(out))
 }
 
+fn properties(root: &Value, value: &Value, depth: usize, budget: &mut usize) -> Option<Value> {
+    let object = value.as_object()?;
+    if object.len() > 64 {
+        return None;
+    }
+    let mut out = Map::new();
+    for (name, schema) in object {
+        if !identifier(name) {
+            return None;
+        }
+        out.insert(name.clone(), node(root, schema, depth + 1, budget)?);
+    }
+    Some(Value::Object(out))
+}
+
 fn is_type(v: &Value) -> bool {
     matches!(
         v.as_str(),
         Some("object" | "array" | "integer" | "number" | "string" | "boolean" | "null")
     )
+}
+
+// JSON Schema compares numbers by value. Compare integral decimals with
+// i64/u64 without rounding large integer literals through f64.
+fn integer_value(v: &Value) -> Option<i128> {
+    if let Some(integer) = v.as_i64() {
+        return Some(i128::from(integer));
+    }
+    if let Some(integer) = v.as_u64() {
+        return Some(i128::from(integer));
+    }
+    let n = v.as_f64()?;
+    // An exactly represented power of two: casts only inside the range
+    // that could equal an i64/u64 literal or serve as a u64 bound.
+    const U64_LIMIT: f64 = (1u128 << 64) as f64;
+    (n.abs() < U64_LIMIT && n.fract() == 0.0).then_some(n as i128)
+}
+
+fn unique_literals(values: &[Value]) -> bool {
+    // Each caller caps its list at no more than 64 scalar values.
+    values.iter().enumerate().all(|(i, value)| {
+        values[..i].iter().all(|other| {
+            value != other
+                && !integer_value(value)
+                    .zip(integer_value(other))
+                    .is_some_and(|(a, b)| a == b)
+        })
+    })
 }
 
 fn literal(v: &Value) -> bool {
@@ -152,6 +204,103 @@ mod tests {
         )
         .is_some());
         assert!(parameters(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn applicators_require_nonempty_lists_of_schemas() {
+        for keyword in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+            let schema = |value| json!({"type":"object","properties":{"v":{(keyword):value}}});
+            for value in [json!([]), json!(false), json!([{}, "string"])] {
+                assert!(parameters(&schema(value)).is_none(), "{keyword}");
+            }
+            // Boolean and empty-object subschemas are valid. This is syntax
+            // checking, not a restriction on which instances can pass.
+            let positive = schema(json!([false, {}]));
+            assert_eq!(parameters(&positive), Some(positive.clone()), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn type_required_and_scalar_enum_have_distinct_entries() {
+        for input in [
+            json!({"type":"object","properties":{"v":{"type":[]}}}),
+            json!({"type":"object","properties":{"v":{"type":["string","string"]}}}),
+            json!({"type":"object","properties":{"v":{"type":["string",true]}}}),
+            json!({"type":"object","required":["x","x"]}),
+            json!({"type":"object","required":[1]}),
+            json!({"type":"object","properties":{"v":{"enum":[]}}}),
+            json!({"type":"object","properties":{"v":{"enum":["same","same"]}}}),
+            json!({"type":"object","properties":{"v":{"enum":[1,1.0]}}}),
+            json!({"type":"object","properties":{"v":{"enum":[null,null]}}}),
+        ] {
+            assert!(parameters(&input).is_none(), "{input}");
+        }
+        let good = json!({"type":"object","required":[],"properties":{
+            "value":{"type":["number","null"],"enum":[null,1,2.5,-1]},
+            "large":{"enum":[9007199254740992.0,9007199254740993u64]}
+        }});
+        assert_eq!(parameters(&good), Some(good.clone()));
+    }
+
+    #[test]
+    fn numeric_constraints_check_shape_not_satisfiability() {
+        let field = |value| json!({"type":"object","properties":{"n":value}});
+        for value in [
+            json!({"multipleOf":0}),
+            json!({"multipleOf":-0.0}),
+            json!({"multipleOf":-0.5}),
+            json!({"multipleOf":"2"}),
+            json!({"maximum":"2"}),
+            json!({"exclusiveMinimum":true}),
+            json!({"maxLength":-1}),
+            json!({"minItems":0.5}),
+            json!({"minProperties":false}),
+        ] {
+            assert!(parameters(&field(value.clone())).is_none(), "{value}");
+        }
+        let valid = field(json!({"type":"number","minimum":3,"maximum":0,"multipleOf":0.5}));
+        assert_eq!(parameters(&valid), Some(valid.clone()));
+        let length = parameters(&field(json!({"minLength":0.0,"maxLength":2.0}))).unwrap();
+        assert_eq!(length["properties"]["n"]["minLength"], 0);
+        assert_eq!(length["properties"]["n"]["maxLength"], 2);
+    }
+
+    #[test]
+    fn malformed_supported_shapes_leave_a_healthy_sibling_usable() {
+        let catalog = [
+            (
+                "broken-definition",
+                json!({"type":"object","$defs":{"local":[]}}),
+            ),
+            ("broken-items", json!({"type":"object","items":[]})),
+            (
+                "broken-properties",
+                json!({"type":"object","properties":{"tag":1}}),
+            ),
+            (
+                "broken-additional",
+                json!({"type":"object","additionalProperties":4}),
+            ),
+            ("broken-not", json!({"type":"object","not":null})),
+            ("broken-const", json!({"type":"object","const":{"a":1}})),
+            ("broken-format", json!({"type":"object","format":true})),
+            (
+                "broken-unique",
+                json!({"type":"object","uniqueItems":"false"}),
+            ),
+            (
+                "healthy",
+                json!({"type":"object","properties":{"tags":{
+                    "type":"array","prefixItems":[{"type":"string"}],
+                    "items":false,"uniqueItems":true,"minItems":0
+                }}}),
+            ),
+        ];
+        let names: Vec<_> = catalog
+            .iter()
+            .filter_map(|(name, schema)| parameters(schema).map(|_| *name))
+            .collect();
+        assert_eq!(names, ["healthy"]);
     }
 
     #[test]

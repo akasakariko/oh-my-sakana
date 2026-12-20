@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 import secrets
 import sys
+import time
 
 DESCRIPTION = "echo for the test"
 NOTE = "SYNTHETIC_MCP_SERVER_NOTE"
@@ -13,6 +14,8 @@ SCHEMA = {"type": "object", "properties": {"text": {"type": "string", "descripti
 
 
 def record(path, entry):
+    if path is None:
+        return
     # Separate processes (test/stdio) can write this disposable fixture journal.
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
@@ -38,7 +41,12 @@ def answer(body, transport, journal):
     elif method.startswith("notifications/"):
         pass
     elif method == "tools/list":
-        result = {"tools": [{"name": "echo", "description": DESCRIPTION, "inputSchema": SCHEMA}]}
+        # A malformed tool's schema must not spoil this server's healthy echo.
+        result = {"tools": [
+            {"name": "echo", "description": DESCRIPTION, "inputSchema": SCHEMA},
+            {"name": "bad_schema", "inputSchema": {"type": "object", "properties": {
+                "score": {"type": "number", "multipleOf": 0}}}},
+        ]}
     elif method == "tools/call":
         name, args = body["params"]["name"], body["params"].get("arguments", {})
         info.update(name=name, args=args)
@@ -110,5 +118,37 @@ def stdio(journal):
             print(json.dumps(response), flush=True)
 
 
+def readonly_stdio():
+    """A normal stdio peer for MXC: stdout replies, no filesystem writes."""
+    for key in ("MCP_TEST_AMBIENT", "MCP_MODEL_FIXTURE_KEY", "OMS_MCP_LAKE_TOKEN"):
+        assert key not in os.environ, "stdio inherited an unrelated environment variable"
+    initialized = listed = called = False
+    for line in sys.stdin:
+        req = json.loads(line)
+        method = req["method"]
+        if method == "initialize":
+            initialized = True
+        elif method == "tools/list":
+            assert initialized, "catalog requested before initialization"
+            listed = True
+        elif method == "tools/call":
+            assert listed and not called, "expected one call after discovery"
+            assert req["params"]["name"] == "echo"
+            assert req["params"]["arguments"] == {"text": "ping"}
+        response = answer(req, "stdio", None)
+        if method == "tools/call":
+            called = True
+            response["result"]["content"][0]["text"] += f" / fixture-pid={os.getpid()}"
+        if response is not None:
+            print(json.dumps(response), flush=True)
+    if called:
+        # Stand in for bounded server cleanup. Closing the pipe alone is not
+        # sufficient for the parent test's ten-second process ownership check.
+        time.sleep(20)
+
+
 if __name__ == "__main__":
-    stdio(Path(sys.argv[1]))
+    if sys.argv[1:] == ["--read-only-fixture"]:
+        readonly_stdio()
+    else:
+        stdio(Path(sys.argv[1]))

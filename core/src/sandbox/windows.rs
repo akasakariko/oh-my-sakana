@@ -188,7 +188,7 @@ pub fn mcp_stdio(
 /// ProcessContainer requires SYSTEMROOT and LOCALAPPDATA when a caller
 /// supplies its own complete block. Resolve the two directory names from the
 /// OS, not from the process's environment. Do not grant either path.
-pub fn mcp_environment() -> anyhow::Result<Vec<(String, String)>> {
+fn mcp_environment() -> anyhow::Result<Vec<(String, String)>> {
     use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
     let mut buf = [0u16; 512];
@@ -749,6 +749,32 @@ mod tests {
         .unwrap();
         assert_eq!(response.trim(), "fish");
         assert_eq!(child.wait().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_mxc_stdio_owner_closes_pipes_with_input_open() {
+        let Some(f) = fixture() else { return };
+        let exe =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\findstr.exe");
+        let (mut child, input) = mcp_stdio(
+            &f.policy(),
+            f.ws.path(),
+            &exe,
+            &["/L".to_owned(), "fish".to_owned()],
+        )
+        .unwrap();
+        let mut output = child.take_stdout().unwrap();
+        assert_eq!(child.process.try_wait().unwrap(), None);
+        drop(child);
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(15), output.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        drop(input);
     }
 
     #[test]

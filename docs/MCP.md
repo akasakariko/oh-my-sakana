@@ -40,9 +40,19 @@ Resources, prompts, OAuth and server-initiated sampling are not supported.
    files: e.g. `transport = "stdio"`, `command = "/opt/manuals/bin/mcp-server"`,
    `args = ["--format", "text"]`. Use only an installed program and arguments
    you trust, including scripts and any files they load. No shell syntax is
-   expanded. The process uses the current OS sandbox, private protocol pipes,
-   no terminal and a clean environment. When confinement is unavailable the
-   server is refused, not run outside it.
+   expanded. Selecting this profile authorizes OMS to **start** that process
+   during discovery; the per-tool prompt is not a process-start prompt. A
+   pinned path and argv do not verify the contents of an executable or script.
+   Use a trusted installation, private protocol pipes, and the least access
+   the service needs. OMS supplies no terminal or ambient credentials.
+
+   In a confined session the process must run in that session's OS sandbox.
+   If the backend is unavailable, no process starts. On Unix, explicitly
+   selecting Full Access instead runs the approved command **without an OS
+   sandbox**. On Windows, local stdio requires a confined read-only or
+   workspace-write session and the existing MXC process container. Windows
+   Full Access does not start local stdio peers; configured HTTP peers obey
+   their own network and credential checks.
 
 3. Start OMS with the profile. Use `/mcp` to see which servers were available
    in this session and their advertised tool names. Multiple scopes/servers
@@ -65,9 +75,12 @@ Resources, prompts, OAuth and server-initiated sampling are not supported.
 - In `scope = "workspace"`, use a matching workspace declaration AND the
   independent operator profile. If the target changes, it stops matching
   and is not contacted. Server credentials never come from the workspace.
-  Choose an absolute, regular operator-owned file outside all workspace
-  roots and shared temporary areas. On Unix its directories must not be
-  group/world-writable. Keep the profile private (`chmod 600` on Unix).
+  Choose an absolute, regular operator-controlled file outside all workspace
+  roots and shared temporary areas. Supply its **real, nonsymlinked path**:
+  neither the file nor an intervening directory may be a symlink (including
+  a symlinked `~/.config`). The file must have a single hard link. On Unix
+  the file and its directories must be yours or root's and not writable by
+  group/others. Keep the file private (`chmod 600` on Unix).
 - Windows and full-access sessions require `--mcp-profile-sha256 <digest>`
   for the exact, independently reviewed profile bytes; this optional pin
   can also be used in other modes. Obtain it once from your trusted copy
@@ -76,18 +89,25 @@ Resources, prompts, OAuth and server-initiated sampling are not supported.
   unreviewed file at each start.
 - For remote hosts use HTTPS. Plain HTTP is limited to numeric loopback;
   proxies, redirects and ambient credentials are not used. To authenticate,
-  pin e.g. `bearer_env = "OMS_MCP_REFERENCE_TOKEN"` **only in the operator
-  profile**, supply its value privately in the environment before launching,
-  and use a fixed HTTPS endpoint. Do not put a secret in a URL, arguments,
-  command line or config. Clients do not forward provider keys. A server
-  necessarily receives the token and arguments you authorize for it.
+  set `bearer_env` **only in the operator profile** and use a fixed HTTPS
+  endpoint. The variable name must be `OMS_MCP_<SERVER>_TOKEN`: uppercase
+  the server name and replace hyphens with underscores. For example,
+  `reference` uses `OMS_MCP_REFERENCE_TOKEN` and `team-docs` uses
+  `OMS_MCP_TEAM_DOCS_TOKEN`. Supply its value privately in the environment
+  before starting OMS. The variable is removed from the ambient environment;
+  the HTTP client receives it only for the one authorized server. Stdio
+  peers never inherit these tokens. Do not put secrets in URLs, command
+  arguments or config. Provider keys are not forwarded. A selected HTTP
+  server necessarily receives the token and arguments you authorize for it.
 - The registry belongs to one conversation binding, not all projects in the
   process. Rebinding re-evaluates the current session's policy. Plan, side
   questions and subagents do not inherit MCP. `--bare` and external engines
   cannot use a profile. `--deny-network` denies HTTP transport.
-- `/mcp` shows discovery state, tool availability, or failure. It is not a
-  continuous remote health check. One unavailable server does not end a
-  session or disable healthy peers. Discovery has an eight-second budget
+- `/mcp` shows discovery, available tools and locally observed disconnects
+  while the panel is open; it does not ping remote servers or maintain
+  a background monitor when closed. Closing a session ends its client
+  connections and owned stdio processes; it does not stop remote HTTP servers.
+  One unavailable server does not end a session or disable healthy peers. Discovery has an eight-second budget
   per server; calls have a thirty-second deadline. Results are ordinary
   untrusted tool data (text/structured data), **not** system instructions;
   embedded resources, tool annotations and server instructions are not

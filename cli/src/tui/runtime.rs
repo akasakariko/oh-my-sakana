@@ -15,6 +15,7 @@ use sakanacode_core::session::client::{Conversation, EventDetails};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::app::{App, Block, Request};
 use super::notice::Notice;
@@ -46,7 +47,7 @@ struct Runtime {
     models_rx: Option<mpsc::UnboundedReceiver<String>>,
     startup_update: Option<oneshot::Receiver<semver::Version>>,
     painted_update: Option<UpdatePaint>,
-    mcp_poll: bool,
+    mcp_status_watch: McpStatusWatch,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     // Owned/polled here, not spawned: dropping it closes only this transport.
@@ -100,7 +101,34 @@ fn resumption(picked: session_picker::Picked, current: &str) -> Resumption {
 /// How one pass of the event loop left the session.
 enum Flow {
     Continue,
+    Unchanged,
     Quit,
+}
+
+/// A visible live MCP panel samples already-known connection state. Keep
+/// the deadline across unrelated wakes, with no timer when the pane closes.
+#[derive(Default)]
+struct McpStatusWatch {
+    next: Option<Instant>,
+}
+
+impl McpStatusWatch {
+    fn deadline(&mut self, visible: bool, next: impl FnOnce() -> Instant) -> Option<Instant> {
+        if visible {
+            Some(*self.next.get_or_insert_with(next))
+        } else {
+            self.next = None;
+            None
+        }
+    }
+
+    fn next_sample(now: Instant, connecting: bool) -> Instant {
+        now + if connecting {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
 }
 
 /// Actual visible picker state, not merely what the App intends to draw.
@@ -201,13 +229,6 @@ impl Runtime {
             _ => {}
         }
         self.app.sync_live_progress(&self.convo);
-        // Arm the next poll before the snapshot. A server finishing between
-        // drawing the frame and entering select cannot strand "connecting".
-        self.mcp_poll = self.app.mcp_status_open() && self.convo.mcp_connecting();
-        if self.app.mcp_status_open() {
-            let rows = self.mcp_status_rows();
-            self.app.refresh_mcp_status(rows);
-        }
         match &mut self.alt {
             Some(alt) => {
                 let app = &mut self.app;
@@ -278,8 +299,10 @@ impl Runtime {
         }
         let tick_active = self.app.needs_tick();
         let bg_poll = self.app.needs_background_poll();
-        // Only a visible connecting inventory polls. Normal idle terminals sleep.
-        let mcp_poll = self.mcp_poll;
+        let mcp_until = self.mcp_status_watch.deadline(
+            self.alt.is_none() && self.app.mcp_status_open() && self.convo.mcp_has_profile(),
+            || McpStatusWatch::next_sample(Instant::now(), self.convo.mcp_connecting()),
+        );
         let resize_until = self.resize_hold.map(tokio::time::Instant::from_std);
         let feedback_until = self
             .app
@@ -377,7 +400,19 @@ impl Runtime {
             {
                 self.app.expire_feedback(std::time::Instant::now());
             },
-            () = tokio::time::sleep(Duration::from_millis(200)), if mcp_poll => {}
+            () = async { tokio::time::sleep_until(mcp_until.expect("guarded")).await },
+                if mcp_until.is_some() =>
+            {
+                self.mcp_status_watch.next = Some(McpStatusWatch::next_sample(
+                    Instant::now(),
+                    self.convo.mcp_connecting(),
+                ));
+                // A snapshot is local; it neither pings nor reconnects a server.
+                let rows = self.mcp_status_rows();
+                if !self.app.refresh_mcp_status(rows) {
+                    return Flow::Unchanged;
+                }
+            }
             _ = self.tick.tick(), if tick_active => self.app.on_tick(),
             () = tokio::time::sleep(Duration::from_millis(15)), if bg_poll => {
                 self.app.poll_background();
@@ -469,6 +504,7 @@ impl Runtime {
             Request::McpStatus => {
                 let rows = self.mcp_status_rows();
                 self.app.open_mcp_status(rows);
+                self.mcp_status_watch = McpStatusWatch::default();
             }
             Request::ShellJobs(None) => self.app.show_shell_jobs(&self.convo.shell_jobs()),
             Request::ShellJobStatus(id) => self
@@ -925,8 +961,12 @@ impl Runtime {
             progress::set(self.app.is_busy());
             status::set(self.app.status());
             self.advertise_resume();
-            if matches!(self.pump().await, Flow::Quit) {
-                return Ok(());
+            loop {
+                match self.pump().await {
+                    Flow::Continue => break,
+                    Flow::Unchanged => {}
+                    Flow::Quit => return Ok(()),
+                }
             }
             if let Some(request) = self.app.take_request() {
                 self.handle(request).await?;
@@ -1197,7 +1237,7 @@ pub(crate) async fn run(
         models_rx,
         startup_update: crate::update::check_at_launch(allow_network && !json),
         painted_update: None,
-        mcp_poll: false,
+        mcp_status_watch: McpStatusWatch::default(),
         quota_rx: None,
         side_request: None,
         tick,
@@ -1229,6 +1269,49 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mcp_status_repaints_for_idle_disconnect_and_stops_when_closed() {
+        use super::super::app::test_support::{k, mk};
+        use crossterm::event::KeyCode;
+
+        let mut app = mk();
+        let mut watch = McpStatusWatch::default();
+        let opening = Instant::now();
+        let connected = vec!["workspace/echo: connected".to_owned()];
+        let disconnected = vec!["workspace/echo: disconnected".to_owned()];
+        app.open_mcp_status(connected.clone());
+        let first = watch.deadline(app.mcp_status_open(), || {
+            McpStatusWatch::next_sample(opening, false)
+        });
+        assert_eq!(first, Some(opening + Duration::from_secs(1)));
+        assert_eq!(
+            watch.deadline(app.mcp_status_open(), || panic!("deadline was postponed")),
+            first
+        );
+        assert_eq!(
+            McpStatusWatch::next_sample(opening, true),
+            opening + Duration::from_millis(200)
+        );
+
+        // No user input or core event: the local sample itself notices the
+        // known transport closure and changes what this still-open pane paints.
+        assert!(!app.refresh_mcp_status(connected));
+        assert!(app.refresh_mcp_status(disconnected.clone()));
+        assert!(!app.refresh_mcp_status(disconnected.clone()));
+        let mut painted = Vec::new();
+        draw_frame_at(&mut app, &mut Screen::new(), &mut painted, (100, 32)).unwrap();
+        assert!(String::from_utf8_lossy(&painted).contains("workspace/echo: disconnected"));
+
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(!app.mcp_status_open());
+        assert!(app.can_show_mcp_approval());
+        assert_eq!(
+            watch.deadline(app.mcp_status_open(), || panic!("panel closed")),
+            None
+        );
+        assert!(!app.refresh_mcp_status(disconnected));
+    }
 
     #[tokio::test]
     async fn mcp_admission_matches_fresh_bind_and_permission_rebind() {
