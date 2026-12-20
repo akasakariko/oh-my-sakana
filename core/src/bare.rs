@@ -46,9 +46,11 @@ fn empty_install_root(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Check the same workspace instruction roots that participate in repository
-/// trust, then the skill and plugin locations used by the standard host. Keep
-/// model choice, global tool/service enablement, sandbox and approvals intact.
+/// Validate the startup inputs required by the bare profile.
+///
+/// Check the workspace instruction roots that participate in repository trust,
+/// and the skill and plugin locations used by the standard host. Model choice,
+/// global tool/service enablement, sandbox and approvals are unchanged.
 ///
 /// # Errors
 /// Returns an error for unknown or unreadable inputs. Files are not locked:
