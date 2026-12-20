@@ -1,4 +1,101 @@
-# Inspect MCP server declarations
+# Use MCP servers in an OMS session
+
+OMS can discover and call tools on an operator-selected **local stdio** server
+or a **Streamable HTTP** server. The TUI and `oms exec` use the same session
+registry and permission checks. With no operator profile, MCP stays offline.
+Resources, prompts, OAuth and server-initiated sampling are not supported.
+
+## Connect your first server
+
+1. Declare the actual server in the user config (`$SAKANA_HOME/config.toml`,
+   normally `~/.sakana/config.toml`) or in `.sakana/config.toml` in the
+   workspace. For example, for an already running local MCP service:
+
+   ```toml
+   [runtime.mcp.servers.reference]
+   transport = "streamable-http"
+   url = "http://127.0.0.1:3659/mcp"
+   ```
+
+2. Outside the workspace, create a private operator profile. Pin the exact
+   declaration and list the tools the model may request; a repository
+   declaration alone never authorizes a connection or process. Example
+   `~/.config/oms/mcp.toml` for that **user** declaration:
+
+   ```toml
+   [[server]]
+   scope = "user"
+   name = "reference"
+   transport = "streamable-http"
+   url = "http://127.0.0.1:3659/mcp"
+   tools = ["lookup"]
+
+   # Optional: only this one exact argument object may run without a prompt.
+   [[server.allow]]
+   tool = "lookup"
+   arguments = { term = "manual" }
+   ```
+
+   For stdio, instead pin an absolute path and literal arguments in both
+   files: e.g. `transport = "stdio"`, `command = "/opt/manuals/bin/mcp-server"`,
+   `args = ["--format", "text"]`. Use only an installed program and arguments
+   you trust, including scripts and any files they load. No shell syntax is
+   expanded. The process uses the current OS sandbox, private protocol pipes,
+   no terminal and a clean environment. When confinement is unavailable the
+   server is refused, not run outside it.
+
+3. Start OMS with the profile. Use `/mcp` to see which servers were available
+   in this session and their advertised tool names. Multiple scopes/servers
+   may offer a tool with the same name; each receives a distinct provider-safe
+   name. Only tools enabled for the corresponding server are offered.
+
+   ```sh
+   oms --mcp-profile "$HOME/.config/oms/mcp.toml"
+   oms --mcp-profile "$HOME/.config/oms/mcp.toml" exec "Use reference to look up manual"
+   ```
+
+   In the TUI review the server, tool and **complete** arguments; **F8** grants
+   one call, **Enter/Esc** denies it. Headless runs cannot prompt: arguments
+   not exactly preapproved are refused. `arguments_json = '{"term":null}'`
+   can express JSON values TOML does not have. A timed-out tool call isn't
+   automatically retried; the remote service might have already processed it.
+
+## Trust, status and limits
+
+- In `scope = "workspace"`, use a matching workspace declaration AND the
+  independent operator profile. If the target changes, it stops matching
+  and is not contacted. Server credentials never come from the workspace.
+  Choose an absolute, regular operator-owned file outside all workspace
+  roots and shared temporary areas. On Unix its directories must not be
+  group/world-writable. Keep the profile private (`chmod 600` on Unix).
+- Windows and full-access sessions require `--mcp-profile-sha256 <digest>`
+  for the exact, independently reviewed profile bytes; this optional pin
+  can also be used in other modes. Obtain it once from your trusted copy
+  (e.g. `shasum -a 256` or `Get-FileHash -Algorithm SHA256`) and keep it in
+  the trusted launch command. Do not compute it automatically from an
+  unreviewed file at each start.
+- For remote hosts use HTTPS. Plain HTTP is limited to numeric loopback;
+  proxies, redirects and ambient credentials are not used. To authenticate,
+  pin e.g. `bearer_env = "OMS_MCP_REFERENCE_TOKEN"` **only in the operator
+  profile**, supply its value privately in the environment before launching,
+  and use a fixed HTTPS endpoint. Do not put a secret in a URL, arguments,
+  command line or config. Clients do not forward provider keys. A server
+  necessarily receives the token and arguments you authorize for it.
+- The registry belongs to one conversation binding, not all projects in the
+  process. Rebinding re-evaluates the current session's policy. Plan, side
+  questions and subagents do not inherit MCP. `--bare` and external engines
+  cannot use a profile. `--deny-network` denies HTTP transport.
+- `/mcp` shows discovery state, tool availability, or failure. It is not a
+  continuous remote health check. One unavailable server does not end a
+  session or disable healthy peers. Discovery has an eight-second budget
+  per server; calls have a thirty-second deadline. Results are ordinary
+  untrusted tool data (text/structured data), **not** system instructions;
+  embedded resources, tool annotations and server instructions are not
+  followed. Unsupported schemas/tools are reported without exposing them
+  for execution. Credentials, raw configuration and raw server errors are
+  not part of the status display.
+
+## Inspect declarations without connecting
 
 Use `oms mcp list` or `oms mcp list --json` to check which Model Context
 Protocol servers have been **declared** in your user and workspace config.
@@ -37,7 +134,7 @@ exit status; valid entries in other scopes (and other entries in a
 well-formed document) remain visible. Config files are limited to 1 MiB
 and each scope can declare up to 128 servers. An invalid server name is
 not echoed. No MCP discovery, connection, or agent tool invocation is
-implemented by this command; these are separate steps in #30.
+implemented by this offline command; start a session with a profile for that.
 
 ## Read the tool names on a trusted local server
 

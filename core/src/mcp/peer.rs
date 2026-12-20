@@ -1,0 +1,487 @@
+//! One live MCP transport owned by one authorized session. The peer cannot
+//! request sampling, resources, credentials, roots, or additional tool calls.
+
+use std::collections::BTreeSet;
+use std::io::{self, Write};
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, ensure, Result};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
+    Implementation, PaginatedRequestParams, ProtocolVersion,
+};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::{
+    async_rw::AsyncRwTransport, common::client_side_sse::NeverRetry,
+    streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport,
+};
+use rmcp::{ClientLifecycleMode, ClientServiceExt};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use super::{stdio, Endpoint};
+use crate::policy::Policy;
+
+const HANDSHAKE: Duration = Duration::from_secs(16);
+const LIST: Duration = Duration::from_secs(12);
+const CALL: Duration = Duration::from_secs(60);
+const MAX_FRAME: usize = 512 * 1024;
+const MAX_SCHEMA: usize = 32 * 1024;
+const MAX_CATALOG: usize = 1024 * 1024;
+const MAX_CALL: usize = 64 * 1024;
+const MAX_RESULT: usize = 64 * 1024;
+const MAX_TOOLS: usize = 256;
+const MAX_PAGES: usize = 16;
+
+// Do not derive Debug: an HTTP peer can hold a user-selected bearer token.
+pub(super) struct Client {
+    session: RunningService<RoleClient, ClientConfig>,
+    // Dropping the owner also tears down the confined child; it is not global.
+    _child: Option<stdio::ChildGuard>,
+    gate: Mutex<()>,
+    bearer: Option<String>,
+}
+
+fn identity() -> ClientConfig {
+    ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("oms", env!("CARGO_PKG_VERSION")),
+    )
+}
+
+fn lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+    }
+}
+
+// Use the existing ring provider explicitly for this client only. An opt-in
+// MCP session must not select a different TLS provider for OMS or its plugins.
+fn tls_config(https: bool) -> Result<rustls::ClientConfig> {
+    static TLS: OnceLock<Option<rustls::ClientConfig>> = OnceLock::new();
+    static PLAINTEXT: OnceLock<Option<rustls::ClientConfig>> = OnceLock::new();
+    (if https { &TLS } else { &PLAINTEXT })
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            if https {
+                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+                if roots.is_empty() {
+                    return None;
+                }
+            }
+            Some(
+                rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .ok()?
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+            )
+        })
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow!("MCP TLS trust store is unavailable"))
+}
+
+fn safe_env_name(name: &str) -> bool {
+    name.strip_prefix("OMS_MCP_")
+        .and_then(|s| s.strip_suffix("_TOKEN"))
+        .is_some_and(|alias| {
+            !alias.is_empty()
+                && alias.len() <= 128
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
+        && !crate::providers::api_key_envs()
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
+// Accept a literal RFC 6750 b64token, never other HTTP headers or configuration
+// values. It is private both in the SDK configuration and in our diagnostics.
+fn scoped_bearer(key: &str) -> Result<String> {
+    ensure!(safe_env_name(key), "invalid MCP credential selection");
+    let token = super::bearer_value(key).ok_or_else(|| anyhow!("MCP credential is unavailable"))?;
+    let base = token.trim_end_matches('=');
+    ensure!(
+        !base.is_empty()
+            && token.len() <= 8192
+            && base.bytes().all(|b| b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')),
+        "invalid MCP credential"
+    );
+    Ok(token.to_owned())
+}
+
+fn http_client(url: &str, bearer_env: Option<&str>) -> Result<(mcp_http::Client, Option<String>)> {
+    let parsed = mcp_http::Url::parse(url).map_err(|_| anyhow!("invalid MCP endpoint"))?;
+    ensure!(
+        parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "invalid MCP endpoint"
+    );
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("invalid MCP endpoint"))?;
+    let loopback = host
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    ensure!(
+        parsed.scheme() == "https"
+            || (parsed.scheme() == "http" && loopback && bearer_env.is_none()),
+        "MCP requires HTTPS outside loopback and for credentials"
+    );
+    let mut http = mcp_http::Client::builder()
+        .no_proxy()
+        .redirect(mcp_http::redirect::Policy::none())
+        .retry(mcp_http::retry::never())
+        .tls_backend_preconfigured(tls_config(parsed.scheme() == "https")?)
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(CALL);
+    let bearer = bearer_env.map(scoped_bearer).transpose()?;
+    if let Some(token) = &bearer {
+        let mut value = mcp_http::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| anyhow!("invalid MCP credential"))?;
+        value.set_sensitive(true);
+        let mut headers = mcp_http::header::HeaderMap::new();
+        headers.insert(mcp_http::header::AUTHORIZATION, value);
+        // This HTTP client belongs only to this exact MCP URL; redirects are
+        // disabled, and server-supplied resources or URIs are never followed.
+        http = http.default_headers(headers);
+    }
+    let client = http
+        .build()
+        .map_err(|_| anyhow!("cannot initialize MCP HTTP client"))?;
+    Ok((client, bearer))
+}
+
+// Kernel/MXC setup is synchronous. Keep it off a runtime worker; a queued
+// start whose session has gone away must not start a child. An already-running
+// OS setup drops its process guard upon return if the owner was cancelled.
+async fn start_stdio(
+    program: &Path,
+    args: &[String],
+    policy: &Policy,
+    cwd: &Path,
+) -> Result<stdio::ServerIo> {
+    let (program, args, policy, cwd) = (
+        program.to_owned(),
+        args.to_vec(),
+        policy.clone(),
+        cwd.to_owned(),
+    );
+    let cancelled = CancellationToken::new();
+    let _owner = cancelled.clone().drop_guard();
+    tokio::task::spawn_blocking(move || {
+        ensure!(!cancelled.is_cancelled(), "MCP server start cancelled");
+        let io = stdio::spawn_io(&program, &args, &policy, &cwd)
+            .map_err(|_| anyhow!("cannot start configured MCP server under the current policy"))?;
+        ensure!(!cancelled.is_cancelled(), "MCP server start cancelled");
+        Ok(io)
+    })
+    .await
+    .map_err(|_| anyhow!("cannot initialize MCP stdio transport"))?
+}
+
+pub(super) async fn connect(endpoint: &Endpoint, policy: &Policy, cwd: &Path) -> Result<Client> {
+    timeout(HANDSHAKE, async {
+        let (session, child, bearer) = match endpoint {
+            Endpoint::Stdio { program, args } => {
+                let io = start_stdio(program, args, policy, cwd).await?;
+                let transport = AsyncRwTransport::<RoleClient, _, _>::new(io.stdout, io.stdin)
+                    .with_max_line_length(MAX_FRAME);
+                let session = identity()
+                    .serve_with_lifecycle(transport, lifecycle())
+                    .await
+                    .map_err(|_| anyhow!("MCP stdio negotiation failed"))?;
+                (session, Some(io.guard), None)
+            }
+            Endpoint::Http { url, bearer_env } => {
+                ensure!(policy.allows_network(), "MCP network access is disabled");
+                let (endpoint, key) = (url.clone(), bearer_env.clone());
+                let (http, bearer) =
+                    tokio::task::spawn_blocking(move || http_client(&endpoint, key.as_deref()))
+                        .await
+                        .map_err(|_| anyhow!("cannot initialize MCP HTTP client"))??;
+                let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone())
+                    .max_concurrent_requests(1)
+                    .max_sse_event_size(MAX_FRAME)
+                    .max_json_response_size(MAX_FRAME)
+                    .max_error_response_size(0)
+                    .control_request_timeout(Duration::from_secs(1))
+                    .reinit_on_expired_session(false);
+                config.retry_config = Arc::new(NeverRetry::default());
+                let transport = StreamableHttpClientTransport::with_client(http, config);
+                let session = identity()
+                    .serve_with_lifecycle(transport, lifecycle())
+                    .await
+                    .map_err(|_| anyhow!("MCP HTTP negotiation failed"))?;
+                (session, None, bearer)
+            }
+        };
+        ensure!(
+            session
+                .peer_info()
+                .is_some_and(|info| info.capabilities.tools.is_some()),
+            "server does not advertise MCP tools"
+        );
+        Ok(Client {
+            session,
+            _child: child,
+            gate: Mutex::new(()),
+            bearer,
+        })
+    })
+    .await
+    .map_err(|_| anyhow!("MCP connection timed out"))?
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn contains_bearer(s: &str, bearer: Option<&str>) -> bool {
+    bearer.is_some_and(|token| s.contains(token))
+}
+
+// For already-built JSON arguments, test the wire budget without allocating
+// an unbounded second copy. serde_json aborts at the first over-budget write.
+fn fits_wire<T: Serialize>(value: &T, limit: usize) -> bool {
+    struct Budget(usize);
+    impl Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or_else(|| io::Error::other("limit"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget(limit), value).is_ok()
+}
+
+impl Client {
+    // A local observation, not an extra network probe. Stateless HTTP may
+    // have no open connection between operations.
+    pub(super) fn is_closed(&self) -> bool {
+        self.session.is_closed() || self.session.peer().is_transport_closed()
+    }
+
+    pub(super) async fn list(&self) -> Result<Vec<(String, Value)>> {
+        timeout(LIST, async {
+            let _permit = self.gate.lock().await;
+            let mut tools = Vec::new();
+            let mut names = BTreeSet::new();
+            let mut cursors = BTreeSet::new();
+            let mut bytes = 0usize;
+            let mut received = 0usize;
+            let mut params = None;
+            for _ in 0..MAX_PAGES {
+                let page = self
+                    .session
+                    .list_tools(params)
+                    .await
+                    .map_err(|_| anyhow!("MCP tool discovery failed"))?;
+                received += page.tools.len();
+                ensure!(received <= MAX_TOOLS, "too many MCP tools");
+                for tool in page.tools {
+                    let name = tool.name.into_owned();
+                    if contains_bearer(&name, self.bearer.as_deref()) {
+                        continue;
+                    }
+                    ensure!(
+                        valid_name(&name) && names.insert(name.clone()),
+                        "invalid or duplicate MCP tool name"
+                    );
+                    let schema = Value::Object(Arc::unwrap_or_clone(tool.input_schema));
+                    // The SDK frame limit already bounds the parsed schema.
+                    let encoded = serde_json::to_string(&schema)
+                        .map_err(|_| anyhow!("invalid MCP tool schema"))?;
+                    if encoded.len() > MAX_SCHEMA
+                        || contains_bearer(&encoded, self.bearer.as_deref())
+                    {
+                        continue;
+                    }
+                    bytes += name.len() + encoded.len();
+                    ensure!(bytes <= MAX_CATALOG, "MCP catalog exceeds the size limit");
+                    tools.push((name, schema));
+                }
+                let Some(cursor) = page.next_cursor else {
+                    return Ok(tools);
+                };
+                ensure!(
+                    cursor.len() <= 1024 && cursors.insert(cursor.clone()),
+                    "invalid MCP pagination"
+                );
+                params = Some(PaginatedRequestParams::default().with_cursor(Some(cursor)));
+            }
+            bail!("MCP catalog exceeds the page limit")
+        })
+        .await
+        .map_err(|_| anyhow!("MCP tool discovery timed out"))?
+    }
+
+    pub(super) async fn call(&self, name: &str, args: Map<String, Value>) -> Result<String> {
+        ensure!(
+            valid_name(name) && fits_wire(&args, MAX_CALL),
+            "invalid or oversized MCP call"
+        );
+        timeout(CALL, async {
+            let _permit = self.gate.lock().await;
+            let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+            // One call, never an automatic follow-up, task poll, or replay when
+            // a transport fails after sending. Dropping the SDK request signals
+            // cancellation, but does not imply its effects were rolled back.
+            let response = self
+                .session
+                .call_tool_once(params)
+                .await
+                .map_err(|_| anyhow!("MCP tool call failed"))?;
+            let CallToolResponse::Complete(result) = response else {
+                bail!("MCP tool requested an unsupported follow-up")
+            };
+            output(result, self.bearer.as_deref())
+        })
+        .await
+        .map_err(|_| anyhow!("MCP tool call timed out"))?
+    }
+}
+
+fn output(result: CallToolResult, bearer: Option<&str>) -> Result<String> {
+    ensure!(result.is_error != Some(true), "MCP tool reported an error");
+    let mut text = String::new();
+    let mut count = 0usize;
+    let mut push = |part: &str| -> Result<()> {
+        let separator = usize::from(count != 0);
+        ensure!(
+            text.len() + separator + part.len() <= MAX_RESULT,
+            "MCP result withheld"
+        );
+        if separator != 0 {
+            text.push('\n');
+        }
+        text.push_str(part);
+        count += 1;
+        Ok(())
+    };
+    for block in result.content {
+        // No URLs are followed and no embedded images, resources, prompts,
+        // metadata or server instructions are promoted into context.
+        match block.as_text() {
+            Some(value) => push(&value.text)?,
+            None => push("[non-text MCP content omitted]")?,
+        }
+    }
+    if let Some(data) = result.structured_content {
+        let encoded = serde_json::to_string(&data).map_err(|_| anyhow!("invalid MCP result"))?;
+        push(&encoded)?;
+    }
+    ensure!(!contains_bearer(&text, bearer), "MCP result withheld");
+    // Keep printable data and ordinary line breaks/tabs; terminals must not
+    // execute control sequences returned by the server.
+    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    ensure!(!contains_bearer(&text, bearer), "MCP result withheld");
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::ContentBlock;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn fixed_errors_and_dedicated_credential_names() {
+        for bad in [
+            "SAKANA_API_KEY",
+            "HOME",
+            "OMS_MCP__TOKEN",
+            "OMS_MCP_a_TOKEN",
+        ] {
+            assert!(!safe_env_name(bad));
+        }
+        assert!(safe_env_name("OMS_MCP_MY_DOCS_TOKEN"));
+    }
+
+    #[test]
+    fn exact_wire_budget_counts_serialized_arguments() {
+        let value = json!({"a":"abc\n"});
+        let bytes = serde_json::to_vec(&value).unwrap().len();
+        assert!(fits_wire(&value, bytes));
+        assert!(!fits_wire(&value, bytes - 1));
+    }
+
+    #[test]
+    fn result_returns_only_text_and_structured_data() {
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::text("receipt"),
+            ContentBlock::image("not exposed", "image/png"),
+        ]);
+        result.structured_content = Some(json!({"ok":true}));
+        assert_eq!(
+            output(result, None).unwrap(),
+            "receipt\n[non-text MCP content omitted]\n{\"ok\":true}"
+        );
+    }
+
+    #[test]
+    fn remote_errors_and_credential_echo_are_not_disclosed() {
+        let secret = "synthetic-example-token";
+        assert_eq!(
+            output(
+                CallToolResult::error(vec![ContentBlock::text("private remote failure")]),
+                None
+            )
+            .unwrap_err()
+            .to_string(),
+            "MCP tool reported an error"
+        );
+        for source in [
+            secret.to_owned(),
+            "synthetic-\u{1b}example-token".to_owned(),
+        ] {
+            assert_eq!(
+                output(
+                    CallToolResult::success(vec![ContentBlock::text(source)]),
+                    Some(secret)
+                )
+                .unwrap_err()
+                .to_string(),
+                "MCP result withheld"
+            );
+        }
+    }
+
+    #[test]
+    fn plaintext_is_loopback_only_and_never_takes_credentials() {
+        for (url, key) in [
+            ("http://example.invalid/mcp", None),
+            ("http://localhost/mcp", None),
+            ("http://127.0.0.1/mcp", Some("OMS_MCP_DOCS_TOKEN")),
+            ("https://placeholder:placeholder@example.invalid/mcp", None),
+            ("https://example.invalid/mcp?query", None),
+        ] {
+            assert!(http_client(url, key).is_err());
+        }
+    }
+}

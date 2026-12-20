@@ -31,6 +31,8 @@ use crate::spawn::{self, ClientSettings};
 /// Owns the terminal and the current conversation for the session loop.
 struct Runtime {
     app: App,
+    /// Immutable startup grants. A rebind builds a fresh session, not fresh approvals.
+    mcp_grants: Vec<sakanacode_core::mcp::ServerGrant>,
     convo: Conversation,
     screen: Screen,
     size: (u16, u16),
@@ -43,6 +45,7 @@ struct Runtime {
     models_rx: Option<mpsc::UnboundedReceiver<String>>,
     startup_update: Option<oneshot::Receiver<semver::Version>>,
     painted_update: Option<UpdatePaint>,
+    mcp_poll: bool,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     // Owned/polled here, not spawned: dropping it closes only this transport.
@@ -197,6 +200,12 @@ impl Runtime {
             _ => {}
         }
         self.app.sync_live_progress(&self.convo);
+        // Arm the next poll before the snapshot. A server finishing between
+        // drawing the frame and entering select cannot strand "connecting".
+        self.mcp_poll = self.app.mcp_status_open() && self.convo.mcp_connecting();
+        if self.app.mcp_status_open() {
+            self.app.refresh_mcp_status(self.convo.mcp_status());
+        }
         match &mut self.alt {
             Some(alt) => {
                 let app = &mut self.app;
@@ -267,6 +276,8 @@ impl Runtime {
         }
         let tick_active = self.app.needs_tick();
         let bg_poll = self.app.needs_background_poll();
+        // Only a visible connecting inventory polls. Normal idle terminals sleep.
+        let mcp_poll = self.mcp_poll;
         let resize_until = self.resize_hold.map(tokio::time::Instant::from_std);
         let feedback_until = self
             .app
@@ -364,6 +375,7 @@ impl Runtime {
             {
                 self.app.expire_feedback(std::time::Instant::now());
             },
+            () = tokio::time::sleep(Duration::from_millis(200)), if mcp_poll => {}
             _ = self.tick.tick(), if tick_active => self.app.on_tick(),
             () = tokio::time::sleep(Duration::from_millis(15)), if bg_poll => {
                 self.app.poll_background();
@@ -450,6 +462,7 @@ impl Runtime {
             Request::LoginPicker => self.login(None).await?,
             Request::Login { renew } => self.login(Some(renew)).await?,
             // A second `/usage` while one is in flight is answered by the first.
+            Request::McpStatus => self.app.open_mcp_status(self.convo.mcp_status()),
             Request::ShellJobs(None) => self.app.show_shell_jobs(&self.convo.shell_jobs()),
             Request::ShellJobStatus(id) => self
                 .app
@@ -592,15 +605,19 @@ impl Runtime {
     }
 
     fn agent_state_for(&self, client: LlmClient) -> sakanacode_core::agent::AgentState {
-        spawn::agent_state(
-            client,
-            &self.cwd,
+        interactive_agent(
+            spawn::agent_state(
+                client,
+                &self.cwd,
+                self.app.mode(),
+                self.allow_network,
+                self.engine.builder.clone(),
+                Arc::clone(&self.store),
+            ),
+            &self.mcp_grants,
             self.app.mode(),
             self.allow_network,
-            self.engine.builder.clone(),
-            Arc::clone(&self.store),
         )
-        .with_task_checklist()
     }
 
     /// `/clear`, Codex semantics: hard-wipe the terminal — visible screen AND
@@ -783,14 +800,7 @@ impl Runtime {
 
     /// A fresh conversation under the app's current mode.
     fn spawn(&self, client: LlmClient) -> Conversation {
-        spawn::spawn(
-            client,
-            &self.cwd,
-            self.app.mode(),
-            self.allow_network,
-            self.engine.builder.clone(),
-            Arc::clone(&self.store),
-        )
+        Conversation::spawn_unchecked(self.agent_state_for(client))
     }
 
     /// Reopen `session_id` under the app's current mode.
@@ -799,15 +809,7 @@ impl Runtime {
         client: LlmClient,
         session_id: String,
     ) -> Result<Conversation, OpenSessionError> {
-        spawn::respawn(
-            client,
-            &self.cwd,
-            self.app.mode(),
-            self.allow_network,
-            self.engine.builder.clone(),
-            session_id,
-            Arc::clone(&self.store),
-        )
+        Conversation::resume_unchecked(&session_id, self.agent_state_for(client))
     }
 
     /// Rebuild the conversation (same session id, current mode) and rebind
@@ -872,12 +874,36 @@ impl Runtime {
         Some(argv)
     }
 
+    /// An MCP decision is bound to this exact in-memory Conversation and request.
+    /// Do not steal an open picker or consume queued chat input as authorization.
+    async fn review_mcp(&mut self) -> Result<()> {
+        if self.mcp_grants.is_empty()
+            || self.alt.is_some()
+            || !self.app.can_show_mcp_approval()
+            || !self.term_rx.is_empty()
+        {
+            return Ok(());
+        }
+        let Some(request) = self.convo.mcp_approval() else {
+            return Ok(());
+        };
+        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        let result = super::mcp_approval::review(&self.convo, request, &mut self.term_rx).await;
+        self.screen.reset();
+        self.refresh_size();
+        if let Some(message) = result? {
+            self.app.note(message.to_string());
+        }
+        Ok(())
+    }
+
     /// The event loop, until a quit or an error.
     async fn event_loop(&mut self) -> Result<()> {
         loop {
             if self.app.should_quit {
                 return Ok(());
             }
+            self.review_mcp().await?;
             self.draw()?;
             progress::set(self.app.is_busy());
             status::set(self.app.status());
@@ -911,6 +937,21 @@ impl Runtime {
     }
 }
 
+/// Rebind the immutable operator profile only under a compatible policy.
+fn interactive_agent(
+    agent: sakanacode_core::agent::AgentState,
+    grants: &[sakanacode_core::mcp::ServerGrant],
+    mode: PermissionMode,
+    allow_network: bool,
+) -> sakanacode_core::agent::AgentState {
+    let agent = agent.with_task_checklist();
+    if grants.is_empty() || (mode == PermissionMode::FullAccess && !allow_network) {
+        agent
+    } else {
+        agent.with_mcp(grants.to_vec(), true)
+    }
+}
+
 /// Resolve account-specific catalog defaults only *after* deciding which
 /// session/provider is being opened. A failing default must not touch another
 /// provider's credentials or prevent resuming a working session.
@@ -937,12 +978,17 @@ pub(crate) async fn run(
     store: Arc<SessionStore>,
 ) -> Result<()> {
     let super::Launch {
+        mcp_grants,
         resume,
         allow_network,
         json,
     } = launch;
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
+    anyhow::ensure!(
+        mcp_grants.is_empty() || engine.label == "builtin",
+        "native MCP requires the built-in engine"
+    );
     let middleware_notes = super::middleware_notes(&cwd);
     let workspace_label = super::app::workspace_label(&cwd);
 
@@ -1038,25 +1084,25 @@ pub(crate) async fn run(
     // the input reader started by the launch picker is already paused above.
     // A named resume binds its session at spawn, exactly like the respawn
     // `/resume` performs later; everything else starts fresh.
-    let convo = match &resume {
-        super::Resume::Session(id) => spawn::respawn_with_trust(
-            client,
-            &cwd,
+    let convo = spawn::with_trust(&cwd, || {
+        let agent = interactive_agent(
+            spawn::agent_state(
+                client.clone(),
+                &cwd,
+                mode,
+                allow_network,
+                engine.builder.clone(),
+                Arc::clone(&store),
+            ),
+            &mcp_grants,
             mode,
             allow_network,
-            engine.builder.clone(),
-            id,
-            Arc::clone(&store),
-        ),
-        _ => spawn::spawn_with_trust(
-            client,
-            &cwd,
-            mode,
-            allow_network,
-            engine.builder.clone(),
-            Arc::clone(&store),
-        ),
-    }?;
+        );
+        match &resume {
+            super::Resume::Session(id) => Conversation::resume(id, agent),
+            _ => Conversation::spawn(agent),
+        }
+    })?;
     let session_id = convo.session_id().to_string();
 
     let guard = RawGuard::new()?;
@@ -1121,6 +1167,7 @@ pub(crate) async fn run(
     let size = crossterm::terminal::size()?;
     let mut rt = Runtime {
         app,
+        mcp_grants,
         convo,
         screen: Screen::new(),
         size,
@@ -1131,6 +1178,7 @@ pub(crate) async fn run(
         models_rx,
         startup_update: crate::update::check_at_launch(allow_network && !json),
         painted_update: None,
+        mcp_poll: false,
         quota_rx: None,
         side_request: None,
         tick,

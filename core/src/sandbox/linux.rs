@@ -97,14 +97,45 @@ pub fn confine(
     cwd: &Path,
     program: &str,
 ) -> anyhow::Result<Command> {
+    build_command(policy, home, cwd, program, Environment::Shell)
+}
+
+/// A pipe server receives no inherited environment and must not start under
+/// reduced workspace protection if the requested mount sandbox is unavailable.
+pub(super) fn confine_stdio(
+    policy: &Policy,
+    home: Option<&Path>,
+    cwd: &Path,
+    program: &str,
+) -> anyhow::Result<Command> {
+    build_command(policy, home, cwd, program, Environment::Isolated)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Environment {
+    Shell,
+    Isolated,
+}
+
+fn build_command(
+    policy: &Policy,
+    home: Option<&Path>,
+    cwd: &Path,
+    program: &str,
+    environment: Environment,
+) -> anyhow::Result<Command> {
     let ruleset = landlock::ruleset(policy, home)?;
     let exposed = exposed(policy).context("refusing to run: cannot check the sandbox")?;
+    anyhow::ensure!(
+        environment != Environment::Isolated || exposed.is_none(),
+        "the requested workspace sandbox is not available for a stdio server"
+    );
     if policy.protected_paths().is_empty() || exposed.is_some() {
         return landlocked(policy, ruleset, program);
     }
     // No descriptor: this kernel has no Landlock, and nothing would be enforced.
     let ruleset = Option::<OwnedFd>::from(ruleset).context("no Landlock ruleset was made")?;
-    bwrap::confine(policy, cwd, ruleset, program)
+    bwrap::confine(policy, cwd, ruleset, program, environment)
         .context("refusing to run: cannot build the sandbox")
 }
 

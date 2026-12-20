@@ -34,6 +34,9 @@ pub fn init() {
 fn dispatch(path: &Path) -> std::io::Result<fern::Dispatch> {
     Ok(fern::Dispatch::new()
         .level(log::LevelFilter::Info)
+        // SDK diagnostics may originate in an untrusted peer. Only OMS' fixed
+        // transport/status errors belong in the shareable application log.
+        .level_for("rmcp", log::LevelFilter::Off)
         .format(|out, message, record| {
             out.finish(format_args!(
                 "[{}][{}][{}] {message}",
@@ -105,6 +108,13 @@ mod tests {
         };
         record(log::Level::Debug, "left out");
         record(log::Level::Warn, "llm call failed");
+        logger.log(
+            &log::Record::builder()
+                .level(log::Level::Error)
+                .target("rmcp::transport")
+                .args(format_args!("synthetic remote detail"))
+                .build(),
+        );
         logger.flush();
 
         let log = std::fs::read_to_string(&path).unwrap();

@@ -70,7 +70,11 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    // Before the runtime below starts its threads.
+    // Before the runtime below starts any threads.
+    // Without a profile, discard these dedicated values rather than pass
+    // them on to an unrelated process. Only an enabled profile can use one.
+    // SAFETY: main has not spawned a runtime, worker or child.
+    unsafe { sakanacode_core::mcp::capture_bearers_before_threads(args.mcp_profile.is_some()) };
     tui::program_resume::take_token();
     if let Some(Command::Notes { cmd }) = args.command {
         return notes::run(cmd, args.cwd.as_deref(), args.json);
@@ -135,6 +139,25 @@ async fn run(args: Cli) -> Result<()> {
     // Absolute, once: the sandbox changes root before it enters the folder,
     // where a relative `-C project` would name `/project`.
     let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+    let mcp_grants = if let Some(profile) = args.mcp_profile.as_deref() {
+        anyhow::ensure!(
+            args.sandbox_mode() != cli::PermissionMode::FullAccess
+                || args.mcp_profile_sha256.is_some(),
+            "full-access MCP requires an explicit --mcp-profile-sha256 pin"
+        );
+        anyhow::ensure!(
+            !args.deny_network || args.sandbox_mode() != cli::PermissionMode::FullAccess,
+            "cannot enforce --deny-network for MCP in full-access mode; select a confined mode"
+        );
+        mcp::profile::load(
+            profile,
+            global_config_path().as_deref(),
+            &cwd,
+            args.mcp_profile_sha256.as_deref(),
+        )?
+    } else {
+        Vec::new()
+    };
     if args.bare {
         let resumed = match &args.command {
             Some(Command::Exec { resume_args, .. }) => resume_args.resume.is_some(),
@@ -205,6 +228,7 @@ async fn run(args: Cli) -> Result<()> {
                 engine,
                 headless::Options {
                     bare: args.bare,
+                    mcp_grants,
                     json: args.json,
                     output_last_message: args.output_last_message,
                     store: store.unwrap_or_else(|| open_store(args.json)),
@@ -292,6 +316,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    mcp_grants,
                     resume,
                     allow_network,
                     json: args.json,
@@ -308,6 +333,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    mcp_grants,
                     resume: tui::Resume::Fresh,
                     allow_network,
                     json: args.json,

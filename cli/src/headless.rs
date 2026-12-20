@@ -10,8 +10,8 @@
 //! `<session>.events.jsonl` beside the transcript, so metrics survive any
 //! pipe. Exit codes: 0 complete, 1 error, 130 interrupted.
 //!
-//! The core has no approval prompts — the sandbox [`Policy`] bound at spawn
-//! decides all tool access — so a headless run can never block on a human.
+//! A headless run never waits for a human: the sandbox [`Policy`] applies,
+//! and an explicitly enabled MCP call needs exact operator preapproval.
 //!
 //! This file owns only the RUN ORCHESTRATION (gates → spawn → submit →
 //! settle); the reusable pieces live in submodules so both stay small as the
@@ -66,6 +66,7 @@ pub fn startup_failure(error: &anyhow::Error) -> serde_json::Value {
 pub struct Options {
     /// Use the checked fresh-session entry point after validating the bare profile.
     pub bare: bool,
+    pub mcp_grants: Vec<sakanacode_core::mcp::ServerGrant>,
     /// Emit codex-aligned JSON Lines instead of human text.
     pub json: bool,
     /// Write the final assistant message to this path before exiting.
@@ -158,6 +159,10 @@ pub async fn run(
         builder: engine,
         label: engine_label,
     } = spawn::resolve_engine(engine.as_deref(), &cwd)?;
+    anyhow::ensure!(
+        opts.mcp_grants.is_empty() || engine_label == "builtin",
+        "native MCP requires the built-in engine"
+    );
     let model = client.model.clone();
     let named_or_cached = client.model_named
         || !sakanacode_core::model_catalog::model_ids_for(providers::selection(&model)?.0)
@@ -184,7 +189,15 @@ pub async fn run(
         engine,
         Arc::clone(&opts.store),
     );
-    let agent = agent.with_token_limit_recovery();
+    // Grants are resolved once, before starting a conversation. A script never
+    // waits for a terminal confirmation or inherits a prior process's approvals.
+    let mcp_enabled = !opts.mcp_grants.is_empty();
+    let agent = if mcp_enabled {
+        agent.with_mcp(std::mem::take(&mut opts.mcp_grants), false)
+    } else {
+        agent
+    }
+    .with_token_limit_recovery();
     let (mut convo, mut log) = if let Some(saved) = opts.resume.take() {
         let sidecars = saved.sidecars();
         let convo = Conversation::resume_headless(saved, agent)?;
@@ -195,6 +208,8 @@ pub async fn run(
             // Startup/configuration and provider preparation may have taken time.
             // Never turn a newly appearing rule into permission to omit it.
             sakanacode_core::bare::verify_startup(&cwd)?;
+            Conversation::spawn(agent)?
+        } else if mcp_enabled {
             Conversation::spawn(agent)?
         } else {
             Conversation::spawn_unchecked(agent)

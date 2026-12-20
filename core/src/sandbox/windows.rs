@@ -26,7 +26,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::OnceLock;
@@ -140,19 +140,6 @@ pub fn spawn(
     cwd: &Path,
     command_line: &str,
 ) -> anyhow::Result<Sandboxed> {
-    probe().map_err(|e| anyhow::anyhow!("refusing to run unsandboxed: {e}"))?;
-    anyhow::ensure!(
-        home.is_some(),
-        "refusing to run: cannot locate the home directory to protect its credentials"
-    );
-    // MXC would start the command in System32 instead, and report success.
-    anyhow::ensure!(
-        cwd.is_dir(),
-        "the working directory {} is not a folder",
-        cwd.display()
-    );
-    // Before the request reads what exists: a folder held now stays put.
-    let held = hold_against_rename(policy, home).context("refusing to run")?;
     let environment = std::env::vars_os()
         .filter(|(key, _)| {
             !providers::api_key_envs()
@@ -166,6 +153,105 @@ pub fn spawn(
             )
         })
         .collect();
+    let (child, stdin) = spawn_with_environment(policy, home, cwd, command_line, environment)?;
+    // The existing shell is noninteractive: EOF, never an open pipe.
+    drop(stdin);
+    Ok(child)
+}
+
+/// A pipe server gets the same containment and filesystem/network rules as
+/// the shell. Its input is retained for the configured protocol peer, not a
+/// terminal. No inherited user environment or shell command string is used.
+pub fn mcp_stdio(
+    policy: &Policy,
+    cwd: &Path,
+    program: &Path,
+    args: &[String],
+) -> anyhow::Result<(Sandboxed, tokio::fs::File)> {
+    let program = program.to_str().context("invalid executable name")?;
+    anyhow::ensure!(!program.contains('"'), "invalid executable name");
+    let mut line = format!(r#""{program}""#);
+    for arg in args {
+        line.push(' ');
+        push_argv(&mut line, arg);
+    }
+    anyhow::ensure!(
+        line.encode_utf16().count() < 32767,
+        "server command too long"
+    );
+    let environment = mcp_environment()?;
+    let (child, stdin) =
+        spawn_with_environment(policy, dirs::home_dir().as_deref(), cwd, &line, environment)?;
+    Ok((child, stdin.context("stdio server input unavailable")?))
+}
+
+/// ProcessContainer requires SYSTEMROOT and LOCALAPPDATA when a caller
+/// supplies its own complete block. Resolve the two directory names from the
+/// OS, not from the process's environment. Do not grant either path.
+pub fn mcp_environment() -> anyhow::Result<Vec<(String, String)>> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buf = [0u16; 512];
+    // SAFETY: the actual buffer length is passed to the Windows API.
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    anyhow::ensure!(len != 0 && len < buf.len(), "system directory unavailable");
+    let root = OsString::from_wide(&buf[..len]);
+    let local = dirs::data_local_dir().context("local application directory unavailable")?;
+    Ok(vec![
+        (
+            "SYSTEMROOT".to_owned(),
+            root.into_string()
+                .map_err(|_| anyhow::anyhow!("invalid system directory"))?,
+        ),
+        (
+            "LOCALAPPDATA".to_owned(),
+            local
+                .to_str()
+                .context("invalid local application directory")?
+                .to_owned(),
+        ),
+    ])
+}
+
+/// Quote a single native Windows argument, including empty arguments, embedded
+/// quotes and runs of backslashes. There is no intervening command shell.
+fn push_argv(line: &mut String, arg: &str) {
+    line.push('"');
+    let mut slashes = 0;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            slashes += 1;
+        } else {
+            let count = if ch == '"' { 2 * slashes + 1 } else { slashes };
+            line.extend(std::iter::repeat_n('\\', count));
+            line.push(ch);
+            slashes = 0;
+        }
+    }
+    line.extend(std::iter::repeat_n('\\', 2 * slashes));
+    line.push('"');
+}
+
+fn spawn_with_environment(
+    policy: &Policy,
+    home: Option<&Path>,
+    cwd: &Path,
+    command_line: &str,
+    environment: Vec<(String, String)>,
+) -> anyhow::Result<(Sandboxed, Option<tokio::fs::File>)> {
+    probe().map_err(|e| anyhow::anyhow!("refusing to run unsandboxed: {e}"))?;
+    anyhow::ensure!(
+        home.is_some(),
+        "refusing to run: cannot locate the home directory to protect its credentials"
+    );
+    // MXC would start the command in System32 instead, and report success.
+    anyhow::ensure!(
+        cwd.is_dir(),
+        "the working directory {} is not a folder",
+        cwd.display()
+    );
+    // Before the request reads what exists: a folder held now stays put.
+    let held = hold_against_rename(policy, home).context("refusing to run")?;
     let request = request(policy, home, cwd, command_line, environment);
     let mut process = v1::spawn(request, SpawnOptions::default()).map_err(|e| {
         anyhow::anyhow!("cannot start the sandbox (MXC); refusing to run unsandboxed: {e}")
@@ -174,17 +260,18 @@ pub fn spawn(
         .take_native_stdio()
         .context("take the sandbox's pipes")?
         .context("the sandbox (MXC) gave the command no pipes")?;
-    // Closed at once: a command that prompts gets end-of-file.
-    drop(stdio.stdin);
-    let reader = |pipe: Option<OwnedHandle>| {
+    let file = |pipe: Option<OwnedHandle>| {
         pipe.map(|pipe| tokio::fs::File::from_std(std::fs::File::from(pipe)))
     };
-    Ok(Sandboxed {
-        stdout: reader(stdio.stdout),
-        stderr: reader(stdio.stderr),
-        process,
-        _held: held,
-    })
+    Ok((
+        Sandboxed {
+            stdout: file(stdio.stdout),
+            stderr: file(stdio.stderr),
+            process,
+            _held: held,
+        },
+        file(stdio.stdin),
+    ))
 }
 
 /// The three path lists of the request enforcing `policy`.
@@ -609,6 +696,59 @@ mod tests {
             .tempdir_in(home.path())
             .unwrap();
         Some(Fixture { ws, home })
+    }
+
+    #[test]
+    fn stdio_environment_has_only_required_os_paths_and_quotes_literal_arguments() {
+        let names: BTreeSet<_> = mcp_environment()
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["SYSTEMROOT".to_owned(), "LOCALAPPDATA".to_owned()])
+        );
+        for (arg, expected) in [
+            ("", "\"\""),
+            ("two words", "\"two words\""),
+            ("one\"two", "\"one\\\"two\""),
+            (r"C:\end\", "\"C:\\end\\\\\""),
+        ] {
+            let mut quoted = String::new();
+            push_argv(&mut quoted, arg);
+            assert_eq!(quoted, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_server_uses_the_mxc_input_and_output_pipes() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let Some(f) = fixture() else { return };
+        let exe =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\findstr.exe");
+        let (mut child, mut input) = mcp_stdio(
+            &f.policy(),
+            f.ws.path(),
+            &exe,
+            &["/L".to_owned(), "fish".to_owned()],
+        )
+        .unwrap();
+        let mut output = child.take_stdout().unwrap();
+        input.write_all(b"ignored\r\nfish\r\n").await.unwrap();
+        input.flush().await.unwrap();
+        drop(input);
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            output.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.trim(), "fish");
+        assert_eq!(child.wait().await.unwrap(), 0);
     }
 
     #[test]

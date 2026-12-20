@@ -54,6 +54,10 @@ impl std::fmt::Debug for EngineBuilder {
 }
 
 impl EngineBuilder {
+    pub(crate) const fn is_builtin(&self) -> bool {
+        matches!(self.kind, EngineKind::Builtin)
+    }
+
     pub const fn builtin() -> Self {
         Self {
             kind: EngineKind::Builtin,

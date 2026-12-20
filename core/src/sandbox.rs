@@ -29,7 +29,7 @@ pub use windows::warning;
 #[cfg(target_os = "windows")]
 use windows::{confine, name};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{powershell_prefix, spawn};
+pub(crate) use windows::{mcp_environment, mcp_stdio, powershell_prefix, spawn, Sandboxed};
 
 /// What confines the shell under `policy` in `cwd`, proven by running a no-op
 /// there the way a confined tool call does; the error is why such calls are
@@ -135,6 +135,27 @@ pub fn command(policy: &Policy, cwd: &Path, program: &str) -> anyhow::Result<Com
     Ok(cmd)
 }
 
+/// An approved absolute stdio server, without inheriting the caller's environment.
+/// On Linux the inner step also receives an empty saved environment. The
+/// caller attaches only its protocol pipes; no terminal or shell is involved.
+#[cfg(not(windows))]
+pub(crate) fn stdio_command(policy: &Policy, cwd: &Path, program: &str) -> anyhow::Result<Command> {
+    #[cfg(not(target_os = "linux"))]
+    use self::confine as confined;
+    #[cfg(target_os = "linux")]
+    use linux::confine_stdio as confined;
+
+    let mut cmd = if policy.is_unrestricted() {
+        Command::new(program)
+    } else {
+        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("home directory unavailable"))?;
+        confined(policy, Some(&home), cwd, program)?
+    };
+    cmd.current_dir(cwd).env_clear();
+    detach_from_terminal(&mut cmd);
+    Ok(cmd)
+}
+
 /// No stdin and no controlling terminal: a command that prompts (`rm` on
 /// stdin, `openssl` on `/dev/tty`) fails at once instead of taking the CLI's
 /// keystrokes.
@@ -234,6 +255,36 @@ mod tests {
             .await
             .unwrap();
         assert!(out.status.success(), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn stdio_server_does_not_inherit_the_launch_environment() {
+        const MARKER: &str = "OMS_TEST_STDIO_SYNTHETIC_MARKER";
+        if std::env::var_os(MARKER).is_none() {
+            return again_with(&[(MARKER, "synthetic")]).await;
+        }
+        let ws = workspace();
+        for policy in [
+            Policy::read_only([ws.path().to_owned()]),
+            Policy::workspace_write([ws.path().to_owned()]),
+            Policy::full_access(),
+        ] {
+            let command = stdio_command(&policy, ws.path(), "/bin/sh");
+            if warning(&policy).is_some() {
+                assert!(command.is_err(), "no reduced-sandbox fallback for stdio");
+                continue;
+            }
+            let out = command
+                .unwrap()
+                .args(["-c", "test -z \"${OMS_TEST_STDIO_SYNTHETIC_MARKER+x}\""])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "ambient variable reached stdio server"
+            );
+        }
     }
 
     /// `doctor` names the backend these tests run under, once `bash` ran in it.
