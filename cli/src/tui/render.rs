@@ -45,9 +45,11 @@ pub(super) fn draw_frame_at<W: Write>(
     let idle_tail = App::compact_idle_tail_height(th);
     let editable = app.has_editable_draft();
     let normal_composer = app.permits_compact_tail();
-    // A banner is committed too, but is not an earlier conversation.
-    let settled_conversation =
-        normal_composer && !app.is_busy() && app.resumable_session().is_some();
+    let idle_composer = normal_composer && !app.is_busy();
+    let settled_conversation = idle_composer && app.resumable_session().is_some();
+    // Before the first turn the shell may already be at the bottom. Keep the
+    // selection in the rule for this menu only, without latching compact mode.
+    let startup_slash = idle_composer && !settled_conversation && app.has_inline_slash_menu();
     let shrinks = settled_conversation && screen.width_shrinks_with_history(tw);
     let supports_active_reflow = settled_conversation && Screen::supports_width(tw);
     let mut hold_reflow_footprint =
@@ -61,7 +63,9 @@ pub(super) fn draw_frame_at<W: Write>(
                     app.tail_height_with_layout(tw, th, false),
                 ));
     let mut compact = normal_composer
-        && (latch_compact || screen.wants_compact_tail(th, idle_tail, batch.lines.len()));
+        && (startup_slash
+            || latch_compact
+            || screen.wants_compact_tail(th, idle_tail, batch.lines.len()));
     hold_reflow_footprint |= supports_active_reflow
         && if editable {
             screen.active_width_only(size)
@@ -69,7 +73,10 @@ pub(super) fn draw_frame_at<W: Write>(
             screen.guarded_idle_width_only(size)
         };
     let paint = |app: &mut App, compact, short_both| {
-        let shallow_rule = if compact {
+        // A full-width rule above the caret would itself add reflow padding.
+        let shallow_rule = if startup_slash {
+            Some(Screen::safe_rule_width())
+        } else if compact {
             Screen::compact_top_rule(size, idle_tail, false).or_else(|| {
                 Screen::compact_top_rule(size, idle_tail, true)
                     .filter(|_| app.has_compact_idle_hint(tw))
@@ -365,9 +372,28 @@ mod tests {
             };
             paint(&mut app, &mut term);
             let resting = term.row;
-            typ(&mut app, "/");
+            let scrolled = term.scrolled.len();
+            for (key, draft) in [
+                (KeyCode::Char('/'), "› /"),
+                (KeyCode::Char('m'), "› /m"),
+                (KeyCode::Backspace, "› /"),
+                (KeyCode::Backspace, "› Ask OMS"),
+            ] {
+                app.on_term_event(k(key));
+                paint(&mut app, &mut term);
+                assert_eq!(term.row, resting, "after {draft}");
+                assert_eq!(term.scrolled.len(), scrolled, "after {draft}");
+                assert_eq!(term.rows[resting].trim_end(), draft);
+                if draft == "› /" {
+                    assert!(term.rows[resting - 1].contains("/help (1/"));
+                }
+            }
+
+            // The startup menu is always inline. Only a full viewport should
+            // still use the compact editor once we switch to a multiline draft.
+            app.on_term_event(crossterm::event::Event::Paste("first\nsecond".into()));
             paint(&mut app, &mut term);
-            let title = term.rows.iter().any(|row| row.contains("/help (1/"));
+            let title = term.rows.iter().any(|row| row.contains("Draft 2/2"));
             assert_eq!(
                 title, compact,
                 "idle chrome plus {history_rows} history rows"
