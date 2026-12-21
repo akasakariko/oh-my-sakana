@@ -78,7 +78,7 @@ enum QuotaMethod {
 /// Pay-as-you-go balance, in micro-USD.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PaygUsage {
-    pub available_amount_micro_usd: u64,
+    pub available_amount_micro_usd: i64,
 }
 
 /// A usage share of a limit that resets at `reset_at`. The Sakana AI API sends
@@ -1187,6 +1187,25 @@ mod tests {
                 .pay_as_you_go
                 .map(|payg| payg.available_amount_micro_usd),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn a_signed_prepaid_balance_preserves_subscription_usage() {
+        let quota: Quota = serde_json::from_value(serde_json::json!({
+            "billing_mode": "subscription",
+            "window_usage": {"usage_percent": 25.0},
+            "weekly_usage": {"usage_percent": 10.0},
+            "pay_as_you_go": {"available_amount_micro_usd": -10000}
+        }))
+        .unwrap();
+
+        assert_eq!(quota.billing_mode, BillingMode::Subscription);
+        assert_eq!(quota.window_usage.unwrap().usage_percent, 25.0);
+        assert_eq!(quota.weekly_usage.unwrap().usage_percent, 10.0);
+        assert_eq!(
+            i128::from(quota.pay_as_you_go.unwrap().available_amount_micro_usd),
+            -10_000
         );
     }
 

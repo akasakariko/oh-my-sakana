@@ -63,7 +63,9 @@ pub(super) fn lines(
     }
     if let Some(payg) = &quota.pay_as_you_go {
         let cents = payg.available_amount_micro_usd / 10_000;
-        let text = format!("${}.{:02}", cents / 100, cents % 100);
+        let sign = if cents < 0 { "-" } else { "" };
+        let cents = cents.unsigned_abs();
+        let text = format!("{sign}${}.{:02}", cents / 100, cents % 100);
         out.extend(panel_row(width, "Balance", text, value));
     }
     out
@@ -301,6 +303,30 @@ mod tests {
             flat(&quota, 80),
             ["    Plan        Pay-as-you-go", "    Balance     $12.34"]
         );
+    }
+
+    #[test]
+    fn signed_prepaid_balances_render_at_cent_precision() {
+        for (micro_usd, expected) in [
+            (-10_000_i64, "-$0.01"),
+            (-1_239_999, "-$1.23"),
+            (-9_999, "$0.00"),
+            (0, "$0.00"),
+            (10_000, "$0.01"),
+            (1_239_999, "$1.23"),
+            (i64::MIN, "-$9223372036854.77"),
+            (i64::MAX, "$9223372036854.77"),
+        ] {
+            let quota: Quota = serde_json::from_value(serde_json::json!({
+                "billing_mode": "subscription",
+                "window_usage": {"usage_percent": 25.0},
+                "pay_as_you_go": {"available_amount_micro_usd": micro_usd}
+            }))
+            .unwrap();
+            let rows = flat(&quota, 80);
+            assert!(rows[1].contains("Window") && rows[1].contains("25%"));
+            assert_eq!(rows[2], format!("    Balance     {expected}"));
+        }
     }
 
     #[test]
