@@ -28,6 +28,65 @@ enum LiveAnchor {
     },
 }
 
+/// A width-independent read position within settled prose. We only adopt
+/// this position when the *entire* rendered payload agrees after wrapping;
+/// a width-dependent Markdown transformation must not guess a new location.
+struct ProseOffset {
+    block: usize,
+    byte: usize,
+    payload: String,
+}
+
+impl ProseOffset {
+    fn body<'a>(row: &'a Line<'static>) -> impl Iterator<Item = char> + 'a {
+        // Assistant rows carry a synthetic reply gutter in the first span.
+        // OSC metadata is not display text. Inter-word spaces can disappear
+        // at a wrap boundary, so they do not participate in source offsets.
+        row.spans.iter().skip(1).flat_map(|span| {
+            markdown::split_link(span)
+                .0
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+        })
+    }
+
+    fn capture(block: usize, row: usize, rows: &[Line<'static>]) -> Option<Self> {
+        Self::body(rows.get(row)?).next()?;
+        let mut payload = String::new();
+        let mut byte = 0;
+        for (i, row_line) in rows.iter().enumerate() {
+            if i == row {
+                byte = payload.len();
+            }
+            payload.extend(Self::body(row_line));
+        }
+        Some(Self {
+            block,
+            byte,
+            payload,
+        })
+    }
+
+    fn matching_row(&self, rows: &[Line<'static>]) -> Option<usize> {
+        let mut original = self.payload.chars();
+        let mut byte = 0;
+        let mut matching = None;
+        for (i, row) in rows.iter().enumerate() {
+            let start = byte;
+            for ch in Self::body(row) {
+                if Some(ch) != original.next() {
+                    return None;
+                }
+                byte += ch.len_utf8();
+            }
+            if byte > start && start <= self.byte {
+                matching = Some(i);
+            }
+        }
+        original.next().is_none().then_some(matching).flatten()
+    }
+}
+
 /// The volatile part of the last painted frame. Once the reader detaches
 /// this is held, not rebuilt from the changing turn or the final Markdown.
 #[derive(Default)]
@@ -103,6 +162,16 @@ struct Settled {
 }
 
 impl Settled {
+    fn block_rows(&self, block: usize) -> Option<&[Line<'static>]> {
+        let i = self
+            .blocks
+            .binary_search_by_key(&block, |&(at, _)| at)
+            .ok()?;
+        let start = self.blocks[i].1;
+        let end = self.blocks.get(i + 1).map_or(self.rows.len(), |&(_, y)| y);
+        Some(&self.rows[start..end])
+    }
+
     fn row_for(&self, block: usize, row: usize) -> usize {
         let next = self.blocks.partition_point(|&(b, _)| b <= block);
         let Some((_, start)) = next.checked_sub(1).and_then(|i| self.blocks.get(i)) else {
@@ -146,6 +215,7 @@ pub(super) struct Scrollback {
     later_settled: Settled,
     later_live: LiveFrame,
     top: Option<Anchor>,
+    prose: Option<ProseOffset>,
     height: usize,
 }
 
@@ -163,6 +233,7 @@ impl Scrollback {
         if rows > 0 && target >= last {
             self.follow();
         } else if target != here {
+            self.prose = None;
             let anchor = self.anchor_for(target);
             self.top = Some(if let Anchor::Later(anchor) = anchor {
                 // The reader is now inside this newer volatile output, so
@@ -182,10 +253,33 @@ impl Scrollback {
 
     pub(super) fn follow(&mut self) {
         self.top = None;
+        self.prose = None;
         if let Some(first) = self.prior.first_mut() {
             // Reuse the original canonical prefix when returning to live.
             self.settled = std::mem::take(&mut first.settled);
             self.prior.clear();
+        }
+    }
+
+    fn settled_block_rows(&self, block: usize) -> Option<&[Line<'static>]> {
+        self.prior
+            .iter()
+            .map(|band| &band.settled)
+            .chain([&self.settled, &self.later_settled])
+            .find_map(|cache| cache.block_rows(block))
+    }
+
+    fn restore_prose_offset(&mut self) {
+        if let Some(offset) = &self.prose {
+            if let Some(row) = self
+                .settled_block_rows(offset.block)
+                .and_then(|rows| offset.matching_row(rows))
+            {
+                self.top = Some(Anchor::Block {
+                    block: offset.block,
+                    row,
+                });
+            }
         }
     }
 
@@ -421,6 +515,20 @@ impl App {
             view.later_live = LiveFrame::default();
         } else {
             if reflow {
+                if view.prose.is_none() {
+                    if let Some(Anchor::Block { block, row }) = view.top {
+                        // Deliberately narrow: consider single-source-line
+                        // assistant blocks only. Width-dependent output
+                        // still needs the exact display-payload check.
+                        if matches!(self.transcript.blocks().get(block), Some(Block::Assistant(source))
+                            if source.trim().lines().count() == 1)
+                        {
+                            view.prose = view
+                                .settled_block_rows(block)
+                                .and_then(|rows| ProseOffset::capture(block, row, rows));
+                        }
+                    }
+                }
                 for band in &mut view.prior {
                     let range = band.settled.range.clone();
                     self.refresh_fullscreen_settled(&mut band.settled, range, width, true);
@@ -432,6 +540,7 @@ impl App {
                 self.refresh_fullscreen_settled(&mut view.later_settled, later, width, true);
                 view.live.rewrap(width);
                 view.later_live.rewrap(width);
+                view.restore_prose_offset();
             }
             if advance {
                 self.extend_fullscreen_preview(&mut view, width);
@@ -617,6 +726,43 @@ mod tests {
         assert!(!latest.iter().any(|row| text(row).contains("**")));
         assert_eq!(app.composer.text, "keep this draft");
         assert_eq!(app.composer.cursor, 0);
+    }
+
+    #[tokio::test]
+    async fn a_settled_prose_anchor_keeps_the_same_words_across_width_round_trips() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        let paragraph = (0..1200)
+            .map(|i| {
+                if i % 11 == 0 {
+                    format!("[wd{i:04}](https://example.test/href-{i:04})")
+                } else {
+                    format!("wd{i:04}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        app.commit(Block::Assistant(paragraph));
+        app.fullscreen_rows(78, 17);
+        app.on_term_event(k(KeyCode::PageUp));
+        let wide = app.fullscreen_rows(78, 17);
+        let word = super::ProseOffset::body(&wide[0])
+            .take(6)
+            .collect::<String>();
+        assert!(word.starts_with("wd") && word.len() == 6, "{word:?}");
+
+        // At 38 columns, using the same wrapped-row ordinal instead would
+        // bring back a word hundreds of tokens earlier in the same block.
+        let narrow = app.fullscreen_rows(38, 17);
+        assert!(
+            super::ProseOffset::body(&narrow[0])
+                .collect::<String>()
+                .contains(&word),
+            "expected {word} on the first narrow row, got {:?}",
+            text(&narrow[0]),
+        );
+        assert_eq!(app.fullscreen_rows(78, 17), wide);
+        assert_eq!(app.fullscreen_rows(38, 17), narrow);
     }
 
     #[test]

@@ -25,6 +25,7 @@ import termios
 import threading
 import time
 
+from inline_grid import InlineGrid
 from login_picker import visible
 from provider_presets import ephemeral_tls, QuietHandler
 from pty_cleanup import close_pty_child
@@ -47,12 +48,13 @@ def remaining(deadline, limit, stage):
 class UpdatePty:
     """Bounded local CLI PTY. All observed output belongs to this one case."""
 
-    def __init__(self, master, label, deadline):
+    def __init__(self, master, label, deadline, columns):
         self.master = master
         self.label = label
         self.deadline = deadline
         self.stream = bytearray()
         self.sent_at = 0
+        self.columns = columns
 
     def send(self, data):
         remaining(self.deadline, 1, f"{self.label}: send input")
@@ -83,9 +85,20 @@ class UpdatePty:
                 raise AssertionError(f"{self.label}: PTY closed while waiting for {label}")
             self.stream.extend(data)
 
-    def see(self, label, *, timeout=12, matches=None):
+    def see(self, label, *, timeout=12, matches=None, at_caret=False):
         def ready():
             new = self.stream[self.sent_at:]
+            if at_caret:
+                # Fullscreen redraws changed cells, so after typing "!" the
+                # wire may contain only the new cell, not the whole draft.
+                # Require the complete new draft on the actual editor row.
+                if not new:
+                    return False
+                grid = InlineGrid(36, self.columns)
+                grid.feed(self.stream)
+                return (grid.cursor_visible
+                        and grid.lines()[grid.r].rstrip() == f"› {label}"
+                        and grid.c == 2 + len(label))
             return visible(new, label) if matches is None else matches(new)
         self.wait(ready, label, timeout=timeout)
 
@@ -104,7 +117,7 @@ def update_pty(binary, args, env, cwd, label, columns, deadline):
     try:
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, columns, 0, 0))
         os.set_blocking(master, False)
-        yield UpdatePty(master, label, deadline)
+        yield UpdatePty(master, label, deadline, columns)
     finally:
         checkpoint(f"{label}: begin teardown")
         close_pty_child(pid, master)
@@ -285,11 +298,11 @@ def exercise(binary, source, root, server, deadline):
         see("Use /login")
         see("loopback check started", timeout=3, matches=lambda _: len(server.requests) > count)
         paste("my unsent draft")
-        see("my unsent draft")
+        see("my unsent draft", at_caret=True)
         server.wait.set()
         quiet(see, stream)
         send(b"!")
-        see("my unsent draft!")
+        see("my unsent draft!", at_caret=True)
     server.wait = None
     count = len(server.requests)
     with launch("narrow terminal", columns=20) as (send, see, _, _, stream):

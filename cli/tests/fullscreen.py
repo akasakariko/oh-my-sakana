@@ -16,6 +16,7 @@ import pty
 import queue
 import re
 import select
+import signal
 import struct
 import subprocess
 import tempfile
@@ -92,7 +93,7 @@ class Responses(BaseHTTPRequestHandler):
                     return
                 send("response.output_text.delta", delta="\n\nDone.")
             else:
-                send("response.output_text.delta", delta=PRIOR.get(prompt, "piped-reply"))
+                send("response.output_text.delta", delta=self.server.replies.get(prompt, "piped-reply"))
             send("response.completed", response={
                 "usage": {"input_tokens": 37, "output_tokens": output_tokens, "total_tokens": 37 + output_tokens},
             })
@@ -133,11 +134,12 @@ def setup(root, server):
 
 
 @contextlib.contextmanager
-def fixture():
+def fixture(*, replies=None):
     with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(
         ("127.0.0.1", 0), Responses
     ) as server:
         server.requests, server.release_tail = queue.Queue(), threading.Event()
+        server.replies = PRIOR if replies is None else PRIOR | replies
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -508,6 +510,42 @@ def check_markdown_anchor(binary, emulator):
         assert server.requests.empty(), "browsing or typing unexpectedly submitted a turn"
 
 
+def check_settled_paragraph_resize(binary, emulator):
+    def words(state):
+        return re.findall(r"wd[0-9]{4}", "\n".join(state["live"]))
+
+    prompt, draft = "word corpus", "keep reading draft"
+    paragraph = " ".join(f"wd{i:04d}" for i in range(1200))
+    with fixture(replies={prompt: paragraph}) as (server, work, env), terminal(
+        binary, work, env, 78, 24, (), emulator
+    ) as ui:
+        ui.wait(caret_has("Ask OMS"), "wide historical composer")
+        ui.paste(prompt)
+        ui.wait(caret_has(prompt), "ask for the long settled paragraph")
+        ui.key(b"\r")
+        ui.wait(lambda s: has(s, "wd1199") and caret_has("Ask OMS")(s)
+                and not has(s, "esc interrupt"), "settle the whole paragraph")
+        assert list(user_prompts(server.requests.get(timeout=3))) == [prompt]
+        ui.key(PAGE_UP)
+        detached = ui.wait(lambda s: words(s) and not has(s, "wd1199")
+                           and has(s, "ctrl+end latest"), "read earlier in settled paragraph")
+        anchor = words(detached)[0]
+        ui.paste(draft)
+        held = ui.wait(caret_has(draft), "edit a draft while reading")
+        assert words(held)[0] == anchor
+        for columns in (38, 78):
+            ui.resize(columns, 24)
+            state = ui.wait(lambda s: caret_has(draft)(s) and "─" * columns in s["live"]
+                            and has(s, "ctrl+end latest"), f"reflow historical view to {columns} columns")
+            # The new wrapped row may start shortly before the old anchor
+            # word, but it must not jump to a different part of the paragraph.
+            actual = words(state)
+            assert anchor in actual[:8] and not has(state, "wd1199"), (
+                "reflow changed the settled reading position", columns, anchor, actual[:10],
+            )
+        assert server.requests.empty(), "editing/resizing unexpectedly submitted a turn"
+
+
 def check_terminal_resume(binary, emulator):
     prompt, answer = "fixture terminal resume", "piped-reply"
     advertised = re.compile(rb"\x1b\]7577;[^\x1b]*?:argv=([A-Za-z0-9+/=,]+):")
@@ -611,7 +649,15 @@ def check_pipes(binary):
                 assert events[-1]["type"] == "turn.completed", events
 
 
+def suite_timeout(_signum, _frame):
+    # Raise in Python so the active fixture closes/reaps its PTY instead
+    # of abruptly killing the test driver and skipping its cleanup.
+    raise TimeoutError("fullscreen PTY suite exceeded its 240-second bound")
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGALRM, suite_timeout)
+    signal.alarm(240)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--xterm", help="path to the installed @xterm/headless")
@@ -628,6 +674,7 @@ if __name__ == "__main__":
     check_stream(binary, emulator)
     check_wheel_after_stream_growth(binary, emulator)
     check_markdown_anchor(binary, emulator)
+    check_settled_paragraph_resize(binary, emulator)
     check_terminal_resume(binary, emulator)
     print("Fullscreen default, classic opt-out, shell restore, scroll hold/follow, resize, and pipes passed.")
 
