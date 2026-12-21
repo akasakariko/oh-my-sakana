@@ -115,10 +115,31 @@ pub enum Request {
         String,
         Vec<sakanacode_core::session::side_question::VisibleActivity>,
     ),
+    /// Retry ChatGPT discovery for the current /effort command.
+    RefreshEffort(String),
     /// Inspect the current binding's MCP status; never starts or calls a tool.
     McpStatus,
     /// Fetch the quota for the `/usage` panel.
     Usage,
+}
+
+/// Why inference is blocked pending a usable destination.
+pub(super) enum ProviderBlock {
+    ChooseModel(String),
+    ChatGptCatalog {
+        model: String,
+        binding: String,
+        message: String,
+    },
+}
+
+impl std::fmt::Display for ProviderBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::ChooseModel(message) | Self::ChatGptCatalog { message, .. } => message,
+        };
+        f.write_str(message)
+    }
 }
 
 /// The TUI state: composer, transcript, and the live turn.
@@ -148,7 +169,7 @@ pub struct App {
     /// [`ClientSettings::model_named`]).
     model_named: bool,
     /// Fresh unconfigured sessions can still choose a provider without sending inference.
-    pub(super) provider_blocked: Option<String>,
+    pub(super) provider_blocked: Option<ProviderBlock>,
     /// Reasoning effort sent with every request; `None` only when the model
     /// offers none. Changed with `/model`.
     effort: Option<String>,
@@ -351,7 +372,8 @@ impl App {
                     .collect();
                 if self.model_named && provider.excludes_model(slug) {
                     let message = format!("{current} is no longer available for this OpenRouter key. Use /model to select another model before sending a prompt.");
-                    self.provider_blocked.get_or_insert_with(|| message.clone());
+                    self.provider_blocked
+                        .get_or_insert_with(|| ProviderBlock::ChooseModel(message.clone()));
                     self.note(format!("· {message}"));
                 }
                 self.set_known_models(offered, Some(&current));
@@ -362,6 +384,16 @@ impl App {
 
     pub fn signed_out(&self) -> bool {
         self.pending_login.is_some()
+    }
+
+    fn can_retry_chatgpt_effort(&self) -> bool {
+        !self.signed_out()
+            && matches!(
+                &self.provider_blocked,
+                Some(ProviderBlock::ChatGptCatalog { model, binding, .. })
+                    if model == &self.model && sakanacode_core::providers::selection(model)
+                        .is_ok_and(|(p, _)| p.is_chatgpt() && p.session_key() == *binding)
+            )
     }
 
     pub(super) fn login_keeps_destination(&self) -> bool {

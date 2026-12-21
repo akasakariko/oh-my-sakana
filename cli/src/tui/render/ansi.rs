@@ -77,7 +77,9 @@ pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> (Stri
         out.push_str(CLOSE_LINK);
     }
     out.push_str(esc::RESET);
-    (out, usize::from(end))
+    // The trailing cell of a wide glyph can look blank in the buffer.
+    // x is the endpoint actually emitted, not just its last nonblank start.
+    (out, usize::from(x))
 }
 
 /// One `Line` as an ANSI string, clipped to `width`.
@@ -90,6 +92,12 @@ pub(super) fn row_to_ansi(buf: &Buffer, y: u16, links: &[Option<&str>]) -> (Stri
 /// producers pre-wrap to the width (markdown, user prompts, notices, the
 /// streamed window), so a stray over-wide line cannot desync row accounting.
 pub(super) fn line_to_ansi(line: &Line<'static>, width: u16) -> String {
+    line_to_ansi_with_width(line, width).0
+}
+
+/// Display columns actually encoded, including alignment and painted blanks,
+/// excluding SGR/OSC bytes. Both paths use the same clipping as the wire.
+pub(super) fn line_to_ansi_with_width(line: &Line<'static>, width: u16) -> (String, usize) {
     let line_paints_blank = line.style.bg.is_some_and(|c| c != Color::Reset)
         || line.style.add_modifier.intersects(BLANK_PAINTING_MODS);
     if line.alignment.is_none() && !line_paints_blank {
@@ -100,7 +108,7 @@ pub(super) fn line_to_ansi(line: &Line<'static>, width: u16) -> String {
     buffered_line_to_ansi(line, width)
 }
 
-fn buffered_line_to_ansi(line: &Line<'static>, width: u16) -> String {
+fn buffered_line_to_ansi(line: &Line<'static>, width: u16) -> (String, usize) {
     let area = Rect::new(0, 0, width.max(1), 1);
     let mut buf = Buffer::empty(area);
     let mut links = Vec::new();
@@ -118,18 +126,18 @@ fn buffered_line_to_ansi(line: &Line<'static>, width: u16) -> String {
     Paragraph::new(Line { spans, ..*line })
         .style(line.style)
         .render(area, &mut buf);
-    row_to_ansi(&buf, 0, &links).0
+    row_to_ansi(&buf, 0, &links)
 }
 
 /// Single-pass span encoder matching `buffered_line_to_ansi` byte-for-byte for
 /// ordinary left-aligned, unselected lines without control or zero-width chars.
-fn direct_line_to_ansi(line: &Line<'static>, width: u16) -> Option<String> {
+fn direct_line_to_ansi(line: &Line<'static>, width: u16) -> Option<(String, usize)> {
     let max_w = usize::from(width.max(1));
     let raw_bytes: usize = line.spans.iter().map(|s| s.content.len()).sum();
     let mut out = String::with_capacity(raw_bytes + 32);
     let mut style: Option<(Color, Color, Modifier)> = None;
     let mut active: Option<&str> = None;
-    let mut last_visible: (usize, Option<&str>) = (0, None);
+    let mut last_visible: (usize, Option<&str>, usize) = (0, None, 0);
     let mut col = 0usize;
 
     fn emit_transition<'a>(
@@ -181,11 +189,11 @@ fn direct_line_to_ansi(line: &Line<'static>, width: u16) -> Option<String> {
             out.push_str(slice);
             col += take;
             if paints_blank {
-                last_visible = (out.len(), active);
+                last_visible = (out.len(), active, col);
             } else {
                 let trimmed = slice.trim_end_matches(' ').len();
                 if trimmed > 0 {
-                    last_visible = (before + trimmed, active);
+                    last_visible = (before + trimmed, active, col - take + trimmed);
                 }
             }
             continue;
@@ -212,7 +220,7 @@ fn direct_line_to_ansi(line: &Line<'static>, width: u16) -> Option<String> {
             out.push_str(grapheme);
             col += gw;
             if grapheme != " " || paints_blank {
-                last_visible = (out.len(), active);
+                last_visible = (out.len(), active, col);
             }
         }
     }
@@ -222,7 +230,7 @@ fn direct_line_to_ansi(line: &Line<'static>, width: u16) -> Option<String> {
         out.push_str(CLOSE_LINK);
     }
     out.push_str(esc::RESET);
-    Some(out)
+    Some((out, last_visible.2))
 }
 
 fn terminal_url(url: &str) -> Option<&str> {
@@ -375,6 +383,40 @@ mod tests {
     }
 
     #[test]
+    fn delivered_cells_exclude_style_bytes_and_use_the_real_buffered_painter() {
+        let decorated = Line::from(vec![
+            Span::styled("A", Style::default().fg(Color::Rgb(1, 2, 3))),
+            Span::styled("界", Style::default().add_modifier(Modifier::BOLD)),
+        ]);
+        let (ansi, cells) = line_to_ansi_with_width(&decorated, 20);
+        assert!(ansi.len() > 20);
+        assert_eq!(cells, 3);
+        assert_eq!(
+            line_to_ansi_with_width(&Line::raw("界").right_aligned(), 20).1,
+            20
+        );
+        assert_eq!(line_to_ansi_with_width(&Line::raw("界A"), 1).1, 1);
+        let link =
+            crate::tui::markdown::render_markdown("[魚](https://example.com/long-target)", 40);
+        let (ansi, cells) = line_to_ansi_with_width(&link[0], 40);
+        assert!(ansi.contains("https://example.com/long-target"));
+        assert_eq!(cells, 2);
+        let control = Line::raw("界\tA\u{7}B");
+        let (ansi, cells) = line_to_ansi_with_width(&control, 20);
+        // This unstyled row contains only ordinary SGR transitions. Measure
+        // its emitted printable runs, not the original control-bearing spans.
+        let shown = ansi
+            .split('\x1b')
+            .filter_map(|part| {
+                part.strip_prefix('[')
+                    .map_or(Some(part), |s| s.split_once('m').map(|(_, text)| text))
+            })
+            .map(UnicodeWidthStr::width)
+            .sum::<usize>();
+        assert_eq!(cells, shown);
+    }
+
+    #[test]
     fn direct_encoder_matches_buffered_renderer_byte_for_byte() {
         let cases = [
             Line::raw(""),
@@ -421,7 +463,7 @@ mod tests {
         for line in &cases {
             for width in [1, 2, 3, 4, 7, 10, 40] {
                 assert_eq!(
-                    line_to_ansi(line, width),
+                    line_to_ansi_with_width(line, width),
                     buffered_line_to_ansi(line, width),
                     "width={width}, line={line:?}"
                 );

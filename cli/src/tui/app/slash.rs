@@ -268,7 +268,7 @@ impl App {
             return;
         };
         if let Some(message) = &self.provider_blocked {
-            if !matches!(
+            let can_run = matches!(
                 cmd.name,
                 "login"
                     | "model"
@@ -281,7 +281,8 @@ impl App {
                     | "mcp"
                     | "btw"
                     | "exit"
-            ) {
+            ) || (cmd.name == "effort" && self.can_retry_chatgpt_effort());
+            if !can_run {
                 self.note(format!("· {message}"));
                 return;
             }

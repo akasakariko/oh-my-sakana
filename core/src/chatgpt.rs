@@ -185,10 +185,60 @@ async fn rejected(response: Response) -> bool {
 pub(crate) async fn authorize(
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::RequestBuilder, crate::client::LlmError> {
-    let token = access_token()
+    // Preserve inference's existing non-retryable authorization errors.
+    authorize_request(request)
         .await
-        .map_err(|err| crate::client::LlmError::Other(err.to_string()))?;
-    Ok(request.bearer_auth(token))
+        .map_err(|err| crate::client::LlmError::Other(err.to_string()))
+}
+
+async fn authorize_request(request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+    Ok(request.bearer_auth(access_token().await?))
+}
+
+/// Mark an interrupted token exchange without classifying rejection, a bad
+/// response, or persistence failures as transport errors. Only discovery
+/// consumes this marker; inference must not start retrying token exchanges.
+#[derive(Debug)]
+struct RefreshTransport(reqwest::Error);
+
+impl std::fmt::Display for RefreshTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for RefreshTransport {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn refresh_send_error(error: reqwest::Error) -> anyhow::Error {
+    use std::error::Error as _;
+    use std::io::{Error as IoError, ErrorKind};
+
+    let interrupted = error.is_request()
+        && (error.is_timeout()
+            || std::iter::successors(error.source(), |&source| source.source())
+                .filter_map(|source| source.downcast_ref::<IoError>())
+                .any(|cause| {
+                    matches!(
+                        cause.kind(),
+                        ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionRefused
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::HostUnreachable
+                            | ErrorKind::NetworkDown
+                            | ErrorKind::NetworkUnreachable
+                            | ErrorKind::NotConnected
+                    )
+                }));
+    if interrupted {
+        RefreshTransport(error).into()
+    } else {
+        error.into()
+    }
 }
 
 async fn access_token() -> Result<String> {
@@ -252,7 +302,8 @@ async fn refresh(
             ("resource", RESOURCE),
         ])
         .send()
-        .await?;
+        .await
+        .map_err(refresh_send_error)?;
     let status = response.status();
     if !status.is_success() {
         if status.is_client_error() && rejected(response).await {
@@ -331,6 +382,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_distinguishes_send_timeout_from_invalid_response() {
+        let server = MockServer::start().await;
+        let old = Tokens {
+            access_token: "previous".into(),
+            refresh_token: "previous-refresh".into(),
+            id_token: None,
+            expires_at: 0,
+            refresh_expires_at: 1000,
+            scope: PLAN_SCOPE.into(),
+        };
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+            .mount(&server)
+            .await;
+        let client = http().unwrap();
+        let request = client
+            .post(server.uri())
+            .timeout(Duration::from_millis(100));
+        assert!(matches!(
+            refresh(request, "fixture", &old, 100).await,
+            Err(error) if error.is::<RefreshTransport>()
+        ));
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not JSON"))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            refresh(client.post(server.uri()), "fixture", &old, 100).await,
+            Err(error) if !error.is::<RefreshTransport>()
+        ));
+    }
+
+    #[tokio::test]
     async fn refresh_rotates_the_pair_and_distinguishes_revocation_from_outages() {
         let server = MockServer::start().await;
         let grant = serde_json::json!({
@@ -347,11 +432,13 @@ mod tests {
             scope: PLAN_SCOPE.into(),
         };
         let client = http().unwrap();
-        for status in [200, 400, 503] {
+        for status in [200, 400, 401, 403, 503] {
             let body = if status == 200 {
                 grant.clone()
-            } else {
+            } else if status == 400 {
                 serde_json::json!({"error":"invalid_grant"})
+            } else {
+                serde_json::json!({"error":"rejected"})
             };
             Mock::given(method("POST"))
                 .and(body_string_contains("grant_type=refresh_token"))
@@ -376,7 +463,7 @@ mod tests {
                     assert_eq!(new.scope, PLAN_SCOPE);
                 }
                 400 => assert!(result.unwrap().is_none()),
-                _ => assert!(result.is_err()),
+                _ => assert!(matches!(result, Err(error) if !error.is::<RefreshTransport>())),
             }
             server.reset().await;
         }
