@@ -402,6 +402,7 @@ mod tests {
             socket.set_read_timeout(deadline).unwrap();
             socket.set_write_timeout(deadline).unwrap();
         }
+        let parent_fd = parent.as_raw_fd();
         std::thread::scope(|scope| {
             let (start, started) = std::sync::mpsc::sync_channel(0);
             let subprocess = scope.spawn(move || {
@@ -409,11 +410,25 @@ mod tests {
                     return;
                 }
                 let fd = child.as_raw_fd();
-                let mut cmd = std::process::Command::new("/bin/true");
-                // In the pre-exec child, use only async-signal-safe one-byte IO.
-                // Hold the inherited descriptors until the parent verifies cleanup.
+                // Re-exec the guarded fixture with no case set: it is a no-op
+                // on both native platforms, without relying on a utility path.
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "session_archive::tests::fork_inheritance_child_fixture",
+                ])
+                .env_remove("OMS_ARCHIVE_SYNTHETIC_FORK_CASE");
+                // SAFETY: parent_fd and fd are distinct ends of the socket
+                // pair, both live at fork. The pre-exec child closes only its
+                // own inherited copy of the unused parent end, so a parent
+                // failure can produce EOF rather than waiting for the timeout.
+                // The parent retains its File ownership. The callback uses
+                // only async-signal-safe close/read/write and OS error codes.
                 unsafe {
                     cmd.pre_exec(move || {
+                        if libc::close(parent_fd) != 0 {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
                         if libc::write(fd, b"R".as_ptr().cast(), 1) != 1 {
                             return Err(io::Error::from_raw_os_error(libc::EIO));
                         }
