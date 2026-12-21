@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import pty
-import re
 import select
 import struct
 import sys
@@ -102,22 +101,35 @@ def fixture_workspace(root, server):
 
 def exercise(binary, root, server):
     work, env = fixture_workspace(root, server)
+    rows, columns = 32, 120
     pid, fd = pty.fork()
     if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         os.chdir(work)
         os.execve(binary, [binary], env)
     try:
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
-        buf = bytearray()
-        def wait(test, title):
+        grid = InlineGrid(rows, columns)
+        pending = bytearray()
+        sync_end = b"\x1b[?2026l"
+
+        def wait(test, title, *, forbidden=None):
             until = time.monotonic() + 25
+            clean = ""
             while time.monotonic() < until:
-                clean = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", buf).decode(errors="replace")
-                if test(clean):
-                    buf.clear()
-                    return
-                if select.select([fd], [], [], 0.06)[0]:
-                    buf.extend(os.read(fd, 65536))
+                if not select.select([fd], [], [], 0.06)[0]:
+                    continue
+                pending.extend(os.read(fd, 65536))
+                # A ratatui update may replace just a few cells in a line. Read
+                # full rendered rows, preserving earlier cells and comparing
+                # only after each complete synchronized frame.
+                while (end := pending.find(sync_end)) >= 0:
+                    end += len(sync_end)
+                    grid.feed(pending[:end])
+                    del pending[:end]
+                    clean = "\n".join(grid.lines())
+                    assert forbidden is None or forbidden not in clean, (title, clean)
+                    if test(clean):
+                        return
             raise AssertionError(f"Missing {title}: {clean[-650:]}")
 
         def see(label):
@@ -164,10 +176,12 @@ def exercise(binary, root, server):
         wait(lambda _: any(k == "Q_SIDE_HOLD" for k, _, _ in server.requests), "last side request")
         server.cancel_release.set()  # obsolete response must not fill the new panel
         server.main_finish.set()
-        see("MAIN_FINISHED_MARKER")  # main finished before held side response
+        wait(lambda text: "MAIN_FINISHED_MARKER" in text, "main finished before held side response",
+             forbidden="STALE_SIDE_MARKER")
         server.answer_release.set()
         wait(lambda text: "FINAL_SIDE_MARKER" in text and "Side tokens: 920 in / ? out" in text and
-             "STALE_SIDE_MARKER" not in text, "correct independent answer and partial usage")
+             "STALE_SIDE_MARKER" not in text, "correct independent answer and partial usage",
+             forbidden="STALE_SIDE_MARKER")
         os.write(fd, b"\x1b")
         see("UNSENT_DRAFT_CANARY")
 
@@ -236,7 +250,11 @@ def exercise_narrow(binary, root, server):
 
         def at_edit(*, before, after):
             line = grid.rows[grid.r]
-            return grid.cursor_visible and line.get(grid.c - 1) == before and line.get(grid.c) == after
+            next_cell = line.get(grid.c)
+            # An incremental renderer may explicitly blank a stale cell. Both
+            # unset and U+0020 are visually blank; a wide-cell continuation is not.
+            matches = next_cell in (None, " ") if after is None else next_cell == after
+            return grid.cursor_visible and line.get(grid.c - 1) == before and matches
 
         until(lambda: "Ask OMS" in caret_line(), "main editor")
         paste("PRIVATE_MAIN_NARROW")

@@ -116,6 +116,24 @@ class InlineGrid:
                     row[self.c + 1] = ""
                 self.c += width
 
+    @property
+    def buffer_type(self):
+        return "normal" if self._main is None else "alternate"
+
+    def resize(self, rows, columns):
+        """Resize a fixture grid without modeling terminal-specific reflow."""
+        def fit(grid):
+            resized = [{c: ch for c, ch in row.items() if c < columns}
+                       for row in grid[:rows]]
+            return resized + [{} for _ in range(rows - len(resized))]
+
+        self.rows = fit(self.rows)
+        self.r, self.c = min(self.r, rows - 1), min(self.c, columns - 1)
+        if self._main is not None:
+            grid, r, c, history = self._main
+            self._main = (fit(grid), min(r, rows - 1), min(c, columns - 1), history)
+        self.height, self.width = rows, columns
+
     def resize_columns(self, columns, *, rewrap):
         """Model both truncating terminals and a shrink that adds soft rows.
 

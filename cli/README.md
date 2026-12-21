@@ -31,14 +31,13 @@ oms module build guard/manifest.toml
 Running `oms` (or `oms resume`) opens the interactive terminal UI in the
 current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 
-Interactive sessions run inline on the main terminal screen without mouse
-capture. Finalized turns scroll into the terminal's native scrollback, while
-the prompt and status stay repainted in place at the bottom. Scroll, search,
-and select text natively with your terminal; use `/copy` to copy the entire
-last reply. Local clipboard tools confirm writes; over SSH (or without a local
-tool), OMS sends OSC 52, which your terminal must allow. Temporary views such
-as `Ctrl+O`, `/resume`, and `/login` briefly borrow the alternate screen and
-return to the main screen when closed.
+Interactive chat uses the alternate screen. The conversation scrolls above a
+fixed composer and status. Use the wheel or Page Up / Page Down to read older
+output without losing your place as replies arrive; Ctrl+End returns to live
+output. Exiting restores the previous shell screen and scrollback.
+Use `oms --classic` to run inline instead, with native terminal search and text
+selection. In either mode, `/copy` copies the last reply. Over SSH or without a
+local clipboard tool, this uses OSC 52, which the terminal must allow.
 
 When you approve a plan containing top-level numbered steps or Markdown task
 items, OMS shows a compact checklist. Numbered steps start pending. Explicit

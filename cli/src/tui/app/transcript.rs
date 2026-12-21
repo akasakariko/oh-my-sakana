@@ -599,7 +599,7 @@ impl Transcript {
 
     /// The only possible group still owned by the inline viewport. The
     /// flushed prefix, previous turns and other call kinds are immutable.
-    fn open_group_from(&self) -> usize {
+    pub(super) fn open_group_from(&self) -> usize {
         let end = self.blocks.len();
         let Some(kind) = self.blocks.last().and_then(file_group) else {
             return end;
@@ -633,7 +633,26 @@ impl Transcript {
         live: bool,
     ) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        let mut at = from;
+        self.visit_lines(from..to, width, recent, cwd, live, |_, rows| {
+            lines.extend(rows);
+        });
+        lines
+    }
+
+    /// Walk logical display blocks (a collapsed tool run is one block).
+    /// Fullscreen retains their start offsets to restore the same source
+    /// block after a terminal resize, without changing the classic watermark.
+    pub(super) fn visit_lines(
+        &self,
+        range: std::ops::Range<usize>,
+        width: u16,
+        recent: &[(String, String)],
+        cwd: &Path,
+        live: bool,
+        mut visit: impl FnMut(usize, Vec<Line<'static>>),
+    ) {
+        let mut at = range.start;
+        let to = range.end;
         let mut breaks = self.turn_breaks[self.turn_breaks.partition_point(|&b| b <= at)..]
             .iter()
             .copied()
@@ -649,38 +668,32 @@ impl Transcript {
                     .take_while(|b| file_group(b) == Some(kind))
                     .count();
                 if len >= 2 {
-                    if live && self.expanded_live == Some(at) {
+                    let rows = if live && self.expanded_live == Some(at) {
+                        let mut rows = Vec::new();
                         let skipped = len.saturating_sub(MAX_LIVE_FILE_CARDS);
                         if skipped > 0 {
-                            lines.push(Line::raw(format!(
+                            rows.push(Line::raw(format!(
                                 "  {skipped} earlier calls · ctrl+o for all"
                             )));
                         }
                         for block in &self.blocks[at + skipped..at + len] {
-                            lines.extend(render_block(block, false, width, recent, cwd));
+                            rows.extend(render_block(block, false, width, recent, cwd));
                         }
+                        rows
                     } else {
-                        lines.extend(render_file_group(
-                            kind,
-                            &self.blocks[at..at + len],
-                            width,
-                            cwd,
-                        ));
-                    }
+                        render_file_group(kind, &self.blocks[at..at + len], width, cwd)
+                    };
+                    visit(at, rows);
                     at += len;
                     continue;
                 }
             }
-            lines.extend(render_block(
-                &self.blocks[at],
-                self.opens_reply(at),
-                width,
-                recent,
-                cwd,
-            ));
+            visit(
+                at,
+                render_block(&self.blocks[at], self.opens_reply(at), width, recent, cwd),
+            );
             at += 1;
         }
-        lines
     }
 
     fn live_file_lines(&self, width: u16, cwd: &Path) -> Vec<Line<'static>> {
@@ -782,6 +795,13 @@ impl App {
         width: u16,
         text_rows: usize,
     ) -> Vec<Line<'static>> {
+        let mut out = self.live_transcript_lines(width, text_rows);
+        out.extend(self.activity_lines(width));
+        out
+    }
+
+    /// The scrolling part of the running reply, without fixed composer chrome.
+    pub(super) fn live_transcript_lines(&self, width: u16, text_rows: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
 
         // The in-flight reply streams under the committed blocks, so it reads
@@ -862,7 +882,6 @@ impl App {
                 out.extend(wrapped.into_iter().skip(start));
             }
         }
-        out.extend(self.activity_lines(width));
         out
     }
 

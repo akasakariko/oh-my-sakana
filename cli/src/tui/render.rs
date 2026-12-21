@@ -10,6 +10,7 @@
 
 mod ansi;
 mod esc;
+mod fullscreen;
 mod screen;
 
 use std::io::Write;
@@ -19,6 +20,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use super::app::App;
+pub(super) use fullscreen::draw_fullscreen;
 pub(super) use screen::Screen;
 
 /// One frame with the size injected (cached from resize events, or testable

@@ -161,8 +161,7 @@ oms resume --last                # Resume the latest session
 oms exec "Explain this project"  # Run one task and exit
 ```
 
-Interactive sessions run inline in the terminal's native scrollback (no alternate screen or mouse capture), so scrolling, searching, and text selection work natively in your terminal; `/copy` copies the whole last reply.
-Enter `/help` in an interactive session to see commands and shortcuts.
+Interactive chat opens fullscreen. Scroll through the conversation with the mouse wheel or Page Up / Page Down; Ctrl+End returns to live output. The composer and status stay at the bottom. Exiting restores the shell. Use `oms --classic` for native terminal scrollback, selection and search, or `/copy` to copy the last reply in either mode.
 
 ## Interactive commands
 

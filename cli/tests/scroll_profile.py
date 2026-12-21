@@ -194,7 +194,7 @@ def cli(binary, root, port):
         os.chdir(work)
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, PTY_COLUMNS, 0, 0))
         os.write(1, SHELL_MARKER + b"\n")  # previous command on this same PTY
-        os.execve(binary, [binary, "--no-web-search", "resume", "--last"], env)
+        os.execve(binary, [binary, "--classic", "--no-web-search", "resume", "--last"], env)
     try:
         yield Frames(fd), launched
     finally:

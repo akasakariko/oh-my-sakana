@@ -206,7 +206,8 @@ def exercise(binary, source, root, server, deadline):
 
     @contextlib.contextmanager
     def geometry(label):
-        with update_pty(str(exe), [], env, work[0], label, 132, deadline) as pty:
+        # These wire assertions describe the complete classic composer paint.
+        with update_pty(str(exe), ["--classic"], env, work[0], label, 132, deadline) as pty:
             yield pty.stream, pty.wait, pty.submit, pty.master
 
     def offer(see):

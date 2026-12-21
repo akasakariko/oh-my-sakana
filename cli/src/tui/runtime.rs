@@ -2,6 +2,7 @@
 //! between them. Owns what the app cannot do itself — respawning the
 //! session, and full-screen flows such as the session selector and editor.
 
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,10 +22,10 @@ use super::app::{App, Block, ProviderBlock, Request};
 use super::notice::Notice;
 use super::program_resume;
 use super::progress;
-use super::render::{draw_exit_frame_at, draw_frame_at, Screen};
+use super::render::{draw_exit_frame_at, draw_frame_at, draw_fullscreen, Screen};
 use super::session_picker;
 use super::status;
-use super::terminal::{AltScreen, RawGuard, TerminalGuard};
+use super::terminal::{draw_chat_synced, AltScreen, RawGuard, TerminalGuard, Tui};
 use super::theme;
 use crate::cli::{self, PermissionMode};
 use crate::mcp_admission::{McpAdmission, PolicyDenial};
@@ -37,6 +38,10 @@ struct Runtime {
     mcp_profile: McpAdmission,
     convo: Conversation,
     screen: Screen,
+    /// Only owned by interactive fullscreen chat. Pickers can temporarily
+    /// paint the same physical buffer, invalidating this terminal's diff.
+    fullscreen: Option<Tui>,
+    repaint_fullscreen: bool,
     size: (u16, u16),
     guard: RawGuard,
     /// Borrowed alternate screen while the Ctrl+O tool viewer is open.
@@ -222,7 +227,7 @@ impl Runtime {
             (true, false) => {
                 // Wipe the tail before the alt screen takes over; returning
                 // from Ctrl+O repaints it cleanly from the same row.
-                self.screen.erase_tail(&mut std::io::stdout().lock())?;
+                self.erase_classic_tail()?;
                 self.alt = Some(AltScreen::enter()?);
             }
             (false, true) => self.close_alt(),
@@ -245,8 +250,23 @@ impl Runtime {
     fn close_alt(&mut self) {
         self.alt = None;
         self.resize_hold = None;
-        self.screen.reset();
+        self.invalidate_chat();
         self.refresh_size();
+    }
+
+    fn erase_classic_tail(&mut self) -> Result<()> {
+        if self.fullscreen.is_none() {
+            self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        }
+        Ok(())
+    }
+
+    /// After a picker, editor or suspend, no prior cells or consent cues
+    /// can be assumed to describe what's actually visible.
+    fn invalidate_chat(&mut self) {
+        self.screen.reset();
+        self.repaint_fullscreen = true;
+        self.painted_update = None;
     }
 
     /// One chat frame, unless a resize debounce is holding repaints.
@@ -255,16 +275,33 @@ impl Runtime {
             Some(until) if std::time::Instant::now() < until => Ok(()),
             _ => {
                 self.resize_hold = None;
-                draw_frame_at(
-                    &mut self.app,
-                    &mut self.screen,
-                    &mut std::io::stdout().lock(),
-                    self.size,
-                )?;
-                self.painted_update = self.app.update_selection().map(|selection| UpdatePaint {
-                    size: self.size,
-                    selection,
-                });
+                let size = if let Some(terminal) = &mut self.fullscreen {
+                    if self.repaint_fullscreen {
+                        terminal.clear()?;
+                        self.repaint_fullscreen = false;
+                    }
+                    let app = &mut self.app;
+                    let mut size = self.size;
+                    draw_chat_synced(terminal, |frame| {
+                        let area = frame.area();
+                        size = (area.width, area.height);
+                        app.check_update_viewport(size);
+                        draw_fullscreen(app, frame);
+                    })?;
+                    size
+                } else {
+                    draw_frame_at(
+                        &mut self.app,
+                        &mut self.screen,
+                        &mut std::io::stdout().lock(),
+                        self.size,
+                    )?;
+                    self.size
+                };
+                self.painted_update = self
+                    .app
+                    .update_selection()
+                    .map(|selection| UpdatePaint { size, selection });
                 Ok(())
             }
         }
@@ -382,7 +419,7 @@ impl Runtime {
                 // Whatever the terminal holds now, it may not be ours.
                 Some(()) => {
                     self.advertised = None;
-                    self.screen.reset();
+                    self.invalidate_chat();
                     if let Some(alt) = &mut self.alt {
                         let _ = alt.clear();
                     }
@@ -482,14 +519,14 @@ impl Runtime {
             Request::Update(version) => {
                 // Manual update owns stdout/stderr for download progress. Resume
                 // this same session regardless of the install outcome.
-                self.screen.erase_tail(&mut std::io::stdout().lock())?;
+                self.erase_classic_tail()?;
                 self.input.pause();
                 super::terminal::restore();
                 let result = crate::update::install_confirmed(&version).await;
                 let resumed = self.guard.resume();
                 self.input.resume();
                 resumed?;
-                self.screen.reset();
+                self.invalidate_chat();
                 self.refresh_size();
                 self.app
                     .note(crate::update::install_notice(&version, result));
@@ -614,7 +651,7 @@ impl Runtime {
         if self.alt.is_some() {
             self.close_alt();
         }
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        self.erase_classic_tail()?;
         AltScreen::enter()
     }
 
@@ -624,7 +661,7 @@ impl Runtime {
         while self.term_rx.try_recv().is_ok() {}
         self.input.resume();
         self.resize_hold = None;
-        self.screen.reset();
+        self.invalidate_chat();
         self.refresh_size();
     }
 
@@ -769,7 +806,12 @@ impl Runtime {
     /// and forgets the painted state, so the next draw flushes that banner as
     /// the fresh header from the top row.
     fn clear(&mut self) -> Result<()> {
-        self.screen.hard_clear(&mut std::io::stdout().lock())?;
+        if self.fullscreen.is_some() {
+            // Reset only the alternate viewport, never purge the user's shell.
+            self.invalidate_chat();
+        } else {
+            self.screen.hard_clear(&mut std::io::stdout().lock())?;
+        }
         self.convo = self.spawn(self.client()?);
         self.app.set_session_id(self.convo.session_id().to_string());
         self.app.rebind(self.convo.submitter());
@@ -782,7 +824,7 @@ impl Runtime {
     /// Nothing is sent here: the composer is the user's prompt, and Enter is
     /// what sends it.
     fn edit(&mut self, seed: &str) -> Result<()> {
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        self.erase_classic_tail()?;
         self.input.pause();
         super::terminal::restore();
         let outcome = super::editor::open_editor(seed);
@@ -791,7 +833,7 @@ impl Runtime {
         while self.term_rx.try_recv().is_ok() {}
         self.input.resume();
         self.resize_hold = None;
-        self.screen.reset();
+        self.invalidate_chat();
         self.refresh_size();
         resume_res?;
         match outcome {
@@ -844,7 +886,7 @@ impl Runtime {
         if self.alt.is_some() {
             self.close_alt();
         }
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        self.erase_classic_tail()?;
         let picked = {
             let mut guard = AltScreen::enter()?;
             session_picker::run(
@@ -863,7 +905,7 @@ impl Runtime {
         while self.term_rx.try_recv().is_ok() {}
         self.input.resume();
         self.resize_hold = None;
-        self.screen.reset();
+        self.invalidate_chat();
         self.refresh_size();
         if let Purpose::Archive | Purpose::Restore = context {
             match picked? {
@@ -1071,9 +1113,9 @@ impl Runtime {
         let Some(request) = self.convo.mcp_approval() else {
             return Ok(());
         };
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        self.erase_classic_tail()?;
         let result = super::mcp_approval::review(&self.convo, request, &mut self.term_rx).await;
-        self.screen.reset();
+        self.invalidate_chat();
         self.refresh_size();
         if let Some(message) = result? {
             self.app.note(message.to_string());
@@ -1114,12 +1156,15 @@ impl Runtime {
         if self.alt.is_some() {
             self.close_alt();
         }
-        let _ = draw_exit_frame_at(
-            &mut self.app,
-            &mut self.screen,
-            &mut std::io::stdout().lock(),
-            self.size,
-        );
+        if self.fullscreen.is_none() {
+            let _ = draw_exit_frame_at(
+                &mut self.app,
+                &mut self.screen,
+                &mut std::io::stdout().lock(),
+                self.size,
+            );
+        }
+        drop(self.fullscreen);
         drop(self.convo);
         drop(self.guard);
         self.app
@@ -1180,11 +1225,16 @@ pub(crate) async fn run(
     store: Arc<SessionStore>,
 ) -> Result<()> {
     let super::Launch {
+        classic,
         mcp_profile,
         resume,
         allow_network,
         json,
     } = launch;
+    // Requiring *both* ends to be terminals matters: a redirected stdout
+    // must never receive alternate-screen escapes, even with a live stdin.
+    let use_fullscreen =
+        !classic && !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     anyhow::ensure!(
@@ -1214,7 +1264,7 @@ pub(crate) async fn run(
                 super::Resume::Fresh
             } else {
                 let mut picker_guard = TerminalGuard::new()?;
-                input = Some(super::input::spawn_thread(term_tx.clone()));
+                input = Some(super::input::spawn_thread(term_tx.clone(), use_fullscreen));
                 let picked = session_picker::run(
                     &mut picker_guard,
                     &mut term_rx,
@@ -1339,7 +1389,14 @@ pub(crate) async fn run(
     })?;
     let session_id = convo.session_id().to_string();
 
-    let guard = RawGuard::new()?;
+    let guard = RawGuard::new(use_fullscreen)?;
+    let fullscreen = if use_fullscreen {
+        Some(Tui::new(ratatui::backend::CrosstermBackend::new(
+            std::io::stdout(),
+        ))?)
+    } else {
+        None
+    };
     let input = match input {
         Some(input) => {
             // Drain any stray key release or double-Esc from closing the
@@ -1348,7 +1405,7 @@ pub(crate) async fn run(
             input.resume();
             input
         }
-        None => super::input::spawn_thread(term_tx.clone()),
+        None => super::input::spawn_thread(term_tx.clone(), use_fullscreen),
     };
 
     let (selected, _) = sakanacode_core::providers::selection(&settings.model)?;
@@ -1364,6 +1421,7 @@ pub(crate) async fn run(
         settings,
         Arc::clone(&store),
     );
+    app.set_fullscreen(use_fullscreen);
     // Before the notes below: the replay resets the transcript, so anything
     // committed first would be wiped.
     if matches!(resume, super::Resume::Session(_)) {
@@ -1404,6 +1462,8 @@ pub(crate) async fn run(
         mcp_profile,
         convo,
         screen: Screen::new(),
+        fullscreen,
+        repaint_fullscreen: true,
         size,
         guard,
         alt: None,

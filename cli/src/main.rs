@@ -311,6 +311,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume,
                     allow_network,
@@ -328,6 +329,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume: tui::Resume::Fresh,
                     allow_network,

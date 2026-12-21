@@ -1,11 +1,10 @@
 //! Terminal lifecycle + panic safety.
 //!
-//! Chat runs on the main screen under [`RawGuard`] (raw mode + bracketed paste,
-//! no alternate screen and no mouse capture), so the terminal handles scrolling
-//! and selection natively. The standalone launch picker (`oms resume`) uses
-//! [`TerminalGuard`], while in-session views (`Ctrl+O`, `/resume`, `/login`)
-//! borrow [`AltScreen`]. A panic hook restores the terminal before printing, so
-//! a panic can never leave raw mode or the alternate screen active.
+//! [`RawGuard`] owns the chat lifecycle: fullscreen uses the alternate screen
+//! with mouse input, while classic shares the main buffer and leaves scrolling
+//! and selection to the terminal. The standalone launch picker (`oms resume`)
+//! owns its own [`TerminalGuard`]; in-session views use [`AltScreen`]. A panic
+//! hook restores the terminal before printing.
 //!
 //! While any guard is active, STDERR IS REDIRECTED to the log file
 //! ([`crate::logger::path`]): any `eprintln!` from the core or a dependency
@@ -19,10 +18,12 @@ use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
+#[cfg(windows)]
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
-    EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, Clear, ClearType,
+    EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Frame, Terminal};
@@ -88,7 +89,7 @@ impl FullScreen for TerminalGuard {
 /// capable terminals buffer the whole update and apply it atomically, so a
 /// large diff (resize, first paint) can never tear mid-write. Terminals
 /// without support ignore the sequences harmlessly.
-fn draw_synced<F: FnOnce(&mut Frame)>(terminal: &mut Tui, render: F) -> Result<()> {
+pub(super) fn draw_synced<F: FnOnce(&mut Frame)>(terminal: &mut Tui, render: F) -> Result<()> {
     let mut stdout = io::stdout();
     let _ = execute!(stdout, BeginSynchronizedUpdate);
     let result = terminal.draw(render);
@@ -99,24 +100,56 @@ fn draw_synced<F: FnOnce(&mut Frame)>(terminal: &mut Tui, render: F) -> Result<(
     Ok(())
 }
 
-/// The alternate screen, borrowed by an in-session full-screen view (`Ctrl+O`,
-/// `/resume`, `/login`) while [`RawGuard`] stays active. Raw mode, bracketed
-/// paste, stderr redirection, and the main screen's keyboard enhancement stack
-/// remain untouched. Dropping it returns cleanly to the chat on the main screen.
+/// Chat can include a startup confirmation. Only report a successful paint
+/// once the terminal has accepted the frame and its synchronized-update end.
+pub(super) fn draw_chat_synced<F: FnOnce(&mut Frame)>(terminal: &mut Tui, render: F) -> Result<()> {
+    synchronized_chat_update(&mut io::stdout(), || terminal.draw(render).map(|_| ()))?;
+    Ok(())
+}
+
+fn synchronized_chat_update(
+    stdout: &mut impl Write,
+    draw: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let result = execute!(stdout, BeginSynchronizedUpdate).and_then(|()| draw());
+    // Always attempt to release synchronization, including after a failed
+    // begin flush (it may have delivered the begin bytes) or frame write.
+    let end = execute!(stdout, EndSynchronizedUpdate);
+    result.and(end)
+}
+
+/// A full-screen view (`Ctrl+O`, `/resume`, `/login`, or approval). It
+/// temporarily enters the alternate screen in classic mode, or borrows the
+/// fullscreen session's existing buffer. The session keyboard stack, raw
+/// mode, bracketed paste, and stderr redirection stay in place.
 pub struct AltScreen {
     terminal: Tui,
+    kind: ModalScreen,
 }
 
 impl AltScreen {
     pub fn enter() -> Result<Self> {
-        enter_alt_screen(&mut io::stdout())?;
-        match Terminal::new(CrosstermBackend::new(io::stdout())) {
-            Ok(terminal) => Ok(Self { terminal }),
-            Err(e) => {
-                leave_alt_screen(&mut io::stdout());
-                Err(e.into())
+        let mut stdout = io::stdout();
+        let kind = with_modes(|m| m.enter_modal(&mut stdout))
+            .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))?;
+        let terminal = Terminal::new(CrosstermBackend::new(stdout));
+        let mut terminal = match terminal {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                close_modal(kind);
+                return Err(error.into());
+            }
+        };
+        // A fresh ratatui surface starts with a blank diff baseline, which is
+        // only true physically on a newly entered alternate screen. Blank the
+        // reused buffer so chat text cannot appear through the modal.
+        if kind == ModalScreen::Borrowed {
+            if let Err(error) = terminal.clear() {
+                close_modal(kind);
+                return Err(error.into());
             }
         }
+        Ok(Self { terminal, kind })
     }
 
     /// Clear ratatui's diff buffer (e.g. after `SIGCONT` or when switching
@@ -152,7 +185,7 @@ impl FullScreen for AltScreen {
 
 impl Drop for AltScreen {
     fn drop(&mut self) {
-        leave_alt_screen(&mut io::stdout());
+        close_modal(self.kind);
     }
 }
 
@@ -162,36 +195,30 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// RAII guard for the session: raw mode + bracketed paste, but NO alternate
-/// screen and NO mouse capture — the chat shares the main buffer with the
-/// shell so finalized output lands in real scrollback and the terminal owns
-/// scrolling and text selection natively.
-pub struct RawGuard;
+/// Raw mode and bracketed paste in both chat modes. Only fullscreen enters
+/// the alternate screen and enables mouse capture.
+pub struct RawGuard {
+    fullscreen: bool,
+}
 
 impl RawGuard {
-    pub fn new() -> Result<Self> {
+    pub fn new(fullscreen: bool) -> Result<Self> {
         install_panic_hook();
-        enable_raw_mode()?;
-        // Raw is ON: mirror TerminalGuard::new's failure discipline.
-        match execute!(io::stdout(), EnableBracketedPaste) {
-            Ok(()) => {
-                push_keyboard_enhancement(&mut io::stdout());
-                redirect_stderr_to_log();
-                Ok(Self)
-            }
-            Err(e) => {
-                restore();
-                Err(e.into())
-            }
-        }
+        let mut guard = Self { fullscreen };
+        guard.resume()?;
+        Ok(guard)
     }
 
-    /// Re-enter raw mode after `$EDITOR` returns (which ran under
-    /// [`restore`]).
+    /// Re-enter the selected terminal mode after the editor/updater returns.
     pub fn resume(&mut self) -> Result<()> {
         enable_raw_mode()?;
-        execute!(io::stdout(), EnableBracketedPaste)?;
-        push_keyboard_enhancement(&mut io::stdout());
+        let mut stdout = io::stdout();
+        let result = with_modes(|m| m.start_session(&mut stdout, self.fullscreen))
+            .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()));
+        if let Err(error) = result {
+            restore();
+            return Err(error.into());
+        }
         redirect_stderr_to_log();
         Ok(())
     }
@@ -203,18 +230,38 @@ impl Drop for RawGuard {
     }
 }
 
-/// The alternate screen and the keyboard stack belong to the same terminal
-/// but the stack is per screen. Serialize their small writes so a racing
-/// panic hook never mistakes a leave in progress for a confirmed main screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlternateScreen {
+    Picker,
+    Session,
+    SessionModal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModalScreen {
+    Owned,
+    Borrowed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardScreen {
+    Main,
+    Alternate,
+}
+
+/// The keyboard stack is per screen. Serialize related writes so the panic
+/// hook cannot pop the wrong stack during an alternate-screen transition.
 #[derive(Default)]
 struct ScreenModes {
-    alt: bool,
-    keyboard_pushed: bool,
+    alt: Option<AlternateScreen>,
+    keyboard: Option<KeyboardScreen>,
+    mouse_enabled: bool,
 }
 
 static MODES: std::sync::Mutex<ScreenModes> = std::sync::Mutex::new(ScreenModes {
-    alt: false,
-    keyboard_pushed: false,
+    alt: None,
+    keyboard: None,
+    mouse_enabled: false,
 });
 
 fn with_modes<T>(f: impl FnOnce(&mut ScreenModes) -> T) -> Option<T> {
@@ -229,26 +276,114 @@ fn with_modes<T>(f: impl FnOnce(&mut ScreenModes) -> T) -> Option<T> {
     Some(f(&mut guard))
 }
 
-/// Ask for the kitty keyboard protocol on the main screen only.
-fn push_keyboard_enhancement(stdout: &mut impl Write) {
-    with_modes(|m| m.push_keyboard(stdout));
+fn enter_alt_screen(stdout: &mut impl Write) -> io::Result<()> {
+    with_modes(|m| m.enter_alt(stdout, AlternateScreen::Picker))
+        .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
 }
 
-fn enter_alt_screen(stdout: &mut impl Write) -> io::Result<()> {
-    with_modes(|m| {
-        // A partial command cannot enter the alternate screen. After the
-        // full sequence is accepted, even a failed flush may have entered:
-        // require a confirmed leave before a main-stack pop.
-        crossterm::queue!(stdout, EnterAlternateScreen)?;
-        m.alt = true;
-        stdout.flush()
-    })
-    .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
+fn close_modal(kind: ModalScreen) {
+    with_modes(|m| m.close_modal(&mut io::stdout(), kind));
+}
+
+#[cfg(not(windows))]
+fn set_mouse_capture(stdout: &mut impl Write, enable: bool) -> io::Result<()> {
+    // Normal button tracking includes wheel steps. SGR encodes coordinates
+    // without the legacy limits. Unlike crossterm's all-motion mode this does
+    // not flood the input queue as the pointer moves or drags.
+    stdout.write_all(if enable {
+        b"\x1b[?1000h\x1b[?1006h"
+    } else {
+        b"\x1b[?1006l\x1b[?1000l"
+    })?;
+    stdout.flush()
+}
+
+#[cfg(windows)]
+fn set_mouse_capture(stdout: &mut impl Write, enable: bool) -> io::Result<()> {
+    if enable {
+        execute!(stdout, EnableMouseCapture)
+    } else {
+        execute!(stdout, DisableMouseCapture)
+    }
 }
 
 impl ScreenModes {
+    fn start_session(&mut self, stdout: &mut impl Write, fullscreen: bool) -> io::Result<()> {
+        if fullscreen {
+            self.enter_alt(stdout, AlternateScreen::Session)?;
+        }
+        execute!(stdout, EnableBracketedPaste)?;
+        self.push_keyboard(stdout);
+        if fullscreen {
+            self.enable_mouse(stdout)?;
+        }
+        Ok(())
+    }
+
+    fn enter_alt(&mut self, stdout: &mut impl Write, alt: AlternateScreen) -> io::Result<()> {
+        if self.alt.is_some() {
+            return Err(io::Error::other("alternate screen is already owned"));
+        }
+        // Accepted bytes may have reached the terminal even if flush fails.
+        crossterm::queue!(stdout, EnterAlternateScreen)?;
+        self.alt = Some(alt);
+        stdout.flush()
+    }
+
+    fn enter_modal(&mut self, stdout: &mut impl Write) -> io::Result<ModalScreen> {
+        match self.alt {
+            Some(AlternateScreen::Session) => {
+                if let Err(error) = self.disable_mouse(stdout) {
+                    let _ = self.enable_mouse(stdout);
+                    return Err(error);
+                }
+                self.alt = Some(AlternateScreen::SessionModal);
+                Ok(ModalScreen::Borrowed)
+            }
+            None => {
+                if let Err(error) = self.enter_alt(stdout, AlternateScreen::Picker) {
+                    self.leave_alt(stdout);
+                    return Err(error);
+                }
+                Ok(ModalScreen::Owned)
+            }
+            Some(_) => Err(io::Error::other("a fullscreen view is already open")),
+        }
+    }
+
+    fn close_modal(&mut self, stdout: &mut impl Write, kind: ModalScreen) {
+        match (kind, self.alt) {
+            (ModalScreen::Owned, Some(AlternateScreen::Picker)) => {
+                self.leave_alt(stdout);
+            }
+            (ModalScreen::Borrowed, Some(AlternateScreen::SessionModal)) => {
+                // Remove modal contents even if the next chat draw is deferred.
+                // The parent must invalidate its own ratatui diff on return.
+                let _ = execute!(stdout, EndSynchronizedUpdate, Clear(ClearType::All));
+                self.alt = Some(AlternateScreen::Session);
+                let _ = self.enable_mouse(stdout);
+            }
+            _ => {}
+        }
+    }
+
+    fn enable_mouse(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        // This command contains multiple mode changes. Even a partial write
+        // can require cleanup, so record the obligation before sending it.
+        self.mouse_enabled = true;
+        set_mouse_capture(stdout, true)
+    }
+
+    fn disable_mouse(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        if self.mouse_enabled {
+            set_mouse_capture(stdout, false)?;
+            self.mouse_enabled = false;
+        }
+        Ok(())
+    }
+
     fn push_keyboard(&mut self, stdout: &mut impl Write) {
-        if self.alt || self.keyboard_pushed {
+        if self.keyboard.is_some() {
             return;
         }
         if crossterm::queue!(
@@ -257,9 +392,22 @@ impl ScreenModes {
         )
         .is_ok()
         {
-            // If the complete push was accepted, even a late flush error
-            // may have changed the main stack. Keep exactly one pending pop.
-            self.keyboard_pushed = true;
+            self.keyboard = Some(if self.alt.is_some() {
+                KeyboardScreen::Alternate
+            } else {
+                KeyboardScreen::Main
+            });
+            let _ = stdout.flush();
+        }
+    }
+
+    fn pop_keyboard(&mut self, stdout: &mut impl Write, screen: KeyboardScreen) {
+        if self.keyboard == Some(screen)
+            && crossterm::queue!(stdout, PopKeyboardEnhancementFlags).is_ok()
+        {
+            // An accepted pop must not be retried after a late flush error:
+            // that could pop the launcher's stack.
+            self.keyboard = None;
             let _ = stdout.flush();
         }
     }
@@ -267,30 +415,31 @@ impl ScreenModes {
     /// A repeated leave on a known main screen can restore an unrelated saved
     /// cursor on xterm/tmux. A failed leave retains the cleanup obligation.
     fn leave_alt(&mut self, stdout: &mut impl Write) -> bool {
-        if self.alt {
+        if self.alt.is_some() {
             let _ = execute!(stdout, EndSynchronizedUpdate);
-            self.alt = execute!(stdout, LeaveAlternateScreen).is_err();
+            self.pop_keyboard(stdout, KeyboardScreen::Alternate);
+            if crossterm::queue!(stdout, LeaveAlternateScreen).is_ok() {
+                // If this complete sequence reaches the terminal, the retry
+                // could be on the main screen even after a failed flush.
+                if self.keyboard == Some(KeyboardScreen::Alternate) {
+                    self.keyboard = None;
+                }
+                if stdout.flush().is_ok() {
+                    self.alt = None;
+                }
+            }
         }
-        !self.alt
+        self.alt.is_none()
     }
 
     fn restore(&mut self, stdout: &mut impl Write) {
+        let _ = self.disable_mouse(stdout);
         let on_main = self.leave_alt(stdout);
         let _ = execute!(stdout, EndSynchronizedUpdate, DisableBracketedPaste);
-        if on_main
-            && self.keyboard_pushed
-            && crossterm::queue!(stdout, PopKeyboardEnhancementFlags).is_ok()
-        {
-            // A pop is not idempotent: after accepting the complete sequence
-            // a failed final flush must not pop our launcher's stack on retry.
-            self.keyboard_pushed = false;
-            let _ = stdout.flush();
+        if on_main {
+            self.pop_keyboard(stdout, KeyboardScreen::Main);
         }
     }
-}
-
-fn leave_alt_screen(stdout: &mut impl Write) {
-    with_modes(|m| m.leave_alt(stdout));
 }
 
 /// Reverse setup. A failed/in-progress screen transition can defer the
@@ -424,6 +573,56 @@ mod tests {
     }
 
     #[test]
+    fn chat_draw_reports_sync_and_display_failures_but_always_ends_sync() {
+        #[derive(Default)]
+        struct SyncWriter {
+            bytes: Vec<u8>,
+            flushes: usize,
+            fail_flush: usize,
+        }
+
+        impl Write for SyncWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == self.fail_flush {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            }
+        }
+
+        for (fail_flush, fail_draw) in [(0, false), (1, false), (0, true), (2, false)] {
+            let mut stdout = SyncWriter {
+                fail_flush,
+                ..SyncWriter::default()
+            };
+            let mut drew = false;
+            let result = synchronized_chat_update(&mut stdout, || {
+                drew = true;
+                if fail_draw {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(())
+            });
+            assert_eq!(drew, fail_flush != 1);
+            assert_eq!(
+                result.err().map(|error| error.kind()),
+                match (fail_flush, fail_draw) {
+                    (0, false) => None,
+                    (0, true) => Some(io::ErrorKind::InvalidData),
+                    _ => Some(io::ErrorKind::BrokenPipe),
+                }
+            );
+            assert_eq!(stdout.flushes, 2);
+            assert_eq!(stdout.bytes, b"\x1b[?2026h\x1b[?2026l");
+        }
+    }
+
+    #[test]
     fn failed_alternate_leave_preserves_the_main_keyboard_pop_until_retry() {
         // End sync is the first flush, leaving the alternate screen the second.
         // Accept its bytes but fail that flush. The current buffer is unknown;
@@ -446,8 +645,9 @@ mod tests {
             }
         }
         let mut modes = ScreenModes {
-            alt: true,
-            keyboard_pushed: true,
+            alt: Some(AlternateScreen::Picker),
+            keyboard: Some(KeyboardScreen::Main),
+            ..ScreenModes::default()
         };
         let mut uncertain = FailLeave {
             bytes: Vec::new(),
@@ -456,12 +656,12 @@ mod tests {
         modes.restore(&mut uncertain);
         let first = String::from_utf8(uncertain.bytes).unwrap();
         assert!(first.contains("\x1b[?1049l") && !first.contains("\x1b[<1u"));
-        assert!(modes.alt && modes.keyboard_pushed);
+        assert!(modes.alt.is_some() && modes.keyboard == Some(KeyboardScreen::Main));
         let mut restored = Vec::new();
         modes.restore(&mut restored);
         let restored = String::from_utf8(restored).unwrap();
         assert!(restored.find("\x1b[?1049l").unwrap() < restored.find("\x1b[<1u").unwrap());
-        assert!(!modes.alt && !modes.keyboard_pushed);
+        assert!(modes.alt.is_none() && modes.keyboard.is_none());
         let mut again = Vec::new();
         modes.restore(&mut again);
         let again = String::from_utf8(again).unwrap();
@@ -497,7 +697,7 @@ mod tests {
                 allowance,
             };
             modes.push_keyboard(&mut w);
-            assert_eq!(modes.keyboard_pushed, owes_pop);
+            assert_eq!(modes.keyboard.is_some(), owes_pop);
             let mut retry = Vec::new();
             modes.restore(&mut retry);
             assert_eq!(
@@ -523,8 +723,8 @@ mod tests {
             }
         }
         let mut modes = ScreenModes {
-            alt: false,
-            keyboard_pushed: true,
+            keyboard: Some(KeyboardScreen::Main),
+            ..ScreenModes::default()
         };
         let mut writer = LateFlush(Vec::new());
         modes.restore(&mut writer);
@@ -534,30 +734,101 @@ mod tests {
         assert!(!out.contains("\x1b[?1049l"));
     }
 
+    #[test]
+    fn fullscreen_modal_borrows_the_buffer_and_only_pauses_mouse_capture() {
+        let mut modes = ScreenModes::default();
+        let mut out = Vec::new();
+        modes.start_session(&mut out, true).unwrap();
+        let open = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        let enter = open.find("\x1b[?1049h").unwrap();
+        assert!(enter < open.find("\x1b[>1u").unwrap());
+        assert!(open.contains("\x1b[?2004h") && open.contains("\x1b[?1006h"));
+        assert!(open.contains("\x1b[?1000h"));
+        for unwanted in ["\x1b[?1002h", "\x1b[?1003h"] {
+            assert!(!open.contains(unwanted));
+        }
+
+        let modal = modes.enter_modal(&mut out).unwrap();
+        assert_eq!(modal, ModalScreen::Borrowed);
+        assert!(modes.enter_modal(&mut out).is_err());
+        let borrowed = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(borrowed.contains("\x1b[?1006l"));
+        assert!(!borrowed.contains("1049") && !borrowed.contains("\x1b[<1u"));
+        modes.close_modal(&mut out, modal);
+        let closed = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(closed.contains("\x1b[2J") && closed.contains("\x1b[?1006h"));
+        assert!(!closed.contains("1049") && !closed.contains("\x1b[<1u"));
+
+        modes.restore(&mut out);
+        let exit = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        let leave = exit.find("\x1b[?1049l").unwrap();
+        assert!(exit.find("\x1b[?1006l").unwrap() < leave);
+        assert!(exit.find("\x1b[<1u").unwrap() < leave);
+        assert!(exit.contains("\x1b[?2004l"));
+        // Simulate restoring for an editor/updater, then re-entering the same
+        // session. Both resources are acquired once and reversed once again.
+        modes.start_session(&mut out, true).unwrap();
+        modes.restore(&mut out);
+        modes.restore(&mut out);
+        let resumed = String::from_utf8(out).unwrap();
+        for seq in ["\x1b[?1049h", "\x1b[?1049l", "\x1b[>1u", "\x1b[<1u"] {
+            assert_eq!(resumed.matches(seq).count(), 1, "wrong count for {seq:?}");
+        }
+    }
+
+    #[test]
+    fn restoring_while_modal_is_open_leaves_the_alt_stack_and_does_not_restart_mouse() {
+        let mut modes = ScreenModes::default();
+        let mut out = Vec::new();
+        modes.start_session(&mut out, true).unwrap();
+        let modal = modes.enter_modal(&mut out).unwrap();
+        out.clear();
+        modes.restore(&mut out);
+        modes.close_modal(&mut out, modal);
+        let exit = String::from_utf8(out).unwrap();
+        assert!(exit.find("\x1b[<1u").unwrap() < exit.find("\x1b[?1049l").unwrap());
+        assert!(!exit.contains("\x1b[?1006h"));
+    }
+
+    #[test]
+    fn classic_modal_preserves_native_mouse_and_main_keyboard_stack() {
+        let mut modes = ScreenModes::default();
+        let mut out = Vec::new();
+        modes.start_session(&mut out, false).unwrap();
+        let modal = modes.enter_modal(&mut out).unwrap();
+        assert_eq!(modal, ModalScreen::Owned);
+        modes.close_modal(&mut out, modal);
+        modes.restore(&mut out);
+        let out = String::from_utf8(out).unwrap();
+        let enter = out.find("\x1b[?1049h").unwrap();
+        let leave = out.find("\x1b[?1049l").unwrap();
+        assert!(out.find("\x1b[>1u").unwrap() < enter);
+        assert!(enter < leave && leave < out.find("\x1b[<1u").unwrap());
+        assert!(!out.contains("\x1b[?1000") && !out.contains("\x1b[?1006"));
+    }
+
     /// Leaving the alternate screen emits `CSI ? 1049 l` (`DECRST 1049`),
     /// which also restores the saved cursor (`DECRC`) in `tmux` and `xterm`.
-    /// On the main buffer (`RawGuard`), `leave_alt_screen` must be a no-op;
-    /// a leave that failed to write is sent again by the next one. Mouse
-    /// capture is never enabled.
-    ///
+    /// A known main buffer needs no leave; a failed write can be retried.
     #[test]
     fn leave_alt_screen_emits_only_when_alt_screen_is_active() {
-        with_modes(|m| *m = ScreenModes::default());
-
+        let mut modes = ScreenModes::default();
         let mut main_buf = Vec::new();
-        leave_alt_screen(&mut main_buf);
+        modes.leave_alt(&mut main_buf);
         assert!(main_buf.is_empty());
 
         let mut entered = Vec::new();
-        enter_alt_screen(&mut entered).unwrap();
+        modes
+            .enter_alt(&mut entered, AlternateScreen::Picker)
+            .unwrap();
         let entered = String::from_utf8(entered).unwrap();
         assert_eq!(entered, "\x1b[?1049h");
         assert!(!entered.contains("\x1b[?1000h") && !entered.contains("\x1b[?1006h"));
 
-        leave_alt_screen(&mut Refusing);
+        modes.leave_alt(&mut Refusing);
 
         let mut left = Vec::new();
-        leave_alt_screen(&mut left);
+        modes.leave_alt(&mut left);
         let left = String::from_utf8(left).unwrap();
         assert!(
             left.ends_with("\x1b[?1049l"),
@@ -565,7 +836,7 @@ mod tests {
         );
 
         let mut after = Vec::new();
-        leave_alt_screen(&mut after);
+        modes.leave_alt(&mut after);
         assert!(after.is_empty());
     }
 }

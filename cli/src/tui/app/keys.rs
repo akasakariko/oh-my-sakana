@@ -109,7 +109,9 @@ impl App {
         ) {
             let pass = match &ev {
                 CtEvent::Key(k) if k.kind == KeyEventKind::Press => {
-                    Self::update_navigation(&ev).is_none()
+                    let scroll_keys = self.fullscreen.is_some()
+                        && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::End);
+                    Self::update_navigation(&ev).is_none() && !scroll_keys
                 }
                 CtEvent::Paste(_) => true,
                 _ => false,
@@ -139,8 +141,63 @@ impl App {
             CtEvent::Paste(s) if self.history_search.is_some() => self.paste_history_query(&s),
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
+            CtEvent::Mouse(mouse) if self.fullscreen.is_some() => match mouse.kind {
+                MouseEventKind::ScrollUp => self.on_scroll_wheel(true),
+                MouseEventKind::ScrollDown => self.on_scroll_wheel(false),
+                _ => {}
+            },
             _ => {}
         }
+    }
+
+    fn on_scroll_wheel(&mut self, up: bool) {
+        let plan_review = self.plan_review_open();
+        if self.tool_view.is_some() {
+            let key = if up {
+                KeyCode::PageUp
+            } else {
+                KeyCode::PageDown
+            };
+            self.on_tool_view_key(KeyEvent::new(key, KeyModifiers::NONE));
+        } else if self.modal.is_some() && !plan_review {
+            let key = if up { KeyCode::Up } else { KeyCode::Down };
+            self.on_modal_key(KeyEvent::new(key, KeyModifiers::NONE));
+        } else if plan_review
+            || (self.history_search.is_none()
+                && self.mentions.height() == 0
+                && !self.palette_is_open())
+        {
+            if let Some(view) = &mut self.fullscreen {
+                view.scroll(if up { -3 } else { 3 });
+            }
+        }
+    }
+
+    fn fullscreen_navigation(&mut self, key: KeyEvent, plan_review: bool) -> bool {
+        if !plan_review && (self.mentions.height() != 0 || self.palette_is_open()) {
+            return false;
+        }
+        let Some(view) = &mut self.fullscreen else {
+            return false;
+        };
+        match key.code {
+            KeyCode::PageUp if key.modifiers.is_empty() => view.page(true),
+            KeyCode::PageDown if key.modifiers.is_empty() => view.page(false),
+            // Plain End still edits nonempty drafts. Use the explicit
+            // Ctrl+End chord to return to latest without editing a draft.
+            KeyCode::End if key.modifiers == KeyModifiers::CONTROL && view.detached() => {
+                view.follow();
+            }
+            KeyCode::End
+                if key.modifiers.is_empty()
+                    && (plan_review || self.composer.is_empty())
+                    && view.detached() =>
+            {
+                view.follow()
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn paste(&mut self, text: &str, read_png: impl FnOnce() -> Option<Vec<u8>>) {
@@ -213,9 +270,14 @@ impl App {
             self.history.end_walk();
         }
 
-        // While the modal is open it owns the keyboard.
+        // While the modal is open it owns the keyboard. Plan review is
+        // exceptional: the reviewed text is in the transcript above its
+        // choices. Scroll it with PageUp/PageDown while arrows and Enter
+        // remain owned by the selector.
         if self.modal.is_some() {
-            self.on_modal_key(key);
+            if !self.plan_review_open() || !self.fullscreen_navigation(key, true) {
+                self.on_modal_key(key);
+            }
             self.exit_armed = false;
             return;
         }
@@ -223,6 +285,11 @@ impl App {
         // Core/editor events can replace the draft between terminal events.
         self.sync_mentions();
         if self.mentions.key(key, &mut self.composer) {
+            self.exit_armed = false;
+            return;
+        }
+
+        if self.fullscreen_navigation(key, false) {
             self.exit_armed = false;
             return;
         }
@@ -547,6 +614,11 @@ impl App {
         }
         if let Some(planning) = self.planning.as_mut() {
             *planning = Default::default();
+        }
+        // An explicit submission returns to the new prompt. Incoming core
+        // events alone must not pull a reader off an older viewport.
+        if let Some(view) = &mut self.fullscreen {
+            view.follow();
         }
         // The core does not echo user input back, so commit it immediately,
         // then submit and remember the id its events will carry.

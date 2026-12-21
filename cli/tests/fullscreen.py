@@ -1,0 +1,448 @@
+"""Run real fullscreen and classic OMS PTYs with a disposable Responses provider.
+
+Run with Python 3 and a built OMS. An installed @xterm/headless module may
+optionally be supplied for an independent replay of the same PTY bytes.
+"""
+import argparse
+import base64
+import contextlib
+import errno
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import queue
+import re
+import select
+import struct
+import subprocess
+import tempfile
+import termios
+import threading
+import time
+
+from classic_layout import Session as ClassicSession
+from inline_grid import InlineGrid
+from pty_cleanup import close_pty_child
+
+SYNC_END = b"\x1b[?2026l"
+ALT_ENTER, ALT_LEAVE = b"\x1b[?1049h", b"\x1b[?1049l"
+PAGE_UP, LIVE_END = b"\x1b[5~", b"\x1b[1;5F"
+WHEEL_UP = b"\x1b[<64;3;4M"
+SHELL = [f"PRE-OMS-SHELL-{i:02}" for i in range(38)]
+EARLY, LATE = "stream-080", "stream-120"
+PROMPT, DRAFT = "stream a fixture", "unsent draft"
+PRIOR = {"first earlier prompt": "first earlier answer",
+         "second earlier prompt": "second earlier answer"}
+
+
+def corpus(start, stop):
+    return "\n\n".join(f"stream-{i:03}" for i in range(start, stop))
+
+
+class Responses(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path != "/models":
+            return self.send_error(404)
+        self.send_response(200)
+        self.end_headers()
+        try:
+            self.wfile.write(b'{"data":[{"id":"local"}]}')
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # A rapid exit can cancel the asynchronous catalog request.
+
+    def do_POST(self):
+        if self.path != "/responses":
+            return self.send_error(404)
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.put(request)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def send(kind, **fields):
+            payload = json.dumps(dict(type=kind, **fields))
+            self.wfile.write(f"data: {payload}\n\n".encode())
+            self.wfile.flush()
+
+        try:
+            prompt = list(user_prompts(request))[-1]
+            output_tokens = 0
+            if prompt == PROMPT:
+                output_tokens = 311
+                send("response.output_text.delta", delta=corpus(1, 81) + "\n\n")
+                if not self.server.release_tail.wait(75):
+                    return
+                send("response.output_text.delta", delta=corpus(81, 121))
+            else:
+                send("response.output_text.delta", delta=PRIOR.get(prompt, "piped-reply"))
+            send("response.completed", response={
+                "usage": {"input_tokens": 37, "output_tokens": output_tokens, "total_tokens": 37 + output_tokens},
+            })
+        except (BrokenPipeError, ConnectionResetError):
+            # If an assertion fails, cleanup may close a waiting fixture stream.
+            pass
+
+
+def user_prompts(request):
+    for message in request["input"]:
+        if message.get("role") != "user":
+            continue
+        content = message["content"]
+        if isinstance(content, list):
+            content = "".join(part.get("text", "") for part in content)
+        yield content
+
+
+def setup(root, server):
+    work, cfg = root / "work", root / "cfg"
+    (work / ".sakana").mkdir(parents=True)
+    cfg.mkdir()
+    (work / ".sakana" / "config.toml").write_text(
+        "[runtime.middleware_activation]\nenabled = false\n"
+    )
+    (cfg / "config.toml").write_text("[runtime.client]\nweb_search = false\n")
+    url = f"http://127.0.0.1:{server.server_port}"
+    (cfg / "providers.json").write_text(json.dumps({"providers": [{
+        "id": "fixture", "reasoning_efforts": ["low"], "base_url": url,
+    }]}))
+    # A release-stamped binary's startup update requests cannot leave loopback:
+    # this HTTP handler cannot forward a CONNECT and serves the fixture only.
+    env = dict(HOME=str(root), PATH=os.defpath, TERM="xterm-256color",
+               SAKANA_HOME=str(cfg), SAKANA_MODEL="local", SAKANA_PROVIDER="fixture",
+               SAKANA_THEME="dark", NO_PROXY="127.0.0.1",
+               HTTPS_PROXY=url, HTTP_PROXY=url, ALL_PROXY=url)
+    return work, env
+
+
+@contextlib.contextmanager
+def fixture():
+    with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(
+        ("127.0.0.1", 0), Responses
+    ) as server:
+        server.requests, server.release_tail = queue.Queue(), threading.Event()
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server, *setup(Path(home), server)
+        finally:
+            server.release_tail.set()
+            server.shutdown()
+            worker.join()
+
+
+class Screen:
+    """Track native primary/alternate buffers and synchronized paint boundaries."""
+
+    def __init__(self, fd, columns, rows, emulator):
+        self.fd = fd
+        self.grid = InlineGrid(rows, columns, keep_history=True)
+        self.pending, self.wire = bytearray(), bytearray()
+        self.eof = False
+        self.term = None
+        if emulator is not None:
+            self.term = subprocess.Popen(
+                ["node", str(Path(__file__).with_name("classic_layout.cjs")), emulator,
+                 str(columns), str(rows)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
+
+    def parse(self, frame):
+        if self.term is not None:
+            return ClassicSession.exchange(self.term, bytes=base64.b64encode(frame).decode())
+        self.grid.feed(frame)
+        return dict(type=self.grid.buffer_type, cursor=self.grid.r, live=self.grid.lines(),
+                    history=list(self.grid.history or []))
+
+    def receive(self, timeout):
+        if not self.eof and select.select([self.fd], [], [], timeout)[0]:
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                data = b""
+            self.eof = not data
+            self.wire.extend(data)
+            self.pending.extend(data)
+        if self.eof:
+            frame, self.pending = self.pending, bytearray()
+        elif SYNC_END in self.pending:
+            prefix, _, self.pending = self.pending.rpartition(SYNC_END)
+            frame = prefix + SYNC_END
+        else:
+            return None
+        return self.parse(frame)
+
+    def wait(self, predicate, label):
+        until = time.monotonic() + 20
+        current = None
+        while time.monotonic() < until and not self.eof:
+            state = self.receive(min(.1, max(0, until - time.monotonic())))
+            if state is not None:
+                current = state
+                if predicate(state):
+                    return state
+        raise AssertionError((label, current))
+
+    def key(self, data):
+        assert os.write(self.fd, data) == len(data)
+
+    def paste(self, value):
+        self.key(b"\x1b[200~" + value.encode() + b"\x1b[201~")
+
+    def resize(self, columns, rows):
+        if self.term is not None:
+            ClassicSession.exchange(self.term, size=[columns, rows])
+        else:
+            self.grid.resize(rows, columns)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+    def quit(self):
+        self.paste("/exit")
+        self.wait(caret_has("/exit"), "exit at the composer")
+        self.key(b"\r")
+        return self.wait(lambda state: self.eof and state["type"] == "normal", "restore shell on exit")
+
+
+@contextlib.contextmanager
+def terminal(binary, work, env, columns, rows, args, emulator, *, shell=False):
+    pid, fd = pty.fork()
+    if not pid:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        os.chdir(work)
+        # Actual previous shell output on this same PTY, in both history and
+        # the visible primary screen, before the CLI takes over.
+        if shell:
+            os.write(1, ("\n".join(SHELL) + "\n").encode())
+        os.execve(binary, [binary, *args], env)
+    screen = None
+    try:
+        screen = Screen(fd, columns, rows, emulator)
+        yield screen
+    finally:
+        try:
+            close_pty_child(pid, fd)
+        finally:
+            if screen and screen.term is not None:
+                screen.term.stdin.close()
+                screen.term.wait(timeout=5)
+
+
+def caret_has(text):
+    return lambda state: text in state["live"][state["cursor"]]
+
+
+def has(state, text):
+    return any(text in row for row in state["live"])
+
+
+def foot_position(state):
+    for n, row in enumerate(state["live"]):
+        if "workspace-write" in row:
+            return n
+    return -1
+
+
+def markers(state):
+    return re.findall(r"stream-\d{3}", "\n".join(state["live"]))
+
+
+def check_launch(binary, emulator, classic=False):
+    with fixture() as (server, work, env), terminal(
+        binary, work, env, 108, 28, ("--classic",) if classic else (), emulator, shell=True
+    ) as ui:
+        start = ui.wait(caret_has("Ask OMS"), "render the empty composer")
+        if classic:
+            assert start["type"] == "normal" and ALT_ENTER not in ui.wire, start
+            assert all(any(line in row for row in start["history"] + start["live"]) for line in SHELL)
+        else:
+            assert start["type"] == "alternate" and ALT_ENTER in ui.wire, (
+                "bare interactive OMS did not enter the alternate screen", start,
+            )
+            assert not any("PRE-OMS-SHELL" in row for row in start["live"]) and not start["history"]
+        if not classic:
+            ui.key(b"\x0f")  # Ctrl+O borrows the fullscreen surface, not the shell buffer.
+            panel = ui.wait(lambda s: has(s, "No tool calls yet"), "show the in-session tool panel")
+            assert panel["type"] == "alternate" and not has(panel, "Ask OMS")
+            ui.key(b"\x1b")
+            returned = ui.wait(caret_has("Ask OMS"), "return from panel to chat")
+            assert returned["type"] == "alternate"
+            assert ui.wire.count(ALT_ENTER) == 1 and ALT_LEAVE not in ui.wire
+        before_quit = len(ui.wire)
+        ended = ui.quit()
+        assert b"\x1b[3J" not in ui.wire, "quit must not purge native scrollback"
+        found = re.findall(r"PRE-OMS-SHELL-\d{2}", "\n".join(ended["history"] + ended["live"]))
+        assert found == SHELL, ("shell history was lost, changed, or duplicated", found)
+        if not classic:
+            exit_wire = ui.wire[before_quit:]
+            assert ALT_LEAVE in exit_wire and not has(ended, "Ask OMS")
+            assert b"\x1b[?1006h" in ui.wire and b"\x1b[?1006l" in exit_wire
+            assert exit_wire.index(b"\x1b[?1006l") < exit_wire.index(ALT_LEAVE)
+            assert b"\x1b[?2004l" in exit_wire
+            assert ended["live"] == SHELL[-27:] + [""], (
+                "original visible shell screen was not restored", ended["live"],
+            )
+        assert server.requests.empty(), "startup/exit unexpectedly submitted a turn"
+
+
+def check_stream(binary, emulator):
+    with fixture() as (server, work, env), terminal(
+        binary, work, env, 108, 28, (), emulator, shell=True
+    ) as ui:
+        ui.wait(caret_has("Ask OMS"), "wide composer")
+        for prompt, answer in PRIOR.items():
+            ui.paste(prompt)
+            ui.wait(caret_has(prompt), "enter a prior turn")
+            ui.key(b"\r")
+            ui.wait(lambda s: has(s, answer) and caret_has("Ask OMS")(s)
+                    and not has(s, "esc interrupt"), "complete a prior turn")
+            assert list(user_prompts(server.requests.get(timeout=3)))[-1] == prompt
+        ui.paste(PROMPT)
+        ui.wait(caret_has(PROMPT), "streaming turn draft")
+        ui.key(b"\r")
+        flowing = ui.wait(lambda s: has(s, EARLY) and has(s, "esc interrupt"), "follow first stream chunk")
+        long_request = server.requests.get(timeout=3)
+        assert list(user_prompts(long_request))[-3:] == [*PRIOR, PROMPT]
+        assert all(answer in json.dumps(long_request["input"]) for answer in PRIOR.values())
+        pinned = flowing["cursor"], foot_position(flowing)
+        assert pinned[0] >= 22 and pinned[1] > pinned[0], pinned
+        ui.key(PAGE_UP)
+        older = ui.wait(lambda s: markers(s) and not has(s, EARLY), "PageUp moves the viewport")
+        assert (older["cursor"], foot_position(older)) == pinned
+        previous = markers(older)
+        ui.key(WHEEL_UP)
+        wheeled = ui.wait(lambda s: markers(s) and markers(s) != previous, "wheel scrolls further back")
+        anchor = markers(wheeled)
+        assert anchor[0] < previous[0] and (wheeled["cursor"], foot_position(wheeled)) == pinned
+        ui.paste(DRAFT)
+        editing = ui.wait(caret_has(DRAFT), "edit while viewing older output")
+        assert markers(editing) == anchor
+        assert (editing["cursor"], foot_position(editing)) == pinned
+        server.release_tail.set()
+        settled = ui.wait(lambda s: caret_has(DRAFT)(s) and has(s, "311 out")
+                          and not has(s, "esc interrupt"),
+                          "stream completed while viewport stayed detached")
+        assert markers(settled) == anchor and not has(settled, LATE), settled
+        assert (settled["cursor"], foot_position(settled)) == pinned
+        ui.key(LIVE_END)
+        live = ui.wait(lambda s: has(s, LATE) and caret_has(DRAFT)(s),
+                       "Ctrl+End resumes follow without discarding the draft")
+        assert foot_position(live) > live["cursor"]
+        ui.key(PAGE_UP * 18)
+        prior = ui.wait(lambda s: all(has(s, answer) for answer in PRIOR.values())
+                        and caret_has(DRAFT)(s), "browse preceding completed turns")
+        assert not has(prior, LATE)
+        ui.key(LIVE_END)
+        ui.wait(lambda s: has(s, LATE) and caret_has(DRAFT)(s), "return from preceding turns")
+        # Do not send test input in the same event batch as SIGWINCH. A real
+        # short frame must appear first, then we prove it still accepts input.
+        ui.resize(34, 8)
+        narrow = ui.wait(lambda s: len(s["live"]) == 8 and caret_has(DRAFT)(s)
+                         and has(s, LATE) and foot_position(s) == 7, "resize to 34x8")
+        assert narrow["type"] == "alternate" and narrow["cursor"] >= 4, narrow
+        ui.paste("!")
+        ui.wait(caret_has(DRAFT + "!"), "editing in short terminal")
+        ui.resize(108, 28)
+        ui.wait(lambda s: len(s["live"]) == 28 and caret_has(DRAFT + "!")(s)
+                and has(s, LATE) and (s["cursor"], foot_position(s)) == pinned, "restore size")
+        ui.key(b"\x03")  # clear the unsent draft, then exercise a real user exit
+        ui.wait(caret_has("Ask OMS"), "clear the draft before exit")
+        ended = ui.quit()
+        # Resizing the terminal can reflow recent primary rows and real turns
+        # may append a resume hint. Preexisting scrollback must stay intact.
+        assert (ended["history"] + ended["live"])[:11] == SHELL[:11], ended
+        assert not has(ended, LATE) and b"\x1b[3J" not in ui.wire
+        assert server.requests.empty(), "scrolling, resizing, editing, or exiting submitted a turn"
+
+
+def check_mixed_tty(binary):
+    # Bare OMS historically keeps the classic session when just one endpoint
+    # is redirected. In particular neither redirect may activate mouse mode or
+    # switch the screen on whichever descriptor remains a TTY.
+    for redirected in (0, 1):
+        with fixture() as (server, work, env):
+            pipe_read, pipe_write = os.pipe()
+            pid, master = pty.fork()
+            if not pid:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 108, 0, 0))
+                os.dup2(pipe_read if redirected == 0 else pipe_write, redirected)
+                os.close(pipe_read)
+                os.close(pipe_write)
+                os.chdir(work)
+                os.execve(binary, [binary], env)
+            os.close(pipe_write)  # piped stdin is deliberately EOF
+            if redirected == 0:
+                os.close(pipe_read)
+            captures = {master: bytearray()}
+            if redirected == 1:
+                captures[pipe_read] = bytearray()
+            active = set(captures)
+            deadline = time.monotonic() + 12
+            sent = False
+            try:
+                while active and (left := deadline - time.monotonic()) > 0:
+                    ready, _, _ = select.select(sorted(active), [], [], left)
+                    for fd in ready:
+                        try:
+                            data = os.read(fd, 65536)
+                        except OSError as exc:
+                            if fd != master or exc.errno != errno.EIO:
+                                raise
+                            data = b""
+                        if data:
+                            captures[fd].extend(data)
+                        else:
+                            active.remove(fd)
+                    stdout = captures[master if redirected == 0 else pipe_read]
+                    if not sent and b"Ask OMS" in stdout and master in active:
+                        os.write(master, b"/exit\r")
+                        sent = True
+                wire = b"".join(captures.values())
+                assert sent and not active, ("mixed TTY launch/exit", redirected, wire[-1000:])
+                assert not any(seq in wire for seq in (ALT_ENTER, ALT_LEAVE, b"\x1b[?1006h")), (
+                    "redirection activated fullscreen or mouse mode", redirected,
+                )
+                assert server.requests.empty(), "an EOF or /exit must not submit a turn"
+            finally:
+                if redirected == 1:
+                    os.close(pipe_read)
+                close_pty_child(pid, master)
+
+
+def check_pipes(binary):
+    with fixture() as (server, work, env):
+        for args in (("-p", "--json"), ("exec", "-")):
+            result = subprocess.run([binary, "--deny-network", *args], cwd=work, env=env,
+                                    input=b"piped-input", capture_output=True, timeout=30)
+            assert result.returncode == 0, result
+            assert ALT_ENTER not in result.stdout + result.stderr
+            assert ALT_LEAVE not in result.stdout + result.stderr
+            assert list(user_prompts(server.requests.get(timeout=3))) == ["piped-input"]
+            assert b"piped-reply" in result.stdout
+            if "--json" in args:
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                assert events[-1]["type"] == "turn.completed", events
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("--xterm", help="path to the installed @xterm/headless")
+    args = parser.parse_args()
+    binary = str(Path(args.binary).resolve())
+    emulator = str(Path(args.xterm).resolve()) if args.xterm else None
+    check_pipes(binary)
+    print("Plain and JSON piped stdin/stdout passed.")
+    check_mixed_tty(binary)
+    print("Bare OMS preserved classic behavior when either endpoint was piped.")
+    check_launch(binary, emulator)
+    check_launch(binary, emulator, classic=True)
+    print("Fullscreen, nested panel, and classic exit restored the correct buffers.")
+    check_stream(binary, emulator)
+    print("Fullscreen default, classic opt-out, shell restore, scroll hold/follow, resize, and pipes passed.")
+
