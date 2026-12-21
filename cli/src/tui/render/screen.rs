@@ -7,14 +7,25 @@
 //! width change invalidates the diff but not the transcript watermark: let
 //! the terminal retain/reflow committed history and repaint the live tail.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
 use ratatui::text::Line;
+use unicode_width::UnicodeWidthStr;
 
-use super::ansi::{line_to_ansi, row_to_ansi};
+use super::ansi::{line_to_ansi, line_to_ansi_with_width, row_to_ansi};
 use super::esc;
+use crate::tui::markdown::split_link;
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum ActiveShrink {
+    #[default]
+    None,
+    Pending,
+    Anchored,
+}
 
 /// Differential renderer for the live tail on the main buffer.
 ///
@@ -33,11 +44,48 @@ pub(in crate::tui) struct Screen {
     cursor_row: usize,
     /// Last parked cursor position (or `None` when hidden), for no-op skip.
     last_cursor: Option<Position>,
+    last_editable: bool,
+    last_guarded_idle: bool,
     width: u16,
     height: u16,
+    /// Counts delivered hard rows, not viewport moves or emulator scrollback.
+    committed_rows: usize,
+    /// Cell extents from the actual encoders; no transcript copy or native
+    /// coordinates. Include every delivered commit, not just the recent ring.
+    committed_cells: usize,
+    prev_tail_cells: usize,
+    /// Recent numeric display widths only. No committed source text is
+    /// retained here, and this estimate never authorizes cursor moves.
+    recent_committed_widths: VecDeque<u16>,
+    /// Width reflow belongs to the terminal and may leave more rows on
+    /// screen than our hard-row count. If the normal editor was empty and
+    /// idle at a shrink that could fill the viewport, keep it compact.
+    /// A live draft or palette never switches because of this fallback.
+    compact_after_shrink: bool,
+    /// Compaction was needed before delivering a tall editor, not merely
+    /// because a roomy terminal had earlier been resized while idle.
+    compact_due_to_pressure: bool,
+    /// The active editor stayed expanded during a native width reflow.
+    /// Treat its next edit only within the footprint we actually delivered.
+    deferred_active_shrink: ActiveShrink,
+    /// Padding may grow while editing at a fixed size in compact chrome.
+    /// Newly committed output can occupy these rows. Do not carry them into
+    /// a new terminal size or a modal.
+    compact_padding: Option<usize>,
     /// Some bytes from a failed frame may already be in the user's terminal.
     /// Neither its cursor nor which transcript lines reached it is then known.
     delivery_unknown: bool,
+}
+
+pub(super) struct DraftLayout {
+    pub(super) editable: bool,
+    pub(super) compact: bool,
+    pub(super) latch_compact_after_shrink: bool,
+    pub(super) defer_active_shrink: bool,
+    pub(super) hold_reflow_footprint: bool,
+    pub(super) guard_whole_tail: bool,
+    pub(super) compact_due_to_pressure: bool,
+    pub(super) expanded_slash: bool,
 }
 
 impl Screen {
@@ -45,14 +93,237 @@ impl Screen {
         Self::default()
     }
 
+    pub(super) fn wants_compact_tail(
+        &self,
+        height: u16,
+        idle_tail: u16,
+        pending_rows: usize,
+    ) -> bool {
+        let transcript_room = height.saturating_sub(idle_tail).max(1);
+        self.compact_after_shrink
+            || self.committed_rows.saturating_add(pending_rows) >= usize::from(transcript_room)
+    }
+
+    pub(super) fn width_shrinks_with_history(&self, width: u16) -> bool {
+        width < self.width && self.committed_rows != 0
+    }
+
+    /// Only waive the idle-shrink fallback if all the delivered OMS rows and
+    /// the idle editor fit after accounting for all their painted cells.
+    /// This selects a layout, never an offset into the terminal's history.
+    pub(super) fn room_for_idle_reflow(
+        &self,
+        (width, height): (u16, u16),
+        pending: usize,
+        next_idle_rows: u16,
+    ) -> bool {
+        if !Self::supports_width(width)
+            || height != self.height
+            || pending != 0
+            || self.prev.is_empty()
+            || self.last_editable
+            || self.last_guarded_idle
+            || self.compact_padding.is_some()
+        {
+            return false;
+        }
+        // A double-width glyph can leave the last cell unused. Dividing the
+        // total by width - 1 bounds the sum of extra wraps across hard rows.
+        let cells_per_wrap = usize::from(width - 1);
+        self.committed_rows
+            .saturating_add(self.committed_cells / cells_per_wrap)
+            .saturating_add(self.prev.len())
+            .saturating_add(self.prev_tail_cells / cells_per_wrap)
+            // Do not assume the emulator reclaims any of the old tail.
+            .saturating_add(usize::from(next_idle_rows))
+            < usize::from(height)
+    }
+
+    pub(super) fn has_deferred_active_shrink(&self) -> bool {
+        self.deferred_active_shrink != ActiveShrink::None
+    }
+
+    pub(super) fn at_size(&self, (width, height): (u16, u16)) -> bool {
+        width == self.width && height == self.height
+    }
+
+    pub(super) fn has_deferred_full_tail_at(&self, size: (u16, u16)) -> bool {
+        self.at_size(size)
+            && (self.deferred_active_shrink == ActiveShrink::Anchored
+                || self.deferred_active_shrink == ActiveShrink::Pending
+                    && self.owns_anchored_editor(size))
+    }
+
+    fn owns_anchored_editor(&self, (width, height): (u16, u16)) -> bool {
+        self.compact_padding.is_some()
+            || self
+                .projected_history_rows(width, 0)
+                .saturating_add(self.prev.len())
+                >= usize::from(height)
+    }
+
+    pub(super) fn pressure_compact(&self) -> bool {
+        self.compact_due_to_pressure
+    }
+
+    pub(super) const fn safe_rule_width() -> u16 {
+        MIN_CELLS_PER_SOFT_ROW as u16
+    }
+
+    /// Keep at least the previous emitted footprint across a width-only
+    /// reflow of an anchored editor. A different terminal height or an
+    /// already clipped footprint cannot support this floor.
+    pub(super) fn active_width_only(&self, (width, height): (u16, u16)) -> bool {
+        width != self.width
+            && Self::supports_width(self.width)
+            && height == self.height
+            && self.last_editable
+            && self.owns_anchored_editor((width, height))
+            && self.prev.len() < usize::from(height)
+    }
+
+    /// Before resizing an idle guard we already owned these blank rows.
+    /// A new, smaller guard should not move the resting footer up.
+    pub(super) fn guarded_idle_width_only(&self, (width, height): (u16, u16)) -> bool {
+        width != self.width
+            && height == self.height
+            && Self::supports_width(self.width)
+            && self.last_guarded_idle
+            && self.prev.len() < usize::from(height)
+    }
+
+    pub(super) const fn supports_width(width: u16) -> bool {
+        width >= REFLOW_MIN_WIDTH
+    }
+
+    /// Predict only app-owned tail cells, never terminal scrollback. At a
+    /// supported width of at least 32 a soft wrap consumes at least 31 cells.
+    /// Include the emitted guard blanks too: the emulator sees physical rows,
+    /// not the editor's nominal rectangular height.
+    pub(super) fn projected_tail_rows(
+        tail: &Buffer,
+        height: u16,
+        cursor: Option<Position>,
+    ) -> usize {
+        let cut = tail.area.height.saturating_sub(height);
+        let rows: Vec<_> = (cut..tail.area.height)
+            .map(|line| row_to_ansi(tail, line, &[]).1)
+            .collect();
+        let reserve = visible_cursor(tail, cursor, cut)
+            .map_or(0, |p| whole_tail_guard_rows(rows.iter().copied(), p))
+            .min(usize::from(height).saturating_sub(rows.len()));
+        rows.len() + rows.into_iter().map(soft_rows_at_min_width).sum::<usize>() + reserve
+    }
+
+    /// Conservative pressure estimate; aligned cells and wide glyphs can
+    /// differ across emulators. Use this to select a *layout*, not as an
+    /// observation of the terminal or license to repaint committed rows.
+    fn projected_history_rows(&self, width: u16, pending: usize) -> usize {
+        let soft_row_cells = usize::from(width.saturating_sub(1).max(1));
+        self.committed_rows.saturating_add(pending).saturating_add(
+            self.recent_committed_widths
+                .iter()
+                .map(|&cells| usize::from(cells).saturating_sub(1) / soft_row_cells)
+                .sum::<usize>(),
+        )
+    }
+
+    pub(super) fn future_layout_pressure(
+        &self,
+        tail_rows: usize,
+        height: u16,
+        pending: usize,
+    ) -> bool {
+        self.projected_history_rows(REFLOW_MIN_WIDTH, pending)
+            .saturating_add(tail_rows)
+            >= usize::from(height)
+    }
+
+    fn record_committed_widths(&mut self, lines: &[Line<'static>], width: u16) {
+        const MAX_RECENT_WIDTHS: usize = 256;
+        for line in lines.iter().rev().take(MAX_RECENT_WIDTHS).rev() {
+            let cells = line
+                .spans
+                .iter()
+                .map(|span| split_link(span).0.width())
+                .sum::<usize>();
+            if self.recent_committed_widths.len() == MAX_RECENT_WIDTHS {
+                self.recent_committed_widths.pop_front();
+            }
+            self.recent_committed_widths
+                .push_back(cells.min(usize::from(width)) as u16);
+        }
+        self.committed_rows = self.committed_rows.saturating_add(lines.len());
+    }
+
+    pub(super) fn tail_occupies_viewport(
+        tail: &Buffer,
+        height: u16,
+        cursor: Option<Position>,
+    ) -> bool {
+        if tail.area.height >= height {
+            return true;
+        }
+        let Some(caret) = cursor else {
+            return false;
+        };
+        let upper_bound = usize::from(tail.area.width.saturating_sub(1)) / MIN_CELLS_PER_SOFT_ROW
+            * (usize::from(caret.y) + 1);
+        usize::from(tail.area.height) + upper_bound >= usize::from(height)
+            && clip_rows(tail, height, cursor, true, 0, 0, None).rows.len() >= usize::from(height)
+    }
+
+    pub(super) fn compact_top_rule(
+        size: (u16, u16),
+        idle_tail: u16,
+        idle_hint: bool,
+    ) -> Option<u16> {
+        let (width, height) = size;
+        // In the idle strip the composer rule, settled fish and the caret
+        // can each reach the right edge. The idle hint above the fish is a
+        // leading blank, so it already absorbs one reflow row. Use that
+        // geometry to keep one transcript row. A right-aligned idle note
+        // adds another potentially wide hard row, without hiding the note.
+        // Neither this estimate nor the paint fallback weakens the actual
+        // reserve derived from the resulting cells.
+        let extra_per_row = usize::from(width.saturating_sub(1)) / MIN_CELLS_PER_SOFT_ROW;
+        let wide_rows = 3 + usize::from(idle_hint);
+        let projected_guard = (wide_rows * extra_per_row).saturating_sub(1);
+        let transcript_room = usize::from(height.saturating_sub(idle_tail));
+        (extra_per_row > 0 && transcript_room <= projected_guard)
+            .then_some(MIN_CELLS_PER_SOFT_ROW as u16)
+    }
+
     /// Forget everything painted. The next draw repaints the whole tail from
     /// the current cursor row — used at startup and after a suspend, editor, or
     /// alt-screen flow when foreign output moved the cursor.
     pub(in crate::tui) fn reset(&mut self) {
         self.prev.clear();
+        self.prev_tail_cells = 0;
         self.cursor_row = 0;
         self.last_cursor = None;
+        self.last_editable = false;
+        self.last_guarded_idle = false;
         self.height = 0;
+        self.compact_padding = None;
+        self.deferred_active_shrink = ActiveShrink::None;
+    }
+
+    fn remember_draft_layout(&mut self, draft: DraftLayout, padding: usize) {
+        self.last_editable = draft.editable;
+        self.last_guarded_idle = !draft.editable && draft.guard_whole_tail && padding != 0;
+        self.compact_padding = draft.compact.then_some(padding);
+        self.compact_after_shrink |= draft.latch_compact_after_shrink;
+        self.compact_due_to_pressure |= draft.compact_due_to_pressure;
+        self.deferred_active_shrink = if !draft.defer_active_shrink {
+            ActiveShrink::None
+        } else if draft.hold_reflow_footprint
+            || self.deferred_active_shrink == ActiveShrink::Anchored
+        {
+            ActiveShrink::Anchored
+        } else {
+            ActiveShrink::Pending
+        };
     }
 
     fn known(&self) -> io::Result<()> {
@@ -105,11 +376,83 @@ impl Screen {
         flush: &[Line<'static>],
         tail: &Buffer,
         cursor: Option<Position>,
-        editable_draft: bool,
+        draft: DraftLayout,
     ) -> std::io::Result<()> {
         self.known()?;
         let (tw, th) = size;
-        let (rows, cursor) = clip_rows(tail, th, cursor, editable_draft);
+        let retained_padding = if draft.compact && tw == self.width && th == self.height {
+            // Committed lines occupy the leading reserve without moving
+            // any existing transcript or pulling the footer upward.
+            self.compact_padding
+                .unwrap_or_default()
+                .saturating_sub(flush.len())
+        } else {
+            0
+        };
+        let min_rows = if draft.hold_reflow_footprint {
+            self.prev.len().saturating_sub(flush.len())
+        } else {
+            0
+        };
+        let guard_at = draft.guard_whole_tail.then(|| {
+            if draft.compact_due_to_pressure || self.compact_due_to_pressure || draft.expanded_slash
+            {
+                0
+            } else {
+                // A settled idle frame can be the frame native reflow splits.
+                // Forecast against the supported narrowing floor before it
+                // is displayed, but leave genuinely roomy and startup chrome alone.
+                let guard_width = if draft.editable { tw } else { REFLOW_MIN_WIDTH };
+                usize::from(th)
+                    .saturating_sub(self.projected_history_rows(guard_width, flush.len()))
+            }
+        });
+        let ClippedTail {
+            mut rows,
+            mut cursor,
+            mut padding,
+            natural_padding,
+            cells,
+        } = clip_rows(
+            tail,
+            th,
+            cursor,
+            draft.editable,
+            retained_padding,
+            min_rows,
+            guard_at,
+        );
+
+        // The native cursor may land on the bottom status row during a
+        // width-only reflow. We can reach at least the old relative caret row
+        // without scrolling. Use a clamped CUD to place the end of the tail,
+        // and omit only surplus leading blanks so all real rows fit in that
+        // guaranteed range. Never shorten the natural reflow guard or infer
+        // ownership above the existing anchor.
+        let drop_blank = if tw != self.width
+            && th == self.height
+            && draft.compact
+            && draft.hold_reflow_footprint
+            && flush.is_empty()
+            && !self.prev.is_empty()
+            && cursor.is_some()
+        {
+            let extra = rows.len().saturating_sub(self.cursor_row + 1);
+            if extra <= padding.saturating_sub(natural_padding) {
+                extra
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if drop_blank != 0 {
+            rows.drain(..drop_blank);
+            padding -= drop_blank;
+            if let Some(p) = &mut cursor {
+                p.y -= drop_blank as u16;
+            }
+        }
 
         let full = !flush.is_empty()
             || tw != self.width
@@ -117,6 +460,7 @@ impl Screen {
             || rows.len() != self.prev.len();
 
         if !full && rows == self.prev && cursor == self.last_cursor {
+            self.remember_draft_layout(draft, padding);
             return Ok(());
         }
 
@@ -132,13 +476,20 @@ impl Screen {
             esc::write_up(&mut self.out, self.cursor_row);
         }
 
+        let mut new_cells = 0usize;
         let cur = if full {
             // Wipe the old tail, emit committed lines (they scroll into the
             // terminal's native history), then repaint the whole tail under them.
             self.out.push_str(esc::ERASE_BELOW);
             for line in flush {
-                self.out.push_str(&line_to_ansi(line, tw));
+                let (encoded, cells) = line_to_ansi_with_width(line, tw);
+                self.out.push_str(&encoded);
                 self.out.push_str("\r\n");
+                new_cells = new_cells.saturating_add(cells);
+            }
+            if drop_blank != 0 {
+                esc::write_down(&mut self.out, rows.len() - 1 + drop_blank);
+                esc::write_up(&mut self.out, rows.len() - 1);
             }
             emit_rows(&mut self.out, &rows)
         } else {
@@ -176,6 +527,10 @@ impl Screen {
         self.prev = rows;
         self.width = tw;
         self.height = th;
+        self.prev_tail_cells = cells;
+        self.committed_cells = self.committed_cells.saturating_add(new_cells);
+        self.record_committed_widths(flush, tw);
+        self.remember_draft_layout(draft, padding);
         Ok(())
     }
 
@@ -191,6 +546,11 @@ impl Screen {
         // Nothing remains in scrollback at the old width, so a resize across
         // an explicit clear need not trigger a second clear.
         self.width = 0;
+        self.committed_rows = 0;
+        self.committed_cells = 0;
+        self.recent_committed_widths.clear();
+        self.compact_after_shrink = false;
+        self.compact_due_to_pressure = false;
         Ok(())
     }
 
@@ -256,36 +616,106 @@ impl Screen {
 /// glyph may not fit). The reserve never displaces the live UI when
 /// there is insufficient space. Extreme dimensions fall back to the
 /// safe hard-row lower bound, never guessing into unowned history.
-const REFLOW_MIN_WIDTH: usize = 32;
-const MIN_CELLS_PER_SOFT_ROW: usize = REFLOW_MIN_WIDTH - 1;
+const REFLOW_MIN_WIDTH: u16 = 32;
+const MIN_CELLS_PER_SOFT_ROW: usize = REFLOW_MIN_WIDTH as usize - 1;
+
+fn soft_rows_at_min_width(cells: usize) -> usize {
+    cells.saturating_sub(1) / MIN_CELLS_PER_SOFT_ROW
+}
+
+fn visible_cursor(tail: &Buffer, cursor: Option<Position>, cut: u16) -> Option<Position> {
+    cursor
+        .filter(|p| p.x < tail.area.width && p.y < tail.area.height)
+        .and_then(|p| p.y.checked_sub(cut).map(|y| Position::new(p.x, y)))
+}
+
+fn draft_guard_rows(cells: impl Iterator<Item = usize> + Clone, caret: Position) -> usize {
+    let before = cells.take(usize::from(caret.y));
+    let added = before
+        .clone()
+        .chain(std::iter::once(usize::from(caret.x) + 1))
+        .map(soft_rows_at_min_width)
+        .sum::<usize>();
+    // Existing leading blank rows already form part of this reserve.
+    added.saturating_sub(before.take_while(|&cells| cells == 0).count())
+}
+
+fn whole_tail_guard_rows(cells: impl Iterator<Item = usize> + Clone, caret: Position) -> usize {
+    let wraps = cells
+        .clone()
+        .enumerate()
+        .map(|(i, cells)| {
+            let width = if i == usize::from(caret.y) {
+                cells.max(usize::from(caret.x) + 1)
+            } else {
+                cells
+            };
+            soft_rows_at_min_width(width)
+        })
+        .sum::<usize>();
+    // Wrapped status below the cursor can also move old tail rows before
+    // our hard-row anchor. Absorb it in leading, terminal-visible blanks.
+    wraps.saturating_sub(
+        cells
+            .take(usize::from(caret.y))
+            .take_while(|&cells| cells == 0)
+            .count(),
+    )
+}
+
+struct ClippedTail {
+    rows: Vec<String>,
+    cursor: Option<Position>,
+    padding: usize,
+    natural_padding: usize,
+    cells: usize,
+}
 
 fn clip_rows(
     tail: &Buffer,
     th: u16,
     cursor: Option<Position>,
     editable_draft: bool,
-) -> (Vec<String>, Option<Position>) {
+    retained_padding: usize,
+    min_rows: usize,
+    guard_at: Option<usize>,
+) -> ClippedTail {
     let max_rows = th.max(1) as usize;
     let cut = usize::from(tail.area.height).saturating_sub(max_rows);
+    let mut cursor = visible_cursor(tail, cursor, cut as u16);
+    let mut cells = 0usize;
     let rows: Vec<_> = (cut as u16..tail.area.height)
-        .map(|y| row_to_ansi(tail, y, &[]))
+        .map(|y| {
+            let row = row_to_ansi(tail, y, &[]);
+            let caret = cursor.filter(|p| p.y == y - cut as u16);
+            cells = cells.saturating_add(row.1.max(caret.map_or(0, |p| usize::from(p.x) + 1)));
+            row
+        })
         .collect();
-    let mut cursor = cursor
-        .filter(|p| p.x < tail.area.width && p.y < tail.area.height)
-        .and_then(|p| p.y.checked_sub(cut as u16).map(|y| Position::new(p.x, y)));
-    let reserve = cursor.filter(|_| editable_draft).map_or(0, |caret| {
-        let before = &rows[..usize::from(caret.y)];
-        let added = before
-            .iter()
-            .map(|(_, cells)| *cells)
-            .chain(std::iter::once(usize::from(caret.x) + 1))
-            .map(|cells| cells.saturating_sub(1) / MIN_CELLS_PER_SOFT_ROW)
-            .sum::<usize>();
-        // Existing leading blank rows already form part of this reserve.
-        let blank = before.iter().take_while(|(_, cells)| *cells == 0).count();
-        let room = max_rows - rows.len();
-        added.saturating_sub(blank).min(room)
+    let reserve = cursor.map_or(0, |caret| {
+        let cells = rows.iter().map(|(_, cells)| *cells);
+        let before = if editable_draft {
+            draft_guard_rows(cells.clone(), caret)
+        } else {
+            0
+        };
+        if guard_at.is_some_and(|needed| rows.len() + before >= needed) {
+            let whole = whole_tail_guard_rows(cells, caret);
+            if whole.saturating_add(rows.len()) < max_rows {
+                return whole;
+            }
+        }
+        before
     });
+    // Do not move the footer up when clearing/folding a draft. This is a
+    // floor derived from actual padding in the previous compact frame, not
+    // an estimate reserved for every possible draft. Cap it to real room in
+    // the viewport and forget it on resize, modals or surface resets.
+    let natural = reserve.min(max_rows - rows.len());
+    let reserve = natural
+        .max(retained_padding)
+        .max(min_rows.saturating_sub(rows.len()))
+        .min(max_rows - rows.len());
     if let Some(caret) = &mut cursor {
         caret.y += reserve as u16;
     }
@@ -293,7 +723,13 @@ fn clip_rows(
         .take(reserve)
         .chain(rows.into_iter().map(|(text, _)| text))
         .collect();
-    (rows, cursor)
+    ClippedTail {
+        rows,
+        cursor,
+        padding: reserve,
+        natural_padding: natural,
+        cells,
+    }
 }
 
 /// Print the tail rows, `\r\n`-separated, assuming the cursor sits at the
@@ -324,6 +760,17 @@ mod tests {
     use ratatui::layout::Rect;
     use ratatui::style::Style;
 
+    #[test]
+    fn shortening_keeps_one_history_row_at_the_three_wide_row_boundary() {
+        // 120 columns: full rule + settled fish + caret need up to 3
+        // extra rows each, minus one leading blank, leaving eight.
+        assert_eq!(Screen::compact_top_rule((120, 12), 7, false), Some(31));
+        assert_eq!(Screen::compact_top_rule((120, 15), 7, false), Some(31));
+        assert_eq!(Screen::compact_top_rule((120, 16), 7, false), None);
+        assert_eq!(Screen::compact_top_rule((45, 15), 7, false), None);
+        assert_eq!(Screen::compact_top_rule((120, 16), 7, true), Some(31));
+    }
+
     fn tail_buf(rows: &[&str], width: u16) -> Buffer {
         let area = Rect::new(0, 0, width, rows.len() as u16);
         let mut buf = Buffer::empty(area);
@@ -343,9 +790,102 @@ mod tests {
         let mut out = Vec::new();
         let buf = tail_buf(rows, size.0);
         screen
-            .draw(&mut out, size, flush, &buf, cursor, false)
+            .draw(
+                &mut out,
+                size,
+                flush,
+                &buf,
+                cursor,
+                DraftLayout {
+                    editable: false,
+                    compact: false,
+                    latch_compact_after_shrink: false,
+                    defer_active_shrink: false,
+                    hold_reflow_footprint: false,
+                    guard_whole_tail: false,
+                    compact_due_to_pressure: false,
+                    expanded_slash: false,
+                },
+            )
             .unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn width_only_repaint_can_drop_surplus_blank_without_shortening_the_guard() {
+        let mut screen = Screen::new();
+        draw_str(
+            &mut screen,
+            (80, 24),
+            &[],
+            &["", "", "", "", "menu", "rule", "caret", "footer"],
+            Some(Position::new(3, 6)),
+        );
+        let new_tail = tail_buf(&["menu", "rule", "caret", "status", "footer"], 40);
+        let mut wire = Vec::new();
+        screen
+            .draw(
+                &mut wire,
+                (40, 24),
+                &[],
+                &new_tail,
+                Some(Position::new(3, 2)),
+                DraftLayout {
+                    editable: true,
+                    compact: true,
+                    latch_compact_after_shrink: false,
+                    defer_active_shrink: false,
+                    hold_reflow_footprint: true,
+                    guard_whole_tail: true,
+                    compact_due_to_pressure: false,
+                    expanded_slash: false,
+                },
+            )
+            .unwrap();
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.contains("\x1b[7B\x1b[6A"));
+        assert_eq!(screen.prev.len(), 7);
+        assert_eq!(screen.compact_padding, Some(2));
+        assert_eq!(screen.last_cursor, Some(Position::new(3, 4)));
+    }
+
+    #[test]
+    fn future_pressure_counts_wide_delivered_rows_but_keeps_only_bounded_numbers() {
+        let mut screen = Screen::new();
+        let five = vec![Line::raw("x".repeat(139)); 5];
+        screen.record_committed_widths(&five, 144);
+        assert_eq!(screen.projected_history_rows(40, 0), 20);
+        assert!(!screen.future_layout_pressure(17, 43, 0));
+        assert!(screen.future_layout_pressure(17, 42, 0));
+        let many = vec![Line::raw("x"); 300];
+        screen.record_committed_widths(&many, 144);
+        assert_eq!(screen.recent_committed_widths.len(), 256);
+        assert!(screen
+            .recent_committed_widths
+            .iter()
+            .all(|&width| width == 1));
+        screen.hard_clear(&mut Vec::new()).unwrap();
+        assert_eq!(screen.projected_history_rows(40, 0), 0);
+    }
+
+    #[test]
+    fn whole_tail_reserve_accounts_for_visible_cells_below_the_caret() {
+        let wide = "─".repeat(120);
+        let buf = tail_buf(&["", "palette row", "› /", &wide, &wide], 120);
+        let caret = Some(Position::new(3, 2));
+        let before = clip_rows(&buf, 24, caret, true, 0, 0, None);
+        let after = clip_rows(&buf, 24, caret, true, 0, 0, Some(0));
+        assert_eq!(before.padding, 0);
+        assert_eq!(
+            after.padding, 5,
+            "two three-row wraps minus the existing leading blank"
+        );
+        assert_eq!(after.rows.len(), 10);
+        assert_eq!(after.cursor.unwrap().y - before.cursor.unwrap().y, 5);
+        // If the complete reserve cannot fit with one transcript row, keep
+        // the old safe lower bound instead of pushing everything offscreen.
+        let tiny = clip_rows(&buf, 10, caret, true, 0, 0, Some(0));
+        assert_eq!(tiny.padding, 0);
     }
 
     /// `/clear` hard-wipes the screen AND the scrollback in ONE write

@@ -31,6 +31,7 @@ MOUSE_MODES = (b"\x1b[?1000h", b"\x1b[?1002h", b"\x1b[?1003h", b"\x1b[?1006h")
 CHAT_FORBIDDEN = (ALT_ENTER, *MOUSE_MODES)
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 EDIT_TAGS = (b"-DIFF_REMOVED", b"+DIFF_ADDED")
+DRAFT_VIEW = re.compile(rb" Draft ([1-9][0-9]*)/([1-9][0-9]*) ")
 PTY_COLUMNS = 110
 RESIZE_COLUMNS = 96
 
@@ -308,13 +309,53 @@ def exercise(frames, launched):
         expect_after_wide_char(grid, "丙")
     pos = len(frames.raw)
     frames.resize(36, 32)
-    frames.until(lambda plain: "丙".encode() in plain and b"QAUN" in plain)
+
+    def resized_draft(plain):
+        if "丙".encode() not in plain:
+            return False
+        view = DRAFT_VIEW.search(plain)
+        if view is None:
+            return b"QAUN" in plain  # Expanded editor: both ends paint together.
+        return view[1] == view[2]  # Compact editor: the last wrapped row owns the caret.
+
+    frames.until(resized_draft)
     output = frames.raw[pos:]
     assert_absent(output, (*CHAT_FORBIDDEN, *GLOBAL_ERASE), "long draft resize")
     for grid, rewrap in zip(grids, (False, True)):
         grid.resize_columns(32, rewrap=rewrap)
         grid.feed(output)
         expect_after_wide_char(grid, "丙")
+
+    view = DRAFT_VIEW.search(CSI.sub(b"", output))
+    if view is not None:
+        # Compact layout does not paint all the wrapped rows at once. Visit
+        # every row with the real editor and reconstruct the draft from the
+        # live caret's row on both grids, not from the wire's title alone.
+        total = int(view[2])
+        assert 1 < total <= len(long_draft)
+        assert int(view[1]) == total
+        rows = []
+        caret_rows = [grid.r for grid in grids]
+        start = len(frames.raw)
+        for i in range(1, total + 1):
+            keys = b"\x01" if i == 1 else b"\x1b[B"  # Ctrl+A, then Down.
+            input_frame(keys, visible=f" Draft {i}/{total} ".encode())
+            texts = []
+            for grid, caret_row in zip(grids, caret_rows):
+                assert grid.cursor_visible and (grid.r, grid.c) == (caret_row, 2)
+                text = grid.lines()[grid.r]
+                if i == 1:
+                    assert text.startswith("› ")
+                    text = text.removeprefix("› ")
+                texts.append(text)
+            assert texts[0] == texts[1], "narrow draft differs between terminal models"
+            rows.append(texts[0])
+        assert "".join(rows).encode() == long_draft.encode(), "wrapped draft bytes changed"
+
+        input_frame(b"\x05", move=True)  # Ctrl+E returns to the final wide glyph.
+        for grid in grids:
+            expect_after_wide_char(grid, "丙")
+        assert_absent(frames.raw[start:], (*CHAT_FORBIDDEN, *GLOBAL_ERASE), "compact draft navigation")
     input_frame(b"\x7f" * len(long_draft), visible=b"Ask OMS")
     for grid in grids:
         lines = grid.history + grid.lines()
