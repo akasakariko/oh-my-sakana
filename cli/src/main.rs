@@ -64,6 +64,10 @@ fn main() -> Result<()> {
     sakanacode_core::sandbox::enter()?;
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
+    // License notices must be readable offline, even if configuration is broken.
+    if matches!(args.command, Some(Command::ShowLicense)) {
+        return licenses::print().map_err(Into::into);
+    }
     if let Some(Command::Telemetry { cmd }) = args.command {
         if let Err(message) = telemetry::run(cmd) {
             // Validation failures are fixed diagnostics, even with backtraces enabled.
@@ -288,11 +292,11 @@ async fn run(args: Cli) -> Result<()> {
             | Command::Install
             | Command::Mcp { .. }
             | Command::Notes { .. }
-            | Command::Telemetry { .. },
+            | Command::Telemetry { .. }
+            | Command::ShowLicense,
         ) => {
             unreachable!("handled in main")
         }
-        Some(Command::ShowLicense) => licenses::print().map_err(Into::into),
         #[cfg(has_third_party_licenses)]
         Some(Command::ShowThirdPartyLicenses) => licenses::show(),
         Some(Command::Resume {
@@ -311,6 +315,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume,
                     allow_network,
@@ -328,6 +333,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume: tui::Resume::Fresh,
                     allow_network,

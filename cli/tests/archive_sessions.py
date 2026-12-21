@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 
 from login_picker import terminal
 
@@ -35,6 +36,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                       {"type": "response.completed", "response": {"usage": {"input_tokens": 4, "output_tokens": 2}}}]:
             self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
         self.wfile.flush()
+        self.server.flushed.append(marker)
 
 
 def metadata(database, sid):
@@ -43,7 +45,59 @@ def metadata(database, sid):
                           "from sessions where id=?", (sid,)).fetchone()
 
 
+def report_followup_failure(trace, wire, server, source):
+    # Observe after the original failure only: no terminal reads, extra input,
+    # sleeps, retry, or change to the original frame wait or its deadline.
+    from inline_grid import InlineGrid
+    from login_picker import visible
+
+    prompt = "CONTINUE_RESTORED_HISTORY"
+    answer = "RESTORED_FOLLOWUP_OK"
+    history = "ARCHIVE_HISTORY_ANSWER"
+    wire = bytes(wire)
+    # Take the complete synchronized frames. The original test verdict still
+    # uses its original oracle, even if this independent replay sees a marker.
+    complete, end, tail = wire.rpartition(b"\x1b[?2026l")
+    screen = {}
+    if end and len(complete) <= 262144:
+        grid = InlineGrid(36, 155)
+        grid.feed(complete + end)
+        rows = grid.lines()
+        cursor_row = rows[grid.r] if 0 <= grid.r < len(rows) else ""
+        screen = dict(
+            alternate=(grid.buffer_type == "alternate"),
+            old_answer=any(history in row for row in rows),
+            resume_confirmation=any("Resumed My idle session" in row for row in rows),
+            draft=(prompt in cursor_row),
+            user_echo_outside_cursor=any(prompt in row for i,row in enumerate(rows) if i != grid.r),
+            answer=any(answer in row for row in rows),
+            busy=any("esc interrupt" in row for row in rows),
+        )
+    # This transcript is created by this test. Report only synthetic marker
+    # presence and a read cap; never log transcript, headers, or request text.
+    with source.open("rb") as file:
+        saved = file.read(65537)
+    posts = list(server.received)
+    classified = posts[:32]
+    print("archive-followup-diagnostic: " + json.dumps(dict(
+        phase_ms=trace, terminal_bytes=len(wire), incomplete_frame_bytes=len(tail),
+        render=screen, stripped_wire_answer=visible(wire[-262144:], answer),
+        posts=len(posts), classified_posts=len(classified),
+        followup_posts=sum(prompt in json.dumps(request["input"]) for request in classified),
+        completed_fixture_responses=server.flushed.count(answer),
+        prompt_persisted=prompt.encode() in saved[:65536],
+        answer_persisted=answer.encode() in saved[:65536],
+        limited_transcript=len(saved)>65536,
+    ), sort_keys=True), file=sys.stderr)
+
+
 def exercise(binary, root, server, baseline=False):
+    start = time.monotonic()
+    trace = {}
+
+    def stage(label):
+        trace[label] = round(1000 * (time.monotonic() - start))
+
     work, cfg = root / "project", root / "config"
     log = work / ".sakana" / "sessions"
     log.mkdir(parents=True)
@@ -59,8 +113,10 @@ def exercise(binary, root, server, baseline=False):
         see("enter send")
         submit("ARCHIVE_HISTORY_QUESTION")
         see("ARCHIVE_HISTORY_ANSWER", timeout=30)
+        stage("first_answer")
         submit("/rename My idle session")
         see('Renamed to "My idle session"', timeout=20)
+        stage("renamed")
     live = [f for f in log.glob("*.jsonl") if not f.name.endswith(".events.jsonl")]
     assert len(live)==1, live
     source=live[0]; sid=source.stem
@@ -88,20 +144,24 @@ def exercise(binary, root, server, baseline=False):
         assert row and row[2] == "My idle session" and row[-2] and row[-1], row
         send(b"\r")
         see(f"Session {sid} archived", timeout=20)
+        stage("archived")
         assert not source.exists() and archived.read_bytes() == original
         assert row == metadata(cfg/"sessions.db", sid)
         submit("/resume")
         see("No past sessions", timeout=15)
+        stage("no_past")
         submit("/restore")
         see("Restore a session")
         see("My idle session")
         send(b"\x1b")
     assert archived.exists() and not source.exists()
+    stage("aborted_restore")
     with terminal(binary, env, work, "--no-web-search") as (send, see, paste, submit, stream):
         see("enter send")
         submit("/restore")
         see("Restore a session"); see("My idle session")
         send(b"\r"); see(f"Session {sid} restored")
+        stage("restored")
         assert source.read_bytes() == original and not archived.exists()
         assert (source.stat().st_ino, source.stat().st_mtime_ns) == (stat.st_ino, stat.st_mtime_ns)
         assert metadata(cfg/"sessions.db", sid) == row
@@ -111,8 +171,17 @@ def exercise(binary, root, server, baseline=False):
         submit("/resume")
         see("Resume a session"); see("My idle session")
         send(b"\r"); see("ARCHIVE_HISTORY_ANSWER")
+        stage("replayed_answer")
         submit("CONTINUE_RESTORED_HISTORY")
-        see("RESTORED_FOLLOWUP_OK", timeout=30)
+        stage("followup_sent")
+        try:
+            see("RESTORED_FOLLOWUP_OK", timeout=30)
+        except AssertionError:
+            try:
+                report_followup_failure(trace, stream, server, source)
+            except Exception as exc:
+                print(f"archive-followup-diagnostic unavailable: {type(exc).__name__}", file=sys.stderr)
+            raise
     followups=[r for r in server.received if "CONTINUE_RESTORED_HISTORY" in json.dumps(r["input"])]
     assert len(followups)==1, len(followups)
     request=json.dumps(followups[0]["input"])
@@ -144,6 +213,7 @@ def exercise(binary, root, server, baseline=False):
 if __name__ == "__main__":
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
     server.received = []
+    server.flushed = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
