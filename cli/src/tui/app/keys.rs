@@ -167,9 +167,7 @@ impl App {
                 && self.mentions.height() == 0
                 && !self.palette_is_open())
         {
-            if let Some(view) = &mut self.fullscreen {
-                view.scroll(if up { -3 } else { 3 });
-            }
+            self.scroll_fullscreen(if up { -3 } else { 3 });
         }
     }
 
@@ -181,8 +179,8 @@ impl App {
             return false;
         };
         match key.code {
-            KeyCode::PageUp if key.modifiers.is_empty() => view.page(true),
-            KeyCode::PageDown if key.modifiers.is_empty() => view.page(false),
+            KeyCode::PageUp if key.modifiers.is_empty() => self.page_fullscreen(true),
+            KeyCode::PageDown if key.modifiers.is_empty() => self.page_fullscreen(false),
             // Plain End still edits nonempty drafts. Use the explicit
             // Ctrl+End chord to return to latest without editing a draft.
             KeyCode::End if key.modifiers == KeyModifiers::CONTROL && view.detached() => {

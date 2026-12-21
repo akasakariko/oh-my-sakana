@@ -29,8 +29,8 @@ from pty_cleanup import close_pty_child
 
 SYNC_END = b"\x1b[?2026l"
 ALT_ENTER, ALT_LEAVE = b"\x1b[?1049h", b"\x1b[?1049l"
-PAGE_UP, LIVE_END = b"\x1b[5~", b"\x1b[1;5F"
-WHEEL_UP = b"\x1b[<64;3;4M"
+PAGE_UP, PAGE_DOWN, LIVE_END = b"\x1b[5~", b"\x1b[6~", b"\x1b[1;5F"
+WHEEL_UP, WHEEL_DOWN = b"\x1b[<64;3;4M", b"\x1b[<65;3;4M"
 SHELL = [f"PRE-OMS-SHELL-{i:02}" for i in range(38)]
 EARLY, LATE = "stream-080", "stream-120"
 PROMPT, DRAFT = "stream a fixture", "unsent draft"
@@ -372,6 +372,60 @@ def check_stream(binary, emulator):
         assert server.requests.empty(), "scrolling, resizing, editing, or exiting submitted a turn"
 
 
+def check_wheel_after_stream_growth(binary, emulator):
+    def number_range(state):
+        visible = [int(marker.split("-")[1]) for marker in markers(state)]
+        assert visible and visible == list(range(visible[0], visible[-1] + 1)), (
+            "visible stream paragraphs should be contiguous and unique", visible,
+        )
+        return visible
+
+    with fixture() as (server, work, env), terminal(
+        binary, work, env, 108, 28, (), emulator
+    ) as ui:
+        ui.wait(caret_has("Ask OMS"), "composer before near-live stream")
+        ui.paste(PROMPT)
+        ui.wait(caret_has(PROMPT), "near-live stream prompt")
+        ui.key(b"\r")
+        ui.wait(lambda s: has(s, EARLY) and has(s, "esc interrupt"), "follow output to 080")
+        assert list(user_prompts(server.requests.get(timeout=3))) == [PROMPT]
+        ui.key(WHEEL_UP)
+        detached = ui.wait(lambda s: markers(s) and not has(s, EARLY), "wheel up one step")
+        server.release_tail.set()
+        settled = ui.wait(lambda s: has(s, "311 out") and not has(s, "esc interrupt"),
+                          "more data settled below the detached reader")
+        before = number_range(detached)
+        assert number_range(settled) == before and not has(settled, LATE), (
+            "growing output moved the detached reader before input", before, markers(settled),
+        )
+        chrome = next(i for i, row in enumerate(settled["live"]) if "ctrl+end latest" in row)
+        ui.key(WHEEL_DOWN)
+        step = ui.wait(lambda s: markers(s) != markers(settled), "wheel down one step")
+        after = number_range(step)
+        assert step["live"][:chrome - 3] == settled["live"][3:chrome] and not has(step, LATE), (
+            "one wheel step must advance three display rows, not jump to live", before, after,
+        )
+
+        # Every page overlaps the prior viewport or starts at its successor.
+        # Reach live by ordinary downward navigation without a hole or repeat.
+        visited = set(before + after)
+        for _ in range(12):
+            if after[-1] == 120:
+                break
+            previous = after
+            ui.key(PAGE_DOWN)
+            step = ui.wait(lambda s: markers(s) != markers(step), "PageDown moves toward new output")
+            after = number_range(step)
+            assert previous[0] < after[0] <= previous[-1] + 1, (previous, after)
+            visited.update(after)
+        assert after[-1] == 120 and visited == set(range(before[0], 121)), (after, visited)
+        ui.key(PAGE_UP)
+        ui.wait(lambda s: markers(s) and not has(s, LATE), "detach again near the live end")
+        ui.key(LIVE_END)
+        ui.wait(lambda s: has(s, LATE) and not has(s, "ctrl+end latest"), "Ctrl+End rejoins live")
+        assert server.requests.empty(), "scrolling unexpectedly submitted a turn"
+
+
 def check_markdown_anchor(binary, emulator):
     def items(state):
         return re.findall(r"item \d{3}", "\n".join(state["live"]))
@@ -415,6 +469,39 @@ def check_markdown_anchor(binary, emulator):
             assert before[0] in items(resized)[:3] and not has(resized, "Done."), (
                 "resizing Markdown moved the detached viewport", columns, rows, before, items(resized),
             )
+        def source_ids(state):
+            visible = [int(item.split()[1]) for item in items(state)]
+            assert visible and visible == list(range(visible[0], visible[-1] + 1)), (
+                "settled Markdown items should be contiguous and unique", visible,
+            )
+            return visible
+
+        first = source_ids(resized)
+        ui.key(WHEEL_DOWN)
+        step = ui.wait(lambda s: items(s) != items(resized) and caret_has(DRAFT)(s),
+                       "wheel down in the finalized Markdown list")
+        current = source_ids(step)
+        assert first[0] < current[0] <= first[0] + 3 and not has(step, "Done."), (
+            "wheel down skipped Markdown items instead of moving locally", first, current,
+        )
+        visited = set(first + current)
+        for _ in range(12):
+            if has(step, "Done."):
+                break
+            previous = current
+            ui.key(PAGE_DOWN)
+            step = ui.wait(lambda s: items(s) != items(step) and caret_has(DRAFT)(s),
+                           "page across the finalized Markdown list")
+            current = source_ids(step)
+            assert current[0] <= previous[-1] + 1, (previous, current)
+            if not has(step, "Done."):
+                assert current[0] > previous[0], (previous, current)
+            visited.update(current)
+        assert has(step, "Done.") and current[-1] == 79 and visited == set(range(first[0], 80)), (
+            "page navigation must reveal all later Markdown items, then completion", current, visited,
+        )
+        ui.key(PAGE_UP)
+        ui.wait(lambda s: items(s) and not has(s, "Done."), "detach at the Markdown tail")
         ui.key(LIVE_END)
         ui.wait(lambda s: has(s, "Done.") and caret_has(DRAFT)(s),
                 "resume following the complete Markdown with the same draft")
@@ -539,6 +626,7 @@ if __name__ == "__main__":
     check_launch(binary, emulator, classic=True)
     print("Fullscreen, nested panel, and classic exit restored the correct buffers.")
     check_stream(binary, emulator)
+    check_wheel_after_stream_growth(binary, emulator)
     check_markdown_anchor(binary, emulator)
     check_terminal_resume(binary, emulator)
     print("Fullscreen default, classic opt-out, shell restore, scroll hold/follow, resize, and pipes passed.")

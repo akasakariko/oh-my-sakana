@@ -1,22 +1,28 @@
 //! Display-only scrollback for the alternate screen. The classic renderer
 //! keeps its independent native delivery watermark.
 
+use std::ops::Range;
+
 use ratatui::text::Line;
 
 use super::super::{markdown, ui};
-use super::{op::Operation, transcript::live_text_line, App};
+use super::{op::Operation, transcript::live_text_line, App, Block};
 
-/// The top row in settled history or in the last painted volatile tail.
+/// The top row in settled history, the held preview, or its later live tail.
 #[derive(Clone, Copy)]
 enum Anchor {
-    Block {
-        block: usize,
-        row: usize,
-    },
-    LiveCard(usize),
+    Block { block: usize, row: usize },
+    Prior(usize, LiveAnchor),
+    Live(LiveAnchor),
+    Later(LiveAnchor),
+}
+
+#[derive(Clone, Copy)]
+enum LiveAnchor {
+    Card(usize),
     /// Logical source line and the byte offset in its printable form. The
     /// same text remains findable after the snapshot rewraps at a new width.
-    LiveText {
+    Text {
         source: usize,
         byte: usize,
     },
@@ -65,74 +71,39 @@ impl LiveFrame {
         }
     }
 
-    fn anchor_for(&self, row: usize) -> Anchor {
+    fn anchor_for(&self, row: usize) -> LiveAnchor {
         if let Some(&(source, byte)) = row.checked_sub(self.fixed).and_then(|i| self.starts.get(i))
         {
-            Anchor::LiveText { source, byte }
+            LiveAnchor::Text { source, byte }
         } else {
-            Anchor::LiveCard(row)
+            LiveAnchor::Card(row)
         }
     }
 
-    fn row_for_text(&self, source: usize, byte: usize) -> usize {
-        self.fixed
-            + self
-                .starts
-                .partition_point(|&start| start <= (source, byte))
-                .saturating_sub(1)
+    fn row_for(&self, anchor: LiveAnchor) -> usize {
+        match anchor {
+            LiveAnchor::Card(row) => row,
+            LiveAnchor::Text { source, byte } => {
+                self.fixed
+                    + self
+                        .starts
+                        .partition_point(|&start| start <= (source, byte))
+                        .saturating_sub(1)
+            }
+        }
     }
 }
 
 #[derive(Default)]
-pub(super) struct Scrollback {
-    width: u16,
-    settled_through: usize,
+struct Settled {
+    range: Range<usize>,
     rows: Vec<Line<'static>>,
     /// (source block index, first rendered row). Empty blocks add no entry.
     blocks: Vec<(usize, usize)>,
-    top: Option<Anchor>,
-    height: usize,
-    live: LiveFrame,
 }
 
-impl Scrollback {
-    pub(super) fn detached(&self) -> bool {
-        self.top.is_some()
-    }
-
-    pub(super) fn scroll(&mut self, rows: isize) {
-        if self.height == 0 || rows == 0 {
-            return;
-        }
-        let last = self.last();
-        let here = self.top_row();
-        let target = here
-            .saturating_add_signed(rows)
-            .min(self.total().saturating_sub(1));
-        if rows > 0 && target >= last {
-            self.follow();
-        } else if target != here {
-            self.top = Some(self.anchor_for(target));
-        }
-    }
-
-    pub(super) fn page(&mut self, up: bool) {
-        let rows = self.height.saturating_sub(1).max(1) as isize;
-        self.scroll(if up { -rows } else { rows });
-    }
-
-    pub(super) fn follow(&mut self) {
-        self.top = None;
-    }
-
-    fn row_for(&self, anchor: Anchor) -> usize {
-        let (block, row) = match anchor {
-            Anchor::Block { block, row } => (block, row),
-            Anchor::LiveCard(row) => return self.rows.len() + row,
-            Anchor::LiveText { source, byte } => {
-                return self.rows.len() + self.live.row_for_text(source, byte);
-            }
-        };
+impl Settled {
+    fn row_for(&self, block: usize, row: usize) -> usize {
         let next = self.blocks.partition_point(|&(b, _)| b <= block);
         let Some((_, start)) = next.checked_sub(1).and_then(|i| self.blocks.get(i)) else {
             return 0;
@@ -142,20 +113,148 @@ impl Scrollback {
     }
 
     fn anchor_for(&self, top: usize) -> Anchor {
-        if top < self.rows.len() {
-            let i = self.blocks.partition_point(|&(_, y)| y <= top) - 1;
-            let (block, row) = self.blocks[i];
-            Anchor::Block {
-                block,
-                row: top - row,
-            }
-        } else {
-            self.live.anchor_for(top - self.rows.len())
+        let i = self.blocks.partition_point(|&(_, y)| y <= top) - 1;
+        let (block, row) = self.blocks[i];
+        Anchor::Block {
+            block,
+            row: top - row,
+        }
+    }
+}
+
+struct HeldBand {
+    settled: Settled,
+    live: LiveFrame,
+}
+
+impl HeldBand {
+    fn len(&self) -> usize {
+        self.settled.rows.len() + self.live.rows.len()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Scrollback {
+    width: u16,
+    /// Older read segments, moved here when the reader enters a newer
+    /// volatile segment. Dropped when following, never copied on scroll.
+    prior: Vec<HeldBand>,
+    settled: Settled,
+    live: LiveFrame,
+    /// While detached, explicit forward input can expose later rows without
+    /// discarding the held preview or affecting an idle reading viewport.
+    later_settled: Settled,
+    later_live: LiveFrame,
+    top: Option<Anchor>,
+    height: usize,
+}
+
+impl Scrollback {
+    pub(super) fn detached(&self) -> bool {
+        self.top.is_some()
+    }
+
+    fn scroll(&mut self, rows: isize) {
+        let last = self.last();
+        let here = self.top_row();
+        let target = here
+            .saturating_add_signed(rows)
+            .min(self.total().saturating_sub(1));
+        if rows > 0 && target >= last {
+            self.follow();
+        } else if target != here {
+            let anchor = self.anchor_for(target);
+            self.top = Some(if let Anchor::Later(anchor) = anchor {
+                // The reader is now inside this newer volatile output, so
+                // its eventual settlement must not replace their anchor.
+                self.prior.push(HeldBand {
+                    settled: std::mem::take(&mut self.settled),
+                    live: std::mem::take(&mut self.live),
+                });
+                self.settled = std::mem::take(&mut self.later_settled);
+                self.live = std::mem::take(&mut self.later_live);
+                Anchor::Live(anchor)
+            } else {
+                anchor
+            });
         }
     }
 
+    pub(super) fn follow(&mut self) {
+        self.top = None;
+        if let Some(first) = self.prior.first_mut() {
+            // Reuse the original canonical prefix when returning to live.
+            self.settled = std::mem::take(&mut first.settled);
+            self.prior.clear();
+        }
+    }
+
+    fn row_for(&self, anchor: Anchor) -> usize {
+        let mut before = 0;
+        for (i, band) in self.prior.iter().enumerate() {
+            match anchor {
+                Anchor::Block { block, row } if band.settled.range.contains(&block) => {
+                    return before + band.settled.row_for(block, row);
+                }
+                Anchor::Prior(band_index, live) if band_index == i => {
+                    return before + band.settled.rows.len() + band.live.row_for(live);
+                }
+                _ => {}
+            }
+            before += band.len();
+        }
+        let prefix = before + self.settled.rows.len() + self.live.rows.len();
+        match anchor {
+            Anchor::Block { block, row } if self.settled.range.contains(&block) => {
+                before + self.settled.row_for(block, row)
+            }
+            Anchor::Block { block, row } => prefix + self.later_settled.row_for(block, row),
+            Anchor::Live(anchor) => before + self.settled.rows.len() + self.live.row_for(anchor),
+            Anchor::Later(anchor) => {
+                prefix + self.later_settled.rows.len() + self.later_live.row_for(anchor)
+            }
+            Anchor::Prior(..) => 0,
+        }
+    }
+
+    fn anchor_for(&self, mut top: usize) -> Anchor {
+        for (i, band) in self.prior.iter().enumerate() {
+            let Some(live) = top.checked_sub(band.settled.rows.len()) else {
+                return band.settled.anchor_for(top);
+            };
+            let Some(next) = live.checked_sub(band.live.rows.len()) else {
+                return Anchor::Prior(i, band.live.anchor_for(live));
+            };
+            top = next;
+        }
+        let Some(top) = top.checked_sub(self.settled.rows.len()) else {
+            return self.settled.anchor_for(top);
+        };
+        let Some(top) = top.checked_sub(self.live.rows.len()) else {
+            return Anchor::Live(self.live.anchor_for(top));
+        };
+        let Some(top) = top.checked_sub(self.later_settled.rows.len()) else {
+            return self.later_settled.anchor_for(top);
+        };
+        Anchor::Later(self.later_live.anchor_for(top))
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &Line<'static>> {
+        self.prior
+            .iter()
+            .flat_map(|band| band.settled.rows.iter().chain(&band.live.rows))
+            .chain(&self.settled.rows)
+            .chain(&self.live.rows)
+            .chain(&self.later_settled.rows)
+            .chain(&self.later_live.rows)
+    }
+
     fn total(&self) -> usize {
-        self.rows.len() + self.live.rows.len()
+        self.prior.iter().map(HeldBand::len).sum::<usize>()
+            + self.settled.rows.len()
+            + self.live.rows.len()
+            + self.later_settled.rows.len()
+            + self.later_live.rows.len()
     }
 
     fn last(&self) -> usize {
@@ -179,70 +278,185 @@ impl App {
         }
     }
 
-    pub(in crate::tui) fn fullscreen_rows(
-        &mut self,
-        width: u16,
-        height: u16,
-    ) -> Vec<Line<'static>> {
-        let Some(view) = &self.fullscreen else {
-            return Vec::new();
-        };
-        if height == 0 {
-            self.fullscreen.as_mut().unwrap().height = 0;
-            return Vec::new();
+    pub(super) fn page_fullscreen(&mut self, up: bool) {
+        if let Some(view) = &self.fullscreen {
+            let rows = view.height.saturating_sub(1).max(1) as isize;
+            self.scroll_fullscreen(if up { -rows } else { rows });
         }
-        let held = view.detached();
-        let settled = if held {
-            view.settled_through
-        } else if matches!(self.op, Operation::Turn(_)) {
+    }
+
+    pub(super) fn scroll_fullscreen(&mut self, rows: isize) {
+        let Some(view) = &self.fullscreen else { return };
+        if view.height == 0 || rows == 0 || (rows > 0 && !view.detached()) {
+            return;
+        }
+        if rows > 0 {
+            // Process against the newly available extent, not the old
+            // scrollback bottom the reader first detached from.
+            self.layout_fullscreen(view.width, true);
+        }
+        self.fullscreen.as_mut().unwrap().scroll(rows);
+    }
+
+    fn current_settled(&self) -> usize {
+        if matches!(self.op, Operation::Turn(_)) {
             self.transcript.open_group_from()
         } else {
             self.transcript.blocks().len()
-        };
-        let live = (!held).then(|| {
-            LiveFrame::new(
-                self.live_card_lines(width),
-                self.live_transcript_text(),
-                width,
-            )
-        });
-
-        let view = self.fullscreen.as_mut().unwrap();
-        if let Some(live) = live {
-            view.live = live;
-        } else if view.width != width {
-            view.live.rewrap(width);
         }
-        if view.width != width || view.settled_through > settled {
-            view.width = width;
-            view.settled_through = 0;
-            view.rows.clear();
-            view.blocks.clear();
-        }
+    }
 
-        // Reuse settled formatting, and retain the old end while detached.
-        // No history copy is taken on scroll or appended to the held snapshot.
+    fn refresh_fullscreen_settled(
+        &self,
+        cache: &mut Settled,
+        range: Range<usize>,
+        width: u16,
+        reflow: bool,
+    ) {
+        if reflow || cache.range.start != range.start || cache.range.end > range.end {
+            cache.range = range.start..range.start;
+            cache.rows.clear();
+            cache.blocks.clear();
+        }
         self.transcript.visit_lines(
-            view.settled_through..settled,
+            cache.range.end..range.end,
             width,
             &self.recent_sessions,
             &self.cwd,
             false,
             |block, rows| {
                 if !rows.is_empty() {
-                    view.blocks.push((block, view.rows.len()));
-                    view.rows.extend(rows);
+                    cache.blocks.push((block, cache.rows.len()));
+                    cache.rows.extend(rows);
                 }
             },
         );
-        view.settled_through = settled;
-        view.height = usize::from(height);
-        let top = view.top_row();
+        cache.range = range;
+    }
 
-        view.rows
-            .iter()
-            .chain(&view.live.rows)
-            .skip(top)
+    /// Keep an exact held live prefix in its former hard-wrap presentation.
+    /// If the first newly settled block is its finalized source, adopt only
+    /// the appended text and suppress the duplicate canonical rendering.
+    /// Unrelated or rewritten text is laid out as later history instead.
+    fn extend_fullscreen_preview(&self, view: &mut Scrollback, width: u16) {
+        let from = view.settled.range.end;
+        let end = self.current_settled().max(from);
+        let mut later_from = from;
+        let mut live = self.live_transcript_text();
+        let mut cards = self.live_card_lines(width);
+
+        if let Some((held, _)) = &mut view.live.text {
+            let candidate = if from < end {
+                match &self.transcript.blocks()[from] {
+                    Block::Assistant(text) => Some(markdown::visible_live(text)),
+                    _ => None,
+                }
+            } else {
+                live.as_ref().map(|(text, _)| text.clone())
+            };
+            if let Some(candidate) =
+                candidate.filter(|text| text.starts_with(held.as_str()) || text == held.trim_end())
+            {
+                if from < end {
+                    later_from += 1;
+                } else {
+                    live = None;
+                }
+                // A committed block can trim its trailing separator. Keep
+                // the prior bytes unless this candidate genuinely extends
+                // the held body; existing source offsets stay meaningful.
+                if candidate.trim_end().len() > held.trim_end().len() {
+                    *held = candidate;
+                    view.live.rewrap(width);
+                }
+            }
+        }
+        if from == end {
+            // A running tool already painted above should not appear again
+            // only because the user scrolled. Distinct new rows still appear.
+            let held_cards = view.live.fixed - usize::from(view.live.text.is_some());
+            let shared = cards
+                .iter()
+                .zip(&view.live.rows[..held_cards])
+                .take_while(|(new, old)| {
+                    // The fish's color animates without changing the row.
+                    new.spans
+                        .iter()
+                        .map(|s| &s.content)
+                        .eq(old.spans.iter().map(|s| &s.content))
+                })
+                .count();
+            cards.drain(..shared);
+        }
+        self.refresh_fullscreen_settled(
+            &mut view.later_settled,
+            later_from..end,
+            width,
+            view.width != width,
+        );
+        view.later_live = LiveFrame::new(cards, live, width);
+    }
+
+    fn layout_fullscreen(&mut self, width: u16, advance: bool) {
+        let Some(mut view) = self.fullscreen.take() else {
+            return;
+        };
+        let reflow = view.width != width;
+        let held = view.detached();
+        if !held || (advance && view.live.rows.is_empty()) {
+            // No held volatile rows to protect. Extend the ordinary settled
+            // cache on forward navigation, retaining its block-based anchor.
+            self.refresh_fullscreen_settled(
+                &mut view.settled,
+                0..self.current_settled(),
+                width,
+                reflow,
+            );
+            view.live = LiveFrame::new(
+                self.live_card_lines(width),
+                self.live_transcript_text(),
+                width,
+            );
+            view.later_settled = Settled::default();
+            view.later_live = LiveFrame::default();
+        } else {
+            if reflow {
+                for band in &mut view.prior {
+                    let range = band.settled.range.clone();
+                    self.refresh_fullscreen_settled(&mut band.settled, range, width, true);
+                    band.live.rewrap(width);
+                }
+                let base = view.settled.range.clone();
+                let later = view.later_settled.range.clone();
+                self.refresh_fullscreen_settled(&mut view.settled, base, width, true);
+                self.refresh_fullscreen_settled(&mut view.later_settled, later, width, true);
+                view.live.rewrap(width);
+                view.later_live.rewrap(width);
+            }
+            if advance {
+                self.extend_fullscreen_preview(&mut view, width);
+            }
+        }
+        view.width = width;
+        self.fullscreen = Some(view);
+    }
+
+    pub(in crate::tui) fn fullscreen_rows(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> Vec<Line<'static>> {
+        let Some(view) = &mut self.fullscreen else {
+            return Vec::new();
+        };
+        view.height = usize::from(height);
+        if height == 0 {
+            return Vec::new();
+        }
+        self.layout_fullscreen(width, false);
+        let view = self.fullscreen.as_ref().unwrap();
+        view.rows()
+            .skip(view.top_row())
             .take(view.height)
             .cloned()
             .collect()
@@ -407,32 +621,32 @@ mod tests {
 
     #[test]
     fn width_reflow_preserves_the_held_text_offset_and_wide_graphemes() {
-        use super::{Anchor, LiveFrame};
+        use super::{LiveAnchor, LiveFrame};
 
         let source = format!(
             "first source line\n{}\nlast source line",
             "界👩‍💻A".repeat(40)
         );
         let mut frame = LiveFrame::new(Vec::new(), Some((source, true)), 39);
-        let Anchor::LiveText { source, byte } = frame.anchor_for(4) else {
+        let anchor @ LiveAnchor::Text { source, byte } = frame.anchor_for(4) else {
             panic!("expected a wrapped text row");
         };
         assert_eq!(source, 1);
-        let original = frame.row_for_text(source, byte);
+        let original = frame.row_for(anchor);
         assert_eq!(original, 4);
         frame.rewrap(58);
-        let moved = frame.row_for_text(source, byte);
+        let moved = frame.row_for(anchor);
         let row = moved - frame.fixed;
         let (line, start) = frame.starts[row];
         assert_eq!(line, source);
         assert!(start <= byte && frame.starts[row + 1] > (source, byte));
         assert!(!text(&frame.rows[moved]).contains('�'));
         frame.rewrap(39);
-        assert_eq!(frame.row_for_text(source, byte), original);
+        assert_eq!(frame.row_for(anchor), original);
     }
 
     #[tokio::test]
-    async fn page_down_crossing_the_held_bottom_rejoins_latest() {
+    async fn crossing_the_old_page_bottom_does_not_skip_to_live() {
         let mut app = mk();
         app.set_fullscreen(true);
         app.on_core_event(ev("turn", EventMsg::TurnStarted));
@@ -456,9 +670,206 @@ mod tests {
         ));
         assert_eq!(app.fullscreen_rows(80, 8), pinned);
         app.on_term_event(k(KeyCode::PageDown));
+        let next = app.fullscreen_rows(80, 8);
+        assert!(text(next.last().unwrap()).contains("stream line 19"));
+        assert!(app.fullscreen.as_ref().unwrap().detached());
+        wheel(&mut app, MouseEventKind::ScrollDown);
         let latest = app.fullscreen_rows(80, 8);
         assert!(text(latest.last().unwrap()).contains("reader can catch up now"));
         assert!(!app.fullscreen.as_ref().unwrap().detached());
+    }
+
+    #[tokio::test]
+    async fn settled_growth_advances_three_rows_and_keeps_every_marker_reachable() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        for i in 1..81 {
+            app.commit(Block::Assistant(format!("settled-{i:03}")));
+        }
+        app.fullscreen_rows(80, 15);
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        let pinned = app.fullscreen_rows(80, 15);
+        for i in 81..121 {
+            app.commit(Block::Assistant(format!("settled-{i:03}")));
+        }
+        assert_eq!(app.fullscreen_rows(80, 15), pinned);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        let mut next = app.fullscreen_rows(80, 15);
+        assert_eq!(next[..12], pinned[3..]);
+        assert!(!next.iter().any(|row| text(row).contains("settled-120")));
+
+        let ids = |rows: &[Line<'static>]| -> Vec<usize> {
+            rows.iter()
+                .filter_map(|row| {
+                    text(row)
+                        .split_once("settled-")
+                        .and_then(|(_, id)| id.parse().ok())
+                })
+                .collect()
+        };
+        let first = ids(&pinned)[0];
+        let mut visited =
+            std::collections::BTreeSet::from_iter(ids(&pinned).into_iter().chain(ids(&next)));
+        for _ in 0..12 {
+            if !app.fullscreen.as_ref().unwrap().detached() {
+                break;
+            }
+            app.on_term_event(k(KeyCode::PageDown));
+            let rows = app.fullscreen_rows(80, 15);
+            let prev = ids(&next);
+            let ids = ids(&rows);
+            assert!(prev[0] < ids[0] && ids[0] <= prev.last().unwrap() + 1);
+            visited.extend(ids);
+            next = rows;
+        }
+        assert_eq!(visited, (first..121).collect());
+        assert!(!app.fullscreen.as_ref().unwrap().detached());
+    }
+
+    #[tokio::test]
+    async fn forward_navigation_extends_volatile_then_finalized_markdown_without_a_duplicate() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        app.on_core_event(ev("turn", EventMsg::TurnStarted));
+        let list = |from, to| {
+            (from..to)
+                .map(|i| format!("{i}. **Entry {i:03}**"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let early = list(1, 81);
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessageDelta {
+                delta: early.clone(),
+            },
+        ));
+        app.fullscreen_rows(80, 8);
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        let pinned = app.fullscreen_rows(80, 8);
+
+        let extended = format!("\n{}", list(81, 96));
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessageDelta {
+                delta: extended.clone(),
+            },
+        ));
+        assert_eq!(app.fullscreen_rows(80, 8), pinned);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        let next = app.fullscreen_rows(80, 8);
+        assert_eq!(next[..5], pinned[3..]);
+        assert!(text(next.last().unwrap()).contains("**Entry 080**"));
+
+        let finalized = format!("{early}{extended}\n{}", list(96, 121));
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessage {
+                text: finalized,
+                response_id: None,
+            },
+        ));
+        app.on_core_event(ev("turn", EventMsg::TurnComplete));
+        assert_eq!(app.fullscreen_rows(80, 8), next);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        let mut more = app.fullscreen_rows(80, 8);
+        assert_eq!(more[..5], next[3..]);
+        assert!(text(more.last().unwrap()).contains("**Entry 083**"));
+        // An unmatched later block is not dropped when the matching first
+        // finalized block is rendered using the held preview's style.
+        app.commit(Block::Raw("after the final list".into()));
+        for _ in 0..8 {
+            if !app.fullscreen.as_ref().unwrap().detached() {
+                break;
+            }
+            app.on_term_event(k(KeyCode::PageDown));
+            let rows = app.fullscreen_rows(80, 8);
+            if app.fullscreen.as_ref().unwrap().detached() {
+                assert_eq!(
+                    rows.first(),
+                    more.last(),
+                    "raw held list pages overlap by one row"
+                );
+            }
+            more = rows;
+        }
+        assert!(!app.fullscreen.as_ref().unwrap().detached());
+        assert_eq!(text(more.last().unwrap()), "after the final list");
+        assert!(more.iter().any(|row| text(row).contains("Entry 120")));
+    }
+
+    #[tokio::test]
+    async fn entering_a_later_live_section_holds_that_source_when_it_settles_too() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        let list = |from, to| {
+            (from..to)
+                .map(|i| format!("{i}. **Entry {i:03}**"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        app.on_core_event(ev("turn", EventMsg::TurnStarted));
+        let first = list(1, 81);
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessageDelta {
+                delta: first.clone(),
+            },
+        ));
+        app.fullscreen_rows(80, 8);
+        wheel(&mut app, MouseEventKind::ScrollUp);
+
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessage {
+                text: first,
+                response_id: None,
+            },
+        ));
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessageDelta {
+                delta: list(81, 111),
+            },
+        ));
+        app.on_term_event(k(KeyCode::PageDown));
+        app.on_term_event(k(KeyCode::PageDown));
+        let held = app.fullscreen_rows(80, 8);
+        let first = text(held.first().unwrap());
+        let first: usize = first
+            .split_once("**Entry ")
+            .and_then(|(_, entry)| entry.strip_suffix("**"))
+            .and_then(|n| n.parse().ok())
+            .expect("top row is in the later live section");
+        assert!((81..100).contains(&first));
+        assert_eq!(app.fullscreen.as_ref().unwrap().prior.len(), 1);
+
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessage {
+                text: list(81, 131),
+                response_id: None,
+            },
+        ));
+        app.on_core_event(ev("turn", EventMsg::TurnComplete));
+        assert_eq!(app.fullscreen_rows(80, 8), held);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        let next = app.fullscreen_rows(80, 8);
+        assert_eq!(next[..5], held[3..]);
+        assert!(text(next.last().unwrap()).contains(&format!("**Entry {:03}**", first + 10)));
+        for _ in 0..3 {
+            app.on_term_event(k(KeyCode::PageUp));
+        }
+        assert!(app
+            .fullscreen_rows(90, 8)
+            .iter()
+            .any(|row| text(row).contains("**Entry 070**")));
+        app.on_term_event(k(KeyCode::End));
+        assert!(app
+            .fullscreen_rows(80, 8)
+            .iter()
+            .any(|row| text(row).contains("Entry 130")));
+        assert!(app.fullscreen.as_ref().unwrap().prior.is_empty());
     }
 
     #[tokio::test]
