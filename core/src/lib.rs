@@ -69,6 +69,7 @@ pub(crate) mod retry;
 pub mod sandbox;
 pub mod saved_notes;
 pub mod session;
+pub mod session_archive;
 mod sliceutils;
 pub mod tools;
 pub mod transcript;
