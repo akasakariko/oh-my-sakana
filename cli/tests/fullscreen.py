@@ -193,15 +193,19 @@ class Screen:
             return None
         return self.parse(frame)
 
-    def wait(self, predicate, label):
+    def wait(self, predicate, label, *, wire_updates=False):
         until = time.monotonic() + 20
         current = None
         while time.monotonic() < until and not self.eof:
+            before = len(self.wire) if wire_updates else 0
             state = self.receive(min(.1, max(0, until - time.monotonic())))
             if state is not None:
                 current = state
-                if predicate(state):
-                    return state
+            # A wire-only record may follow the last synchronized render.
+            # Reuse its complete frame without rendering any partial buffer.
+            if current is not None and (state is not None or (wire_updates and len(self.wire) > before)):
+                if predicate(current):
+                    return current
         raise AssertionError((label, current))
 
     def key(self, data):
@@ -561,7 +565,8 @@ def check_terminal_resume(binary, emulator):
                 ui.wait(caret_has(prompt), "resumable terminal prompt")
                 ui.key(b"\r")
                 ui.wait(lambda s: has(s, answer) and caret_has("Ask OMS")(s)
-                        and advertised.search(ui.wire), "capture the real advertised resume arguments")
+                        and advertised.search(ui.wire), "capture the real advertised resume arguments",
+                        wire_updates=True)
                 assert list(user_prompts(server.requests.get(timeout=3))) == [prompt]
                 [log] = (work / ".sakana" / "sessions").glob("*.jsonl")
                 [encoded] = advertised.findall(ui.wire)
@@ -579,6 +584,50 @@ def check_terminal_resume(binary, emulator):
                 assert before["type"] == ("normal" if mode else "alternate"), before
                 resumed.quit()
             assert server.requests.empty(), "resuming should not resend a completed turn"
+
+
+def check_wire_only_readiness():
+    from itertools import count
+    from unittest.mock import patch
+
+    frame = (b"\x1b[?2026h\x1b[11;1Hpiped-reply"
+             b"\x1b[16;1HAsk OMS\x1b[16;1H" + SYNC_END)
+    marker = b"<opaque fixture wire marker>"
+    label = "synthetic frame and wire"
+
+    def observe(pieces, expect_ready, *, wire_updates=True):
+        reader, writer = os.pipe()
+        chunks = iter(pieces)
+
+        class Staged(Screen):
+            def receive(self, timeout):
+                chunk = next(chunks, None)
+                if chunk is not None:
+                    os.write(writer, chunk)
+                return super().receive(0)
+
+        try:
+            ui = Staged(reader, 108, 28, None)
+            def predicate(state):
+                return has(state, "piped-reply") and caret_has("Ask OMS")(state) and marker in ui.wire
+
+            with patch.object(time, "monotonic", side_effect=count()):
+                try:
+                    ui.wait(predicate, label, wire_updates=wire_updates)
+                except AssertionError as failure:
+                    if expect_ready or failure.args[0][0] != label:
+                        raise
+                else:
+                    assert expect_ready, "wire observer used an incomplete frame or marker"
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    observe([frame, marker[:7], marker[7:]], True)
+    observe([frame, marker], False, wire_updates=False)
+    observe([frame, marker[:7]], False)
+    observe([frame[:-len(SYNC_END)], marker], False)
+    observe([frame.replace(b"Ask OMS", b"Ask Other"), marker], False)
 
 
 def check_mixed_tty(binary):
@@ -692,6 +741,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
     emulator = str(Path(args.xterm).resolve()) if args.xterm else None
+    check_wire_only_readiness()
     check_pipes(binary)
     print("Plain and JSON piped stdin/stdout passed.")
     check_mixed_tty(binary)
