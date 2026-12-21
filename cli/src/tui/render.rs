@@ -60,8 +60,16 @@ pub(super) fn draw_frame_at<W: Write>(
                     batch.lines.len(),
                     app.tail_height_with_layout(tw, th, false),
                 ));
+    // Before the first turn, the welcome banner may already sit at the
+    // bottom of the user's shell. We know our own rows, not the shell cursor's
+    // starting row. Growing a fresh palette then permanently scrolls the banner
+    // away. Show its selected match in the existing rule, as in a full chat;
+    // this is a per-frame choice, not a latch for ordinary multiline drafts.
+    let fresh_slash = app.fresh_slash_filter();
     let mut compact = normal_composer
-        && (latch_compact || screen.wants_compact_tail(th, idle_tail, batch.lines.len()));
+        && (fresh_slash
+            || latch_compact
+            || screen.wants_compact_tail(th, idle_tail, batch.lines.len()));
     hold_reflow_footprint |= supports_active_reflow
         && if editable {
             screen.active_width_only(size)
@@ -81,6 +89,10 @@ pub(super) fn draw_frame_at<W: Write>(
         // its hint. Only the existing shallow geometry enables that paint.
         let short_rule = if short_both {
             Some((Screen::safe_rule_width(), true, shallow_rule.is_some()))
+        } else if fresh_slash {
+            // A full-width rule above the caret needs extra native-reflow guard
+            // rows. Keep that decoration short rather than disabling the guard.
+            Some((Screen::safe_rule_width(), false, shallow_rule.is_some()))
         } else {
             shallow_rule.map(|width| (width, false, true))
         };
@@ -365,9 +377,11 @@ mod tests {
             };
             paint(&mut app, &mut term);
             let resting = term.row;
-            typ(&mut app, "/");
+            // A wrapped draft (not the always-anchored fresh slash menu)
+            // distinguishes the normal compact threshold from the welcome case.
+            typ(&mut app, &"x".repeat(width + 5));
             paint(&mut app, &mut term);
-            let title = term.rows.iter().any(|row| row.contains("/help (1/"));
+            let title = term.rows.iter().any(|row| row.contains("Draft 2/2"));
             assert_eq!(
                 title, compact,
                 "idle chrome plus {history_rows} history rows"
