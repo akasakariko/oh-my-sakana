@@ -41,6 +41,8 @@ struct Runtime {
     /// Only owned by interactive fullscreen chat. Pickers can temporarily
     /// paint the same physical buffer, invalidating this terminal's diff.
     fullscreen: Option<Tui>,
+    /// Preserve the requested display, not a temporary non-TTY fallback.
+    explicit_classic: bool,
     repaint_fullscreen: bool,
     size: (u16, u16),
     guard: RawGuard,
@@ -1101,6 +1103,9 @@ impl Runtime {
         );
         let mut argv = vec![program.to_str()?.to_owned()];
         argv.extend(args?);
+        if self.explicit_classic {
+            argv.push("--classic".into());
+        }
         Some(argv)
     }
 
@@ -1463,6 +1468,7 @@ pub(crate) async fn run(
         convo,
         screen: Screen::new(),
         fullscreen,
+        explicit_classic: classic,
         repaint_fullscreen: true,
         size,
         guard,

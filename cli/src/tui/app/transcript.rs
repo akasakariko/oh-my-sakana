@@ -287,6 +287,13 @@ fn reply_gutter(opens_reply: bool) -> Span<'static> {
     }
 }
 
+pub(super) fn live_text_line(row: String, opens: bool) -> Line<'static> {
+    Line::from(vec![
+        reply_gutter(opens),
+        Span::styled(row, Style::default().fg(theme::ink())),
+    ])
+}
+
 /// Only completed, successful calls whose arguments identify one file. Never
 /// infer a kind from a display label, shell command or tool-output text.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -802,6 +809,50 @@ impl App {
 
     /// The scrolling part of the running reply, without fixed composer chrome.
     pub(super) fn live_transcript_lines(&self, width: u16, text_rows: usize) -> Vec<Line<'static>> {
+        let mut out = self.live_card_lines(width);
+        if text_rows > 0 {
+            if let Some((live, mut opens)) = self.live_transcript_text() {
+                // WRAP the stream to the width — the buffer would otherwise
+                // clip long lines at the right edge until finalize re-renders
+                // them, which reads as text being cut mid-stream.
+                let wrap_w = (width as usize).saturating_sub(2).max(1);
+                let mut wrapped = Vec::new();
+                for source in live.split('\n') {
+                    for row in markdown::wrap_plain(&ui::printable(source), wrap_w) {
+                        wrapped.push(live_text_line(row, opens));
+                        opens = false;
+                    }
+                }
+                let start = wrapped.len().saturating_sub(text_rows);
+                out.push(Line::raw(""));
+                out.extend(wrapped.into_iter().skip(start));
+            }
+        }
+        out
+    }
+
+    /// Visible uncommitted source. Fullscreen keeps this only for its last
+    /// presented frame, so it can continue to show that frame after Markdown
+    /// finalization reinterprets the source.
+    pub(super) fn live_transcript_text(&self) -> Option<(String, bool)> {
+        let Operation::Turn(turn) = &self.op else {
+            return None;
+        };
+        let source = if self.planning.is_some() {
+            super::plan::display(&turn.stream.live)
+        } else {
+            &turn.stream.live
+        };
+        let live = markdown::visible_live(source);
+        (!live.trim().is_empty()).then(|| {
+            let opens = self.transcript.opens_reply(self.transcript.blocks.len());
+            (live, opens)
+        })
+    }
+
+    /// Volatile tool and search rows only; their settled counterparts are
+    /// rendered from the transcript after the turn makes progress.
+    pub(super) fn live_card_lines(&self, width: u16) -> Vec<Line<'static>> {
         let mut out = Vec::new();
 
         // The in-flight reply streams under the committed blocks, so it reads
@@ -854,32 +905,6 @@ impl App {
                     search.took,
                     width,
                 ));
-            }
-            let live = if self.planning.is_some() {
-                super::plan::display(&turn.stream.live)
-            } else {
-                &turn.stream.live
-            };
-            let live = markdown::visible_live(live);
-            if !live.trim().is_empty() && text_rows > 0 {
-                // WRAP the stream to the width — the buffer would otherwise
-                // clip long lines at the right edge until finalize re-renders
-                // them, which reads as text being cut mid-stream.
-                let wrap_w = (width as usize).saturating_sub(2).max(1);
-                let mut opens = self.transcript.opens_reply(self.transcript.blocks.len());
-                let mut wrapped = Vec::new();
-                for source in live.split('\n') {
-                    for row in markdown::wrap_plain(&ui::printable(source), wrap_w) {
-                        wrapped.push(Line::from(vec![
-                            reply_gutter(opens),
-                            Span::styled(row, Style::default().fg(theme::ink())),
-                        ]));
-                        opens = false;
-                    }
-                }
-                let start = wrapped.len().saturating_sub(text_rows);
-                out.push(Line::raw(""));
-                out.extend(wrapped.into_iter().skip(start));
             }
         }
         out

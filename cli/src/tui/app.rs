@@ -711,7 +711,7 @@ impl App {
         self.has_turns = false;
         self.recent_sessions = session_picker::recent(&self.store, &self.cwd, &self.session_id);
         if let Some(view) = &mut self.fullscreen {
-            view.invalidate();
+            *view = Default::default();
         }
     }
 

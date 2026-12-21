@@ -34,6 +34,7 @@ WHEEL_UP = b"\x1b[<64;3;4M"
 SHELL = [f"PRE-OMS-SHELL-{i:02}" for i in range(38)]
 EARLY, LATE = "stream-080", "stream-120"
 PROMPT, DRAFT = "stream a fixture", "unsent draft"
+MARKDOWN_PROMPT = "stream a markdown link list"
 PRIOR = {"first earlier prompt": "first earlier answer",
          "second earlier prompt": "second earlier answer"}
 
@@ -79,6 +80,17 @@ class Responses(BaseHTTPRequestHandler):
                 if not self.server.release_tail.wait(75):
                     return
                 send("response.output_text.delta", delta=corpus(81, 121))
+            elif prompt == MARKDOWN_PROMPT:
+                # The raw in-progress list takes more rows than its settled
+                # Markdown: long link destinations disappear after rendering.
+                entries = "\n".join(
+                    f"- [item {i:03}](https://example.test/doc/{'a' * 45}/{i:03})"
+                    for i in range(80)
+                )
+                send("response.output_text.delta", delta=entries)
+                if not self.server.release_tail.wait(75):
+                    return
+                send("response.output_text.delta", delta="\n\nDone.")
             else:
                 send("response.output_text.delta", delta=PRIOR.get(prompt, "piped-reply"))
             send("response.completed", response={
@@ -360,6 +372,89 @@ def check_stream(binary, emulator):
         assert server.requests.empty(), "scrolling, resizing, editing, or exiting submitted a turn"
 
 
+def check_markdown_anchor(binary, emulator):
+    def items(state):
+        return re.findall(r"item \d{3}", "\n".join(state["live"]))
+
+    with fixture() as (server, work, env), terminal(
+        binary, work, env, 64, 23, (), emulator
+    ) as ui:
+        ui.wait(caret_has("Ask OMS"), "Markdown fixture composer")
+        ui.paste(MARKDOWN_PROMPT)
+        ui.wait(caret_has(MARKDOWN_PROMPT), "Markdown fixture draft")
+        ui.key(b"\r")
+        state = ui.wait(lambda s: has(s, "item 079") and has(s, "esc interrupt"),
+                        "follow the unfinished Markdown list")
+        assert list(user_prompts(server.requests.get(timeout=3))) == [MARKDOWN_PROMPT]
+        pinned = state["cursor"], foot_position(state)
+        for _ in range(3):
+            previous = items(state)[0]
+            ui.key(PAGE_UP)
+            state = ui.wait(lambda s: items(s) and items(s)[0] < previous,
+                            "page backward through the unfinished list")
+        ui.paste(DRAFT)
+        detached = ui.wait(caret_has(DRAFT), "retain a draft while viewing the older list")
+        assert (detached["cursor"], foot_position(detached)) == pinned
+        before = items(detached)
+        assert before == items(state) and "item 079" not in before
+        server.release_tail.set()
+        settled = ui.wait(lambda s: caret_has(DRAFT)(s) and has(s, "ctrl+end latest")
+                          and not has(s, "esc interrupt"), "Markdown list settled while detached")
+        after = items(settled)
+        # A line can move by one or two rows when its Markdown prefix changes;
+        # the reader's source item must remain in the top of the viewport.
+        assert before[0] in after[:3] and not has(settled, "Done."), (
+            "settling Markdown moved the detached viewport", before, after,
+        )
+        assert (settled["cursor"], foot_position(settled)) == pinned
+        for columns, rows in ((72, 21), (64, 23)):
+            ui.resize(columns, rows)
+            resized = ui.wait(lambda s: len(s["live"]) == rows and caret_has(DRAFT)(s)
+                              and "─" * columns in s["live"] and foot_position(s) == rows - 1,
+                              f"repaint the detached Markdown at {columns}x{rows}")
+            assert before[0] in items(resized)[:3] and not has(resized, "Done."), (
+                "resizing Markdown moved the detached viewport", columns, rows, before, items(resized),
+            )
+        ui.key(LIVE_END)
+        ui.wait(lambda s: has(s, "Done.") and caret_has(DRAFT)(s),
+                "resume following the complete Markdown with the same draft")
+        assert server.requests.empty(), "browsing or typing unexpectedly submitted a turn"
+
+
+def check_terminal_resume(binary, emulator):
+    prompt, answer = "fixture terminal resume", "piped-reply"
+    advertised = re.compile(rb"\x1b\]7577;[^\x1b]*?:argv=([A-Za-z0-9+/=,]+):")
+    for mode in (("--classic",), ()):
+        with fixture() as (server, work, env):
+            # A synthetic opt-in requests a real resume advertisement from
+            # OMS. Read only its command arguments; the signature is opaque.
+            env["OSC7577_TOKEN"] = "fullscreen-resume-fixture"
+            with terminal(binary, work, env, 108, 28, mode, emulator) as ui:
+                ui.wait(caret_has("Ask OMS"), "prepare a resumable terminal session")
+                ui.paste(prompt)
+                ui.wait(caret_has(prompt), "resumable terminal prompt")
+                ui.key(b"\r")
+                ui.wait(lambda s: has(s, answer) and caret_has("Ask OMS")(s)
+                        and advertised.search(ui.wire), "capture the real advertised resume arguments")
+                assert list(user_prompts(server.requests.get(timeout=3))) == [prompt]
+                [log] = (work / ".sakana" / "sessions").glob("*.jsonl")
+                [encoded] = advertised.findall(ui.wire)
+                argv = [base64.b64decode(part, validate=True).decode() for part in encoded.split(b",")]
+                assert argv[:4] == [binary, "resume", log.stem, "-C"], argv
+                assert Path(argv[4]).samefile(work), argv
+                # Check the complete command before executing it. Only this
+                # same fixture binary, workspace, session and mode are allowed.
+                expected = ["--permission-mode", "workspace-write", "--no-web-search", *mode]
+                assert sorted(argv[5:]) == sorted(expected), ("unexpected resume mode", argv)
+                ui.quit()
+            with terminal(binary, work, env, 108, 28, argv[1:], emulator) as resumed:
+                before = resumed.wait(lambda s: has(s, answer) and caret_has("Ask OMS")(s),
+                                      "relaunch the exact advertised session")
+                assert before["type"] == ("normal" if mode else "alternate"), before
+                resumed.quit()
+            assert server.requests.empty(), "resuming should not resend a completed turn"
+
+
 def check_mixed_tty(binary):
     # Bare OMS historically keeps the classic session when just one endpoint
     # is redirected. In particular neither redirect may activate mouse mode or
@@ -444,5 +539,7 @@ if __name__ == "__main__":
     check_launch(binary, emulator, classic=True)
     print("Fullscreen, nested panel, and classic exit restored the correct buffers.")
     check_stream(binary, emulator)
+    check_markdown_anchor(binary, emulator)
+    check_terminal_resume(binary, emulator)
     print("Fullscreen default, classic opt-out, shell restore, scroll hold/follow, resize, and pipes passed.")
 

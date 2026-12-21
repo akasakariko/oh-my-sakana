@@ -3,15 +3,84 @@
 
 use ratatui::text::Line;
 
-use super::{op::Operation, App};
+use super::super::{markdown, ui};
+use super::{op::Operation, transcript::live_text_line, App};
 
-/// A top row in a settled source block, or an absolute display row in the
-/// still-changing output. Ordinary streaming appends below either anchor
-/// rather than recomputing it as an offset from the end.
+/// The top row in settled history or in the last painted volatile tail.
 #[derive(Clone, Copy)]
 enum Anchor {
-    Block { block: usize, row: usize },
-    Live(usize),
+    Block {
+        block: usize,
+        row: usize,
+    },
+    LiveCard(usize),
+    /// Logical source line and the byte offset in its printable form. The
+    /// same text remains findable after the snapshot rewraps at a new width.
+    LiveText {
+        source: usize,
+        byte: usize,
+    },
+}
+
+/// The volatile part of the last painted frame. Once the reader detaches
+/// this is held, not rebuilt from the changing turn or the final Markdown.
+#[derive(Default)]
+struct LiveFrame {
+    rows: Vec<Line<'static>>,
+    fixed: usize,
+    text: Option<(String, bool)>,
+    starts: Vec<(usize, usize)>,
+}
+
+impl LiveFrame {
+    fn new(mut cards: Vec<Line<'static>>, text: Option<(String, bool)>, width: u16) -> Self {
+        if text.is_some() {
+            cards.push(Line::raw(""));
+        }
+        let mut frame = Self {
+            fixed: cards.len(),
+            rows: cards,
+            text,
+            starts: Vec::new(),
+        };
+        frame.rewrap(width);
+        frame
+    }
+
+    fn rewrap(&mut self, width: u16) {
+        self.rows.truncate(self.fixed);
+        self.starts.clear();
+        let Some((text, mut opens)) = self.text.as_ref().map(|(s, m)| (s, *m)) else {
+            return;
+        };
+        let wrap = usize::from(width).saturating_sub(2).max(1);
+        for (line, source) in text.split('\n').enumerate() {
+            let mut byte = 0;
+            for row in markdown::wrap_plain(&ui::printable(source), wrap) {
+                self.starts.push((line, byte));
+                byte += row.len();
+                self.rows.push(live_text_line(row, opens));
+                opens = false;
+            }
+        }
+    }
+
+    fn anchor_for(&self, row: usize) -> Anchor {
+        if let Some(&(source, byte)) = row.checked_sub(self.fixed).and_then(|i| self.starts.get(i))
+        {
+            Anchor::LiveText { source, byte }
+        } else {
+            Anchor::LiveCard(row)
+        }
+    }
+
+    fn row_for_text(&self, source: usize, byte: usize) -> usize {
+        self.fixed
+            + self
+                .starts
+                .partition_point(|&start| start <= (source, byte))
+                .saturating_sub(1)
+    }
 }
 
 #[derive(Default)]
@@ -23,25 +92,28 @@ pub(super) struct Scrollback {
     blocks: Vec<(usize, usize)>,
     top: Option<Anchor>,
     height: usize,
-    live: usize,
+    live: LiveFrame,
 }
 
 impl Scrollback {
-    pub(super) fn invalidate(&mut self) {
-        self.width = 0;
-    }
-
     pub(super) fn detached(&self) -> bool {
         self.top.is_some()
     }
 
     pub(super) fn scroll(&mut self, rows: isize) {
-        if self.height == 0 {
+        if self.height == 0 || rows == 0 {
             return;
         }
         let last = self.last();
-        let top = self.top_row().saturating_add_signed(rows).min(last);
-        self.top = (top < last).then(|| self.anchor_for(top));
+        let here = self.top_row();
+        let target = here
+            .saturating_add_signed(rows)
+            .min(self.total().saturating_sub(1));
+        if rows > 0 && target >= last {
+            self.follow();
+        } else if target != here {
+            self.top = Some(self.anchor_for(target));
+        }
     }
 
     pub(super) fn page(&mut self, up: bool) {
@@ -56,7 +128,10 @@ impl Scrollback {
     fn row_for(&self, anchor: Anchor) -> usize {
         let (block, row) = match anchor {
             Anchor::Block { block, row } => (block, row),
-            Anchor::Live(at) => return at,
+            Anchor::LiveCard(row) => return self.rows.len() + row,
+            Anchor::LiveText { source, byte } => {
+                return self.rows.len() + self.live.row_for_text(source, byte);
+            }
         };
         let next = self.blocks.partition_point(|&(b, _)| b <= block);
         let Some((_, start)) = next.checked_sub(1).and_then(|i| self.blocks.get(i)) else {
@@ -75,30 +150,25 @@ impl Scrollback {
                 row: top - row,
             }
         } else {
-            Anchor::Live(top)
+            self.live.anchor_for(top - self.rows.len())
         }
+    }
+
+    fn total(&self) -> usize {
+        self.rows.len() + self.live.rows.len()
     }
 
     fn last(&self) -> usize {
-        (self.rows.len() + self.live).saturating_sub(self.height)
+        self.total().saturating_sub(self.height)
     }
 
     fn top_row(&self) -> usize {
-        let last = self.last();
-        self.top.map_or(last, |a| self.row_for(a).min(last))
-    }
-
-    fn select_top(&mut self, height: usize, live: usize) -> usize {
-        self.height = height;
-        self.live = live;
-        let top = self.top_row();
-        // A live top can become settled between two draws. Capture its
-        // logical block now so a later resize doesn't interpret a stale
-        // absolute row against a differently wrapped transcript.
-        if matches!(self.top, Some(Anchor::Live(at)) if at == top && at < self.rows.len()) {
-            self.top = Some(self.anchor_for(top));
-        }
-        top
+        // If a resize or overlay leaves extra room below a detached anchor,
+        // leave it blank instead of pulling older content in above it.
+        self.top.map_or_else(
+            || self.last(),
+            |anchor| self.row_for(anchor).min(self.total().saturating_sub(1)),
+        )
     }
 }
 
@@ -114,31 +184,44 @@ impl App {
         width: u16,
         height: u16,
     ) -> Vec<Line<'static>> {
+        let Some(view) = &self.fullscreen else {
+            return Vec::new();
+        };
         if height == 0 {
-            if let Some(view) = &mut self.fullscreen {
-                view.height = 0;
-            }
+            self.fullscreen.as_mut().unwrap().height = 0;
             return Vec::new();
         }
-        let settled = if matches!(self.op, Operation::Turn(_)) {
+        let held = view.detached();
+        let settled = if held {
+            view.settled_through
+        } else if matches!(self.op, Operation::Turn(_)) {
             self.transcript.open_group_from()
         } else {
             self.transcript.blocks().len()
         };
-        // All live transcript text can be scrolled. Volatile activity,
-        // the editor and its panels are composed separately at the bottom.
-        let live = self.live_transcript_lines(width, usize::MAX);
-        let Some(view) = &mut self.fullscreen else {
-            return Vec::new();
-        };
+        let live = (!held).then(|| {
+            LiveFrame::new(
+                self.live_card_lines(width),
+                self.live_transcript_text(),
+                width,
+            )
+        });
+
+        let view = self.fullscreen.as_mut().unwrap();
+        if let Some(live) = live {
+            view.live = live;
+        } else if view.width != width {
+            view.live.rewrap(width);
+        }
         if view.width != width || view.settled_through > settled {
             view.width = width;
             view.settled_through = 0;
             view.rows.clear();
             view.blocks.clear();
         }
-        // Cache settled formatting at the current width. Frame cost is
-        // independent of old transcript length: paint only the visible rows.
+
+        // Reuse settled formatting, and retain the old end while detached.
+        // No history copy is taken on scroll or appended to the held snapshot.
         self.transcript.visit_lines(
             view.settled_through..settled,
             width,
@@ -153,21 +236,16 @@ impl App {
             },
         );
         view.settled_through = settled;
+        view.height = usize::from(height);
+        let top = view.top_row();
 
-        let height = usize::from(height);
-        let top = view.select_top(height, live.len());
-        let first_live = top.saturating_sub(view.rows.len());
-        let mut result: Vec<_> = view.rows[top.min(view.rows.len())..]
+        view.rows
             .iter()
-            .take(height)
+            .chain(&view.live.rows)
+            .skip(top)
+            .take(view.height)
             .cloned()
-            .collect();
-        result.extend(
-            live.into_iter()
-                .skip(first_live)
-                .take(height - result.len()),
-        );
-        result
+            .collect()
     }
 }
 
@@ -177,7 +255,7 @@ mod tests {
     use ratatui::text::Line;
     use sakanacode_core::protocol::EventMsg;
 
-    use super::super::test_support::{ev, k, kmod, mk, typ};
+    use super::super::test_support::{ctrl, ev, k, kmod, mk, typ};
     use super::super::Block;
     use super::App;
 
@@ -266,6 +344,121 @@ mod tests {
         assert!(text(app.fullscreen_rows(80, 8).first().unwrap()).contains("stream row 21"));
         app.on_term_event(k(KeyCode::End));
         assert!(text(app.fullscreen_rows(80, 8).last().unwrap()).contains("stream row 32"));
+    }
+
+    #[tokio::test]
+    async fn held_markdown_list_does_not_jump_when_the_turn_finishes_under_an_overlay() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        app.on_core_event(ev("turn", EventMsg::TurnStarted));
+        let answer = (0..80)
+            .map(|i| format!("{}. **Item {i:03}** a streamed list entry", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessageDelta {
+                delta: answer.clone(),
+            },
+        ));
+        assert!(text(app.fullscreen_rows(80, 8).last().unwrap()).contains("**Item 079**"));
+        for _ in 0..3 {
+            app.on_term_event(k(KeyCode::PageUp));
+        }
+        let pinned = app.fullscreen_rows(80, 8);
+        assert!(text(pinned.first().unwrap()).contains("**Item 051**"));
+        typ(&mut app, "keep this draft");
+        app.on_term_event(k(KeyCode::Home));
+        app.on_term_event(ctrl('o'));
+        assert!(app.tool_view_open());
+
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessage {
+                text: answer,
+                response_id: None,
+            },
+        ));
+        app.on_core_event(ev("turn", EventMsg::TurnComplete));
+        // Keys in Ctrl+O must not move the held chat viewport.
+        app.on_term_event(k(KeyCode::PageDown));
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(!app.tool_view_open());
+        assert_eq!(app.fullscreen_rows(80, 8), pinned);
+
+        let wider_and_taller = app.fullscreen_rows(105, 120);
+        assert_eq!(
+            wider_and_taller.first(),
+            pinned.first(),
+            "larger viewport leaves space below the held anchor"
+        );
+        assert_eq!(app.fullscreen_rows(80, 8), pinned);
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert!(text(app.fullscreen_rows(80, 8).first().unwrap()).contains("**Item 048**"));
+        app.on_term_event(k(KeyCode::PageDown));
+        assert!(text(app.fullscreen_rows(80, 8).first().unwrap()).contains("**Item 055**"));
+        app.on_term_event(kmod(KeyCode::End, KeyModifiers::CONTROL));
+        let latest = app.fullscreen_rows(80, 8);
+        assert!(latest.iter().any(|row| text(row).contains("Item 079")));
+        assert!(!latest.iter().any(|row| text(row).contains("**")));
+        assert_eq!(app.composer.text, "keep this draft");
+        assert_eq!(app.composer.cursor, 0);
+    }
+
+    #[test]
+    fn width_reflow_preserves_the_held_text_offset_and_wide_graphemes() {
+        use super::{Anchor, LiveFrame};
+
+        let source = format!(
+            "first source line\n{}\nlast source line",
+            "界👩‍💻A".repeat(40)
+        );
+        let mut frame = LiveFrame::new(Vec::new(), Some((source, true)), 39);
+        let Anchor::LiveText { source, byte } = frame.anchor_for(4) else {
+            panic!("expected a wrapped text row");
+        };
+        assert_eq!(source, 1);
+        let original = frame.row_for_text(source, byte);
+        assert_eq!(original, 4);
+        frame.rewrap(58);
+        let moved = frame.row_for_text(source, byte);
+        let row = moved - frame.fixed;
+        let (line, start) = frame.starts[row];
+        assert_eq!(line, source);
+        assert!(start <= byte && frame.starts[row + 1] > (source, byte));
+        assert!(!text(&frame.rows[moved]).contains('�'));
+        frame.rewrap(39);
+        assert_eq!(frame.row_for_text(source, byte), original);
+    }
+
+    #[tokio::test]
+    async fn page_down_crossing_the_held_bottom_rejoins_latest() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        app.on_core_event(ev("turn", EventMsg::TurnStarted));
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessageDelta {
+                delta: (0..20)
+                    .map(|i| format!("stream line {i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+        ));
+        app.fullscreen_rows(80, 8);
+        app.on_term_event(k(KeyCode::PageUp));
+        let pinned = app.fullscreen_rows(80, 8);
+        app.on_core_event(ev(
+            "turn",
+            EventMsg::AgentMessageDelta {
+                delta: "\nreader can catch up now".into(),
+            },
+        ));
+        assert_eq!(app.fullscreen_rows(80, 8), pinned);
+        app.on_term_event(k(KeyCode::PageDown));
+        let latest = app.fullscreen_rows(80, 8);
+        assert!(text(latest.last().unwrap()).contains("reader can catch up now"));
+        assert!(!app.fullscreen.as_ref().unwrap().detached());
     }
 
     #[tokio::test]
