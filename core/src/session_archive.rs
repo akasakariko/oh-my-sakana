@@ -60,11 +60,21 @@ pub fn archived_ids(cwd: &Path) -> io::Result<std::collections::HashSet<String>>
     Ok(ids)
 }
 
+/// Closing our descriptor alone may leave the lock live in a child
+/// that inherited it before exec. End the lease while we own the file.
+pub(crate) struct ScopedLock(std::fs::File);
+
+impl Drop for ScopedLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// A resume fallback can create a missing writer. Hold the shared half of the
 /// directory gate across that decision; archive takes the exclusive half just
 /// around the rename. Existing consumers use the resolved workspace path as
 /// before; the archive operation itself requires a physical session directory.
-pub(crate) fn active_guard(cwd: &Path, id: &str) -> io::Result<Option<std::fs::File>> {
+pub(crate) fn active_guard(cwd: &Path, id: &str) -> io::Result<Option<ScopedLock>> {
     let Ok((_, marker)) = names(id) else {
         return Ok(None);
     };
@@ -74,7 +84,7 @@ pub(crate) fn active_guard(cwd: &Path, id: &str) -> io::Result<Option<std::fs::F
         let dir = Dir::open_ambient_dir(&path, ambient_authority())?;
         let gate = dir.open(".")?.into_std();
         gate.lock_shared()?;
-        Some(gate)
+        Some(ScopedLock(gate))
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let gate = None;
@@ -146,6 +156,7 @@ fn commit<F: Fn(Boundary)>(cwd: &Path, id: &str, target: Location, observe: F) -
         ),
         std::fs::TryLockError::Error(e) => e,
     })?;
+    let sync_dir = ScopedLock(sync_dir);
     let (old, new) = match target {
         Location::Archived => (active, archived),
         Location::Active => (archived, active),
@@ -161,7 +172,7 @@ fn commit<F: Fn(Boundary)>(cwd: &Path, id: &str, target: Location, observe: F) -
             // A previous, interrupted call may have already committed. Check
             // both names under the same directory lease before acknowledging it.
             return if location(cwd, id)? == target {
-                sync_dir.sync_all()
+                sync_dir.0.sync_all()
             } else {
                 Err(e)
             };
@@ -182,6 +193,7 @@ fn commit<F: Fn(Boundary)>(cwd: &Path, id: &str, target: Location, observe: F) -
         }
         std::fs::TryLockError::Error(e) => e,
     })?;
+    let _held = ScopedLock(held);
     let current = dir.symlink_metadata(&old)?;
     if !current.is_file() || current.ino() != meta.ino() || current.dev() != meta.dev() {
         return Err(io::Error::new(
@@ -205,7 +217,7 @@ fn commit<F: Fn(Boundary)>(cwd: &Path, id: &str, target: Location, observe: F) -
     observe(Boundary::AfterRename);
     // Sync after publication; on a later sync error callers must re-read
     // the current location instead of undoing a completed move.
-    sync_dir.sync_all()?;
+    sync_dir.0.sync_all()?;
     Ok(())
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -369,5 +381,120 @@ mod tests {
             );
             assert!(archived_ids(root).unwrap().is_empty());
         }
+    }
+
+    // A forked child owns duplicates of descriptors until exec closes the
+    // close-on-exec copies. Hold that window open using an explicit handshake;
+    // there is no scheduling guess or retry.
+    fn while_inherited<F, V>(when_locked: F, verify: V)
+    where
+        F: FnOnce(&mut dyn FnMut()),
+        V: FnOnce(),
+    {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let (start, started) = std::sync::mpsc::sync_channel(0);
+            let subprocess = scope.spawn(move || {
+                if started.recv().is_err() {
+                    return;
+                }
+                let fd = child.as_raw_fd();
+                let mut cmd = std::process::Command::new("/bin/true");
+                // In the pre-exec child, use only async-signal-safe one-byte IO.
+                // Hold the inherited descriptors until the parent verifies cleanup.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::write(fd, b"R".as_ptr().cast(), 1) != 1 {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                        let mut byte = 0u8;
+                        if libc::read(fd, (&mut byte as *mut u8).cast(), 1) != 1 || byte != b'X' {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                        Ok(())
+                    });
+                }
+                assert!(cmd.status().unwrap().success());
+            });
+            let mut start = Some(start);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                when_locked(&mut || {
+                    start.take().unwrap().send(()).unwrap();
+                    let mut ready = [0];
+                    parent.read_exact(&mut ready).unwrap();
+                    assert_eq!(&ready, b"R");
+                });
+                verify();
+            }));
+            // A failing assertion must not leave the pre-exec child blocked.
+            if start.is_none() {
+                let _ = parent.write_all(b"X");
+            }
+            drop(start);
+            subprocess.join().unwrap();
+            if let Err(err) = result {
+                std::panic::resume_unwind(err);
+            }
+        });
+    }
+
+    #[test]
+    fn no_stale_exclusive_archive_gate_after_rename() {
+        use std::cell::RefCell;
+        let p = tempfile::tempdir().unwrap();
+        let root = p.path();
+        setup(root);
+        let path = transcript::session_file_path(root, ID);
+        while_inherited(
+            |inherit| {
+                let inherit = RefCell::new(inherit);
+                commit(root, ID, Location::Archived, |phase| {
+                    if phase == Boundary::AfterRename {
+                        // A real different open must still be refused while the gate is held.
+                        let e = set_location(root, ID, Location::Active).unwrap_err();
+                        assert_eq!(e.to_string(), "another session operation is in progress");
+                        let archived = transcript::sessions_dir(root)
+                            .join(format!(".archived-{ID}.transcript"));
+                        let other = fs::OpenOptions::new().write(true).open(archived).unwrap();
+                        assert!(matches!(
+                            other.try_lock(),
+                            Err(std::fs::TryLockError::WouldBlock)
+                        ));
+                        inherit.borrow_mut()();
+                    }
+                })
+                .unwrap();
+            },
+            || {
+                assert_eq!(location(root, ID).unwrap(), Location::Archived);
+                set_location(root, ID, Location::Active)
+                    .expect("completed archive must release gate and inode");
+            },
+        );
+        assert_eq!(fs::read(path).unwrap(), b"original transcript");
+    }
+
+    #[test]
+    fn no_stale_shared_archive_gate_after_active_guard_drop() {
+        let p = tempfile::tempdir().unwrap();
+        let root = p.path();
+        setup(root);
+        while_inherited(
+            |inherit| {
+                let guard = active_guard(root, ID).unwrap().unwrap();
+                let e = set_location(root, ID, Location::Archived).unwrap_err();
+                assert_eq!(e.to_string(), "another session operation is in progress");
+                inherit();
+                drop(guard);
+            },
+            || {
+                set_location(root, ID, Location::Archived)
+                    .expect("completed guard must release directory lease");
+            },
+        );
     }
 }
