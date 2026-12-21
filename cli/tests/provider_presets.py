@@ -89,11 +89,21 @@ class ModelAPI(QuietHandler):
         if service := self.fixture(2):
             if service[0] == "opencode-go":
                 simulated = getattr(self.server, "go_catalog_failure", None)
+                observer = getattr(self.server, "singleton_catalog_observer", None)
+                status = simulated if isinstance(simulated, int) else 200
+                if observer is not None:
+                    observer[0].append(status)
                 if isinstance(simulated, int):
-                    return self.send_error(simulated)
-                if simulated == "ids":
-                    return self.body(json.dumps({"data": [{"id": m["id"]} for m in service[4]]}).encode(),
-                                     "application/json")
+                    result = self.send_error(simulated)
+                elif simulated == "ids":
+                    result = self.body(json.dumps({"data": [{"id": m["id"]} for m in service[4]]}).encode(),
+                                       "application/json")
+                else:
+                    self.body(json.dumps({"data": service[4]}).encode(), "application/json")
+                    result = None
+                if observer is not None:
+                    observer[1].append(status)
+                return result
             self.body(json.dumps({"data": service[4]}).encode(), "application/json")
 
     def do_POST(self):
@@ -197,6 +207,52 @@ def tui(binary, args, env, work, fixture):
             pass
         os.waitpid(pid, 0)
         os.close(master)
+
+
+def report_singleton_catalog_timeout(screen, observer, cfg, session_id, slug, fixture, start, use_picker):
+    # Run only after the original wait has failed. Nothing reads the live
+    # terminal here. Only fixed synthetic booleans and counts may be printed.
+    import sqlite3
+
+    expected = "· opencode-go catalog unavailable; using the provider default and retaining the requested effort"
+    view = dict(frame_replayed=False, warning_painted=False, warning_still_visible=False,
+                composer_on_cursor_row=False, provider_block_painted=False)
+    if len(screen) <= 262144:
+        frames = SynchronizedRows(screen, 36, 132)
+        for row in frames.changed_after(0):
+            view["warning_painted"] |= row == expected
+            view["provider_block_painted"] |= "Provider unavailable:" in row
+        if frames.offset:
+            rows = frames.grid.lines()
+            view["frame_replayed"] = True
+            view["warning_still_visible"] = expected in rows
+            view["composer_on_cursor_row"] = "Ask OMS" in rows[frames.grid.r]
+    row = None
+    readable = False
+    try:
+        db = sqlite3.connect((cfg / "sessions.db").as_uri() + "?mode=ro", uri=True, timeout=0)
+        try:
+            row = db.execute("select model, reasoning_effort from sessions where id=?",
+                             (session_id,)).fetchone()
+            readable = True
+        finally:
+            db.close()
+    except sqlite3.Error:
+        pass
+    # Both counters refer only to Go requests served while this startup probe
+    # was armed, not the host, credentials, or the contents of a request.
+    began, completed = (list(entries) for entries in observer)
+    report = dict(
+        picker_case=use_picker, go_catalog_started=len(began), go_catalog_completed=len(completed),
+        go_403_started=began.count(403), go_403_completed=completed.count(403),
+        inference_since_launch=len(fixture.posts) - start,
+        raw_warning_present=b"catalog unavailable" in screen,
+        saved_session_readable=readable, saved_row_present=row is not None,
+        saved_model_matches=row is not None and row[0] == slug,
+        saved_effort_max=row is not None and row[1] == "max",
+        **view,
+    )
+    print("singleton-catalog-diagnostic: " + json.dumps(report, sort_keys=True), file=sys.stderr)
 
 
 def exercise(binary, root, fixture):
@@ -395,10 +451,22 @@ def exercise(binary, root, fixture):
         (cfg / "state.json").write_bytes(other_provider_state)
         cache_models(cfg, [(slug, ["low"])])
         fixture.go_catalog_failure = 403
+        observer = ([], [])
+        fixture.singleton_catalog_observer = observer
         try:
             start = len(posts)
             with tui(binary, ["resume", old_session], env, work, fixture) as (screen, wait, enter, master):
-                wait(lambda: b"catalog unavailable" in screen, "singleton cache plus outage")
+                try:
+                    wait(lambda: b"catalog unavailable" in screen, "singleton cache plus outage")
+                except AssertionError:
+                    try:
+                        report_singleton_catalog_timeout(
+                            screen, observer, cfg, old_session, slug, fixture, start, use_picker)
+                    except Exception:
+                        print("singleton-catalog-diagnostic unavailable", file=sys.stderr)
+                    raise
+                finally:
+                    fixture.singleton_catalog_observer = None
                 if use_picker:
                     enter("/model")
                     time.sleep(.25)
@@ -413,6 +481,7 @@ def exercise(binary, root, fixture):
                 wait(lambda: len(posts) > start, "reselected model request")
                 assert posts[-1][2] == old_session and "reasoning" not in posts[-1][1]
         finally:
+            fixture.singleton_catalog_observer = None
             fixture.go_catalog_failure = None
         start = len(posts)
         with tui(binary, ["resume", old_session], env, work, fixture) as (screen, wait, enter, _):
