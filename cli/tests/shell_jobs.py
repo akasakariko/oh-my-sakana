@@ -12,6 +12,7 @@ from http.server import ThreadingHTTPServer
 
 from headless_shutdown import held
 from headless_tool_status import Fixture
+from inline_grid import InlineGrid
 from login_picker import terminal
 
 
@@ -42,6 +43,66 @@ def until(predicate, message, limit=30):
         time.sleep(.02)
 
 
+def see_active_status(see, stream, job, alpha, beta):
+    """Check a complete displayed status and record only synthetic diagnostics."""
+    prefix = f"Shell job #{job}: "
+    expected = prefix + "active (shell start not confirmed)."
+    unknown = f"No known status for shell job #{job} in this session."
+    states = {
+        expected: "active",
+        unknown: "unknown job",
+        prefix + "stop requested.": "stop requested",
+        prefix + "invocation cancelled.": "cancelled",
+        prefix + "invocation timed out.": "timed out",
+        prefix + "invocation failed without a process status.": "invocation failed",
+        prefix + "process or launcher returned no exit code.": "no exit code",
+    }
+    # Match the existing terminal fixture geometry. Replay from startup so
+    # incremental writes can reuse cells from before the status request.
+    grid = InlineGrid(36, 155)
+    offset = 0
+    begin, end = b"\x1b[?2026h", b"\x1b[?2026l"
+    observed = set()
+    before = held(alpha), held(beta)
+    used_alternate = False
+
+    def rendered(output):
+        nonlocal offset, used_alternate
+        mark = len(stream) - len(output)
+        while (stop := stream.find(end, offset)) >= 0:
+            stop += len(end)
+            start = offset
+            frame = stream[start:stop]
+            offset = stop
+            # Require a status row created/updated in a frame entirely after
+            # Enter, not merely an older status still sitting on screen.
+            frame_start = frame.find(begin)
+            after_enter = frame_start >= 0 and start + frame_start >= mark
+            previous_rows = grid.lines() if after_enter else ()
+            grid.feed(frame)
+            if not after_enter or grid.buffer_type != "alternate":
+                continue
+            used_alternate = True
+            rows = grid.lines()
+            observed.update(states[row] for row in rows if row in states)
+            if any(re.fullmatch(re.escape(prefix) + r"process or launcher reported code -?\d+\.", row)
+                   for row in rows):
+                observed.add("process status reported")
+            if any(row == expected and row != previous for previous, row in zip(previous_rows, rows)):
+                return True
+        return False
+
+    try:
+        see(expected, matches=rendered)
+    except AssertionError:
+        raise AssertionError(
+            f"Shell job #{job}: expected active; observed {sorted(observed) or ['no known status row']}; "
+            f"alternate frame seen={used_alternate}; "
+            f"lease held at lookup alpha={before[0]} beta={before[1]}, "
+            f"at failure alpha={held(alpha)} beta={held(beta)}"
+        ) from None
+
+
 def check(binary, root, port):
     work, home = root / "project", root / "settings"
     (work / ".sakana").mkdir(parents=True)
@@ -60,7 +121,7 @@ def check(binary, root, port):
             fcntl.flock(gate, fcntl.LOCK_EX)
         opts = ("--model", "fixture/local", "--permission-mode", "workspace-write",
                 "--deny-network", "--no-web-search")
-        with terminal(binary, env, work, *opts) as (_send, see, _paste, submit, _stream):
+        with terminal(binary, env, work, *opts) as (_send, see, _paste, submit, stream):
             see("Ask")
             submit("run the two disposable builds")
             until(lambda: held(a) and held(b), "two shells must acquire their own lease", 80)
@@ -79,7 +140,7 @@ def check(binary, root, port):
             submit("/jobs status 999999")
             see("No known status for shell job #999999")
             submit("/jobs status #" + ids["beta"])
-            see("Shell job #" + ids["beta"] + ": active (shell start not confirmed).")
+            see_active_status(see, stream, ids["beta"], a, b)
             submit("/jobs stop 999999")
             see("is not active in this session")
             assert held(a) and held(b)

@@ -18,6 +18,7 @@ import re
 import select
 import signal
 import struct
+import sys
 import subprocess
 import tempfile
 import termios
@@ -584,6 +585,24 @@ def check_mixed_tty(binary):
     # Bare OMS historically keeps the classic session when just one endpoint
     # is redirected. In particular neither redirect may activate mouse mode or
     # switch the screen on whichever descriptor remains a TTY.
+    # Linux also supports the controlling-tty fallback in this fixture.
+    # Do not require that incidental /dev/tty behavior with piped-EOF stdin
+    # on macOS. For mixed terminals, the startup screen is the contract; the
+    # two-TTY tests separately require real /exit and restoration everywhere.
+    require_exit = sys.platform == "linux"
+    begin = b"\x1b[?2026h"
+
+    def painted_classic_startup(stdout):
+        offset = 0
+        while (start := stdout.find(begin, offset)) >= 0:
+            stop = stdout.find(SYNC_END, start + len(begin))
+            if stop < 0:
+                break
+            if b"Ask OMS" in stdout[start + len(begin):stop]:
+                return True
+            offset = stop + len(SYNC_END)
+        return False
+
     for redirected in (0, 1):
         with fixture() as (server, work, env):
             pipe_read, pipe_write = os.pipe()
@@ -603,7 +622,7 @@ def check_mixed_tty(binary):
                 captures[pipe_read] = bytearray()
             active = set(captures)
             deadline = time.monotonic() + 12
-            sent = False
+            painted = sent = False
             try:
                 while active and (left := deadline - time.monotonic()) > 0:
                     ready, _, _ = select.select(sorted(active), [], [], left)
@@ -619,12 +638,21 @@ def check_mixed_tty(binary):
                         else:
                             active.remove(fd)
                     stdout = captures[master if redirected == 0 else pipe_read]
-                    if not sent and b"Ask OMS" in stdout and master in active:
-                        os.write(master, b"/exit\r")
-                        sent = True
+                    if not painted and painted_classic_startup(stdout):
+                        painted = True
+                        if not require_exit:
+                            # Cleanup below closes the fixture and reaps it;
+                            # this is not an application /exit assertion.
+                            break
+                        if master in active:
+                            assert os.write(master, b"/exit\r") == len(b"/exit\r")
+                            sent = True
                 wire = b"".join(captures.values())
-                assert sent and not active, ("mixed TTY launch/exit", redirected, wire[-1000:])
-                assert not any(seq in wire for seq in (ALT_ENTER, ALT_LEAVE, b"\x1b[?1006h")), (
+                assert painted, ("mixed TTY classic startup frame", redirected, len(wire))
+                if require_exit:
+                    assert sent and not active, ("mixed TTY /exit on Linux", redirected, len(wire))
+                forbidden = (ALT_ENTER, ALT_LEAVE, b"\x1b[?1000h", b"\x1b[?1003h", b"\x1b[?1006h")
+                assert not any(seq in wire for seq in forbidden), (
                     "redirection activated fullscreen or mouse mode", redirected,
                 )
                 assert server.requests.empty(), "an EOF or /exit must not submit a turn"
