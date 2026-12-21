@@ -679,6 +679,9 @@ exit can lose the tail. Delete old trace files when you no longer need them.
 Run `/archive` in the TUI and choose an idle conversation. It disappears from
 `/resume` and the recent-session list. To bring it back, use `/restore` in
 the same workspace, then `/resume` to continue it. Esc cancels either picker.
+If the session index cannot be read, `/restore` lists archived files by
+their session IDs instead of their titles. Headless resume still requires a
+readable index; it never guesses a conversation from filenames.
 
 An archive stays on disk in the **same workspace**. OMS atomically renames
 the transcript without replacing another file; the original ID, workspace,

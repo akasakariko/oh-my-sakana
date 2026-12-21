@@ -48,13 +48,14 @@ def exercise(binary, root, server, baseline=False):
     log = work / ".sakana" / "sessions"
     log.mkdir(parents=True)
     cfg.mkdir()
+    (work / ".sakana" / "config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
     env = dict(HOME=str(root), PATH=os.defpath, TERM="xterm-256color", SAKANA_HOME=str(cfg),
                SAKANA_MODEL="local", SAKANA_PROVIDER="fixture", SAKANA_THEME="dark")
     (cfg / "providers.json").write_text(json.dumps({"providers": [{
-        "id": "fixture", "base_url": f"http://127.0.0.1:{server.server_port}"}]}))
+        "id": "fixture", "reasoning_efforts": ["low"], "base_url": f"http://127.0.0.1:{server.server_port}"}]}))
     # The first conversation is created by OMS itself, binding the saved model
     # and provider through the normal login/config route, not by updating SQLite.
-    with terminal(binary, env, work) as (send, see, paste, submit, stream):
+    with terminal(binary, env, work, "--no-web-search") as (send, see, paste, submit, stream):
         see("enter send")
         submit("ARCHIVE_HISTORY_QUESTION")
         see("ARCHIVE_HISTORY_ANSWER", timeout=30)
@@ -74,7 +75,7 @@ def exercise(binary, root, server, baseline=False):
     attachment.write_bytes(b"original-attachment-\x00\xff")
     events.write_bytes(b'{"type":"message","role":"user","content":"not another session"}\n')
     sidecars = [f.read_bytes() for f in [name,attachment,events]]
-    with terminal(binary, env, work) as (send, see, paste, submit, stream):
+    with terminal(binary, env, work, "--no-web-search") as (send, see, paste, submit, stream):
         see("enter send")
         submit("/archive")
         if baseline:
@@ -96,7 +97,7 @@ def exercise(binary, root, server, baseline=False):
         see("My idle session")
         send(b"\x1b")
     assert archived.exists() and not source.exists()
-    with terminal(binary, env, work) as (send, see, paste, submit, stream):
+    with terminal(binary, env, work, "--no-web-search") as (send, see, paste, submit, stream):
         see("enter send")
         submit("/restore")
         see("Restore a session"); see("My idle session")
@@ -118,6 +119,26 @@ def exercise(binary, root, server, baseline=False):
     assert all(x in request for x in ("ARCHIVE_HISTORY_QUESTION","ARCHIVE_HISTORY_ANSWER","CONTINUE_RESTORED_HISTORY"))
     assert b"CONTINUE_RESTORED_HISTORY" in source.read_bytes()
     assert all(x not in request for x in ("not another session","original-attachment-"))
+
+    # A malformed row makes the whole display-index query fail. The project
+    # filenames still identify archives, without reading any archive payload.
+    # This entire workspace and SQLite DB belong to this one test invocation.
+    updated = source.read_bytes()
+    before_recovery = [f.read_bytes() for f in [name, attachment, events]]
+    source.rename(archived)
+    with sqlite3.connect(cfg / "sessions.db") as db:
+        db.execute("insert into sessions (id, project, turns, created_at, updated_at) "
+                   "select ?, project, X'01', created_at, updated_at from sessions where id=?",
+                   ("invalid-display-row", sid))
+    with terminal(binary, env, work, "--no-web-search") as (send, see, paste, submit, stream):
+        see("enter send")
+        submit("/restore")
+        see("Restore a session")
+        see(sid)
+        send(b"\r")
+        see(f"Session {sid} restored")
+    assert source.read_bytes() == updated and not archived.exists()
+    assert [f.read_bytes() for f in [name, attachment, events]] == before_recovery
 
 
 if __name__ == "__main__":

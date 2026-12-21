@@ -154,6 +154,28 @@ def check(binary, root, server):
     assert len(server.calls) == 5
 
 
+    if sys.platform in ("linux", "darwin"):
+        # A conflicting archived conversation must neither block an unrelated
+        # explicit resume nor silently substitute another session for --last.
+        healthy = run("exec", "New healthy conversation")["thread_id"]
+        conflict = "0000000009999-feedface"
+        active = path.parent / (conflict + ".jsonl")
+        marker = path.parent / (".archived-" + conflict + ".transcript")
+        active.write_bytes(b"synthetic conflict A")
+        marker.write_bytes(b"synthetic conflict B")
+        with sqlite3.connect(home / "sessions.db") as db:
+            db.execute("insert into sessions (id, project, turns, created_at, updated_at) "
+                       "select ?, project, 1, created_at, 9223372036854775807 from sessions where id=?",
+                       (conflict, healthy))
+        before = (len(server.calls), server.gets)
+        for selector in (conflict, "--last"):
+            run("exec", "--resume", selector, "must not be sent", fail="both archived and active")
+        assert (len(server.calls), server.gets) == before
+        assert run("exec", "--resume", healthy, "Continue only the chosen conversation")["thread_id"] == healthy
+        assert len(server.calls) == before[0] + 1
+        assert (active.read_bytes(), marker.read_bytes()) == (b"synthetic conflict A", b"synthetic conflict B")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.calls = []
