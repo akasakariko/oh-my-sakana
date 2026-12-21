@@ -345,6 +345,9 @@ impl Transcript {
     /// in-memory session. Never return an unlocked disk writer.
     pub(crate) fn try_open(cwd: &Path, session_id: &str) -> Result<Self, TryLockError> {
         let path = session_file_path(cwd, session_id);
+        std::fs::create_dir_all(sessions_dir(cwd)).map_err(TryLockError::Error)?;
+        let _gate =
+            crate::session_archive::active_guard(cwd, session_id).map_err(TryLockError::Error)?;
         let file = open_writer(&path)?;
         let complete_len = file.metadata().ok().map(|meta| meta.len());
         Ok(Self {
@@ -427,6 +430,14 @@ impl Transcript {
             }
             TryLockError::Error(e) => e.into(),
         })?;
+        // Another process may have opened this inode before archiving it and
+        // released the lease just before our try_lock. Do not resume a stale
+        // descriptor into history that is no longer named by the active path.
+        let named = dir.symlink_metadata(&name).map_err(open_error)?;
+        ensure!(
+            named.is_file() && named.dev() == meta.dev() && named.ino() == meta.ino(),
+            "the session moved before it could be resumed"
+        );
         let state = read_existing_sidecars(&dir, id)?;
         file.rewind()?;
         let mut text = String::new();
@@ -636,6 +647,12 @@ pub fn session_file_path(cwd: &Path, session_id: &str) -> PathBuf {
 /// Remove the transcript and everything beside it under the session's id,
 /// the `<id>.files` directory included.
 pub fn remove_session_files(cwd: &Path, session_id: &str) -> std::io::Result<()> {
+    // Archived sidecars stay in place. A stale cleanup must not remove them.
+    let _gate = match crate::session_archive::active_guard(cwd, session_id) {
+        Ok(gate) => gate,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let Ok(entries) = std::fs::read_dir(sessions_dir(cwd)) else {
         return Ok(());
     };
@@ -1161,9 +1178,6 @@ pub fn read_messages(path: &Path) -> Result<Vec<Message>> {
 
 /// Create the append-only file and acquire sole writer ownership before exposing it.
 fn open_writer(path: &Path) -> Result<File, TryLockError> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(TryLockError::Error)?;
-    }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(windows)]

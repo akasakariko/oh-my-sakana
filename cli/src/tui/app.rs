@@ -93,6 +93,8 @@ pub enum Request {
     Clear,
     /// Run the session selector, which takes the whole screen.
     Resume,
+    Archive,
+    Restore,
     /// Copy the conversation into a new session and continue there (`/fork`).
     Fork,
     /// Copy the history before a recorded prompt into a separate session.

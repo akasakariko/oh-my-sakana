@@ -62,6 +62,43 @@ pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
     sessions
 }
 
+/// Restore only files named by a completed archive operation. The DB is a
+/// cache: discovery survives an unavailable or rebuilt index, even if the
+/// only remaining display label is the ID. The picker reads no archive body.
+pub fn list_archived(store: &SessionStore, cwd: &Path) -> Result<Vec<SessionSummary>> {
+    let mut rows = store
+        .list(Some(cwd))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut result = Vec::new();
+    for id in sakanacode_core::session_archive::archived_ids(cwd)? {
+        let row = rows.remove(&id);
+        let fallback = transcript::id_millis(&id).unwrap_or(0);
+        result.push(SessionSummary {
+            name: row.as_ref().and_then(|r| r.name.clone()),
+            transcript: TranscriptSummary {
+                created_ms: row.as_ref().map_or(fallback, |r| r.created_ms),
+                updated_ms: row.as_ref().map_or(fallback, |r| r.updated_ms),
+                turns: row
+                    .as_ref()
+                    .map_or(0, |r| usize::try_from(r.turns).unwrap_or(usize::MAX)),
+                title: row.as_ref().map_or_else(|| id.clone(), |r| r.title.clone()),
+                id,
+                preview: Vec::new(),
+                compacted: false,
+                damaged: false,
+            },
+        });
+    }
+    result.sort_by(|a, b| {
+        (b.transcript.updated_ms, &b.transcript.id)
+            .cmp(&(a.transcript.updated_ms, &a.transcript.id))
+    });
+    Ok(result)
+}
+
 fn summarize_rows(rows: &[SessionRow], cwd: &Path) -> Vec<SessionSummary> {
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
@@ -186,21 +223,38 @@ pub fn indexed_resume(
     needle: Option<&str>,
     last: bool,
 ) -> Result<SessionRow> {
+    // Keep missing/corrupt ordinary rows eligible: a damaged latest session
+    // must not silently select an older one. Exclude only committed archives.
+    let archived = sakanacode_core::session_archive::archived_ids(cwd)?;
     let rows: Vec<_> = store
         .list(Some(cwd))?
         .into_iter()
         .filter(|r| r.turns > 0)
+        .filter_map(|row| {
+            let error = if archived.contains(&row.id) {
+                match sakanacode_core::session_archive::location(cwd, &row.id) {
+                    Ok(sakanacode_core::session_archive::Location::Archived) => return None,
+                    Ok(sakanacode_core::session_archive::Location::Active) => None,
+                    Err(err) => Some(err),
+                }
+            } else {
+                None
+            };
+            Some((row, error))
+        })
         .collect();
-    match (needle, last) {
+    // An uncertain archive remains a candidate. Don't resume a different
+    // conversation if it wins, or block an unrelated healthy selection if not.
+    let (row, error) = match (needle, last) {
         (None, true) => rows.into_iter().next().ok_or_else(|| {
             anyhow::Error::new(SessionMatchError::Missing)
                 .context(format!("no past sessions in {} to resume", cwd.display()))
-        }),
+        })?,
         (Some(needle), false) => {
             let i = match_selector(
                 needle,
                 true,
-                rows.iter().map(|r| (r.id.as_str(), r.name.as_deref())),
+                rows.iter().map(|(r, _)| (r.id.as_str(), r.name.as_deref())),
             )?
             .ok_or_else(|| {
                 anyhow::Error::new(SessionMatchError::Missing).context(format!(
@@ -208,10 +262,14 @@ pub fn indexed_resume(
                     cwd.display()
                 ))
             })?;
-            Ok(rows.into_iter().nth(i).expect("matched row"))
+            rows.into_iter().nth(i).expect("matched row")
         }
         _ => anyhow::bail!("use --resume SESSION or --resume --last"),
+    };
+    if let Some(error) = error {
+        return Err(error.into());
     }
+    Ok(row)
 }
 
 fn match_selector<'a>(
@@ -451,6 +509,42 @@ mod tests {
         let mut lines = vec![message("system", "you are sakanacode")];
         lines.extend(turns.iter().map(|(role, text)| message_at(ts, role, text)));
         fixture::write(cwd, id, &lines);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn indexed_resume_scopes_archive_conflicts_to_selected_session() {
+        use sakanacode_core::session_archive::{set_location, Location};
+
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path();
+        let store = store_in(cwd);
+        let older = "0000000001000-aaaaaaaa";
+        let newer = "0000000002000-bbbbbbbb";
+        for id in [older, newer] {
+            seed_session(cwd, id, &[("user", id)]);
+        }
+        store.backfill(cwd).unwrap();
+        set_location(cwd, newer, Location::Archived).unwrap();
+        assert_eq!(indexed_resume(&store, cwd, None, true).unwrap().id, older);
+        // Put a second synthetic transcript beside the archive: unlike an
+        // archive, this conflict must stay eligible and fail only if selected.
+        seed_session(cwd, newer, &[("user", "conflicting newest")]);
+        for needle in [Some(newer), None] {
+            let err = indexed_resume(&store, cwd, needle, needle.is_none()).unwrap_err();
+            assert!(
+                err.to_string().contains("both archived and active"),
+                "{err:#}"
+            );
+        }
+        assert_eq!(
+            indexed_resume(&store, cwd, Some(older), false).unwrap().id,
+            older
+        );
+        let newest = "0000000003000-cccccccc";
+        seed_session(cwd, newest, &[("user", "healthy newest")]);
+        store.backfill(cwd).unwrap();
+        assert_eq!(indexed_resume(&store, cwd, None, true).unwrap().id, newest);
     }
 
     /// The listing carries what a picker row needs — title from the first

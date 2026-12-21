@@ -495,7 +495,18 @@ impl Runtime {
                     .note(crate::update::install_notice(&version, result));
             }
             Request::Clear => self.clear()?,
-            Request::Resume => self.resume().await?,
+            Request::Resume => {
+                self.select_session(session_picker::Context::InSession)
+                    .await?
+            }
+            Request::Archive => {
+                self.select_session(session_picker::Context::Archive)
+                    .await?
+            }
+            Request::Restore => {
+                self.select_session(session_picker::Context::Restore)
+                    .await?
+            }
             Request::Fork => self.fork().await?,
             Request::Rewind(source, point) => self.rewind(&source, &point).await?,
             Request::Edit(seed) => self.edit(&seed)?,
@@ -794,11 +805,37 @@ impl Runtime {
     /// whatever it returns.
     ///
     /// The alternate screen keeps the selector out of the scrollback.
-    async fn resume(&mut self) -> Result<()> {
-        let sessions = crate::sessions::list_sessions(&self.store, self.app.cwd());
-        if sessions.is_empty() {
+    async fn select_session(&mut self, context: session_picker::Context) -> Result<()> {
+        use sakanacode_core::session_archive::{self, Location};
+        use session_picker::Context as Purpose;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if matches!(context, Purpose::Archive | Purpose::Restore) {
             self.app
-                .note("· No past sessions in this workspace yet".to_string());
+                .note("· Session archive and restore currently require Linux or macOS.".to_owned());
+            return Ok(());
+        }
+        let mut sessions = match context {
+            Purpose::Restore => match crate::sessions::list_archived(&self.store, self.app.cwd()) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    self.app.note(format!("· Could not list archives: {e}"));
+                    return Ok(());
+                }
+            },
+            _ => crate::sessions::list_sessions(&self.store, self.app.cwd()),
+        };
+        if context == Purpose::Archive {
+            sessions.retain(|s| s.transcript.id != self.convo.session_id());
+        }
+        if sessions.is_empty() {
+            self.app.note(
+                match context {
+                    Purpose::Archive => "· No other sessions in this workspace to archive",
+                    Purpose::Restore => "· No archived sessions in this workspace",
+                    _ => "· No past sessions in this workspace yet",
+                }
+                .to_owned(),
+            );
             return Ok(());
         }
         // Wipe the tail before the alt screen takes over: left in place, the
@@ -815,7 +852,7 @@ impl Runtime {
                 &mut self.term_rx,
                 sessions,
                 Some(self.convo.session_id().to_string()),
-                session_picker::Context::InSession,
+                context,
                 &self.workspace_label,
             )
             .await
@@ -828,6 +865,24 @@ impl Runtime {
         self.resize_hold = None;
         self.screen.reset();
         self.refresh_size();
+        if let Purpose::Archive | Purpose::Restore = context {
+            match picked? {
+                session_picker::Picked::Session(id) => {
+                    let (target, verb) = if context == Purpose::Archive {
+                        (Location::Archived, "archived")
+                    } else {
+                        (Location::Active, "restored")
+                    };
+                    match session_archive::set_location(self.app.cwd(), &id, target) {
+                        Ok(())=> self.app.note(format!("· Session {id} {verb}")),
+                        Err(e)=> self.app.note(format!("· Could not confirm session {id} {verb}: {e}. Check /restore or /resume before retrying.")),
+                    }
+                }
+                session_picker::Picked::Quit => self.app.should_quit = true,
+                session_picker::Picked::Cancelled => (),
+            }
+            return Ok(());
+        }
         match resumption(picked?, self.convo.session_id()) {
             Resumption::AlreadyHere => {
                 self.app.note("· Already on this session".to_string());
