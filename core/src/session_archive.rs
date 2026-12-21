@@ -246,8 +246,7 @@ mod tests {
         .unwrap();
         fs::write(dir.join(format!("{ID}.events.jsonl")), b"synthetic events").unwrap();
     }
-    #[test]
-    fn active_and_conflicting_sessions_are_never_overwritten() {
+    fn check_active_and_conflicting_sessions_are_never_overwritten() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         setup(root);
@@ -396,6 +395,13 @@ mod tests {
         use std::os::unix::net::UnixStream;
         use std::os::unix::process::CommandExt as _;
         let (mut parent, child) = UnixStream::pair().unwrap();
+        // Either side can fail before sending its byte. Bound both directions,
+        // including the raw socket calls in the pre-exec child.
+        let deadline = Some(std::time::Duration::from_secs(15));
+        for socket in [&parent, &child] {
+            socket.set_read_timeout(deadline).unwrap();
+            socket.set_write_timeout(deadline).unwrap();
+        }
         std::thread::scope(|scope| {
             let (start, started) = std::sync::mpsc::sync_channel(0);
             let subprocess = scope.spawn(move || {
@@ -434,6 +440,7 @@ mod tests {
             if start.is_none() {
                 let _ = parent.write_all(b"X");
             }
+            drop(parent);
             drop(start);
             subprocess.join().unwrap();
             if let Err(err) = result {
@@ -442,8 +449,7 @@ mod tests {
         });
     }
 
-    #[test]
-    fn no_stale_exclusive_archive_gate_after_rename() {
+    fn check_exclusive_archive_gate_after_rename() {
         use std::cell::RefCell;
         let p = tempfile::tempdir().unwrap();
         let root = p.path();
@@ -478,8 +484,7 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"original transcript");
     }
 
-    #[test]
-    fn no_stale_shared_archive_gate_after_active_guard_drop() {
+    fn check_shared_archive_gate_after_active_guard_drop() {
         let p = tempfile::tempdir().unwrap();
         let root = p.path();
         setup(root);
@@ -496,5 +501,82 @@ mod tests {
                     .expect("completed guard must release directory lease");
             },
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::exit,
+        reason = "the parent must distinguish executing the exact isolated child test from an empty successful test selection"
+    )]
+    fn fork_inheritance_child_fixture() {
+        let Ok(case) = std::env::var("OMS_ARCHIVE_SYNTHETIC_FORK_CASE") else {
+            return;
+        };
+        match case.as_str() {
+            "exclusive" => check_exclusive_archive_gate_after_rename(),
+            "shared" => check_shared_archive_gate_after_active_guard_drop(),
+            "active-and-conflicting" => {
+                check_active_and_conflicting_sessions_are_never_overwritten();
+            }
+            _ => panic!("unknown synthetic lease case"),
+        }
+        std::process::exit(86);
+    }
+
+    fn run_in_isolated_test_process(case: &str) {
+        // Exec first. Only the selected child test owns the later archive
+        // handles: holding its pre-exec child cannot inherit descriptors
+        // from other tests in the parallel main runner.
+        use std::io::Read as _;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::Stdio;
+        const MAX_OUTPUT: u64 = 16_384;
+        let (report, child_output) = UnixStream::pair().unwrap();
+        // Larger than both 15-second inner handshake deadlines. Reap the
+        // dedicated process on every outcome, including a stuck fixture.
+        report
+            .set_read_timeout(Some(std::time::Duration::from_secs(40)))
+            .unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_archive::tests::fork_inheritance_child_fixture",
+                "--test-threads=1",
+            ])
+            .env("OMS_ARCHIVE_SYNTHETIC_FORK_CASE", case)
+            .stdout(Stdio::from(OwnedFd::from(child_output)))
+            .spawn()
+            .unwrap();
+        let mut output = Vec::new();
+        let result = report.take(MAX_OUTPUT).read_to_end(&mut output);
+        let completed = matches!(result, Ok(n) if (n as u64) < MAX_OUTPUT);
+        if !completed {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        assert!(
+            completed && status.code() == Some(86),
+            "{case}: isolated lease fixture: {result:?}, {status}\n{}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[test]
+    fn no_stale_exclusive_archive_gate_after_rename() {
+        run_in_isolated_test_process("exclusive");
+    }
+
+    #[test]
+    fn no_stale_shared_archive_gate_after_active_guard_drop() {
+        run_in_isolated_test_process("shared");
+    }
+
+    #[test]
+    fn active_and_conflicting_sessions_are_never_overwritten() {
+        // Unlike the short-lived archive leases, a live transcript writer
+        // intentionally retains its OS lock until every copy of the file
+        // descriptor is closed. No concurrent test forks in this instance.
+        run_in_isolated_test_process("active-and-conflicting");
     }
 }
