@@ -8,7 +8,9 @@ requests or serves executable bytes. Use a second source binary as --source
 to also verify its offline startup. No changes to the system CA or user HOME.
 """
 import argparse
+import array
 import contextlib
+import ctypes
 import fcntl
 import http.server
 import json
@@ -20,6 +22,7 @@ import shutil
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -43,6 +46,47 @@ def remaining(deadline, limit, stage):
     if left <= 0:
         raise TimeoutError(f"startup update PTY fixture ran out of time: {stage}")
     return min(limit, left)
+
+
+def pending_fixture_input_bytes(master):
+    """Query this fixture's slave queue after failure; never read from it."""
+    if hasattr(os, "ptsname"):
+        slave = os.ptsname(master)
+    else:
+        libc = ctypes.CDLL(None, use_errno=True)
+        ptsname = libc.ptsname
+        ptsname.argtypes = (ctypes.c_int,)
+        ptsname.restype = ctypes.c_char_p
+        slave = ptsname(master)
+        if not slave:
+            raise OSError(ctypes.get_errno(), "cannot resolve fixture PTY slave")
+    fd = os.open(slave, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        count = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, count, True)
+        return count[0]
+    finally:
+        os.close(fd)
+
+
+def wait_for_resize_draft(wait, master, screen, offset, written, expected):
+    try:
+        wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+    except AssertionError:
+        if sys.platform == "darwin":
+            try:
+                pending = pending_fixture_input_bytes(master)
+            except (AttributeError, OSError, ValueError) as error:
+                pending = f"unavailable({type(error).__name__},{getattr(error, 'errno', None)})"
+            output = screen[offset:]
+            sync_ends = output.count(b"\x1b[?2026l")
+            checkpoint(
+                f"resize input diagnostic: written={written}/{expected} pending={pending} "
+                f"output_bytes={len(output)} sync_ends={sync_ends} "
+                f"draft_prefix={int(visible(output, 'draft-after'))} "
+                f"draft_suffix={int(visible(output, 'after-resize'))}"
+            )
+        raise
 
 
 class UpdatePty:
@@ -378,9 +422,11 @@ def exercise(binary, source, root, server, deadline):
     with geometry("resized terminal accepts input before held metadata") as (screen, wait, _, master):
         wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
              "first frame with metadata blocked")
+        offset = len(screen)
+        keys = b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~"
         with hold_resize(master):
-            os.write(master, b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~")
-        wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+            written = os.write(master, keys)
+        wait_for_resize_draft(wait, master, screen, offset, written, len(keys))
         server.wait.set()
         read_through = time.monotonic() + 3.2
         wait(lambda: time.monotonic() >= read_through, "read after the held metadata was released")
