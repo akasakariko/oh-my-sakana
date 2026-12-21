@@ -119,6 +119,19 @@ impl App {
         self.permits_compact_tail() && slash::is_open(&self.composer.text, &self.ext_cmds)
     }
 
+    /// Keep even a filter with no matches on the same welcome-screen row.
+    /// Arguments and multiline drafts are regular editors, not menu filters.
+    pub(in crate::tui) fn fresh_slash_filter(&self) -> bool {
+        !self.has_turns
+            && !self.is_busy()
+            && self.permits_compact_tail()
+            && self
+                .composer
+                .text
+                .strip_prefix('/')
+                .is_some_and(|token| !token.contains(char::is_whitespace))
+    }
+
     /// Rows the inline tail occupies at `width`: live region (in-flight tools,
     /// windowed streamed text, activity), palette/checklist/pending, composer,
     /// and footer — or live region and modal while one is open. Keep at least

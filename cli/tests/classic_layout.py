@@ -23,6 +23,7 @@ import termios
 import threading
 import time
 
+from inline_grid import InlineGrid
 from pty_cleanup import close_pty_child
 
 SYNC_END = b"\x1b[?2026l"
@@ -104,10 +105,16 @@ class Session:
         self.set_pty_size(width, height)
         os.write(gate_w, b"x")
         os.close(gate_w)
-        self.term = subprocess.Popen(
-            ["node", str(Path(__file__).with_suffix(".cjs")), module, str(width), str(height)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-        )
+        if module is None:
+            # The native CI case never resizes or manually scrolls. Replay its
+            # real PTY bytes in the existing in-process main-buffer grid.
+            self.term = None
+            self.grid = InlineGrid(height, width, keep_history=True)
+        else:
+            self.term = subprocess.Popen(
+                ["node", str(Path(__file__).with_suffix(".cjs")), module, str(width), str(height)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
 
     def set_pty_size(self, width, height):
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
@@ -121,7 +128,13 @@ class Session:
         return json.loads(data)
 
     def terminal(self, **request):
-        self.state = self.exchange(self.term, **request)
+        if self.term is None:
+            assert set(request) <= {"bytes"}
+            self.grid.feed(base64.b64decode(request.get("bytes", "")))
+            self.state = dict(live=self.grid.lines(), history=list(self.grid.history),
+                              base=len(self.grid.history), cursor=self.grid.r)
+        else:
+            self.state = self.exchange(self.term, **request)
         return self.state
 
     @contextlib.contextmanager
@@ -204,8 +217,9 @@ class Session:
     def close(self):
         self.server.finish.set()
         close_pty_child(self.pid, self.fd)
-        self.term.stdin.close()
-        self.term.wait(timeout=5)
+        if self.term is not None:
+            self.term.stdin.close()
+            self.term.wait(timeout=5)
 
 
 @contextlib.contextmanager
@@ -501,8 +515,69 @@ def scrolled_and_resized(session):
     assert start["viewport"] == start["base"]
 
 
-def main(binary, module):
+def fresh_slash(session):
+    # Classic starts at the existing shell cursor, not at viewport row zero.
+    # The emulator receives shell output before it receives any OMS PTY bytes.
+    shell = [f"pre-OMS-shell-{i:03}" for i in range(2 * session.height + 30)]
+    seed = "\r\n".join(shell) + "\r\n"
+    session.terminal(bytes=base64.b64encode(seed.encode()).decode())
+    start = session.wait(is_idle, "fresh welcome")
+    assert start["history"] and shell[-1] in start["live"]
+    assert any("OMS" in row for row in start["live"][:start["cursor"] - 1])
+    anchor = (start["cursor"], footer(start), start["base"])
+    frames = []
+    for key, text in [(b"/", "› /"), (b"m", "› /m"), (b"\x7f", "› /"), (b"\x7f", "› Ask OMS")]:
+        session.key(key)
+        frames.append(session.wait(caret_has(text), text))
+    positions = [(f["cursor"], footer(f), f["base"]) for f in frames]
+    assert positions == [anchor] * len(frames), (anchor, positions, "cursor, footer, scrollback")
+    fixed_end = start["live"].index(shell[-1]) + 1
+    for state in frames:
+        assert state["history"] == start["history"]
+        assert state["live"][:fixed_end] == start["live"][:fixed_end]
+        assert [row for row in state["live"][:anchor[0] - 1] if "OMS" in row] == [
+            row for row in start["live"][:anchor[0] - 1] if "OMS" in row]
+    session.paste("/no-such-fixture-command")
+    unmatched = session.wait(caret_has("› /no-such-fixture-command"), "empty filter result")
+    assert (unmatched["cursor"], footer(unmatched), unmatched["base"]) == anchor
+    session.key(CLEAR)
+    session.wait(is_idle, "clear unmatched filter")
+    session.key(b"/")
+    session.wait(lambda s: has(s, "/help (1/"), "selected command and count")
+    session.key(DOWN)
+    selected = session.wait(lambda s: has(s, "/status (2/"), "select second command")
+    assert (selected["cursor"], footer(selected), selected["base"]) == anchor
+    session.key(b"\t")
+    completed = session.wait(caret_has("› /status"), "complete selected slash command")
+    assert (completed["cursor"], footer(completed), completed["base"]) == anchor
+    if session.term is not None:
+        # Holding a deliberately older viewport must not snap the terminal
+        # back to live history when another edit changes the palette.
+        older = session.terminal(scroll=-(session.height + 2))
+        assert older["viewport"] < older["base"]
+        session.key(CLEAR)
+        cleared = session.wait(is_idle, "clear while reading older shell history")
+        assert cleared["viewport"] == older["viewport"] and cleared["visible"] == older["visible"]
+    assert b"\x1b[3J" not in session.wire and b"\x1b[?1049h" not in session.wire
+    assert session.server.requests.empty(), "editing must not submit a turn"
+
+
+def fresh_cases(binary, module):
     failed = 0
+    for width, height in ((169, 53), (120, 36), (80, 24)):
+        try:
+            with session(binary, module, width, height) as cli:
+                fresh_slash(cli)
+        except AssertionError as error:
+            failed += 1
+            print(f"{width}x{height} fresh_slash: FAIL {error}", flush=True)
+        else:
+            print(f"{width}x{height} fresh_slash: PASS", flush=True)
+    return failed
+
+
+def main(binary, module):
+    failed = fresh_cases(binary, module)
     sparse_sizes = [(144, 160), (120, 80), (144, 100)]
     for width, height in sparse_sizes + [(120, 40), (80, 24), (45, 15), (120, 12), (120, 15), (120, 16)]:
         cases = ((slash_case, multiline_case) if width == 120 and height <= 16
@@ -524,6 +599,8 @@ def main(binary, module):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--native-fresh":
+        raise SystemExit(int(fresh_cases(str(Path(sys.argv[2]).resolve()), None) != 0))
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
     raise SystemExit(main(str(Path(sys.argv[1]).resolve()), str(Path(sys.argv[2]).resolve())))
