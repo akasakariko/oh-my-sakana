@@ -672,3 +672,18 @@ separate session transcripts or application logs. Keep your OMS home on a local
 drive outside shared or version-controlled directories. The writer drops records if
 its 256-entry queue fills, the file reaches 8 MiB, or writing fails. Abrupt
 exit can lose the tail. Delete old trace files when you no longer need them.
+
+
+### Archive a workspace session (Linux and macOS)
+
+Run `/archive` in the TUI and choose an idle conversation. It disappears from
+`/resume` and the recent-session list. To bring it back, use `/restore` in
+the same workspace, then `/resume` to continue it. Esc cancels either picker.
+
+An archive stays on disk in the **same workspace**. OMS atomically renames
+the transcript without replacing another file; the original ID, workspace,
+index metadata and companion files stay intact. No file copy, source
+deletion or cross-device move is performed. If OMS stops during the switch,
+check `/restore` and `/resume` after restarting: the operation is either
+already committed or unchanged. If both names exist, OMS does not overwrite
+either. This is organization, not a backup, export, or privacy feature.

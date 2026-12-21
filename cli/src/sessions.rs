@@ -62,6 +62,42 @@ pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
     sessions
 }
 
+/// Restore only files named by a completed archive operation. The DB is a
+/// cache: discovery survives an unavailable or rebuilt index, even if the
+/// only remaining display label is the ID. The picker reads no archive body.
+pub fn list_archived(store: &SessionStore, cwd: &Path) -> Result<Vec<SessionSummary>> {
+    let mut rows = store
+        .list(Some(cwd))?
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut result = Vec::new();
+    for id in sakanacode_core::session_archive::archived_ids(cwd)? {
+        let row = rows.remove(&id);
+        let fallback = transcript::id_millis(&id).unwrap_or(0);
+        result.push(SessionSummary {
+            name: row.as_ref().and_then(|r| r.name.clone()),
+            transcript: TranscriptSummary {
+                created_ms: row.as_ref().map_or(fallback, |r| r.created_ms),
+                updated_ms: row.as_ref().map_or(fallback, |r| r.updated_ms),
+                turns: row
+                    .as_ref()
+                    .map_or(0, |r| usize::try_from(r.turns).unwrap_or(usize::MAX)),
+                title: row.as_ref().map_or_else(|| id.clone(), |r| r.title.clone()),
+                id,
+                preview: Vec::new(),
+                compacted: false,
+                damaged: false,
+            },
+        });
+    }
+    result.sort_by(|a, b| {
+        (b.transcript.updated_ms, &b.transcript.id)
+            .cmp(&(a.transcript.updated_ms, &a.transcript.id))
+    });
+    Ok(result)
+}
+
 fn summarize_rows(rows: &[SessionRow], cwd: &Path) -> Vec<SessionSummary> {
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
@@ -186,11 +222,19 @@ pub fn indexed_resume(
     needle: Option<&str>,
     last: bool,
 ) -> Result<SessionRow> {
-    let rows: Vec<_> = store
-        .list(Some(cwd))?
-        .into_iter()
-        .filter(|r| r.turns > 0)
-        .collect();
+    // Keep missing/corrupt ordinary rows eligible: a damaged latest session
+    // must not silently select an older one. Exclude only committed archives.
+    let archived = sakanacode_core::session_archive::archived_ids(cwd)?;
+    let mut rows = Vec::new();
+    for row in store.list(Some(cwd))?.into_iter().filter(|r| r.turns > 0) {
+        if archived.contains(&row.id) {
+            // A conflict is not an archived latest session: never silently
+            // pick another conversation if both names are present.
+            sakanacode_core::session_archive::location(cwd, &row.id)?;
+        } else {
+            rows.push(row);
+        }
+    }
     match (needle, last) {
         (None, true) => rows.into_iter().next().ok_or_else(|| {
             anyhow::Error::new(SessionMatchError::Missing)

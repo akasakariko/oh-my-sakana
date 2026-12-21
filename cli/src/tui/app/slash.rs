@@ -224,6 +224,20 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: clear,
     },
     SlashCmd {
+        name: "archive",
+        aliases: &[],
+        desc: "Archive an idle session in this workspace",
+        needs_idle: true,
+        run: |app, _| app.request = Some(Request::Archive),
+    },
+    SlashCmd {
+        name: "restore",
+        aliases: &[],
+        desc: "Bring an archived session back to /resume",
+        needs_idle: true,
+        run: |app, _| app.request = Some(Request::Restore),
+    },
+    SlashCmd {
         name: "resume",
         aliases: &[],
         desc: "Reopen a past session in this workspace",
