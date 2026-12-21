@@ -215,6 +215,10 @@ impl App {
         }
     }
 
+    pub(super) fn plan_review_open(&self) -> bool {
+        matches!(self.modal.as_ref().map(|m| &m.panel), Some(Panel::Plan(..)))
+    }
+
     fn review_plan(&mut self) {
         let Some(candidate) = self.planning.as_ref() else {
             return;
@@ -228,6 +232,11 @@ impl App {
             return;
         };
         if matches!(candidate, Planning::Manual(_)) {
+            // Only an explicit /plan request produces this literal preview.
+            // Reveal it even if the reader had been browsing older chat.
+            if let Some(view) = &mut self.fullscreen {
+                view.follow();
+            }
             self.commit(super::Block::PlanPreview(plan.clone()));
         }
         // Bind the picker to what the user reviewed, never a later response.

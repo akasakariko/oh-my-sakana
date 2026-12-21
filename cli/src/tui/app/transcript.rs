@@ -287,6 +287,13 @@ fn reply_gutter(opens_reply: bool) -> Span<'static> {
     }
 }
 
+pub(super) fn live_text_line(row: String, opens: bool) -> Line<'static> {
+    Line::from(vec![
+        reply_gutter(opens),
+        Span::styled(row, Style::default().fg(theme::ink())),
+    ])
+}
+
 /// Only completed, successful calls whose arguments identify one file. Never
 /// infer a kind from a display label, shell command or tool-output text.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -599,7 +606,7 @@ impl Transcript {
 
     /// The only possible group still owned by the inline viewport. The
     /// flushed prefix, previous turns and other call kinds are immutable.
-    fn open_group_from(&self) -> usize {
+    pub(super) fn open_group_from(&self) -> usize {
         let end = self.blocks.len();
         let Some(kind) = self.blocks.last().and_then(file_group) else {
             return end;
@@ -633,7 +640,26 @@ impl Transcript {
         live: bool,
     ) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        let mut at = from;
+        self.visit_lines(from..to, width, recent, cwd, live, |_, rows| {
+            lines.extend(rows);
+        });
+        lines
+    }
+
+    /// Walk logical display blocks (a collapsed tool run is one block).
+    /// Fullscreen retains their start offsets to restore the same source
+    /// block after a terminal resize, without changing the classic watermark.
+    pub(super) fn visit_lines(
+        &self,
+        range: std::ops::Range<usize>,
+        width: u16,
+        recent: &[(String, String)],
+        cwd: &Path,
+        live: bool,
+        mut visit: impl FnMut(usize, Vec<Line<'static>>),
+    ) {
+        let mut at = range.start;
+        let to = range.end;
         let mut breaks = self.turn_breaks[self.turn_breaks.partition_point(|&b| b <= at)..]
             .iter()
             .copied()
@@ -649,38 +675,32 @@ impl Transcript {
                     .take_while(|b| file_group(b) == Some(kind))
                     .count();
                 if len >= 2 {
-                    if live && self.expanded_live == Some(at) {
+                    let rows = if live && self.expanded_live == Some(at) {
+                        let mut rows = Vec::new();
                         let skipped = len.saturating_sub(MAX_LIVE_FILE_CARDS);
                         if skipped > 0 {
-                            lines.push(Line::raw(format!(
+                            rows.push(Line::raw(format!(
                                 "  {skipped} earlier calls · ctrl+o for all"
                             )));
                         }
                         for block in &self.blocks[at + skipped..at + len] {
-                            lines.extend(render_block(block, false, width, recent, cwd));
+                            rows.extend(render_block(block, false, width, recent, cwd));
                         }
+                        rows
                     } else {
-                        lines.extend(render_file_group(
-                            kind,
-                            &self.blocks[at..at + len],
-                            width,
-                            cwd,
-                        ));
-                    }
+                        render_file_group(kind, &self.blocks[at..at + len], width, cwd)
+                    };
+                    visit(at, rows);
                     at += len;
                     continue;
                 }
             }
-            lines.extend(render_block(
-                &self.blocks[at],
-                self.opens_reply(at),
-                width,
-                recent,
-                cwd,
-            ));
+            visit(
+                at,
+                render_block(&self.blocks[at], self.opens_reply(at), width, recent, cwd),
+            );
             at += 1;
         }
-        lines
     }
 
     fn live_file_lines(&self, width: u16, cwd: &Path) -> Vec<Line<'static>> {
@@ -782,6 +802,57 @@ impl App {
         width: u16,
         text_rows: usize,
     ) -> Vec<Line<'static>> {
+        let mut out = self.live_transcript_lines(width, text_rows);
+        out.extend(self.activity_lines(width));
+        out
+    }
+
+    /// The scrolling part of the running reply, without fixed composer chrome.
+    pub(super) fn live_transcript_lines(&self, width: u16, text_rows: usize) -> Vec<Line<'static>> {
+        let mut out = self.live_card_lines(width);
+        if text_rows > 0 {
+            if let Some((live, mut opens)) = self.live_transcript_text() {
+                // WRAP the stream to the width — the buffer would otherwise
+                // clip long lines at the right edge until finalize re-renders
+                // them, which reads as text being cut mid-stream.
+                let wrap_w = (width as usize).saturating_sub(2).max(1);
+                let mut wrapped = Vec::new();
+                for source in live.split('\n') {
+                    for row in markdown::wrap_plain(&ui::printable(source), wrap_w) {
+                        wrapped.push(live_text_line(row, opens));
+                        opens = false;
+                    }
+                }
+                let start = wrapped.len().saturating_sub(text_rows);
+                out.push(Line::raw(""));
+                out.extend(wrapped.into_iter().skip(start));
+            }
+        }
+        out
+    }
+
+    /// Visible uncommitted source. Fullscreen keeps this only for its last
+    /// presented frame, so it can continue to show that frame after Markdown
+    /// finalization reinterprets the source.
+    pub(super) fn live_transcript_text(&self) -> Option<(String, bool)> {
+        let Operation::Turn(turn) = &self.op else {
+            return None;
+        };
+        let source = if self.planning.is_some() {
+            super::plan::display(&turn.stream.live)
+        } else {
+            &turn.stream.live
+        };
+        let live = markdown::visible_live(source);
+        (!live.trim().is_empty()).then(|| {
+            let opens = self.transcript.opens_reply(self.transcript.blocks.len());
+            (live, opens)
+        })
+    }
+
+    /// Volatile tool and search rows only; their settled counterparts are
+    /// rendered from the transcript after the turn makes progress.
+    pub(super) fn live_card_lines(&self, width: u16) -> Vec<Line<'static>> {
         let mut out = Vec::new();
 
         // The in-flight reply streams under the committed blocks, so it reads
@@ -835,34 +906,7 @@ impl App {
                     width,
                 ));
             }
-            let live = if self.planning.is_some() {
-                super::plan::display(&turn.stream.live)
-            } else {
-                &turn.stream.live
-            };
-            let live = markdown::visible_live(live);
-            if !live.trim().is_empty() && text_rows > 0 {
-                // WRAP the stream to the width — the buffer would otherwise
-                // clip long lines at the right edge until finalize re-renders
-                // them, which reads as text being cut mid-stream.
-                let wrap_w = (width as usize).saturating_sub(2).max(1);
-                let mut opens = self.transcript.opens_reply(self.transcript.blocks.len());
-                let mut wrapped = Vec::new();
-                for source in live.split('\n') {
-                    for row in markdown::wrap_plain(&ui::printable(source), wrap_w) {
-                        wrapped.push(Line::from(vec![
-                            reply_gutter(opens),
-                            Span::styled(row, Style::default().fg(theme::ink())),
-                        ]));
-                        opens = false;
-                    }
-                }
-                let start = wrapped.len().saturating_sub(text_rows);
-                out.push(Line::raw(""));
-                out.extend(wrapped.into_iter().skip(start));
-            }
         }
-        out.extend(self.activity_lines(width));
         out
     }
 
