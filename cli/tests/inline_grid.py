@@ -169,3 +169,25 @@ class InlineGrid:
 
     def lines(self):
         return [self.row_text(row) for row in self.rows]
+
+
+class SynchronizedRows:
+    """Observe newly painted rows without treating retained cells as wire bytes."""
+    BEGIN, END = b"\x1b[?2026h", b"\x1b[?2026l"
+
+    def __init__(self, stream, rows, columns):
+        self.stream = stream
+        self.grid = InlineGrid(rows, columns)
+        self.offset = 0
+
+    def changed_after(self, mark):
+        while (stop := self.stream.find(self.END, self.offset)) >= 0:
+            stop += len(self.END)
+            frame = self.stream[self.offset:stop]
+            start = frame.find(self.BEGIN)
+            fresh = start >= 0 and self.offset + start >= mark
+            before = self.grid.lines() if fresh else ()
+            self.grid.feed(frame)
+            self.offset = stop
+            if fresh:
+                yield from (row for old, row in zip(before, self.grid.lines()) if row != old)
