@@ -8,10 +8,13 @@ requests or serves executable bytes. Use a second source binary as --source
 to also verify its offline startup. No changes to the system CA or user HOME.
 """
 import argparse
+import array
 import contextlib
+import ctypes
 import fcntl
 import http.server
 import json
+import mmap
 import os
 import pty
 import select
@@ -20,6 +23,7 @@ import shutil
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -43,6 +47,76 @@ def remaining(deadline, limit, stage):
     if left <= 0:
         raise TimeoutError(f"startup update PTY fixture ran out of time: {stage}")
     return min(limit, left)
+
+
+RESIZE_PROBE_FD = "OMS_SYNTHETIC_RESIZE_PROBE_FD"
+RESIZE_PROBE_MAGIC = b"OMS synthetic resize probe 430dbba v1\0"
+RESIZE_PROBE_SIZE = 4096
+
+
+@contextlib.contextmanager
+def resize_counter_page(enabled):
+    if not enabled:
+        yield None, None
+        return
+    with tempfile.TemporaryFile() as page:
+        fd = page.fileno()
+        assert fd > 2 and os.fstat(fd).st_nlink == 0
+        os.ftruncate(fd, RESIZE_PROBE_SIZE)
+        with mmap.mmap(fd, RESIZE_PROBE_SIZE) as mapped:
+            mapped[:len(RESIZE_PROBE_MAGIC)] = RESIZE_PROBE_MAGIC
+            yield fd, mapped
+
+
+def fixture_terminal_state(master):
+    if hasattr(os, "ptsname"):
+        slave = os.ptsname(master)
+    else:
+        libc = ctypes.CDLL(None, use_errno=True)
+        ptsname = libc.ptsname
+        ptsname.argtypes = (ctypes.c_int,)
+        ptsname.restype = ctypes.c_char_p
+        slave = ptsname(master)
+        if not slave:
+            raise OSError(ctypes.get_errno(), "cannot resolve fixture PTY slave")
+    fd = os.open(slave, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        count = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, count, True)
+        a = termios.tcgetattr(fd)
+        cc = [value if isinstance(value, int) else ord(value) for value in
+              (a[6][termios.VMIN], a[6][termios.VTIME])]
+        return (count[0], int(bool(a[3] & termios.ICANON)), int(bool(a[3] & termios.ECHO)),
+                int(bool(a[3] & termios.ISIG)), int(bool(a[0] & termios.ICRNL)), *cc)
+    finally:
+        os.close(fd)
+
+
+def report_resize_failure(page, master, screen, origin, written, expected):
+    snapshot = list(page[64:100])
+    try:
+        pending, canon, echo, isig, icrnl, vmin, vtime = fixture_terminal_state(master)
+    except (AttributeError, OSError, ValueError) as e:
+        pending = f"unavailable({type(e).__name__},{getattr(e, 'errno', None)})"
+        canon = echo = isig = icrnl = vmin = vtime = None
+    # A successful draw could have become readable just after the deadline.
+    # Observe the master without consuming bytes or altering the old stream.
+    try:
+        master_ready = int(bool(select.select([master], [], [], 0)[0]))
+    except (OSError, ValueError):
+        master_ready = None
+    output = screen[origin:]
+    sync_ends = output.count(b"\x1b[?2026l")
+    partial = (int(visible(output, 'draft-after')), int(visible(output, 'after-resize')))
+    checkpoint(
+        f"resize pipeline: written={written}/{expected} pending={pending} "
+        f"canon={canon} echo={echo} isig={isig} icrnl={icrnl} vmin={vmin} vtime={vtime} "
+        f"output_bytes={len(output)} master_ready={master_ready} sync_ends={sync_ends} marker_parts={partial} "
+        f"read={snapshot[:7]} sent={snapshot[7:14]} received={snapshot[14:21]} "
+        f"intercepted={snapshot[21:28]} poll_err={snapshot[28]} read_err={snapshot[29]} "
+        f"draft_now={snapshot[30]} draft_ever={snapshot[31]} deferred={snapshot[32]} "
+        f"classic_paints={snapshot[33]} paint_exact={snapshot[34]} armed={snapshot[35]}"
+    )
 
 
 class UpdatePty:
@@ -104,13 +178,16 @@ class UpdatePty:
 
 
 @contextlib.contextmanager
-def update_pty(binary, args, env, cwd, label, columns, deadline):
+def update_pty(binary, args, env, cwd, label, columns, deadline, *, probe_fd=None):
     remaining(deadline, 1, label)
     checkpoint(f"{label}: launch")
     pid, master = pty.fork()
     if not pid:
         try:
             os.chdir(cwd)
+            if probe_fd is not None:
+                os.set_inheritable(probe_fd, True)
+                env = dict(env, **{RESIZE_PROBE_FD: str(probe_fd)})
             os.execve(binary, [binary, *args], env)
         finally:
             os._exit(127)
@@ -218,9 +295,9 @@ def exercise(binary, source, root, server, deadline):
             yield pty.send, pty.see, pty.paste, pty.submit, pty.stream
 
     @contextlib.contextmanager
-    def geometry(label):
+    def geometry(label, probe_fd=None):
         # These wire assertions describe the complete classic composer paint.
-        with update_pty(str(exe), ["--classic"], env, work[0], label, 132, deadline) as pty:
+        with update_pty(str(exe), ["--classic"], env, work[0], label, 132, deadline, probe_fd=probe_fd) as pty:
             yield pty.stream, pty.wait, pty.submit, pty.master
 
     def offer(see):
@@ -375,12 +452,20 @@ def exercise(binary, source, root, server, deadline):
     # guess that the Python resize thread continuously holds the app's timer.
     server.wait = threading.Event()
     count = len(server.requests)
-    with geometry("resized terminal accepts input before held metadata") as (screen, wait, _, master):
+    with (resize_counter_page(sys.platform == "darwin") as (probe_fd, probe_page),
+          geometry("resized terminal accepts input before held metadata", probe_fd) as (screen, wait, _, master)):
         wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
              "first frame with metadata blocked")
+        origin = len(screen)
+        keys = b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~"
         with hold_resize(master):
-            os.write(master, b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~")
-        wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+            written = os.write(master, keys)
+        try:
+            wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+        except AssertionError:
+            if probe_page is not None:
+                report_resize_failure(probe_page, master, screen, origin, written, len(keys))
+            raise
         server.wait.set()
         read_through = time.monotonic() + 3.2
         wait(lambda: time.monotonic() >= read_through, "read after the held metadata was released")

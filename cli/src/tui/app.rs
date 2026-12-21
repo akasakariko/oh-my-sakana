@@ -222,6 +222,7 @@ pub struct App {
     // ── input ──
     /// The composer buffer and cursor (see [`composer::Composer`]).
     composer: Composer,
+    pub(super) resize_probe: Option<Arc<super::resize_probe::Probe>>,
     mentions: mentions::Mentions,
     /// First composer row on screen, once the text outgrows the visible rows.
     composer_top: usize,
@@ -327,6 +328,7 @@ impl App {
             swim: fish::Swim::default(),
             last_width: 80,
             composer: Composer::new(),
+            resize_probe: None,
             mentions: Default::default(),
             composer_top: 0,
             draft_stash: None,
@@ -627,6 +629,12 @@ impl App {
         self.context_status = None;
         self.footer_totals = None;
         self.last_reply = None;
+    }
+
+    pub(super) fn probe_composer(&self) {
+        if let Some(probe) = &self.resize_probe {
+            probe.draft(self.composer.text == super::resize_probe::DRAFT);
+        }
     }
 
     /// Push a quiet notice line into the transcript (used by `tui::run` to

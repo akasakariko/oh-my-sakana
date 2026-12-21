@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::mpsc;
 
+use super::resize_probe::{Phase, Probe, Shape};
+
 /// Control handle for the terminal input reader thread.
 ///
 /// External child processes that take over the terminal (such as `$VISUAL` /
@@ -69,7 +71,11 @@ impl InputHandle {
 /// freezing all input. A blocking `event::read()` on its own thread is the
 /// portable path. The thread ends when the receiver drops (the TUI exited).
 /// Spawn only after raw mode is enabled by a guard.
-pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool) -> InputHandle {
+pub(super) fn spawn_thread(
+    tx: mpsc::UnboundedSender<CtEvent>,
+    fullscreen: bool,
+    probe: Option<Arc<Probe>>,
+) -> InputHandle {
     let state = Arc::new((
         Mutex::new(PauseState {
             want_pause: false,
@@ -108,9 +114,14 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
             match event::poll(IDLE_POLL) {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(_) => break,
+                Err(_) => {
+                    if let Some(probe) = &probe {
+                        probe.input_error(true);
+                    }
+                    break;
+                }
             }
-            let Ok(ev) = event::read() else {
+            let Ok(ev) = probe_read(probe.as_deref()) else {
                 break;
             };
             // Keys right behind a paste are the rest of it, arriving late.
@@ -123,10 +134,16 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
                 // terminal catching up, not the end.
                 let pasting =
                     continues || burst.len() >= MIN_KEYS || (has_enter && burst.len() > 1);
-                if !event::poll(if pasting { PASTE_GAP } else { GAP }).unwrap_or(false) {
+                let pending = event::poll(if pasting { PASTE_GAP } else { GAP });
+                if pending.is_err() {
+                    if let Some(probe) = &probe {
+                        probe.input_error(true);
+                    }
+                }
+                if !pending.unwrap_or(false) {
                     break;
                 }
-                match event::read() {
+                match probe_read(probe.as_deref()) {
                     Ok(next) => burst.push(next),
                     Err(_) => break,
                 }
@@ -151,14 +168,29 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
                         continue;
                     }
                 }
+                let shape = probe.as_ref().map(|_| Shape::of(&ev));
                 if tx.send(ev).is_err() {
                     return;
+                }
+                if let (Some(probe), Some(shape)) = (&probe, shape) {
+                    probe.event(Phase::Sent, shape);
                 }
             }
         }
     });
     let _ = initialized.recv();
     InputHandle { state }
+}
+
+fn probe_read(probe: Option<&Probe>) -> std::io::Result<CtEvent> {
+    let result = event::read();
+    if let Some(probe) = probe {
+        match &result {
+            Ok(ev) => probe.event(Phase::Read, Shape::of(ev)),
+            Err(_) => probe.input_error(false),
+        }
+    }
+    result
 }
 
 /// Maximum idle wait before re-checking whether the main thread asked to pause

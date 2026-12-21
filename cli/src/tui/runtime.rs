@@ -2,6 +2,7 @@
 //! between them. Owns what the app cannot do itself — respawning the
 //! session, and full-screen flows such as the session selector and editor.
 
+use super::resize_probe::{Phase, Probe, Shape};
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -274,7 +275,12 @@ impl Runtime {
     /// One chat frame, unless a resize debounce is holding repaints.
     fn draw_if_ready(&mut self) -> Result<()> {
         match self.resize_hold {
-            Some(until) if std::time::Instant::now() < until => Ok(()),
+            Some(until) if std::time::Instant::now() < until => {
+                if let Some(probe) = &self.app.resize_probe {
+                    probe.deferred_paint();
+                }
+                Ok(())
+            }
             _ => {
                 self.resize_hold = None;
                 let size = if let Some(terminal) = &mut self.fullscreen {
@@ -350,6 +356,11 @@ impl Runtime {
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
+                    let shape = self.app.resize_probe.as_ref().map(|p| {
+                        let shape = Shape::of(&ev);
+                        p.event(Phase::Received, shape);
+                        shape
+                    });
                     // Once the user starts working, a late network response must
                     // never take input away (including after their turn finishes).
                     if matches!(ev, CtEvent::Key(_) | CtEvent::Paste(_) | CtEvent::Mouse(_)) {
@@ -375,7 +386,10 @@ impl Runtime {
                         || crossterm::terminal::size().ok(),
                     ) {
                         self.app.on_term_event(ev);
+                    } else if let (Some(probe), Some(shape)) = (&self.app.resize_probe, shape) {
+                        probe.event(Phase::Intercepted, shape);
                     }
+                    self.app.probe_composer();
                 }
                 None => return Flow::Quit, // input thread ended
             },
@@ -1252,6 +1266,7 @@ pub(crate) async fn run(
     let middleware_notes = super::middleware_notes(&cwd);
     let workspace_label = super::app::workspace_label(&cwd);
 
+    let resize_probe = Probe::from_env()?;
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<CtEvent>();
     let mut input: Option<super::input::InputHandle> = None;
 
@@ -1269,7 +1284,11 @@ pub(crate) async fn run(
                 super::Resume::Fresh
             } else {
                 let mut picker_guard = TerminalGuard::new()?;
-                input = Some(super::input::spawn_thread(term_tx.clone(), use_fullscreen));
+                input = Some(super::input::spawn_thread(
+                    term_tx.clone(),
+                    use_fullscreen,
+                    resize_probe.clone(),
+                ));
                 let picked = session_picker::run(
                     &mut picker_guard,
                     &mut term_rx,
@@ -1410,7 +1429,7 @@ pub(crate) async fn run(
             input.resume();
             input
         }
-        None => super::input::spawn_thread(term_tx.clone(), use_fullscreen),
+        None => super::input::spawn_thread(term_tx.clone(), use_fullscreen, resize_probe.clone()),
     };
 
     let (selected, _) = sakanacode_core::providers::selection(&settings.model)?;
@@ -1427,6 +1446,7 @@ pub(crate) async fn run(
         Arc::clone(&store),
     );
     app.set_fullscreen(use_fullscreen);
+    app.resize_probe = resize_probe;
     // Before the notes below: the replay resets the transcript, so anything
     // committed first would be wiped.
     if matches!(resume, super::Resume::Session(_)) {

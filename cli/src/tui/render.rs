@@ -152,6 +152,9 @@ pub(super) fn draw_frame_at<W: Write>(
             expanded_slash: supports_active_reflow && !compact && app.has_inline_slash_menu(),
         },
     )?;
+    if let Some(probe) = &app.resize_probe {
+        probe.painted(&buf, cursor);
+    }
     app.mark_flushed(batch.cursor);
     Ok(())
 }

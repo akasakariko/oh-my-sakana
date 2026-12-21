@@ -15,6 +15,7 @@ mod notice;
 pub mod program_resume;
 mod progress;
 mod render;
+mod resize_probe;
 mod runtime;
 mod session_picker;
 mod status;
