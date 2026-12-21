@@ -614,7 +614,7 @@ mod tests {
             gated,
             [
                 "login", "model", "effort", "plan", "init", "learn", "compact", "copy", "edit",
-                "clear", "resume", "rewind", "fork"
+                "clear", "archive", "restore", "resume", "rewind", "fork"
             ]
         );
 
