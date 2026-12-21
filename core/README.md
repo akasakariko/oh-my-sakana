@@ -130,6 +130,15 @@ When building the core, `SAKANA_CODE_BUILD_EMBED_MODULES` (colon-separated
 directories) adds prebuilt components to the embedded set; relative paths
 resolve from the `core/` crate root, and absolute paths are used as they are.
 
+## Wasm runtime compatibility
+
+OMS uses the Wasmtime 48 LTS runtime. The OMS guest WIT interfaces, bundled
+component binaries, and QuickJS Wasm binary are unchanged by this
+upgrade. Existing guest modules do not need rebuilding solely for the host
+upgrade. Wasmtime's compiled-code disk cache is runtime-version specific:
+the first run on 48 can be cold. Subsequent invocations reuse compiled code
+and prelinked components, not per-call stores or filesystem permissions.
+
 ## Embedded modules
 
 `build.rs` embeds every `<name>.wasm` in `core/embedded_wasm/`, paired with
