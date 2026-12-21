@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 
+from inline_grid import SynchronizedRows
 from login_picker import terminal
 
 
@@ -41,6 +42,49 @@ def metadata(database, sid):
     with sqlite3.connect(database) as db:
         return db.execute("select project, title, name, created_at, updated_at, turns, provider, model "
                           "from sessions where id=?", (sid,)).fetchone()
+
+
+def after_resumed_chat(stream):
+    # The old answer also appears in the picker preview. The PTY reader may
+    # queue those bytes after the selection key; wait for the restored chat,
+    # not the first bytes bearing the old answer.
+    frames = SynchronizedRows(stream, 36, 155)
+
+    def matches(output):
+        mark = len(stream) - len(output)
+        for _ in frames.changed_after(mark):
+            rows = frames.grid.lines()
+            if (
+                any('Resumed "My idle session"' in row for row in rows)
+                and any("ARCHIVE_HISTORY_ANSWER" in row for row in rows)
+                and "Ask OMS" in rows[frames.grid.r]
+                and not any("Resume a session" in row for row in rows)
+            ):
+                return True
+        return False
+
+    return matches
+
+
+def check_resume_readiness_frame():
+    begin, end = SynchronizedRows.BEGIN, SynchronizedRows.END
+    picker = b"\x1b[?1049h" + begin + b"\x1b[2;1HResume a session\x1b[8;1HMy idle session"
+    pending_preview = b"\x1b[29;1HARCHIVE_HISTORY_ANSWER" + end
+    resumed_chat = (
+        begin + b"\x1b[2J\x1b[5;1HARCHIVE_HISTORY_ANSWER"
+        b'\x1b[6;1HResumed "My idle session"\x1b[34;4HAsk OMS\x1b[34;4H'
+    )
+    for leave_picker in (b"", b"\x1b[?1049l"):
+        # Fullscreen borrows the alt buffer; classic returns to the main one.
+        stream = bytearray(picker)
+        mark = len(stream)
+        ready = after_resumed_chat(stream)
+        stream.extend(pending_preview)
+        assert not ready(stream[mark:]), "the pending picker preview is not resumed chat"
+        stream.extend(leave_picker + resumed_chat)
+        assert not ready(stream[mark:]), "the resumed chat frame is not complete"
+        stream.extend(end)
+        assert ready(stream[mark:]), "the completed resumed chat frame is ready"
 
 
 def exercise(binary, root, server, baseline=False):
@@ -110,7 +154,9 @@ def exercise(binary, root, server, baseline=False):
             assert db.execute("select count(*) from sessions where id=?", (sid+".events",)).fetchone()==(0,)
         submit("/resume")
         see("Resume a session"); see("My idle session")
-        send(b"\r"); see("ARCHIVE_HISTORY_ANSWER")
+        send(b"\r")
+        see("restored conversation with the composer on the cursor row",
+            matches=after_resumed_chat(stream))
         submit("CONTINUE_RESTORED_HISTORY")
         see("RESTORED_FOLLOWUP_OK", timeout=30)
     followups=[r for r in server.received if "CONTINUE_RESTORED_HISTORY" in json.dumps(r["input"])]
@@ -142,6 +188,7 @@ def exercise(binary, root, server, baseline=False):
 
 
 if __name__ == "__main__":
+    check_resume_readiness_frame()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
     server.received = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
