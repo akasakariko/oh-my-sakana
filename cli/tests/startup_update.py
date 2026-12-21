@@ -45,6 +45,29 @@ def remaining(deadline, limit, stage):
     return min(limit, left)
 
 
+def pending_fixture_input_bytes(master):
+    """Count queued bytes on this fixture's own slave without reading any."""
+    import array
+    import ctypes
+
+    # Python versions before 3.13 lack os.ptsname. Resolve only the known
+    # test-owned PTY; never open a host terminal by a guessed/default path.
+    libc = ctypes.CDLL(None, use_errno=True)
+    ptsname = libc.ptsname
+    ptsname.argtypes = (ctypes.c_int,)
+    ptsname.restype = ctypes.c_char_p
+    slave = ptsname(master)
+    if not slave:
+        raise OSError(ctypes.get_errno(), "cannot resolve fixture's PTY slave")
+    fd = os.open(slave, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        count = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, count, True)
+        return count[0]
+    finally:
+        os.close(fd)
+
+
 class UpdatePty:
     """Bounded local CLI PTY. All observed output belongs to this one case."""
 
@@ -378,9 +401,27 @@ def exercise(binary, source, root, server, deadline):
     with geometry("resized terminal accepts input before held metadata") as (screen, wait, _, master):
         wait(lambda: (visible(screen, "Use /login") and len(server.requests) > count),
              "first frame with metadata blocked")
+        offset = len(screen)
+        keys = b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~"
         with hold_resize(master):
-            os.write(master, b"\x1b[A\r\x1b[200~draft-after-resize\x1b[201~")
-        wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+            written = os.write(master, keys)
+        try:
+            wait(lambda: visible(screen, "draft-after-resize"), "draft reached composer before metadata")
+        except AssertionError:
+            if sys.platform == "darwin":
+                try:
+                    pending = pending_fixture_input_bytes(master)
+                except (AttributeError, OSError, ValueError) as error:
+                    pending = f"unavailable ({type(error).__name__}, errno={getattr(error, 'errno', None)})"
+                output = screen[offset:]
+                sync_end = b"\x1b[?2026l"
+                checkpoint(
+                    f"resize input queue: written={written}/{len(keys)} "
+                    f"pending={pending} output_bytes={len(output)} "
+                    f"sync_ends={output.count(sync_end)} "
+                    f"draft_marker={visible(output, 'draft-after-resize')}"
+                )
+            raise
         server.wait.set()
         read_through = time.monotonic() + 3.2
         wait(lambda: time.monotonic() >= read_through, "read after the held metadata was released")
