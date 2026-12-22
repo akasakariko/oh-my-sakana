@@ -249,7 +249,7 @@ fn catalog_key<'a>(
     provider: &'a providers::Provider,
     key: Option<&str>,
 ) -> std::borrow::Cow<'a, str> {
-    if provider.requires_live_model_catalog() {
+    if provider.requires_live_model_catalog() || providers::direct::profile(provider).is_some() {
         std::borrow::Cow::Owned(key.map_or_else(
             || provider.session_key(),
             |k| provider.session_key_for(&provider.resolved_base_url(), Some(k)),
@@ -292,6 +292,10 @@ pub fn model_ids() -> Vec<String> {
 }
 
 pub fn model_ids_for(provider: &providers::Provider) -> Vec<String> {
+    // The resource/operator catalog is authoritative even before a UI refresh.
+    if let Some(d) = providers::direct::profile(provider) {
+        return d.slugs(provider).into_iter().map(str::to_owned).collect();
+    }
     MODELS
         .read()
         .unwrap()
@@ -306,6 +310,7 @@ pub fn model_ids_for(provider: &providers::Provider) -> Vec<String> {
 pub fn choices() -> Vec<String> {
     providers::configured()
         .iter()
+        .filter(|p| p.check_api_route().is_ok())
         .flat_map(|p| model_ids_for(p).into_iter().map(|id| p.reference(&id)))
         .collect()
 }

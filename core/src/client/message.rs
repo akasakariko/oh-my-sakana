@@ -134,11 +134,20 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub(crate) anthropic: Option<Box<AnthropicState>>,
+    /// Native replay is skipped by serde. Only ordinary provider call IDs
+    /// are portable across process restarts on the same account and model.
+    #[serde(
+        default,
+        rename = "gemini_call_ids",
+        skip_serializing_if = "super::gemini::State::no_call_ids"
+    )]
+    #[ts(skip)]
+    pub(crate) gemini: Option<Box<super::gemini::State>>,
     /// Native GLM thinking state. Only its originating account/model may replay
     /// it; never lower this field into Responses items or visible text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
-    pub(crate) glm_reasoning_content: Option<String>,
+    pub(crate) glm_reasoning_content: Option<Box<str>>,
     /// The provider's id for the response this assistant message came from.
     /// Feedback rates the last one in a turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]

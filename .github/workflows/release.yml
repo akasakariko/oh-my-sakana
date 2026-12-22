@@ -1,8 +1,16 @@
 name: Release OMS CLI
 
+# The dry-run marker in the run name is how the release queue tells
+# publishing runs from dry runs (see cli/release_gate.sh).
+run-name: >-
+  Release ${{ inputs.version }}${{ inputs.dry_run && ' (dry-run)' || '' }}
+
+# Dispatch only, from main for real releases (enforced by the gate in the
+# resolve job). Tag pushes deliberately do not trigger a release: a stable
+# tag pushed at an old commit would run that commit's workflow definition
+# and could bypass the current gate. Push the tag through a dispatch
+# instead; the workflow creates it at the verified commit.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
@@ -12,12 +20,146 @@ on:
         description: "Build only, do not publish a release"
         type: boolean
         default: false
+      commit:
+        description: "Full commit SHA to release. Required for stable: the commit of an already published nightly release. Nightly defaults to the dispatched main commit."
+        required: false
+        type: string
 
 permissions:
   contents: read
 
+# No concurrency group: GitHub keeps at most one pending run per group and
+# silently cancels the older queued run when a third arrives, which could
+# drop a queued release. Instead the resolve job queues in-workflow,
+# waiting for earlier release runs (by run id) to finish, so every
+# dispatched release either publishes or fails loudly. See
+# cli/release_gate.sh (queue mode).
+
 jobs:
+  # Resolve the exact commit every later job must use, so CI, the builds,
+  # the tag and the release all correspond to the same SHA. A stable
+  # release passes the verified nightly commit explicitly instead of
+  # silently building the latest main HEAD.
+  resolve:
+    runs-on: ubuntu-latest
+    # Queue waiting can take a while when several releases line up; the
+    # wait itself fails loudly after two hours instead of dropping the
+    # release silently.
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+    steps:
+      # Release scripts come from the workflow's own commit, not the
+      # released commit: a stable build from an older nightly commit must
+      # still use the current gate, validation and changelog logic.
+      - name: Check out release scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-scripts
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            cli/release_gate.sh
+      - name: Resolve the exact commit and enforce the release gate
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -eu
+          if [ -n "$COMMIT" ]; then
+            if ! printf '%s' "$COMMIT" | grep -Exq '[0-9a-f]{40}'; then
+              echo "commit input must be a full 40-character lowercase commit SHA" >&2
+              exit 1
+            fi
+            resolved="$(gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT" --jq .sha)"
+            if [ "$resolved" != "$COMMIT" ]; then
+              echo "commit $COMMIT resolved to $resolved" >&2
+              exit 1
+            fi
+            target="$COMMIT"
+          else
+            target="$GITHUB_SHA"
+          fi
+
+          gather_gate_inputs() {
+            # Published nightly releases with their tags peeled to commits.
+            : > nightly-releases.tsv
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | [.tag_name, .draft, .prerelease] | @tsv' \
+              > all-releases.tsv
+            while IFS="$(printf '\t')" read -r tag draft prerelease; do
+              case "$tag" in *-nightly*) ;; *) continue ;; esac
+              ref_json="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")"
+              obj_type="$(printf '%s' "$ref_json" | jq -r .object.type)"
+              obj_sha="$(printf '%s' "$ref_json" | jq -r .object.sha)"
+              if [ "$obj_type" = tag ]; then
+                obj_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$obj_sha" --jq .object.sha)"
+              fi
+              printf '%s\t%s\t%s\t%s\n' "$tag" "$obj_sha" "$draft" "$prerelease" \
+                >> nightly-releases.tsv
+            done < all-releases.tsv
+            gh api "repos/$GITHUB_REPOSITORY/commits/$target/check-runs?per_page=100" \
+              --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv' \
+              > checks.tsv
+            compare_status="$(gh api \
+              "repos/$GITHUB_REPOSITORY/compare/main...$target" --jq .status)"
+          }
+
+          run_gate() {
+            gather_gate_inputs
+            sh .release-scripts/cli/release_gate.sh check \
+              "$VERSION" "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$DRY_RUN" \
+              "$COMMIT" "$target" "$compare_status" \
+              nightly-releases.tsv checks.tsv
+          }
+
+          # Fail fast on an unverified commit before queueing behind
+          # other releases, then re-check after the wait: CI results and
+          # published nightlies may have changed meanwhile.
+          run_gate
+
+          if [ "$DRY_RUN" != true ]; then
+            waited=0
+            while :; do
+              gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?per_page=100" \
+                --jq '.workflow_runs[] | [.id, .status, .display_title] | @tsv' \
+                > release-runs.tsv
+              set +e
+              sh .release-scripts/cli/release_gate.sh queue \
+                "$GITHUB_RUN_ID" release-runs.tsv
+              rc=$?
+              set -e
+              [ "$rc" -eq 0 ] && break
+              [ "$rc" -eq 3 ] || exit "$rc"
+              if [ "$waited" -ge 7200 ]; then
+                echo "Timed out after 2h waiting for earlier release runs; not publishing $VERSION" >&2
+                exit 1
+              fi
+              sleep 60
+              waited=$((waited + 60))
+            done
+            run_gate
+          fi
+
+          # Duplicate-release protection: fail before building anything if
+          # this version already has a release. Published releases and
+          # tags are never overwritten; ship a new version instead.
+          if [ "$DRY_RUN" != true ] && gh release view "$VERSION" \
+              --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists; refusing to overwrite it" >&2
+            exit 1
+          fi
+          echo "target_sha=$target" >> "$GITHUB_OUTPUT"
+          echo "Releasing $VERSION from $target"
+
   build:
+    needs: resolve
     strategy:
       fail-fast: false
       matrix:
@@ -56,13 +198,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.resolve.outputs.target_sha }}
+      # Release scripts come from the workflow's own commit, not the
+      # released commit: a stable build from an older nightly commit must
+      # still use the current validation and changelog logic.
+      - name: Check out release scripts
+        uses: actions/checkout@v4
+        with:
           ref: ${{ github.sha }}
+          path: .release-scripts
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            cli/release_metadata.sh
+            cli/release_notes.sh
+      - name: Verify the checked-out commit
+        env:
+          TARGET_SHA: ${{ needs.resolve.outputs.target_sha }}
+        shell: bash
+        run: |
+          head="$(git rev-parse HEAD)"
+          if [ "$head" != "$TARGET_SHA" ]; then
+            echo "Checked out $head, expected $TARGET_SHA" >&2
+            exit 1
+          fi
       - name: Check release tag
         id: release
         env:
-          VERSION: ${{ inputs.version || github.ref_name }}
+          VERSION: ${{ inputs.version }}
         shell: bash
-        run: sh cli/release_metadata.sh "$VERSION" >> "$GITHUB_OUTPUT"
+        run: sh .release-scripts/cli/release_metadata.sh "$VERSION" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -206,14 +370,39 @@ jobs:
 
   release:
     if: ${{ !inputs.dry_run }}
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      # Full history with tags: the changelog compares against the
+      # previous nightly or stable tag merged into the released commit.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.resolve.outputs.target_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+      # Release scripts come from the workflow's own commit, not the
+      # released commit: a stable build from an older nightly commit must
+      # still use the current validation and changelog logic.
+      - name: Check out release scripts
+        uses: actions/checkout@v4
+        with:
           ref: ${{ github.sha }}
+          path: .release-scripts
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            cli/release_metadata.sh
+            cli/release_notes.sh
+      - name: Verify the checked-out commit
+        env:
+          TARGET_SHA: ${{ needs.resolve.outputs.target_sha }}
+        run: |
+          head="$(git rev-parse HEAD)"
+          if [ "$head" != "$TARGET_SHA" ]; then
+            echo "Checked out $head, expected $TARGET_SHA" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -222,20 +411,16 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version || github.ref_name }}
+          VERSION: ${{ inputs.version }}
         run: |
-          info="$(sh cli/release_metadata.sh "$VERSION")"
+          info="$(sh .release-scripts/cli/release_metadata.sh "$VERSION")"
           if printf '%s\n' "$info" | grep -Fxq 'exists=false'; then
-            if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
-              echo "The triggering release tag no longer exists" >&2
-              exit 1
-            fi
             # Create the missing tag at this exact commit. If it appeared
             # concurrently, the API rejects creation rather than retagging it.
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f ref="refs/tags/$VERSION" -f sha="$(git rev-parse HEAD)"
           fi
-          info="$(sh cli/release_metadata.sh "$VERSION")"
+          info="$(sh .release-scripts/cli/release_metadata.sh "$VERSION")"
           printf '%s\n' "$info" | grep -Fxq 'exists=true'
           printf '%s\n' "$info" >> "$GITHUB_OUTPUT"
       - name: Publish release
@@ -244,21 +429,36 @@ jobs:
           VERSION: ${{ steps.release.outputs.tag }}
           PRERELEASE: ${{ steps.release.outputs.prerelease }}
         run: |
-          info="$(sh cli/release_metadata.sh "$VERSION")"
+          info="$(sh .release-scripts/cli/release_metadata.sh "$VERSION")"
           printf '%s\n' "$info" | grep -Fxq 'exists=true'
+          # Duplicate-release protection, checked again at publish time:
+          # an existing release is never overwritten or edited.
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" \
+              >/dev/null 2>&1; then
+            echo "Release $VERSION already exists; refusing to overwrite it" >&2
+            exit 1
+          fi
           set --
           if [ "$PRERELEASE" = true ]; then
             set -- --prerelease
-            # shellcheck disable=SC2016 # literal release notes, no expansion wanted
-          notes='Preview: download the archive for your platform and its .sha256 file from the assets below. Verify the checksum before extracting `oms`. The installer and `oms update` only install stable releases.'
-          else
-            notes="Install (macOS/Linux): \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh\`
-          Install (Windows): \`irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex\`"
           fi
+          # Changelog: nightly compares against the previous nightly (the
+          # first nightly against the previous stable); stable compares
+          # against the previous stable. See cli/release_notes.sh.
+          # Only published releases are changelog baselines; an orphan
+          # tag from an interrupted run must not hide unpublished changes.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+            --json tagName,isDraft \
+            --jq '.[] | select(.isDraft == false) | .tagName' \
+            > published-tags.txt
+          sh .release-scripts/cli/release_notes.sh \
+            "$VERSION" "$GITHUB_REPOSITORY" published-tags.txt \
+            > release-notes.md
+          cat release-notes.md
           gh release create "$VERSION" dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.zip dist/*.zip.sha256 "$@" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Oh My Sakana $VERSION" \
-            --notes "$notes"
+            --notes-file release-notes.md
 
   # Dry runs only: prove the release job's token can create a tag ref, the
   # step that failed with 403 in v0.2.7, without publishing anything. Uses
@@ -266,6 +466,7 @@ jobs:
   # check cannot prove ref creation works.
   dry-run-checks:
     if: ${{ inputs.dry_run }}
+    needs: resolve
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -5,6 +5,7 @@ browser sign-ins. No additional proxy, SDK, or API key in a config file is neede
 
 | Built-in ID | API key variable | Example model (wire ID) |
 | --- | --- | --- |
+| [`gemini` (Google AI Studio)](providers/gemini.md) | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `gemini-3.8-flash` |
 | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
 | `vercel-token-pass` | `AI_GATEWAY_API_KEY` | `zai/glm-5.3` |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
@@ -14,6 +15,7 @@ browser sign-ins. No additional proxy, SDK, or API key in a config file is neede
 | `minimax-cn` | `MINIMAX_CN_API_KEY` | `MiniMax-M4` |
 | `minimax-plan` | `MINIMAX_PLAN_KEY` | `MiniMax-M4` |
 | `minimax-cn-plan` | `MINIMAX_CN_PLAN_KEY` | `MiniMax-M4` |
+| `vertex-express` | `VERTEX_EXPRESS_API_KEY` | `gemini-3.8-flash` |
 
 With no providers file, set the API key in your environment, then run e.g.
 `SAKANA_PROVIDER=deepseek oms --model deepseek-flash`. To use more than one,
@@ -272,3 +274,36 @@ for **client-defined function tools**. This is an OMS gateway requirement,
 not a field required of the official Models API. A server-tool flag or a missing
 or malformed declaration does not authorize inference. The official API key, generic `SAKANA_BASE_URL`, unrelated provider keys and HTTP
 redirects are never used as a fallback.
+
+## Google Cloud Vertex AI (Express mode)
+
+Choose **/login → API key → Google Vertex AI (Express mode)**, or explicitly
+configure `{"builtin":"vertex-express"}` and set `VERTEX_EXPRESS_API_KEY`.
+Then select `vertex-express/gemini-3.8-flash` in `/model`. OMS uses the global
+Google Cloud publisher-model endpoint, not the Google AI Studio endpoint.
+The model picker is local; the provider determines whether your key can run a
+request. This profile uses a Google Cloud Express mode key only. It doesn't
+load ADC, invoke gcloud, use a project or regional endpoint, or fall back to a
+Gemini API key. Restrict your key to its intended API and don't paste it into
+a prompt or store it in providers.json.
+
+Google's [Express mode API tutorial](https://docs.cloud.google.com/gemini/platform/models/start/express-mode/express-mode-api-quickstart)
+documents streaming and function calls with this model. See the
+[model card](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)
+for the supported low, medium, and high thinking levels.
+
+Amazon Bedrock API-key profiles: [regional setup, model selection, and smoke test](BEDROCK.md).
+
+For xAI, Mistral, Groq, NVIDIA NIM and Azure OpenAI, see [Direct API providers](DIRECT_API_PROVIDERS.md).
+
+### Migrating an existing custom gateway
+
+If a custom entry in `providers.json` uses a key variable now reserved for
+one of these built-ins (for example `XAI_API_KEY`), OMS disables that entry
+without changing the file or contacting its endpoint. Other explicitly
+configured profiles remain available. A disabled first entry stays disabled:
+OMS doesn't choose the next row as your default. To use the gateway again,
+give its `env_keys.api_key` a distinct name such as `WORK_GATEWAY_API_KEY`,
+set it to a credential issued for that gateway, and restart. To use the
+official service, explicitly configure or select the matching built-in.
+Don't copy a vendor's key into the custom variable.

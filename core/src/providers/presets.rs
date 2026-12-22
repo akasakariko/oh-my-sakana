@@ -2,11 +2,16 @@
 //! Keep routing quirks here: no CLI switch should guess a provider from a model name.
 
 pub mod anthropic;
+pub(super) mod bedrock;
+pub mod direct;
+pub(super) mod gemini;
+use direct::Direct;
 mod glm;
 mod minimax;
 mod moonshot;
 mod openrouter;
 mod vercel;
+pub(super) mod vertex;
 
 use minimax::Profile;
 
@@ -17,6 +22,9 @@ use crate::client::LlmError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Preset {
+    Gemini,
+    Bedrock(bedrock::Region),
+    Direct(Direct),
     Anthropic,
     OpenAi,
     MiniMax(Profile),
@@ -29,10 +37,11 @@ pub enum Preset {
     CommandCodeGoat,
     VercelTokenPass,
     OpenRouter,
+    VertexExpress,
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 15] = [
+    pub(super) const ALL: [Self; 24] = [
         Self::OpenAi,
         Self::DeepSeek,
         Self::OpenCodeGo,
@@ -48,6 +57,15 @@ impl Preset {
         Self::GlmChina,
         Self::OpenRouter,
         Self::Anthropic,
+        Self::Gemini,
+        Self::VertexExpress,
+        Self::Bedrock(bedrock::Region::Virginia),
+        Self::Bedrock(bedrock::Region::Oregon),
+        Self::Direct(Direct::Xai),
+        Self::Direct(Direct::Mistral),
+        Self::Direct(Direct::Groq),
+        Self::Direct(Direct::Nvidia),
+        Self::Direct(Direct::Azure),
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -56,6 +74,10 @@ impl Preset {
 
     pub(super) const fn id(self) -> &'static str {
         match self {
+            Self::Gemini => "gemini",
+            Self::VertexExpress => vertex::ID,
+            Self::Bedrock(region) => region.id(),
+            Self::Direct(d) => d.id(),
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::MiniMax(profile) => profile.id(),
@@ -75,6 +97,10 @@ impl Preset {
     /// cannot populate the pinned service's model cache or saved selection.
     pub(super) const fn cache_key(self) -> &'static str {
         match self {
+            Self::Gemini => "builtin/gemini",
+            Self::VertexExpress => "builtin/vertex-express",
+            Self::Bedrock(region) => region.cache_key(),
+            Self::Direct(d) => d.namespace(),
             Self::Anthropic => "builtin/anthropic",
             Self::OpenAi => "builtin/openai",
             Self::MiniMax(profile) => profile.namespace(),
@@ -96,6 +122,10 @@ impl Preset {
 
     pub(super) const fn key_env(self) -> &'static str {
         match self {
+            Self::Gemini => "GEMINI_API_KEY",
+            Self::VertexExpress => vertex::KEY_ENV,
+            Self::Bedrock(region) => region.key_env(),
+            Self::Direct(d) => d.key(),
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::OpenAi => "OPENAI_API_KEY",
             Self::MiniMax(profile) => profile.key_env(),
@@ -113,6 +143,10 @@ impl Preset {
 
     const fn base_url(self) -> &'static str {
         match self {
+            Self::Gemini => gemini::OFFICIAL,
+            Self::VertexExpress => vertex::BASE,
+            Self::Bedrock(region) => region.base_url(),
+            Self::Direct(d) => d.base(),
             Self::Anthropic => anthropic::OFFICIAL,
             Self::OpenAi => "https://api.openai.com/v1",
             Self::MiniMax(profile) => profile.base_url(),
@@ -130,6 +164,13 @@ impl Preset {
 
     pub(super) const fn default_model(self) -> &'static str {
         match self {
+            Self::Gemini => gemini::MODELS[0],
+            Self::VertexExpress => vertex::MODEL,
+            Self::Bedrock(_) => bedrock::MODELS[0],
+            Self::Direct(d) => match d.models() {
+                [first, ..] => first,
+                [] => "",
+            },
             Self::Anthropic => "claude-sonnet-5-5",
             Self::OpenAi => "gpt-5",
             Self::MiniMax(_) => minimax::MODELS[0],
@@ -143,19 +184,23 @@ impl Preset {
         }
     }
 
-    pub(super) fn provider(self) -> Provider {
-        Provider {
+    pub(crate) fn provider(self) -> Provider {
+        let mut provider = Provider {
             id: self.id().into(),
             base_url: self.base_url().into(),
             preset: Some(self),
             // Omit effort rather than guessing one for a gateway's mixed catalog.
             reasoning_efforts: match self {
+                Self::Direct(_) => Vec::new(),
                 Self::DeepSeek => vec!["high".into(), "low".into(), "max".into(), "none".into()],
                 Self::MiniMax(_)
                 | Self::Moonshot
                 | Self::MoonshotChina
                 | Self::Glm
                 | Self::GlmChina
+                | Self::Gemini
+                | Self::VertexExpress
+                | Self::Bedrock(_)
                 | Self::Anthropic
                 | Self::OpenAi
                 | Self::OpenCodeGo
@@ -171,15 +216,23 @@ impl Preset {
             model_list: ModelListOp::default(),
             login: Login::NotSupported,
             quota: QuotaMethod::Unknown,
+        };
+        if let Self::Direct(d) = self {
+            d.configure(&mut provider);
         }
+        provider
     }
 
     pub(super) fn offline_catalog(self) -> Option<Vec<crate::model_catalog::CatalogEntry>> {
         match self {
+            Self::VertexExpress => Some(vertex::catalog()),
+            Self::Direct(_) => None,
             Self::MiniMax(_) => Some(minimax::catalog()),
             Self::Moonshot | Self::MoonshotChina => Some(moonshot::catalog()),
             Self::Glm | Self::GlmChina => Some(glm::catalog()),
-            Self::Anthropic
+            Self::Gemini => Some(gemini::catalog()),
+            Self::Bedrock(_)
+            | Self::Anthropic
             | Self::OpenAi
             | Self::DeepSeek
             | Self::OpenCodeGo
@@ -191,9 +244,20 @@ impl Preset {
 
     pub(super) fn offline_efforts(self, model: &str) -> Option<Vec<String>> {
         let (models, efforts): (&[&str], &[&str]) = match self {
+            Self::VertexExpress => (&[vertex::MODEL], &vertex::EFFORTS),
+            Self::Bedrock(_) => return Some(Vec::new()),
+            Self::Direct(_) => return Some(Vec::new()),
             Self::MiniMax(_) => (&minimax::MODELS, &minimax::EFFORTS),
             Self::Moonshot | Self::MoonshotChina => (&moonshot::MODELS, &moonshot::EFFORTS),
             Self::Glm | Self::GlmChina => (&glm::MODELS, &glm::EFFORTS),
+            Self::Gemini => {
+                return Some(
+                    gemini::efforts(model)
+                        .iter()
+                        .map(|v| (*v).to_owned())
+                        .collect(),
+                )
+            }
             Self::Anthropic
             | Self::OpenAi
             | Self::DeepSeek
@@ -211,6 +275,7 @@ impl Preset {
 
     pub(super) const fn models_url_override(self) -> Option<&'static str> {
         match self {
+            Self::Direct(_) => None,
             Self::OpenRouter => Some("https://openrouter.ai/api/v1/models/user"),
             Self::OpenCodeGo => Some("https://opencode.ai/inference/go/v1/models"),
             Self::MiniMax(_)
@@ -218,6 +283,9 @@ impl Preset {
             | Self::MoonshotChina
             | Self::Glm
             | Self::GlmChina
+            | Self::Gemini
+            | Self::VertexExpress
+            | Self::Bedrock(_)
             | Self::Anthropic
             | Self::OpenAi
             | Self::DeepSeek
@@ -229,7 +297,11 @@ impl Preset {
     /// Translate live provider catalog records into the common /models shape.
     pub(super) fn normalize_model(self, item: &mut Value) -> bool {
         let window = match self {
-            Self::Anthropic => return false, // Native Models API uses x-api-key.
+            Self::Direct(_)
+            | Self::Bedrock(_)
+            | Self::VertexExpress
+            | Self::Gemini
+            | Self::Anthropic => return false, // Native catalogs do not use the Responses schema.
             Self::OpenAi | Self::DeepSeek => return true,
             Self::MiniMax(_)
             | Self::Moonshot
@@ -282,6 +354,9 @@ impl Preset {
         requested: &'a str,
     ) -> Option<std::borrow::Cow<'a, str>> {
         use std::borrow::Cow;
+        if matches!(self, Self::Bedrock(_) | Self::Direct(_)) {
+            return None;
+        }
         if matches!(self, Self::MiniMax(_)) && !minimax::EFFORTS.contains(&requested) {
             return None;
         }
@@ -315,6 +390,10 @@ impl Preset {
         }
     }
 
+    pub(crate) const fn chat_completions(self) -> bool {
+        matches!(self, Self::Direct(_) | Self::Glm | Self::GlmChina)
+    }
+
     pub(crate) const fn is_glm(self) -> bool {
         matches!(self, Self::Glm | Self::GlmChina)
     }
@@ -325,10 +404,14 @@ impl Preset {
 
     pub(super) fn validate_login_key(self, key: &str) -> Result<(), LlmError> {
         match self {
+            Self::VertexExpress => Ok(()),
+            Self::Direct(_) => Ok(()),
             Self::MiniMax(profile) => profile.validate_key(key),
             Self::Moonshot | Self::MoonshotChina => moonshot::validate_key(key),
             Self::Glm
             | Self::GlmChina
+            | Self::Gemini
+            | Self::Bedrock(_)
             | Self::Anthropic
             | Self::OpenAi
             | Self::DeepSeek
@@ -342,13 +425,21 @@ impl Preset {
     pub(crate) const fn supports_tool_choice_none(self) -> bool {
         !matches!(
             self,
-            Self::MiniMax(_)
+            Self::Bedrock(_)
+                | Self::Direct(_)
+                | Self::MiniMax(_)
                 | Self::Moonshot
                 | Self::MoonshotChina
                 | Self::Glm
                 | Self::GlmChina
                 | Self::OpenRouter
         )
+    }
+
+    /// Only Ergo advertises the 8,192-token minimum; other configured AWS
+    /// models use their own service defaults rather than an assumed limit.
+    pub(crate) fn requires_ergo_output_budget(self, model: &str) -> bool {
+        matches!(self, Self::Bedrock(_)) && bedrock::MODELS.contains(&model)
     }
 
     pub(crate) fn supports_web_search(self, model: &str) -> bool {
@@ -359,12 +450,16 @@ impl Preset {
 
     pub(crate) const fn session_header(self) -> Option<&'static str> {
         match self {
+            Self::Direct(_) => None,
             Self::OpenCodeGo => Some("x-opencode-session"),
             Self::MiniMax(_)
             | Self::Moonshot
             | Self::MoonshotChina
             | Self::Glm
             | Self::GlmChina
+            | Self::Gemini
+            | Self::VertexExpress
+            | Self::Bedrock(_)
             | Self::Anthropic
             | Self::OpenAi
             | Self::DeepSeek
@@ -393,6 +488,11 @@ impl Preset {
         key: &str,
         effort: Option<&str>,
     ) -> Result<(), LlmError> {
+        if matches!(self, Self::VertexExpress | Self::Gemini) {
+            return Err(LlmError::Other(
+                "Google native profiles require the GenerateContent transport".into(),
+            ));
+        }
         if self == Self::Anthropic {
             return Err(LlmError::Other(
                 "Anthropic requires the native Messages transport".into(),

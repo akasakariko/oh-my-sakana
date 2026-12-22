@@ -418,7 +418,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         .filter_map(Option::as_deref)
         .map(str::trim)
         .find(|level| !level.is_empty())
-        .filter(|_| !interactive && target.requires_live_model_catalog());
+        .filter(|_| !interactive && target.requires_exact_explicit_effort());
     if let Some(level) = strict_effort {
         spawn::require_catalog_effort(target, slug, level).await?;
     } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
@@ -434,10 +434,15 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
             }
         }
     }
-    let (mut effort, mut warning) = resolve_effort(&model, requested);
+    let (mut effort, mut warning) = strict_effort
+        .filter(|_| !target.requires_live_model_catalog())
+        .map_or_else(
+            || resolve_effort(&model, requested),
+            |level| (Some(level.to_owned()), None),
+        );
     if interactive
         && (selected.is_chatgpt()
-            || selected.requires_live_model_catalog()
+            || selected.requires_exact_explicit_effort()
                 && efforts[..2]
                     .iter()
                     .flatten()

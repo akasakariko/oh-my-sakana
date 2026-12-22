@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 mod anthropic;
 pub(crate) mod error;
+mod gemini;
 mod glm;
 pub(crate) mod http;
 pub(crate) mod message;
@@ -321,6 +322,7 @@ impl LlmClient {
             .map(crate::providers::resolve_input)
             .transpose()?;
         let provider = named.map_or_else(crate::providers::active, |(p, _)| p);
+        provider.check_api_route()?;
         let default;
         let slug = if let Some((_, slug)) = named {
             slug

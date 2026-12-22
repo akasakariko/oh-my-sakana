@@ -3,7 +3,10 @@
 mod api_login;
 mod presets;
 pub use api_login::api_login_choices;
-pub(crate) use presets::{anthropic, Preset};
+pub use presets::direct::{
+    configure_login as configure_direct_login, login_route as direct_login_route,
+};
+pub(crate) use presets::{anthropic, direct, Preset};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -35,6 +38,13 @@ enum Login {
     // Only explicit selection can authorize access to the ChatGPT vault.
     #[serde(skip)]
     ChatGpt,
+    /// A legacy custom row that may not use an official provider key. Never
+    /// deserialized, activated, or given an endpoint or credential slot.
+    #[serde(skip)]
+    DisabledCustom {
+        env: String,
+        builtin: String,
+    },
     Sakana {
         console_url: String,
     },
@@ -174,6 +184,18 @@ pub const NATIVE_ROUTE_REFUSAL: &str =
     "This Anthropic conversation stays on its saved API configuration.";
 
 impl Provider {
+    /// Report migration guidance without reading a credential or making a request.
+    pub fn check_api_route(&self) -> anyhow::Result<()> {
+        if let Login::DisabledCustom { env, builtin } = &self.login {
+            anyhow::bail!("Custom provider '{}' is disabled: {env} is reserved for the {builtin} built-in. Configure a distinct endpoint-specific API key environment variable for this gateway or use the official built-in; restart OMS after editing providers.json.", self.id);
+        }
+        Ok(())
+    }
+
+    fn disabled_custom(&self) -> bool {
+        matches!(self.login, Login::DisabledCustom { .. })
+    }
+
     fn chatgpt() -> Self {
         Self {
             id: "chatgpt".into(),
@@ -248,8 +270,16 @@ impl Provider {
     }
 
     /// A safe initial wire slug for explicitly enabled built-ins.
-    pub fn preset_default_model(&self) -> Option<&'static str> {
+    pub fn preset_default_model(&self) -> Option<&str> {
+        if let Some(d) = direct::profile(self) {
+            return d.slugs(self).first().copied();
+        }
         self.preset.map(Preset::default_model)
+    }
+
+    /// Whether a caller's explicit effort must be validated instead of defaulted.
+    pub fn requires_exact_explicit_effort(&self) -> bool {
+        self.requires_live_model_catalog() || self.is_gemini_native()
     }
 
     /// This provider authorizes the model and its selectable efforts using the key's live catalog.
@@ -286,6 +316,25 @@ impl Provider {
         matches!(self.preset, Some(Preset::MiniMax(p)) if p.is_plan())
     }
 
+    /// Google Cloud Express mode uses its own pinned API-key route, not AI Studio or ADC.
+    pub fn is_vertex_express(&self) -> bool {
+        self.preset == Some(Preset::VertexExpress)
+    }
+
+    /// Only explicitly registered Google native profiles, never a same-named custom endpoint.
+    pub(crate) fn is_gemini_native(&self) -> bool {
+        self.preset == Some(Preset::Gemini) || self.is_vertex_express()
+    }
+
+    pub(crate) fn google_native_options(&self, model: &str, effort: Option<&str>) -> bool {
+        self.is_gemini_native()
+            && self
+                .preset
+                .and_then(Preset::offline_catalog)
+                .is_some_and(|rows| rows.iter().any(|r| r.model.id == model))
+            && effort.is_none_or(|value| self.efforts_for(model).iter().any(|s| s == value))
+    }
+
     /// This profile uses the native Anthropic Messages protocol.
     pub fn is_anthropic(&self) -> bool {
         self.preset == Some(Preset::Anthropic)
@@ -296,6 +345,22 @@ impl Provider {
             && self.id == "anthropic-gateway"
             && self.env_keys.api_key.as_deref() == Some(anthropic::GATEWAY_KEY)
             && self.base_url != anthropic::OFFICIAL
+    }
+
+    /// A source-region selection in the Bedrock login menu.
+    pub fn bedrock_region(&self) -> Option<&str> {
+        if matches!(self.preset, Some(Preset::Bedrock(_))) {
+            self.id.strip_prefix("bedrock-")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn bedrock_model_ids(&self) -> Vec<String> {
+        presets::bedrock::catalog(self)
+            .into_iter()
+            .map(|e| e.model.id)
+            .collect()
     }
 
     /// Dedicated API key required by this built-in; custom endpoints may be keyless.
@@ -335,6 +400,8 @@ impl Provider {
             )
         ) {
             self.efforts_for(model_id).last().cloned()
+        } else if self.is_gemini_native() {
+            None
         } else if self.requires_live_model_catalog() {
             crate::model_catalog::read_provider_model(self, model_id, |entry| {
                 entry.default_effort.clone()
@@ -429,6 +496,8 @@ impl Provider {
         &self,
         api_key: &str,
     ) -> Result<Vec<CatalogEntry>, LlmError> {
+        self.check_api_route()
+            .map_err(|err| LlmError::Other(err.to_string()))?;
         if self.is_chatgpt() {
             return Ok(crate::chatgpt::list_models()
                 .await?
@@ -444,6 +513,18 @@ impl Provider {
         }
         if self.is_anthropic() {
             return crate::model_catalog::discover_anthropic(self, api_key).await;
+        }
+        if matches!(self.preset, Some(Preset::Bedrock(_))) {
+            return Ok(presets::bedrock::catalog(self));
+        }
+        if let Some(d) = direct::profile(self) {
+            if self.login_endpoint().is_err() || d.slugs(self).is_empty() {
+                return Err(LlmError::Other(format!(
+                    "{} requires a configured endpoint and tool-capable model/deployment",
+                    self.id
+                )));
+            }
+            return Ok(d.catalog(self));
         }
         if let Some(entries) = self.preset.and_then(Preset::offline_catalog) {
             return Ok(entries);
@@ -583,8 +664,28 @@ impl Provider {
 
     /// Return API key from the environment variable, if configured.
     pub fn api_key_from_env(&self) -> Option<String> {
+        if self.preset == Some(Preset::Gemini) {
+            let canonical = Preset::Gemini.provider();
+            if self != &canonical {
+                return None;
+            }
+            return ["GOOGLE_API_KEY", "GEMINI_API_KEY"].iter().find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+        }
+        if direct::profile(self).is_some_and(|d| !d.env_bound(self)) {
+            return None;
+        }
         if self.anthropic_gateway()
             && std::env::var(anthropic::KEY_ENDPOINT).as_deref() != Ok(self.base_url.as_str())
+        {
+            return None;
+        }
+        if self.is_vertex_express()
+            && (self.id != presets::vertex::ID || self.resolved_base_url() != presets::vertex::BASE)
         {
             return None;
         }
@@ -798,6 +899,29 @@ fn owns_native_looking_literal(
             || p.preset.is_none() && !p.is_chatgpt() && p.model_override.contains_key(reference))
 }
 
+// These opt-in profiles use the same namespace as provider-qualified model
+// references. Their absence is not consent to send to a different singleton.
+fn scoped_profile_prefix(prefix: &str) -> bool {
+    prefix == "bedrock"
+        || matches!(
+            Preset::named(prefix),
+            Some(Preset::Gemini | Preset::VertexExpress | Preset::Bedrock(_) | Preset::Direct(_))
+        )
+}
+
+fn owns_scoped_profile_literal(provider: &Provider, reference: &str) -> bool {
+    (provider.preset.is_none()
+        && !provider.is_chatgpt()
+        && provider.model_override.contains_key(reference))
+        || (provider.preset == Some(Preset::OpenRouter)
+            && crate::model_catalog::with_live_model(
+                provider,
+                &provider.api_key().unwrap_or_default(),
+                reference,
+                |entry| entry.is_some(),
+            ) == Some(true))
+}
+
 /// Split the provider prefix only once; the rest is the exact wire slug.
 pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
     check()?;
@@ -805,6 +929,7 @@ pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
     anyhow::ensure!(!reference.is_empty(), "empty model name");
     if let Some((prefix, slug)) = reference.split_once('/') {
         if let Some(provider) = configured().iter().find(|p| p.id == prefix) {
+            provider.check_api_route()?;
             anyhow::ensure!(!slug.is_empty(), "missing model name after {prefix}/");
             return Ok((provider, slug));
         }
@@ -820,6 +945,17 @@ pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
                 "No unambiguous Anthropic destination. Choose /model, enable Anthropic API, or qualify the full literal ID with the intended gateway's provider ID.");
             return Ok((selected, reference));
         }
+        if scoped_profile_prefix(prefix) {
+            let selected = active();
+            let explicit = configured().len() == 1
+                || std::env::var("SAKANA_PROVIDER").as_deref() == Ok(selected.id.as_str())
+                || preferred_provider().is_some_and(|p| p == selected);
+            anyhow::ensure!(
+                !slug.is_empty() && explicit && owns_scoped_profile_literal(selected, reference),
+                "Provider {prefix} is not enabled. Choose /login or qualify a literal model ID with the intended provider."
+            );
+            return Ok((selected, reference));
+        }
         anyhow::ensure!(
             prefix != Preset::OpenRouter.id(),
             "OpenRouter is not enabled; choose /login → OpenRouter API or set SAKANA_PROVIDER=openrouter. For a literal gateway model ID, qualify it with that gateway's provider ID."
@@ -829,7 +965,9 @@ pub fn selection(reference: &str) -> anyhow::Result<(&'static Provider, &str)> {
             "unknown provider {prefix}; use provider/model (including the full model slug)"
         );
     }
-    Ok((active(), reference))
+    let provider = active();
+    provider.check_api_route()?;
+    Ok((provider, reference))
 }
 
 /// Resolve an explicit interactive `/model` against the session on screen.
@@ -843,7 +981,7 @@ pub fn resolve_session_input<'a>(
     let Some((prefix, remainder)) = text.split_once('/') else {
         return resolve_input(text);
     };
-    if !matches!(prefix, "anthropic" | "anthropic-gateway")
+    if (!matches!(prefix, "anthropic" | "anthropic-gateway") && !scoped_profile_prefix(prefix))
         || configured().iter().any(|p| p.id == prefix)
     {
         // A registered provider prefix is an intentional switch.
@@ -860,7 +998,11 @@ pub fn resolve_session_input<'a>(
         });
     if let Some((provider, prior)) = bound {
         if !remainder.is_empty()
-            && (prior == text || owns_native_looking_literal(provider, prefix, text, true))
+            && (if scoped_profile_prefix(prefix) {
+                owns_scoped_profile_literal(provider, text)
+            } else {
+                prior == text || owns_native_looking_literal(provider, prefix, text, true)
+            })
         {
             return Ok((provider, text));
         }
@@ -878,8 +1020,9 @@ pub fn resolve_input(reference: &str) -> anyhow::Result<(&'static Provider, &str
             // Preserve the pre-existing OpenRouter qualification behavior.
             return Ok((provider, slug));
         }
-        let nested_native = ["anthropic", "anthropic-gateway"].iter().any(|id| {
-            provider.id != *id && slug.strip_prefix(id).is_some_and(|s| s.starts_with('/'))
+        let nested_native = slug.split_once('/').is_some_and(|(id, _)| {
+            provider.id != id
+                && (matches!(id, "anthropic" | "anthropic-gateway") || scoped_profile_prefix(id))
         });
         let catalog = crate::model_catalog::model_ids_for(provider);
         let known =
@@ -912,7 +1055,11 @@ pub(crate) fn api_key_envs() -> &'static [String] {
             .flatten()
             .flat_map(api_key_envs_in)
             .chain(Preset::ALL.into_iter().map(|p| p.key_env().to_owned()))
-            .chain(std::iter::once(anthropic::GATEWAY_KEY.to_owned()))
+            .chain([
+                anthropic::GATEWAY_KEY.to_owned(),
+                "GOOGLE_API_KEY".to_owned(),
+                "AWS_BEARER_TOKEN_BEDROCK".to_owned(),
+            ])
             .collect()
     });
     &NAMES
@@ -935,6 +1082,8 @@ pub fn check() -> anyhow::Result<()> {
         .as_ref()
         .map_err(|err| anyhow::anyhow!("{err:#}"))?;
     if let Ok(name) = std::env::var("SAKANA_PROVIDER") {
+        // An explicit provider/model may override this known default. Check
+        // whether the selected route itself is enabled only after resolving it.
         anyhow::ensure!(
             configured().iter().any(|p| p.id == name),
             "unknown provider {name}"
@@ -973,12 +1122,56 @@ fn parse_first_provider(text: &str) -> anyhow::Result<Provider> {
         .context("it lists no providers")
 }
 
+// Existing custom installations can legitimately contain a now-reserved
+// vendor key name. Preserve the id and its position, never its old destination
+// or credential. Other declared profiles may still be selected explicitly.
+fn reserved_custom_key(key: &str) -> Option<(&'static str, &'static str)> {
+    if key.eq_ignore_ascii_case("GOOGLE_API_KEY") {
+        return Some(("GOOGLE_API_KEY", "gemini"));
+    }
+    Preset::ALL
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p,
+                Preset::Direct(_) | Preset::Bedrock(_) | Preset::VertexExpress | Preset::Gemini
+            ) && key.eq_ignore_ascii_case(p.key_env())
+        })
+        .map(|p| (p.key_env(), p.id()))
+}
+
+fn quarantine_custom(mut provider: Provider) -> Provider {
+    let Some((env, builtin)) = provider
+        .env_keys
+        .api_key
+        .as_deref()
+        .and_then(reserved_custom_key)
+    else {
+        return provider;
+    };
+    if provider.preset.is_none() && !provider.is_chatgpt() {
+        provider.base_url.clear();
+        provider.env_keys = EnvKeys::default();
+        provider.model_override.clear();
+        provider.reasoning_efforts.clear();
+        provider.model_list = ModelListOp::default();
+        provider.quota = QuotaMethod::Unknown;
+        provider.login = Login::DisabledCustom {
+            env: env.into(),
+            builtin: builtin.into(),
+        };
+    }
+    provider
+}
+
 fn parse_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
     let entries = serde_json::from_str::<ProvidersFile>(text)?.providers;
     anyhow::ensure!(!entries.is_empty(), "it lists no providers");
     let mut providers = Vec::<Provider>::with_capacity(entries.len());
     for entry in entries {
-        let provider: Provider = if entry["builtin"] == "anthropic-gateway" {
+        let provider: Provider = if entry["builtin"] == "bedrock" {
+            presets::bedrock::configured(&entry)?
+        } else if entry["builtin"] == "anthropic-gateway" {
             anthropic::gateway(&entry)?
         } else if let Some(builtin) = entry.get("builtin") {
             let name = builtin.as_str().context("builtin must name a provider")?;
@@ -994,7 +1187,7 @@ fn parse_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
                     .provider()
             }
         } else {
-            serde_json::from_value(entry)?
+            quarantine_custom(serde_json::from_value(entry)?)
         };
         anyhow::ensure!(
             !provider.id.trim().is_empty()
@@ -1023,6 +1216,9 @@ fn parse_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
             );
         }
         providers.push(provider);
+    }
+    if providers.iter().all(Provider::disabled_custom) {
+        providers[0].check_api_route()?;
     }
     Ok(providers)
 }

@@ -256,6 +256,29 @@ class Claude(ModelAPI):
         self.checked("POST")
 
 
+def settled_turn_tail(data, answer):
+    # Streaming text can be visible before the final usage append. Both
+    # complete rows must belong to this exact turn, not an earlier tool round.
+    if not data.endswith(b"\n"):
+        return False
+    tail = data.splitlines()[-2:]
+    if len(tail) != 2:
+        return False
+    message, usage = map(json.loads, tail)
+    return (message.get("type") == "message" and message.get("role") == "assistant"
+            and message.get("content") == answer and usage.get("type") == "token_usage")
+
+
+def check_settled_turn_tail():
+    message = b'{"type":"message","role":"assistant","content":"final"}\n'
+    usage = b'{"type":"token_usage"}\n'
+    pending = usage + message  # the previous round's usage is already there
+    assert not settled_turn_tail(pending, "final")
+    assert not settled_turn_tail(pending + usage[:-1], "final")
+    assert not settled_turn_tail(pending + usage, "different turn")
+    assert settled_turn_tail(pending + usage, "final")
+
+
 def run_case(binary, root, server, switch_only=False, volatile=False):
     from login_picker import terminal, visible
     home, work = ((root / "volatile-home", root / "volatile-project") if volatile else
@@ -299,14 +322,24 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
     def logs():
         return [p for p in sessions.glob("*.jsonl") if not p.name.endswith(".events.jsonl")]
 
-    def do_turn(submit, see, i):
+    def do_turn(submit, see, i, capture_settled=False):
         _, prompt, output, _ = server.switch_steps[i]
         submit(prompt)
+        deadline = time.monotonic() + 45
         try:
-            see(output, timeout=45)
+            see(output, timeout=deadline - time.monotonic())
         except AssertionError as err:
             raise AssertionError(f"{err}; mock routes={server.routes}, errors={server.errors}") from None
         assert not server.errors and server.switch_step == i + 1
+        if capture_settled:
+            while time.monotonic() < deadline:
+                snapshots = [(p, data) for p in logs()
+                             if settled_turn_tail(data := p.read_bytes(), output)]
+                if snapshots:
+                    [snapshot] = snapshots
+                    return snapshot
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            raise AssertionError("final assistant and committed usage missing before turn deadline")
 
     with terminal(binary, env, work, "--permission-mode", "workspace-write") as (send, see, paste, submit, screen):
         see("composer", matches=lambda o: visible(o, "Use /login") or visible(o, "Ask OMS"))
@@ -354,9 +387,12 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
             select_native(NATIVE_ALT)
             select_native(MODEL)
         assert not server.posts
-        do_turn(submit, see, 0)
-        [original_log] = [p for p in logs() if SWITCH[0][2].encode() in p.read_bytes()]
-        original_bytes = original_log.read_bytes()
+        snapshot = do_turn(submit, see, 0, capture_settled=volatile)
+        if volatile:
+            original_log, original_bytes = snapshot
+        else:
+            [original_log] = [p for p in logs() if SWITCH[0][2].encode() in p.read_bytes()]
+            original_bytes = original_log.read_bytes()
         source.write_text("independent source change")
 
         if volatile:
@@ -957,6 +993,7 @@ def core_refresh(binary, root, server):
 
 
 if __name__ == "__main__":
+    check_settled_turn_tail()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as server:

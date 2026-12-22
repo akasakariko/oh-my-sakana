@@ -52,6 +52,7 @@ pub(crate) fn pending_effort(model: &str, requested: Option<&str>) -> Option<Str
 /// The default API needs a key. Custom endpoints may handle authentication
 /// themselves. Never forward a stored account credential to a gateway.
 pub fn model_api_key(provider: &providers::Provider) -> Result<String> {
+    provider.check_api_route()?;
     let base_url = provider.resolved_base_url();
     let key = provider.api_key().unwrap_or_default();
     if let Some(name) = provider.required_api_key_env() {
@@ -72,6 +73,16 @@ pub(crate) async fn require_catalog_effort(
     slug: &str,
     level: &str,
 ) -> Result<()> {
+    if !provider.requires_live_model_catalog() {
+        // Google's pinned catalog has all model/effort pairs locally. Reject
+        // unsupported explicit settings before invoking auth or inference.
+        anyhow::ensure!(
+            provider.efforts_for(slug).iter().any(|s| s == level),
+            "{} model {slug} does not support reasoning effort {level}; choose a supported effort or omit --effort.",
+            provider.id
+        );
+        return Ok(());
+    }
     model_api_key(provider)?;
     sakanacode_core::model_catalog::refresh_provider(provider).await?;
     anyhow::ensure!(
@@ -228,7 +239,7 @@ impl ClientSettings {
         use sakanacode_core::{chatgpt, model_catalog, providers};
 
         let (provider, slug) = providers::selection(&self.model)?;
-        if provider.requires_live_model_catalog() {
+        if provider.requires_exact_explicit_effort() {
             // Resolve a resume's recorded destination before validating its
             // flag. A fresh launch may also explicitly configure effort in env;
             // another session's environment default must never govern a resume.
