@@ -27,8 +27,6 @@ pub enum LlmError {
     },
     /// The SSE stream broke or ended before the response completed.
     Stream(String),
-    /// The response exceeded a fixed client-side stream size limit.
-    StreamSizeLimit(String),
     /// The API reported an error event inside the stream
     /// (`response.failed`, `response.incomplete`, or `error`).
     Api {
@@ -105,10 +103,9 @@ impl MaybeRetryable for LlmError {
                 )
             ),
             // A usage limit resets hours or days later, far past any backoff.
-            Self::StreamSizeLimit(_)
-            | Self::ContextWindowExceeded(_)
-            | Self::UsageLimitReached { .. }
-            | Self::Other(_) => false,
+            Self::ContextWindowExceeded(_) | Self::UsageLimitReached { .. } | Self::Other(_) => {
+                false
+            }
         }
     }
 
@@ -119,7 +116,6 @@ impl MaybeRetryable for LlmError {
             Self::Transport(_)
             | Self::Timeout { .. }
             | Self::Stream(_)
-            | Self::StreamSizeLimit(_)
             | Self::Api { .. }
             | Self::ContextWindowExceeded(_)
             | Self::UsageLimitReached { .. }
@@ -138,9 +134,7 @@ impl std::fmt::Display for LlmError {
                 write!(f, "timeout while waiting for {waited_event_id}")
             }
             Self::Http { status, body, .. } => write!(f, "api error {status}: {body}"),
-            Self::Stream(message) | Self::StreamSizeLimit(message) => {
-                write!(f, "stream error: {message}")
-            }
+            Self::Stream(message) => write!(f, "stream error: {message}"),
             Self::Api { message, .. } => write!(f, "api stream error: {message}"),
             Self::ContextWindowExceeded(message) => {
                 write!(f, "context window exceeded: {message}")
@@ -164,7 +158,6 @@ impl CodedError for LlmError {
             } => format!("llm.timeout.{waited_event_id}").into(),
             Self::Http { status, .. } => format!("llm.http.{status}").into(),
             Self::Stream(_) => "llm.stream".into(),
-            Self::StreamSizeLimit(_) => "llm.stream_size_limit".into(),
             Self::Api { .. } => "llm.api".into(),
             Self::ContextWindowExceeded(_) => "llm.context_window_exceeded".into(),
             Self::UsageLimitReached { .. } => "llm.usage_limit_reached".into(),
@@ -185,7 +178,7 @@ impl CodedError for LlmError {
                 ("status".to_owned(), serde_json::json!(status)),
                 ("body".to_owned(), serde_json::json!(body)),
             ])),
-            Self::Stream(_) | Self::StreamSizeLimit(_) => Cow::Owned(serde_json::Map::new()),
+            Self::Stream(_) => Cow::Owned(serde_json::Map::new()),
             Self::Api { code, message } => Cow::Owned(serde_json::Map::from_iter([
                 ("original_code".to_owned(), serde_json::json!(code)),
                 ("server_message".to_owned(), serde_json::json!(message)),

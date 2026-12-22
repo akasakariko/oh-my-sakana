@@ -260,6 +260,22 @@ impl LlmClient {
         }
     }
 
+    /// Ordinary clients have no native route. Native clients, however, must
+    /// affirm the same transport checks used before sending; an unbound or
+    /// invalidated native client is not an ordinary client.
+    pub(crate) fn agent_handoff_native_binding(&self) -> anyhow::Result<Option<&str>> {
+        match self {
+            Self::Http(client) if client.native_messages() => client
+                .confirmed_native_binding()
+                .map(Some)
+                .context(crate::providers::NATIVE_ROUTE_REFUSAL),
+            Self::Retryable(client) => client.agent_handoff_native_binding(),
+            Self::Null | Self::Http(_) => Ok(None),
+            #[cfg(test)]
+            Self::Mock(_) => Ok(None),
+        }
+    }
+
     /// Native selection must be positively identified by the bound transport,
     /// not guessed from a custom provider's user-configurable display label.
     pub(crate) fn native_model_binding(&self) -> Option<&str> {

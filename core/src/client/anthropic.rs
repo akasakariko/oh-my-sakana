@@ -336,10 +336,23 @@ impl PublicExchange {
         } else {
             if self.waiting_for_opener {
                 self.waiting_for_opener = false;
-                if message.is_human_input() && !message.is_cmd {
-                    self.hash = Some(Sha256::new_with_prefix(
-                        b"oh-my-sakana/anthropic-public-closed-exchange/v1\0",
-                    ));
+                if message.is_user_input()
+                    && !message.is_cmd
+                    && message.tool_output_attachments.is_empty()
+                {
+                    if message.input_origin.is_synthetic() {
+                        // Bind an actual middleware opener to its module.
+                        // Preserve existing human receipts byte for byte.
+                        let mut hash = Sha256::new_with_prefix(
+                            b"oh-my-sakana/anthropic-middleware-closed-exchange/v1\0",
+                        );
+                        Prefix::record(&mut hash, &message.input_origin)?;
+                        self.hash = Some(hash);
+                    } else {
+                        self.hash = Some(Sha256::new_with_prefix(
+                            b"oh-my-sakana/anthropic-public-closed-exchange/v1\0",
+                        ));
+                    }
                 }
             }
             if let Some(hash) = &mut self.hash {

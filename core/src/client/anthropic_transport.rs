@@ -98,6 +98,30 @@ impl Native {
         }
     }
 
+    pub(super) fn matches_client(&self, client: &Client) -> bool {
+        self.valid
+            && client.base_url == self.endpoint
+            && client.provider_key.as_ref() == Some(&self.origin_key)
+            && client.model == self.model
+            && client.summary_body.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn inert_handoff_fixture(model: &str, origin_key: &str) -> Self {
+        Self {
+            key: HeaderValue::from_static(""),
+            origin_key: origin_key.into(),
+            endpoint: String::new(),
+            model: model.into(),
+            selection: Selection::Fixture(Options {
+                max_tokens: 1,
+                thinking: None,
+            }),
+            valid: true,
+            compaction: false,
+        }
+    }
+
     pub(super) fn session_key(&self) -> &str {
         &self.origin_key
     }
@@ -311,12 +335,7 @@ pub(super) async fn stream<H: LlmStreamHandler>(
     if cancel.is_cancelled() {
         return Ok(Reply::cancelled_empty());
     }
-    if !native.valid
-        || client.base_url != native.endpoint
-        || client.provider_key.as_ref() != Some(&native.origin_key)
-        || client.model != native.model
-        || client.summary_body.is_some()
-    {
+    if !native.matches_client(client) {
         return Err(config(
             "model, effort or endpoint changed; reselect the native provider configuration",
         ));
@@ -940,6 +959,66 @@ mod tests {
             turns[3],
             json!({"role":"user","content":[{"type":"text","text":"Continue the example"}]})
         );
+    }
+
+    #[tokio::test]
+    async fn native_compaction_restores_completed_middleware_exchange() {
+        const PROMPT: &str = "Continue checking the examples.";
+        let server = MockServer::start().await;
+        for wire in [sse(false), sse(true), thinking_only_end(), sse(false)] {
+            mount(wire).up_to_n_times(1).expect(1).mount(&server).await;
+        }
+        let base = format!("{}/v1", server.uri());
+        let c = client(&base, TEST_KEY);
+        let cancel = CancellationToken::new();
+        let input = |module| {
+            Message::user_from_input(&crate::protocol::UserInputPayload::synthetic(
+                PROMPT, module,
+            ))
+        };
+        let mut history = vec![Message::user("Check the examples.")];
+        let first = c.stream(&history, &[], NullHandler, &cancel).await.unwrap();
+        history.push(first.message().clone());
+        history.push(input("@test/example"));
+        let call = c.stream(&history, &[], NullHandler, &cancel).await.unwrap();
+        history.push(call.message().clone());
+        history.push(Message::tool_result("call_1", "sample example result"));
+        let second = c.stream(&history, &[], NullHandler, &cancel).await.unwrap();
+        assert_eq!(second.message().content.as_deref(), Some(""));
+        history.push(second.message().clone());
+
+        let disk = serde_json::to_string(&history).unwrap();
+        assert!(!disk.contains("fixture-opaque") && !disk.contains("terminal-signature"));
+        let restored: Vec<Message> = serde_json::from_str(&disk).unwrap();
+        let reopened = client(&base, TEST_KEY);
+        // An identical human prompt or a different module is not this opener.
+        for different in [Message::user(PROMPT), input("@test/other")] {
+            let mut different_history = restored.clone();
+            different_history[2] = different;
+            assert!(actual_native_compaction(&reopened, &different_history)
+                .await
+                .is_err());
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert!(actual_native_compaction(&reopened, &restored)
+            .await
+            .unwrap());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 4);
+        let sent = String::from_utf8_lossy(&requests[3].body);
+        assert!(!sent.contains("fixture-opaque") && !sent.contains("terminal-signature"));
+        assert!(!sent.contains("@test/example"));
+        let body: Value = serde_json::from_str(&sent).unwrap();
+        let turns = body["messages"].as_array().unwrap();
+        assert_eq!(turns[2]["content"], json!([{"type":"text","text":PROMPT}]));
+        assert_eq!(turns[3]["content"][0]["id"], "call_1");
+        assert_eq!(
+            turns[4]["content"],
+            json!([{
+                "type":"tool_result","tool_use_id":"call_1","content":"sample example result"
+            }])
+        );
+        assert!(body.get("tools").is_none());
     }
 
     #[tokio::test]

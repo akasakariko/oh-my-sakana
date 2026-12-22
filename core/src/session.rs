@@ -503,12 +503,6 @@ impl Session {
 
     /// Keep the writer (and its exclusive lock) and carry the live history
     /// across an agent change. A new session must use `Session::new` instead.
-    fn rebind_agent(&self, agent_state: Arc<AgentState>) -> Self {
-        let session = self.rebind_after_publication(agent_state);
-        session.index_opened();
-        session
-    }
-
     fn rebind_after_publication(&self, agent_state: Arc<AgentState>) -> Self {
         let mut session = Self::from_parts(
             self.id.clone(),

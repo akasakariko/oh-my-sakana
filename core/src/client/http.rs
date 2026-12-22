@@ -35,30 +35,41 @@ pub(in crate::client) mod anthropic_transport;
 const PROVIDER_LINE_BYTES: usize = 1024 * 1024;
 const PROVIDER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+// StreamReader and LinesCodec carry an io::Error. Tag only our own local
+// limit rejection, so ordinary transport errors retain their retry policy.
+#[derive(Debug)]
+struct ProviderResponseTooLarge;
+
+impl std::fmt::Display for ProviderResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider SSE response exceeds the 16 MiB limit")
+    }
+}
+
+impl std::error::Error for ProviderResponseTooLarge {}
+
 fn charge_response_bytes(remaining: &mut usize, size: usize) -> std::io::Result<()> {
-    *remaining = remaining.checked_sub(size).ok_or_else(|| {
-        // StreamReader carries an io::Error through LinesCodec. Keep a typed
-        // payload so a local policy rejection is not retried as network I/O.
-        std::io::Error::other(LlmError::StreamSizeLimit(
-            "provider SSE response exceeds the 16 MiB limit".into(),
-        ))
-    })?;
+    *remaining = remaining
+        .checked_sub(size)
+        .ok_or_else(|| std::io::Error::other(ProviderResponseTooLarge))?;
     Ok(())
 }
 
 fn stream_line_error(error: LinesCodecError, bounded: bool, max: usize) -> LlmError {
     match error {
-        LinesCodecError::MaxLineLengthExceeded if bounded => {
-            LlmError::StreamSizeLimit(format!("provider SSE line exceeds {max} bytes"))
-        }
-        LinesCodecError::Io(error) => match error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<LlmError>())
+        LinesCodecError::MaxLineLengthExceeded if bounded => LlmError::Other(format!(
+            "stream error: provider SSE line exceeds {max} bytes"
+        )),
+        LinesCodecError::Io(error)
+            if error.get_ref().is_some_and(
+                <dyn std::error::Error + Send + Sync>::is::<ProviderResponseTooLarge>,
+            ) =>
         {
-            Some(limit @ LlmError::StreamSizeLimit(_)) => limit.clone(),
-            _ => LlmError::Stream(error.to_string()),
-        },
-        error => LlmError::Stream(error.to_string()),
+            LlmError::Other(format!("stream error: {error}"))
+        }
+        error @ (LinesCodecError::MaxLineLengthExceeded | LinesCodecError::Io(_)) => {
+            LlmError::Stream(error.to_string())
+        }
     }
 }
 
@@ -131,6 +142,19 @@ pub struct Client {
 }
 
 impl Client {
+    /// For local metadata tests only: no credential and no usable endpoint.
+    #[cfg(test)]
+    pub(crate) fn inert_native_handoff_fixture(model: &str, binding: Option<&str>) -> Self {
+        let auth = binding.map_or(Auth::InvalidNative, |key| {
+            Auth::NativeAnthropic(anthropic_transport::Native::inert_handoff_fixture(
+                model, key,
+            ))
+        });
+        let mut client = Self::build(String::new(), auth, model.into());
+        client.provider_key = binding.map(str::to_owned);
+        client
+    }
+
     /// Build from explicit settings supplied by the frontend.
     pub fn new<B: Into<String>, A: Into<String>, M: Into<String>>(
         base_url: B,
@@ -260,6 +284,15 @@ impl Client {
         self.preset.map_or(Some(Cow::Borrowed(requested)), |p| {
             p.request_effort(&self.model, requested)
         })
+    }
+
+    pub(super) fn confirmed_native_binding(&self) -> Option<&str> {
+        match &self.auth {
+            Auth::NativeAnthropic(native) if native.matches_client(self) => {
+                Some(native.session_key())
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn native_messages(&self) -> bool {
@@ -973,7 +1006,7 @@ mod tests {
         let total = charge_response_bytes(&mut left, 1).unwrap_err();
         assert_eq!(left, 0);
         let result = stream_line_error(total.into(), true, PROVIDER_LINE_BYTES);
-        assert!(matches!(result, LlmError::StreamSizeLimit(_)));
+        assert!(matches!(result, LlmError::Other(_)));
         assert!(!result.is_retryable());
         assert_eq!(
             result.to_string(),
@@ -988,7 +1021,7 @@ mod tests {
             true,
             PROVIDER_LINE_BYTES,
         );
-        assert!(matches!(limit, LlmError::StreamSizeLimit(_)));
+        assert!(matches!(limit, LlmError::Other(_)));
         assert!(!limit.is_retryable());
         assert_eq!(
             limit.to_string(),

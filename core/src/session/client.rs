@@ -372,6 +372,53 @@ impl Conversation {
         Ok(())
     }
 
+    /// A mode/agent handoff is not a model selection. Keep an established
+    /// native binding (including its model) even if the session looks empty:
+    /// submissions already in the engine's mailbox may not be in history yet.
+    fn prepare_agent_handoff(
+        current: Arc<Session>,
+        next: Arc<AgentState>,
+    ) -> anyhow::Result<impl FnOnce() -> Session> {
+        use anyhow::{ensure, Context as _};
+        let old = current.agent_state.client();
+        let new = next.client();
+        let from = old.agent_handoff_native_binding()?;
+        let to = new.agent_handoff_native_binding()?;
+        let native = from.is_some() || to.is_some();
+        if native {
+            ensure!(
+                from == to && old.model_id().is_some() && old.model_id() == new.model_id(),
+                "{}",
+                crate::providers::NATIVE_ROUTE_REFUSAL
+            );
+            match (current.agent_state.session_store(), next.session_store()) {
+                // SDK conversations may intentionally run without an index.
+                (None, None) => {}
+                (Some(store), Some(target)) if std::ptr::eq(store, target) => {
+                    let key = from.context("missing original API configuration")?;
+                    let model = old.model_id().context("missing original model")?;
+                    store.switch_recorded_native_model(
+                        &current.id,
+                        next.cwd(),
+                        key,
+                        model,
+                        model,
+                        new.reasoning_effort(),
+                    )?;
+                }
+                _ => anyhow::bail!("the session index changed"),
+            }
+        }
+        // Take history and pending inputs only after the old engine drains.
+        Ok(move || {
+            let rebound = current.rebind_after_publication(next);
+            if !native {
+                rebound.index_opened();
+            }
+            rebound
+        })
+    }
+
     /// Switch an idle conversation to a new agent in the same workspace.
     /// The frontend must hold off submissions until the switch completes.
     /// Plan mode has its own checked handoff in [`Self::finish_planning`].
@@ -388,10 +435,11 @@ impl Conversation {
             "the project changed"
         );
         let (agent, engine, rx_event) = Self::prepare_agent(agent_state)?;
+        let handoff = Self::prepare_agent_handoff(current, agent)?;
         // Keep the locked writer alive while the old engine drains. Only
         // then take its final history and pending input into the new engine.
         self.shutdown().await;
-        *self = Self::launch(current.rebind_agent(agent), engine, rx_event);
+        *self = Self::launch(handoff(), engine, rx_event);
         Ok(())
     }
 
@@ -433,7 +481,8 @@ impl Conversation {
                 .context("could not save the new session")?;
             new
         } else {
-            current.rebind_agent(agent)
+            let handoff = Self::prepare_agent_handoff(current, agent)?;
+            handoff()
         };
         // No fallible operation remains once the planner has shut down.
         self.shutdown().await;
@@ -899,6 +948,158 @@ mod handoff_tests {
                 .unwrap();
         assert!(convo.is_pristine());
         convo.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_agent_handoff_needs_a_binding_for_any_native_transport() {
+        use crate::client::HttpClient;
+        use crate::session::store::SessionStore;
+
+        let unbound = || LlmClient::Http(HttpClient::inert_native_handoff_fixture("first", None));
+        let bound = |model| {
+            LlmClient::Http(HttpClient::inert_native_handoff_fixture(
+                model,
+                Some("anthropic-messages/handoff-fixture"),
+            ))
+        };
+        for (old, new) in [
+            // A model preference alone is not the immutable transport model.
+            (bound("first"), bound("second").with_model("first")),
+            (bound("second").with_model("first"), bound("first")),
+            (unbound(), LlmClient::new_null()),
+            (LlmClient::new_null(), unbound()),
+            (unbound(), unbound()),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(SessionStore::in_memory());
+            let agent =
+                |client| execution(client, tmp.path()).with_session_store(Arc::clone(&store));
+            let mut convo = Conversation::spawn_unchecked(agent(old));
+            let before = store.get(convo.session_id()).unwrap().unwrap();
+            let original = convo.session.upgrade().unwrap();
+            assert!(convo.rebind_agent(agent(new)).await.is_err());
+            assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+            let after = store.get(convo.session_id()).unwrap().unwrap();
+            assert_eq!(
+                (after.provider, after.model),
+                (before.provider, before.model)
+            );
+            convo.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn native_agent_handoff_does_not_select_a_model_even_when_empty() {
+        use crate::client::HttpClient;
+        use crate::session::store::SessionStore;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::in_memory());
+        let agent = |model| {
+            execution(
+                LlmClient::Http(HttpClient::inert_native_handoff_fixture(
+                    model,
+                    Some("anthropic-messages/handoff-fixture"),
+                )),
+                tmp.path(),
+            )
+            .with_session_store(Arc::clone(&store))
+        };
+        let mut convo = Conversation::spawn_unchecked(agent("first"));
+        let original = convo.session.upgrade().unwrap();
+        assert!(convo.is_pristine());
+        assert!(convo.rebind_agent(agent("second")).await.is_err());
+        assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        assert_eq!(
+            store.get(convo.session_id()).unwrap().unwrap().model,
+            "first"
+        );
+        convo.rebind_agent(agent("first")).await.unwrap();
+        convo.shutdown().await;
+
+        let mut planner = agent("first");
+        planner.planning = true;
+        let mut convo = Conversation::spawn_unchecked(planner);
+        let original_id = convo.session_id().to_owned();
+        let initial = convo.session.upgrade().unwrap();
+        initial.record(Message::user("A local planning note"));
+        let old_path = convo.transcript_path().to_owned();
+        let old_bytes = std::fs::read(&old_path).unwrap();
+        convo.finish_planning(agent("second"), true).await.unwrap();
+        assert_ne!(convo.session_id(), original_id);
+        assert!(convo.is_pristine());
+        assert_eq!(std::fs::read(old_path).unwrap(), old_bytes);
+        assert_eq!(store.get(&original_id).unwrap().unwrap().model, "first");
+        assert_eq!(
+            store.get(convo.session_id()).unwrap().unwrap().model,
+            "second"
+        );
+        convo.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_agent_handoff_preserves_the_recorded_model_or_leaves_the_handle_untouched() {
+        use crate::client::HttpClient;
+        use crate::session::store::SessionStore;
+
+        for planning in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path();
+            let client = |model| {
+                LlmClient::Http(HttpClient::inert_native_handoff_fixture(
+                    model,
+                    Some("anthropic-messages/handoff-fixture"),
+                ))
+            };
+            let store = Arc::new(SessionStore::in_memory());
+            let mut initial =
+                execution(client("first"), cwd).with_session_store(Arc::clone(&store));
+            initial.planning = planning;
+            let mut convo = Conversation::spawn_unchecked(initial);
+            let original = convo.session.upgrade().unwrap();
+            original.record(Message::user("A local handoff note"));
+            let path = convo.transcript_path().to_owned();
+            let before = std::fs::read(&path).unwrap();
+
+            for (model, target_store, allowed) in [
+                ("second", Arc::clone(&store), false),
+                ("first", Arc::new(SessionStore::in_memory()), false),
+                ("first", Arc::clone(&store), true),
+            ] {
+                let next =
+                    execution(client(model), cwd).with_session_store(Arc::clone(&target_store));
+                let result = if planning {
+                    convo.finish_planning(next, false).await
+                } else {
+                    convo.rebind_agent(next).await
+                };
+                assert_eq!(result.is_ok(), allowed, "{result:?}");
+                let bound = convo.session.upgrade().unwrap();
+                assert_eq!(Arc::ptr_eq(&original, &bound), !allowed);
+                assert_eq!(bound.agent_state.planning, planning && !allowed);
+                assert!(Arc::ptr_eq(&original.transcript, &bound.transcript));
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                let row = store.get(convo.session_id()).unwrap().unwrap();
+                assert_eq!(row.model, "first");
+                assert_eq!(
+                    row.provider.as_deref(),
+                    Some("anthropic-messages/handoff-fixture")
+                );
+                if !Arc::ptr_eq(&store, &target_store) {
+                    assert!(target_store.get(convo.session_id()).unwrap().is_none());
+                }
+            }
+            // Even an unchanged live model cannot register a missing row as a
+            // new session on a routine agent change.
+            let bound = convo.session.upgrade().unwrap();
+            store.delete(convo.session_id()).unwrap();
+            let next = execution(client("first"), cwd).with_session_store(Arc::clone(&store));
+            assert!(convo.rebind_agent(next).await.is_err());
+            assert!(Arc::ptr_eq(&bound, &convo.session.upgrade().unwrap()));
+            assert!(store.get(convo.session_id()).unwrap().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            convo.shutdown().await;
+        }
     }
 
     #[tokio::test]
