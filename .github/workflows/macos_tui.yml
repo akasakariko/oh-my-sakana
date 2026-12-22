@@ -111,13 +111,13 @@ jobs:
           $rustInfo
           python -V
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $witness = Join-Path $env:RUNNER_TEMP 'witness_worker_v2.py'
+          $witness = Join-Path $env:RUNNER_TEMP 'witness_worker_observe.py'
           $companion = Join-Path $env:RUNNER_TEMP 'witness_v2.py'
           python -B -c "import pathlib,subprocess,sys; [pathlib.Path(x).write_bytes(subprocess.check_output(['git','show','HEAD:cli/tests/'+pathlib.Path(x).name])) for x in sys.argv[1:]]" $witness $companion
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $witness).Hash.ToLowerInvariant()
           $companionDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $companion).Hash.ToLowerInvariant()
           Write-Host "Worker SHA-256: $digest; companion SHA-256: $companionDigest"
-          if ($digest -ne 'd1ecdf23ac2dbbde52f90cadb6d9bc727430f4b269bec804240348e94df0dec7' -or $companionDigest -ne '2b56043ad932d72c9b213850fc9de4b8c8286d024c56d048a326393989b64f4b') { throw 'Witness digest mismatch' }
+          if ($digest -ne '23e6cba4fadd6533a9ab0d7d06855879358770692187bd20406e56da2cade6b9' -or $companionDigest -ne '2b56043ad932d72c9b213850fc9de4b8c8286d024c56d048a326393989b64f4b') { throw 'Witness digest mismatch' }
           python -B -u $witness
           exit $LASTEXITCODE
