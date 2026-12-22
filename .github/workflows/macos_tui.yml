@@ -109,14 +109,14 @@ jobs:
           $rustInfo = & $rustc -vV
           if ($LASTEXITCODE -ne 0 -or $rustInfo -notcontains 'host: x86_64-pc-windows-msvc') { throw 'x64 MSVC rustc required' }
           $rustInfo
-          $source = Join-Path $env:RUNNER_TEMP 'relative_native.rs'
+          $source = Join-Path $env:RUNNER_TEMP 'relative_native_observe.rs'
           $leaf = Join-Path $env:RUNNER_TEMP 'windows_leaf.rs'
           python -B -c "import pathlib,subprocess,sys; [pathlib.Path(x).write_bytes(subprocess.check_output(['git','show','HEAD:cli/tests/oms220-relative/'+pathlib.Path(x).name])) for x in sys.argv[1:]]" $source $leaf
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant()
           $leafSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $leaf).Hash.ToLowerInvariant()
           Write-Host "relative witness SHA-256: $sha; actual leaf SHA-256: $leafSha"
-          if ($sha -ne '37f7c1f24367f448db367ff89e7a54446640659ae6708cbcd63bbda8e4f8ac91' -or $leafSha -ne '45be00c1a9a24c4f9c1db7d685bcf2d159a4c779becc58f7cc539043976a7f3c') { throw 'source digest mismatch' }
+          if ($sha -ne '23ae8a65b3eed674ca5d3fa124b72cdf883a5a3983b030ff1b62190a3e6519e8' -or $leafSha -ne '45be00c1a9a24c4f9c1db7d685bcf2d159a4c779becc58f7cc539043976a7f3c') { throw 'source digest mismatch' }
           $exe = Join-Path $env:RUNNER_TEMP 'oms220-relative-native.exe'
           & $rustc --edition 2024 -D warnings $source -o $exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
