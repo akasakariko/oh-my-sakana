@@ -1,7 +1,12 @@
 #!/bin/sh
 # Generate GitHub release notes for a tag from the local git history.
 #
-# Usage: release_notes.sh <tag> <owner/repo>
+# Usage: release_notes.sh <tag> <owner/repo> [published-tags-file]
+#
+# When a published-tags file is given (one tag per line), only those tags
+# are eligible baselines. A tag left behind by an interrupted run whose
+# release never published must not become the baseline, or the next
+# release would omit changes users never received.
 #
 # Changelog baseline, by channel:
 #   nightly  (vX.Y.Z-nightly.YYYYMMDD.N): previous nightly tag merged into
@@ -18,6 +23,7 @@ set -eu
 
 tag="$1"
 repo="$2"
+published="${3:-}"
 
 case "$tag" in
   *-nightly.*) channel=nightly ;;
@@ -31,9 +37,22 @@ sha="$(git rev-parse --verify 'HEAD^{commit}')"
 # tag being released. Tags on commits that are not ancestors of HEAD (for
 # example a later stable, when releasing from an older nightly commit) are
 # not eligible baselines.
+filter_published() {
+  if [ -z "$published" ]; then
+    cat
+    return
+  fi
+  while IFS= read -r candidate; do
+    if grep -Fqx "$candidate" "$published"; then
+      printf '%s\n' "$candidate"
+    fi
+  done
+}
+
 previous_tag() {
   git tag --merged HEAD --sort=-v:refname --list "$1" |
     grep -Fvx "$tag" |
+    filter_published |
     head -n 1
 }
 
@@ -42,6 +61,7 @@ stable_baseline() {
   git tag --merged HEAD --sort=-v:refname --list 'v*' |
     grep -Fvx "$tag" |
     grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' |
+    filter_published |
     head -n 1
 }
 

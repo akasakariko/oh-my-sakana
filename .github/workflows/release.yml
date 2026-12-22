@@ -365,8 +365,15 @@ jobs:
           # Changelog: nightly compares against the previous nightly (the
           # first nightly against the previous stable); stable compares
           # against the previous stable. See cli/release_notes.sh.
+          # Only published releases are changelog baselines; an orphan
+          # tag from an interrupted run must not hide unpublished changes.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+            --json tagName,isDraft \
+            --jq '.[] | select(.isDraft == false) | .tagName' \
+            > published-tags.txt
           sh .release-scripts/cli/release_notes.sh \
-            "$VERSION" "$GITHUB_REPOSITORY" > release-notes.md
+            "$VERSION" "$GITHUB_REPOSITORY" published-tags.txt \
+            > release-notes.md
           cat release-notes.md
           gh release create "$VERSION" dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.zip dist/*.zip.sha256 "$@" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \

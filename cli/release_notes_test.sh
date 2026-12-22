@@ -66,3 +66,16 @@ fi
 notes="$(sh "$script" v1.0.2-rc.1 owner/repo)"
 printf '%s\n' "$notes" | grep -Fx 'Channel: preview'
 printf '%s\n' "$notes" | grep -Fx 'Since v1.0.0:'
+
+# An orphan tag from an interrupted run (tagged, never published) must not
+# become the baseline when the published-tags list is provided.
+git checkout -q master 2>/dev/null || git checkout -q main
+commit "fifth change (#5)"
+git tag v1.1.1-nightly.20261223.1
+commit "sixth change (#6)"
+printf '%s\n' v1.0.0 v1.0.1-nightly.20261222.1 \
+  v1.0.1-nightly.20261222.2 v1.1.0 > published.txt
+notes="$(sh "$script" v1.1.1-nightly.20261223.2 owner/repo published.txt)"
+printf '%s\n' "$notes" | grep -Fx 'Since v1.0.1-nightly.20261222.2:'
+printf '%s\n' "$notes" | grep -F -- '- fifth change (#5)'
+printf '%s\n' "$notes" | grep -F -- '- sixth change (#6)'
