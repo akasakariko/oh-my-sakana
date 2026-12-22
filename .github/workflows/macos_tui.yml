@@ -109,15 +109,14 @@ jobs:
           $rustInfo = & $rustc -vV
           if ($LASTEXITCODE -ne 0 -or $rustInfo -notcontains 'host: x86_64-pc-windows-msvc') { throw 'x64 MSVC rustc required' }
           $rustInfo
-          python -V
+          $source = 'cli/tests/oms220-relative/relative_native.rs'
+          $leaf = 'cli/tests/oms220-relative/windows_leaf.rs'
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant()
+          $leafSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $leaf).Hash.ToLowerInvariant()
+          Write-Host "relative witness SHA-256: $sha; actual leaf SHA-256: $leafSha"
+          if ($sha -ne '37f7c1f24367f448db367ff89e7a54446640659ae6708cbcd63bbda8e4f8ac91' -or $leafSha -ne '45be00c1a9a24c4f9c1db7d685bcf2d159a4c779becc58f7cc539043976a7f3c') { throw 'source digest mismatch' }
+          $exe = Join-Path $env:RUNNER_TEMP 'oms220-relative-native.exe'
+          & $rustc --edition 2024 -D warnings $source -o $exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $witness = Join-Path $env:RUNNER_TEMP 'witness_worker_observe.py'
-          $companion = Join-Path $env:RUNNER_TEMP 'witness_v2.py'
-          python -B -c "import pathlib,subprocess,sys; [pathlib.Path(x).write_bytes(subprocess.check_output(['git','show','HEAD:cli/tests/'+pathlib.Path(x).name])) for x in sys.argv[1:]]" $witness $companion
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $witness).Hash.ToLowerInvariant()
-          $companionDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $companion).Hash.ToLowerInvariant()
-          Write-Host "Worker SHA-256: $digest; companion SHA-256: $companionDigest"
-          if ($digest -ne '23e6cba4fadd6533a9ab0d7d06855879358770692187bd20406e56da2cade6b9' -or $companionDigest -ne '2b56043ad932d72c9b213850fc9de4b8c8286d024c56d048a326393989b64f4b') { throw 'Witness digest mismatch' }
-          python -B -u $witness
+          & $exe
           exit $LASTEXITCODE
