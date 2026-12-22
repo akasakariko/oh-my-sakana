@@ -64,6 +64,10 @@ fn main() -> Result<()> {
     sakanacode_core::sandbox::enter()?;
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
+    // License notices must be readable offline, even if configuration is broken.
+    if matches!(args.command, Some(Command::ShowLicense)) {
+        return licenses::print().map_err(Into::into);
+    }
     if let Some(Command::Telemetry { cmd }) = args.command {
         if let Err(message) = telemetry::run(cmd) {
             // Validation failures are fixed diagnostics, even with backtraces enabled.
@@ -288,11 +292,11 @@ async fn run(args: Cli) -> Result<()> {
             | Command::Install
             | Command::Mcp { .. }
             | Command::Notes { .. }
-            | Command::Telemetry { .. },
+            | Command::Telemetry { .. }
+            | Command::ShowLicense,
         ) => {
             unreachable!("handled in main")
         }
-        Some(Command::ShowLicense) => licenses::print().map_err(Into::into),
         #[cfg(has_third_party_licenses)]
         Some(Command::ShowThirdPartyLicenses) => licenses::show(),
         Some(Command::Resume {
@@ -311,6 +315,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume,
                     allow_network,
@@ -328,6 +333,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume: tui::Resume::Fresh,
                     allow_network,
@@ -417,6 +423,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         spawn::require_catalog_effort(target, slug, level).await?;
     } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
         && requested.is_some()
+        && !target.is_chatgpt() // startup_catalog already fetched this account
         && target.needs_effort_catalog(slug, requested)
         && spawn::model_api_key(target).is_ok()
     {
@@ -667,7 +674,13 @@ fn resolve_model(
         .iter()
         .filter_map(Option::as_deref)
         .find(|e| !e.trim().is_empty());
-    let (effort, warning) = resolve_effort(&model, requested);
+    let (effort, warning) = match spawn::pending_effort(&model, requested) {
+        Some(detail) => (
+            requested.map(str::to_owned),
+            Some(format!("{model} · effort {detail}")),
+        ),
+        None => resolve_effort(&model, requested),
+    };
     (model, effort, named, warning)
 }
 

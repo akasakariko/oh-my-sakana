@@ -36,6 +36,22 @@ async fn run(agent: AgentState, script: &str) -> Result<String> {
 }
 
 #[tokio::test]
+async fn quickjs_reuses_compiled_module_but_not_guest_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let before = vm::compile().unwrap();
+    for _ in 0..2 {
+        let out = run(
+            agent(tmp.path()),
+            "globalThis.count = (globalThis.count || 0) + 1; return globalThis.count",
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "1");
+    }
+    assert!(std::ptr::eq(before, vm::compile().unwrap()));
+}
+
+#[tokio::test]
 async fn default_off_and_never_a_planner_tool() {
     let tmp = tempfile::tempdir().unwrap();
     for profile in [

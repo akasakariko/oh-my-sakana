@@ -2,13 +2,14 @@
 //! between them. Owns what the app cannot do itself — respawning the
 //! session, and full-screen flows such as the session selector and editor.
 
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use crossterm::event::Event as CtEvent;
-use sakanacode_core::client::LlmClient;
+use sakanacode_core::client::{LlmClient, LlmError};
 use sakanacode_core::protocol::Event;
 use sakanacode_core::providers::Quota;
 use sakanacode_core::session::client::{Conversation, EventDetails};
@@ -17,14 +18,14 @@ use sakanacode_core::session::OpenSessionError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::app::{App, Block, Request};
+use super::app::{App, Block, ProviderBlock, Request};
 use super::notice::Notice;
 use super::program_resume;
 use super::progress;
-use super::render::{draw_exit_frame_at, draw_frame_at, Screen};
+use super::render::{draw_exit_frame_at, draw_frame_at, draw_fullscreen, Screen};
 use super::session_picker;
 use super::status;
-use super::terminal::{AltScreen, RawGuard, TerminalGuard};
+use super::terminal::{draw_chat_synced, AltScreen, RawGuard, TerminalGuard, Tui};
 use super::theme;
 use crate::cli::{self, PermissionMode};
 use crate::mcp_admission::{McpAdmission, PolicyDenial};
@@ -37,6 +38,12 @@ struct Runtime {
     mcp_profile: McpAdmission,
     convo: Conversation,
     screen: Screen,
+    /// Only owned by interactive fullscreen chat. Pickers can temporarily
+    /// paint the same physical buffer, invalidating this terminal's diff.
+    fullscreen: Option<Tui>,
+    /// Preserve the requested display, not a temporary non-TTY fallback.
+    explicit_classic: bool,
+    repaint_fullscreen: bool,
     size: (u16, u16),
     guard: RawGuard,
     /// Borrowed alternate screen while the Ctrl+O tool viewer is open.
@@ -222,7 +229,7 @@ impl Runtime {
             (true, false) => {
                 // Wipe the tail before the alt screen takes over; returning
                 // from Ctrl+O repaints it cleanly from the same row.
-                self.screen.erase_tail(&mut std::io::stdout().lock())?;
+                self.erase_classic_tail()?;
                 self.alt = Some(AltScreen::enter()?);
             }
             (false, true) => self.close_alt(),
@@ -245,8 +252,23 @@ impl Runtime {
     fn close_alt(&mut self) {
         self.alt = None;
         self.resize_hold = None;
-        self.screen.reset();
+        self.invalidate_chat();
         self.refresh_size();
+    }
+
+    fn erase_classic_tail(&mut self) -> Result<()> {
+        if self.fullscreen.is_none() {
+            self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        }
+        Ok(())
+    }
+
+    /// After a picker, editor or suspend, no prior cells or consent cues
+    /// can be assumed to describe what's actually visible.
+    fn invalidate_chat(&mut self) {
+        self.screen.reset();
+        self.repaint_fullscreen = true;
+        self.painted_update = None;
     }
 
     /// One chat frame, unless a resize debounce is holding repaints.
@@ -255,16 +277,33 @@ impl Runtime {
             Some(until) if std::time::Instant::now() < until => Ok(()),
             _ => {
                 self.resize_hold = None;
-                draw_frame_at(
-                    &mut self.app,
-                    &mut self.screen,
-                    &mut std::io::stdout().lock(),
-                    self.size,
-                )?;
-                self.painted_update = self.app.update_selection().map(|selection| UpdatePaint {
-                    size: self.size,
-                    selection,
-                });
+                let size = if let Some(terminal) = &mut self.fullscreen {
+                    if self.repaint_fullscreen {
+                        terminal.clear()?;
+                        self.repaint_fullscreen = false;
+                    }
+                    let app = &mut self.app;
+                    let mut size = self.size;
+                    draw_chat_synced(terminal, |frame| {
+                        let area = frame.area();
+                        size = (area.width, area.height);
+                        app.check_update_viewport(size);
+                        draw_fullscreen(app, frame);
+                    })?;
+                    size
+                } else {
+                    draw_frame_at(
+                        &mut self.app,
+                        &mut self.screen,
+                        &mut std::io::stdout().lock(),
+                        self.size,
+                    )?;
+                    self.size
+                };
+                self.painted_update = self
+                    .app
+                    .update_selection()
+                    .map(|selection| UpdatePaint { size, selection });
                 Ok(())
             }
         }
@@ -382,7 +421,7 @@ impl Runtime {
                 // Whatever the terminal holds now, it may not be ours.
                 Some(()) => {
                     self.advertised = None;
-                    self.screen.reset();
+                    self.invalidate_chat();
                     if let Some(alt) = &mut self.alt {
                         let _ = alt.clear();
                     }
@@ -452,6 +491,51 @@ impl Runtime {
                     self.side_request = Some(self.convo.side_question(question, activity));
                 }
             }
+            Request::CheckNativeRoute(model, effort) => {
+                let route = sakanacode_core::providers::selection(&model)
+                    .ok()
+                    .filter(|(p, _)| p.is_anthropic())
+                    .map(|(p, _)| p.session_key());
+                if self.convo.permits_native_configuration(route.as_deref()) {
+                    self.app.apply_model_pick_after_route_check(model, effort);
+                } else {
+                    self.app.note(format!(
+                        "· {}",
+                        sakanacode_core::providers::NATIVE_ROUTE_REFUSAL
+                    ));
+                }
+            }
+            Request::SwitchNativeModel(model, effort) => {
+                let mut next = self.app.client_settings();
+                next.model = model.clone();
+                next.model_named = true;
+                next.effort.clone_from(&effort);
+                next.pending_login = None;
+                let switched = async {
+                    let (provider, slug) = sakanacode_core::providers::selection(&model)?;
+                    anyhow::ensure!(
+                        provider.offers_live_native_model(slug),
+                        "the model is not in the live catalog"
+                    );
+                    let agent = self.agent_state_for(super::client(&next)?);
+                    self.convo.switch_public_native_model(agent).await
+                }
+                .await;
+                match switched {
+                    Ok(()) => {
+                        self.app.restore_settings(next);
+                        self.quota_rx = None;
+                        self.app.rebind(self.convo.submitter());
+                        self.app.note(format!("· Model → {model}"));
+                        if let Err(error) = crate::prefs::save(&model, effort.as_deref()) {
+                            self.app.note(format!("· Switched this conversation; saving the default failed: {error:#}"));
+                        }
+                    }
+                    Err(error) => self.app.note(format!(
+                        "· This chat stays on its current Anthropic model. {error}"
+                    )),
+                }
+            }
             Request::Restart => {
                 self.quota_rx = None;
                 self.respawn_with(self.client()?).await;
@@ -482,20 +566,31 @@ impl Runtime {
             Request::Update(version) => {
                 // Manual update owns stdout/stderr for download progress. Resume
                 // this same session regardless of the install outcome.
-                self.screen.erase_tail(&mut std::io::stdout().lock())?;
+                self.erase_classic_tail()?;
                 self.input.pause();
                 super::terminal::restore();
                 let result = crate::update::install_confirmed(&version).await;
                 let resumed = self.guard.resume();
                 self.input.resume();
                 resumed?;
-                self.screen.reset();
+                self.invalidate_chat();
                 self.refresh_size();
                 self.app
                     .note(crate::update::install_notice(&version, result));
             }
             Request::Clear => self.clear()?,
-            Request::Resume => self.resume().await?,
+            Request::Resume => {
+                self.select_session(session_picker::Context::InSession)
+                    .await?
+            }
+            Request::Archive => {
+                self.select_session(session_picker::Context::Archive)
+                    .await?
+            }
+            Request::Restore => {
+                self.select_session(session_picker::Context::Restore)
+                    .await?
+            }
             Request::Fork => self.fork().await?,
             Request::Rewind(source, point) => self.rewind(&source, &point).await?,
             Request::Edit(seed) => self.edit(&seed)?,
@@ -517,6 +612,76 @@ impl Runtime {
                     format!("Shell job #{id} is not active in this session.")
                 });
             }
+            Request::RefreshEffort(args) => {
+                let model = self.app.client_settings().model;
+                let (provider, slug) = sakanacode_core::providers::selection(&model)?;
+                let result = {
+                    let mut guard = self.open_provider_panel()?;
+                    super::login::wait(
+                        &mut guard,
+                        &mut self.term_rx,
+                        "Loading ChatGPT reasoning levels · esc cancel",
+                        async {
+                            sakanacode_core::model_catalog::refresh_provider(provider)
+                                .await
+                                .map_err(anyhow::Error::from)
+                        },
+                    )
+                    .await
+                };
+                self.close_provider_panel();
+                match result {
+                    Ok(Some(ids)) if ids.iter().any(|id| id == slug) => {
+                        self.app.catalog_arrived(&provider.id);
+                        if let Some(block) = self.app.effort_refreshed(&args) {
+                            // Keep this session's locked writer and history. A
+                            // deferred resume must not fall back to a fresh ID.
+                            let rebound = async {
+                                let agent = self.agent_state()?;
+                                self.convo.rebind_agent(agent).await
+                            }
+                            .await;
+                            match rebound {
+                                Ok(()) => {
+                                    self.quota_rx = None;
+                                    self.app.rebind(self.convo.submitter());
+                                }
+                                Err(error) => {
+                                    self.app.provider_blocked = Some(block);
+                                    self.app.note(format!(
+                                        "· Could not bind the saved destination: {error:#}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        self.app.seed_catalog();
+                        let message =
+                            format!("{model} is no longer available — run /model to pick another");
+                        self.app.provider_blocked =
+                            Some(ProviderBlock::ChooseModel(message.clone()));
+                        self.app.note(format!("· {message}"));
+                    }
+                    Ok(None) => self.app.note("· Effort refresh cancelled".into()),
+                    Err(error) if crate::needs_chatgpt_login(&error) => {
+                        let message = "ChatGPT authorization is required. Use /login or /model to choose another provider.";
+                        self.app.provider_blocked =
+                            Some(ProviderBlock::ChooseModel(message.into()));
+                        self.app.note(format!("· {message}"));
+                    }
+                    Err(error) if !transient_catalog_failure(&error) => {
+                        // Includes a successful catalog response with no available models.
+                        let message = format!("Could not confirm {model}: {error}. Use /model to choose a destination.");
+                        self.app.provider_blocked =
+                            Some(ProviderBlock::ChooseModel(message.clone()));
+                        self.app.note(format!("· {message}"));
+                    }
+                    Err(_) => self.app.note(format!(
+                        "· Could not load reasoning levels for {model} — run /effort to retry"
+                    )),
+                }
+            }
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
@@ -529,18 +694,29 @@ impl Runtime {
         Ok(())
     }
 
-    async fn login(&mut self, direct: Option<bool>) -> Result<()> {
-        use super::login::{api_key, choose, Target};
-        use sakanacode_core::{model_catalog, providers};
+    fn open_provider_panel(&mut self) -> Result<AltScreen> {
         if self.alt.is_some() {
             self.close_alt();
         }
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        self.erase_classic_tail()?;
+        AltScreen::enter()
+    }
+
+    fn close_provider_panel(&mut self) {
+        // Confirmation on the temporary screen must not submit the composer.
+        self.input.pause();
+        while self.term_rx.try_recv().is_ok() {}
+        self.input.resume();
+        self.resize_hold = None;
+        self.invalidate_chat();
+        self.refresh_size();
+    }
+
+    async fn login(&mut self, direct: Option<bool>) -> Result<()> {
+        use super::login::{api_key, choose, Target};
+        use sakanacode_core::{model_catalog, providers};
         let result = {
-            // Borrow the alternate screen while RawGuard keeps raw mode,
-            // bracketed paste, stderr redirection, and main-screen keyboard
-            // flags active.
-            let mut guard = AltScreen::enter()?;
+            let mut guard = self.open_provider_panel()?;
             async {
                 let target = match direct {
                     Some(_) => Target::ChatGpt,
@@ -564,9 +740,9 @@ impl Runtime {
                             .is_ok_and(|(current, _)| current.id == provider.id);
                         let stored = api_key(&mut guard, &mut self.term_rx, &provider).await?;
                         if same_provider || self.app.signed_out() {
-                            self.app.provider_blocked = Some(
+                            self.app.provider_blocked = Some(ProviderBlock::ChooseModel(
                                 "Use /model to select a model before sending a prompt.".into(),
-                            );
+                            ));
                         }
                         // Only a catalog GET, never an inference call. Don't print
                         // provider-supplied error bodies next to credential prompts.
@@ -593,13 +769,7 @@ impl Runtime {
             }
             .await
         };
-        // Confirmation on the temporary screen must not submit the composer.
-        self.input.pause();
-        while self.term_rx.try_recv().is_ok() {}
-        self.input.resume();
-        self.resize_hold = None;
-        self.screen.reset();
-        self.refresh_size();
+        self.close_provider_panel();
         match result {
             Ok(message) => self.app.note(format!("· {message}")),
             Err(error) => self.app.note(format!("· {error:#}. Retry with /login")),
@@ -683,7 +853,12 @@ impl Runtime {
     /// and forgets the painted state, so the next draw flushes that banner as
     /// the fresh header from the top row.
     fn clear(&mut self) -> Result<()> {
-        self.screen.hard_clear(&mut std::io::stdout().lock())?;
+        if self.fullscreen.is_some() {
+            // Reset only the alternate viewport, never purge the user's shell.
+            self.invalidate_chat();
+        } else {
+            self.screen.hard_clear(&mut std::io::stdout().lock())?;
+        }
         self.convo = self.spawn(self.client()?);
         self.app.set_session_id(self.convo.session_id().to_string());
         self.app.rebind(self.convo.submitter());
@@ -696,7 +871,7 @@ impl Runtime {
     /// Nothing is sent here: the composer is the user's prompt, and Enter is
     /// what sends it.
     fn edit(&mut self, seed: &str) -> Result<()> {
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        self.erase_classic_tail()?;
         self.input.pause();
         super::terminal::restore();
         let outcome = super::editor::open_editor(seed);
@@ -705,7 +880,7 @@ impl Runtime {
         while self.term_rx.try_recv().is_ok() {}
         self.input.resume();
         self.resize_hold = None;
-        self.screen.reset();
+        self.invalidate_chat();
         self.refresh_size();
         resume_res?;
         match outcome {
@@ -719,11 +894,37 @@ impl Runtime {
     /// whatever it returns.
     ///
     /// The alternate screen keeps the selector out of the scrollback.
-    async fn resume(&mut self) -> Result<()> {
-        let sessions = crate::sessions::list_sessions(&self.store, self.app.cwd());
-        if sessions.is_empty() {
+    async fn select_session(&mut self, context: session_picker::Context) -> Result<()> {
+        use sakanacode_core::session_archive::{self, Location};
+        use session_picker::Context as Purpose;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if matches!(context, Purpose::Archive | Purpose::Restore) {
             self.app
-                .note("· No past sessions in this workspace yet".to_string());
+                .note("· Session archive and restore currently require Linux or macOS.".to_owned());
+            return Ok(());
+        }
+        let mut sessions = match context {
+            Purpose::Restore => match crate::sessions::list_archived(&self.store, self.app.cwd()) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    self.app.note(format!("· Could not list archives: {e}"));
+                    return Ok(());
+                }
+            },
+            _ => crate::sessions::list_sessions(&self.store, self.app.cwd()),
+        };
+        if context == Purpose::Archive {
+            sessions.retain(|s| s.transcript.id != self.convo.session_id());
+        }
+        if sessions.is_empty() {
+            self.app.note(
+                match context {
+                    Purpose::Archive => "· No other sessions in this workspace to archive",
+                    Purpose::Restore => "· No archived sessions in this workspace",
+                    _ => "· No past sessions in this workspace yet",
+                }
+                .to_owned(),
+            );
             return Ok(());
         }
         // Wipe the tail before the alt screen takes over: left in place, the
@@ -732,7 +933,7 @@ impl Runtime {
         if self.alt.is_some() {
             self.close_alt();
         }
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        self.erase_classic_tail()?;
         let picked = {
             let mut guard = AltScreen::enter()?;
             session_picker::run(
@@ -740,7 +941,7 @@ impl Runtime {
                 &mut self.term_rx,
                 sessions,
                 Some(self.convo.session_id().to_string()),
-                session_picker::Context::InSession,
+                context,
                 &self.workspace_label,
             )
             .await
@@ -751,8 +952,26 @@ impl Runtime {
         while self.term_rx.try_recv().is_ok() {}
         self.input.resume();
         self.resize_hold = None;
-        self.screen.reset();
+        self.invalidate_chat();
         self.refresh_size();
+        if let Purpose::Archive | Purpose::Restore = context {
+            match picked? {
+                session_picker::Picked::Session(id) => {
+                    let (target, verb) = if context == Purpose::Archive {
+                        (Location::Archived, "archived")
+                    } else {
+                        (Location::Active, "restored")
+                    };
+                    match session_archive::set_location(self.app.cwd(), &id, target) {
+                        Ok(())=> self.app.note(format!("· Session {id} {verb}")),
+                        Err(e)=> self.app.note(format!("· Could not confirm session {id} {verb}: {e}. Check /restore or /resume before retrying.")),
+                    }
+                }
+                session_picker::Picked::Quit => self.app.should_quit = true,
+                session_picker::Picked::Cancelled => (),
+            }
+            return Ok(());
+        }
         match resumption(picked?, self.convo.session_id()) {
             Resumption::AlreadyHere => {
                 self.app.note("· Already on this session".to_string());
@@ -762,10 +981,12 @@ impl Runtime {
             // a session picker is not a terminal clear request.
             Resumption::Switch(id) => {
                 let opened = async {
-                    let mut settings =
-                        self.app
-                            .client_settings()
-                            .for_session(&self.store, &id, false)?;
+                    let mut settings = self.app.client_settings().for_session(
+                        &self.store,
+                        &id,
+                        false,
+                        &self.cwd,
+                    )?;
                     let unknown = ClientSettings::needs_destination(&self.store, &id)?;
                     let client = if unknown {
                         LlmClient::new_null()
@@ -788,7 +1009,8 @@ impl Runtime {
                             self.app.note(format!("· {warning}"));
                         }
                         if unknown {
-                            self.app.provider_blocked = Some(LEGACY_DESTINATION.into());
+                            self.app.provider_blocked =
+                                Some(ProviderBlock::ChooseModel(LEGACY_DESTINATION.into()));
                             self.app.note(format!("· {LEGACY_DESTINATION}"));
                         }
                     }
@@ -928,6 +1150,9 @@ impl Runtime {
         );
         let mut argv = vec![program.to_str()?.to_owned()];
         argv.extend(args?);
+        if self.explicit_classic {
+            argv.push("--classic".into());
+        }
         Some(argv)
     }
 
@@ -940,9 +1165,9 @@ impl Runtime {
         let Some(request) = self.convo.mcp_approval() else {
             return Ok(());
         };
-        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        self.erase_classic_tail()?;
         let result = super::mcp_approval::review(&self.convo, request, &mut self.term_rx).await;
-        self.screen.reset();
+        self.invalidate_chat();
         self.refresh_size();
         if let Some(message) = result? {
             self.app.note(message.to_string());
@@ -968,7 +1193,8 @@ impl Runtime {
                     Flow::Quit => return Ok(()),
                 }
             }
-            if let Some(request) = self.app.take_request() {
+            // A refreshed /effort command may immediately apply a level and request a restart.
+            while let Some(request) = self.app.take_request() {
                 self.handle(request).await?;
             }
         }
@@ -982,12 +1208,15 @@ impl Runtime {
         if self.alt.is_some() {
             self.close_alt();
         }
-        let _ = draw_exit_frame_at(
-            &mut self.app,
-            &mut self.screen,
-            &mut std::io::stdout().lock(),
-            self.size,
-        );
+        if self.fullscreen.is_none() {
+            let _ = draw_exit_frame_at(
+                &mut self.app,
+                &mut self.screen,
+                &mut std::io::stdout().lock(),
+                self.size,
+            );
+        }
+        drop(self.fullscreen);
         drop(self.convo);
         drop(self.guard);
         self.app
@@ -1013,6 +1242,20 @@ fn interactive_agent(
 /// provider's credentials or prevent resuming a working session.
 const LEGACY_DESTINATION: &str = "This legacy conversation has no recorded provider. Use /model provider/model to choose where its history may be sent.";
 
+fn transient_catalog_failure(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<LlmError>(),
+        Some(
+            LlmError::Transport(_)
+                | LlmError::Timeout { .. }
+                | LlmError::Http {
+                    status: 408 | 429 | 500..=599,
+                    ..
+                }
+        )
+    )
+}
+
 async fn prepare_client(settings: &mut ClientSettings, fresh: bool) -> Result<LlmClient> {
     settings.prepare_destination(fresh).await?;
     let client = super::client(settings)?;
@@ -1034,11 +1277,16 @@ pub(crate) async fn run(
     store: Arc<SessionStore>,
 ) -> Result<()> {
     let super::Launch {
+        classic,
         mcp_profile,
         resume,
         allow_network,
         json,
     } = launch;
+    // Requiring *both* ends to be terminals matters: a redirected stdout
+    // must never receive alternate-screen escapes, even with a live stdin.
+    let use_fullscreen =
+        !classic && !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     theme::init();
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     anyhow::ensure!(
@@ -1068,7 +1316,7 @@ pub(crate) async fn run(
                 super::Resume::Fresh
             } else {
                 let mut picker_guard = TerminalGuard::new()?;
-                input = Some(super::input::spawn_thread(term_tx.clone()));
+                input = Some(super::input::spawn_thread(term_tx.clone(), use_fullscreen));
                 let picked = session_picker::run(
                     &mut picker_guard,
                     &mut term_rx,
@@ -1103,30 +1351,59 @@ pub(crate) async fn run(
     };
     let mut settings = match &resume {
         super::Resume::Session(id) | super::Resume::Fork(id) => {
-            settings.for_session(&store, id, settings.resume_override)?
+            settings.for_session(&store, id, settings.resume_override, &cwd)?
         }
         _ => settings,
     };
     let fresh = matches!(&resume, super::Resume::Fresh);
+    // A transient catalog failure can defer validation, not destination
+    // selection. A resume may only retry the binding and wire model actually
+    // recorded for this session, never a launch default or explicit rebind.
+    let catalog_binding = match sakanacode_core::providers::selection(&settings.model) {
+        Ok((p, slug)) if p.is_chatgpt() => match &resume {
+            super::Resume::Fresh => Some(p.session_key()),
+            super::Resume::Session(id) if !settings.resume_override && !unknown => store
+                .get(id)?
+                .filter(|row| !slug.is_empty() && row.model == slug && row.id == *id)
+                .and_then(|row| row.provider)
+                .filter(|binding| *binding == p.session_key()),
+            _ => None,
+        },
+        _ => None,
+    };
     let (client, provider_error) = if unknown {
         settings.pending_login = None;
-        (LlmClient::new_null(), Some(LEGACY_DESTINATION.into()))
+        (
+            LlmClient::new_null(),
+            Some(ProviderBlock::ChooseModel(LEGACY_DESTINATION.into())),
+        )
     } else {
-        match prepare_client(&mut settings, fresh).await {
-            Ok(client) => (client, None),
-            Err(error) if fresh => {
-                if sakanacode_core::providers::selection(&settings.model)
-                    .is_ok_and(|(p, _)| p.is_chatgpt()) && crate::needs_chatgpt_login(&error)
-                {
+        match (prepare_client(&mut settings, fresh).await, catalog_binding) {
+            (Ok(client), _) => (client, None),
+            (Err(error), Some(binding)) if settings.pending_login.is_none()
+                && error.is::<spawn::ChatGptCatalogError>()
+                && transient_catalog_failure(&error) => {
+                let block = ProviderBlock::ChatGptCatalog {
+                    model: settings.model.clone(),
+                    binding,
+                    message: format!("Provider unavailable: {error:#}. Use /effort to retry loading the catalog or /model to choose another provider."),
+                };
+                (LlmClient::new_null(), Some(block))
+            }
+            (Err(error), _) if fresh => {
+                let chatgpt = sakanacode_core::providers::selection(&settings.model)
+                    .is_ok_and(|(p, _)| p.is_chatgpt());
+                if chatgpt && crate::needs_chatgpt_login(&error) {
                     settings.pending_login.get_or_insert_with(|| crate::prefs::ModelPrefs {
                         model: settings.model_named.then(|| settings.model.clone()),
                         reasoning_effort: settings.effort.clone(),
                         ..Default::default()
                     });
                 }
-                (LlmClient::new_null(), Some(format!("Provider unavailable: {error:#}. Use /model to choose another provider, or configure the account and retry.")))
+                let block = ProviderBlock::ChooseModel(format!("Provider unavailable: {error:#}. Use /model to choose another provider, or configure the account and retry."));
+                (LlmClient::new_null(), Some(block))
             }
-            Err(error) => anyhow::bail!("cannot resume with the saved destination: {error:#}. Restore its credentials or explicitly use --model provider/model."),
+            (Err(error), _) => anyhow::bail!("cannot resume with the saved destination: {error:#}. Restore its credentials or explicitly use --model provider/model."),
         }
     };
 
@@ -1164,7 +1441,14 @@ pub(crate) async fn run(
     })?;
     let session_id = convo.session_id().to_string();
 
-    let guard = RawGuard::new()?;
+    let guard = RawGuard::new(use_fullscreen)?;
+    let fullscreen = if use_fullscreen {
+        Some(Tui::new(ratatui::backend::CrosstermBackend::new(
+            std::io::stdout(),
+        ))?)
+    } else {
+        None
+    };
     let input = match input {
         Some(input) => {
             // Drain any stray key release or double-Esc from closing the
@@ -1173,7 +1457,7 @@ pub(crate) async fn run(
             input.resume();
             input
         }
-        None => super::input::spawn_thread(term_tx.clone()),
+        None => super::input::spawn_thread(term_tx.clone(), use_fullscreen),
     };
 
     let (selected, _) = sakanacode_core::providers::selection(&settings.model)?;
@@ -1189,6 +1473,7 @@ pub(crate) async fn run(
         settings,
         Arc::clone(&store),
     );
+    app.set_fullscreen(use_fullscreen);
     // Before the notes below: the replay resets the transcript, so anything
     // committed first would be wiped.
     if matches!(resume, super::Resume::Session(_)) {
@@ -1229,6 +1514,9 @@ pub(crate) async fn run(
         mcp_profile,
         convo,
         screen: Screen::new(),
+        fullscreen,
+        explicit_classic: classic,
+        repaint_fullscreen: true,
         size,
         guard,
         alt: None,

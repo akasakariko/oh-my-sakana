@@ -189,14 +189,14 @@ impl Client {
                 .is_none_or(|p| p.supports_web_search(&self.model))
     }
 
-    /// The reasoning effort in force, if any (set via
-    /// [`LlmClient::with_reasoning_effort`]).
+    /// The reasoning preference set via [`LlmClient::with_reasoning_effort`].
+    /// Providers may omit a preference that the current model does not advertise.
     pub fn reasoning_effort(&self) -> Option<&str> {
         self.reasoning_effort.as_deref()
     }
 
-    /// Carried in the request body as `reasoning: {effort}`; a blank value
-    /// omits the field so the provider's own default applies.
+    /// Configure `reasoning: {effort}`. A blank value leaves the provider
+    /// default; ChatGPT also omits levels not verified by the account catalog.
     pub fn with_reasoning_effort(mut self, effort: &str) -> Self {
         self.reasoning_effort = (!effort.trim().is_empty()).then(|| effort.trim().to_owned());
         self
@@ -204,6 +204,13 @@ impl Client {
 
     fn request_effort(&self) -> Option<Cow<'_, str>> {
         let requested = self.reasoning_effort.as_deref()?;
+        if matches!(self.auth, Auth::ChatGpt) {
+            // A saved preference can outlive discovery or a change in account models.
+            return crate::chatgpt::reasoning_efforts(&self.model)?
+                .iter()
+                .any(|level| level == requested)
+                .then_some(Cow::Borrowed(requested));
+        }
         self.preset.map_or(Some(Cow::Borrowed(requested)), |p| {
             p.request_effort(&self.model, requested)
         })

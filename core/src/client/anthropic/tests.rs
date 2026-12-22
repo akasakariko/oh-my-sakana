@@ -121,6 +121,28 @@ impl LlmStreamHandler for Sink {
 }
 
 #[test]
+fn public_history_with_interleaved_tool_text_is_not_marked_for_switch() {
+    let mut events = vec![
+        start(),
+        open(0, text_block("before")),
+        close(0),
+        open(1, call("read-1", "read_file")),
+        fragment(1, r#"{"path":"a"}"#),
+        close(1),
+    ];
+    let mut canonical = events.clone();
+    canonical.extend([terminal("tool_use"), stop()]);
+    assert!(complete(&canonical, Some(ORIGIN)).unwrap().public_only);
+    events.extend([
+        open(2, text_block("after")),
+        close(2),
+        terminal("tool_use"),
+        stop(),
+    ]);
+    assert!(!complete(&events, Some(ORIGIN)).unwrap().public_only);
+}
+
+#[test]
 fn streams_text_and_reports_absolute_usage_across_trailers() {
     let signals = Arc::new(Mutex::new(Signals::default()));
     let mut a = fixture(Sink(Arc::clone(&signals)), MODEL, Some(ORIGIN));

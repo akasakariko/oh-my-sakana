@@ -398,7 +398,7 @@ pub(super) async fn stream<H: LlmStreamHandler>(
         }
         Ok(done
             .reply
-            .with_anthropic_replay(done.replay, options.thinking))
+            .with_anthropic_replay(done.replay, options.thinking, done.public_only))
     })
     .await
 }

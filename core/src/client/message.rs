@@ -35,6 +35,10 @@ impl From<Option<super::anthropic::Thinking>> for AnthropicToolMode {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AnthropicState {
+    /// Set only for fully decoded, public-only native responses. A missing
+    /// marker on an older transcript does not grant same-chat portability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) public_only: bool,
     /// Never logged, forwarded to middleware, or included in a generic payload.
     #[serde(skip)]
     pub(super) replay: Option<std::sync::Arc<super::anthropic::Replay>>,
@@ -47,6 +51,34 @@ pub struct AnthropicState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) empty_end: Option<super::anthropic::EmptyEnd>,
 }
+/// An observation made by the live host, not a receipt from the transcript
+/// or from a plugin. The status belongs only to the monitored process.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShellProcessObservation {
+    pub(crate) tool: &'static str,
+    pub(crate) monitored_status: i32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HistoricalShellReturn {
+    pub(crate) observed: ShellProcessObservation,
+    pub(crate) binding: String,
+    pub(crate) model: String,
+}
+
+impl HistoricalShellReturn {
+    pub(crate) fn projection_label(&self, model: &str, origin: Option<&str>) -> Option<String> {
+        let same_binding = origin
+            .and_then(|origin| origin.strip_prefix(&self.binding))
+            .and_then(|suffix| suffix.strip_prefix('/'))
+            == Some(model);
+        (same_binding && model != self.model).then(|| format!(
+            "Historical shell tool result. Monitored process status: {}. This does not verify build/test success or process-tree completion.",
+            self.observed.monitored_status
+        ))
+    }
+}
+
 /// One message in the conversation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields = nullable)]
@@ -81,6 +113,11 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub(crate) tool_interruption: Option<crate::protocol::ToolInterruption>,
+    /// Available throughout the live session, including an in-process model
+    /// rebind. Saved transcripts retain the original output, not this witness.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) historical_shell_return: Option<HistoricalShellReturn>,
     /// Exact output items returned by the Responses API.
     ///
     /// Replaying these keeps reasoning and function-call context intact
@@ -129,12 +166,26 @@ pub struct Message {
 impl Message {
     pub(super) fn anthropic_state(&self) -> &AnthropicState {
         static EMPTY: AnthropicState = AnthropicState {
+            public_only: false,
             replay: None,
             requires_private_replay: false,
             tool_mode: None,
             empty_end: None,
         };
         self.anthropic.as_deref().unwrap_or(&EMPTY)
+    }
+
+    /// No opaque state, hidden blocks, or proof-dependent completion. This
+    /// classifies history for explicit model changes, not authorization.
+    pub(crate) fn is_public_native_response(&self) -> bool {
+        let state = self.anthropic_state();
+        state.public_only
+            && !state.requires_private_replay
+            && state.empty_end.is_none()
+            && state
+                .replay
+                .as_ref()
+                .is_none_or(|r| !r.has_private_blocks())
     }
 
     pub fn system<S: Into<String>>(content: S) -> Self {
@@ -383,6 +434,7 @@ impl Reply {
         mut self,
         replay: Option<super::anthropic::Replay>,
         mode: Option<super::anthropic::Thinking>,
+        public_only: bool,
     ) -> Self {
         let tool_mode = self
             .message
@@ -390,8 +442,9 @@ impl Reply {
             .as_ref()
             .filter(|c| !c.is_empty())
             .map(|_| AnthropicToolMode::from(mode));
-        if replay.is_some() || tool_mode.is_some() {
+        if public_only || replay.is_some() || tool_mode.is_some() {
             self.message.anthropic = Some(Box::new(AnthropicState {
+                public_only,
                 requires_private_replay: replay
                     .as_ref()
                     .is_some_and(super::anthropic::Replay::has_private_blocks),

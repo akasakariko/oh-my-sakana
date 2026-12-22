@@ -115,12 +115,29 @@ running turn to stop.
 | `SAKANA_CHATGPT_ACCOUNT` | Local account label for ChatGPT sign-in and requests (default `default`). |
 | `SAKANA_API_KEY` | Key for the default Sakana API. `LlmClient::from_env` can fall back to a stored key for the bundled endpoint. The CLI reads API keys from the environment. |
 | `SAKANA_MODEL` | Model ID or `provider/model`. |
-| `SAKANA_REASONING_EFFORT` | Default reasoning effort. |
+| `SAKANA_REASONING_EFFORT` | Preferred reasoning effort, when supported by the selected model. |
 | `SAKANA_MAX_RETRIES` | Overrides the default retry budget. |
+
+For a ChatGPT subscription, `LlmClient::from_env()` does not fetch model capabilities.
+If your frontend needs to send a specific reasoning level, call
+`model_catalog::refresh_provider(provider).await?` for the selected account's
+provider first. Use the provider from an explicit `SAKANA_MODEL` reference if
+set, otherwise `providers::active()`. The client retains the configured effort,
+but omits it from requests unless the live catalog advertises that level for
+the selected model. The provider then uses its default.
 
 When building the core, `SAKANA_CODE_BUILD_EMBED_MODULES` (colon-separated
 directories) adds prebuilt components to the embedded set; relative paths
 resolve from the `core/` crate root, and absolute paths are used as they are.
+
+## Wasm runtime compatibility
+
+OMS uses the Wasmtime 48 LTS runtime. The OMS guest WIT interfaces, bundled
+component binaries, and QuickJS Wasm binary are unchanged by this
+upgrade. Existing guest modules do not need rebuilding solely for the host
+upgrade. Wasmtime's compiled-code disk cache is runtime-version specific:
+the first run on 48 can be cold. Subsequent invocations reuse compiled code
+and prelinked components, not per-call stores or filesystem permissions.
 
 ## Embedded modules
 

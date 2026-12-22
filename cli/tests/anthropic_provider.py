@@ -2,6 +2,7 @@
 import http.server
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -35,6 +36,52 @@ ROW = {"type": "model", "id": MODEL, "display_name": "Native fixture", "line": "
            "adaptive": {"supported": True}, "disabled": {"supported": False}}}}}
 
 
+# Each tool result must arrive exactly once and survive every subsequent
+# request unchanged. Use both the wire history and real workspace effects:
+# replaying an old write would destroy the independent edit below.
+SWITCH = [
+    (MODEL, "Read the sample note.", "original-read-settled",
+     ("read-sample", "read_file", {"path": "switch-source.txt"}, "original-source-value")),
+    (NATIVE_ALT, "Write the new note.", "new-write-settled",
+     ("write-sample", "write_file", {"path": "switch-output.txt", "content": "created"},
+      "wrote 7 bytes to switch-output.txt")),
+    (MODEL, "Recall both earlier results.", "both-results-retained", None),
+    (NATIVE_ALT, "Keep this conversation.", "final-model-retained", None),
+    (NATIVE_ALT, "Continue after restart.", "restart-history-retained", None),
+]
+
+
+def switch_response(state, req):
+    assert state.switch_step < len(state.switch_steps), "extra inference"
+    model, prompt, output, tool = state.switch_steps[state.switch_step]
+    assert req["model"] == model
+    messages = req["messages"]
+    n = len(state.switch_prefix)
+    assert messages[:n] == state.switch_prefix, "settled conversation changed"
+    tail = messages[n:]
+    if not state.switch_pending:
+        assert len(tail) == 1 and tail[0]["role"] == "user"
+        assert any(b.get("type") == "text" and prompt in b["text"] for b in tail[0]["content"])
+        if tool is not None:
+            call_id, name, args, _ = tool
+            assert any(t["name"] == name for t in req["tools"])
+            state.switch_pending = True
+            state.switch_prefix = messages
+            return {"type": "tool_use", "id": call_id, "name": name, "input": args}
+    else:
+        call_id, name, args, result_text = tool
+        assert [m["role"] for m in tail] == ["assistant", "user"]
+        assert tail[0]["content"] == [{"type": "tool_use", "id": call_id, "name": name, "input": args}]
+        [result] = tail[1]["content"]
+        assert result["type"] == "tool_result" and result["tool_use_id"] == call_id
+        assert not result.get("is_error") and result_text in result["content"]
+    block = {"type": "text", "text": output}
+    state.switch_prefix = messages + [{"role": "assistant", "content": [block]}]
+    state.switch_pending = False
+    state.switch_step += 1
+    return block
+
+
 class Claude(ModelAPI):
     def serve(self, method):
         state = self.server
@@ -64,13 +111,14 @@ class Claude(ModelAPI):
             if host == GATE and state.gateway_tools != "absent":
                 current["capabilities"]["tools"] = {"supported": state.gateway_tools}
             rows = [dict(current, id="retired", lifecycle="retired"), current]
-            if host == DIRECT and state.phase in ("text", "model-switch-continued"):
+            if host == DIRECT and state.phase in ("text", "portable", "stale-seed"):
                 rows.append(dict(current, id=NATIVE_ALT, display_name="Native alternate fixture"))
             return self.body(json.dumps({"data": rows, "has_more": False}).encode(), "application/json")
         assert self.path == base + "/messages"
         payload = self.rfile.read(int(self.headers["Content-Length"]))
         req = json.loads(payload)
-        assert req["model"] == MODEL and req["stream"] and req["max_tokens"] == 4096
+        assert state.phase == "portable" or req["model"] == MODEL
+        assert req["stream"] and req["max_tokens"] == 4096
         assert {"responses", "input", "reasoning", "metadata", "previous_response_id"}.isdisjoint(req)
         if state.phase == "compact-private-end":
             assert "tools" not in req
@@ -90,11 +138,15 @@ class Claude(ModelAPI):
             self.wfile.write(key.encode())
             return
         signed_round = phase in ("tools", "tools-private-end", "interrupt")
-        fresh = signed_round and not results
+        fresh = (signed_round or phase == "stale-seed") and not results
         if signed_round:
             assert req.get("thinking") == {"type": "adaptive"}
-        if phase in ("native-identity-resume", "model-switch-continued"):
+        if phase == "native-identity-resume":
             assert any(b.get("text") == "fixture-complete" for b in blocks)
+        if phase == "stale-continue":
+            assert "fixture-value-0" in results["ordered-read"]
+            assert any(b.get("text") == "fixture-complete" for b in blocks)
+            assert any("Keep the same sample session." in b.get("text", "") for b in blocks)
         if phase == "resume":
             assert len(results) == 2 and any(b.get("text") == "fixture-complete" for b in blocks)
             assert not any(b["type"] in ("thinking", "redacted_thinking") for b in blocks)
@@ -126,7 +178,24 @@ class Claude(ModelAPI):
             events.append({"type": "content_block_start", "index": index, "content_block": content})
             events.extend({"type": "content_block_delta", "index": index, "delta": d} for d in deltas)
             events.append({"type": "content_block_stop", "index": index})
-        if fresh:
+        if phase == "portable":
+            native = switch_response(state, req)
+            fresh = native["type"] == "tool_use"
+            if fresh:
+                # Match the real streaming Messages shape: the input is
+                # assembled from deltas, not a complete initial block.
+                block(0, dict(native, input={}), [{"type": "input_json_delta",
+                                                   "partial_json": json.dumps(native["input"])}])
+            else:
+                block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": native["text"]}])
+        elif fresh and phase == "stale-seed":
+            # A legal, all-public native shape whose interleaved block order is
+            # not preserved by OMS's text + function-calls projection.
+            block(0, {"type": "text", "text": "Before the read."})
+            block(1, {"type": "tool_use", "id": "ordered-read", "name": "read_file", "input": {}},
+                  [{"type": "input_json_delta", "partial_json": '{"path":"part0.txt"}'}])
+            block(2, {"type": "text", "text": "After the read."})
+        elif fresh:
             block(0, {"type": "thinking", "thinking": PRIVATE, "signature": SIG})
             for i in range(2):
                 block(i + 1, {"type": "tool_use", "id": "call-" + str(i), "name": "read_file", "input": {}},
@@ -137,7 +206,7 @@ class Claude(ModelAPI):
         else:
             output = {
                 "compact-private-end": COMPACT_SUMMARY,
-                "model-switch-continued": "fixture-original-chat-continued",
+                "stale-continue": "original-sample-session-continued",
             }.get(phase, "fixture-complete")
             block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": output}])
         events += [{"type": "message_delta", "delta": {"stop_reason": "tool_use" if fresh else "end_turn"},
@@ -164,7 +233,9 @@ class Claude(ModelAPI):
         if state.phase == "router-resume":
             assert "router-visible-first" in json.dumps(req["input"])
         state.posts.append(host)
-        events = [{"type":"response.output_text.delta","delta":"router-visible-first"},
+        answer = (f"router-switch-finished-{len(state.routes)}" if state.phase == "binding-switch-check"
+                  else "router-visible-first")
+        events = [{"type":"response.output_text.delta","delta":answer},
                   {"type":"response.completed","response":{}}]
         self.body("".join("data: "+json.dumps(e)+"\n\n" for e in events).encode(),"text/event-stream")
 
@@ -185,17 +256,26 @@ class Claude(ModelAPI):
         self.checked("POST")
 
 
-def run_case(binary, root, server):
+def run_case(binary, root, server, switch_only=False, volatile=False):
     from login_picker import terminal, visible
-    home, work = root / "home", root / "project"
+    home, work = ((root / "volatile-home", root / "volatile-project") if volatile else
+                  (root / "home", root / "project"))
     home.mkdir()
     work.mkdir()
+    if volatile:
+        # SQLite cannot open a directory as a DB, so startup uses its
+        # in-memory fallback. A normal turn still works; an indexed destination
+        # change cannot survive restart and must not be reported as saved.
+        (home / ".sakana/sessions.db").mkdir(parents=True)
+        server.posts.clear()
+        server.traffic.clear()
+        server.routes.clear()
     for i in range(2):
         (work / f"part{i}.txt").write_text(f"fixture-value-{i}")
     env = {"HOME": str(home), "TERM": "xterm-256color", "PATH": os.defpath,
            "SAKANA_BASE_URL": f"http://127.0.0.1:{server.server_port}/unused/v1", "ANTHROPIC_API_KEY": OFFICIAL_KEY,
            "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}", "SSL_CERT_FILE": str(root / "ca.pem")}
-    env["XDG_CACHE_HOME"] = str(root / "wasm-cache")
+    env["XDG_CACHE_HOME"] = os.environ.get("OMS_TEST_WASM_CACHE", str(root / "wasm-cache"))
 
     def execute(e, args, ok=True):
         proc = subprocess.run([binary, "--json", *args], cwd=work, env=e, capture_output=True, timeout=60)
@@ -208,7 +288,27 @@ def run_case(binary, root, server):
     def sid(events):
         return next(e["thread_id"] for e in events if e["type"] == "thread.started")
 
-    with terminal(binary, env, work) as (send, see, _, submit, screen):
+    server.phase = "portable"
+    draft = "Continue on the original model."
+    server.switch_steps = [SWITCH[0], (MODEL, draft, "continued-on-original", None)] if volatile else SWITCH
+    server.switch_prefix, server.switch_step, server.switch_pending = [], 0, False
+    source, destination = work / "switch-source.txt", work / "switch-output.txt"
+    source.write_text("original-source-value")
+    sessions = work / ".sakana/sessions"
+
+    def logs():
+        return [p for p in sessions.glob("*.jsonl") if not p.name.endswith(".events.jsonl")]
+
+    def do_turn(submit, see, i):
+        _, prompt, output, _ = server.switch_steps[i]
+        submit(prompt)
+        try:
+            see(output, timeout=45)
+        except AssertionError as err:
+            raise AssertionError(f"{err}; mock routes={server.routes}, errors={server.errors}") from None
+        assert not server.errors and server.switch_step == i + 1
+
+    with terminal(binary, env, work, "--permission-mode", "workspace-write") as (send, see, paste, submit, screen):
         see("composer", matches=lambda o: visible(o, "Use /login") or visible(o, "Ask OMS"))
         submit("/login")
         see("Sign in to OMS")
@@ -233,7 +333,13 @@ def run_case(binary, root, server):
         def select_native(model):
             submit("/model anthropic/" + model)
 
-            def saved(_):
+            def saved(out):
+                grid = see._mark_grid()
+                grid.touched.clear()
+                grid.feed(out)
+                refusal = "This chat stays on its current Anthropic model."
+                assert not (visible(out, refusal) or grid.visible_touched(refusal)), (
+                    f"native /model refused {model} after {server.switch_step} settled turns")
                 try:
                     state = json.loads(state_path.read_text())
                 except (FileNotFoundError, json.JSONDecodeError):
@@ -244,23 +350,99 @@ def run_case(binary, root, server):
 
         # Fresh chats can change models before their first prompt.
         select_native(MODEL)
-        select_native(NATIVE_ALT)
-        select_native(MODEL)
+        if not volatile:
+            select_native(NATIVE_ALT)
+            select_native(MODEL)
         assert not server.posts
-        submit("Give me a greeting.")
-        see("fixture-complete")
-        assert OFFICIAL_KEY.encode() not in screen
+        do_turn(submit, see, 0)
+        [original_log] = [p for p in logs() if SWITCH[0][2].encode() in p.read_bytes()]
+        original_bytes = original_log.read_bytes()
+        source.write_text("independent source change")
 
-        # Even an ordinary visible conversation follows the documented native
-        # UI restriction. Keep its selection, defaults and live history intact.
-        before = state_path.read_bytes()
-        submit("/model anthropic/" + NATIVE_ALT)
-        see("This chat stays on its current Anthropic model.", timeout=10)
-        assert state_path.read_bytes() == before and server.posts == [DIRECT]
-        server.phase = "model-switch-continued"
-        submit("Continue in this chat.")
-        see("fixture-original-chat-continued", timeout=30)
-    assert server.posts == [DIRECT, DIRECT]
+        if volatile:
+            saved = state_path.read_bytes()
+            paste(draft)
+            see(draft, timeout=10)
+            send(b"\x13")
+            submit("/model anthropic/" + NATIVE_ALT)
+
+            def refused(out):
+                assert json.loads(state_path.read_text())["model"] == MODEL, (
+                    "model B incorrectly saved with an in-memory-only session index")
+                message = "the session index is not persistently backed"
+                grid = see._mark_grid()
+                grid.touched.clear()
+                grid.feed(out)
+                return visible(out, message) or grid.visible_touched(message)
+
+            see("refusal for non-persistent session index", timeout=15, matches=refused)
+            assert saved == state_path.read_bytes() and original_log.read_bytes() == original_bytes
+            assert server.routes == [(DIRECT, MODEL)] * 2 and not destination.exists()
+            send(b"\x13")
+            see(draft, timeout=10)
+            send(b"\r")
+            see(server.switch_steps[1][2], timeout=30)
+            assert server.routes == [(DIRECT, MODEL)] * 3 and not server.errors
+            assert draft.encode() in original_log.read_bytes()
+            assert source.read_text() == "independent source change"
+            return
+
+        select_native(NATIVE_ALT)
+        do_turn(submit, see, 1)
+        assert destination.read_text() == "created"
+        destination.write_text("independent output change")
+
+        select_native(MODEL)
+        do_turn(submit, see, 2)
+        select_native(NATIVE_ALT)
+        do_turn(submit, see, 3)
+        assert OFFICIAL_KEY.encode() not in screen
+    assert server.routes == [(DIRECT, model) for model in (MODEL, MODEL, NATIVE_ALT, NATIVE_ALT, MODEL, NATIVE_ALT)]
+    # A conflicting default for NEW chats cannot change this saved session.
+    # Reset the fixture default separately for the remaining original cases.
+    defaults = json.loads(state_path.read_text())
+    assert defaults["model"] == NATIVE_ALT
+    state_path.write_text(json.dumps(dict(defaults, model=MODEL)))
+    with terminal(binary, env, work, "resume", original_log.stem) as (_, see, _, submit, _):
+        see(SWITCH[3][2], timeout=30)
+        do_turn(submit, see, 4)
+
+    assert server.routes[-1] == (DIRECT, NATIVE_ALT) and len(server.routes) == 7
+    assert all(host == DIRECT for _, host, _ in server.traffic)
+    assert source.read_text() == "independent source change"
+    assert destination.read_text() == "independent output change"
+    assert original_log.read_bytes().startswith(original_bytes)
+    assert all([p for p in logs() if turn[2].encode() in p.read_bytes()] == [original_log] for turn in SWITCH)
+    records = [json.loads(line) for line in original_log.read_bytes().splitlines()]
+    assert [row["tool_call_id"] for row in records if row.get("role") == "tool"] == ["read-sample", "write-sample"]
+    # With no turns yet, verify the durable local index, not just global
+    # preferences. Empty transcripts are intentionally hidden from resume;
+    # separately prove a new startup uses B for its first prompt.
+    state_path.write_text(json.dumps(dict(defaults, model=MODEL)))
+    prior_logs = set(logs())
+    mark = len(server.routes)
+    server.switch_steps = [(NATIVE_ALT, "First prompt on B.", "pristine-choice-retained", None)]
+    server.switch_prefix, server.switch_step, server.switch_pending = [], 0, False
+    with terminal(binary, env, work) as (send, see, _, submit, _):
+        see("Ask OMS", timeout=30)
+        submit("/model")
+        see(NATIVE_ALT, timeout=20)
+        send(b"\x1b")
+        time.sleep(.25)
+        select_native(NATIVE_ALT)
+        assert len(server.routes) == mark
+        [pristine] = set(logs()) - prior_logs
+        assert not any(json.loads(line).get("role") == "user" for line in pristine.read_bytes().splitlines())
+        with sqlite3.connect(home / ".sakana/sessions.db") as db:
+            row = db.execute("SELECT model, turns FROM sessions WHERE id=?", (pristine.stem,)).fetchone()
+            assert row == (NATIVE_ALT, 0), "pristine model choice was not durably indexed"
+    with terminal(binary, env, work) as (_, see, _, submit, _):
+        see("Ask OMS", timeout=30)
+        do_turn(submit, see, 0)
+    assert server.routes[mark:] == [(DIRECT, NATIVE_ALT)] and not server.errors
+    state_path.write_text(json.dumps(dict(defaults, model=MODEL)))
+    if switch_only:
+        return
 
     server.posts.clear()
     server.phase = "tools"
@@ -403,8 +585,24 @@ def run_case(binary, root, server):
 
     # Match the archived tool batch's effort. A mode mismatch is a different
     # local error and does not demonstrate that missing private replay is safe.
-    with terminal(binary, env, work, "--effort", "adaptive", "resume", interrupted) as (send, see, _, submit, _):
+    with terminal(binary, env, work, "--effort", "adaptive", "resume", interrupted) as (send, see, paste, submit, _):
         see("composer", matches=lambda o: visible(o, "Ask OMS"))
+        # A refused model change must leave the original binding, archive
+        # and unsent draft alone. Restore the stash through the real UI.
+        draft = "unsent interrupted session draft"
+        saved_state = state_path.read_bytes()
+        saved_archive = interrupted_archive.read_bytes()
+        paste(draft)
+        see(draft, timeout=10)
+        send(b"\x13")  # Ctrl+S: stash
+        submit("/model anthropic/" + NATIVE_ALT)
+        see("This chat stays on its current Anthropic model.", timeout=15)
+        send(b"\x13")  # restore without submitting
+        see(draft, timeout=10)
+        assert state_path.read_bytes() == saved_state
+        assert interrupted_archive.read_bytes() == saved_archive
+        assert len(server.posts) == prior and not posts_since(mark)
+        send(b"\x13")  # leave an empty composer for /compact
         refusal_start = interrupted_archive.stat().st_size
         submit("/compact")
         compact_result(see, "private replay", durable_refusal, mark, errors)
@@ -505,6 +703,7 @@ def run_case(binary, root, server):
     generic["model_override"] = {literal:{},ALT:{}}
     config.write_text(json.dumps({"providers":[{"builtin":"openrouter"},generic]}))
     baseline = len(server.routes)
+    server.phase = "binding-switch-check"
     def change(send, see, submit, destination, wire, command):
         submit("/model " + command)
         def selected(_):
@@ -517,8 +716,11 @@ def run_case(binary, root, server):
                 return False
             return (state.get("provider"),state.get("model")) == (destination,wire)
         see("bound model selection",timeout=30,matches=selected)
+        # The replay already paints router-visible-first. Wait for the new
+        # server reply, not a repaint of the previous answer, before teardown.
+        expected = f"router-switch-finished-{len(server.routes) + 1}"
         submit("Use the explicitly selected model.")
-        see("router-visible-first",timeout=45)
+        see(expected,timeout=45)
     live = dict(router, FIXTURE_LEGACY_KEY=LEGACY_KEY)
     for sess, startup, expected_provider in [(rid,"legacy","builtin/openrouter"),(gid,"openrouter","legacy")]:
         with terminal(binary, dict(live,SAKANA_PROVIDER=startup), work, "resume",sess) as (send, see, _, submit, _):
@@ -526,13 +728,214 @@ def run_case(binary, root, server):
             change(send,see,submit,expected_provider,ALT,ALT)
             if sess == gid:
                 change(send,see,submit,"builtin/openrouter",literal,"openrouter/" + literal)
-    assert server.routes[baseline:] == [(ROUTER,ALT),(LEGACY,ALT),(ROUTER,literal)]
+    assert server.routes[baseline:] == [(ROUTER,ALT),(LEGACY,ALT),(ROUTER,literal)], server.routes[baseline:]
     for state_dir in (home / ".sakana", cfg, both):
         for path in state_dir.rglob("*"):
             if path.is_file():
                 data = path.read_bytes()
                 assert all(s.encode() not in data for s in (OFFICIAL_KEY, GATE_KEY, ROUTER_KEY, LEGACY_KEY, SIG, PRIVATE))
     assert not server.errors, server.errors
+
+
+def stale_index_case(binary, root, server):
+    from login_picker import terminal, visible
+    home, work = root / "stale-home", root / "stale-project"
+    home.mkdir()
+    work.mkdir()
+    (home / "providers.json").write_text(json.dumps({"providers": [{"builtin": "anthropic"}]}))
+    for i in range(2):
+        (work / f"part{i}.txt").write_text(f"fixture-value-{i}")
+    env = {"HOME": str(home), "SAKANA_HOME": str(home), "TERM": "xterm-256color",
+           "PATH": os.defpath, "SAKANA_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": OFFICIAL_KEY,
+           "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}", "SSL_CERT_FILE": str(root / "ca.pem"),
+           "SAKANA_BASE_URL": f"http://127.0.0.1:{server.server_port}/unused/v1",
+           "XDG_CACHE_HOME": os.environ.get("OMS_TEST_WASM_CACHE", str(root / "wasm-cache"))}
+    # All blocks are ordinary visible text/file IO, but their original order
+    # cannot be represented by the portable projection.
+    # Only the optional index hint is changed; do not fabricate a transcript.
+    server.phase = "stale-seed"
+    mark = len(server.routes)
+    result = subprocess.run([binary, "--json", "--model", "anthropic/" + MODEL,
+                             "exec", "Read the first sample."], cwd=work, env=env, capture_output=True, timeout=60)
+    assert result.returncode == 0, (result.returncode, server.errors, server.routes[mark:])
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    started = next(r for r in rows if r["type"] == "thread.started")
+    session, archive = started["thread_id"], Path(started["transcript"])
+    original = archive.read_bytes()
+    assert server.routes[mark:] == [(DIRECT, MODEL)] * 2
+    assert b"fixture-complete" in original and b"fixture-value-0" in original
+    with sqlite3.connect(home / "sessions.db") as db:
+        count, = db.execute("SELECT turns FROM sessions WHERE id=?", (session,)).fetchone()
+        assert count > 0
+        db.execute("UPDATE sessions SET turns=0 WHERE id=?", (session,))
+    prefs = home / "state.json"
+    def saved():
+        return prefs.read_bytes() if prefs.exists() else None
+
+    server.phase = "text"
+    with terminal(binary, env, work, "resume", session) as (send, see, paste, submit, _):
+        see("fixture-complete", timeout=30)
+        submit("/model")
+        see(NATIVE_ALT, timeout=20)  # B is really offered, not excluded at discovery
+        send(b"\x1b")
+        time.sleep(.25)
+        before = saved()
+        draft = "Keep the same sample session."
+        paste(draft)
+        see(draft, timeout=10)
+        send(b"\x13")
+        submit("/model anthropic/" + NATIVE_ALT)
+
+        def refused(out):
+            assert saved() == before, "stale zero-turn index bypassed the model-switch guard"
+            msg = "This chat stays on its current Anthropic model."
+            grid = see._mark_grid()
+            grid.touched.clear()
+            grid.feed(out)
+            return visible(out, msg) or grid.visible_touched(msg)
+
+        see("refusal using actual history, not stale zero-turn index", timeout=15, matches=refused)
+        assert archive.read_bytes() == original and server.routes[mark:] == [(DIRECT, MODEL)] * 2
+        send(b"\x13")
+        see(draft, timeout=10)
+        server.phase = "stale-continue"
+        send(b"\r")
+        see("original-sample-session-continued", timeout=45)
+    assert draft.encode() in archive.read_bytes() and archive.read_bytes().startswith(original)
+    assert server.routes[mark:] == [(DIRECT, MODEL)] * 3 and not server.errors
+
+
+ROUTE_CASES = {
+    "gateway": ("anthropic-gateway/" + MODEL, False),
+    "responses": ("openrouter/anthropic/" + MODEL, False),
+    "cold-model": ("anthropic/" + NATIVE_ALT, True),
+    "cold-gateway": ("anthropic-gateway/" + MODEL, True),
+}
+
+
+def unsupported_route_case(binary, root, server, case):
+    from login_picker import terminal, visible
+    target, cold = ROUTE_CASES[case]
+    home, work = root / ("route-home-" + case), root / ("route-project-" + case)
+    home.mkdir()
+    work.mkdir()
+    (home / "providers.json").write_text(json.dumps({"providers": [
+        {"builtin": "anthropic"}, {"builtin": "anthropic-gateway", "base_url": BASE},
+        {"builtin": "openrouter"}]}))
+    env = {"HOME": str(home), "SAKANA_HOME": str(home), "TERM": "xterm-256color",
+           "PATH": os.defpath, "SAKANA_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": OFFICIAL_KEY,
+           "OMS_ANTHROPIC_GATEWAY_KEY_ENDPOINT": BASE, "OMS_ANTHROPIC_GATEWAY_API_KEY": GATE_KEY,
+           "OPENROUTER_API_KEY": ROUTER_KEY, "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}",
+           "SSL_CERT_FILE": str(root / "ca.pem"),
+           "SAKANA_BASE_URL": f"http://127.0.0.1:{server.server_port}/unused/v1",
+           "XDG_CACHE_HOME": os.environ.get("OMS_TEST_WASM_CACHE", str(root / "wasm-cache"))}
+    message = "This Anthropic conversation stays on its saved API configuration."
+    draft = "Keep this draft on the original model."
+    server.phase = "portable"
+    server.switch_steps = [(MODEL, "Start this ordinary conversation.", "original-route-settled", None)]
+    if not cold:
+        server.switch_steps.append((MODEL, draft, "original-route-draft-kept", None))
+    server.switch_steps.append((MODEL, "Continue on the saved route.", "original-route-restarted", None))
+    server.switch_prefix, server.switch_step, server.switch_pending = [], 0, False
+    start = len(server.routes)
+    discovery_start = len(server.traffic)
+    status = home / "state.json"
+    sessions = work / ".sakana/sessions"
+
+    def settled(needle):
+        # A streamed line can arrive before its final transcript usage record.
+        # Wait for committed completion so that it cannot appear mid-refusal.
+        for log in sessions.glob("*.jsonl"):
+            if log.name.endswith(".events.jsonl"):
+                continue
+            data = log.read_bytes()
+            if needle.encode() not in data or not data.endswith(b"\n"):
+                continue
+            try:
+                if json.loads(data.splitlines()[-1]).get("type") == "token_usage":
+                    return log
+            except json.JSONDecodeError:
+                pass
+        return None
+
+    def prefs():
+        return status.read_bytes() if status.exists() else None
+
+    def binding(log):
+        with sqlite3.connect(home / "sessions.db") as db:
+            return db.execute("SELECT provider, model FROM sessions WHERE id=?", (log.stem,)).fetchone()
+
+    def require_original(log, initial_binding, initial_prefs):
+        assert binding(log) == initial_binding, f"{case}: selected unsupported session binding"
+        assert prefs() == initial_prefs, f"{case}: selected unsupported default preference"
+
+    with terminal(binary, env, work, "--model", "anthropic/" + MODEL) as (send, see, paste, submit, _):
+        see("Ask OMS", timeout=30)
+
+        def catalog_ready(_):
+            # Populate the ordinary provider list before measuring the user
+            # action. Any new remote destination request after this point fails.
+            catalog = set(server.traffic[discovery_start:])
+            return {("GET", GATE, "/tenant-a/v1/models"), ("GET", ROUTER, "/api/v1/models/user"),
+                    ("GET", DIRECT, "/v1/models")} <= catalog
+
+        see("three configured model catalogs", timeout=30, matches=catalog_ready)
+        submit("/model anthropic/" + MODEL)
+        see("explicit saved default A", timeout=10,
+            matches=lambda _: prefs() is not None and json.loads(prefs()).get("model") == MODEL)
+        submit(server.switch_steps[0][1])
+        see(server.switch_steps[0][2], timeout=45)
+        assert server.routes[start:] == [(DIRECT, MODEL)] and not server.errors
+        see("settled original transcript", timeout=15, matches=lambda _: settled("original-route-settled"))
+        log = settled("original-route-settled")
+        saved_binding, saved_prefs = binding(log), prefs()
+        saved_archive = log.read_bytes()
+        assert saved_binding[0] and saved_binding[1] == MODEL
+        if not cold:
+            paste(draft)
+            see(draft, timeout=10)
+            send(b"\x13")
+            mark = len(server.traffic)
+            submit("/model " + target)
+
+            def refused(output):
+                require_original(log, saved_binding, saved_prefs)
+                grid = see._mark_grid()
+                grid.touched.clear()
+                grid.feed(output)
+                return visible(output, message) or grid.visible_touched(message)
+
+            see("refusal of " + target, timeout=15, matches=refused)
+            assert not server.traffic[mark:], f"{case}: request made during refusal"
+            assert log.read_bytes() == saved_archive
+            send(b"\x13")
+            see(draft, timeout=10)
+            send(b"\r")
+            see("original-route-draft-kept", timeout=45)
+            see("committed draft continuation", timeout=15,
+                matches=lambda _: settled("original-route-draft-kept") == log)
+    if cold:
+        mark = len(server.traffic)
+        with terminal(binary, env, work, "--model", target, "resume", log.stem) as (_, see, _, _, _):
+            def rejected(output):
+                require_original(log, saved_binding, saved_prefs)
+                return visible(output, message)
+
+            see("refusal of explicit cold model " + target, timeout=15, matches=rejected)
+        assert not server.traffic[mark:], f"{case}: request made before explicit resume refusal"
+        assert log.read_bytes() == saved_archive
+
+    previous = "original-route-settled" if cold else "original-route-draft-kept"
+    with terminal(binary, env, work, "--model", "anthropic/" + MODEL, "resume", log.stem) as (_, see, _, submit, _):
+        see(previous, timeout=30)
+        submit("Continue on the saved route.")
+        see("original-route-restarted", timeout=45)
+        see("committed resumed continuation", timeout=15,
+            matches=lambda _: settled("original-route-restarted") == log)
+    require_original(log, saved_binding, saved_prefs)
+    assert log.read_bytes().startswith(saved_archive)
+    assert b"original-route-restarted" in log.read_bytes()
+    assert server.routes[start:] == [(DIRECT, MODEL)] * len(server.switch_steps) and not server.errors
 
 
 def core_refresh(binary, root, server):
@@ -568,8 +971,22 @@ if __name__ == "__main__":
             try:
                 if sys.argv[1] == "--core-refresh":
                     core_refresh(os.path.abspath(sys.argv[2]), root, server)
+                elif sys.argv[1] == "--unsupported-route":
+                    cases = sys.argv[3:] or ROUTE_CASES
+                    for case in cases:
+                        unsupported_route_case(os.path.abspath(sys.argv[2]), root, server, case)
+                elif sys.argv[1] == "--stale-index":
+                    stale_index_case(os.path.abspath(sys.argv[2]), root, server)
+                elif sys.argv[1] == "--volatile-index":
+                    run_case(os.path.abspath(sys.argv[2]), root, server, volatile=True)
+                elif sys.argv[1] == "--portable-switch":
+                    run_case(os.path.abspath(sys.argv[2]), root, server, switch_only=True)
                 else:
                     run_case(os.path.abspath(sys.argv[1]), root, server)
+                    run_case(os.path.abspath(sys.argv[1]), root, server, volatile=True)
+                    stale_index_case(os.path.abspath(sys.argv[1]), root, server)
+                    for case in ROUTE_CASES:
+                        unsupported_route_case(os.path.abspath(sys.argv[1]), root, server, case)
             finally:
                 server.release.set()
                 server.shutdown()

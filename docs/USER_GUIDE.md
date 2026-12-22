@@ -87,11 +87,11 @@ oms resume --last --fork   # Continue in a copy of a session (by name, ID, or --
 
 Session transcripts are stored in `~/.sakana/sessions/` by default. Run `oms resume` in the same project to reopen a session.
 
-Interactive sessions run inline on the main terminal screen without mouse
-capture. Finalized messages flow into your terminal's native scrollback so you
-can scroll, search, and copy text natively; the prompt and status stay updated
-at the bottom and are cleared cleanly on exit. Temporary overlays such as
-`Ctrl+O`, `/resume`, and `/login` borrow the alternate screen while open.
+Interactive chat uses fullscreen by default. The prompt and status stay at
+the bottom while the conversation scrolls. Use the mouse wheel or Page Up /
+Page Down to read history; new output does not pull you back. Ctrl+End
+returns to live output. Exiting restores the shell and its scrollback. For
+native terminal scrolling, selection and search, start `oms --classic`.
 
 ### Slash Commands
 
@@ -188,7 +188,7 @@ single block with surrounding commentary, only the block is offered. Empty,
 broken or multiple blocks can't be approved; use `/plan reformat` to ask
 the planner to restate one complete proposal.
 
-Scroll with your terminal's native scrollback to review a long proposal. Type `/plan` to reopen the
+Scroll up to review a long proposal. Type `/plan` to reopen the
 choices or `/plan cancel` to leave without running anything. Implementation
 restores the permissions you started with, including read-only restrictions.
 If OMS cannot verify the saved discussion, neither implementation choice
@@ -672,3 +672,21 @@ separate session transcripts or application logs. Keep your OMS home on a local
 drive outside shared or version-controlled directories. The writer drops records if
 its 256-entry queue fills, the file reaches 8 MiB, or writing fails. Abrupt
 exit can lose the tail. Delete old trace files when you no longer need them.
+
+
+### Archive a workspace session (Linux and macOS)
+
+Run `/archive` in the TUI and choose an idle conversation. It disappears from
+`/resume` and the recent-session list. To bring it back, use `/restore` in
+the same workspace, then `/resume` to continue it. Esc cancels either picker.
+If the session index cannot be read, `/restore` lists archived files by
+their session IDs instead of their titles. Headless resume still requires a
+readable index; it never guesses a conversation from filenames.
+
+An archive stays on disk in the **same workspace**. OMS atomically renames
+the transcript without replacing another file; the original ID, workspace,
+index metadata and companion files stay intact. No file copy, source
+deletion or cross-device move is performed. If OMS stops during the switch,
+check `/restore` and `/resume` after restarting: the operation is either
+already committed or unchanged. If both names exist, OMS does not overwrite
+either. This is organization, not a backup, export, or privacy feature.

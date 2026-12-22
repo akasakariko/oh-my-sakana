@@ -224,6 +224,20 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: clear,
     },
     SlashCmd {
+        name: "archive",
+        aliases: &[],
+        desc: "Archive an idle session in this workspace",
+        needs_idle: true,
+        run: |app, _| app.request = Some(Request::Archive),
+    },
+    SlashCmd {
+        name: "restore",
+        aliases: &[],
+        desc: "Bring an archived session back to /resume",
+        needs_idle: true,
+        run: |app, _| app.request = Some(Request::Restore),
+    },
+    SlashCmd {
         name: "resume",
         aliases: &[],
         desc: "Reopen a past session in this workspace",
@@ -268,7 +282,7 @@ impl App {
             return;
         };
         if let Some(message) = &self.provider_blocked {
-            if !matches!(
+            let can_run = matches!(
                 cmd.name,
                 "login"
                     | "model"
@@ -281,7 +295,8 @@ impl App {
                     | "mcp"
                     | "btw"
                     | "exit"
-            ) {
+            ) || (cmd.name == "effort" && self.can_retry_chatgpt_effort());
+            if !can_run {
                 self.note(format!("· {message}"));
                 return;
             }
@@ -599,7 +614,7 @@ mod tests {
             gated,
             [
                 "login", "model", "effort", "plan", "init", "learn", "compact", "copy", "edit",
-                "clear", "resume", "rewind", "fork"
+                "clear", "archive", "restore", "resume", "rewind", "fork"
             ]
         );
 

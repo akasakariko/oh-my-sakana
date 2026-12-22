@@ -4,7 +4,7 @@ use sakanacode_core::{model_catalog, providers};
 
 use super::super::modal::{Modal, Panel};
 use super::super::picker::{self, ModelPicker};
-use super::super::Request;
+use super::super::{ProviderBlock, Request};
 use super::{App, Block};
 
 /// Open the two-step picker (model, then effort).
@@ -46,6 +46,18 @@ fn fixed_effort(model: &str, current: Option<&str>, offered: &[String]) -> Optio
 /// `/effort`: bare opens the picker on the effort step for the live model;
 /// `/effort <level>` applies the level without a picker.
 pub(super) fn effort(app: &mut App, args: &str) {
+    if app.can_retry_chatgpt_effort()
+        || sakanacode_core::providers::selection(&app.model)
+            .is_ok_and(|(p, slug)| p.is_chatgpt() && p.needs_effort_catalog(slug, None))
+    {
+        app.request = Some(Request::RefreshEffort(args.to_owned()));
+        return;
+    }
+    apply_effort(app, args);
+}
+
+fn apply_effort(app: &mut App, args: &str) {
+    let needs_binding = app.provider_blocked.is_some() || app.signed_out();
     let offered = model_catalog::reasoning_efforts(&app.model);
     let level = args.to_ascii_lowercase();
     let requested = if args.is_empty() {
@@ -65,7 +77,7 @@ pub(super) fn effort(app: &mut App, args: &str) {
     }
     if args.is_empty() {
         if let Some(detail) = fixed_effort(&app.model, app.effort.as_deref(), &offered) {
-            if app.effort.as_ref() == offered.first()
+            if (!needs_binding && app.effort.as_ref() == offered.first())
                 || crate::spawn::pending_effort(&app.model, None).is_some()
             {
                 app.note(format!("· {} · effort {detail}", app.model));
@@ -93,8 +105,8 @@ pub(super) fn effort(app: &mut App, args: &str) {
         return;
     }
     let effort = Some(level);
-    // An unchanged pick applies silently, which would read as a dropped command.
-    if effort == app.effort {
+    // A matching preference is only a no-op when it is already bound to a client.
+    if !needs_binding && effort == app.effort {
         app.note(format!(
             "· Reasoning effort is already {}",
             picker::effort_label(effort.as_deref()),
@@ -105,6 +117,26 @@ pub(super) fn effort(app: &mut App, args: &str) {
 }
 
 impl App {
+    /// Called only after this explicit refresh returned the exact wire model.
+    /// Model availability and effort availability are separate: a legitimate
+    /// model with missing effort data still accepts provider-default requests.
+    pub(in crate::tui) fn effort_refreshed(&mut self, args: &str) -> Option<ProviderBlock> {
+        if self.provider_blocked.is_some() && !self.can_retry_chatgpt_effort() {
+            self.note(
+                "· The saved destination changed; use /model to choose a destination.".into(),
+            );
+            return None;
+        }
+        let deferred = self.provider_blocked.take();
+        apply_effort(self, args);
+        // The runtime binds the final choice against the existing locked
+        // conversation, even for a no-op preference or a still-open picker.
+        if deferred.is_some() && matches!(self.request, Some(Request::Restart)) {
+            self.request = None;
+        }
+        deferred
+    }
+
     /// Run the session on `model` and `effort`. The client binds at session
     /// spawn, so this asks for a respawn — the same dance as a mode change.
     pub(in crate::tui::app) fn switch_model(&mut self, model: String, effort: Option<String>) {
@@ -153,25 +185,38 @@ impl App {
 
     /// Apply an explicitly chosen level or the result of a model-only pick.
     pub(in crate::tui::app) fn apply_model_pick(&mut self, model: String, effort: Option<String>) {
+        if self.submitter.native_model().is_some()
+            || providers::selection(&self.model).is_ok_and(|(current, _)| current.is_anthropic())
+        {
+            self.request = Some(Request::CheckNativeRoute(model, effort));
+        } else {
+            self.apply_model_pick_after_route_check(model, effort);
+        }
+    }
+
+    pub(in crate::tui) fn apply_model_pick_after_route_check(
+        &mut self,
+        model: String,
+        effort: Option<String>,
+    ) {
         let next_provider = providers::selection(&model).ok();
         if next_provider.is_some_and(|(p, slug)| p.excludes_model(slug)) {
             self.note(format!("· Cannot select {model}: it is not in this key's current tool-capable model catalog. Choose another model from /model."));
             return;
         }
-        // A native Messages conversation may not carry its history into
-        // another model. Keep an existing chat on its model rather than
-        // rebinding it and discovering that only at the next turn.
-        if self.has_turns
-            && next_provider.is_some_and(|(next, next_slug)| {
-                next.is_anthropic()
-                    && providers::selection(&self.model).is_ok_and(|(current, current_slug)| {
-                        current.is_anthropic() && current.id == next.id && current_slug != next_slug
-                    })
-            })
-        {
-            self.note("· This chat stays on its current Anthropic model. To switch, start a new chat with /clear, then use /model.".to_owned());
-            return;
-        }
+        let native_change = next_provider.is_some_and(|(next, next_slug)| {
+            next.is_anthropic()
+                && self.submitter.native_model().map_or_else(
+                    || {
+                        providers::selection(&self.model).is_ok_and(|(current, current_slug)| {
+                            current.is_anthropic()
+                                && current.id == next.id
+                                && current_slug != next_slug
+                        })
+                    },
+                    |bound| bound != next_slug,
+                )
+        });
         if providers::configured().len() > 1 || self.provider_blocked.is_some() || self.signed_out()
         {
             let mut next = self.client_settings();
@@ -187,6 +232,10 @@ impl App {
             self.note(format!(
                 "· Available reasoning efforts for {model} changed; open /model again"
             ));
+            return;
+        }
+        if native_change {
+            self.request = Some(Request::SwitchNativeModel(model, effort));
             return;
         }
         let blocked = self.provider_blocked.is_some() || self.signed_out();

@@ -129,6 +129,7 @@ pub(super) struct Replay {
 }
 
 pub(super) struct Completed {
+    pub(super) public_only: bool,
     pub(super) reply: Reply,
     pub(super) replay: Option<Replay>,
 }
@@ -481,6 +482,18 @@ impl<'a> History<'a, '_> {
                     .filter(|id| self.pending.remove(*id))
                     .ok_or_else(|| bad_request("orphaned or duplicate tool result"))?;
                 let mut result = json!({"type":"tool_result","tool_use_id":id,"content":text});
+                // Leave ordinary tool history exactly as recorded. Only an
+                // already closed cross-model projection gets a bounded notice;
+                // the second block is the original, untouched tool output.
+                if !active && !self.summary {
+                    if let Some(label) = m
+                        .historical_shell_return
+                        .as_ref()
+                        .and_then(|r| r.projection_label(self.model, self.origin))
+                    {
+                        result["content"] = json!([text_block(&label), text_block(text)]);
+                    }
+                }
                 if m.tool_interruption.is_some() || m.exit_code.is_some_and(|n| n != 0) {
                     result["is_error"] = true.into();
                 }
@@ -1046,6 +1059,7 @@ impl<H: LlmStreamHandler> Accumulator<H> {
     pub(super) fn finish(self, cancelled: bool) -> Result<Completed, LlmError> {
         if cancelled {
             return Ok(Completed {
+                public_only: false,
                 reply: Reply::cancelled_empty(),
                 replay: None,
             });
@@ -1116,11 +1130,17 @@ impl<H: LlmStreamHandler> Accumulator<H> {
                 && !tool_stop
                 && text.is_empty()
                 && blocks.iter().all(is_private_block));
+        let text_is_empty = text.is_empty();
         let mut message = Message::assistant(text).with_response_id(self.id.clone());
         message.response_origin = self.source.origin.clone();
         if !calls.is_empty() {
             message.tool_calls = Some(calls);
         }
+        // A portable message groups text before function calls. If that would
+        // reorder or coalesce the original public blocks, keep the source model.
+        let public_only = !opaque
+            && (tool_stop || (self.stop.as_deref() == Some("end_turn") && !text_is_empty))
+            && assistant_blocks(&message).is_ok_and(|portable| portable == blocks);
         let replay = if tool_stop || opaque || blocks.is_empty() {
             self.source.origin.zip(self.id).map(|(origin, id)| Replay {
                 thinking: self.source.thinking,
@@ -1137,6 +1157,7 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             None
         };
         Ok(Completed {
+            public_only,
             reply: Reply::from_parts(message, self.counts.usage()),
             replay,
         })

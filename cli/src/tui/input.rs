@@ -69,7 +69,7 @@ impl InputHandle {
 /// freezing all input. A blocking `event::read()` on its own thread is the
 /// portable path. The thread ends when the receiver drops (the TUI exited).
 /// Spawn only after raw mode is enabled by a guard.
-pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
+pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool) -> InputHandle {
     let state = Arc::new((
         Mutex::new(PauseState {
             want_pause: false,
@@ -113,11 +113,6 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
             let Ok(ev) = event::read() else {
                 break;
             };
-            // Mouse capture is disabled; ignore any stray mouse reports so
-            // they never trigger redundant repaints.
-            if matches!(&ev, CtEvent::Mouse(_)) {
-                continue;
-            }
             // Keys right behind a paste are the rest of it, arriving late.
             let continues = pasted_at.is_some_and(|at| at.elapsed() < PASTE_TAIL);
             let mut has_enter = false;
@@ -143,6 +138,19 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>) -> InputHandle {
             pasted_at = (keys_only && out.iter().any(|ev| matches!(ev, CtEvent::Paste(_))))
                 .then(Instant::now);
             for ev in out {
+                // Classic owns no mouse events. In fullscreen, wheel input
+                // scrolls history, but motion/button reports (notably from
+                // Windows) must not wake the UI or cancel startup checks.
+                if let CtEvent::Mouse(mouse) = &ev {
+                    if !fullscreen
+                        || !matches!(
+                            mouse.kind,
+                            event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown
+                        )
+                    {
+                        continue;
+                    }
+                }
                 if tx.send(ev).is_err() {
                     return;
                 }

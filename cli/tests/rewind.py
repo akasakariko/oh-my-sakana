@@ -62,7 +62,8 @@ def exercise(binary, root, baseline):
     if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
         env["XDG_CACHE_HOME"] = cache
     shell = "BEFORE-OMS-REWIND-SHELL"
-    with terminal(binary, env, work, "resume", session, columns=104,
+    mode = () if baseline else ("--classic",)
+    with terminal(binary, env, work, *mode, "resume", session, columns=104,
                   before_launch=shell.encode() + b"\n") as (send, see, paste, submit, stream):
         see("second-answer")
         grid = InlineGrid(36, 104, keep_history=True)

@@ -32,7 +32,9 @@ use tokio_util::sync::CancellationToken;
 
 use self::client::EventDetails;
 use crate::agent::{AgentState, MailType};
-use crate::client::message::{Message, Reply, ToolExchange};
+use crate::client::message::{
+    HistoricalShellReturn, Message, Reply, ShellProcessObservation, ToolExchange,
+};
 use crate::client::protocol::{ToolCall, ToolSpec, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
 use crate::constants::agent::{
@@ -176,6 +178,7 @@ pub(crate) struct ToolTurn {
     pub(crate) is_subagent: bool,
     shell_jobs: Arc<shell_jobs::ShellJobs>,
     shell_job_id: Option<u64>,
+    shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
     transcript: Arc<Transcript>,
 }
 
@@ -187,6 +190,7 @@ impl ToolTurn {
             is_subagent: session.is_subagent,
             shell_jobs: Arc::clone(&session.shell_jobs),
             shell_job_id,
+            shell_return: None,
             transcript: Arc::clone(&session.transcript),
         }
     }
@@ -339,6 +343,44 @@ impl Session {
                 })?,
             );
         let path = transcript.path();
+        // The CLI checks first to avoid touching the wrong endpoint; recheck
+        // the recorded selection under the transcript's writer lease. A
+        // different process may have selected another model in the meantime.
+        let unavailable = || OpenSessionError::TranscriptUnavailable {
+            session_id: id.clone(),
+            reason: crate::providers::NATIVE_ROUTE_REFUSAL.to_owned(),
+        };
+        let row = agent_state
+            .session_store()
+            .and_then(|store| store.get(&id).ok().flatten());
+        match row.as_ref().and_then(|r| r.provider.as_deref()) {
+            Some(key) if crate::providers::native_session_key(key) => {
+                let client = agent_state.client();
+                if client.native_model_binding() != Some(key)
+                    || row.as_ref().map(|r| r.model.as_str()) != client.model_id()
+                {
+                    let records = transcript
+                        .verified_model_switch_records()
+                        .map_err(|_| unavailable())?;
+                    if !records.iter().all(|record| match record {
+                        Record::Message { message, .. } => message.role == "system",
+                        Record::Middleware { .. } => true,
+                        _ => false,
+                    }) {
+                        return Err(unavailable());
+                    }
+                }
+            }
+            None => {
+                // Absence, failed reads and backfilled rows with no provider
+                // are not authority to publish a new binding for a native log.
+                let records = transcript.verified_records().map_err(|_| unavailable())?;
+                if transcript::records_contain_native_messages(&records) {
+                    return Err(unavailable());
+                }
+            }
+            Some(_) => {}
+        }
         let mut observation = None;
         let (history, queued, accepted) =
             match transcript::read_for_resume(path, agent_state.client().catalog_ref()) {
@@ -380,6 +422,7 @@ impl Session {
         state: Option<(SessionSidecars, crate::middleware::MiddlewareState)>,
     ) -> Self {
         let session = Self::from_parts(id, transcript, history, agent_state);
+        session.index_opened();
         *session.token_count.observed_context.lock().unwrap() = observation;
         let middleware = session.agent_state.middleware_host();
         if let Some((files, state)) = state {
@@ -406,7 +449,7 @@ impl Session {
         agent_state: Arc<AgentState>,
     ) -> Self {
         let context_tokens = approx_history_tokens(&history);
-        let session = Self {
+        Self {
             trace_session: crate::local_trace::next_id(),
             id,
             is_subagent: false,
@@ -423,9 +466,7 @@ impl Session {
             accepted: Mutex::new(VecDeque::new()),
             autonomy: Autonomy::new(),
             agent_state,
-        };
-        session.index_opened();
-        session
+        }
     }
 
     /// Before handing an approved plan to an implementation agent, prove
@@ -459,6 +500,12 @@ impl Session {
     /// Keep the writer (and its exclusive lock) and carry the live history
     /// across an agent change. A new session must use `Session::new` instead.
     fn rebind_agent(&self, agent_state: Arc<AgentState>) -> Self {
+        let session = self.rebind_after_publication(agent_state);
+        session.index_opened();
+        session
+    }
+
+    fn rebind_after_publication(&self, agent_state: Arc<AgentState>) -> Self {
         let mut session = Self::from_parts(
             self.id.clone(),
             Arc::clone(&self.transcript),
@@ -1888,6 +1935,11 @@ impl Session {
         mut call: ToolCall,
         cancel: &CancellationToken,
     ) -> anyhow::Result<(String, Option<i32>, Option<ToolInterruption>)> {
+        let client = self.agent_state.client();
+        let native_model = client.native_model_binding().zip(client.model_id());
+        let requested_shell = (native_model.is_some()
+            && matches!(call.function.name.as_str(), "bash" | "powershell"))
+        .then(|| (call.function.name.clone(), call.function.arguments.clone()));
         let declared = self.declared_capabilities(&call);
         let (blocked_output, gate_audit) = self
             .middleware_host()
@@ -1903,6 +1955,12 @@ impl Session {
             call.function.name
         );
         let mut details = self.emit_tool_begin(id, &call);
+        // The model must see the outcome paired with the call it actually made,
+        // not a different command substituted by a gate.
+        let shell_return = requested_shell
+            .filter(|(name, args)| *name == call.function.name && *args == call.function.arguments)
+            .map(|_| Arc::new(std::sync::OnceLock::new()));
+        let mut historical_shell_return = None;
 
         // Every result meets the hard limit once before it reaches events, the
         // transcript, or model history; one oversized result must never
@@ -1913,6 +1971,8 @@ impl Session {
             (output, exit_code, Vec::new())
         } else {
             let mut prior_edits = Vec::new();
+            let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
+            turn.shell_return.clone_from(&shell_return);
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
                 .dispatch_in_turn(
@@ -1920,7 +1980,7 @@ impl Session {
                     &call.function.arguments,
                     cancel,
                     &self.id,
-                    Some(ToolTurn::new(self, id, &call.id, details.shell_job_id)),
+                    Some(turn),
                 )
                 .await
             {
@@ -1990,10 +2050,31 @@ impl Session {
             if let Some(audit) = after.audit {
                 self.record_middleware(id, Some(call.id.clone()), audit);
             }
+            historical_shell_return = shell_return
+                .as_deref()
+                .and_then(std::sync::OnceLock::get)
+                .copied()
+                .filter(|r| {
+                    dispatch_ok
+                        && exit_code == Some(r.monitored_status)
+                        && !cancel.is_cancelled()
+                        && media.is_empty()
+                })
+                .and_then(|observed| {
+                    native_model.map(|(binding, model)| HistoricalShellReturn {
+                        observed,
+                        binding: binding.to_owned(),
+                        model: model.to_owned(),
+                    })
+                });
             (output, exit_code, media)
         };
 
-        self.emit_and_record_tool_result(id, call.id, &output, exit_code, details, media);
+        let mut result = Message::tool_result(call.id, &output);
+        result.exit_code = exit_code;
+        result.tool_interruption = details.interruption;
+        result.historical_shell_return = historical_shell_return;
+        self.emit_and_record_tool_result(id, result, details, media);
         Ok((output, exit_code, details.interruption))
     }
 
@@ -2027,17 +2108,19 @@ impl Session {
     fn emit_and_record_tool_result(
         &self,
         id: &str,
-        call_id: String,
-        output: &str,
-        exit_code: Option<i32>,
+        result: Message,
         details: EventDetails,
         media: Vec<ToolOutputImage>,
     ) {
+        let call_id = result
+            .tool_call_id
+            .as_deref()
+            .expect("recorded tool result");
         // Typed attachments carry origin (this call id), audit metadata, and
         // the live bytes together.
         let attachments: Vec<_> = media
             .into_iter()
-            .map(|image| ToolOutputAttachment::from_validated(&call_id, image))
+            .map(|image| ToolOutputAttachment::from_validated(call_id, image))
             .collect();
         let image_urls: Vec<String> = attachments
             .iter()
@@ -2047,16 +2130,13 @@ impl Session {
         self.agent_state.emit_with_details(
             id,
             EventMsg::ToolCallEnd {
-                call_id: call_id.clone(),
-                output: output.to_owned(),
-                exit_code,
+                call_id: call_id.to_owned(),
+                output: result.content.clone().unwrap_or_default(),
+                exit_code: result.exit_code,
                 images: image_urls,
             },
             details,
         );
-        let mut result = Message::tool_result(call_id, output);
-        result.exit_code = exit_code;
-        result.tool_interruption = details.interruption;
         self.record(result);
         // The wire tool result is text-only (see `Message::to_response_items`),
         // so any images the tool produced ride in as a follow-up user message

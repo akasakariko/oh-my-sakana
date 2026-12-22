@@ -26,6 +26,7 @@ mod plan;
 mod replay;
 mod rewind;
 mod rewind_files;
+mod scrollback;
 mod slash;
 mod stream;
 mod tool;
@@ -77,6 +78,10 @@ struct LiveTool {
 pub enum Request {
     /// Respawn the session on the same id, under the current mode and model.
     Restart,
+    /// Checked same-session native API switch; no prefs or UI changes until bound.
+    SwitchNativeModel(String, Option<String>),
+    /// A nonempty native session may never move to a different API configuration.
+    CheckNativeRoute(String, Option<String>),
     /// Bind the read-only planner before submitting any inline task.
     StartPlan(String),
     /// Restore normal tool permissions and run the explicitly selected plan.
@@ -93,6 +98,8 @@ pub enum Request {
     Clear,
     /// Run the session selector, which takes the whole screen.
     Resume,
+    Archive,
+    Restore,
     /// Copy the conversation into a new session and continue there (`/fork`).
     Fork,
     /// Copy the history before a recorded prompt into a separate session.
@@ -115,10 +122,31 @@ pub enum Request {
         String,
         Vec<sakanacode_core::session::side_question::VisibleActivity>,
     ),
+    /// Retry ChatGPT discovery for the current /effort command.
+    RefreshEffort(String),
     /// Inspect the current binding's MCP status; never starts or calls a tool.
     McpStatus,
     /// Fetch the quota for the `/usage` panel.
     Usage,
+}
+
+/// Why inference is blocked pending a usable destination.
+pub(super) enum ProviderBlock {
+    ChooseModel(String),
+    ChatGptCatalog {
+        model: String,
+        binding: String,
+        message: String,
+    },
+}
+
+impl std::fmt::Display for ProviderBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::ChooseModel(message) | Self::ChatGptCatalog { message, .. } => message,
+        };
+        f.write_str(message)
+    }
 }
 
 /// The TUI state: composer, transcript, and the live turn.
@@ -128,6 +156,7 @@ pub struct App {
 
     // ── committed transcript ──
     transcript: transcript::Transcript,
+    fullscreen: Option<scrollback::Scrollback>,
 
     // ── live (current operation) ──
     /// What the session is doing right now (see [`op::Operation`]).
@@ -148,7 +177,7 @@ pub struct App {
     /// [`ClientSettings::model_named`]).
     model_named: bool,
     /// Fresh unconfigured sessions can still choose a provider without sending inference.
-    pub(super) provider_blocked: Option<String>,
+    pub(super) provider_blocked: Option<ProviderBlock>,
     /// Reasoning effort sent with every request; `None` only when the model
     /// offers none. Changed with `/model`.
     effort: Option<String>,
@@ -296,6 +325,7 @@ impl App {
             history_search: None,
             cwd,
             transcript: transcript::Transcript::new(),
+            fullscreen: None,
             op: op::Operation::Idle(None),
             anim_frame: 0,
             swim: fish::Swim::default(),
@@ -351,7 +381,8 @@ impl App {
                     .collect();
                 if self.model_named && provider.excludes_model(slug) {
                     let message = format!("{current} is no longer available for this OpenRouter key. Use /model to select another model before sending a prompt.");
-                    self.provider_blocked.get_or_insert_with(|| message.clone());
+                    self.provider_blocked
+                        .get_or_insert_with(|| ProviderBlock::ChooseModel(message.clone()));
                     self.note(format!("· {message}"));
                 }
                 self.set_known_models(offered, Some(&current));
@@ -362,6 +393,16 @@ impl App {
 
     pub fn signed_out(&self) -> bool {
         self.pending_login.is_some()
+    }
+
+    fn can_retry_chatgpt_effort(&self) -> bool {
+        !self.signed_out()
+            && matches!(
+                &self.provider_blocked,
+                Some(ProviderBlock::ChatGptCatalog { model, binding, .. })
+                    if model == &self.model && sakanacode_core::providers::selection(model)
+                        .is_ok_and(|(p, _)| p.is_chatgpt() && p.session_key() == *binding)
+            )
     }
 
     pub(super) fn login_keeps_destination(&self) -> bool {
@@ -581,6 +622,9 @@ impl App {
     /// Drop the transcript back to just the banner (`/clear`).
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
+        if let Some(view) = &mut self.fullscreen {
+            *view = Default::default();
+        }
         self.tool_view = None;
         self.checklist = Default::default();
         self.context_tokens = None;
@@ -670,6 +714,9 @@ impl App {
         self.ext_cmds.clear();
         self.has_turns = false;
         self.recent_sessions = session_picker::recent(&self.store, &self.cwd, &self.session_id);
+        if let Some(view) = &mut self.fullscreen {
+            *view = Default::default();
+        }
     }
 
     /// The session `resume` can reopen, once it has a turn to come back to.

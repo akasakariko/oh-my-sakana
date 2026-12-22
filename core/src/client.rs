@@ -162,8 +162,9 @@ impl LlmClient {
         self.stream(&messages, &[], NullHandler, &CancellationToken::new())
     }
 
-    /// Set the reasoning effort for this client's requests; a blank value
-    /// leaves the provider default.
+    /// Configure a preferred reasoning effort; a blank value leaves the
+    /// provider default. ChatGPT only sends a preference advertised in the
+    /// current account catalog; see [`Self::from_env`].
     ///
     /// Reasoning effort is an inference parameter, not a transport one, so it
     /// lives here rather than on any one client. The default ignores it —
@@ -245,6 +246,15 @@ impl LlmClient {
         }
     }
 
+    /// Native selection must be positively identified by the bound transport,
+    /// not guessed from a custom provider's user-configurable display label.
+    pub(crate) fn native_model_binding(&self) -> Option<&str> {
+        match self {
+            Self::Http(client) if client.native_messages() => client.provider_key(),
+            _ => None,
+        }
+    }
+
     /// Persisted provider/account identity (absent for unscoped clients).
     pub fn provider_key(&self) -> Option<&str> {
         match self {
@@ -256,7 +266,7 @@ impl LlmClient {
         }
     }
 
-    /// The model's reasoning effort.
+    /// The configured reasoning preference, not necessarily sent on the wire.
     pub fn reasoning_effort(&self) -> Option<&str> {
         match self {
             Self::Http(imp) => imp.reasoning_effort(),
@@ -295,7 +305,12 @@ impl LlmClient {
 
     /// Build from env: SAKANA_BASE_URL (else the active provider's),
     /// SAKANA_API_KEY, SAKANA_MODEL, and SAKANA_REASONING_EFFORT. Falls back
-    /// to the system key saved by a frontend. The CLI uses `new_http` instead.
+    /// to the system key saved by a frontend. This constructor does not fetch
+    /// model capabilities. For ChatGPT, call
+    /// [`crate::model_catalog::refresh_provider`] for the selected provider
+    /// before sending requests that need a specific effort. Until the live
+    /// account catalog advertises the configured level for the model, requests
+    /// omit it and let the provider choose its default.
     pub fn from_env() -> Result<Self, anyhow::Error> {
         crate::providers::check()?;
         let model = std::env::var("SAKANA_MODEL").ok();

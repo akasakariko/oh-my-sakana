@@ -40,6 +40,10 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
     after_help = "EXAMPLES:\n  oms                       launch the terminal UI\n  oms resume                pick a past session to reopen\n  oms resume --last         reopen the most recent session\n  oms resume \"flaky hunt\"    reopen a session by its /rename name\n  oms resume --last --fork  continue in a copy of the last session\n  oms exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | oms -p    pipe a prompt in\n  oms exec … --json          machine-readable event stream\n  oms --engine <manifest>   run on a wasm engine module\n  oms module list            middleware modules + load status\n  oms module check <path>    validate one module (middleware or engine)\n  oms module new @me/guard --kind middleware --language rust --hooks model.before_call\n  oms module build --all     rebuild configured plugin artifacts\n  oms mcp list              inspect declared MCP servers offline\n  oms mcp tools docs --port 3659  list tool names on one trusted loopback MCP server\n  oms doctor                check provider config and sandbox\n  oms update --check        check for a newer OMS release\n  oms update                install the latest OMS release\n\nPROVIDER:\n  SAKANA_PROVIDER  Provider ID for this run (overrides the saved selection)\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
 )]
 pub struct Cli {
+    /// Run interactive chat inline with native terminal scrollback instead of fullscreen.
+    #[arg(long, global = true)]
+    pub classic: bool,
+
     /// Override the model for this run: model ID or provider/model (over SAKANA_MODEL).
     #[arg(long, value_name = "NAME", global = true)]
     pub model: Option<String>,

@@ -59,8 +59,8 @@ flate2 = "1"
 tar = "0.4"
 tempfile = "3"
 ignore = "0.4"
-cap-std = "3"
-cap-fs-ext = "3"
+cap-std = "4"
+cap-fs-ext = "4"
 pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -71,3 +71,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 [target.'cfg(unix)'.dependencies]
 terminal-colorsaurus = "1"
 libc = "0.2"
+
+[patch.crates-io]
+crossterm = { path = "third_party/crossterm-0.28.1" }

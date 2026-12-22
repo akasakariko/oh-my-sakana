@@ -23,15 +23,29 @@ use sakanacode_core::session::OpenSessionError;
 
 use crate::cli::PermissionMode;
 
+/// The signed-in ChatGPT destination could not load its live model catalog.
+#[derive(Debug)]
+pub(crate) struct ChatGptCatalogError;
+
+impl std::fmt::Display for ChatGptCatalogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("loading the ChatGPT model catalog")
+    }
+}
+
 /// A retained preference is not necessarily the value being sent: if
 /// discovery is unavailable, the wire client safely leaves effort unspecified.
 pub(crate) fn pending_effort(model: &str, requested: Option<&str>) -> Option<String> {
     let (provider, slug) = providers::selection(model).ok()?;
     provider.needs_effort_catalog(slug, requested).then(|| {
-        requested.map_or_else(
+        let mut detail = requested.map_or_else(
             || "provider default (no verified effort data)".to_owned(),
             |level| format!("provider default (unverified preference {level} retained)"),
-        )
+        );
+        if provider.is_chatgpt() {
+            detail.push_str(" — run /effort to retry");
+        }
+        detail
     })
 }
 
@@ -95,6 +109,17 @@ pub fn recorded_provider(
     let key = row.provider.as_ref().context(
         "no recorded provider for this session; choose a destination interactively first",
     )?;
+    if providers::native_session_key(key) {
+        return providers::configured()
+            .iter()
+            .find(|p| p.is_anthropic() && p.session_key() == *key)
+            .with_context(|| {
+                format!(
+                    "{} Restore its original endpoint and API key.",
+                    providers::NATIVE_ROUTE_REFUSAL
+                )
+            });
+    }
     providers::configured().iter().find(|p| p.session_key() == *key)
         .with_context(|| format!("session {} uses an unavailable provider or different credentials; restore the original endpoint and key, or explicitly run oms --model provider/model resume {} to rebind it", row.id, row.id))
 }
@@ -111,12 +136,38 @@ impl ClientSettings {
         store: &SessionStore,
         id: &str,
         override_saved: bool,
+        cwd: &std::path::Path,
     ) -> Result<Self> {
         let mut restored = self.clone();
+        let row = store.get(id)?;
+        let key = row.as_ref().and_then(|r| r.provider.as_deref());
+        if key.is_none() {
+            let path = sakanacode_core::transcript::session_file_path(cwd, id);
+            let native_or_unknown = sakanacode_core::transcript::contains_native_messages(&path)
+                .unwrap_or(override_saved);
+            anyhow::ensure!(
+                !native_or_unknown,
+                "{} The original session index is unavailable.",
+                providers::NATIVE_ROUTE_REFUSAL
+            );
+        }
         if override_saved {
+            if let Some(row) = row
+                .as_ref()
+                .filter(|_| key.is_some_and(providers::native_session_key))
+            {
+                let chosen = providers::selection(&self.model)?;
+                anyhow::ensure!(
+                    chosen.0.is_anthropic()
+                        && key == Some(chosen.0.session_key().as_str())
+                        && chosen.1 == row.model,
+                    "{} Resume on the recorded model, then use /model in the live conversation.",
+                    providers::NATIVE_ROUTE_REFUSAL
+                );
+            }
             return Ok(restored);
         }
-        if let Some(row) = store.get(id)? {
+        if let Some(row) = row {
             let provider = if row.provider.is_some() {
                 recorded_provider(&row)?
             } else {
@@ -159,13 +210,17 @@ impl ClientSettings {
                 "{} doesn't take reasoning effort {requested}; using its default",
                 self.model
             );
-            if let Some(warning) = self.startup_warning.as_mut() {
-                warning.push_str(&format!(". {message}"));
-            } else {
-                self.startup_warning = Some(message);
-            }
+            self.warn(message);
         }
         self.effort = default;
+    }
+
+    fn warn(&mut self, message: String) {
+        if let Some(warning) = self.startup_warning.as_mut() {
+            warning.push_str(&format!(". {message}"));
+        } else {
+            self.startup_warning = Some(message);
+        }
     }
 
     /// Validate the restored model and effort against its own provider.
@@ -196,7 +251,9 @@ impl ClientSettings {
         }
         if provider.is_chatgpt() {
             chatgpt::check()?;
-            let ids = model_catalog::refresh_provider(provider).await?;
+            let ids = model_catalog::refresh_provider(provider)
+                .await
+                .context(ChatGptCatalogError)?;
             if !ids.iter().any(|id| id == slug) {
                 // Never change the saved model on resume, or a model explicitly
                 // chosen to rebind an existing session.
@@ -209,7 +266,11 @@ impl ClientSettings {
                 }
                 self.model = provider.reference(id);
             }
-            self.validate_effort();
+            if let Some(detail) = pending_effort(&self.model, self.effort.as_deref()) {
+                self.warn(format!("{} · effort {detail}", self.model));
+            } else {
+                self.validate_effort();
+            }
         } else if self.effort.is_some()
             && provider.needs_effort_catalog(slug, self.effort.as_deref())
         {

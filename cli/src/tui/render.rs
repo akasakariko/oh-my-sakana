@@ -10,6 +10,7 @@
 
 mod ansi;
 mod esc;
+mod fullscreen;
 mod screen;
 
 use std::io::Write;
@@ -19,6 +20,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use super::app::App;
+pub(super) use fullscreen::draw_fullscreen;
 pub(super) use screen::Screen;
 
 /// One frame with the size injected (cached from resize events, or testable
@@ -41,17 +43,114 @@ pub(super) fn draw_frame_at<W: Write>(
     if tw == 0 || th == 0 {
         return Ok(());
     }
-    let tail_h = app.tail_height(tw, th);
-    let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
-    let cursor = app.render_tail_into(&mut buf, th);
     let batch = app.peek_unflushed(tw);
+    let idle_tail = App::compact_idle_tail_height(th);
+    let editable = app.has_editable_draft();
+    let normal_composer = app.permits_compact_tail();
+    // A banner is committed too, but is not an earlier conversation.
+    let settled_conversation =
+        normal_composer && !app.is_busy() && app.resumable_session().is_some();
+    let shrinks = settled_conversation && screen.width_shrinks_with_history(tw);
+    let supports_active_reflow = settled_conversation && Screen::supports_width(tw);
+    let mut hold_reflow_footprint =
+        supports_active_reflow && screen.has_deferred_full_tail_at(size);
+    let mut latch_compact = !editable
+        && (hold_reflow_footprint
+            || shrinks
+                && !screen.room_for_idle_reflow(
+                    size,
+                    batch.lines.len(),
+                    app.tail_height_with_layout(tw, th, false),
+                ));
+    // Before the first turn, the welcome banner may already sit at the
+    // bottom of the user's shell. We know our own rows, not the shell cursor's
+    // starting row. Growing a fresh palette then permanently scrolls the banner
+    // away. Show its selected match in the existing rule, as in a full chat;
+    // this is a per-frame choice, not a latch for ordinary multiline drafts.
+    let fresh_slash = app.fresh_slash_filter();
+    let mut compact = normal_composer
+        && (fresh_slash
+            || latch_compact
+            || screen.wants_compact_tail(th, idle_tail, batch.lines.len()));
+    hold_reflow_footprint |= supports_active_reflow
+        && if editable {
+            screen.active_width_only(size)
+        } else {
+            screen.guarded_idle_width_only(size)
+        };
+    let paint = |app: &mut App, compact, short_both| {
+        let shallow_rule = if compact {
+            Screen::compact_top_rule(size, idle_tail, false).or_else(|| {
+                Screen::compact_top_rule(size, idle_tail, true)
+                    .filter(|_| app.has_compact_idle_hint(tw))
+            })
+        } else {
+            None
+        };
+        // The pressure-only rule change must not move the real idle fish or
+        // its hint. Only the existing shallow geometry enables that paint.
+        let short_rule = if short_both {
+            Some((Screen::safe_rule_width(), true, shallow_rule.is_some()))
+        } else if fresh_slash {
+            // A full-width rule above the caret needs extra native-reflow guard
+            // rows. Keep that decoration short rather than disabling the guard.
+            Some((Screen::safe_rule_width(), false, shallow_rule.is_some()))
+        } else {
+            shallow_rule.map(|width| (width, false, true))
+        };
+        let tail_h = app.tail_height_with_layout(tw, th, compact);
+        let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
+        let cursor = app.render_tail_with_layout_into(&mut buf, th, compact, short_rule);
+        (buf, cursor)
+    };
+    let (mut buf, mut cursor) = paint(app, compact, false);
+    // Use one compact editor when the *expanded* display would crowd the
+    // latest reply out now or on a supported shrink. Make that layout choice
+    // before delivering a tall edit, never for the first time during resize.
+    let compact_due_to_pressure = supports_active_reflow
+        && editable
+        && !compact
+        && screen.at_size(size)
+        && (Screen::tail_occupies_viewport(&buf, th, cursor)
+            || screen.future_layout_pressure(
+                Screen::projected_tail_rows(&buf, th, cursor),
+                th,
+                batch.lines.len(),
+            ));
+    if compact_due_to_pressure {
+        compact = true;
+        latch_compact = true;
+        hold_reflow_footprint = true;
+        (buf, cursor) = paint(app, compact, false);
+    }
+    if supports_active_reflow
+        && compact
+        && (editable && Screen::projected_tail_rows(&buf, th, cursor) >= usize::from(th)
+            || tw >= 80 && (compact_due_to_pressure || screen.pressure_compact()))
+    {
+        // Decorative rules must not consume the last available transcript
+        // row. The actual composer width and visible caret are unchanged.
+        (buf, cursor) = paint(app, compact, true);
+    }
     screen.draw(
         w,
         (tw, th),
         &batch.lines,
         &buf,
         cursor,
-        app.has_editable_draft(),
+        screen::DraftLayout {
+            editable,
+            compact,
+            latch_compact_after_shrink: latch_compact,
+            defer_active_shrink: supports_active_reflow
+                && editable
+                && !compact
+                && (shrinks || screen.has_deferred_active_shrink()),
+            hold_reflow_footprint,
+            guard_whole_tail: supports_active_reflow,
+            compact_due_to_pressure,
+            expanded_slash: supports_active_reflow && !compact && app.has_inline_slash_menu(),
+        },
     )?;
     app.mark_flushed(batch.cursor);
     Ok(())
@@ -85,7 +184,7 @@ mod tests {
     //! emitted escapes, so streaming/commit invariants are checked against
     //! what a terminal would actually SHOW — not against our own model.
 
-    use super::super::app::test_support::{ev, k, mk, turn_id, typ};
+    use super::super::app::test_support::{ctrl, ev, k, mk, turn_id, typ};
     use super::super::app::Block;
     use super::*;
     use crossterm::event::KeyCode;
@@ -253,6 +352,197 @@ mod tests {
         let raw = String::from_utf8(out).unwrap();
         term.feed(&raw);
         raw
+    }
+
+    #[tokio::test]
+    async fn compact_activation_counts_the_idle_tail() {
+        for (history_rows, compact) in [(16, false), (17, true)] {
+            let (width, height) = (80, 24);
+            // Measure the whole startup batch, including the blank
+            // separators that the real Block renderer emits.
+            let marker = "Recent transcript";
+            let mut probe = mk();
+            probe.commit(Block::Raw(marker.into()));
+            let one_marker_batch = probe.peek_unflushed(width as u16).lines.len();
+            assert!((1..=history_rows).contains(&one_marker_batch));
+
+            let mut app = mk();
+            let markers = history_rows - one_marker_batch + 1;
+            app.commit(Block::Raw(vec![marker; markers].join("\n")));
+            assert_eq!(app.peek_unflushed(width as u16).lines.len(), history_rows);
+            let mut screen = Screen::new();
+            let mut term = MiniTerm::at(width, height);
+            let mut paint = |app: &mut App, term: &mut MiniTerm| {
+                let mut out = Vec::new();
+                draw_frame_at(app, &mut screen, &mut out, (width as u16, height as u16)).unwrap();
+                term.feed(std::str::from_utf8(&out).unwrap());
+            };
+            paint(&mut app, &mut term);
+            let resting = term.row;
+            // A wrapped draft (not the always-anchored fresh slash menu)
+            // distinguishes the normal compact threshold from the welcome case.
+            typ(&mut app, &"x".repeat(width + 5));
+            paint(&mut app, &mut term);
+            let title = term.rows.iter().any(|row| row.contains("Draft 2/2"));
+            assert_eq!(
+                title, compact,
+                "idle chrome plus {history_rows} history rows"
+            );
+            if compact {
+                assert_eq!(resting, height - 3);
+                assert_eq!(term.row, resting);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_delivered_idle_shrink_that_might_fill_the_viewport_latches_compact() {
+        const WIDE: u16 = 144;
+        const NARROW: u16 = 40;
+        const HEIGHT: u16 = 160; // Neither hard rows nor an expanded menu fill it.
+        let draw = |app: &mut App, screen: &mut Screen, width| {
+            draw_frame_at(app, screen, &mut Vec::new(), (width, HEIGHT)).unwrap();
+        };
+        let compact = |screen: &Screen| {
+            screen.wants_compact_tail(HEIGHT, App::compact_idle_tail_height(HEIGHT), 0)
+        };
+
+        let mut fresh = mk();
+        let mut screen = Screen::new();
+        draw(&mut fresh, &mut screen, WIDE);
+        assert!(screen.width_shrinks_with_history(NARROW)); // Startup banner was emitted.
+        draw(&mut fresh, &mut screen, NARROW);
+        assert!(!compact(&screen), "the banner alone is not a prior turn");
+
+        let mut app = mk();
+        app.show_resumed_session("layout-prior-turn".into());
+        let mut screen = Screen::new();
+        draw(&mut app, &mut screen, WIDE);
+        assert!(!compact(&screen));
+        typ(&mut app, "/");
+        draw(&mut app, &mut screen, WIDE);
+        draw(&mut app, &mut screen, NARROW);
+        assert!(!compact(&screen), "do not switch an open palette");
+        app.on_term_event(ctrl('c'));
+        draw(&mut app, &mut screen, NARROW);
+        assert!(!compact(&screen), "clear at the same width is not a shrink");
+        draw(&mut app, &mut screen, WIDE);
+
+        // A short earlier turn in a tall terminal still leaves editing room
+        // after narrowing. Widening must not require an explicit /clear.
+        app.commit(Block::Raw("短い返事".into()));
+        draw(&mut app, &mut screen, WIDE);
+        draw(&mut app, &mut screen, NARROW);
+        assert!(!compact(&screen), "sparse idle shrink");
+        draw(&mut app, &mut screen, WIDE);
+        assert!(!compact(&screen), "sparse editor after widening");
+
+        // Fewer hard rows than the viewport, but their delivered CJK cells
+        // can genuinely fill it once the terminal wraps them at 40 columns.
+        app.commit(Block::Raw(vec!["界".repeat(65); 45].join("\n")));
+        draw(&mut app, &mut screen, WIDE);
+        assert!(!compact(&screen));
+        let mut unwritable = std::io::Cursor::new(&mut [][..]);
+        let failed = draw_frame_at(&mut app, &mut screen, &mut unwritable, (NARROW, HEIGHT));
+        assert!(failed.is_err());
+        assert!(
+            !compact(&screen),
+            "do not latch a frame that did not reach stdout"
+        );
+
+        draw(&mut app, &mut screen, NARROW);
+        assert!(compact(&screen));
+        draw(&mut app, &mut screen, WIDE);
+        assert!(compact(&screen), "never undo reflow based on width alone");
+        screen.hard_clear(&mut Vec::new()).unwrap();
+        assert!(!compact(&screen), "an explicit reset clears the latch");
+    }
+
+    /// A filled classic viewport has a compact editing strip: editing changes
+    /// the cells inside it, not the footer's screen row. Never redraw a settled
+    /// transcript from a local copy just to bring it back into view.
+    #[tokio::test]
+    async fn long_classic_reply_stays_visible_while_editing() {
+        for (width, height) in [(120, 40), (80, 24), (45, 15), (120, 12)] {
+            let mut app = mk();
+            let mut screen = Screen::new();
+            let mut term = MiniTerm::at(width, height);
+            let mut paint = |app: &mut App, term: &mut MiniTerm| {
+                let mut out = Vec::new();
+                draw_frame_at(app, &mut screen, &mut out, (width as u16, height as u16)).unwrap();
+                term.feed(std::str::from_utf8(&out).unwrap());
+            };
+
+            let lines: Vec<_> = (1..=75).map(|i| format!("Classic line {i:02}")).collect();
+            app.commit(Block::Raw(lines.join("\n")));
+            paint(&mut app, &mut term);
+            let stable_cursor = term.row;
+            let stable_footer = term.rows.iter().rposition(|row| !row.trim().is_empty());
+            let check = |term: &MiniTerm, description: &str| {
+                assert_eq!(term.row, stable_cursor, "{width}×{height}: {description}");
+                assert_eq!(
+                    term.rows.iter().rposition(|row| !row.trim().is_empty()),
+                    stable_footer,
+                    "{width}×{height}: {description}"
+                );
+                assert!(
+                    term.rows.iter().any(|r| r.contains("Classic line 75")),
+                    "{width}×{height}: latest reply not visible after {description}"
+                );
+                let transcript = term.everything();
+                let actual = transcript
+                    .lines()
+                    .filter(|line| line.starts_with("Classic line "))
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, lines, "{width}×{height}: {description}");
+            };
+
+            typ(&mut app, "/");
+            paint(&mut app, &mut term);
+            check(&term, "open suggestions");
+            assert!(term.rows.iter().any(|row| row.contains("/help (1/")));
+            app.on_term_event(k(KeyCode::Down));
+            paint(&mut app, &mut term);
+            check(&term, "highlight next suggestion");
+            assert!(term.rows.iter().any(|row| row.contains("/status (2/")));
+            app.on_term_event(k(KeyCode::Up));
+            app.on_term_event(k(KeyCode::Tab));
+            paint(&mut app, &mut term);
+            check(&term, "complete suggestion");
+            assert!(term.rows[term.row].contains("/help"));
+
+            app.on_term_event(ctrl('c'));
+            paint(&mut app, &mut term);
+            check(&term, "clear suggestion");
+
+            let draft = (1..=10)
+                .map(|i| format!("Draft line {i:02}"))
+                .collect::<Vec<_>>();
+            app.on_term_event(crossterm::event::Event::Paste(draft.join("\n")));
+            paint(&mut app, &mut term);
+            check(&term, "paste ten lines");
+            assert!(term.rows[term.row].contains("Draft line 10"));
+            app.on_term_event(k(KeyCode::Up));
+            typ(&mut app, "終");
+            paint(&mut app, &mut term);
+            check(&term, "edit middle draft row");
+            assert!(term.rows[term.row].contains("Draft line 09終"));
+            app.on_term_event(ctrl('c'));
+            typ(&mut app, &"Z".repeat(width - 3));
+            paint(&mut app, &mut term);
+            check(&term, "caret at the right edge");
+            assert_eq!(term.col, width - 1);
+            typ(&mut app, "Wrapped");
+            paint(&mut app, &mut term);
+            check(&term, "wrap a long line");
+            app.on_term_event(ctrl('c'));
+            paint(&mut app, &mut term);
+            check(&term, "clear wrapped draft");
+            typ(&mut app, "ordinary reply");
+            paint(&mut app, &mut term);
+            check(&term, "type an ordinary reply after clearing");
+            assert!(term.rows[term.row].contains("ordinary reply"));
+        }
     }
 
     #[tokio::test]

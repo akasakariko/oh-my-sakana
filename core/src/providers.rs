@@ -78,7 +78,7 @@ enum QuotaMethod {
 /// Pay-as-you-go balance, in micro-USD.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PaygUsage {
-    pub available_amount_micro_usd: u64,
+    pub available_amount_micro_usd: i64,
 }
 
 /// A usage share of a limit that resets at `reset_at`. The Sakana AI API sends
@@ -163,6 +163,15 @@ pub struct Provider {
     #[serde(default)]
     quota: QuotaMethod,
 }
+
+/// The versioned native Messages namespace already used by the API driver.
+pub fn native_session_key(key: &str) -> bool {
+    key.starts_with("anthropic-messages/")
+}
+
+/// User-facing refusal shared by the startup and live selection guards.
+pub const NATIVE_ROUTE_REFUSAL: &str =
+    "This Anthropic conversation stays on its saved API configuration.";
 
 impl Provider {
     fn chatgpt() -> Self {
@@ -260,6 +269,18 @@ impl Provider {
             .unwrap_or(false)
     }
 
+    /// A same-chat native switch needs a positive live, key-scoped entry,
+    /// not merely the absence of a known denial or an old on-disk picker row.
+    pub fn offers_live_native_model(&self, model: &str) -> bool {
+        self.is_anthropic()
+            && crate::model_catalog::with_live_model(
+                self,
+                &self.api_key().unwrap_or_default(),
+                model,
+                |row| row.is_some(),
+            ) == Some(true)
+    }
+
     /// A key-based subscription offered under the subscription login menu.
     pub fn is_key_subscription(&self) -> bool {
         matches!(self.preset, Some(Preset::MiniMax(p)) if p.is_plan())
@@ -333,8 +354,11 @@ impl Provider {
         }
     }
 
-    /// An old or absent Go cache is not evidence against an explicit preference.
+    /// Missing capability data is not evidence against an explicit preference.
     pub fn needs_effort_catalog(&self, model_id: &str, level: Option<&str>) -> bool {
+        if self.is_chatgpt() {
+            return crate::chatgpt::reasoning_efforts(model_id).is_none();
+        }
         matches!(
             self.preset,
             Some(Preset::OpenCodeGo | Preset::OpenRouter | Preset::Anthropic)
@@ -344,7 +368,7 @@ impl Provider {
     /// The efforts `model_id` accepts: its own list, else the provider's.
     pub fn efforts_for(&self, model_id: &str) -> Cow<'_, [String]> {
         if self.is_chatgpt() {
-            return Cow::Owned(crate::chatgpt::reasoning_efforts(model_id));
+            return Cow::Owned(crate::chatgpt::reasoning_efforts(model_id).unwrap_or_default());
         }
         if let Some(efforts) = self.preset.and_then(|p| p.offline_efforts(model_id)) {
             return Cow::Owned(efforts);
@@ -1343,6 +1367,25 @@ mod tests {
                 .pay_as_you_go
                 .map(|payg| payg.available_amount_micro_usd),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn a_signed_prepaid_balance_preserves_subscription_usage() {
+        let quota: Quota = serde_json::from_value(serde_json::json!({
+            "billing_mode": "subscription",
+            "window_usage": {"usage_percent": 25.0},
+            "weekly_usage": {"usage_percent": 10.0},
+            "pay_as_you_go": {"available_amount_micro_usd": -10000}
+        }))
+        .unwrap();
+
+        assert_eq!(quota.billing_mode, BillingMode::Subscription);
+        assert_eq!(quota.window_usage.unwrap().usage_percent, 25.0);
+        assert_eq!(quota.weekly_usage.unwrap().usage_percent, 10.0);
+        assert_eq!(
+            i128::from(quota.pay_as_you_go.unwrap().available_amount_micro_usd),
+            -10_000
         );
     }
 

@@ -214,9 +214,20 @@ model from your account. This uses metered API access, not a Claude subscription
 If native Anthropic and OpenRouter are both registered, use
 `anthropic/<model>` for native Messages and `openrouter/anthropic/<model>`
 for OpenRouter's full wire ID. A saved session keeps its own provider.
-To switch between models on the same native Anthropic profile, start a new chat
-with `/clear` or open a separate OMS session, then use `/model`. Once a chat has
-a turn, OMS keeps it on the original model, even for text-only conversations.
+Use `/model` to continue an idle conversation on another available model with
+the same native API configuration. Completed public text turns and paired
+`read_file`, `write_file`, and `apply_patch` exchanges are carried forward as
+history, not re-executed. Resuming the same session uses its selected model.
+After a foreground shell returns, a live session can also carry its recorded
+diagnostic and observed process exit status to the other model. A zero status
+does not certify that a build or test succeeded. Resuming after restart keeps
+the chosen model and recorded output; switching models again after restart is
+not supported for shell history because the live observation is no longer
+available. Older unmarked histories, interrupted or private rounds,
+attachments, and unsupported tools stay on their original model.
+An existing native API conversation is not transferable to another endpoint,
+API configuration or provider. Resume it on the recorded model first; use
+`/model` in that live conversation for supported same-configuration changes.
 For a headless smoke test, select the same exact model shown by your catalog:
 
 ```sh
