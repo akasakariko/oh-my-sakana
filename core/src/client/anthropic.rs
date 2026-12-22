@@ -287,13 +287,20 @@ pub(super) fn active_from(
 ) -> usize {
     history
         .iter()
-        .rposition(|(m, r)| {
-            visible_end(m)
-                || (m.role == "assistant"
-                    && m.tool_calls.as_deref().is_none_or(<[ToolCall]>::is_empty)
-                    && r.is_some_and(|r| r.empty_completion && r.bound(model, origin, m)))
-        })
+        .rposition(|(m, r)| closes_exchange(m, *r, model, origin))
         .map_or(0, |i| i + 1)
+}
+
+pub(super) fn closes_exchange(
+    m: &Message,
+    replay: Option<&Replay>,
+    model: &str,
+    origin: Option<&str>,
+) -> bool {
+    visible_end(m)
+        || (m.role == "assistant"
+            && m.tool_calls.as_deref().is_none_or(<[ToolCall]>::is_empty)
+            && replay.is_some_and(|r| r.empty_completion && r.bound(model, origin, m)))
 }
 
 fn visible_end(m: &Message) -> bool {
@@ -503,7 +510,9 @@ impl<'a> History<'a, '_> {
             "user" | "assistant" if !self.pending.is_empty() => {
                 return Err(bad_request("missing adjacent tool result"))
             }
-            "user" if self.boundary && m.is_human_input() => {
+            "user"
+                if self.boundary && m.is_user_input() && m.tool_output_attachments.is_empty() =>
+            {
                 // Do not invent an assistant message, or merge the new prompt
                 // into the tool-result turn that the model already completed.
                 self.turns.push(Turn {

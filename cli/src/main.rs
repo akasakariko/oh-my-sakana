@@ -505,7 +505,7 @@ async fn startup_catalog(provider: &providers::Provider, args: &Cli) -> Result<V
         model_catalog::model_ids_for(provider)
     };
     if let Some(model) = provider
-        .preset_default_model()
+        .configured_default_model()
         .filter(|_| models.is_empty())
     {
         models.push(model.to_owned());

@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use reqwest::header::{HeaderValue, USER_AGENT};
 use serde_json::Value;
-use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 
@@ -28,6 +28,39 @@ mod gemini_transport;
 
 #[path = "anthropic_transport.rs"]
 pub(in crate::client) mod anthropic_transport;
+
+// Transport limits for native Anthropic and the Direct chat presets. Account
+// for the entire decoded HTTP body before SSE framing, including delimiters,
+// comments, and other fields the protocol parser may choose to ignore.
+const PROVIDER_LINE_BYTES: usize = 1024 * 1024;
+const PROVIDER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+fn charge_response_bytes(remaining: &mut usize, size: usize) -> std::io::Result<()> {
+    *remaining = remaining.checked_sub(size).ok_or_else(|| {
+        // StreamReader carries an io::Error through LinesCodec. Keep a typed
+        // payload so a local policy rejection is not retried as network I/O.
+        std::io::Error::other(LlmError::StreamSizeLimit(
+            "provider SSE response exceeds the 16 MiB limit".into(),
+        ))
+    })?;
+    Ok(())
+}
+
+fn stream_line_error(error: LinesCodecError, bounded: bool, max: usize) -> LlmError {
+    match error {
+        LinesCodecError::MaxLineLengthExceeded if bounded => {
+            LlmError::StreamSizeLimit(format!("provider SSE line exceeds {max} bytes"))
+        }
+        LinesCodecError::Io(error) => match error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<LlmError>())
+        {
+            Some(limit @ LlmError::StreamSizeLimit(_)) => limit.clone(),
+            _ => LlmError::Stream(error.to_string()),
+        },
+        error => LlmError::Stream(error.to_string()),
+    }
+}
 
 #[derive(Clone)]
 enum Auth {
@@ -231,6 +264,28 @@ impl Client {
 
     pub(super) fn native_messages(&self) -> bool {
         matches!(self.auth, Auth::NativeAnthropic(_) | Auth::InvalidNative)
+    }
+
+    /// Called only after the native summary codec admitted this exact input
+    /// and the provider reported overflow. The retry still checks all receipts.
+    pub(super) fn first_complete_exchange(&self, messages: &[Message]) -> Option<usize> {
+        let origin = self.response_origin()?;
+        messages
+            .iter()
+            .position(|m| {
+                let state = m.anthropic_state();
+                let restored = state
+                    .empty_end
+                    .as_ref()
+                    .map(super::anthropic::EmptyEnd::replay);
+                super::anthropic::closes_exchange(
+                    m,
+                    state.replay.as_deref().or(restored.as_ref()),
+                    &self.model,
+                    Some(&origin),
+                )
+            })
+            .map(|i| i + 1)
     }
 
     pub fn model_id(&self) -> Option<&str> {
@@ -822,8 +877,22 @@ impl Client {
     where
         F: FnMut(&str) -> Result<bool, LlmError> + Send,
     {
+        let bounded = self.direct.is_some() || matches!(self.auth, Auth::NativeAnthropic(_));
+        let max = if bounded {
+            max.min(PROVIDER_LINE_BYTES)
+        } else {
+            max
+        };
+        let mut remaining = bounded.then_some(PROVIDER_RESPONSE_BYTES);
+        let body = resp.bytes_stream().map(move |result| {
+            let bytes = result.map_err(std::io::Error::other)?;
+            if let Some(left) = &mut remaining {
+                charge_response_bytes(left, bytes.len())?;
+            }
+            Ok::<_, std::io::Error>(bytes)
+        });
         let mut lines = FramedRead::new(
-            StreamReader::new(resp.bytes_stream().map_err(std::io::Error::other)),
+            StreamReader::new(body),
             LinesCodec::new_with_max_length(max),
         );
 
@@ -845,7 +914,7 @@ impl Client {
                         break;
                     }
                     Ok(Some(line_or_error)) => {
-                        line_or_error.map_err(|e| LlmError::Stream(e.to_string()))?
+                        line_or_error.map_err(|e| stream_line_error(e, bounded, max))?
                     }
                 };
             if ingest(&line)? {
@@ -893,6 +962,48 @@ mod tests {
     use super::*;
     use crate::client::NullHandler;
     use crate::retry::MaybeRetryable;
+
+    #[test]
+    fn provider_response_budget_counts_chunks_and_accepts_exact_limit() {
+        let mut left = PROVIDER_RESPONSE_BYTES;
+        charge_response_bytes(&mut left, 7).unwrap();
+        charge_response_bytes(&mut left, PROVIDER_RESPONSE_BYTES - 7).unwrap();
+        charge_response_bytes(&mut left, 0).unwrap();
+        assert_eq!(left, 0);
+        let total = charge_response_bytes(&mut left, 1).unwrap_err();
+        assert_eq!(left, 0);
+        let result = stream_line_error(total.into(), true, PROVIDER_LINE_BYTES);
+        assert!(matches!(result, LlmError::StreamSizeLimit(_)));
+        assert!(!result.is_retryable());
+        assert_eq!(
+            result.to_string(),
+            "stream error: provider SSE response exceeds the 16 MiB limit"
+        );
+    }
+
+    #[test]
+    fn provider_line_limit_is_not_retried_but_ordinary_stream_errors_are() {
+        let limit = stream_line_error(
+            LinesCodecError::MaxLineLengthExceeded,
+            true,
+            PROVIDER_LINE_BYTES,
+        );
+        assert!(matches!(limit, LlmError::StreamSizeLimit(_)));
+        assert!(!limit.is_retryable());
+        assert_eq!(
+            limit.to_string(),
+            "stream error: provider SSE line exceeds 1048576 bytes"
+        );
+
+        let network = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let transient = stream_line_error(network.into(), true, PROVIDER_LINE_BYTES);
+        assert!(matches!(transient, LlmError::Stream(_)));
+        assert!(transient.is_retryable());
+
+        let unrelated = stream_line_error(LinesCodecError::MaxLineLengthExceeded, false, 64);
+        assert!(matches!(unrelated, LlmError::Stream(_)));
+        assert!(unrelated.is_retryable());
+    }
 
     #[test]
     fn minimax_tool_replay_accepts_only_documented_reasoning_input() {

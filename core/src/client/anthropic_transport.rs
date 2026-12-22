@@ -904,6 +904,139 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn middleware_successor_after_completed_empty_turn() {
+        let server = MockServer::start().await;
+        for wire in [sse(true), thinking_only_end(), sse(false)] {
+            mount(wire).up_to_n_times(1).expect(1).mount(&server).await;
+        }
+        let base = format!("{}/v1", server.uri());
+        let c = client(&base, TEST_KEY);
+        let cancel = CancellationToken::new();
+        let mut history = vec![Message::user("Check the example")];
+        for step in 0..2 {
+            let reply = c.stream(&history, &[], NullHandler, &cancel).await.unwrap();
+            history.push(reply.message().clone());
+            if step == 0 {
+                history.push(Message::tool_result("call_1", "example result"));
+            }
+        }
+        let mut restored: Vec<Message> =
+            serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
+        restored.push(Message::user_from_input(
+            &crate::protocol::UserInputPayload::synthetic("Continue the example", "@test/example"),
+        ));
+        let reply = client(&base, TEST_KEY)
+            .stream(&restored, &[], NullHandler, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(reply.message().content.as_deref(), Some("fixture reply"));
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
+        let turns = body["messages"].as_array().unwrap();
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[2]["content"][0]["tool_use_id"], "call_1");
+        assert_eq!(
+            turns[3],
+            json!({"role":"user","content":[{"type":"text","text":"Continue the example"}]})
+        );
+    }
+
+    #[tokio::test]
+    async fn native_summary_retry_after_in_turn_steering() {
+        for manual in [false, true] {
+            let server = MockServer::start().await;
+            for wire in [sse(true), thinking_only_end(), sse(false)] {
+                mount(wire).up_to_n_times(1).expect(1).mount(&server).await;
+            }
+            Mock::given(method("POST")).and(path("/v1/messages"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                    "type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}
+                }))).up_to_n_times(1).expect(1).mount(&server).await;
+            mount(sse(false)).expect(1).mount(&server).await;
+            let base = format!("{}/v1", server.uri());
+            let c = client(&base, TEST_KEY);
+            let cancel = CancellationToken::new();
+            let mut history = vec![Message::user("First exchange")];
+            for step in 0..3 {
+                let reply = c.stream(&history, &[], NullHandler, &cancel).await.unwrap();
+                history.push(reply.message().clone());
+                if step == 0 {
+                    history.push(Message::tool_result("call_1", "first result"));
+                    history.push(Message::user("In-turn steering"));
+                } else if step == 1 {
+                    history.push(Message::user("Next exchange"));
+                }
+            }
+            let restored: Vec<Message> =
+                serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
+            let mut recovery = crate::session::TurnRecovery::default();
+            assert!(native_compaction_with_recovery(
+                &client(&base, TEST_KEY),
+                &restored,
+                (!manual).then_some(&mut recovery)
+            )
+            .await
+            .unwrap());
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 5);
+            for (i, r) in requests.iter().enumerate().skip(3) {
+                let body = String::from_utf8_lossy(&r.body);
+                assert!(body.contains("Next exchange"));
+                for first in ["First exchange", "In-turn steering", "first result"] {
+                    assert_eq!(body.contains(first), i == 3);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_repeat_compaction_keeps_last_user_text_and_previous_recap() {
+        use crate::engine::common_tasks::run_compaction;
+        use crate::transcript::CompactionReason;
+        let server = MockServer::start().await;
+        mount(sse(false))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}
+            }))).up_to_n_times(1).expect(1).mount(&server).await;
+        mount(sse(false)).expect(1).mount(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let native = client(&format!("{}/v1", server.uri()), TEST_KEY);
+        let (agent, _rx) = crate::agent::AgentState::test_with_cwd_and_event_rx(
+            crate::client::LlmClient::Http(native),
+            dir.path(),
+        );
+        let session = crate::session::Session::new("repeat", agent);
+        for text in ["first user detail", "newest user detail"] {
+            session.record(Message::user(text));
+            session.record(Message::assistant("visible prior answer"));
+        }
+        for _ in 0..2 {
+            assert!(run_compaction(
+                &session,
+                "repeat",
+                CompactionReason::Manual,
+                &CancellationToken::new(),
+                None,
+                None
+            )
+            .await
+            .unwrap());
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        for (index, request) in requests.iter().enumerate().skip(1) {
+            let body = String::from_utf8_lossy(&request.body);
+            assert_eq!(body.contains("first user detail"), index == 1);
+            assert!(body.contains("newest user detail") && body.contains("fixture reply"));
+        }
+    }
+
     enum SummaryRecovery {
         Manual,
         Fresh,

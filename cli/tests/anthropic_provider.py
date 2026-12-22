@@ -120,7 +120,23 @@ class Claude(ModelAPI):
         assert state.phase == "portable" or req["model"] == MODEL
         assert req["stream"] and req["max_tokens"] == 4096
         assert {"responses", "input", "reasoning", "metadata", "previous_response_id"}.isdisjoint(req)
-        if state.phase == "compact-private-end":
+        if state.phase == "steered-summary":
+            assert "tools" not in req and req["model"] == MODEL
+            assert "Keep the later exchange." in payload.decode()
+            first = state.summary_attempts == 0
+            for marker in ("Read the examples.", "Include both notes.", "fixture-value-0", "fixture-value-1"):
+                assert (marker in payload.decode()) == first
+            state.summary_attempts += 1
+            if first:
+                data = json.dumps({"type": "error", "error": {"type": "invalid_request_error",
+                                                              "message": "prompt is too long"}}).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        elif state.phase == "compact-private-end":
             assert "tools" not in req
             assert all(secret.encode() not in payload for secret in (
                 PRIVATE, SIG, TERMINAL_PRIVATE, OFFICIAL_KEY, GATE_KEY, ROUTER_KEY, LEGACY_KEY))
@@ -139,6 +155,10 @@ class Claude(ModelAPI):
             return
         signed_round = phase in ("tools", "tools-private-end", "interrupt")
         fresh = (signed_round or phase == "stale-seed") and not results
+        if fresh and phase == "tools-private-end" and getattr(state, "steer_gate", None):
+            ready, release = state.steer_gate
+            ready.set()
+            assert release.wait(30)
         if signed_round:
             assert req.get("thinking") == {"type": "adaptive"}
         if phase == "native-identity-resume":
@@ -206,6 +226,7 @@ class Claude(ModelAPI):
         else:
             output = {
                 "compact-private-end": COMPACT_SUMMARY,
+                "steered-summary": COMPACT_SUMMARY,
                 "stale-continue": "original-sample-session-continued",
             }.get(phase, "fixture-complete")
             block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": output}])
@@ -387,12 +408,7 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
             select_native(NATIVE_ALT)
             select_native(MODEL)
         assert not server.posts
-        snapshot = do_turn(submit, see, 0, capture_settled=volatile)
-        if volatile:
-            original_log, original_bytes = snapshot
-        else:
-            [original_log] = [p for p in logs() if SWITCH[0][2].encode() in p.read_bytes()]
-            original_bytes = original_log.read_bytes()
+        original_log, original_bytes = do_turn(submit, see, 0, capture_settled=True)
         source.write_text("independent source change")
 
         if volatile:
@@ -773,6 +789,54 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
     assert not server.errors, server.errors
 
 
+def steered_summary_case(binary, root, server):
+    from login_picker import terminal
+    home, work = root / "steered-home", root / "steered-project"
+    home.mkdir()
+    work.mkdir()
+    (home / "providers.json").write_text(json.dumps({"providers": [{"builtin": "anthropic"}]}))
+    for i in range(2):
+        (work / f"part{i}.txt").write_text(f"fixture-value-{i}")
+    env = {"HOME": str(home), "SAKANA_HOME": str(home), "TERM": "xterm-256color",
+           "PATH": os.defpath, "SAKANA_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": OFFICIAL_KEY,
+           "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}", "SSL_CERT_FILE": str(root / "ca.pem"),
+           "SAKANA_BASE_URL": f"http://127.0.0.1:{server.server_port}/unused/v1",
+           "XDG_CACHE_HOME": os.environ.get("OMS_TEST_WASM_CACHE", str(root / "wasm-cache"))}
+    server.phase = "tools-private-end"
+    ready, release = server.steer_gate = threading.Event(), threading.Event()
+    try:
+        with terminal(binary, env, work, "--model", "anthropic/" + MODEL, "--effort", "adaptive") as (_, see, _, submit, _):
+            see("Ask OMS")
+            submit("Read the examples.")
+            assert ready.wait(45), server.errors
+            submit("Include both notes.")
+            see("Current turn · unread", timeout=15)
+            release.set()
+            [log] = [p for p in (work / ".sakana/sessions").glob("*.jsonl") if not p.name.endswith(".events.jsonl")]
+            see("settled steered read", timeout=45, matches=lambda _:
+                b'"empty_end"' in (data := log.read_bytes()) and settled_turn_tail(data, ""))
+            server.phase = "compact-seed"
+            submit("Keep the later exchange.")
+            see("settled later reply", timeout=30, matches=lambda _: settled_turn_tail(log.read_bytes(), "fixture-complete"))
+            server.phase = "steered-summary"
+            server.summary_attempts = 0
+            submit("/compact")
+            def committed(_):
+                data = log.read_bytes()
+                assert not server.errors, server.errors
+                if data.endswith(b"\n"):
+                    for row in map(json.loads, data.splitlines()):
+                        assert row.get("type") != "turn_failed", row.get("message")
+                        if row.get("type") == "compaction":
+                            return row["summary"] == COMPACT_SUMMARY
+                return False
+            see("compaction after steering", timeout=30, matches=committed)
+            assert server.summary_attempts == 2
+    finally:
+        release.set()
+        server.steer_gate = None
+
+
 def stale_index_case(binary, root, server):
     from login_picker import terminal, visible
     home, work = root / "stale-home", root / "stale-project"
@@ -1012,6 +1076,8 @@ if __name__ == "__main__":
                     cases = sys.argv[3:] or ROUTE_CASES
                     for case in cases:
                         unsupported_route_case(os.path.abspath(sys.argv[2]), root, server, case)
+                elif sys.argv[1] == "--steered-summary":
+                    steered_summary_case(os.path.abspath(sys.argv[2]), root, server)
                 elif sys.argv[1] == "--stale-index":
                     stale_index_case(os.path.abspath(sys.argv[2]), root, server)
                 elif sys.argv[1] == "--volatile-index":
@@ -1021,6 +1087,7 @@ if __name__ == "__main__":
                 else:
                     run_case(os.path.abspath(sys.argv[1]), root, server)
                     run_case(os.path.abspath(sys.argv[1]), root, server, volatile=True)
+                    steered_summary_case(os.path.abspath(sys.argv[1]), root, server)
                     stale_index_case(os.path.abspath(sys.argv[1]), root, server)
                     for case in ROUTE_CASES:
                         unsupported_route_case(os.path.abspath(sys.argv[1]), root, server, case)

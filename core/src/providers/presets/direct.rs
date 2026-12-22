@@ -218,10 +218,13 @@ impl Direct {
         base == self.base()
     }
 
-    pub(crate) fn slugs(self, p: &Provider) -> Vec<&str> {
-        if self == Self::Azure
+    pub(crate) fn uses_configured_models(self, p: &Provider) -> bool {
+        self == Self::Azure
             || self == Self::Nvidia && (p.base_url != self.base() || !p.model_override.is_empty())
-        {
+    }
+
+    pub(crate) fn slugs(self, p: &Provider) -> Vec<&str> {
+        if self.uses_configured_models(p) {
             p.model_override.keys().map(String::as_str).collect()
         } else {
             self.models().to_vec()
@@ -265,6 +268,17 @@ pub fn profile(p: &Provider) -> Option<Direct> {
     }
 }
 
+/// The only replaceable registry row is the empty *built-in* Azure slot.
+pub fn first_azure_binding(current: &Provider, chosen: &Provider) -> bool {
+    profile(current) == Some(Direct::Azure)
+        && profile(chosen) == Some(Direct::Azure)
+        && current.id == chosen.id
+        && current.base_url.is_empty()
+        && current.model_override.is_empty()
+        && !chosen.base_url.is_empty()
+        && !chosen.model_override.is_empty()
+}
+
 /// Prepare an interactive selection without saving anything. A cancelled
 /// key prompt must not replace the user’s previous route.
 pub fn configure_login(p: &Provider, base: &str, models: &str) -> anyhow::Result<Provider> {
@@ -279,7 +293,9 @@ pub fn configure_login(p: &Provider, base: &str, models: &str) -> anyhow::Result
     ensure!(
         !crate::providers::configured()
             .iter()
-            .any(|other| super::super::api_login::conflicts(other, &chosen) && *other != chosen),
+            .any(|other| super::super::api_login::conflicts(other, &chosen)
+                && *other != chosen
+                && !first_azure_binding(other, &chosen)),
         "A different route is already active. Restart with the new provider endpoint and models"
     );
     Ok(chosen)

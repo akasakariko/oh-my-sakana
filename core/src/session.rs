@@ -1004,12 +1004,13 @@ impl Session {
     /// untouched) on a write failure, so on-disk and in-memory can't diverge.
     pub(crate) fn apply_compaction(
         &self,
-        replacement: Vec<Message>,
+        mut replacement: Vec<Message>,
         summary: String,
         reason: CompactionReason,
         tokens_before: u64,
         tokens_after: u64,
     ) -> bool {
+        mark_compaction_recap(&mut replacement, &summary);
         if !self.append(Record::compaction(
             summary,
             replacement.clone(),
@@ -1778,6 +1779,11 @@ impl Session {
             .for_summary(prior.prefix, &live, &tools, batch)
     }
 
+    pub(crate) fn trim_summary_exchange(&self, input: &mut Vec<Message>, keep_last: bool) -> bool {
+        let floor = self.client().summary_trim_floor(input);
+        trim_oldest_exchange(input, keep_last, floor)
+    }
+
     /// Retry only the prepared model step. Never replay middleware or a tool batch.
     /// A summary shares the turn's budget but streams no text to the user.
     /// Its overflow can also drop an older exchange.
@@ -2198,7 +2204,7 @@ impl TurnRecovery {
             "Context limit reached. Retrying with shorter tool results."
         } else if handler.summary
             && matches!(err, LlmError::ContextWindowExceeded(_))
-            && trim_oldest_exchange(messages, true)
+            && handler.session.trim_summary_exchange(messages, true)
         {
             "Context limit reached. Summarizing less history."
         } else {
@@ -2581,6 +2587,21 @@ pub(crate) fn approx_history_tokens(history: &[Message]) -> u64 {
         .sum()
 }
 
+/// The record supplies both the replacement and its actual summary. Mark
+/// only the final matching recap, not ordinary user messages with the same text.
+fn mark_compaction_recap(replacement: &mut [Message], summary: &str) {
+    if let Some(last) = replacement.last_mut() {
+        last.is_compaction_recap = last.is_human_input()
+            && !last.is_cmd
+            && last
+                .content
+                .as_deref()
+                .and_then(|s| s.strip_prefix(crate::constants::agent::SUMMARY_PREFIX))
+                .and_then(|s| s.strip_prefix('\n'))
+                == Some(summary);
+    }
+}
+
 /// Reconstruct the live history from a transcript (what resume does).
 ///
 /// This replays records, resetting to each compaction's `replacement`, then
@@ -2612,8 +2633,12 @@ pub(crate) fn rebuild_timed(records: Vec<Record>) -> Vec<(u64, Message)> {
                 eprintln!("sakanacode: compaction record has empty replacement; ignoring");
             }
             Record::Compaction {
-                ts, replacement, ..
+                ts,
+                mut replacement,
+                summary,
+                ..
             } => {
+                mark_compaction_recap(&mut replacement, &summary);
                 history = replacement
                     .into_iter()
                     .map(|message| (ts, message))

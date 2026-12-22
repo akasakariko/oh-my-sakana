@@ -125,6 +125,19 @@ impl LlmClient {
                 .any(|m| m.anthropic_state().empty_end.is_some())
     }
 
+    /// Earliest possible cut for overflow recovery; never cut a native
+    /// exchange at an in-turn steering input. The retry performs full validation.
+    pub(crate) fn summary_trim_floor(&self, messages: &[Message]) -> usize {
+        match self {
+            Self::Http(client) if client.native_messages() => client
+                .first_complete_exchange(messages)
+                .unwrap_or(messages.len()),
+            Self::Null | Self::Http(_) | Self::Retryable(_) => 0,
+            #[cfg(test)]
+            Self::Mock(_) => 0,
+        }
+    }
+
     pub(crate) fn for_compaction(self) -> Self {
         match self {
             Self::Http(client) => Self::Http(client.for_compaction()),
@@ -333,7 +346,7 @@ impl LlmClient {
                 .context("set SAKANA_MODEL to a ChatGPT model slug")?;
             &default
         } else {
-            provider.preset_default_model().unwrap_or(DEFAULT_MODEL)
+            provider.configured_default_model().unwrap_or(DEFAULT_MODEL)
         };
         let http = if provider.is_chatgpt() {
             crate::chatgpt::check()?;

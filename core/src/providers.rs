@@ -269,12 +269,23 @@ impl Provider {
         format!("{protocol}{namespace}@api-v1:{:x}", h.finalize())
     }
 
-    /// A safe initial wire slug for explicitly enabled built-ins.
-    pub fn preset_default_model(&self) -> Option<&str> {
-        if let Some(d) = direct::profile(self) {
-            return d.slugs(self).first().copied();
+    /// Built-in default independent of this provider's lifetime. Deployments
+    /// and private model IDs belong to the operator, not the static preset.
+    pub fn preset_default_model(&self) -> Option<&'static str> {
+        if direct::profile(self).is_some_and(|d| d.uses_configured_models(self)) {
+            return None;
         }
         self.preset.map(Preset::default_model)
+    }
+
+    /// Initial wire slug for this configured instance, including an operator's
+    /// Azure deployment or private NIM model.
+    pub fn configured_default_model(&self) -> Option<&str> {
+        if direct::profile(self).is_some_and(|d| d.uses_configured_models(self)) {
+            self.model_override.keys().next().map(String::as_str)
+        } else {
+            self.preset_default_model()
+        }
     }
 
     /// Whether a caller's explicit effort must be validated instead of defaulted.
@@ -791,8 +802,9 @@ static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
     Ok(providers)
 });
 
-// One immutable snapshot per possible addition; existing static references
-// remain valid and concurrent activations can only grow this bounded chain.
+// One immutable snapshot per possible preset activation (plus ChatGPT).
+// Filling Azure's unbound configuration row consumes its activation slot just
+// like appending the preset; references into earlier snapshots remain valid.
 static SIGNED_IN_PROVIDERS: [OnceLock<Vec<Provider>>; Preset::ALL.len() + 1] =
     [const { OnceLock::new() }; Preset::ALL.len() + 1];
 
@@ -802,13 +814,27 @@ fn register_login(provider: &Provider) -> anyhow::Result<()> {
         if previous.contains(provider) {
             return Ok(());
         }
-        anyhow::ensure!(
-            !previous.iter().any(|p| api_login::conflicts(p, provider)),
-            "provider ID or key variable conflicts with configuration"
-        );
+        if let Some(next) = slot.get() {
+            previous = next;
+            continue;
+        }
+        let mut replace = None;
+        for (index, p) in previous.iter().enumerate() {
+            if api_login::conflicts(p, provider) {
+                anyhow::ensure!(
+                    direct::first_azure_binding(p, provider) && replace.is_none(),
+                    "provider ID or key variable conflicts with configuration"
+                );
+                replace = Some(index);
+            }
+        }
         previous = slot.get_or_init(|| {
             let mut next = previous.to_vec();
-            next.push(provider.clone());
+            if let Some(index) = replace {
+                next[index] = provider.clone();
+            } else {
+                next.push(provider.clone());
+            }
             next
         });
     }

@@ -80,6 +80,15 @@ profiles. A generic HTTP error (such as 400) does not prove the context limit
 was reached and may not trigger automatic compaction. If a request is rejected
 for size, shorten the prompt or start a shorter conversation and retry.
 
+### Stream size limits
+
+For the five presets above and the native Anthropic Messages transport
+(including Anthropic-compatible gateways), OMS accepts up to 1 MiB per SSE line
+and 16 MiB of decoded HTTP body per streamed response. Framing and comments
+count toward the total; these are byte limits, not token limits. Anthropic also
+limits the buffered data in a single SSE event to 512 KiB. If OMS reports a
+stream size limit, ask for a shorter reply or split the requested output.
+
 **Wire references:** [xAI Chat Completions](https://docs.grok.com/developers/rest-api-reference/inference/chat-completions),
 [Mistral OpenAI compatibility](https://docs.mistral.ai/inference/conversations/chat-completion),
 [Groq production models](https://console.groq.com/docs/models), [Groq retirements](https://console.groq.com/docs/deprecations), [Groq local tool calling](https://console.groq.com/docs/tool-use/local-tool-calling),

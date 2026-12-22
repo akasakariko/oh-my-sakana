@@ -80,7 +80,8 @@ class API(ModelAPI):
                 state.release.wait(20)
                 return
             if state.phase == "private":
-                events = [event({"reasoning_content": PRIVATE}), event({"tool_calls": [call]}, "tool_calls")]
+                complete_call = dict(call, function={"name": "read_file", "arguments": '{"path":"note.txt"}'})
+                events = [event({"reasoning_content": PRIVATE}), event({"tool_calls": [complete_call]}, "tool_calls")]
             elif state.phase == "resume":
                 assert any(m.get("tool_call_id") == call["id"] for m in body["messages"])
                 events = [event({"content": "resumed "}), event({"content": "answer"}, "stop")]
@@ -122,12 +123,93 @@ def run_suite(binary, root, server, only=None):
            "AZURE_OPENAI_ENDPOINT": f"https://{AZURE}", "AZURE_OPENAI_DEPLOYMENT": "my-deployment",
            "OMS_AZURE_KEY_ENDPOINT": f"https://{AZURE}"}
 
-    def check(e, *args, ok=True):
+    def check(e, *args, ok=True, expected_error=None):
         proc = subprocess.run([binary, "--json", *args], cwd=work, capture_output=True, env=e, timeout=65)
         data = proc.stdout + proc.stderr
         assert all(key.encode() not in data for key in [*KEYS.values(), PRIVATE])
         assert (proc.returncode == 0) == ok, (args, proc.returncode, data[-1200:], server.errors)
+        if expected_error is not None:
+            rows = [json.loads(row) for row in proc.stdout.splitlines()]
+            assert not ok and rows[-1]["type"] == "turn.failed", rows
+            assert expected_error in rows[-1]["error"]["message"], rows[-1]
         return [json.loads(row) for row in proc.stdout.splitlines()] if ok else []
+
+    # Observe visible selection instead of fixed indexes, allowing future rows.
+    def select_service(send, see, submit, label):
+        see("composer",matches=lambda f:visible(f,"Use /login") or visible(f,"Ask OMS"))
+        submit("/login")
+        see("Sign in to OMS")
+        send(b"\x1b[B");time.sleep(.12);send(b"\r")
+        see("API key provider")
+        for _ in range(40):
+            try:
+                see("› "+label,timeout=.25)
+                break
+            except AssertionError:
+                send(b"\x1b[B");time.sleep(.06)
+        else:raise AssertionError("Missing login row: "+label)
+        send(b"\r")
+
+    # A providers.json row opts into Azure, but does not bind a resource.
+    # Exercise the preconfigured registry rather than the empty-registry wizard.
+    if only in (None, "azure-first-login"):
+        p = "azure-openai"
+        host, _, keyvar, slug, label = SERVICES[p]
+        cfg = root / "azure-placeholder-home" / ".sakana"
+        cfg.mkdir(parents=True)
+        entry = cfg / "providers.json"
+        entry.write_text(json.dumps({"providers": [{"builtin": p}, {"builtin": "groq"}]}))
+        original = entry.read_bytes()
+        fresh = {k: v for k, v in env.items() if k not in
+                 (keyvar, "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT", "OMS_AZURE_KEY_ENDPOINT")}
+        fresh["HOME"] = str(cfg.parent)
+        route = cfg / "provider-routes/azure-openai.json"
+        def reach_key(io, endpoint):
+            send, see, paste, submit, _ = io
+            select_service(send, see, submit, label)
+            see("HTTPS resource / inference endpoint")
+            paste(endpoint); send(b"\r")
+            see("Tool-capable deployment or model IDs")
+            paste(slug); send(b"\r")
+            see("API key (hidden)", timeout=12)
+
+        with terminal(binary, fresh, work) as io:
+            reach_key(io, "https://" + host)
+            send, see, _, _, _ = io
+            send(b"\x1b"); see("Sign-in cancelled")
+        assert entry.read_bytes() == original
+        assert not route.exists() and not (cfg / "credentials.json").exists()
+
+        # The second process opened its wizard before any binding existed.
+        # Its later confirmation must not overwrite the winning route or key.
+        with terminal(binary, fresh, work) as stale:
+            reach_key(stale, "https://other.openai.azure.com")
+            with terminal(binary, fresh, work) as io:
+                reach_key(io, "https://" + host)
+                send, see, paste, submit, _ = io
+                paste(KEYS[p]); send(b"\r")
+                see("Use /model to select a model.")
+                submit("/model " + p + "/" + slug)
+                see("Model")
+            committed = {path: path.read_bytes() for path in (route, cfg / "credentials.json")}
+            send, see, paste, _, _ = stale
+            paste("synthetic-unused-key"); send(b"\r")
+            see("remember selected provider route")
+            assert all(path.read_bytes() == data for path, data in committed.items())
+        assert entry.read_bytes() == original
+        assert json.loads(route.read_text()) == ["https://" + host + "/openai/v1", slug]
+        state = json.loads((cfg / "state.json").read_text())
+        assert (state["provider"], state["model"]) == ("builtin/" + p, slug)
+        server.phase = "tools"
+        start = len(server.posts)
+        check(fresh, "exec", "Read note.txt.")
+        assert server.posts[start:] == [(p, slug)] * 2 and not server.errors
+        before = len(server.connects)
+        check(dict(fresh, AZURE_OPENAI_ENDPOINT="https://other.openai.azure.com",
+                   AZURE_OPENAI_DEPLOYMENT=slug), "exec", "Refuse unrelated resource", ok=False)
+        assert len(server.connects) == before
+        if only is not None:
+            return
 
     for p, (host, _, keyvar, slug, _) in SERVICES.items():
         if only is not None and p != only:
@@ -190,7 +272,10 @@ def run_suite(binary, root, server, only=None):
         assert server.posts[mark:] == [(p,slug)]
         if p=="nvidia-nim":
             server.phase="private"
-            check(e, "exec", "Refuse private replay model", ok=False)
+            mark = len(server.posts)
+            check(e, "exec", "Refuse private replay model", ok=False,
+                  expected_error="NVIDIA NIM returned private reasoning")
+            assert server.posts[mark:] == [(p, slug)]
     # Hosted NIM is not a configurable route alias, and uses no self-hosted key by default.
     hosted = {k:v for k,v in env.items() if k not in
               ("NVIDIA_NIM_BASE_URL","NVIDIA_NIM_MODELS","OMS_NVIDIA_KEY_ENDPOINT")}
@@ -203,22 +288,6 @@ def run_suite(binary, root, server, only=None):
     assert set(server.connects) <= {service[0] + ":443" for service in SERVICES.values()} | {HOSTED_NIM + ":443"}
     for path in (work/".sakana").rglob("*.jsonl"):
         assert all(word.encode() not in path.read_bytes() for word in [*KEYS.values(), PRIVATE])
-
-    # Observe visible selection instead of fixed indexes, allowing future rows.
-    def select_service(send, see, submit, label):
-        see("composer",matches=lambda f:visible(f,"Use /login") or visible(f,"Ask OMS"))
-        submit("/login")
-        see("Sign in to OMS")
-        send(b"\x1b[B");time.sleep(.12);send(b"\r")
-        see("API key provider")
-        for _ in range(40):
-            try:
-                see("› "+label,timeout=.25)
-                break
-            except AssertionError:
-                send(b"\x1b[B");time.sleep(.06)
-        else:raise AssertionError("Missing login row: "+label)
-        send(b"\r")
 
     home=root/"interactive-home"
     home.mkdir()
@@ -320,7 +389,7 @@ if __name__=="__main__":
             threading.Thread(target=s.serve_forever,daemon=True).start()
             try:
                 only = sys.argv[2] if len(sys.argv) > 2 else None
-                if only is not None and only not in SERVICES:
+                if only is not None and only not in {*SERVICES, "azure-first-login"}:
                     raise ValueError("unknown provider test case")
                 run_suite(os.path.abspath(sys.argv[1]),root,s,only)
             finally:s.release.set();s.shutdown()

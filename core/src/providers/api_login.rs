@@ -167,6 +167,11 @@ impl Provider {
         let slot = self
             .login_slot()
             .context("unsupported API-key destination")?;
+        let _route_lock = pending_route
+            .as_ref()
+            .map(|(path, bytes)| lock_new_route(path, bytes))
+            .transpose()
+            .context("remember selected provider route")?;
         if let Some(key) = key {
             ensure!(
                 self.api_key_from_env().is_none(),
@@ -197,6 +202,28 @@ impl Provider {
         }
         register_login(self)
     }
+}
+
+// A second OMS may have opened the same initially empty Azure wizard. Check
+// the persisted binding before accepting the key, and keep that decision and
+// the route commit in the same cross-process critical section.
+fn lock_new_route(path: &std::path::Path, expected: &[u8]) -> Result<std::fs::File> {
+    std::fs::create_dir_all(path.parent().context("provider route has no parent")?)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path.with_extension("lock"))?;
+    file.lock()?;
+    match std::fs::read(path) {
+        Ok(saved) => ensure!(
+            saved == expected,
+            "A different provider route is already saved"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(file)
 }
 
 // The file fallback is safe only on Unix and in the sandbox's protected

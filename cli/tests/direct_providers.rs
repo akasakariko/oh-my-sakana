@@ -1,5 +1,10 @@
 //! Exercise both shipped entry points, including a fresh process reopening the
 //! selected model. The loopback fixture never forwards network requests.
+// An external caller can retain a built-in default after dropping the registry
+// value. This deliberately checks the public signature rather than one value.
+const _: fn(&sakanacode_core::providers::Provider) -> Option<&'static str> =
+    sakanacode_core::providers::Provider::preset_default_model;
+
 // A developer's real system keychain is outside this temporary HOME. The
 // ordinary Linux/macOS CI configurations use isolated file-backed storage.
 #[cfg(all(

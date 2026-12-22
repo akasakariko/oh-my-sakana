@@ -83,6 +83,11 @@ impl HistoricalShellReturn {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields = nullable)]
 pub struct Message {
+    /// Local provenance restored from the host's compaction record, never
+    /// inferred from standalone user text or accepted from a message payload.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) is_compaction_recap: bool,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,

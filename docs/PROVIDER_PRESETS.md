@@ -210,6 +210,8 @@ a reason to drop tools, switch models, or use another provider's credentials.
 
 ## Anthropic Messages
 
+For response and event byte limits, see [Stream size limits](DIRECT_API_PROVIDERS.md#stream-size-limits).
+
 Select **/login → API key → Anthropic API**. Confirm `ANTHROPIC_API_KEY`
 or type a key at the masked prompt; then use **/model** to select a Claude
 model from your account. This uses metered API access, not a Claude subscription.
