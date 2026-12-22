@@ -10,7 +10,7 @@ mod native {
     };
     use std::{
         fs::{self, File},
-        io::{self, ErrorKind},
+        io,
         path::{Path, PathBuf},
         time::{SystemTime, UNIX_EPOCH},
     };

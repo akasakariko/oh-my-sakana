@@ -87,30 +87,48 @@ public static class Oms220TokenProbe {
 }
 '@
 
-$token = [Security.Principal.WindowsIdentity]::GetCurrent()
+$proof = $false
+$token = $null
+$phase = 'current Windows identity'
 try {
+    $token = [Security.Principal.WindowsIdentity]::GetCurrent()
     if ($null -eq $token.User -or $null -eq $token.Groups) {
-        Stop-Unsupported 'could not inspect an ordinary user credential'
+        throw 'incomplete user/token groups'
     }
+    $phase = 'TokenElevationType'
     $elevationType = [Oms220TokenProbe]::ReadDword($token.AccessToken, 18)
+    $phase = 'TokenElevation'
     $elevated = [Oms220TokenProbe]::ReadDword($token.AccessToken, 20)
+    $phase = 'TokenHasRestrictions'
     $everFiltered = [Oms220TokenProbe]::ReadDword($token.AccessToken, 21)
+    $phase = 'standard-user account and groups'
     $principal = [Security.Principal.WindowsPrincipal]::new($token)
     $operatorOrAdmin = @('S-1-5-32-544', 'S-1-5-32-547', 'S-1-5-32-548', 'S-1-5-32-549',
                          'S-1-5-32-550', 'S-1-5-32-551', 'S-1-5-32-578')
     $groupOverlap = @($token.Groups | Where-Object { $_.Value -in $operatorOrAdmin }).Count -ne 0
     $account = !$token.IsAnonymous -and !$token.IsGuest -and !$token.IsSystem -and
-        ($token.User.Value -match '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$') -and
+        ($token.User.Value -match '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+$') -and
         !$token.User.Value.EndsWith('-500') -and !$token.User.Value.EndsWith('-501')
-    if (!$account -or $elevationType -ne 1 -or $elevated -ne 0 -or $everFiltered -ne 0 -or
-        $groupOverlap -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
-        [Oms220TokenProbe]::HasAdministrativePrivilege($token.AccessToken)) {
-        Stop-Unsupported 'runner is not proven an ordinary Windows standard user without a linked or privileged token'
+    $knownStandard = $account -and $elevationType -eq 1 -and $elevated -eq 0 -and
+        $everFiltered -eq 0 -and !$groupOverlap -and
+        !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($knownStandard) {
+        $phase = 'TokenPrivileges'
+        $proof = ![Oms220TokenProbe]::HasAdministrativePrivilege($token.AccessToken)
+    } else {
+        Write-Output "Token eligibility criteria refused: elevation-type=$elevationType elevated=$elevated filtered=$everFiltered ordinary-account=$account privileged-group=$groupOverlap"
     }
 } catch {
-    Stop-Unsupported 'could not verify standard-user token eligibility'
+    $failed = $_.Exception
+    $detail = if ($failed -is [ComponentModel.Win32Exception]) { $failed.NativeErrorCode }
+        elseif ($failed.InnerException -is [ComponentModel.Win32Exception]) { $failed.InnerException.NativeErrorCode }
+        else { 'n/a' }
+    Write-Output "Token probe unavailable at $phase; exception=$($failed.GetType().Name); Win32=$detail"
 } finally {
-    $token.Dispose()
+    if ($null -ne $token) { $token.Dispose() }
+}
+if (!$proof) {
+    Stop-Unsupported 'ordinary Windows standard-user token not verified; no active test was executed'
 }
 Write-Output 'Observed: ordinary Windows user token, not elevated, no linked admin token or selected administrative privileges'
 
@@ -126,7 +144,7 @@ if ($drive.DriveType -ne [IO.DriveType]::Fixed -or $drive.DriveFormat -ne 'NTFS'
 Write-Output 'Observed: fixed NTFS scratch drive; runtime ownership admission is still required'
 
 $localSources = @{
-    'runtime_native.rs' = 'da5e8e4b3c606fddf9197493a6628147c9c6b6ee43794e35c8445fdadb39e529'
+    'runtime_native.rs' = 'a8da8e16cc60105f3882d51a048a363c1473ecad7c11e2486a1418d479e105fb'
     'windows_runtime.rs' = '430ec61ee4ba48899123bf9cda499e45a76a4057a68fa006a45e4c265bf7e9a4'
     'windows_transaction.rs' = 'f78280677ccd5f3d37342e158b79323198c0f3893f3999c05cc44bc053e5998e'
 }
