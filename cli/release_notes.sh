@@ -55,6 +55,7 @@ fi
 
 printf '## Oh My Sakana %s\n\n' "$tag"
 printf 'Channel: %s\n\n' "$channel"
+# shellcheck disable=SC2016 # literal markdown backticks
 printf 'Commit: `%s`\n\n' "$sha"
 
 printf '## Changes\n\n'
@@ -72,9 +73,13 @@ fi
 
 printf '## Install\n\n'
 if [ "$channel" = stable ]; then
+  # shellcheck disable=SC2016 # literal markdown backticks
   printf 'Install (macOS/Linux): `curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh`\n' "$repo"
+  # shellcheck disable=SC2016 # literal markdown backticks
   printf 'Install (Windows): `irm https://raw.githubusercontent.com/%s/main/install.ps1 | iex`\n' "$repo"
+  # shellcheck disable=SC2016 # literal markdown backticks
   printf 'Already installed: `oms update`\n'
 else
+  # shellcheck disable=SC2016 # literal markdown backticks
   printf 'Preview: download the archive for your platform and its .sha256 file from the assets below. Verify the checksum before extracting `oms`. The installer and `oms update` only install stable releases.\n'
 fi
