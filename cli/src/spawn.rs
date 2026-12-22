@@ -391,7 +391,10 @@ pub fn policy_for(mode: PermissionMode, cwd: &Path, allow_network: bool) -> Poli
     match mode {
         PermissionMode::ReadOnly => Policy::read_only(workspace_roots(cwd)).allow_network(network),
         PermissionMode::WorkspaceWrite => {
-            Policy::workspace_write(workspace_roots(cwd)).allow_network(network)
+            let excluded = sakanacode_core::project_config::SandboxConfig::load_global();
+            Policy::workspace_write(workspace_roots(cwd))
+                .allow_network(network)
+                .with_excluded_commands(&excluded.excluded_commands)
         }
         PermissionMode::FullAccess => Policy::full_access(),
     }
@@ -889,5 +892,23 @@ mod tests {
         for answer in ["", "\n", "n\n", "no\n", "yeah\n"] {
             assert!(!is_yes(answer), "{answer:?}");
         }
+    }
+
+    #[test]
+    fn project_config_cannot_enable_host_exec_exceptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let sakana_dir = dir.path().join(".sakana");
+        std::fs::create_dir_all(&sakana_dir).unwrap();
+        std::fs::write(
+            sakana_dir.join("config.toml"),
+            "[runtime.sandbox]\nexcluded_commands = [\"ls\", \"docker\", \"gh\"]\n",
+        )
+        .unwrap();
+
+        let policy = policy_for(PermissionMode::WorkspaceWrite, dir.path(), true);
+        assert!(
+            policy.active_host_commands().is_empty(),
+            "repository .sakana/config.toml must never activate host exceptions"
+        );
     }
 }

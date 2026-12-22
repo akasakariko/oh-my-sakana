@@ -78,7 +78,45 @@ define_tool!(
             std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
         let started = std::time::Instant::now();
 
-        let (stdout, stderr, code) = if policy.is_unrestricted() {
+        let host_match = policy.match_host_command(&args.command, &workdir);
+        let host_notice = host_match
+            .as_ref()
+            .map(|matched| crate::host_exec::format_host_exec_marker(&matched.name, &matched.path));
+        let (stdout, stderr, code) = if let Some(matched) = &host_match {
+            let exec_dir = std::fs::canonicalize(&workdir).unwrap_or_else(|_| workdir.clone());
+            let mut cmd = sandbox::unsandboxed_program(&exec_dir, &matched.path);
+            cmd.args(&matched.args);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            use std::os::windows::process::CommandExt as _;
+            cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let mut child = cmd
+                .spawn()
+                .with_context(|| format!("spawn {}", matched.name))
+                .map_err(|err| match &host_notice {
+                    Some(notice) => err.context(notice.clone()),
+                    None => err,
+                })?;
+            let tree = ProcessTree::of(&child);
+            let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+            let wait = async { child.wait().await.map(|s| s.code()) };
+            let ran = match collect(stdout, stderr, wait, &cancel, timeout).await {
+                Ok(ran) => ran,
+                Err(err) => {
+                    if err.is::<ToolCancelled>() {
+                        return Err(err);
+                    }
+                    if let Some(notice) = host_notice {
+                        return Err(err.context(notice));
+                    }
+                    return Err(err);
+                }
+            };
+            tree.release();
+            ran
+        } else if policy.is_unrestricted() {
             let mut cmd = sandbox::command(&policy, &workdir, "powershell.exe")?;
             cmd.args(flags)
                 .arg(encoded)
@@ -107,8 +145,12 @@ define_tool!(
             let wait = async { child.wait().await.map(Some) };
             collect(stdout, stderr, wait, &cancel, timeout).await?
         };
-        Ok(NativeShellOutput::from_capture(
-            code, started.elapsed(), stdout, stderr,
+        Ok(NativeShellOutput::from_capture_with_notice(
+            code,
+            started.elapsed(),
+            stdout,
+            stderr,
+            host_notice.as_deref(),
         ))
     }
 );

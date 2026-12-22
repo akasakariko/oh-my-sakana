@@ -1488,6 +1488,17 @@ pub(crate) async fn run(
     if let Some(warning) = sakanacode_core::sandbox::warning(&policy) {
         app.commit(Block::Notice(Notice::sandbox(warning)));
     }
+    let active_host: Vec<&str> = policy
+        .active_host_commands()
+        .iter()
+        .map(sakanacode_core::host_exec::HostExecException::name)
+        .collect();
+    if !active_host.is_empty() {
+        app.commit(Block::Notice(Notice::host_exec(
+            &active_host,
+            !allow_network,
+        )));
+    }
     if engine.label != "builtin" {
         app.note(format!("· Engine: {}", engine.label));
     }
