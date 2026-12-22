@@ -1,0 +1,204 @@
+# Isolated #220 synthetic witness: no ACL, identity or runner changes.
+[CmdletBinding()]
+param(
+    [string] $SourceDir = $PSScriptRoot,
+    [string] $ScratchRoot = [IO.Path]::GetTempPath(),
+    [string] $RustcPath
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+
+function Stop-Unsupported([string] $Reason) {
+    Write-Output "UNSUPPORTED (NOT VERIFIED): $Reason"
+    exit 78
+}
+
+if ($env:OS -ne 'Windows_NT') { Stop-Unsupported 'Windows required' }
+if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64' -or
+    [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString() -ne 'X64') {
+    Stop-Unsupported 'native AMD64 OS and PowerShell process required'
+}
+
+# Do not count an IsInRole false on a filtered administrator as ordinary user.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class Oms220TokenProbe {
+    [DllImport("advapi32.dll", EntryPoint="GetTokenInformation", SetLastError=true)]
+    private static extern bool ReadScalar(
+        SafeAccessTokenHandle handle, int infoClass, out uint value,
+        uint valueSize, out uint returned);
+
+    [DllImport("advapi32.dll", EntryPoint="GetTokenInformation", SetLastError=true)]
+    private static extern bool ReadBuffer(
+        SafeAccessTokenHandle handle, int infoClass, IntPtr value,
+        uint valueSize, out uint returned);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Luid { public uint Low; public int High; }
+
+    [DllImport("advapi32.dll", EntryPoint="LookupPrivilegeValueW", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern bool LookupPrivilege(string host, string name, out Luid luid);
+
+    public static uint ReadDword(SafeAccessTokenHandle handle, int infoClass) {
+        uint value, returned;
+        if (!ReadScalar(handle, infoClass, out value, 4, out returned))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (returned != 4) throw new InvalidOperationException("unexpected token result size");
+        return value;
+    }
+
+    public static bool HasAdministrativePrivilege(SafeAccessTokenHandle handle) {
+        uint length;
+        bool empty = ReadBuffer(handle, 3, IntPtr.Zero, 0, out length);
+        if (empty || Marshal.GetLastWin32Error() != 122 || length < 4 || length > 65536)
+            throw new InvalidOperationException("unexpected privilege buffer size");
+        IntPtr buffer = Marshal.AllocHGlobal((int)length);
+        try {
+            uint used;
+            if (!ReadBuffer(handle, 3, buffer, length, out used))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (used < 4 || used > length)
+                throw new InvalidOperationException("invalid privilege buffer");
+            int count = Marshal.ReadInt32(buffer);
+            if (count < 0 || (uint)count > (used - 4) / 12)
+                throw new InvalidOperationException("invalid privilege array size");
+            string[] names = { "SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege",
+                "SeDebugPrivilege", "SeImpersonatePrivilege", "SeAssignPrimaryTokenPrivilege",
+                "SeLoadDriverPrivilege", "SeTcbPrivilege", "SeSecurityPrivilege", "SeManageVolumePrivilege" };
+            foreach (string name in names) {
+                Luid luid;
+                if (!LookupPrivilege(null, name, out luid))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                for (int i=0; i<count; i++) {
+                    int slot=4+12*i;
+                    if (unchecked((uint)Marshal.ReadInt32(buffer,slot))==luid.Low
+                        && Marshal.ReadInt32(buffer,slot+4)==luid.High) return true;
+                }
+            }
+            return false;
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+}
+'@
+
+$token = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    if ($null -eq $token.User -or $null -eq $token.Groups) {
+        Stop-Unsupported 'could not inspect an ordinary user credential'
+    }
+    $elevationType = [Oms220TokenProbe]::ReadDword($token.AccessToken, 18)
+    $elevated = [Oms220TokenProbe]::ReadDword($token.AccessToken, 20)
+    $everFiltered = [Oms220TokenProbe]::ReadDword($token.AccessToken, 21)
+    $principal = [Security.Principal.WindowsPrincipal]::new($token)
+    $operatorOrAdmin = @('S-1-5-32-544', 'S-1-5-32-547', 'S-1-5-32-548', 'S-1-5-32-549',
+                         'S-1-5-32-550', 'S-1-5-32-551', 'S-1-5-32-578')
+    $groupOverlap = @($token.Groups | Where-Object { $_.Value -in $operatorOrAdmin }).Count -ne 0
+    $account = !$token.IsAnonymous -and !$token.IsGuest -and !$token.IsSystem -and
+        ($token.User.Value -match '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$') -and
+        !$token.User.Value.EndsWith('-500') -and !$token.User.Value.EndsWith('-501')
+    if (!$account -or $elevationType -ne 1 -or $elevated -ne 0 -or $everFiltered -ne 0 -or
+        $groupOverlap -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+        [Oms220TokenProbe]::HasAdministrativePrivilege($token.AccessToken)) {
+        Stop-Unsupported 'runner is not proven an ordinary Windows standard user without a linked or privileged token'
+    }
+} catch {
+    Stop-Unsupported 'could not verify standard-user token eligibility'
+} finally {
+    $token.Dispose()
+}
+Write-Output 'Observed: ordinary Windows user token, not elevated, no linked admin token or selected administrative privileges'
+
+$scratch = [IO.Path]::GetFullPath($ScratchRoot)
+if ($scratch -notmatch '^[A-Za-z]:\\' -or !(Test-Path -LiteralPath $scratch -PathType Container)) {
+    Stop-Unsupported 'scratch must be an existing drive-absolute local directory'
+}
+$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($scratch))
+if ($drive.DriveType -ne [IO.DriveType]::Fixed -or $drive.DriveFormat -ne 'NTFS') {
+    Stop-Unsupported 'scratch drive is not fixed NTFS'
+}
+# Runtime still verifies the actual mounted volume GUID, path chain and DACL.
+Write-Output 'Observed: fixed NTFS scratch drive; runtime ownership admission is still required'
+
+$localSources = @{
+    'runtime_native.rs' = 'da5e8e4b3c606fddf9197493a6628147c9c6b6ee43794e35c8445fdadb39e529'
+    'windows_runtime.rs' = '430ec61ee4ba48899123bf9cda499e45a76a4057a68fa006a45e4c265bf7e9a4'
+    'windows_transaction.rs' = 'f78280677ccd5f3d37342e158b79323198c0f3893f3999c05cc44bc053e5998e'
+}
+foreach ($f in ($localSources.Keys | Sort-Object)) {
+    $source = Join-Path $SourceDir $f
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant()
+    Write-Output "Source SHA-256: $f $actual"
+    if ($actual -ne $localSources[$f]) { throw "Wrong fixture bytes: $f" }
+}
+# Caller supplies an already-installed compiler directly, not a rustup
+# shim that could provision an absent toolchain. This harness never uses rustup.
+if ([string]::IsNullOrWhiteSpace($RustcPath) -or $RustcPath -notmatch '^[A-Za-z]:\\' -or
+    !(Test-Path -LiteralPath $RustcPath -PathType Leaf) -or
+    [IO.Path]::GetFileName($RustcPath) -ne 'rustc.exe') {
+    Stop-Unsupported 'provide the absolute path to a preinstalled real MSVC rustc.exe'
+}
+$rustc = [IO.Path]::GetFullPath($RustcPath)
+if ($rustc -match '[\\/]\.cargo[\\/]bin[\\/]rustc\.exe$') {
+    Stop-Unsupported 'the rustup proxy is not accepted in place of the real compiler'
+}
+$version = & $rustc -vV
+if ($LASTEXITCODE -ne 0 -or $version -notcontains 'host: x86_64-pc-windows-msvc') {
+    Stop-Unsupported 'existing rustc is not native x64 Windows MSVC'
+}
+$version
+
+$work = Join-Path $scratch ('oms220-runtime-build-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $work
+$oldTemp = $env:TEMP
+$oldTmp = $env:TMP
+try {
+    # Build outputs go in our own unique subdir. Native tests create their own
+    # fixtures under scratch, to avoid arbitrary inherited ACL configuration.
+    $env:TEMP = $scratch
+    $env:TMP = $scratch
+    $exe = Join-Path $work 'runtime-native.exe'
+    $testExe = Join-Path $work 'runtime-tests.exe'
+    & $rustc --edition 2024 -D warnings (Join-Path $SourceDir 'runtime_native.rs') -o $exe
+    if ($LASTEXITCODE -ne 0) { throw 'native driver did not compile/link' }
+    & $rustc --edition 2024 -D warnings --test (Join-Path $SourceDir 'windows_runtime.rs') -o $testExe
+    if ($LASTEXITCODE -ne 0) { throw 'native cleanup witness did not compile/link' }
+
+    $run = @(& $exe 2>&1 | ForEach-Object { $_.ToString() })
+    $code = $LASTEXITCODE
+    $run
+    $expected = @(
+        'PASS native owned fixed NTFS capability and install-specific physical keys',
+        'PASS native shared/exclusive mode, stale installed identity, and channel mismatch refuse with no preparation',
+        'PASS exact Nightly preparation writes only one unused per-install receipt; legacy binary/channel remain active'
+    )
+    if ($code -ne 0) {
+        $runText = $run -join [Environment]::NewLine
+        if ($runText -match 'ownership admission at temp:|install ownership admission:|owned config namespace admission:' -and
+            $runText -match 'untrusted Windows owner|DACL admits an untrusted trustee|unsupported Windows ACE|supported absolute DOS path|scope component changed volumes|requires NTFS|redirected or non-directory scope component') {
+            Stop-Unsupported 'runtime refused the standard-user scratch namespace on an explicit scope check; not a pass'
+        }
+        throw "native driver failed ($code)"
+    }
+    foreach ($line in $expected) { if ($run -notcontains $line) { throw "Missing native witness: $line" } }
+
+    # A regular rustc of the standalone driver does NOT execute this function.
+    $cleanup = @(& $testExe partial_new_receipt_discard_by_handle_then_same_name_retry --nocapture 2>&1 |
+        ForEach-Object { $_.ToString() })
+    $code = $LASTEXITCODE
+    $cleanup
+    if ($code -ne 0 -or $cleanup -notcontains 'PASS exact new handle cleanup removed synthetic partial receipt, safely retried same name, and protected existing pending/old Stable') {
+        throw "native cleanup control failed or skipped ($code)"
+    }
+    Write-Output 'VERIFIED: isolated standard-user owned namespace, inactive Nightly preparation and exact-handle cleanup'
+} finally {
+    $env:TEMP = $oldTemp
+    $env:TMP = $oldTmp
+    # Only the wrapper's own unique synthetic build-output directory.
+    Remove-Item -LiteralPath $work -Recurse
+}

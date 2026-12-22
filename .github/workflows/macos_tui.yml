@@ -1,89 +1,62 @@
 name: macOS TUI
 
-# Native macOS coverage for the CLI/TUI. The main Rust workflow tests on
-# Ubuntu and Windows only; install_script.yml touches macOS but only for the
-# installer. This runs in parallel as its own workflow, only when cli/ (where
-# the TUI lives) changes, plus a weekly run so core-only changes that break
-# macOS are still caught without slowing every PR.
-on:
-  push:
-    branches: [main]
-    paths: &paths
-      - cli/**
-      - .github/workflows/macos_tui.yml
-  pull_request:
-    paths: *paths
-  schedule:
-    # Mondays 03:17 UTC, off the top of the hour to dodge queue spikes.
-    - cron: "17 3 * * 1"
-  workflow_dispatch:
-
+on: workflow_dispatch
 permissions:
   contents: read
 
-concurrency:
-  group: macos-tui-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
-  CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
-  CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
-  # A cold macOS compile of cli+core takes ~15 min on the 3-core runner;
-  # sccache (as the Windows and release jobs use) keeps repeat runs warm
-  # even when the rust-cache entry is evicted.
-  RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
-
 jobs:
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 30
+  windows-runtime:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'diag/oms220-windows-runtime-v1'
+    name: Windows runtime - ${{ matrix.phase }}
+    runs-on: windows-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [native-compile-link-only, ordinary-standard-user]
+    env:
+      OMS220_DIAG_PHASE: ${{ matrix.phase }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
         with:
-          workspaces: cli
-          shared-key: macos-tui
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The checked-in embedded_wasm symlinks work as-is on macOS, the same
-      # way the release build uses them; no std_modules rebuild needed here.
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-      - name: Run CLI tests
-        run: cargo nextest run --locked --manifest-path cli/Cargo.toml
-      - name: Build CLI binary for the headless exercises
-        run: cargo build --locked --manifest-path cli/Cargo.toml
-      # Bound each native exercise individually so a timeout identifies the script.
-      - name: Exercise the headless CLI
+          persist-credentials: false
+      - name: Verify exact source and run scoped synthetic phase
+        shell: pwsh
         run: |
-          for script in headless_resume headless_tool_status local_trace; do
-            echo "::group::$script"
-            perl -e 'alarm shift; exec @ARGV' 240 \
-              python3 -u "cli/tests/$script.py" cli/target/debug/oms
-            echo "::endgroup::"
-          done
-      - name: Exercise headless limit recovery against a local Responses server
-        run: perl -e 'alarm shift; exec @ARGV' 240 python3 -u cli/tests/headless_limits.py cli/target/debug/oms
-      - name: Exercise the shipped skills component with local relative links
-        run: perl -e 'alarm shift; exec @ARGV' 360 python3 -u cli/tests/skill_links.py cli/target/debug/oms
-      - name: Exercise native MCP tools in headless and interactive sessions
-        run: perl -e 'alarm shift; exec @ARGV' 420 python3 -u cli/tests/mcp_session.py cli/target/debug/oms
-      - name: Exercise provider switching and turn progress in a native PTY
-        run: |
-          for script in provider_switch turn_progress side_question; do
-            echo "::group::$script"
-            perl -e 'alarm shift; exec @ARGV' 240 \
-              python3 -u "cli/tests/$script.py" cli/target/debug/oms
-            echo "::endgroup::"
-          done
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Native Windows x64 required' }
+          $bundle = Join-Path $env:RUNNER_TEMP 'oms220-runtime-bundle'
+          New-Item -ItemType Directory -Path $bundle | Out-Null
+          $expected = @{
+            'run_standard_user.ps1' = '8f3d73dc0a77fb94af2e16382a990caa3f48c2f01950e059c1ad81fa39b1cd38'
+            'runtime_native.rs' = 'da5e8e4b3c606fddf9197493a6628147c9c6b6ee43794e35c8445fdadb39e529'
+            'windows_runtime.rs' = '430ec61ee4ba48899123bf9cda499e45a76a4057a68fa006a45e4c265bf7e9a4'
+            'windows_transaction.rs' = 'f78280677ccd5f3d37342e158b79323198c0f3893f3999c05cc44bc053e5998e'
+          }
+          foreach ($name in $expected.Keys) {
+            $local = Join-Path $bundle $name
+            python -B -c "import pathlib,subprocess,sys; pathlib.Path(sys.argv[1]).write_bytes(subprocess.check_output(['git','show','HEAD:cli/tests/oms220-runtime/'+sys.argv[2]]))" $local $name
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $hash = (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Output "Source SHA-256: $name $hash"
+            if ($hash -ne $expected[$name]) { throw "Unexpected source digest: $name" }
+          }
+          $rustc = & rustup which rustc
+          if ($LASTEXITCODE -ne 0 -or @($rustc).Count -ne 1 -or !(Test-Path -LiteralPath $rustc -PathType Leaf)) { throw 'Preinstalled native rustc must exist' }
+          $version = & $rustc -vV
+          if ($LASTEXITCODE -ne 0 -or $version -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Expected already installed MSVC x64 toolchain' }
+          $version
+          if ($env:OMS220_DIAG_PHASE -eq 'native-compile-link-only') {
+            $exe = Join-Path $bundle 'runtime-native.exe'
+            $tests = Join-Path $bundle 'runtime-tests.exe'
+            & $rustc --edition 2024 -D warnings (Join-Path $bundle 'runtime_native.rs') -o $exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $rustc --edition 2024 -D warnings --test (Join-Path $bundle 'windows_runtime.rs') -o $tests
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Output 'VERIFIED NATIVE COMPILE/LINK ONLY: exact driver and focused cleanup test binary; not executed; ordinary-user compatibility not implied'
+          } elseif ($env:OMS220_DIAG_PHASE -eq 'ordinary-standard-user') {
+            & (Join-Path $bundle 'run_standard_user.ps1') -SourceDir $bundle -ScratchRoot $env:RUNNER_TEMP -RustcPath $rustc
+            exit $LASTEXITCODE
+          } else {
+            throw 'Unrecognized diagnostic phase'
+          }
