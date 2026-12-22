@@ -21,9 +21,13 @@ const ABI_VERSION: ABI = ABI::V5;
 const REQUIRED_ABI: ABI = ABI::V3;
 
 /// The ruleset enforcing `policy`, ready for [`restrict_self`] in the child.
-pub fn ruleset(policy: &Policy, home: Option<&Path>) -> anyhow::Result<RulesetCreated> {
+pub fn ruleset_with_secrets(
+    policy: &Policy,
+    home: Option<&Path>,
+    secrets: &[PathBuf],
+) -> anyhow::Result<RulesetCreated> {
     check().context("refusing to run unsandboxed (use Full Access to run unconfined)")?;
-    let (read, write) = grants(policy, home);
+    let (read, write) = grants(policy, home, secrets);
     Ok(Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(ABI_VERSION))?
@@ -71,21 +75,28 @@ pub fn check() -> anyhow::Result<String> {
 
 /// The `(read, write)` hierarchies for `policy`. Missing paths are skipped by
 /// `path_beneath_rules`.
-fn grants(policy: &Policy, home: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn grants(
+    policy: &Policy,
+    home: Option<&Path>,
+    secrets: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let root = [PathBuf::from("/")];
-    let secrets = policy.secret_paths(home);
     let read = match policy.hidden(home) {
-        None => excluding(&root, &secrets),
+        None => excluding(&root, secrets),
         Some(Hidden::Everything) => Vec::new(),
         Some(Hidden::Home { home: dir, except }) => {
-            let mut hidden = secrets.clone();
+            let mut hidden = secrets.to_vec();
             hidden.push(dir);
             let mut read = excluding(&root, &hidden);
-            read.extend(excluding(&except, &secrets));
+            read.extend(excluding(&except, secrets));
             read
         }
     };
-    let write = policy.writable_paths().unwrap_or_else(|| root.to_vec());
+    // Exclude secrets from workspace write grants too so opening `$HOME` as a
+    // workspace cannot overwrite or truncate `~/.ssh`, `~/.codex`, etc.
+    let write = policy
+        .writable_paths()
+        .map_or_else(|| root.to_vec(), |paths| excluding(&paths, secrets));
     (read, write)
 }
 
@@ -173,5 +184,40 @@ mod tests {
     fn a_root_inside_an_excluded_path_is_dropped() {
         let (_dir, root) = tree();
         assert!(excluding(&[root.join("a/secret")], &[root.join("a")]).is_empty());
+    }
+
+    #[test]
+    fn grants_exclude_secrets_from_both_read_and_write_when_home_is_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let codex = home.join(".codex");
+        let ssh = home.join(".ssh");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(codex.join("auth.json"), "secret").unwrap();
+        std::fs::write(ssh.join("id_ed25519"), "key").unwrap();
+        let ok = home.join("notes.txt");
+        std::fs::write(&ok, "hi").unwrap();
+
+        let policy = Policy::workspace_write([home.clone()]);
+        let secrets = policy.secret_paths(Some(&home));
+        let (read, write) = grants(&policy, Some(&home), &secrets);
+
+        assert!(
+            !write
+                .iter()
+                .any(|p| codex.starts_with(p) || ssh.starts_with(p)),
+            "write grants must exclude .codex and .ssh: {write:?}"
+        );
+        assert!(
+            write.iter().any(|p| ok.starts_with(p)),
+            "non-secret home file should remain writable: {write:?}"
+        );
+        assert!(
+            !read
+                .iter()
+                .any(|p| codex.starts_with(p) || ssh.starts_with(p)),
+            "read grants must exclude .codex and .ssh"
+        );
     }
 }

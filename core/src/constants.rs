@@ -451,22 +451,32 @@ pub(crate) mod policy {
     /// `WorkspaceAndConfinedHome` read modes. The rule does not apply to
     /// `WorkspaceAndHome` or `Full`.
     pub const SECRET_SUBPATHS: &[&str] = &[
-        // TODO: ".ssh" protection is disabled because cloning a private
-        //       repository may need it. An ssh-agent sidecar might be a
-        //       better long-term solution.
-        // ".ssh",
+        ".ssh",
         ".aws",
         ".gnupg",
         ".netrc",
         ".config/gh",
         ".config/gcloud",
+        ".config/opencode",
+        ".config/Claude",
+        ".config/claude",
         ".cargo/credentials",
         ".cargo/credentials.toml",
         ".sakana/credentials.json",
         ".sakana/credentials.pending",
         ".sakana/credentials.lock",
         ".sakana/trusted_repos.json",
+        ".codex",
+        ".dsh",
+        ".claude",
+        ".claude.json",
+        ".claude.json.backup",
+        ".zsh_history",
+        ".bash_history",
+        ".local/share/fish/fish_history",
         "Library/Keychains",
+        "Library/Application Support/Claude",
+        "AppData/Roaming/Claude",
         // Credentials stored next to common toolchain state: future read
         // exemptions or nearby workspace roots must not expose them.
         ".npmrc",                    // npm registry tokens
@@ -478,6 +488,30 @@ pub(crate) mod policy {
         ".docker/config.json",       // Docker registry credentials
         ".kube",                     // Kubernetes cluster credentials
         ".terraform.d",              // Terraform Cloud tokens
+    ];
+
+    /// Top-level home entry prefixes treated as credential stores (case-folded).
+    ///
+    /// Catches sibling files such as `~/.claude.json`, `~/.claude.json.backup`,
+    /// or `~/.claude-code` without enumerating every variant.
+    pub const SECRET_HOME_TOP_PREFIXES: &[&str] = &[".claude"];
+
+    /// Home-relative desktop application support roots where apps store tokens
+    /// and credential configs.
+    pub const SECRET_APP_SUPPORT_DIRS: &[&str] =
+        &["Library/Application Support", "AppData/Roaming"];
+
+    /// Home-relative toolchain cache subtrees skipped by filename-pattern
+    /// scanning so downloaded source trees do not trigger false positives.
+    /// Explicit entries in [`SECRET_SUBPATHS`] (such as `.cargo/credentials`)
+    /// still apply unconditionally.
+    pub const SECRET_SCAN_SKIP_SUBPATHS: &[&str] = &[
+        ".cargo/registry",
+        ".cargo/git",
+        ".rustup",
+        ".cache",
+        ".npm",
+        ".local/share/Trash",
     ];
 
     /// Workspace-relative trap files unwritable even inside a writable root.

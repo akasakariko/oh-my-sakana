@@ -648,12 +648,21 @@ mod tests {
                 p.check_read(&home.join(".sakana/skills/demo/SKILL.md")),
                 "{mode:?}: skills under home must be readable"
             );
-            // TODO: ".ssh" is tentatively excluded from the secret to allow CLI tools that
-            //       requires SSH access.
-            // assert!(
-            //     !p.check_read(&home.join(".ssh/id_ed25519")),
-            //     "{mode:?}: the secret floor must hold"
-            // );
+            for secret in [
+                ".ssh/id_ed25519",
+                ".ssh/akasakariko_commit_signing",
+                ".codex/auth.json",
+                ".dsh/.credentials.yaml",
+                ".dsh/.env",
+                ".claude.json",
+                ".config/opencode/config.json",
+                "Library/Application Support/Claude/claude_desktop_config.json",
+            ] {
+                assert!(
+                    !p.check_read(&home.join(secret)),
+                    "{mode:?}: the secret floor must hold for {secret}"
+                );
+            }
             assert!(
                 !p.check_read(Path::new("/etc/hosts")),
                 "{mode:?}: file-tool reads outside workspace+home stay denied"

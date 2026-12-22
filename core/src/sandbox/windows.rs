@@ -250,9 +250,10 @@ fn spawn_with_environment(
         "the working directory {} is not a folder",
         cwd.display()
     );
+    let secrets = policy.secret_paths(home);
     // Before the request reads what exists: a folder held now stays put.
-    let held = hold_against_rename(policy, home).context("refusing to run")?;
-    let request = request(policy, home, cwd, command_line, environment);
+    let held = hold_against_rename(policy, &secrets).context("refusing to run")?;
+    let request = request_with_secrets(policy, home, &secrets, cwd, command_line, environment);
     let mut process = v1::spawn(request, SpawnOptions::default()).map_err(|e| {
         anyhow::anyhow!("cannot start the sandbox (MXC); refusing to run unsandboxed: {e}")
     })?;
@@ -282,7 +283,13 @@ struct PathRules {
     denied: BTreeSet<PathBuf>,
 }
 
+#[cfg(test)]
 fn path_rules(policy: &Policy, home: Option<&Path>) -> PathRules {
+    let secrets = policy.secret_paths(home);
+    path_rules_with_secrets(policy, home, &secrets)
+}
+
+fn path_rules_with_secrets(policy: &Policy, home: Option<&Path>, secrets: &[PathBuf]) -> PathRules {
     let mut rules = PathRules::default();
     match policy.writable_paths() {
         None => rules.writable.extend(drives()),
@@ -309,7 +316,7 @@ fn path_rules(policy: &Policy, home: Option<&Path>) -> PathRules {
     }
     rules
         .denied
-        .extend(policy.secret_paths(home).iter().map(|path| ruled_at(path)));
+        .extend(secrets.iter().map(|path| ruled_at(path)));
     // Trap and secret paths are joined with `/`; ProcessContainer wants `\`.
     let native = |set: &BTreeSet<PathBuf>| set.iter().map(|path| native(path)).collect();
     PathRules {
@@ -320,6 +327,7 @@ fn path_rules(policy: &Policy, home: Option<&Path>) -> PathRules {
 }
 
 /// The ProcessContainer request enforcing `policy`.
+#[cfg(test)]
 fn request(
     policy: &Policy,
     home: Option<&Path>,
@@ -327,7 +335,19 @@ fn request(
     command_line: &str,
     environment: Vec<(String, String)>,
 ) -> ContainerRequest {
-    let rules = path_rules(policy, home);
+    let secrets = policy.secret_paths(home);
+    request_with_secrets(policy, home, &secrets, cwd, command_line, environment)
+}
+
+fn request_with_secrets(
+    policy: &Policy,
+    home: Option<&Path>,
+    secrets: &[PathBuf],
+    cwd: &Path,
+    command_line: &str,
+    environment: Vec<(String, String)>,
+) -> ContainerRequest {
+    let rules = path_rules_with_secrets(policy, home, secrets);
     let strings = |set: BTreeSet<PathBuf>| set.iter().map(|p| p.display().to_string()).collect();
     let action = if policy.allows_network() {
         NetworkAction::Allow
@@ -368,17 +388,24 @@ fn request(
 /// under its rule: those strictly inside a writable root and strictly above
 /// the ruled path. A root itself cannot be renamed from inside (its parent is
 /// not writable), and a ruled path cannot be renamed at all.
+#[cfg(test)]
 fn movable_ancestors(policy: &Policy, home: Option<&Path>) -> BTreeSet<PathBuf> {
-    // The roots the request grants, so the two cannot drift apart.
-    let roots: Vec<PathBuf> = path_rules(policy, home)
-        .writable
-        .iter()
-        .map(|root| name_folded(root))
+    let secrets = policy.secret_paths(home);
+    movable_ancestors_with_secrets(policy, &secrets)
+}
+
+fn movable_ancestors_with_secrets(policy: &Policy, secrets: &[PathBuf]) -> BTreeSet<PathBuf> {
+    // Compute writable roots directly without rescanning secret paths twice.
+    let roots: Vec<PathBuf> = policy
+        .writable_paths()
+        .unwrap_or_else(drives)
+        .into_iter()
+        .map(|root| name_folded(&native(&root)))
         .collect();
     let ruled = policy
         .protected_paths()
         .into_iter()
-        .chain(policy.secret_paths(home));
+        .chain(secrets.iter().cloned());
     let mut movable = BTreeSet::new();
     for path in ruled {
         let ruled = native(&ruled_at(&path));
@@ -395,12 +422,12 @@ fn movable_ancestors(policy: &Policy, home: Option<&Path>) -> BTreeSet<PathBuf> 
     movable
 }
 
-/// Each of [`movable_ancestors`] open without delete sharing, so no process
-/// can rename or move it until the handles close. A folder missing now is
-/// skipped: what replaces it is not where the rules point.
-fn hold_against_rename(policy: &Policy, home: Option<&Path>) -> anyhow::Result<Vec<OwnedHandle>> {
+/// Each of [`movable_ancestors_with_secrets`] open without delete sharing, so
+/// no process can rename or move it until the handles close. A folder missing
+/// now is skipped: what replaces it is not where the rules point.
+fn hold_against_rename(policy: &Policy, secrets: &[PathBuf]) -> anyhow::Result<Vec<OwnedHandle>> {
     let mut held = Vec::new();
-    for folder in movable_ancestors(policy, home) {
+    for folder in movable_ancestors_with_secrets(policy, secrets) {
         let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
         // List-directory access, not only attributes: sharing is not checked
         // against a handle that can neither read, write nor delete.

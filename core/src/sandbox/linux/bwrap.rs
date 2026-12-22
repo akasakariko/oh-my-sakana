@@ -166,6 +166,8 @@ fn unusable(version: &[u8], help: &[u8]) -> Option<String> {
 /// - `--chdir`: `bwrap` would start in home.
 pub(super) fn confine(
     policy: &Policy,
+    home: Option<&Path>,
+    secrets: &[PathBuf],
     cwd: &Path,
     ruleset: OwnedFd,
     program: &str,
@@ -183,7 +185,7 @@ pub(super) fn confine(
     launch.env_clear();
     launch.args(["--unshare-user", "--cap-drop", "ALL", "--die-with-parent"]);
     launch.arg("--chdir").arg(cwd);
-    let (mounts, mut held) = mounts(policy)?;
+    let (mounts, mut held) = mounts_with_secrets(policy, home, secrets)?;
     launch.args(mounts);
     if !policy.allows_network() {
         let filter = seccomp::network_filter().map_err(|err| io::Error::other(err.to_string()))?;
@@ -296,7 +298,18 @@ impl Mount {
 /// The mount arguments enforcing `policy`'s write rules, and the descriptors
 /// they name. An open that fails stops the command: a trap file under a
 /// folder the agent made unsearchable must not go unmounted.
+#[cfg(test)]
 pub(super) fn mounts(policy: &Policy) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
+    let home = dirs::home_dir();
+    let secrets = policy.secret_paths(home.as_deref());
+    mounts_with_secrets(policy, home.as_deref(), &secrets)
+}
+
+fn mounts_with_secrets(
+    policy: &Policy,
+    home: Option<&Path>,
+    secrets: &[PathBuf],
+) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
     let everywhere = [PathBuf::from("/")];
     let writable = policy.writable_paths();
     let writable = held(writable.as_deref().unwrap_or(&everywhere))?;
@@ -316,7 +329,7 @@ pub(super) fn mounts(policy: &Policy) -> io::Result<(Vec<OsString>, Vec<OwnedFd>
             Mount::held(Layer::Root, "--bind-fd", root, &at)
         });
     }
-    for (pin, at) in held(&policy.unlink_denied_paths())? {
+    for (pin, at) in held(&policy.unlink_denied_paths_with_secrets(home, secrets))? {
         // This bind is writable, so only inside a root that already is: a pin
         // linked elsewhere (`.cargo -> ~`) must not open its target. A root
         // is a mount point already.
