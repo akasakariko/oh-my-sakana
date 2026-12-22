@@ -822,17 +822,34 @@ pub fn summarize(path: &Path) -> Option<TranscriptSummary> {
 /// Flatten a message to one clipped line: whitespace runs collapse and the
 /// result is capped, so a pasted file never becomes a list row.
 pub fn one_line(text: &str) -> String {
-    let mut out = String::new();
-    for word in text.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
+    let mut out = String::with_capacity(text.len().min(SUMMARY_CHARS));
+    let mut chars = 0;
+    let mut gap = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            // Preserve the original word-boundary cutoff: after a whole word
+            // reaches the byte budget, do not start another (also for UTF-8).
+            if out.len() >= SUMMARY_CHARS {
+                break;
+            }
+            gap = !out.is_empty();
+            continue;
         }
-        out.push_str(word);
-        if out.len() >= SUMMARY_CHARS {
+        if gap {
+            out.push(' ');
+            chars += 1;
+            if chars == SUMMARY_CHARS {
+                break;
+            }
+            gap = false;
+        }
+        out.push(ch);
+        chars += 1;
+        if chars == SUMMARY_CHARS {
             break;
         }
     }
-    out.chars().take(SUMMARY_CHARS).collect()
+    out
 }
 
 /// Old or backfilled indices may not identify the saved destination. A
@@ -1533,6 +1550,21 @@ mod tests {
         let blocked = cwd.path().join("blocked");
         std::fs::write(&blocked, "a file where the .sakana dir would go").unwrap();
         assert!(!Transcript::open(&blocked, "sess-sync").sync());
+    }
+
+    #[test]
+    fn one_line_preserves_word_byte_and_character_cutoffs() {
+        assert_eq!(one_line("  \t\n\u{3000}"), "");
+        assert_eq!(one_line("  hé\t\n\u{3000}世  "), "hé 世");
+        // A multibyte word can reach the byte cutoff before the scalar cap.
+        let mixed = "界".repeat(SUMMARY_CHARS.div_ceil(3));
+        assert_eq!(one_line(&format!("{mixed} next")), mixed);
+        // A single uninterrupted paste ends exactly at the scalar cap.
+        let paste = "界".repeat(SUMMARY_CHARS * 100);
+        assert_eq!(one_line(&paste), "界".repeat(SUMMARY_CHARS));
+        // The collapsed separator itself can be the last retained character.
+        let near = "a".repeat(SUMMARY_CHARS - 1);
+        assert_eq!(one_line(&format!("{near}  next")), format!("{near} "));
     }
 
     /// Flattened, clipped title; user turns only; the tail without plumbing;
