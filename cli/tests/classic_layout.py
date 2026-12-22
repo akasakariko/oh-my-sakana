@@ -100,7 +100,7 @@ class Session:
             os.read(gate_r, 1)
             os.close(gate_r)
             os.chdir(work)
-            os.execve(binary, [binary, "--no-web-search", "--deny-network"], env)
+            os.execve(binary, [binary, "--classic", "--no-web-search", "--deny-network"], env)
         os.close(gate_r)
         self.set_pty_size(width, height)
         os.write(gate_w, b"x")

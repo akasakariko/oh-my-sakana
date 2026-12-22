@@ -23,6 +23,10 @@ pub(in crate::tui) async fn choose(
         .into_iter()
         .filter(|p| p.is_key_subscription() == subscription)
         .collect();
+    let (mut regional, choices): (Vec<_>, Vec<_>) = choices
+        .into_iter()
+        .partition(|provider| provider.bedrock_region().is_some());
+    regional.sort_by(|a, b| a.bedrock_region().cmp(&b.bedrock_region()));
     let mut labels: Vec<_> = choices
         .iter()
         .map(|p| {
@@ -36,6 +40,15 @@ pub(in crate::tui) async fn choose(
                 "builtin/glm" => "GLM / Z.AI International (standard API)",
                 "builtin/glm-cn" => "GLM / Zhipu China (standard API)",
                 "builtin/openrouter" => "OpenRouter API",
+                "builtin/xai" => "xAI / Grok API",
+                "builtin/mistral" => "Mistral API",
+                "builtin/groq" => "Groq API",
+                "builtin/nvidia-nim" => "NVIDIA NIM",
+                "builtin/azure-openai" => "Azure OpenAI",
+                "builtin/anthropic" => "Anthropic API",
+                "builtin/anthropic-gateway" => "Anthropic-compatible gateway",
+                "builtin/gemini" => "Google Gemini (AI Studio API key)",
+                "builtin/vertex-express" => "Google Vertex AI (Express mode)",
                 "builtin/openai" => "OpenAI API",
                 "builtin/deepseek" => "DeepSeek",
                 "builtin/vercel-token-pass" => "Vercel Token Pass",
@@ -57,9 +70,85 @@ pub(in crate::tui) async fn choose(
             i => i - 1,
         }
     } else {
-        menu(guard, input, "API key provider", &labels).await?
+        if !regional.is_empty() {
+            labels.push("Amazon Bedrock (choose source region)".into());
+        }
+        let i = menu(guard, input, "API key provider", &labels).await?;
+        if i == choices.len() {
+            let regions: Vec<_> = regional
+                .iter()
+                .map(|p| p.bedrock_region().unwrap_or_default())
+                .collect();
+            let selected = menu(guard, input, "Amazon Bedrock source region", &regions).await?;
+            return Ok(Target::Api(Box::new(regional[selected].clone())));
+        }
+        i
     };
-    Ok(Target::Api(Box::new(choices[index].clone())))
+    let mut selected = choices[index].clone();
+    if let Some((base, models)) = providers::direct_login_route(&selected) {
+        let endpoint =
+            route_field(guard, input, "HTTPS resource / inference endpoint", &base).await?;
+        let defaults = if endpoint.trim_end_matches('/') == base.trim_end_matches('/') {
+            models.as_str()
+        } else {
+            ""
+        };
+        let ids = route_field(
+            guard,
+            input,
+            "Tool-capable deployment or model IDs (comma-separated)",
+            defaults,
+        )
+        .await?;
+        selected = providers::configure_direct_login(&selected, &endpoint, &ids)?;
+    }
+    Ok(Target::Api(Box::new(selected)))
+}
+
+async fn route_field(
+    guard: &mut impl FullScreen,
+    input: &mut mpsc::UnboundedReceiver<Event>,
+    label: &str,
+    default: &str,
+) -> Result<String> {
+    guard.clear()?;
+    let mut text = String::new();
+    loop {
+        guard.draw(|frame| {
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{label}\nEnter to confirm · Esc to cancel\nDefault: {default}\n\n{text}"
+                ))
+                .wrap(Wrap { trim: false }),
+                frame.area(),
+            )
+        })?;
+        match event(input).await? {
+            Event::Key(k) if k.code == KeyCode::Enter => {
+                return Ok(if text.is_empty() {
+                    default.to_owned()
+                } else {
+                    text
+                })
+            }
+            Event::Key(k) if k.code == KeyCode::Backspace => {
+                text.pop();
+            }
+            Event::Key(k) if k.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                if let KeyCode::Char(c) = k.code {
+                    if c.is_ascii_graphic() && text.len() < 4096 {
+                        text.push(c);
+                    }
+                }
+            }
+            Event::Paste(s)
+                if text.len() + s.len() <= 4096 && s.bytes().all(|c| c.is_ascii_graphic()) =>
+            {
+                text.push_str(&s)
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn menu(
@@ -128,7 +217,9 @@ pub(in crate::tui) async fn api_key(
     let endpoint = provider.login_endpoint()?;
     let env = provider.api_key_from_env().is_some();
     let existing = provider.api_key().is_some();
-    let notice = if provider.cache_key() == "builtin/vercel-token-pass" {
+    let notice = if provider.bedrock_region().is_some() {
+        "Use a Bedrock API key for this region. US/global inference profiles can process requests outside the source region. No AWS credential chain.\n"
+    } else if provider.cache_key() == "builtin/vercel-token-pass" {
         "Enable ‘Restrict to Token Pass only’ when creating the key. A standard key can fall back to paid AI Gateway credits.\n"
     } else if matches!(
         provider.cache_key().as_ref(),
@@ -140,6 +231,8 @@ pub(in crate::tui) async fn api_key(
         "builtin/glm" | "builtin/glm-cn"
     ) {
         "Use this region's metered Standard API key, not a GLM Coding Plan key.\n"
+    } else if provider.is_vertex_express() {
+        "Use a Google Cloud Express mode API key, not an AI Studio key or Application Default Credentials.\n"
     } else if provider.is_key_subscription() {
         "Use this region's M Plan subscription key. Purchased MiniMax credits may be used after the plan allowance. No pay-as-you-go key fallback.\n"
     } else {

@@ -26,6 +26,7 @@ mod plan;
 mod replay;
 mod rewind;
 mod rewind_files;
+mod scrollback;
 mod slash;
 mod stream;
 mod tool;
@@ -77,6 +78,10 @@ struct LiveTool {
 pub enum Request {
     /// Respawn the session on the same id, under the current mode and model.
     Restart,
+    /// Checked same-session native API switch; no prefs or UI changes until bound.
+    SwitchNativeModel(String, Option<String>),
+    /// A nonempty native session may never move to a different API configuration.
+    CheckNativeRoute(String, Option<String>),
     /// Bind the read-only planner before submitting any inline task.
     StartPlan(String),
     /// Restore normal tool permissions and run the explicitly selected plan.
@@ -151,6 +156,7 @@ pub struct App {
 
     // ── committed transcript ──
     transcript: transcript::Transcript,
+    fullscreen: Option<scrollback::Scrollback>,
 
     // ── live (current operation) ──
     /// What the session is doing right now (see [`op::Operation`]).
@@ -319,6 +325,7 @@ impl App {
             history_search: None,
             cwd,
             transcript: transcript::Transcript::new(),
+            fullscreen: None,
             op: op::Operation::Idle(None),
             anim_frame: 0,
             swim: fish::Swim::default(),
@@ -615,6 +622,9 @@ impl App {
     /// Drop the transcript back to just the banner (`/clear`).
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
+        if let Some(view) = &mut self.fullscreen {
+            *view = Default::default();
+        }
         self.tool_view = None;
         self.checklist = Default::default();
         self.context_tokens = None;
@@ -704,6 +714,9 @@ impl App {
         self.ext_cmds.clear();
         self.has_turns = false;
         self.recent_sessions = session_picker::recent(&self.store, &self.cwd, &self.session_id);
+        if let Some(view) = &mut self.fullscreen {
+            *view = Default::default();
+        }
     }
 
     /// The session `resume` can reopen, once it has a turn to come back to.

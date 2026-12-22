@@ -143,6 +143,14 @@ impl App {
         compact: bool,
     ) -> u16 {
         let live = self.live_lines_capped(width, Self::LIVE_TEXT_ROWS).len() as u16;
+        self.tail_height_for_live(width, height, compact, live)
+    }
+
+    pub(in crate::tui) fn fullscreen_tail_height(&self, width: u16, height: u16) -> u16 {
+        self.tail_height_for_live(width, height, false, Self::ACTIVITY_ROWS)
+    }
+
+    fn tail_height_for_live(&self, width: u16, height: u16, compact: bool, live: u16) -> u16 {
         if let Some(modal) = &self.modal {
             // Keep active keyboard-owning modals usable even during tall turns
             // or on very short terminals; `Screen::clip_rows` clips the top of
@@ -204,10 +212,50 @@ impl App {
         short_rule: Option<(u16, bool, bool)>,
     ) -> Option<Position> {
         let area = buf.area;
+        let live = self.live_lines_capped(area.width, Self::LIVE_TEXT_ROWS);
+        self.render_tail_with_live_into(buf, area, screen_height, compact, short_rule, live)
+    }
+
+    pub(in crate::tui) fn render_fullscreen_tail_into(
+        &mut self,
+        buf: &mut Buffer,
+        area: Rect,
+        screen_height: u16,
+    ) -> Option<Position> {
+        let width = area.width;
+        let mut activity = self.activity_lines(width);
+        if activity[0].spans.is_empty() {
+            let detached = self
+                .fullscreen
+                .as_ref()
+                .is_some_and(super::scrollback::Scrollback::detached);
+            let hint = match (detached, self.plan_review_open(), width >= 24) {
+                (true, _, true) => Some("↓ ctrl+end latest "),
+                (true, _, false) => Some("↓ ctrl+end"),
+                (false, true, true) => Some("pgup/pgdn read plan "),
+                (false, true, false) => Some("pgup/pgdn"),
+                _ => None,
+            };
+            if let Some(hint) = hint {
+                activity[0] =
+                    Line::styled(hint, Style::default().fg(theme::brand_soft())).right_aligned();
+            }
+        }
+        self.render_tail_with_live_into(buf, area, screen_height, false, None, activity)
+    }
+
+    fn render_tail_with_live_into(
+        &mut self,
+        buf: &mut Buffer,
+        area: Rect,
+        screen_height: u16,
+        compact: bool,
+        short_rule: Option<(u16, bool, bool)>,
+        mut live: Vec<Line<'static>>,
+    ) -> Option<Position> {
         let footer = Footer::for_height(screen_height);
         self.last_width = area.width;
 
-        let mut live = self.live_lines_capped(area.width, Self::LIVE_TEXT_ROWS);
         if matches!(self.op, super::op::Operation::Turn(_)) {
             // The inline screen clips from the top. Don't move the fish into
             // a clipped row or center it around output that won't be visible.

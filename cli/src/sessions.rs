@@ -359,6 +359,7 @@ fn fork_records(
         // before the respawn registers it.
         store.backfill(cwd)?;
         if let Some(source) = store.get(source_id)? {
+            store.inherit_native_route(&source, &id)?;
             store.rename(&id, &fork_name(store, cwd, &source)?)?;
         }
         Ok(())

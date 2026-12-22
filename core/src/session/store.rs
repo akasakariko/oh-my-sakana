@@ -154,6 +154,66 @@ impl SessionStore {
         Ok(f(&conn)?)
     }
 
+    /// SQLite reports an empty primary database filename for temporary and
+    /// in-memory connections. Those stores work for this run, not cold resume.
+    pub(crate) fn is_persistently_backed(&self) -> Result<bool> {
+        self.with_conn(|conn| conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name = 'main' AND length(file) > 0)",
+            [], |row| row.get(0)))
+    }
+
+    /// Change only the existing row for this writer's original route. A
+    /// missing/cleared/stale binding must never be recreated by a live pick.
+    pub(crate) fn switch_recorded_native_model(
+        &self,
+        id: &str,
+        cwd: &Path,
+        key: &str,
+        old_model: &str,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let changed = self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET model = ?5, reasoning_effort = COALESCE(?6, '')
+             WHERE id = ?1 AND project = ?2 AND provider = ?3 AND model = ?4",
+                params![id, project_key(cwd), key, old_model, model, effort],
+            )
+        })?;
+        anyhow::ensure!(
+            changed == 1,
+            "the saved session binding no longer matches the live conversation"
+        );
+        Ok(())
+    }
+
+    /// A fork of an indexed native transcript keeps the source's recorded
+    /// route. The copy is still unbound here; never replace another owner.
+    pub fn inherit_native_route(&self, source: &SessionRow, fork_id: &str) -> Result<()> {
+        let Some(key) = source
+            .provider
+            .as_deref()
+            .filter(|k| crate::providers::native_session_key(k))
+        else {
+            return Ok(());
+        };
+        let count = self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions AS dst SET (provider, model, reasoning_effort) =
+                (SELECT provider, model, reasoning_effort FROM sessions WHERE id = ?1)
+             WHERE dst.id = ?2 AND dst.provider IS NULL AND EXISTS (
+                SELECT 1 FROM sessions AS src WHERE src.id = ?1 AND src.project = dst.project
+                AND src.provider = ?3 AND src.model = ?4)",
+                params![source.id, fork_id, key, source.model],
+            )
+        })?;
+        anyhow::ensure!(
+            count == 1,
+            "could not retain the original native API route for the copied conversation"
+        );
+        Ok(())
+    }
+
     /// Register a spawn or resume. A new row dates from the id's millis; a
     /// known row only learns its opener, model and effort.
     pub fn opened(
@@ -445,6 +505,57 @@ mod tests {
     use super::*;
     use crate::client::message::Message;
     use crate::transcript::{session_file_path, Transcript};
+
+    #[test]
+    fn public_history_native_fork_inherits_original_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store(temp.path());
+        let key = "anthropic-messages/ordinary-fixture";
+        store
+            .opened_with_provider(
+                "source",
+                temp.path(),
+                &UiKind::Cli,
+                Some(key),
+                Some("a"),
+                None,
+            )
+            .unwrap();
+        store
+            .opened_with_provider("fork", temp.path(), &UiKind::Cli, None, None, None)
+            .unwrap();
+        store
+            .inherit_native_route(&store.get("source").unwrap().unwrap(), "fork")
+            .unwrap();
+        let fork = store.get("fork").unwrap().unwrap();
+        assert_eq!(fork.provider.as_deref(), Some(key));
+        assert_eq!(fork.model, "a");
+    }
+
+    #[test]
+    fn public_history_index_switch_requires_original_row_binding_not_cached_turns() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store(temp.path());
+        let key = "anthropic-messages/builtin/fixture";
+        let pick = || store.switch_recorded_native_model("id", temp.path(), key, "a", "b", None);
+        assert!(pick().is_err());
+        for known in [None, Some("other")] {
+            store
+                .opened_with_provider("id", temp.path(), &UiKind::Cli, known, Some("a"), None)
+                .unwrap();
+            assert!(pick().is_err());
+        }
+        store
+            .opened_with_provider("id", temp.path(), &UiKind::Cli, Some(key), Some("c"), None)
+            .unwrap();
+        assert!(pick().is_err());
+        store
+            .opened_with_provider("id", temp.path(), &UiKind::Cli, Some(key), Some("a"), None)
+            .unwrap();
+        assert_eq!(store.get("id").unwrap().unwrap().turns, 0);
+        pick().unwrap();
+        assert_eq!(store.get("id").unwrap().unwrap().model, "b");
+    }
 
     fn store(dir: &Path) -> SessionStore {
         SessionStore::open(&dir.join("sessions.db")).unwrap()

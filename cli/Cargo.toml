@@ -71,3 +71,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 [target.'cfg(unix)'.dependencies]
 terminal-colorsaurus = "1"
 libc = "0.2"
+
+[patch.crates-io]
+crossterm = { path = "third_party/crossterm-0.28.1" }

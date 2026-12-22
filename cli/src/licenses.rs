@@ -1,8 +1,8 @@
 //! The license texts shipped inside this CLI build.
 //!
 //! `oms show-license` prints the first-party Apache license and the
-//! third-party notices to stdout. `oms show-third-party-licenses` pages the
-//! same third-party notices with `less`.
+//! embedded third-party notices to stdout. `oms show-third-party-licenses`
+//! pages the optional generated notice bundle with `less`.
 
 use std::io::{self, Write};
 
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 const FIRST_PARTY_LICENSE: &str = include_str!("../LICENSE");
+const CROSSTERM_LICENSE: &str = include_str!("../third_party/crossterm-0.28.1/LICENSE");
 
 /// Print the complete license texts to stdout, so users can save them with
 /// `oms show-license > licenses.txt`. The texts are compiled in, so this works
@@ -23,6 +24,8 @@ pub fn print() -> io::Result<()> {
     let notices = crate::build_constants::THIRD_PARTY_LICENSES;
     let mut output = io::stdout().lock();
     output.write_all(FIRST_PARTY_LICENSE.as_bytes())?;
+    output.write_all(b"\n\nCrossterm 0.28.1\n\n")?;
+    output.write_all(CROSSTERM_LICENSE.as_bytes())?;
     if !notices.is_empty() {
         output.write_all(b"\n\n")?;
         output.write_all(notices.as_bytes())?;

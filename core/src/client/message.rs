@@ -12,10 +12,82 @@ pub enum ToolExchange<'a> {
     Output(&'a str),
 }
 
+/// Non-sensitive configuration receipt for an unfinished native tool round.
+/// Other providers ignore it; it contains no endpoint, identity or model output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AnthropicToolMode {
+    Omitted,
+    Disabled,
+    Adaptive,
+    Budget(u32),
+}
+impl From<Option<super::anthropic::Thinking>> for AnthropicToolMode {
+    fn from(mode: Option<super::anthropic::Thinking>) -> Self {
+        match mode {
+            None => Self::Omitted,
+            Some(super::anthropic::Thinking::Disabled) => Self::Disabled,
+            Some(super::anthropic::Thinking::Adaptive) => Self::Adaptive,
+            Some(super::anthropic::Thinking::Budget(n)) => Self::Budget(n),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AnthropicState {
+    /// Set only for fully decoded, public-only native responses. A missing
+    /// marker on an older transcript does not grant same-chat portability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) public_only: bool,
+    /// Never logged, forwarded to middleware, or included in a generic payload.
+    #[serde(skip)]
+    pub(super) replay: Option<std::sync::Arc<super::anthropic::Replay>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) requires_private_replay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tool_mode: Option<AnthropicToolMode>,
+    /// Omitted on older transcripts. Can only represent a successful empty
+    /// native turn; the codec checks it against the request's portable history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) empty_end: Option<super::anthropic::EmptyEnd>,
+}
+/// An observation made by the live host, not a receipt from the transcript
+/// or from a plugin. The status belongs only to the monitored process.
+#[derive(Clone, Copy, Debug)]
+pub struct ShellProcessObservation {
+    pub(crate) tool: &'static str,
+    pub(crate) monitored_status: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoricalShellReturn {
+    pub(crate) observed: ShellProcessObservation,
+    pub(crate) binding: String,
+    pub(crate) model: String,
+}
+
+impl HistoricalShellReturn {
+    pub(crate) fn projection_label(&self, model: &str, origin: Option<&str>) -> Option<String> {
+        let same_binding = origin
+            .and_then(|origin| origin.strip_prefix(&self.binding))
+            .and_then(|suffix| suffix.strip_prefix('/'))
+            == Some(model);
+        (same_binding && model != self.model).then(|| format!(
+            "Historical shell tool result. Monitored process status: {}. This does not verify build/test success or process-tree completion.",
+            self.observed.monitored_status
+        ))
+    }
+}
+
 /// One message in the conversation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields = nullable)]
 pub struct Message {
+    /// Local provenance restored from the host's compaction record, never
+    /// inferred from standalone user text or accepted from a message payload.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) is_compaction_recap: bool,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
@@ -46,6 +118,11 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub(crate) tool_interruption: Option<crate::protocol::ToolInterruption>,
+    /// Available throughout the live session, including an in-process model
+    /// rebind. Saved transcripts retain the original output, not this witness.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) historical_shell_return: Option<Box<HistoricalShellReturn>>,
     /// Exact output items returned by the Responses API.
     ///
     /// Replaying these keeps reasoning and function-call context intact
@@ -58,11 +135,24 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub(crate) response_origin: Option<String>,
+    /// Private per-protocol state. No hidden blocks are serialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub(crate) anthropic: Option<Box<AnthropicState>>,
+    /// Native replay is skipped by serde. Only ordinary provider call IDs
+    /// are portable across process restarts on the same account and model.
+    #[serde(
+        default,
+        rename = "gemini_call_ids",
+        skip_serializing_if = "super::gemini::State::no_call_ids"
+    )]
+    #[ts(skip)]
+    pub(crate) gemini: Option<Box<super::gemini::State>>,
     /// Native GLM thinking state. Only its originating account/model may replay
     /// it; never lower this field into Responses items or visible text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
-    pub(crate) glm_reasoning_content: Option<String>,
+    pub(crate) glm_reasoning_content: Option<Box<str>>,
     /// The provider's id for the response this assistant message came from.
     /// Feedback rates the last one in a turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +178,30 @@ pub struct Message {
 }
 
 impl Message {
+    pub(super) fn anthropic_state(&self) -> &AnthropicState {
+        static EMPTY: AnthropicState = AnthropicState {
+            public_only: false,
+            replay: None,
+            requires_private_replay: false,
+            tool_mode: None,
+            empty_end: None,
+        };
+        self.anthropic.as_deref().unwrap_or(&EMPTY)
+    }
+
+    /// No opaque state, hidden blocks, or proof-dependent completion. This
+    /// classifies history for explicit model changes, not authorization.
+    pub(crate) fn is_public_native_response(&self) -> bool {
+        let state = self.anthropic_state();
+        state.public_only
+            && !state.requires_private_replay
+            && state.empty_end.is_none()
+            && state
+                .replay
+                .as_ref()
+                .is_none_or(|r| !r.has_private_blocks())
+    }
+
     pub fn system<S: Into<String>>(content: S) -> Self {
         Self::text("system", content)
     }
@@ -327,6 +441,34 @@ impl Reply {
 
     pub(crate) fn with_origin(mut self, origin: Option<String>) -> Self {
         self.message.response_origin = origin;
+        self
+    }
+
+    pub(super) fn with_anthropic_replay(
+        mut self,
+        replay: Option<super::anthropic::Replay>,
+        mode: Option<super::anthropic::Thinking>,
+        public_only: bool,
+    ) -> Self {
+        let tool_mode = self
+            .message
+            .tool_calls
+            .as_ref()
+            .filter(|c| !c.is_empty())
+            .map(|_| AnthropicToolMode::from(mode));
+        if public_only || replay.is_some() || tool_mode.is_some() {
+            self.message.anthropic = Some(Box::new(AnthropicState {
+                public_only,
+                requires_private_replay: replay
+                    .as_ref()
+                    .is_some_and(super::anthropic::Replay::has_private_blocks),
+                empty_end: replay
+                    .as_ref()
+                    .and_then(super::anthropic::Replay::empty_end),
+                replay: replay.map(std::sync::Arc::new),
+                tool_mode,
+            }));
+        }
         self
     }
 

@@ -119,6 +119,10 @@ impl Retryable {
         })
     }
 
+    pub(super) fn agent_handoff_native_binding(&self) -> anyhow::Result<Option<&str>> {
+        self.inner.agent_handoff_native_binding()
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         self.inner.model_id()
     }

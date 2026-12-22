@@ -1,10 +1,12 @@
 # Named API providers
 
-Use a provider's own API key. These are opt-in Responses integrations, not
+Use a provider's own API key. These are opt-in API integrations, not
 browser sign-ins. No additional proxy, SDK, or API key in a config file is needed.
 
 | Built-in ID | API key variable | Example model (wire ID) |
 | --- | --- | --- |
+| [`gemini` (Google AI Studio)](providers/gemini.md) | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `gemini-3.8-flash` |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
 | `vercel-token-pass` | `AI_GATEWAY_API_KEY` | `zai/glm-5.3` |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
 | `opencode-go` | `OPENCODE_API_KEY` | `kimi-k3` |
@@ -13,6 +15,7 @@ browser sign-ins. No additional proxy, SDK, or API key in a config file is neede
 | `minimax-cn` | `MINIMAX_CN_API_KEY` | `MiniMax-M4` |
 | `minimax-plan` | `MINIMAX_PLAN_KEY` | `MiniMax-M4` |
 | `minimax-cn-plan` | `MINIMAX_CN_PLAN_KEY` | `MiniMax-M4` |
+| `vertex-express` | `VERTEX_EXPRESS_API_KEY` | `gemini-3.8-flash` |
 
 With no providers file, set the API key in your environment, then run e.g.
 `SAKANA_PROVIDER=deepseek oms --model deepseek-flash`. To use more than one,
@@ -204,3 +207,105 @@ If a saved model disappears, OMS keeps its identity and prompts you to use
 `/model`. An explicit `--effort` that is not offered fails before inference. Each new process verifies the chosen model for the current key before
 sending a prompt. An unavailable catalog or unsupported model is an error, not
 a reason to drop tools, switch models, or use another provider's credentials.
+
+## Anthropic Messages
+
+For response and event byte limits, see [Stream size limits](DIRECT_API_PROVIDERS.md#stream-size-limits).
+
+Select **/login → API key → Anthropic API**. Confirm `ANTHROPIC_API_KEY`
+or type a key at the masked prompt; then use **/model** to select a Claude
+model from your account. This uses metered API access, not a Claude subscription.
+If native Anthropic and OpenRouter are both registered, use
+`anthropic/<model>` for native Messages and `openrouter/anthropic/<model>`
+for OpenRouter's full wire ID. A saved session keeps its own provider.
+Use `/model` to continue an idle conversation on another available model with
+the same native API configuration. Completed public text turns and paired
+`read_file`, `write_file`, and `apply_patch` exchanges are carried forward as
+history, not re-executed. Resuming the same session uses its selected model.
+After a foreground shell returns, a live session can also carry its recorded
+diagnostic and observed process exit status to the other model. A zero status
+does not certify that a build or test succeeded. Resuming after restart keeps
+the chosen model and recorded output; switching models again after restart is
+not supported for shell history because the live observation is no longer
+available. Older unmarked histories, interrupted or private rounds,
+attachments, and unsupported tools stay on their original model.
+An existing native API conversation is not transferable to another endpoint,
+API configuration or provider. Resume it on the recorded model first; use
+`/model` in that live conversation for supported same-configuration changes.
+For a headless smoke test, select the same exact model shown by your catalog:
+
+```sh
+export SAKANA_PROVIDER=anthropic
+# Set ANTHROPIC_API_KEY through your usual secret manager.
+oms --model claude-sonnet-5-5 exec 'Read README.md and summarize it in one sentence.'
+oms exec --resume SESSION_ID 'Which file did you read?'
+```
+
+The [native catalog](https://platform.claude.com/docs/en/api/models/list)
+must report a non-retired Claude model, its input and output limits, and thinking
+capabilities. Unknown model lines and incomplete records are excluded rather than
+guessed. OMS caps output at the smaller of the reported limit and 8,192 tokens.
+It omits `thinking` by default. When offered for the selected model, use
+`/effort adaptive`, `enabled` (a manual budget of up to 2,048 tokens), or
+`disabled`. These are [thinking modes](https://platform.claude.com/docs/en/build-with-claude/thinking),
+not qualitative effort levels. Private blocks and signatures are kept in memory
+for the tool round, not saved as reasoning text. A fresh process can replay the
+visible history and tool results of a **completed** round. If it would need
+lost private state from an unfinished round, OMS refuses the continuation;
+start a fresh session. This profile supports text and local function tools, not
+image inputs or hosted web search.
+
+### Anthropic-compatible HTTPS gateway
+
+Add a **separate** entry to the `providers` array in `~/.sakana/providers.json`.
+Replace the sample URL with the exact API base, including the complete path
+up to (but excluding) `/messages`, with no trailing slash:
+
+```json
+{"builtin":"anthropic-gateway","base_url":"https://gateway.example/tenant-a/v1"}
+```
+
+Choose **/login → API key → Anthropic-compatible gateway** and enter the
+gateway's key. Alternatively set `SAKANA_PROVIDER=anthropic-gateway`,
+`OMS_ANTHROPIC_GATEWAY_KEY_ENDPOINT=https://gateway.example/tenant-a/v1`
+and `OMS_ANTHROPIC_GATEWAY_API_KEY` through your secret manager. Changing the
+host, port or path requires reauthorizing the destination. Gateway inference
+and its `/models` discovery both require Anthropic's native protocol. Gateway
+catalog entries must additionally declare `capabilities.tools.supported: true`
+for **client-defined function tools**. This is an OMS gateway requirement,
+not a field required of the official Models API. A server-tool flag or a missing
+or malformed declaration does not authorize inference. The official API key, generic `SAKANA_BASE_URL`, unrelated provider keys and HTTP
+redirects are never used as a fallback.
+
+## Google Cloud Vertex AI (Express mode)
+
+Choose **/login → API key → Google Vertex AI (Express mode)**, or explicitly
+configure `{"builtin":"vertex-express"}` and set `VERTEX_EXPRESS_API_KEY`.
+Then select `vertex-express/gemini-3.8-flash` in `/model`. OMS uses the global
+Google Cloud publisher-model endpoint, not the Google AI Studio endpoint.
+The model picker is local; the provider determines whether your key can run a
+request. This profile uses a Google Cloud Express mode key only. It doesn't
+load ADC, invoke gcloud, use a project or regional endpoint, or fall back to a
+Gemini API key. Restrict your key to its intended API and don't paste it into
+a prompt or store it in providers.json.
+
+Google's [Express mode API tutorial](https://docs.cloud.google.com/gemini/platform/models/start/express-mode/express-mode-api-quickstart)
+documents streaming and function calls with this model. See the
+[model card](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)
+for the supported low, medium, and high thinking levels.
+
+Amazon Bedrock API-key profiles: [regional setup, model selection, and smoke test](BEDROCK.md).
+
+For xAI, Mistral, Groq, NVIDIA NIM and Azure OpenAI, see [Direct API providers](DIRECT_API_PROVIDERS.md).
+
+### Migrating an existing custom gateway
+
+If a custom entry in `providers.json` uses a key variable now reserved for
+one of these built-ins (for example `XAI_API_KEY`), OMS disables that entry
+without changing the file or contacting its endpoint. Other explicitly
+configured profiles remain available. A disabled first entry stays disabled:
+OMS doesn't choose the next row as your default. To use the gateway again,
+give its `env_keys.api_key` a distinct name such as `WORK_GATEWAY_API_KEY`,
+set it to a credential issued for that gateway, and restart. To use the
+official service, explicitly configure or select the matching built-in.
+Don't copy a vendor's key into the custom variable.

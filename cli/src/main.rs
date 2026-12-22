@@ -64,6 +64,10 @@ fn main() -> Result<()> {
     sakanacode_core::sandbox::enter()?;
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
+    // License notices must be readable offline, even if configuration is broken.
+    if matches!(args.command, Some(Command::ShowLicense)) {
+        return licenses::print().map_err(Into::into);
+    }
     if let Some(Command::Telemetry { cmd }) = args.command {
         if let Err(message) = telemetry::run(cmd) {
             // Validation failures are fixed diagnostics, even with backtraces enabled.
@@ -288,11 +292,11 @@ async fn run(args: Cli) -> Result<()> {
             | Command::Install
             | Command::Mcp { .. }
             | Command::Notes { .. }
-            | Command::Telemetry { .. },
+            | Command::Telemetry { .. }
+            | Command::ShowLicense,
         ) => {
             unreachable!("handled in main")
         }
-        Some(Command::ShowLicense) => licenses::print().map_err(Into::into),
         #[cfg(has_third_party_licenses)]
         Some(Command::ShowThirdPartyLicenses) => licenses::show(),
         Some(Command::Resume {
@@ -311,6 +315,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume,
                     allow_network,
@@ -328,6 +333,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume: tui::Resume::Fresh,
                     allow_network,
@@ -412,7 +418,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         .filter_map(Option::as_deref)
         .map(str::trim)
         .find(|level| !level.is_empty())
-        .filter(|_| !interactive && target.requires_live_model_catalog());
+        .filter(|_| !interactive && target.requires_exact_explicit_effort());
     if let Some(level) = strict_effort {
         spawn::require_catalog_effort(target, slug, level).await?;
     } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
@@ -428,10 +434,15 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
             }
         }
     }
-    let (mut effort, mut warning) = resolve_effort(&model, requested);
+    let (mut effort, mut warning) = strict_effort
+        .filter(|_| !target.requires_live_model_catalog())
+        .map_or_else(
+            || resolve_effort(&model, requested),
+            |level| (Some(level.to_owned()), None),
+        );
     if interactive
         && (selected.is_chatgpt()
-            || selected.requires_live_model_catalog()
+            || selected.requires_exact_explicit_effort()
                 && efforts[..2]
                     .iter()
                     .flatten()
@@ -494,7 +505,7 @@ async fn startup_catalog(provider: &providers::Provider, args: &Cli) -> Result<V
         model_catalog::model_ids_for(provider)
     };
     if let Some(model) = provider
-        .preset_default_model()
+        .configured_default_model()
         .filter(|_| models.is_empty())
     {
         models.push(model.to_owned());
