@@ -87,3 +87,8 @@ jobs:
               python3 -u "cli/tests/$script.py" cli/target/debug/oms
             echo "::endgroup::"
           done
+      - name: Verify archive operation lock reuse
+        run: >-
+          cargo nextest run --no-fail-fast --locked --manifest-path core/Cargo.toml
+          --target-dir cli/target --lib
+          -E 'test(=session_archive::tests::no_stale_exclusive_archive_gate_after_rename) | test(=session_archive::tests::no_stale_shared_archive_gate_after_active_guard_drop) | test(=session_archive::tests::active_and_conflicting_sessions_are_never_overwritten)'
