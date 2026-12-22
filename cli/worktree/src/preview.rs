@@ -1,4 +1,4 @@
-use similar::{ChangeTag, TextDiff};
+use similar::{DiffTag, TextDiff};
 use std::time::Duration;
 
 const PREVIEW_LINES: usize = 192;
@@ -46,11 +46,12 @@ impl Change {
             .timeout(Duration::from_millis(35))
             .diff_lines(a, b);
         let (mut plus, mut minus) = (0, 0);
-        for c in diff.iter_all_changes() {
-            match c.tag() {
-                ChangeTag::Insert => plus += 1,
-                ChangeTag::Delete => minus += 1,
-                ChangeTag::Equal => {}
+        // Count entire changed runs without expanding them into individual lines.
+        for op in diff.ops() {
+            let (tag, old, new) = op.as_tag_tuple();
+            if tag != DiffTag::Equal {
+                minus += old.len();
+                plus += new.len();
             }
         }
         let mut lines = Vec::new();
