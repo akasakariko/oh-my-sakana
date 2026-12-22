@@ -20,6 +20,7 @@ pub const VERSION: &str = match RELEASE_VERSION {
 
 const BIN: &str = env!("CARGO_BIN_NAME");
 const LATEST: &str = "https://api.github.com/repos/akasakariko/oh-my-sakana/releases/latest";
+const RELEASES: &str = "https://api.github.com/repos/akasakariko/oh-my-sakana/releases";
 const DOWNLOAD: &str = "https://github.com/akasakariko/oh-my-sakana/releases/download";
 #[cfg(windows)]
 pub const INSTALL_HINT: &str =
@@ -46,8 +47,15 @@ pub fn describe() -> &'static str {
     }
 }
 
+mod releases;
 mod startup;
+#[cfg(unix)]
+mod unix_runtime;
+#[cfg(unix)]
+mod unix_transaction;
 pub(crate) use startup::{check_at_launch, skip_version};
+#[cfg(unix)]
+pub(crate) use unix_runtime::stage_command;
 
 enum Action<'a> {
     Check,
@@ -105,6 +113,29 @@ async fn run(action: Action<'_>) -> Result<()> {
     .await
 }
 
+struct LocatedUpdate {
+    exe: PathBuf,
+    file: fs::File,
+    #[cfg(unix)]
+    managed: Option<unix_runtime::Managed>,
+}
+
+impl LocatedUpdate {
+    fn locate(path: &Path, stamp: &Version) -> Result<Self> {
+        let (exe, file) = lock_binary(path)?;
+        #[cfg(unix)]
+        let managed = unix_runtime::Managed::existing(&exe, stamp)?;
+        #[cfg(not(unix))]
+        let _ = stamp;
+        Ok(Self {
+            exe,
+            file,
+            #[cfg(unix)]
+            managed,
+        })
+    }
+}
+
 async fn update_from(
     client: &reqwest::Client,
     metadata_url: &str,
@@ -115,8 +146,25 @@ async fn update_from(
 ) -> Result<()> {
     // Capture the current inode before any network requests. Defer reporting
     // lock/path errors until we know the install actually needs to change.
-    let target = (!matches!(action, Action::Check)).then(|| lock_binary(executable));
-    let latest = fetch_latest(client, metadata_url, CHECK_TIMEOUT).await?;
+    let target =
+        (!matches!(action, Action::Check)).then(|| LocatedUpdate::locate(executable, installed));
+    let latest = if matches!(action, Action::Check) {
+        // Until channel transactions land, the only public check follows Latest.
+        // The metadata seam cannot write a channel or install an artifact.
+        releases::check(
+            client,
+            metadata_url,
+            RELEASES,
+            installed,
+            None,
+            None,
+            CHECK_TIMEOUT,
+        )
+        .await?
+        .latest
+    } else {
+        fetch_latest(client, metadata_url, CHECK_TIMEOUT).await?
+    };
     if let Action::Confirmed(shown) = action {
         ensure!(
             &latest == shown,
@@ -133,7 +181,8 @@ async fn update_from(
         return Ok(());
     };
 
-    let (exe, installed_file) = target?;
+    let target = target?;
+    let exe = &target.exe;
     let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
     // Pin both downloads to the same tag, even if another release is published.
     let url = format!("{download_root}/v{latest}/{name}");
@@ -175,10 +224,31 @@ async fn update_from(
     if interactive {
         eprintln!("Verifying and installing OMS {latest}…");
     }
-    install(&exe, &installed_file, &latest, &name, &checksum, &archive)
-        .await
-        .with_context(|| format!("could not update {}", exe.display()))?;
-    println!(
+    install_with(
+        exe,
+        &target.file,
+        &latest,
+        &name,
+        &checksum,
+        &archive,
+        |stage| {
+            #[cfg(unix)]
+            if let Some(managed) = &target.managed {
+                return managed.publish(
+                    stage.parent().context("no OMS stage")?,
+                    Some(installed),
+                    &latest,
+                );
+            }
+            replace_binary(stage, exe)
+        },
+    )
+    .await
+    .with_context(|| format!("could not update {}", exe.display()))?;
+    // Publication has already committed. An output/cleanup error cannot
+    // turn the successful install into a reported refusal.
+    let _ = writeln!(
+        io::stdout().lock(),
         "Updated {} to OMS {latest}. Restart open sessions to use it.",
         exe.display()
     );
@@ -206,8 +276,22 @@ async fn fetch_with_progress(
     url: &str,
     timeout: Duration,
     limit: usize,
-    mut progress: impl FnMut(usize, Option<u64>, bool),
+    progress: impl FnMut(usize, Option<u64>, bool),
 ) -> Result<Vec<u8>> {
+    Ok(fetch_response(client, url, timeout, limit, progress)
+        .await?
+        .0)
+}
+
+// Preserve pagination headers for list requests, while applying the same
+// HTTP-status, timeout and streaming size checks to every metadata page.
+async fn fetch_response(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    mut progress: impl FnMut(usize, Option<u64>, bool),
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap)> {
     let mut response = client
         .get(url)
         .timeout(timeout)
@@ -232,7 +316,7 @@ async fn fetch_with_progress(
         progress(bytes.len(), total, false);
     }
     progress(bytes.len(), total, true);
-    Ok(bytes)
+    Ok((bytes, std::mem::take(response.headers_mut())))
 }
 
 #[cfg(unix)]
@@ -406,14 +490,14 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn latest_version(bytes: &[u8]) -> Result<Version> {
-    #[derive(Deserialize)]
-    struct Release {
-        tag_name: String,
-        draft: bool,
-        prerelease: bool,
-    }
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
 
+fn latest_version(bytes: &[u8]) -> Result<Version> {
     // GitHub's latest endpoint excludes drafts and marked prereleases.
     let release: Release =
         serde_json::from_slice(bytes).context("invalid GitHub release metadata")?;
@@ -480,6 +564,7 @@ fn lock_binary(executable: &Path) -> Result<(PathBuf, fs::File)> {
     Ok((exe, file))
 }
 
+#[cfg(test)]
 async fn install(
     exe: &Path,
     installed_file: &fs::File,
@@ -487,6 +572,27 @@ async fn install(
     name: &str,
     checksum: &[u8],
     archive: &[u8],
+) -> Result<()> {
+    install_with(
+        exe,
+        installed_file,
+        version,
+        name,
+        checksum,
+        archive,
+        |stage| replace_binary(stage, exe),
+    )
+    .await
+}
+
+async fn install_with(
+    exe: &Path,
+    installed_file: &fs::File,
+    version: &Version,
+    name: &str,
+    checksum: &[u8],
+    archive: &[u8],
+    publish: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     let mut fields = std::str::from_utf8(checksum)?.split_ascii_whitespace();
     let expected = fields.next().context("missing SHA-256 checksum")?;
@@ -500,9 +606,14 @@ async fn install(
     );
 
     let parent = exe.parent().context("no install directory")?;
-    let dir = tempfile::Builder::new()
-        .prefix(".oms-update-")
-        .tempdir_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".oms-update-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir_in(parent)?;
     let staged = dir.path().join(EXE_NAME);
     extract(name, archive, &staged).context("invalid OMS release archive")?;
     smoke_test(&staged, version).await?;
@@ -523,7 +634,7 @@ async fn install(
         );
     }
 
-    replace_binary(&staged, exe)
+    publish(&staged)
 }
 
 /// Swap the staged binary into place. On Unix a same-filesystem rename is

@@ -87,3 +87,14 @@ jobs:
               python3 -u "cli/tests/$script.py" cli/target/debug/oms
             echo "::endgroup::"
           done
+      - name: Verify OMS update adoption on native case-insensitive APFS
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          test "$(id -u)" -ne 0
+          export OMS_ADOPTION_FIXTURE_TMP
+          OMS_ADOPTION_FIXTURE_TMP="$(mktemp -d "${RUNNER_TEMP}/oms220-native.XXXXXXXX")"
+          OMS_RELEASE_TAG=v0.0.10 cargo build --locked --manifest-path cli/Cargo.toml
+          env -u PYTHONOPTIMIZE perl -e 'alarm shift; exec @ARGV' 240 python3 -u cli/tests/oms220_unix_adoption.py cli/target/debug/oms --require-native-apfs

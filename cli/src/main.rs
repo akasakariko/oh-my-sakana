@@ -62,6 +62,20 @@ fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
     sakanacode_core::sandbox::enter()?;
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        let argv: Vec<_> = std::env::args_os().skip(1).collect();
+        match argv.as_slice() {
+            [op] if op == OsStr::new("--oms-installer-protocol") => {
+                return update::stage_command(None);
+            }
+            [op, tag] if op == OsStr::new("--oms-commit-install-v1") => {
+                return update::stage_command(Some(tag));
+            }
+            _ => {}
+        }
+    }
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
     // License notices must be readable offline, even if configuration is broken.
