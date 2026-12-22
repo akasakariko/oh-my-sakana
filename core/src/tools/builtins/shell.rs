@@ -59,17 +59,41 @@ define_tool!(
             .map_or_else(|| cwd.clone(), |w| cwd.join(&w).clean());
 
         let started = std::time::Instant::now();
+        let host_match = policy.match_host_command(&args.command, &workdir);
+        let host_notice = host_match
+            .as_ref()
+            .map(|matched| crate::host_exec::format_host_exec_marker(&matched.name, &matched.path));
         // kill_on_drop: if cancel wins the select, the run future drops the child
         // and the OS process is killed instead of leaking past the interrupt.
-        let mut child = sandbox::command(&policy, &workdir, "bash")?
-            .arg("-c")
-            .arg(&args.command)
-            .current_dir(&workdir)
+        let exec_dir = if host_match.is_some() {
+            std::fs::canonicalize(&workdir).unwrap_or_else(|_| workdir.clone())
+        } else {
+            workdir.clone()
+        };
+        let mut cmd = if let Some(matched) = &host_match {
+            let mut cmd = sandbox::unsandboxed_program(&exec_dir, &matched.path);
+            cmd.args(&matched.args);
+            cmd
+        } else {
+            let mut cmd = sandbox::command(&policy, &workdir, "bash")?;
+            cmd.arg("-c").arg(&args.command);
+            cmd
+        };
+        let mut child = cmd
+            .current_dir(&exec_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .context("spawn bash")?;
+            .with_context(|| {
+                host_match
+                    .as_ref()
+                    .map_or_else(|| "spawn bash".to_owned(), |m| format!("spawn {}", m.name))
+            })
+            .map_err(|err| match &host_notice {
+                Some(notice) => err.context(notice.clone()),
+                None => err,
+            })?;
         // So is everything bash started: the sandbox makes bash lead its own
         // process group, killed whole when `tree` drops.
         let tree = ProcessTree::of(&child);
@@ -83,10 +107,25 @@ define_tool!(
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let wait = async { child.wait().await.map(|s| s.code()) };
-        let (stdout, stderr, code) = collect(stdout, stderr, wait, &cancel, timeout).await?;
+        let (stdout, stderr, code) = match collect(stdout, stderr, wait, &cancel, timeout).await {
+            Ok(ran) => ran,
+            Err(err) => {
+                if err.is::<crate::error::ToolCancelled>() {
+                    return Err(err);
+                }
+                if let Some(notice) = host_notice {
+                    return Err(err.context(notice));
+                }
+                return Err(err);
+            }
+        };
         tree.release();
-        Ok(NativeShellOutput::from_capture(
-            code, started.elapsed(), stdout, stderr,
+        Ok(NativeShellOutput::from_capture_with_notice(
+            code,
+            started.elapsed(),
+            stdout,
+            stderr,
+            host_notice.as_deref(),
         ))
     }
 );
@@ -353,5 +392,85 @@ mod tests {
         ))
         .await
         .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_runs_matched_host_exception_directly_with_marker_and_without_api_keys() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let trusted = root.join("trusted");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&trusted).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let fake_gh = trusted.join("gh");
+        std::fs::write(
+            &fake_gh,
+            "#!/bin/sh\nprintf 'args=%s|%s key=%s\n' \"$1\" \"$2\" \"${SAKANA_API_KEY-unset}\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = std::env::join_paths([&trusted]).unwrap();
+        let exceptions = crate::host_exec::resolve_exceptions(
+            &["gh".to_owned()],
+            std::slice::from_ref(&ws),
+            Some(path_env.as_os_str()),
+        );
+        let policy =
+            crate::policy::Policy::workspace_write([ws.clone()]).with_host_commands(exceptions);
+
+        let out = bash(tool_args(
+            r#"{"command":"gh auth status"}"#,
+            &ws,
+            &policy,
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(out.exit_code, Some(0));
+        assert!(
+            out.output
+                .starts_with(crate::host_exec::HOST_EXEC_OUTPUT_PREFIX),
+            "expected host exception marker: {}",
+            out.output
+        );
+        assert!(
+            out.output.contains("args=auth|status key=unset"),
+            "{}",
+            out.output
+        );
+
+        // Timeout errors on host-executed commands must still surface the
+        // unsandboxed host-exception marker.
+        let slow_gh = trusted.join("slowgh");
+        std::fs::write(&slow_gh, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let slow_exceptions = crate::host_exec::resolve_exceptions(
+            &["slowgh".to_owned()],
+            std::slice::from_ref(&ws),
+            Some(path_env.as_os_str()),
+        );
+        let slow_policy = crate::policy::Policy::workspace_write([ws.clone()])
+            .with_host_commands(slow_exceptions);
+        let err = bash(tool_args(
+            r#"{"command":"slowgh","timeout_ms":50}"#,
+            &ws,
+            &slow_policy,
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(crate::host_exec::HOST_EXEC_OUTPUT_PREFIX),
+            "timeout error must preserve unsandboxed marker: {msg}"
+        );
     }
 }

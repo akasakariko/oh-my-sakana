@@ -112,6 +112,25 @@ pub async fn run(
                 "             UNAVAILABLE — {e:#}; `{shell}` is refused (--yolo runs it unconfined)"
             ),
         }
+        let host_cmds: Vec<&str> = policy
+            .active_host_commands()
+            .iter()
+            .map(sakanacode_core::host_exec::HostExecException::name)
+            .collect();
+        if !host_cmds.is_empty() {
+            let has_docker = host_cmds
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("docker"));
+            let docker_note = if has_docker {
+                "; docker can amount to full host control"
+            } else {
+                ""
+            };
+            report!(
+                "  host exec  {} — bypasses OS sandbox and network limits{docker_note}",
+                host_cmds.join(", ")
+            );
+        }
     }
     let network = match (mode, allow_network) {
         (PermissionMode::FullAccess, _) => "allowed (full-access is unconfined)",

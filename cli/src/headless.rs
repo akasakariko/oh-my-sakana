@@ -226,14 +226,41 @@ pub async fn run(
     if let Some(warning) = sakanacode_core::sandbox::warning(&policy) {
         eprintln!("warning: {warning}");
     }
+    let host_exceptions: Vec<&str> = policy
+        .active_host_commands()
+        .iter()
+        .map(sakanacode_core::host_exec::HostExecException::name)
+        .collect();
+    if !host_exceptions.is_empty() {
+        let has_docker = host_exceptions
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("docker"));
+        let network_note = if !allow_network {
+            " and --deny-network"
+        } else {
+            ""
+        };
+        let docker_note = if has_docker {
+            "; docker can amount to full host control"
+        } else {
+            ""
+        };
+        eprintln!(
+            "warning: host execution exceptions active in workspace-write: {} (bypasses OS sandbox{network_note}{docker_note})",
+            host_exceptions.join(", ")
+        );
+    }
     if opts.json {
         // codex `thread.started`, with the sakanacode record paths as extras.
-        let header = json!({
+        let mut header = json!({
             "type": "thread.started",
             "thread_id": convo.session_id(),
             "transcript": convo.transcript_path(),
             "events": log.path(),
         });
+        if !host_exceptions.is_empty() {
+            header["host_exec_exceptions"] = json!(host_exceptions);
+        }
         let _ = out.write_all(header.to_string().as_bytes()).await;
         let _ = out.write_all(b"\n").await;
     } else {
@@ -247,6 +274,9 @@ pub async fn run(
         eprintln!("base url: {}", provider.resolved_base_url());
         eprintln!("engine: {engine_label}");
         eprintln!("sandbox: {}", mode_word(mode));
+        if !host_exceptions.is_empty() {
+            eprintln!("host exceptions: {}", host_exceptions.join(", "));
+        }
         let network = spawn::network_allowed(mode, allow_network);
         eprintln!("network: {}", if network { "allowed" } else { "denied" });
         eprintln!("session id: {}", convo.session_id());

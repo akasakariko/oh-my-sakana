@@ -51,6 +51,7 @@ pub mod constants;
 pub mod credentials;
 pub mod engine;
 pub(crate) mod error;
+pub mod host_exec;
 mod ioutils;
 pub mod learn;
 mod local_trace;

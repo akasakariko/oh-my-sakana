@@ -32,6 +32,7 @@ use path_clean::PathClean;
 use crate::constants::policy::{
     ALWAYS_WRITABLE, PROTECTED_WRITE_SUBPATHS, SECRET_SUBPATHS, UNMOVABLE_DIR_SUBPATHS,
 };
+use crate::host_exec::{match_command, resolve_exceptions, HostExecException, MatchedHostCommand};
 use crate::pathutils::{
     anchor, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
 };
@@ -129,6 +130,10 @@ pub struct Policy {
     /// Whether sandboxed `bash` may reach the network. Off by default in
     /// confined modes (the exfiltration channel); ignored for `FullAccess`.
     allow_network: bool,
+    /// User-configured host-execution exceptions resolved against `PATH` at
+    /// session start. Active only in `WriteMode::Workspace`; ignored in
+    /// `ReadOnly` and a no-op in `FullAccess`.
+    host_commands: Vec<HostExecException>,
 }
 
 impl Policy {
@@ -150,6 +155,7 @@ impl Policy {
             workspaces,
             workspace_reads_only: false,
             allow_network: false,
+            host_commands: Vec::new(),
         }
     }
 
@@ -157,6 +163,86 @@ impl Policy {
     pub const fn allow_network(mut self, yes: bool) -> Self {
         self.allow_network = yes;
         self
+    }
+
+    /// Resolve and attach user-configured host-execution exceptions for
+    /// `workspace-write` mode. Ignored in `read-only` and `full-access`.
+    #[must_use]
+    pub fn with_excluded_commands(mut self, names: &[String]) -> Self {
+        if self.write_mode == WriteMode::Workspace && !names.is_empty() {
+            if let Some(writable) = self.writable_paths() {
+                self.host_commands =
+                    resolve_exceptions(names, &writable, std::env::var_os("PATH").as_deref());
+            } else {
+                self.host_commands.clear();
+            }
+        } else {
+            self.host_commands.clear();
+        }
+        self
+    }
+
+    /// Attach pre-resolved host-execution exceptions for `workspace-write`
+    /// mode. Ignored in `read-only` and `full-access`.
+    #[must_use]
+    pub fn with_host_commands(mut self, commands: Vec<HostExecException>) -> Self {
+        if self.write_mode == WriteMode::Workspace {
+            self.host_commands = commands;
+        } else {
+            self.host_commands.clear();
+        }
+        self
+    }
+
+    /// Active host-execution exceptions for this policy. Always empty in
+    /// `read-only` and `full-access`.
+    #[must_use]
+    pub fn active_host_commands(&self) -> &[HostExecException] {
+        if self.write_mode == WriteMode::Workspace {
+            &self.host_commands
+        } else {
+            &[]
+        }
+    }
+
+    /// Match a shell command against active host-execution exceptions.
+    ///
+    /// Returns `None` outside `workspace-write` mode or when `workdir` does
+    /// not resolve to a directory inside a writable workspace root (or lies
+    /// within a protected subpath).
+    #[must_use]
+    pub fn match_host_command(&self, command: &str, workdir: &Path) -> Option<MatchedHostCommand> {
+        let active = self.active_host_commands();
+        if active.is_empty() {
+            return None;
+        }
+        let canonical_workdir = std::fs::canonicalize(workdir).ok()?;
+        if !canonical_workdir.is_dir() {
+            return None;
+        }
+        let canonical_roots: Vec<PathBuf> = self
+            .workspaces
+            .iter()
+            .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+            .collect();
+        let in_workspace = canonical_roots
+            .iter()
+            .any(|root| canonical_workdir.starts_with(root));
+        if !in_workspace {
+            return None;
+        }
+        let cleaned_workdir = workdir.clean();
+        if within_protected_subpath(&cleaned_workdir, &self.protected_paths()) {
+            return None;
+        }
+        let canonical_protected: Vec<PathBuf> = canonical_roots
+            .iter()
+            .flat_map(|root| trap_paths(root))
+            .collect();
+        if within_protected_subpath(&canonical_workdir, &canonical_protected) {
+            return None;
+        }
+        match_command(command, active)
     }
 
     /// Build a read-only policy confined to workspace roots.
@@ -196,6 +282,7 @@ impl Policy {
             workspaces: Vec::new(),
             workspace_reads_only: false,
             allow_network: false,
+            host_commands: Vec::new(),
         }
     }
 
@@ -207,6 +294,7 @@ impl Policy {
             workspaces: Vec::new(),
             workspace_reads_only: false,
             allow_network: true,
+            host_commands: Vec::new(),
         }
     }
 
@@ -1640,5 +1728,74 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_exceptions_apply_only_in_workspace_write_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let trusted = root.join("trusted");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&trusted).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let bin = trusted.join("gh");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = std::env::join_paths([&trusted]).unwrap();
+        let exceptions = crate::host_exec::resolve_exceptions(
+            &["gh".to_owned()],
+            std::slice::from_ref(&ws),
+            Some(path_env.as_os_str()),
+        );
+        assert_eq!(exceptions.len(), 1);
+
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ww = Policy::workspace_write([ws.clone()]).with_host_commands(exceptions.clone());
+        assert_eq!(ww.active_host_commands().len(), 1);
+        assert!(ww.match_host_command("gh auth status", &ws).is_some());
+        assert!(ww.match_host_command("gh auth status && id", &ws).is_none());
+        assert!(
+            ww.match_host_command("gh auth status", &outside).is_none(),
+            "outside workdir must fail closed"
+        );
+
+        let ro = Policy::read_only([ws.clone()]).with_host_commands(exceptions.clone());
+        assert!(ro.active_host_commands().is_empty());
+        assert!(ro.match_host_command("gh auth status", &ws).is_none());
+
+        let fa = Policy::full_access().with_host_commands(exceptions.clone());
+        assert!(fa.active_host_commands().is_empty());
+        assert!(fa.match_host_command("gh auth status", &ws).is_none());
+
+        // Symlinked workspace root (e.g. macOS /var -> /private/var) must
+        // still block protected subpaths like .git/hooks and .sakana.
+        let hooks = ws.join(".git/hooks");
+        let sakana = ws.join(".sakana");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::create_dir_all(&sakana).unwrap();
+        let ws_link = root.join("ws-link");
+        std::os::unix::fs::symlink(&ws, &ws_link).unwrap();
+        let linked_ww = Policy::workspace_write([ws_link.clone()]).with_host_commands(exceptions);
+        assert!(linked_ww
+            .match_host_command("gh auth status", &ws_link)
+            .is_some());
+        assert!(
+            linked_ww
+                .match_host_command("gh auth status", &ws_link.join(".git/hooks"))
+                .is_none(),
+            "protected .git/hooks workdir must fail closed through symlinked root"
+        );
+        assert!(
+            linked_ww
+                .match_host_command("gh auth status", &ws_link.join(".sakana"))
+                .is_none(),
+            "protected .sakana workdir must fail closed through symlinked root"
+        );
     }
 }

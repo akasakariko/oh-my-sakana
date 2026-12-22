@@ -58,19 +58,23 @@ pub struct NativeShellOutput {
 }
 
 impl NativeShellOutput {
-    pub(super) fn from_capture(
+    pub(super) fn from_capture_with_notice(
         code: Option<i32>,
         elapsed: Duration,
         stdout: CappedCapture,
         stderr: CappedCapture,
+        notice: Option<&str>,
     ) -> Self {
         // Preserve the result shape and transcript header used by both shells.
+        // An optional leading notice (such as a host-execution marker) sits
+        // above `exit code` so both the transcript and tool view show it.
         let wire_code = code.unwrap_or(-1);
+        let prefix = notice.map_or_else(String::new, |line| format!("{line}\n"));
         Self {
             code,
             tool: ToolOutput {
                 output: format!(
-                    "exit code {wire_code}\nelapsed {:.1}s\n{}{}",
+                    "{prefix}exit code {wire_code}\nelapsed {:.1}s\n{}{}",
                     elapsed.as_secs_f64(),
                     stdout.render("stdout"),
                     stderr.render("stderr"),
@@ -93,6 +97,15 @@ pub struct CommandTimeout {
 }
 
 impl CommandTimeout {
+    #[cfg(test)]
+    pub(crate) fn for_test(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            out: CappedCapture::default(),
+            err: CappedCapture::default(),
+        }
+    }
+
     /// Account for capture loss before either preview, then spend the remaining
     /// UTF-8 byte budget fairly. A short stream leaves its unused share to the other.
     pub(crate) fn render(&self, prefix: &str, limit: usize) -> (String, bool) {
@@ -201,11 +214,12 @@ mod tests {
     #[test]
     fn real_negative_exit_and_unavailable_code_keep_distinct_provenance() {
         for code in [Some(-1), None] {
-            let result = NativeShellOutput::from_capture(
+            let result = NativeShellOutput::from_capture_with_notice(
                 code,
                 Duration::ZERO,
                 CappedCapture::default(),
                 CappedCapture::default(),
+                None,
             );
             assert_eq!(result.code, code);
             assert_eq!(result.tool.exit_code, Some(-1));

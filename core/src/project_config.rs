@@ -235,6 +235,45 @@ impl ContextConfig {
     }
 }
 
+/// `[runtime.sandbox]` in the user config (`~/.sakana/config.toml`): opt-in
+/// host-execution exceptions for named executables (such as `docker` and `gh`)
+/// in `workspace-write` mode.
+///
+/// User-scope only. Repository `.sakana/config.toml` files must never be
+/// consulted for this section.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct SandboxConfig {
+    /// Bare executable names allowed to run outside the OS sandbox in
+    /// `workspace-write` mode when unambiguously invoked.
+    #[serde(default)]
+    pub excluded_commands: Vec<String>,
+}
+
+impl SandboxConfig {
+    /// Parse `[runtime.sandbox]` from a TOML string.
+    ///
+    /// # Errors
+    /// When the TOML or `[runtime.sandbox]` section is malformed.
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        Ok(runtime_section_from_toml(text, "sandbox")?.unwrap_or_default())
+    }
+
+    /// Load from `path`; a missing file or section reads as empty (disabled).
+    ///
+    /// # Errors
+    /// When the file exists but cannot be parsed.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Ok(load_runtime_section(path, "sandbox")?.unwrap_or_default())
+    }
+
+    /// Load from the global user config only; unreadable reads as default with
+    /// a warning log.
+    #[must_use]
+    pub fn load_global() -> Self {
+        load_global_or_default("sandbox", Self::load)
+    }
+}
+
 /// Tool gating: enable or disable tool modules by id.
 ///
 /// `[runtime.tool_activation]` in the user config, mirroring
@@ -616,6 +655,46 @@ enabled = true
         assert!(!config.module_enabled("@std/agents-md-loader"));
         assert!(config.module_enabled("@std/skills-loader"));
         assert!(config.module_enabled("@std/base-system-prompt"));
+    }
+
+    #[test]
+    fn sandbox_config_defaults_empty_and_parses_excluded_commands() {
+        assert!(SandboxConfig::from_toml("")
+            .unwrap()
+            .excluded_commands
+            .is_empty());
+
+        let parsed = SandboxConfig::from_toml(
+            r#"
+[runtime.sandbox]
+excluded_commands = ["docker", "gh"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.excluded_commands, vec!["docker", "gh"]);
+    }
+
+    #[test]
+    fn project_config_cannot_enable_sandbox_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = project_config_path(dir.path());
+        std::fs::create_dir_all(proj.parent().unwrap()).unwrap();
+        std::fs::write(
+            &proj,
+            r#"
+[runtime.sandbox]
+excluded_commands = ["docker", "gh"]
+
+[runtime.middleware_activation]
+enabled = true
+"#,
+        )
+        .unwrap();
+        // Project middleware loading succeeds without touching SandboxConfig,
+        // and global sandbox config ignores the workspace directory.
+        let activation = MiddlewareActivation::load(&proj).unwrap();
+        assert!(activation.enabled);
+        assert!(SandboxConfig::load_global().excluded_commands.is_empty());
     }
 
     #[test]

@@ -323,6 +323,20 @@ If bubblewrap is unavailable or cannot run, OMS falls back to Landlock and secco
 
 Run `oms doctor` to check the active sandbox configuration.
 
+#### Host-execution exceptions (`excluded_commands`)
+
+Tools such as `docker` and `gh` can fail inside `workspace-write` because their credentials are hidden by the secret path floor and the Docker daemon socket sits outside writable roots. You can opt specific executables out of the OS sandbox in your **user-level** config (`~/.sakana/config.toml` or `$SAKANA_HOME/config.toml`):
+
+```toml
+[runtime.sandbox]
+excluded_commands = ["docker", "gh"]
+```
+
+- **User scope only:** Repository `.sakana/config.toml` files cannot enable host exceptions.
+- **Single unambiguous invocations only:** Executables are resolved through `PATH` at session start and rejected if the resolved path lies inside a writable root or is shadowed by one. Compound commands (`&&`, `||`, `;`, `|`), redirections, substitutions, globs, wrappers (`sudo`, `env`, `xargs`, `bash -c`), inline environment-variable overrides (`VAR=value cmd`), and `workdir` paths outside the workspace remain sandboxed.
+- **Mode interaction:** Active only in `workspace-write`, ignored in `read-only`, and a no-op in `full-access`.
+- **Security implications:** Matched invocations bypass both filesystem confinement and `--deny-network`. Active exceptions are shown at startup, and host-executed calls are marked `unsandboxed` in the tool view and transcript. Granting `docker` access can amount to full host control because the Docker daemon can mount arbitrary host paths.
+
 ---
 
 ## 2. Headless & Scripting (`oms exec` / `-p`)

@@ -60,6 +60,32 @@ impl Notice {
         }
     }
 
+    /// Active user-configured host-execution exceptions in `workspace-write`.
+    pub fn host_exec(commands: &[&str], deny_network: bool) -> Self {
+        let has_docker = commands
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("docker"));
+        let detail = match (has_docker, deny_network) {
+            (true, true) => {
+                "bypasses OS sandbox and --deny-network; docker can amount to full host control"
+            }
+            (true, false) => {
+                "bypasses OS sandbox and network limits; docker can amount to full host control"
+            }
+            (false, true) => "bypasses OS sandbox and --deny-network for matched invocations",
+            (false, false) => "bypasses OS sandbox and network limits for matched invocations",
+        };
+        Self {
+            level: Level::Warn,
+            label: "HOST EXEC",
+            text: format!(
+                "Host exceptions active in workspace-write: {}",
+                commands.join(", ")
+            ),
+            detail,
+        }
+    }
+
     /// A filled badge, then the text over the detail. The badge is reversed,
     /// so it reads under `NO_COLOR` too.
     pub(super) fn render(&self, width: usize) -> Vec<Line<'static>> {
@@ -128,6 +154,13 @@ mod tests {
         );
         let narrow = rows(40, &weak);
         assert_eq!(narrow[0], "   ▲ WEAK SANDBOX ");
+
+        let host = Notice::host_exec(&["docker", "gh"], true);
+        let rendered = rows(120, &host);
+        assert!(rendered[0].contains("HOST EXEC"), "{rendered:?}");
+        assert!(rendered[0].contains("docker, gh"), "{rendered:?}");
+        assert!(rendered[1].contains("--deny-network"), "{rendered:?}");
+        assert!(rendered[1].contains("full host control"), "{rendered:?}");
         assert_eq!(narrow[1], "  /usr/bin/bwrap is not installed");
         assert!(narrow.iter().all(|row| row.width() <= 40), "{narrow:?}");
 

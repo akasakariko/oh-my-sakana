@@ -2501,12 +2501,35 @@ fn tool_dispatch_failure(
     // A concurrent interrupt does not change what caused an independent
     // error. Classify it before middleware can rewrite its textual result.
     let cancelled = error.is::<ToolCancelled>();
+    let outer = error.to_string();
+    let host_notice = outer
+        .starts_with(crate::host_exec::HOST_EXEC_OUTPUT_PREFIX)
+        .then_some(outer);
     let output = error
         .downcast_ref::<crate::tools::builtins::CommandTimeout>()
         .map_or_else(
-            || format!("error: {error:#}"),
+            || match (&host_notice, error.source()) {
+                (Some(notice), Some(cause)) => {
+                    let mut chain = String::new();
+                    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(cause);
+                    while let Some(err) = cur {
+                        if !chain.is_empty() {
+                            chain.push_str(": ");
+                        }
+                        chain.push_str(&err.to_string());
+                        cur = err.source();
+                    }
+                    format!("{notice}\nerror: {chain}")
+                }
+                (Some(notice), None) => format!("{notice}\nerror: host execution failed"),
+                (None, _) => format!("error: {error:#}"),
+            },
             |timeout| {
-                let (output, clipped) = timeout.render("error: ", max_bytes);
+                let prefix = host_notice.as_ref().map_or_else(
+                    || "error: ".to_owned(),
+                    |notice| format!("{notice}\nerror: "),
+                );
+                let (output, clipped) = timeout.render(&prefix, max_bytes);
                 if clipped {
                     prior_edits.push(ToolResultEdit::TRUNCATED);
                 }
@@ -5600,5 +5623,42 @@ mod tests {
         assert_eq!(history[0].role, "system");
         assert_eq!(history[0].content.as_deref(), Some(DEFAULT_SYSTEM_PROMPT));
         assert_eq!(system_record_count(&cwd, id), 1);
+    }
+
+    #[test]
+    fn tool_dispatch_failure_preserves_host_exec_marker_on_timeout_and_spawn_errors() {
+        let marker =
+            crate::host_exec::format_host_exec_marker("gh", std::path::Path::new("/usr/bin/gh"));
+
+        let timeout_err = anyhow::Error::new(crate::tools::builtins::CommandTimeout::for_test(
+            std::time::Duration::from_millis(50),
+        ))
+        .context(marker.clone());
+        let mut edits = Vec::new();
+        let (out, code, interrupted) = tool_dispatch_failure(&timeout_err, 4096, &mut edits);
+        assert_eq!(code, Some(FAILURE_EXIT_CODE));
+        assert!(interrupted.is_none());
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some(marker.as_str()), "{out}");
+        assert!(
+            lines
+                .next()
+                .is_some_and(|l| l.starts_with("error: command timed out")),
+            "{out}"
+        );
+
+        let spawn_err = anyhow::anyhow!("No such file or directory")
+            .context("spawn gh")
+            .context(marker.clone());
+        let (out, code, interrupted) = tool_dispatch_failure(&spawn_err, 4096, &mut edits);
+        assert_eq!(code, Some(FAILURE_EXIT_CODE));
+        assert!(interrupted.is_none());
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some(marker.as_str()), "{out}");
+        assert_eq!(
+            lines.next(),
+            Some("error: spawn gh: No such file or directory"),
+            "{out}"
+        );
     }
 }

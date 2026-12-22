@@ -249,6 +249,10 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     let elapsed = shell_head
         .and_then(|at| lines.get(at + 1))
         .and_then(|l| parse_elapsed(l));
+    let host_exec = SHELL_TOOLS.contains(&view.tool)
+        && lines
+            .first()
+            .is_some_and(|l| l.starts_with(sakanacode_core::host_exec::HOST_EXEC_OUTPUT_PREFIX));
     // A row's body: the result without the lines its header says.
     let mut output = lines.clone();
     if let Some(at) = shell_head {
@@ -296,6 +300,12 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // end the row; a long input gives way to them rather than pushing them
     // off the edge.
     let mut facts: Vec<Span<'static>> = Vec::new();
+    if host_exec {
+        facts.push(Span::styled(
+            "  unsandboxed",
+            Style::default().fg(theme::warn()),
+        ));
+    }
     if matches!(view.detail, Detail::Row) {
         if let Some(file) = edit.filter(|e| e.files.len() == 1).map(|e| &e.files[0]) {
             let stats = format!("  {}", file.stats());
@@ -1410,5 +1420,53 @@ mod tests {
         let row = edit(Detail::Row);
         assert!(row.contains("old_string not found"), "{row}");
         assert!(!row.contains("+new"), "{row}");
+    }
+
+    #[test]
+    fn host_exception_shell_call_shows_unsandboxed_badge_and_marker() {
+        let marker = sakanacode_core::host_exec::format_host_exec_marker(
+            "gh",
+            std::path::Path::new("/usr/bin/gh"),
+        );
+        let result = format!("{marker}\nexit code 0\nelapsed 0.2s\nlogged in\n");
+        let rows = render(CardView {
+            tool: "bash",
+            input: "gh auth status",
+            input_is_path: false,
+            result: Some(&result),
+            diff: None,
+            status: CardStatus::Ok,
+            duration: Some(Duration::from_millis(200)),
+            width: 100,
+            detail: Detail::Row,
+        });
+        let header = rows[0].to_string();
+        assert!(header.contains("unsandboxed"), "{header}");
+        assert!(
+            rows.iter()
+                .any(|r| r.to_string().contains("host exception")),
+            "{rows:?}"
+        );
+
+        let err_result = format!("{marker}\nerror: command timed out after 50 ms\n");
+        let err_rows = render(CardView {
+            tool: "bash",
+            input: "gh auth status",
+            input_is_path: false,
+            result: Some(&err_result),
+            diff: None,
+            status: CardStatus::Error,
+            duration: Some(Duration::from_millis(50)),
+            width: 100,
+            detail: Detail::Row,
+        });
+        let err_header = err_rows[0].to_string();
+        assert!(err_header.contains("unsandboxed"), "{err_header}");
+        assert!(
+            err_rows
+                .iter()
+                .any(|r| r.to_string().contains("host exception")),
+            "{err_rows:?}"
+        );
     }
 }

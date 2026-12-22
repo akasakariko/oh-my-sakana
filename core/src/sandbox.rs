@@ -135,6 +135,19 @@ pub fn command(policy: &Policy, cwd: &Path, program: &str) -> anyhow::Result<Com
     Ok(cmd)
 }
 
+/// Start an explicitly resolved host executable outside the OS sandbox (used
+/// only for user-configured host exceptions in `workspace-write` mode). Still
+/// detaches from the controlling terminal and strips provider API keys.
+pub(crate) fn unsandboxed_program(cwd: &Path, program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(cwd);
+    detach_from_terminal(&mut cmd);
+    for key in providers::api_key_envs() {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
 /// An approved absolute stdio server, without inheriting the caller's environment.
 /// On Linux the inner step also receives an empty saved environment. The
 /// caller attaches only its protocol pipes; no terminal or shell is involved.
