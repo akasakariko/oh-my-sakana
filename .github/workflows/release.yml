@@ -21,7 +21,9 @@ permissions:
   contents: read
 
 # One release at a time across both channels. Queue instead of cancelling
-# so an in-flight publish is never interrupted halfway.
+# so an in-flight publish is never interrupted halfway. GitHub keeps at
+# most one pending run per group, so dispatchers must not queue a second
+# release while one is already pending; the watcher checks first.
 concurrency:
   group: oms-release
   cancel-in-progress: false
@@ -121,6 +123,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .release-scripts
+          sparse-checkout-cone-mode: false
           sparse-checkout: |
             cli/release_metadata.sh
             cli/release_notes.sh
@@ -303,6 +306,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .release-scripts
+          sparse-checkout-cone-mode: false
           sparse-checkout: |
             cli/release_metadata.sh
             cli/release_notes.sh
