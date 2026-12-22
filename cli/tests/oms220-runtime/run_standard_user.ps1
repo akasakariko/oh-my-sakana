@@ -39,6 +39,36 @@ public static class Oms220TokenProbe {
         SafeAccessTokenHandle handle, int infoClass, IntPtr value,
         uint valueSize, out uint returned);
 
+    [DllImport("advapi32.dll", EntryPoint="GetTokenInformation", SetLastError=true)]
+    private static extern bool ReadAlignedScalar(
+        SafeAccessTokenHandle handle, int infoClass, ref uint value,
+        uint valueSize, out uint returned);
+
+    public sealed class RestrictionResult {
+        public string State;
+        public uint Length;
+        public int Win32;
+        public bool Filtered;
+    }
+
+    public static RestrictionResult ReadRestrictions(SafeAccessTokenHandle handle) {
+        // The class requires DWORD-aligned storage even on builds that return
+        // a one-byte BOOLEAN. On AMD64 that byte is the low byte.
+        uint value = 0, returned;
+        bool ok = ReadAlignedScalar(handle, 21, ref value, 4, out returned);
+        int error = ok ? 0 : Marshal.GetLastWin32Error();
+        var result = new RestrictionResult {
+            State = "win32-error", Length = returned, Win32 = error
+        };
+        if (!ok) return result;
+        if (returned == 1) value &= 0xffU;
+        else if (returned != 4) { result.State = "unknown-length"; return result; }
+        if (value > 1) { result.State = "noncanonical-boolean"; return result; }
+        result.State = "known";
+        result.Filtered = (value == 1);
+        return result;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct Luid { public uint Low; public int High; }
 
@@ -100,23 +130,39 @@ try {
     $phase = 'TokenElevation'
     $elevated = [Oms220TokenProbe]::ReadDword($token.AccessToken, 20)
     $phase = 'TokenHasRestrictions'
-    $everFiltered = [Oms220TokenProbe]::ReadDword($token.AccessToken, 21)
+    $restriction = [Oms220TokenProbe]::ReadRestrictions($token.AccessToken)
+    Write-Output "Token probe phase=TokenHasRestrictions status=$($restriction.State) returned-bytes=$($restriction.Length) Win32=$($restriction.Win32)"
+    if ($restriction.State -ne 'known') {
+        throw 'TokenHasRestrictions result did not verify'
+    }
+    $everFiltered = $restriction.Filtered
     $phase = 'standard-user account and groups'
     $principal = [Security.Principal.WindowsPrincipal]::new($token)
     $operatorOrAdmin = @('S-1-5-32-544', 'S-1-5-32-547', 'S-1-5-32-548', 'S-1-5-32-549',
                          'S-1-5-32-550', 'S-1-5-32-551', 'S-1-5-32-578')
     $groupOverlap = @($token.Groups | Where-Object { $_.Value -in $operatorOrAdmin }).Count -ne 0
+    # S-1-5-21 plus three domain or machine subauthorities and the final RID.
+    # Read no identity outside this process and never emit the SID.
+    $accountSid = $token.User.Value
+    $ordinaryShape = $accountSid -cmatch '\AS-1-5-21(?:-(?:0|[1-9][0-9]{0,9})){4}\z'
+    if ($ordinaryShape) {
+        foreach ($part in (($accountSid -split '-') | Select-Object -Last 4)) {
+            [uint32] $bounded = 0
+            if (![uint32]::TryParse($part, [ref]$bounded)) { $ordinaryShape = $false; break }
+        }
+    }
     $account = !$token.IsAnonymous -and !$token.IsGuest -and !$token.IsSystem -and
-        ($token.User.Value -match '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+$') -and
-        !$token.User.Value.EndsWith('-500') -and !$token.User.Value.EndsWith('-501')
+        $ordinaryShape -and !$accountSid.EndsWith('-500') -and !$accountSid.EndsWith('-501')
+    $adminRole = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $knownStandard = $account -and $elevationType -eq 1 -and $elevated -eq 0 -and
-        $everFiltered -eq 0 -and !$groupOverlap -and
-        !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        !$everFiltered -and !$groupOverlap -and !$adminRole
     if ($knownStandard) {
         $phase = 'TokenPrivileges'
-        $proof = ![Oms220TokenProbe]::HasAdministrativePrivilege($token.AccessToken)
+        $hasAdminPrivilege = [Oms220TokenProbe]::HasAdministrativePrivilege($token.AccessToken)
+        $proof = !$hasAdminPrivilege
+        if ($hasAdminPrivilege) { Write-Output 'Token eligibility criteria refused: selected-administrative-privilege=True' }
     } else {
-        Write-Output "Token eligibility criteria refused: elevation-type=$elevationType elevated=$elevated filtered=$everFiltered ordinary-account=$account privileged-group=$groupOverlap"
+        Write-Output "Token eligibility criteria refused: elevation-type=$elevationType elevated=$elevated filtered=$everFiltered ordinary-account=$account privileged-group=$groupOverlap admin-role=$adminRole"
     }
 } catch {
     $failed = $_.Exception

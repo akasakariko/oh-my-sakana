@@ -28,7 +28,7 @@ jobs:
           $bundle = Join-Path $env:RUNNER_TEMP 'oms220-runtime-bundle'
           New-Item -ItemType Directory -Path $bundle | Out-Null
           $expected = @{
-            'run_standard_user.ps1' = '2699ac3d5b88061cdf2ac02b0b99c410ddb4a1ed151173fdd99974e6a5788ad8'
+            'run_standard_user.ps1' = 'f35f12705105bd790a65119273472f25f6024bd7afa058042b4fd4323c108155'
             'runtime_native.rs' = 'a8da8e16cc60105f3882d51a048a363c1473ecad7c11e2486a1418d479e105fb'
             'windows_runtime.rs' = '430ec61ee4ba48899123bf9cda499e45a76a4057a68fa006a45e4c265bf7e9a4'
             'windows_transaction.rs' = 'f78280677ccd5f3d37342e158b79323198c0f3893f3999c05cc44bc053e5998e'
