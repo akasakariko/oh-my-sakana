@@ -25,7 +25,7 @@ fn activation_path(id: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn enabled_at_login(id: &str) -> bool {
-    activation_path(id).is_some_and(|path| path.is_file())
+    activation_path(id).is_some_and(|path| path.is_file()) || super::direct::has_saved_route(id)
 }
 
 pub(super) fn remember_activation(id: &str) -> Result<()> {
@@ -59,7 +59,7 @@ pub fn api_login_choices() -> Vec<Provider> {
         }
     }
     for p in configured() {
-        if !p.is_chatgpt() && !choices.contains(p) {
+        if !p.is_chatgpt() && !p.disabled_custom() && !choices.contains(p) {
             choices.push(p.clone());
         }
     }
@@ -73,6 +73,7 @@ pub fn api_login_choices() -> Vec<Provider> {
 impl Provider {
     /// Shown verbatim only after validation. Don't echo URLs containing secrets.
     pub fn login_endpoint(&self) -> Result<String> {
+        self.check_api_route()?;
         let endpoint = self.resolved_base_url();
         let url = reqwest::Url::parse(&endpoint)
             .ok()
@@ -123,6 +124,9 @@ impl Provider {
 
     /// Explicit environment configuration always takes precedence.
     pub fn api_key(&self) -> Option<String> {
+        if self.disabled_custom() {
+            return None;
+        }
         self.api_key_from_env().or_else(|| self.stored_login_key())
     }
 
@@ -144,10 +148,15 @@ impl Provider {
     /// If the destination is unsafe, conflicting, or the credential store fails.
     pub fn finish_api_login(&self, key: Option<&str>) -> Result<()> {
         super::check()?;
-        ensure!(
-            api_login_choices().contains(self),
-            "provider not available for login"
-        );
+        let choices = api_login_choices();
+        let pending_route = if choices.contains(self) {
+            None
+        } else {
+            Some(
+                super::direct::pending_route(self, &choices)
+                    .context("provider not available for login")?,
+            )
+        };
         if let Some(preset) = self.preset {
             let existing = key.is_none().then(|| self.api_key()).flatten();
             preset.validate_login_key(
@@ -158,6 +167,11 @@ impl Provider {
         let slot = self
             .login_slot()
             .context("unsupported API-key destination")?;
+        let _route_lock = pending_route
+            .as_ref()
+            .map(|(path, bytes)| lock_new_route(path, bytes))
+            .transpose()
+            .context("remember selected provider route")?;
         if let Some(key) = key {
             ensure!(
                 self.api_key_from_env().is_none(),
@@ -180,11 +194,36 @@ impl Provider {
                 "no existing credential for this provider"
             );
         }
-        if let Some(preset) = self.preset {
+        if let Some((path, bytes)) = pending_route {
+            crate::ioutils::write_atomic(&path, &bytes)
+                .context("remember selected provider route")?;
+        } else if let Some(preset) = self.preset.filter(|_| !self.anthropic_gateway()) {
             remember_activation(preset.id())?;
         }
         register_login(self)
     }
+}
+
+// A second OMS may have opened the same initially empty Azure wizard. Check
+// the persisted binding before accepting the key, and keep that decision and
+// the route commit in the same cross-process critical section.
+fn lock_new_route(path: &std::path::Path, expected: &[u8]) -> Result<std::fs::File> {
+    std::fs::create_dir_all(path.parent().context("provider route has no parent")?)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path.with_extension("lock"))?;
+    file.lock()?;
+    match std::fs::read(path) {
+        Ok(saved) => ensure!(
+            saved == expected,
+            "A different provider route is already saved"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(file)
 }
 
 // The file fallback is safe only on Unix and in the sandbox's protected
@@ -200,6 +239,24 @@ fn persist_keys() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn anthropic_key_slots_isolate_official_and_each_gateway_path() {
+        let official = Preset::Anthropic.provider();
+        let configured = |base| {
+            super::super::anthropic::gateway(
+                &serde_json::json!({"builtin":"anthropic-gateway","base_url":base}),
+            )
+            .unwrap()
+        };
+        let a = configured("https://gateway.invalid/tenant-a/v1");
+        let b = configured("https://gateway.invalid/tenant-b/v1");
+        let c = configured("https://gateway.invalid:8443/tenant-a/v1");
+        let slots: std::collections::BTreeSet<_> = [official, a, b, c]
+            .map(|p| p.login_slot().unwrap())
+            .into_iter()
+            .collect();
+        assert_eq!(slots.len(), 4);
+    }
     #[test]
     fn credentials_follow_transport_not_display_name() {
         let pinned = Preset::DeepSeek.provider();

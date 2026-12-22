@@ -78,6 +78,10 @@ struct LiveTool {
 pub enum Request {
     /// Respawn the session on the same id, under the current mode and model.
     Restart,
+    /// Checked same-session native API switch; no prefs or UI changes until bound.
+    SwitchNativeModel(String, Option<String>),
+    /// A nonempty native session may never move to a different API configuration.
+    CheckNativeRoute(String, Option<String>),
     /// Bind the read-only planner before submitting any inline task.
     StartPlan(String),
     /// Restore normal tool permissions and run the explicitly selected plan.

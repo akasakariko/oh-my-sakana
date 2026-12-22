@@ -52,6 +52,7 @@ pub(crate) fn pending_effort(model: &str, requested: Option<&str>) -> Option<Str
 /// The default API needs a key. Custom endpoints may handle authentication
 /// themselves. Never forward a stored account credential to a gateway.
 pub fn model_api_key(provider: &providers::Provider) -> Result<String> {
+    provider.check_api_route()?;
     let base_url = provider.resolved_base_url();
     let key = provider.api_key().unwrap_or_default();
     if let Some(name) = provider.required_api_key_env() {
@@ -72,6 +73,16 @@ pub(crate) async fn require_catalog_effort(
     slug: &str,
     level: &str,
 ) -> Result<()> {
+    if !provider.requires_live_model_catalog() {
+        // Google's pinned catalog has all model/effort pairs locally. Reject
+        // unsupported explicit settings before invoking auth or inference.
+        anyhow::ensure!(
+            provider.efforts_for(slug).iter().any(|s| s == level),
+            "{} model {slug} does not support reasoning effort {level}; choose a supported effort or omit --effort.",
+            provider.id
+        );
+        return Ok(());
+    }
     model_api_key(provider)?;
     sakanacode_core::model_catalog::refresh_provider(provider).await?;
     anyhow::ensure!(
@@ -109,6 +120,17 @@ pub fn recorded_provider(
     let key = row.provider.as_ref().context(
         "no recorded provider for this session; choose a destination interactively first",
     )?;
+    if providers::native_session_key(key) {
+        return providers::configured()
+            .iter()
+            .find(|p| p.is_anthropic() && p.session_key() == *key)
+            .with_context(|| {
+                format!(
+                    "{} Restore its original endpoint and API key.",
+                    providers::NATIVE_ROUTE_REFUSAL
+                )
+            });
+    }
     providers::configured().iter().find(|p| p.session_key() == *key)
         .with_context(|| format!("session {} uses an unavailable provider or different credentials; restore the original endpoint and key, or explicitly run oms --model provider/model resume {} to rebind it", row.id, row.id))
 }
@@ -125,12 +147,38 @@ impl ClientSettings {
         store: &SessionStore,
         id: &str,
         override_saved: bool,
+        cwd: &std::path::Path,
     ) -> Result<Self> {
         let mut restored = self.clone();
+        let row = store.get(id)?;
+        let key = row.as_ref().and_then(|r| r.provider.as_deref());
+        if key.is_none() {
+            let path = sakanacode_core::transcript::session_file_path(cwd, id);
+            let native_or_unknown = sakanacode_core::transcript::contains_native_messages(&path)
+                .unwrap_or(override_saved);
+            anyhow::ensure!(
+                !native_or_unknown,
+                "{} The original session index is unavailable.",
+                providers::NATIVE_ROUTE_REFUSAL
+            );
+        }
         if override_saved {
+            if let Some(row) = row
+                .as_ref()
+                .filter(|_| key.is_some_and(providers::native_session_key))
+            {
+                let chosen = providers::selection(&self.model)?;
+                anyhow::ensure!(
+                    chosen.0.is_anthropic()
+                        && key == Some(chosen.0.session_key().as_str())
+                        && chosen.1 == row.model,
+                    "{} Resume on the recorded model, then use /model in the live conversation.",
+                    providers::NATIVE_ROUTE_REFUSAL
+                );
+            }
             return Ok(restored);
         }
-        if let Some(row) = store.get(id)? {
+        if let Some(row) = row {
             let provider = if row.provider.is_some() {
                 recorded_provider(&row)?
             } else {
@@ -191,7 +239,7 @@ impl ClientSettings {
         use sakanacode_core::{chatgpt, model_catalog, providers};
 
         let (provider, slug) = providers::selection(&self.model)?;
-        if provider.requires_live_model_catalog() {
+        if provider.requires_exact_explicit_effort() {
             // Resolve a resume's recorded destination before validating its
             // flag. A fresh launch may also explicitly configure effort in env;
             // another session's environment default must never govern a resume.

@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use reqwest::header::{HeaderValue, USER_AGENT};
 use serde_json::Value;
-use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 
@@ -23,8 +23,62 @@ use crate::constants::llm_api::HTTP2_RESPONSE_HEADERS_TIMEOUT as RESPONSE_HEADER
 use crate::constants::llm_api::STREAM_IDLE_TIMEOUT;
 use crate::retry::TimeoutOrCancelled;
 
+#[path = "gemini_transport.rs"]
+mod gemini_transport;
+
+#[path = "anthropic_transport.rs"]
+pub(in crate::client) mod anthropic_transport;
+
+// Transport limits for native Anthropic and the Direct chat presets. Account
+// for the entire decoded HTTP body before SSE framing, including delimiters,
+// comments, and other fields the protocol parser may choose to ignore.
+const PROVIDER_LINE_BYTES: usize = 1024 * 1024;
+const PROVIDER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+// StreamReader and LinesCodec carry an io::Error. Tag only our own local
+// limit rejection, so ordinary transport errors retain their retry policy.
+#[derive(Debug)]
+struct ProviderResponseTooLarge;
+
+impl std::fmt::Display for ProviderResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider SSE response exceeds the 16 MiB limit")
+    }
+}
+
+impl std::error::Error for ProviderResponseTooLarge {}
+
+fn charge_response_bytes(remaining: &mut usize, size: usize) -> std::io::Result<()> {
+    *remaining = remaining
+        .checked_sub(size)
+        .ok_or_else(|| std::io::Error::other(ProviderResponseTooLarge))?;
+    Ok(())
+}
+
+fn stream_line_error(error: LinesCodecError, bounded: bool, max: usize) -> LlmError {
+    match error {
+        LinesCodecError::MaxLineLengthExceeded if bounded => LlmError::Other(format!(
+            "stream error: provider SSE line exceeds {max} bytes"
+        )),
+        LinesCodecError::Io(error)
+            if error.get_ref().is_some_and(
+                <dyn std::error::Error + Send + Sync>::is::<ProviderResponseTooLarge>,
+            ) =>
+        {
+            LlmError::Other(format!("stream error: {error}"))
+        }
+        error @ (LinesCodecError::MaxLineLengthExceeded | LinesCodecError::Io(_)) => {
+            LlmError::Stream(error.to_string())
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Auth {
+    NativeAnthropic(anthropic_transport::Native),
+    NativeGemini(HeaderValue),
+    InvalidGemini,
+    InvalidNative,
     ApiKey(String),
     ChatGpt,
 }
@@ -32,7 +86,9 @@ enum Auth {
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::NativeGemini(_) | Self::InvalidGemini => "GoogleApiKey",
             Self::ApiKey(_) => "ApiKey",
+            Self::InvalidNative | Self::NativeAnthropic(_) => "AnthropicApiKey",
             Self::ChatGpt => "ChatGPT",
         })
     }
@@ -54,7 +110,11 @@ impl std::fmt::Debug for PreparedPrefix {
 /// Talks to an OpenAI-compatible `/responses` endpoint.
 #[derive(Clone, Debug)]
 pub struct Client {
+    // A pinned binding is immutable. An empty list marks a refused rebind.
+    bedrock_models: Option<Vec<String>>,
     summary_body: Option<std::sync::Arc<PreparedPrefix>>,
+    direct: Option<std::sync::Arc<crate::providers::Provider>>,
+    invalid_direct: bool,
     http: reqwest::Client,
     base_url: String,
     auth: Auth,
@@ -82,6 +142,19 @@ pub struct Client {
 }
 
 impl Client {
+    /// For local metadata tests only: no credential and no usable endpoint.
+    #[cfg(test)]
+    pub(crate) fn inert_native_handoff_fixture(model: &str, binding: Option<&str>) -> Self {
+        let auth = binding.map_or(Auth::InvalidNative, |key| {
+            Auth::NativeAnthropic(anthropic_transport::Native::inert_handoff_fixture(
+                model, key,
+            ))
+        });
+        let mut client = Self::build(String::new(), auth, model.into());
+        client.provider_key = binding.map(str::to_owned);
+        client
+    }
+
     /// Build from explicit settings supplied by the frontend.
     pub fn new<B: Into<String>, A: Into<String>, M: Into<String>>(
         base_url: B,
@@ -102,7 +175,10 @@ impl Client {
 
     fn build(base_url: String, auth: Auth, model: String) -> Self {
         Self {
+            bedrock_models: None,
             summary_body: None,
+            direct: None,
+            invalid_direct: false,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
@@ -157,6 +233,15 @@ impl Client {
         self.with_web_search(false)
     }
 
+    /// Mark only the host's compaction transport. Side questions and normal
+    /// requests with an empty tool list never receive this authorization.
+    pub(super) fn for_compaction(mut self) -> Self {
+        if let Auth::NativeAnthropic(native) = &mut self.auth {
+            native.mark_compaction();
+        }
+        self.with_web_search(false)
+    }
+
     /// Attach (or drop) the provider's `web_search` tool on every request.
     /// Defaults to on.
     #[must_use]
@@ -167,7 +252,8 @@ impl Client {
 
     /// Whether the `web_search` tool rides each request.
     pub fn web_search(&self) -> bool {
-        self.enable_web_search
+        !self.native_messages()
+            && self.enable_web_search
             && self
                 .preset
                 .is_none_or(|p| p.supports_web_search(&self.model))
@@ -200,12 +286,182 @@ impl Client {
         })
     }
 
+    pub(super) fn confirmed_native_binding(&self) -> Option<&str> {
+        match &self.auth {
+            Auth::NativeAnthropic(native) if native.matches_client(self) => {
+                Some(native.session_key())
+            }
+            Auth::NativeAnthropic(_)
+            | Auth::NativeGemini(_)
+            | Auth::InvalidGemini
+            | Auth::InvalidNative
+            | Auth::ApiKey(_)
+            | Auth::ChatGpt => None,
+        }
+    }
+
+    pub(super) fn native_messages(&self) -> bool {
+        matches!(self.auth, Auth::NativeAnthropic(_) | Auth::InvalidNative)
+    }
+
+    /// Called only after the native summary codec admitted this exact input
+    /// and the provider reported overflow. The retry still checks all receipts.
+    pub(super) fn first_complete_exchange(&self, messages: &[Message]) -> Option<usize> {
+        let origin = self.response_origin()?;
+        messages
+            .iter()
+            .position(|m| {
+                let state = m.anthropic_state();
+                let restored = state
+                    .empty_end
+                    .as_ref()
+                    .map(super::anthropic::EmptyEnd::replay);
+                super::anthropic::closes_exchange(
+                    m,
+                    state.replay.as_deref().or(restored.as_ref()),
+                    &self.model,
+                    Some(&origin),
+                )
+            })
+            .map(|i| i + 1)
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         Some(&self.model)
     }
 
+    fn bind_google_key(&mut self, provider: &crate::providers::Provider) {
+        self.catalog_ref = Some(format!("{}/{}", provider.id, self.model));
+        self.provider_key = None;
+        let key = match &self.auth {
+            Auth::ApiKey(key)
+                if !key.is_empty()
+                    && provider.preset.is_some_and(|p| &p.provider() == provider)
+                    && self.base_url == provider.resolved_base_url()
+                    && provider.api_key().as_deref() == Some(key.as_str()) =>
+            {
+                self.provider_key = Some(provider.session_key_for(&self.base_url, Some(key)));
+                HeaderValue::from_str(key).ok()
+            }
+            Auth::ApiKey(_)
+            | Auth::NativeGemini(_)
+            | Auth::InvalidGemini
+            | Auth::NativeAnthropic(_)
+            | Auth::InvalidNative
+            | Auth::ChatGpt => None,
+        };
+        self.auth = key.map_or(Auth::InvalidGemini, |mut key| {
+            key.set_sensitive(true);
+            Auth::NativeGemini(key)
+        });
+    }
+
+    fn validate_scoped_model(&self) -> Result<(), LlmError> {
+        if let Some(ids) = &self.bedrock_models {
+            if ids.is_empty() {
+                return Err(LlmError::Other(
+                    "Bedrock region or credentials changed: select the matching Bedrock login"
+                        .into(),
+                ));
+            }
+            if !ids.contains(&self.model) {
+                return Err(LlmError::Other("Unknown Bedrock model or inference profile: choose /model or declare a Runtime Responses model with function-tool support in model_ids".into()));
+            }
+        }
+        if self.invalid_direct {
+            return Err(LlmError::Other(
+                "Provider endpoint or API key is missing or does not match its configured route"
+                    .into(),
+            ));
+        }
+        if let Some(provider) = &self.direct {
+            if !crate::providers::direct::profile(provider)
+                .is_some_and(|p| p.slugs(provider).contains(&self.model.as_str()))
+            {
+                return Err(LlmError::Other(format!(
+                    "{}: choose a configured function-tool model or deployment from /model",
+                    provider.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn with_provider(mut self, provider: &crate::providers::Provider) -> Self {
+        if provider.check_api_route().is_err() {
+            // This is an inert migration placeholder, never an API destination.
+            self.auth = Auth::ApiKey(String::new());
+            self.preset = None;
+            self.provider_key = None;
+            self.invalid_direct = true;
+            return self;
+        }
+        if matches!(self.auth, Auth::NativeGemini(_) | Auth::InvalidGemini) {
+            self.auth = Auth::InvalidGemini;
+            return self;
+        }
+        if matches!(self.auth, Auth::InvalidNative) {
+            return self;
+        }
+        if let Auth::NativeAnthropic(native) = &mut self.auth {
+            // Never turn an already scoped native key into generic Bearer auth or
+            // transfer it when a stale client is rebound by a frontend.
+            native.invalidate_binding();
+            return self;
+        }
+        if self.bedrock_models.is_some() {
+            self.bedrock_models = Some(Vec::new());
+            return self;
+        }
+        if let Some(crate::providers::Preset::Bedrock(region)) = provider.preset {
+            let valid = self.base_url == region.base_url()
+                && provider.id == region.id()
+                && provider.resolved_base_url() == region.base_url()
+                && matches!(&self.auth, Auth::ApiKey(key) if !key.is_empty() && provider.api_key().as_ref() == Some(key));
+            self.bedrock_models = Some(if valid {
+                provider.bedrock_model_ids()
+            } else {
+                Vec::new()
+            });
+        }
+        if self.direct.is_some() || self.invalid_direct {
+            self.invalid_direct = true;
+            return self;
+        }
+        if let Some(d) = crate::providers::direct::profile(provider) {
+            let api_key = provider.api_key();
+            let endpoint = d.endpoint(&self.base_url);
+            if endpoint.as_ref() != Some(&provider.base_url)
+                || provider.resolved_base_url() != self.base_url
+                || !matches!(&self.auth, Auth::ApiKey(k) if !k.is_empty() && api_key.as_ref()==Some(k))
+            {
+                self.invalid_direct = true;
+                return self;
+            }
+            self.direct = Some(std::sync::Arc::new(provider.clone()));
+        }
         self.preset = provider.preset;
+        if provider.is_gemini_native() {
+            self.bind_google_key(provider);
+            return self;
+        }
+        if provider.is_anthropic() {
+            self.catalog_ref = Some(format!("{}/{}", provider.id, self.model));
+            self.provider_key = None;
+            self.auth = match anthropic_transport::Native::bind(
+                provider,
+                &self.base_url,
+                &self.auth,
+                &self.model,
+            ) {
+                Ok(native) => {
+                    self.provider_key = Some(native.session_key().to_owned());
+                    Auth::NativeAnthropic(native)
+                }
+                Err(_) => Auth::InvalidNative,
+            };
+            return self;
+        }
         if let Some(preset) = self.preset {
             // Embedded clients may not have a parent conversation. Each bound
             // client gets its own stable fallback; sessions override it on every turn.
@@ -216,7 +472,11 @@ impl Client {
         self.catalog_ref = Some(format!("{}/{}", provider.id, self.model));
         let api_key = match &self.auth {
             Auth::ApiKey(key) => Some(key.as_str()),
-            Auth::ChatGpt => None,
+            Auth::ChatGpt
+            | Auth::InvalidNative
+            | Auth::NativeAnthropic(_)
+            | Auth::InvalidGemini
+            | Auth::NativeGemini(_) => None,
         };
         self.provider_key = Some(provider.session_key_for(&self.base_url, api_key));
         self
@@ -302,13 +562,14 @@ impl Client {
     /// Build request payload JSON.
     fn build_request_payload(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
         let origin = self.response_origin();
-        if self.preset.is_some_and(crate::providers::Preset::is_glm) {
+        if let Some(dialect) = super::glm::Dialect::for_preset(self.preset) {
             return super::glm::request(
                 &self.model,
                 messages,
                 tools,
                 origin.as_deref(),
                 self.request_effort().as_deref(),
+                dialect,
             );
         }
         let mut input: Vec<Value> = messages
@@ -330,6 +591,15 @@ impl Client {
             "stream": true,
         });
 
+        if self.bedrock_models.is_some() {
+            body["store"] = false.into();
+            if self
+                .preset
+                .is_some_and(|p| p.requires_ergo_output_budget(&self.model))
+            {
+                body["max_output_tokens"] = 8192.into();
+            }
+        }
         if self.preset == Some(crate::providers::Preset::OpenRouter) {
             // Do not let a fallback backend for this slug discard function tools.
             body["provider"] = serde_json::json!({ "require_parameters": true });
@@ -352,7 +622,8 @@ impl Client {
                     "tools": tools,
                 })];
             }
-        } else if !self.metadata.is_empty()
+        } else if self.bedrock_models.is_none()
+            && !self.metadata.is_empty()
             && !self
                 .preset
                 .is_some_and(crate::providers::Preset::is_moonshot)
@@ -435,6 +706,29 @@ impl Client {
             messages.to_vec()
         };
         Box::pin(async move {
+            if matches!(self.auth, Auth::InvalidGemini) {
+                return Err(LlmError::Other(
+                    "Google native endpoint or API key changed; select its /login profile".into(),
+                ));
+            }
+            if let Auth::NativeGemini(key) = &self.auth {
+                return self
+                    .stream_gemini(key, &messages, &tools, handler, &cancel)
+                    .await;
+            }
+            self.validate_scoped_model()?;
+            if matches!(self.auth, Auth::InvalidNative) {
+                return Err(LlmError::Other(
+                    "Anthropic endpoint or credentials changed; select the matching /login profile"
+                        .into(),
+                ));
+            }
+            if let Auth::NativeAnthropic(native) = &self.auth {
+                return anthropic_transport::stream(
+                    self, native, &messages, &tools, handler, &cancel,
+                )
+                .await;
+            }
             if let (Some(preset), Auth::ApiKey(key)) = (self.preset, &self.auth) {
                 tokio::select! {
                     biased;
@@ -446,7 +740,10 @@ impl Client {
                 || Cow::Owned(self.build_request_payload(&messages, &tools)),
                 |summary| Cow::Borrowed(&summary.body),
             );
-            let path = if self.preset.is_some_and(crate::providers::Preset::is_glm) {
+            let path = if self
+                .preset
+                .is_some_and(crate::providers::Preset::chat_completions)
+            {
                 "chat/completions"
             } else {
                 "responses"
@@ -460,6 +757,12 @@ impl Client {
                 Auth::ChatGpt => crate::chatgpt::authorize(request).await?,
                 Auth::ApiKey(key) if !key.trim().is_empty() => request.bearer_auth(key),
                 Auth::ApiKey(_) => request,
+                Auth::InvalidNative
+                | Auth::NativeAnthropic(_)
+                | Auth::InvalidGemini
+                | Auth::NativeGemini(_) => {
+                    return Err(LlmError::Other("invalid native transport binding".into()))
+                }
             };
             let request = self.with_session_headers(request);
             let mut reply = crate::local_trace::model_request(
@@ -516,6 +819,39 @@ impl Client {
         let status = resp.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(resp.headers());
+            if self.bedrock_models.is_some() {
+                // Untrusted service/proxy error bodies may echo prompt or credentials.
+                let help = match status.as_u16() {
+                    401 | 403 => "check the Bedrock API key, region, model and default-project access",
+                    429 => "Bedrock rate limit exceeded; retry later",
+                    400 | 404 => "check Runtime Responses and function-tool support for the selected regional model/inference profile",
+                    // A rejected request size is not proof of a model context
+                    // error. Runtime Responses does not document that mapping.
+                    413 => "Bedrock rejected the request size; shorten the prompt/history or remove large attachments",
+                    _ => "Bedrock Runtime request did not succeed",
+                };
+                return Err(LlmError::from_http_status(
+                    status.as_u16(),
+                    help.into(),
+                    retry_after,
+                ));
+            }
+            if self.direct.is_some() {
+                // Service-supplied error messages can include submitted headers or prompt fragments.
+                let safe = match status.as_u16() {
+                    401 | 403 => "Authentication refused; check this provider’s API key",
+                    429 => "Provider rate limit exceeded",
+                    400 | 422 => {
+                        "Provider rejected the request; check deployment and function-tool support"
+                    }
+                    _ => "Provider request refused",
+                };
+                return Err(LlmError::from_http_status(
+                    status.as_u16(),
+                    safe.into(),
+                    retry_after,
+                ));
+            }
             let body = resp.text().await.unwrap_or_default();
             if let Some(limit) = self
                 .preset
@@ -530,8 +866,8 @@ impl Client {
             ));
         }
 
-        if self.preset.is_some_and(crate::providers::Preset::is_glm) {
-            let mut acc = super::glm::Accumulator::new(handler);
+        if let Some(dialect) = super::glm::Dialect::for_preset(self.preset) {
+            let mut acc = super::glm::Accumulator::with_mode(handler, dialect);
             let result = self.read_lines(resp, cancel, |line| acc.ingest(line)).await;
             acc.end_thinking();
             result?;
@@ -560,14 +896,42 @@ impl Client {
         &self,
         resp: reqwest::Response,
         cancel: &CancellationToken,
+        ingest: F,
+    ) -> Result<(), LlmError>
+    where
+        F: FnMut(&str) -> Result<bool, LlmError> + Send,
+    {
+        self.read_lines_limited(resp, cancel, usize::MAX, ingest)
+            .await
+    }
+
+    async fn read_lines_limited<F>(
+        &self,
+        resp: reqwest::Response,
+        cancel: &CancellationToken,
+        max: usize,
         mut ingest: F,
     ) -> Result<(), LlmError>
     where
         F: FnMut(&str) -> Result<bool, LlmError> + Send,
     {
+        let bounded = self.direct.is_some() || matches!(self.auth, Auth::NativeAnthropic(_));
+        let max = if bounded {
+            max.min(PROVIDER_LINE_BYTES)
+        } else {
+            max
+        };
+        let mut remaining = bounded.then_some(PROVIDER_RESPONSE_BYTES);
+        let body = resp.bytes_stream().map(move |result| {
+            let bytes = result.map_err(std::io::Error::other)?;
+            if let Some(left) = &mut remaining {
+                charge_response_bytes(left, bytes.len())?;
+            }
+            Ok::<_, std::io::Error>(bytes)
+        });
         let mut lines = FramedRead::new(
-            StreamReader::new(resp.bytes_stream().map_err(std::io::Error::other)),
-            LinesCodec::new(),
+            StreamReader::new(body),
+            LinesCodec::new_with_max_length(max),
         );
 
         loop {
@@ -588,7 +952,7 @@ impl Client {
                         break;
                     }
                     Ok(Some(line_or_error)) => {
-                        line_or_error.map_err(|e| LlmError::Stream(e.to_string()))?
+                        line_or_error.map_err(|e| stream_line_error(e, bounded, max))?
                     }
                 };
             if ingest(&line)? {
@@ -636,6 +1000,48 @@ mod tests {
     use super::*;
     use crate::client::NullHandler;
     use crate::retry::MaybeRetryable;
+
+    #[test]
+    fn provider_response_budget_counts_chunks_and_accepts_exact_limit() {
+        let mut left = PROVIDER_RESPONSE_BYTES;
+        charge_response_bytes(&mut left, 7).unwrap();
+        charge_response_bytes(&mut left, PROVIDER_RESPONSE_BYTES - 7).unwrap();
+        charge_response_bytes(&mut left, 0).unwrap();
+        assert_eq!(left, 0);
+        let total = charge_response_bytes(&mut left, 1).unwrap_err();
+        assert_eq!(left, 0);
+        let result = stream_line_error(total.into(), true, PROVIDER_LINE_BYTES);
+        assert!(matches!(result, LlmError::Other(_)));
+        assert!(!result.is_retryable());
+        assert_eq!(
+            result.to_string(),
+            "stream error: provider SSE response exceeds the 16 MiB limit"
+        );
+    }
+
+    #[test]
+    fn provider_line_limit_is_not_retried_but_ordinary_stream_errors_are() {
+        let limit = stream_line_error(
+            LinesCodecError::MaxLineLengthExceeded,
+            true,
+            PROVIDER_LINE_BYTES,
+        );
+        assert!(matches!(limit, LlmError::Other(_)));
+        assert!(!limit.is_retryable());
+        assert_eq!(
+            limit.to_string(),
+            "stream error: provider SSE line exceeds 1048576 bytes"
+        );
+
+        let network = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let transient = stream_line_error(network.into(), true, PROVIDER_LINE_BYTES);
+        assert!(matches!(transient, LlmError::Stream(_)));
+        assert!(transient.is_retryable());
+
+        let unrelated = stream_line_error(LinesCodecError::MaxLineLengthExceeded, false, 64);
+        assert!(matches!(unrelated, LlmError::Stream(_)));
+        assert!(unrelated.is_retryable());
+    }
 
     #[test]
     fn minimax_tool_replay_accepts_only_documented_reasoning_input() {

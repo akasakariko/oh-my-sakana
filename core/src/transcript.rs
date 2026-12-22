@@ -537,6 +537,16 @@ impl Transcript {
     /// Read through the named file while holding the writer's exclusive lock,
     /// and reject a path that now resolves to a different file or stale prefix.
     pub(crate) fn verified_records(&self) -> Result<Vec<Record>> {
+        self.verified_records_inner(false)
+    }
+
+    /// For a cross-model continuation, refuse rather than ignore unknown
+    /// fields on a stored message, including nested tool and provider fields.
+    pub(crate) fn verified_model_switch_records(&self) -> Result<Vec<Record>> {
+        self.verified_records_inner(true)
+    }
+
+    fn verified_records_inner(&self, strict_messages: bool) -> Result<Vec<Record>> {
         use std::io::Read as _;
 
         let guard = self.writer.lock().unwrap();
@@ -568,8 +578,20 @@ impl Transcript {
             "the transcript length changed while reading"
         );
         drop(guard);
-        parse_records(&text)
-            .map_err(|_| anyhow::anyhow!("the transcript contains a damaged record"))
+        let records = parse_records(&text)
+            .map_err(|_| anyhow::anyhow!("the transcript contains a damaged record"))?;
+        if strict_messages {
+            for (row, record) in text.lines().filter(|s| !s.trim().is_empty()).zip(&records) {
+                if matches!(record, Record::Message { .. }) {
+                    ensure!(
+                        serde_json::from_str::<serde_json::Value>(row)?
+                            == serde_json::to_value(record)?,
+                        "the transcript contains an unsupported message format"
+                    );
+                }
+            }
+        }
+        Ok(records)
     }
 
     #[cfg(test)]
@@ -811,6 +833,30 @@ pub fn one_line(text: &str) -> String {
         }
     }
     out.chars().take(SUMMARY_CHARS).collect()
+}
+
+/// Old or backfilled indices may not identify the saved destination. A
+/// native marker can only rule out migration, never authorize a new route.
+pub fn contains_native_messages(path: &Path) -> Result<bool> {
+    Ok(records_contain_native_messages(&read_records(path)?))
+}
+
+pub(crate) fn records_contain_native_messages(records: &[Record]) -> bool {
+    let native = |m: &Message| {
+        m.anthropic.is_some()
+            || m.response_origin
+                .as_deref()
+                .is_some_and(crate::providers::native_session_key)
+    };
+    records.iter().any(|record| match record {
+        Record::Message { message, .. } => native(message),
+        Record::Compaction { replacement, .. } => replacement.iter().any(native),
+        Record::Middleware { .. }
+        | Record::Queue { .. }
+        | Record::Accepted { .. }
+        | Record::TurnFailed { .. }
+        | Record::TokenUsage { .. } => false,
+    })
 }
 
 /// Read a transcript back into the raw, append-only record sequence.

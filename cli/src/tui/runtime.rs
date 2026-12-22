@@ -491,6 +491,51 @@ impl Runtime {
                     self.side_request = Some(self.convo.side_question(question, activity));
                 }
             }
+            Request::CheckNativeRoute(model, effort) => {
+                let route = sakanacode_core::providers::selection(&model)
+                    .ok()
+                    .filter(|(p, _)| p.is_anthropic())
+                    .map(|(p, _)| p.session_key());
+                if self.convo.permits_native_configuration(route.as_deref()) {
+                    self.app.apply_model_pick_after_route_check(model, effort);
+                } else {
+                    self.app.note(format!(
+                        "· {}",
+                        sakanacode_core::providers::NATIVE_ROUTE_REFUSAL
+                    ));
+                }
+            }
+            Request::SwitchNativeModel(model, effort) => {
+                let mut next = self.app.client_settings();
+                next.model = model.clone();
+                next.model_named = true;
+                next.effort.clone_from(&effort);
+                next.pending_login = None;
+                let switched = async {
+                    let (provider, slug) = sakanacode_core::providers::selection(&model)?;
+                    anyhow::ensure!(
+                        provider.offers_live_native_model(slug),
+                        "the model is not in the live catalog"
+                    );
+                    let agent = self.agent_state_for(super::client(&next)?);
+                    self.convo.switch_public_native_model(agent).await
+                }
+                .await;
+                match switched {
+                    Ok(()) => {
+                        self.app.restore_settings(next);
+                        self.quota_rx = None;
+                        self.app.rebind(self.convo.submitter());
+                        self.app.note(format!("· Model → {model}"));
+                        if let Err(error) = crate::prefs::save(&model, effort.as_deref()) {
+                            self.app.note(format!("· Switched this conversation; saving the default failed: {error:#}"));
+                        }
+                    }
+                    Err(error) => self.app.note(format!(
+                        "· This chat stays on its current Anthropic model. {error}"
+                    )),
+                }
+            }
             Request::Restart => {
                 self.quota_rx = None;
                 self.respawn_with(self.client()?).await;
@@ -936,10 +981,12 @@ impl Runtime {
             // a session picker is not a terminal clear request.
             Resumption::Switch(id) => {
                 let opened = async {
-                    let mut settings =
-                        self.app
-                            .client_settings()
-                            .for_session(&self.store, &id, false)?;
+                    let mut settings = self.app.client_settings().for_session(
+                        &self.store,
+                        &id,
+                        false,
+                        &self.cwd,
+                    )?;
                     let unknown = ClientSettings::needs_destination(&self.store, &id)?;
                     let client = if unknown {
                         LlmClient::new_null()
@@ -1304,7 +1351,7 @@ pub(crate) async fn run(
     };
     let mut settings = match &resume {
         super::Resume::Session(id) | super::Resume::Fork(id) => {
-            settings.for_session(&store, id, settings.resume_override)?
+            settings.for_session(&store, id, settings.resume_override, &cwd)?
         }
         _ => settings,
     };

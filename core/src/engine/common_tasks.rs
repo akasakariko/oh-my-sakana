@@ -115,7 +115,7 @@ async fn stream_summary_with_trim(
         {
             Ok(reply) => return Ok(reply.message().content.clone().unwrap_or_default()),
             Err(LlmError::ContextWindowExceeded(msg)) if recovery.is_none() => {
-                if trim_oldest_exchange(&mut input, false) {
+                if session.trim_summary_exchange(&mut input, false) {
                     crate::local_trace::Span::start(crate::local_trace::Kind::RetryRecovery)
                         .finish(crate::local_trace::Outcome::Ok);
                     continue;
@@ -132,13 +132,34 @@ async fn stream_summary_with_trim(
     }
 }
 
+/// Compaction itself replaces history with plain user texts and a recap.
+/// No assistant end exists in that representation. Only remove an older
+/// text in front of the recap, retaining both the recap and newest input.
+fn can_drop_first_compacted_text(rows: &[Message]) -> bool {
+    let recap = |m: &Message| m.is_compaction_recap;
+    let plain = |m: &Message| {
+        m.is_human_input()
+            && !m.is_cmd
+            && m.attachments.is_empty()
+            && m.tool_calls.is_none()
+            && m.tool_call_id.is_none()
+            && m.response_items.is_empty()
+            && m.anthropic.is_none()
+            && m.content.is_some()
+    };
+    rows.iter().all(plain)
+        && rows.first().is_some_and(|m| !recap(m))
+        && rows.iter().skip(1).any(recap)
+        && rows.iter().skip(1).any(|m| !recap(m))
+}
+
 /// Remove the oldest exchange (a user message + the assistant/tool messages up
 /// to the next user) after the system prefix; keeps the prefix and trailing
 /// prompt. Returns `false` when only prefix + prompt remain. Removing a whole
 /// exchange — not one message — keeps the request valid (no orphaned tool result).
 /// With `whole`, only user input ends an exchange, not a tool's image, and the
 /// last exchange stays.
-pub fn trim_oldest_exchange(input: &mut Vec<Message>, whole: bool) -> bool {
+pub fn trim_oldest_exchange(input: &mut Vec<Message>, whole: bool, floor: usize) -> bool {
     // The leading system messages form the prefix; the summarization prompt
     // is last or just before a recovery hint.
     let start = input
@@ -161,10 +182,26 @@ pub fn trim_oldest_exchange(input: &mut Vec<Message>, whole: bool) -> bool {
             m.role == "user"
         }
     };
-    let mut end = start + 1;
-    while end < prompt && !ends(&input[end]) {
-        end += 1;
-    }
+    // The native codec supplies the row after the first completed exchange.
+    // Do not search forward from it: a later user row may be steering in
+    // another tool round, not the beginning of a removable exchange.
+    let end = if floor > prompt {
+        if !can_drop_first_compacted_text(&input[start..prompt]) {
+            return false;
+        }
+        start + 1
+    } else if floor > 0 {
+        if floor < prompt
+            && !(input[floor].is_user_input() && input[floor].tool_output_attachments.is_empty())
+        {
+            return false;
+        }
+        floor
+    } else {
+        (start + 1..prompt)
+            .find(|&i| ends(&input[i]))
+            .unwrap_or(prompt)
+    };
     if whole && end == prompt {
         return false;
     }
@@ -336,6 +373,53 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_pasted_recap_does_not_mark_unanswered_inputs_as_compacted() {
+        let mut rows = vec![
+            Message::user("first pending input"),
+            Message::user("later input"),
+            Message::user(format!("{SUMMARY_PREFIX}\nnotes from last time")),
+            Message::user(SUMMARIZATION_PROMPT),
+        ];
+        let before = serde_json::to_vec(&rows).unwrap();
+        let no_end = rows.len();
+        assert!(!trim_oldest_exchange(&mut rows, true, no_end));
+        assert_eq!(before, serde_json::to_vec(&rows).unwrap());
+    }
+
+    #[test]
+    fn resume_marks_only_the_recorded_final_recap() {
+        use crate::transcript::Record;
+        let text = "notes";
+        let paste = || Message::user(format!("{SUMMARY_PREFIX}\n{text}"));
+        let records = vec![
+            Record::compaction(
+                text.into(),
+                vec![Message::user("older"), paste()],
+                CompactionReason::Manual,
+                100,
+                10,
+            ),
+            Record::message(paste()),
+        ];
+        let encoded = serde_json::to_vec(&records).unwrap();
+        assert!(!String::from_utf8_lossy(&encoded).contains("is_compaction_recap"));
+        let mut history = crate::session::rebuild(serde_json::from_slice(&encoded).unwrap());
+        assert_eq!(
+            history
+                .iter()
+                .map(|m| m.is_compaction_recap)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        history.push(Message::user(SUMMARIZATION_PROMPT));
+        let no_end = history.len();
+        assert!(trim_oldest_exchange(&mut history, true, no_end));
+        assert_eq!(history.len(), 3);
+        assert!(history[0].is_compaction_recap);
+        assert!(!history[1].is_compaction_recap);
+    }
+
     /// A typed overflow trims the oldest exchange and re-asks instead of
     /// failing the compaction.
     #[tokio::test]
@@ -433,8 +517,8 @@ mod tests {
             Message::user(SUMMARIZATION_PROMPT),
             Message::user("hint"),
         ];
-        assert!(trim_oldest_exchange(&mut input, true));
-        assert!(!trim_oldest_exchange(&mut input, true));
+        assert!(trim_oldest_exchange(&mut input, true, 0));
+        assert!(!trim_oldest_exchange(&mut input, true, 0));
         let texts: Vec<_> = input.iter().filter_map(|m| m.content.as_deref()).collect();
         assert_eq!(texts, ["rules", "second", SUMMARIZATION_PROMPT, "hint"]);
     }
