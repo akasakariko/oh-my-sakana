@@ -12,6 +12,8 @@ on:
       - cli/package_release.sh
       - cli/release_metadata.sh
       - cli/release_metadata_test.sh
+      - cli/release_notes.sh
+      - cli/release_notes_test.sh
       - cli/update_e2e.py
       - cli/build.rs
       - cli/Cargo.toml
@@ -47,6 +49,8 @@ jobs:
           cli/install_test.sh $SHELLS
       - name: Check release tag validation
         run: sh cli/release_metadata_test.sh
+      - name: Check release notes generation
+        run: sh cli/release_notes_test.sh
 
   upgrade:
     strategy:
