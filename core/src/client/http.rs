@@ -291,7 +291,12 @@ impl Client {
             Auth::NativeAnthropic(native) if native.matches_client(self) => {
                 Some(native.session_key())
             }
-            _ => None,
+            Auth::NativeAnthropic(_)
+            | Auth::NativeGemini(_)
+            | Auth::InvalidGemini
+            | Auth::InvalidNative
+            | Auth::ApiKey(_)
+            | Auth::ChatGpt => None,
         }
     }
 
