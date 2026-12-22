@@ -109,8 +109,10 @@ jobs:
           $rustInfo = & $rustc -vV
           if ($LASTEXITCODE -ne 0 -or $rustInfo -notcontains 'host: x86_64-pc-windows-msvc') { throw 'x64 MSVC rustc required' }
           $rustInfo
-          $source = 'cli/tests/oms220-relative/relative_native.rs'
-          $leaf = 'cli/tests/oms220-relative/windows_leaf.rs'
+          $source = Join-Path $env:RUNNER_TEMP 'relative_native.rs'
+          $leaf = Join-Path $env:RUNNER_TEMP 'windows_leaf.rs'
+          python -B -c "import pathlib,subprocess,sys; [pathlib.Path(x).write_bytes(subprocess.check_output(['git','show','HEAD:cli/tests/oms220-relative/'+pathlib.Path(x).name])) for x in sys.argv[1:]]" $source $leaf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant()
           $leafSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $leaf).Hash.ToLowerInvariant()
           Write-Host "relative witness SHA-256: $sha; actual leaf SHA-256: $leafSha"
