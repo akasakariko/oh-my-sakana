@@ -54,6 +54,9 @@ jobs:
           workspaces: cli
           shared-key: macos-tui
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Verify exact OMS 220 Unix candidate with native stamped release fixtures
+        if: github.event_name == 'workflow_dispatch' && github.ref_name == 'diag/oms220-macos-105749c'
+        run: bash cli/tests/oms220_macos_ci.sh
       # The checked-in embedded_wasm symlinks work as-is on macOS, the same
       # way the release build uses them; no std_modules rebuild needed here.
       - name: Install cargo-nextest

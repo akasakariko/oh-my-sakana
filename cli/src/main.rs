@@ -62,6 +62,29 @@ fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
     sakanacode_core::sandbox::enter()?;
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        let argv: Vec<_> = std::env::args_os().skip(1).collect();
+        match argv.as_slice() {
+            [op] if op == OsStr::new("--oms-installer-protocol") => {
+                return update::stage_command(None);
+            }
+            [op] if op == OsStr::new("--oms-update-protocol") => {
+                return update::update_protocol();
+            }
+            [op, tag] if op == OsStr::new("--oms-commit-install-v1") => {
+                return update::stage_command(Some(tag));
+            }
+            [op] if op == OsStr::new("--oms-installer-protocol-v2") => {
+                return update::stage_protocol_v2();
+            }
+            [op, tag, channel] if op == OsStr::new("--oms-commit-install-v2") => {
+                return update::stage_commit_v2(tag, channel);
+            }
+            _ => {}
+        }
+    }
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
     // License notices must be readable offline, even if configuration is broken.
@@ -113,6 +136,11 @@ fn main() -> Result<()> {
                 args.json,
             ));
         }
+        #[cfg(unix)]
+        Some(Command::Update { check, channel }) => {
+            return runtime.block_on(update::update(check, channel));
+        }
+        #[cfg(not(unix))]
         Some(Command::Update { check }) => return runtime.block_on(update::update(check)),
         Some(Command::Install) => {
             println!("Install OMS with:\n  {}", update::INSTALL_HINT);

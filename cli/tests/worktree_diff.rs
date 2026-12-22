@@ -316,6 +316,8 @@ fn private_runtime_state_is_never_a_diff_but_project_config_is_reviewable() {
         ".sakana/sessions/note",
         ".sakana/credentials.json",
         "custom/traces/note",
+        ".sakana/skipped-release-nightly",
+        "custom/skipped-release-nightly",
         ".sakana/config.toml",
         "custom/config.toml",
         "customized/unused",
@@ -330,6 +332,8 @@ fn private_runtime_state_is_never_a_diff_but_project_config_is_reviewable() {
         ".sakana/sessions/note",
         ".sakana/credentials.json",
         "custom/traces/note",
+        ".sakana/skipped-release-nightly",
+        "custom/skipped-release-nightly",
     ];
     for p in private {
         fs::write(root.join(p), "staged sample\n").unwrap();
@@ -554,6 +558,56 @@ fn reserved_runtime_names_do_not_hide_ordinary_neighbor_files() {
             "untracked  custom/state-chatgpt-guide.md  +1 −0",
         ]
     );
+}
+
+#[test]
+fn channel_receipts_and_install_backups_are_reserved_anywhere_but_similar_names_are_visible() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    let receipt = "workspace/config/.oms-release-channels-v1/fixture-id/a";
+    let backup = "workspace/bin/.OMS-UPDATES-V1/a/fixture-backup";
+    let token = "workspace/bin/.oms-updates-v1/install-id";
+    let neighbor_receipts = "workspace/config/.oms-release-channels-v1-notes/ordinary.txt";
+    let neighbor_backups = "workspace/bin/.oms-updates-v10/ordinary.txt";
+    let tracked = [receipt, backup, neighbor_receipts, neighbor_backups];
+    for name in tracked {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "baseline fixture\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "synthetic runtime exclusions"]);
+    fs::write(root.join(receipt), "staged receipt fixture\n").unwrap();
+    git(root, &["add", receipt]);
+    fs::write(root.join(receipt), "unstaged receipt fixture\n").unwrap();
+    fs::write(root.join(backup), "unstaged backup fixture\n").unwrap();
+    fs::create_dir_all(root.join(token).parent().unwrap()).unwrap();
+    fs::write(root.join(token), "untracked token fixture\n").unwrap();
+    fs::write(root.join(neighbor_receipts), "ordinary project fixture\n").unwrap();
+    fs::write(root.join(neighbor_backups), "different project fixture\n").unwrap();
+    let untracked = "workspace/bin/.oms-updates-v1.txt";
+    fs::write(root.join(untracked), "ordinary neighbor\n").unwrap();
+
+    // Also ensures reserved files never reach the permission/publication
+    // callback, which precedes content preview generation.
+    let previous_index = fs::read(root.join(".git/index")).unwrap();
+    let report = oms_worktree::read(root, &|path| {
+        let relative = path.strip_prefix(root).unwrap();
+        assert!(!relative.components().any(|part| {
+            part.as_os_str().eq_ignore_ascii_case(".oms-updates-v1")
+                || part.as_os_str().eq_ignore_ascii_case(".oms-release-channels-v1")
+        }), "offered a reserved channel runtime path");
+        true
+    })
+    .unwrap();
+    let labels: Vec<_> = report.changes.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels.len(), 3);
+    for path in [neighbor_receipts, neighbor_backups, untracked] {
+        assert!(labels.iter().any(|line| line.contains(path)), "{labels:?}");
+    }
+    assert!(!report.partial);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), previous_index);
 }
 
 #[test]

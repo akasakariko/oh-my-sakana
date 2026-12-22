@@ -211,10 +211,15 @@ pub enum Command {
     /// Check the model endpoint, authentication, and workspace.
     Doctor,
     /// Update this prebuilt OMS binary from the latest stable GitHub Release.
+    #[cfg_attr(unix, command(about = "Check for or install an OMS GitHub release (defaults to stable)."))]
     Update {
         /// Show installed and latest versions without downloading or installing an archive.
         #[arg(long)]
         check: bool,
+        /// Select the stable or nightly release channel.
+        #[cfg(unix)]
+        #[arg(long, value_enum)]
+        channel: Option<crate::update::Channel>,
     },
     /// Print the official install command instead of creating a legacy managed layout.
     #[command(hide = true)]

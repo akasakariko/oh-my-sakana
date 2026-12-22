@@ -115,8 +115,8 @@ pub enum Request {
     ShellJobs(Option<u64>),
     /// Query a single local job without affecting it.
     ShellJobStatus(u64),
-    /// Install only the stable release selected in the launch prompt.
-    Update(semver::Version),
+    /// Install only the channel and exact release shown in the launch prompt.
+    Update(crate::update::UpdateOffer),
     /// Ask the already-bound provider without submitting to the conversation.
     SideQuestion(
         String,
@@ -512,7 +512,7 @@ impl App {
     }
 
     /// Never displace a draft, another panel, or a turn.
-    pub(super) fn offer_update(&mut self, version: semver::Version, size: (u16, u16)) {
+    pub(super) fn offer_update(&mut self, version: crate::update::UpdateOffer, size: (u16, u16)) {
         if !self.is_busy()
             && self.modal.is_none()
             && self.composer.is_empty()

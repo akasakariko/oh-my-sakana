@@ -52,7 +52,7 @@ struct Runtime {
     term_rx: mpsc::UnboundedReceiver<CtEvent>,
     /// Model discovery's one answer; `None` once it has arrived or failed.
     models_rx: Option<mpsc::UnboundedReceiver<String>>,
-    startup_update: Option<oneshot::Receiver<semver::Version>>,
+    startup_update: Option<oneshot::Receiver<crate::update::UpdateOffer>>,
     painted_update: Option<UpdatePaint>,
     mcp_status_watch: McpStatusWatch,
     /// The answer to a `/usage` in flight.
@@ -576,7 +576,7 @@ impl Runtime {
                 self.invalidate_chat();
                 self.refresh_size();
                 self.app
-                    .note(crate::update::install_notice(&version, result));
+                    .note(crate::update::install_notice(&version.version, result));
             }
             Request::Clear => self.clear()?,
             Request::Resume => {
@@ -1750,7 +1750,7 @@ mod tests {
         use crossterm::event::KeyCode;
 
         let size = (124, 33);
-        let version = semver::Version::new(1, 2, 3);
+        let version = crate::update::UpdateOffer::test_offer();
         // Positive control: the earlier runtime checked only physical
         // dimensions, then passed the very same keys to the real App. The
         // same selection must be accepted on that path before we test the fix.
@@ -1793,7 +1793,7 @@ mod tests {
 
         let workspace = tempfile::tempdir().unwrap();
         let mut app = mk_in(workspace.path().to_path_buf());
-        let version = semver::Version::new(1, 2, 3);
+        let version = crate::update::UpdateOffer::test_offer();
         let size = (125, 34);
         let resized = (124, 33);
         app.offer_update(version.clone(), size);

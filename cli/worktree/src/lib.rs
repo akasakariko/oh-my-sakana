@@ -581,7 +581,15 @@ fn rules_at(dir: &Dir, name: &str, base: &Path) -> Result<Option<Gitignore>> {
 fn project_runtime_artifact(relative: &Path) -> bool {
     let mut parts = relative.components().peekable();
     while let Some(part) = parts.next() {
-        if part.as_os_str().eq_ignore_ascii_case(".sakana")
+        let name = part.as_os_str();
+        // Install prefixes can be arbitrary workspace directories, not
+        // just the configured OMS home or a project .sakana directory.
+        if name.eq_ignore_ascii_case(".oms-release-channels-v1")
+            || name.eq_ignore_ascii_case(".oms-updates-v1")
+        {
+            return true;
+        }
+        if name.eq_ignore_ascii_case(".sakana")
             && parts
                 .peek()
                 .is_some_and(|name| runtime_artifact_name(name.as_os_str()))
@@ -652,6 +660,7 @@ fn runtime_artifact_name(name: &OsStr) -> bool {
         "enabled-providers",
         "state.json",
         "skipped-release",
+        "skipped-release-nightly",
         "models.json",
     ]
     .iter()

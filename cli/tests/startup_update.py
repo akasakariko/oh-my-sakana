@@ -224,7 +224,7 @@ def exercise(binary, source, root, server, deadline):
             yield pty.stream, pty.wait, pty.submit, pty.master
 
     def offer(see):
-        see(f"OMS update: {version} → {server.version}", timeout=8)
+        see(f"OMS update: {version} → {server.version} (stable)", timeout=8)
         for label in ("Update now", "Skip for now", "Skip this version"):
             see(label, timeout=2)
 
@@ -398,7 +398,7 @@ def exercise(binary, source, root, server, deadline):
         wait(lambda: visible(screen, "><> Update now"), "Update now selection repainted")
         mark = len(screen)
         resized(master, 33, 124)
-        title = f"OMS update: {version} → {server.version}"
+        title = f"OMS update: {version} → {server.version} (stable)"
 
         def selection_visible():
             return complete_paint(screen, mark, (title, "><> Update now",
@@ -416,7 +416,7 @@ def exercise(binary, source, root, server, deadline):
     # earlier stdout copy of the title cannot authorize Enter.
     count = len(server.requests)
     with geometry("same-size round trips preserve the complete grid") as (screen, wait, _, master):
-        title = f"OMS update: {version} → {server.version}"
+        title = f"OMS update: {version} → {server.version} (stable)"
         labels = (title, "><> Update now", "Skip for now", "Skip this version")
 
         wait(lambda: visible(screen, "Skip this version"), "first update frame")

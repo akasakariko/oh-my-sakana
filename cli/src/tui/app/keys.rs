@@ -937,7 +937,7 @@ mod tests {
     #[tokio::test]
     async fn startup_offer_never_auto_installs_or_replaces_work() {
         let mut app = mk();
-        let version = semver::Version::new(1, 2, 3);
+        let version = crate::update::UpdateOffer::test_offer();
         app.offer_update(version.clone(), (100, 24));
         app.on_term_event(k(KeyCode::Enter)); // Safe default: skip for now.
         assert!(app.modal.is_none() && app.take_request().is_none());
@@ -967,7 +967,7 @@ mod tests {
 
     #[tokio::test]
     async fn clipped_update_offer_cannot_install_across_resize() {
-        let version = semver::Version::new(1, 2, 3);
+        let version = crate::update::UpdateOffer::test_offer();
         let mut app = mk();
         for size in [(20, 24), (120, 4)] {
             app.offer_update(version.clone(), size);

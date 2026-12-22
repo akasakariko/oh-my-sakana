@@ -37,7 +37,7 @@ pub(super) enum Panel {
     /// `/model` and `/effort`: choose a model and effort.
     Model(ModelPicker),
     Update {
-        version: semver::Version,
+        version: crate::update::UpdateOffer,
         selected: usize,
     },
     /// Keep the proposal visible above these choices.
@@ -110,7 +110,12 @@ impl Modal {
     fn title(&self) -> String {
         match &self.panel {
             Panel::Update { version, .. } => {
-                format!("OMS update: {} → {version}", crate::update::VERSION)
+                format!(
+                    "OMS update: {} → {} ({})",
+                    crate::update::VERSION,
+                    version.version,
+                    version.channel
+                )
             }
             Panel::Side(_) => "Side question".into(),
             Panel::Diff(_) => "Working tree diff".into(),
