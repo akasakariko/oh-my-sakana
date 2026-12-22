@@ -365,7 +365,11 @@ impl Session {
                     if !records.iter().all(|record| match record {
                         Record::Message { message, .. } => message.role == "system",
                         Record::Middleware { .. } => true,
-                        _ => false,
+                        Record::Compaction { .. }
+                        | Record::Queue { .. }
+                        | Record::Accepted { .. }
+                        | Record::TurnFailed { .. }
+                        | Record::TokenUsage { .. } => false,
                     }) {
                         return Err(unavailable());
                     }
@@ -1986,30 +1990,10 @@ impl Session {
             {
                 Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
                 Err(e) => {
-                    // A concurrent interrupt does not change what caused an
-                    // independent error. Record the reason before middleware
-                    // can rewrite the tool's textual result.
-                    let cancelled = e.is::<ToolCancelled>();
-                    details.interruption = cancelled.then_some(ToolInterruption::Cancelled);
-                    let output = e
-                        .downcast_ref::<crate::tools::builtins::CommandTimeout>()
-                        .map_or_else(
-                            || format!("error: {e:#}"),
-                            |timeout| {
-                                let (output, clipped) = timeout.render("error: ", max_bytes);
-                                if clipped {
-                                    prior_edits.push(ToolResultEdit::TRUNCATED);
-                                }
-                                output
-                            },
-                        );
-                    (
-                        output,
-                        (!cancelled).then_some(FAILURE_EXIT_CODE),
-                        Vec::new(),
-                        Vec::new(),
-                        false,
-                    )
+                    let (output, exit_code, interruption) =
+                        tool_dispatch_failure(&e, max_bytes, &mut prior_edits);
+                    details.interruption = interruption;
+                    (output, exit_code, Vec::new(), Vec::new(), false)
                 }
             };
             // Validate images centrally: a supported data:image within size and
@@ -2050,23 +2034,13 @@ impl Session {
             if let Some(audit) = after.audit {
                 self.record_middleware(id, Some(call.id.clone()), audit);
             }
-            historical_shell_return = shell_return
-                .as_deref()
-                .and_then(std::sync::OnceLock::get)
-                .copied()
-                .filter(|r| {
-                    dispatch_ok
-                        && exit_code == Some(r.monitored_status)
-                        && !cancel.is_cancelled()
-                        && media.is_empty()
-                })
-                .and_then(|observed| {
-                    native_model.map(|(binding, model)| HistoricalShellReturn {
-                        observed,
-                        binding: binding.to_owned(),
-                        model: model.to_owned(),
-                    })
-                });
+            historical_shell_return = historical_shell_observation(
+                shell_return.as_deref(),
+                native_model,
+                exit_code,
+                dispatch_ok && media.is_empty(),
+                cancel,
+            );
             (output, exit_code, media)
         };
 
@@ -2517,6 +2491,53 @@ fn auto_continuation_limit() -> u32 {
 /// post-compaction trigger until the next API call reports usage.
 pub(crate) const fn approx_token_count(text: &str) -> u64 {
     (text.len() as u64).div_ceil(4)
+}
+
+fn tool_dispatch_failure(
+    error: &anyhow::Error,
+    max_bytes: usize,
+    prior_edits: &mut Vec<&'static str>,
+) -> (String, Option<i32>, Option<ToolInterruption>) {
+    // A concurrent interrupt does not change what caused an independent
+    // error. Classify it before middleware can rewrite its textual result.
+    let cancelled = error.is::<ToolCancelled>();
+    let output = error
+        .downcast_ref::<crate::tools::builtins::CommandTimeout>()
+        .map_or_else(
+            || format!("error: {error:#}"),
+            |timeout| {
+                let (output, clipped) = timeout.render("error: ", max_bytes);
+                if clipped {
+                    prior_edits.push(ToolResultEdit::TRUNCATED);
+                }
+                output
+            },
+        );
+    (
+        output,
+        (!cancelled).then_some(FAILURE_EXIT_CODE),
+        cancelled.then_some(ToolInterruption::Cancelled),
+    )
+}
+
+fn historical_shell_observation(
+    slot: Option<&std::sync::OnceLock<ShellProcessObservation>>,
+    native_model: Option<(&str, &str)>,
+    exit_code: Option<i32>,
+    completed_with_text: bool,
+    cancel: &CancellationToken,
+) -> Option<Box<HistoricalShellReturn>> {
+    let observed = *slot?.get()?;
+    if !completed_with_text || exit_code != Some(observed.monitored_status) || cancel.is_cancelled()
+    {
+        return None;
+    }
+    let (binding, model) = native_model?;
+    Some(Box::new(HistoricalShellReturn {
+        observed,
+        binding: binding.to_owned(),
+        model: model.to_owned(),
+    }))
 }
 
 /// Cut `output` to `max_bytes`, keeping both ends under a header that says so:

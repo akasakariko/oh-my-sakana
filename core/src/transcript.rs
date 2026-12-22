@@ -851,7 +851,11 @@ pub(crate) fn records_contain_native_messages(records: &[Record]) -> bool {
     records.iter().any(|record| match record {
         Record::Message { message, .. } => native(message),
         Record::Compaction { replacement, .. } => replacement.iter().any(native),
-        _ => false,
+        Record::Middleware { .. }
+        | Record::Queue { .. }
+        | Record::Accepted { .. }
+        | Record::TurnFailed { .. }
+        | Record::TokenUsage { .. } => false,
     })
 }
 

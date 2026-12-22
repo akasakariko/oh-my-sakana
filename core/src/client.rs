@@ -251,7 +251,9 @@ impl LlmClient {
     pub(crate) fn native_model_binding(&self) -> Option<&str> {
         match self {
             Self::Http(client) if client.native_messages() => client.provider_key(),
-            _ => None,
+            Self::Null | Self::Http(_) | Self::Retryable(_) => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
         }
     }
 

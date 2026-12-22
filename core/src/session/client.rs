@@ -287,33 +287,7 @@ impl Conversation {
                     && old.model_id() != new.model_id(),
                 "a different native model is required"
             );
-            let records = current.transcript.verified_model_switch_records()?;
-            ensure!(
-                !records.iter().any(|r| matches!(
-                    r,
-                    transcript::Record::TurnFailed { .. } | transcript::Record::Compaction { .. }
-                )),
-                "the history contains a failed turn or compaction"
-            );
-            let (saved, queued, _) = super::restore(records);
-            ensure!(queued.is_empty(), "there are queued inputs");
-            {
-                let live = current.history.lock().unwrap();
-                ensure!(
-                    live.len() == saved.len(),
-                    "the live conversation is not fully saved"
-                );
-                for (in_memory, on_disk) in live.iter().zip(saved) {
-                    ensure!(
-                        serde_json::to_vec(in_memory)? == serde_json::to_vec(&on_disk)?,
-                        "the live conversation is not fully saved"
-                    );
-                }
-                ensure!(
-                    public_history::closed(&live, key),
-                    "the history is not a closed public text or supported tool exchange"
-                );
-            }
+            Self::verify_closed_public_history(&current, key)?;
         }
         ensure!(
             !current.agent_state.planning && !agent_state.planning,
@@ -363,6 +337,38 @@ impl Conversation {
         }
         self.shutdown().await;
         *self = Self::launch(current.rebind_after_publication(agent), engine, rx);
+        Ok(())
+    }
+
+    fn verify_closed_public_history(current: &Session, key: &str) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        let records = current.transcript.verified_model_switch_records()?;
+        ensure!(
+            !records.iter().any(|r| matches!(
+                r,
+                transcript::Record::TurnFailed { .. } | transcript::Record::Compaction { .. }
+            )),
+            "the history contains a failed turn or compaction"
+        );
+        let (saved, queued, _) = super::restore(records);
+        ensure!(queued.is_empty(), "there are queued inputs");
+        let live = current.history.lock().unwrap();
+        ensure!(
+            live.len() == saved.len(),
+            "the live conversation is not fully saved"
+        );
+        for (in_memory, on_disk) in live.iter().zip(saved) {
+            ensure!(
+                serde_json::to_vec(in_memory)? == serde_json::to_vec(&on_disk)?,
+                "the live conversation is not fully saved"
+            );
+        }
+        let closed = public_history::closed(&live, key);
+        drop(live);
+        ensure!(
+            closed,
+            "the history is not a closed public text or supported tool exchange"
+        );
         Ok(())
     }
 
@@ -525,7 +531,12 @@ impl Conversation {
             }
             // Fresh initialization may append non-history audit records.
             transcript::Record::Middleware { .. } => None,
-            _ => Some(None),
+            transcript::Record::Message { .. }
+            | transcript::Record::Compaction { .. }
+            | transcript::Record::Queue { .. }
+            | transcript::Record::Accepted { .. }
+            | transcript::Record::TurnFailed { .. }
+            | transcript::Record::TokenUsage { .. } => Some(None),
         });
         live.iter().all(|message| saved.next().flatten().is_some_and(|disk|
             matches!((serde_json::to_value(disk), serde_json::to_value(message)), (Ok(a), Ok(b)) if a == b)

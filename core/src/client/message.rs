@@ -54,13 +54,13 @@ pub struct AnthropicState {
 /// An observation made by the live host, not a receipt from the transcript
 /// or from a plugin. The status belongs only to the monitored process.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ShellProcessObservation {
+pub struct ShellProcessObservation {
     pub(crate) tool: &'static str,
     pub(crate) monitored_status: i32,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct HistoricalShellReturn {
+pub struct HistoricalShellReturn {
     pub(crate) observed: ShellProcessObservation,
     pub(crate) binding: String,
     pub(crate) model: String,
@@ -117,7 +117,7 @@ pub struct Message {
     /// rebind. Saved transcripts retain the original output, not this witness.
     #[serde(skip)]
     #[ts(skip)]
-    pub(crate) historical_shell_return: Option<HistoricalShellReturn>,
+    pub(crate) historical_shell_return: Option<Box<HistoricalShellReturn>>,
     /// Exact output items returned by the Responses API.
     ///
     /// Replaying these keeps reasoning and function-call context intact

@@ -170,14 +170,14 @@ mod tests {
             .into_iter()
             .map(|row| serde_json::from_value(row).unwrap())
             .collect();
-        rows[3].historical_shell_return = Some(HistoricalShellReturn {
+        rows[3].historical_shell_return = Some(Box::new(HistoricalShellReturn {
             observed: ShellProcessObservation {
                 tool,
                 monitored_status: code,
             },
             binding: KEY.to_owned(),
             model: "a".to_owned(),
-        });
+        }));
         rows
     }
 
