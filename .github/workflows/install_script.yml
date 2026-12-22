@@ -14,6 +14,8 @@ on:
       - cli/release_metadata_test.sh
       - cli/release_notes.sh
       - cli/release_notes_test.sh
+      - cli/release_gate.sh
+      - cli/release_gate_test.sh
       - cli/update_e2e.py
       - cli/build.rs
       - cli/Cargo.toml
@@ -51,6 +53,8 @@ jobs:
         run: sh cli/release_metadata_test.sh
       - name: Check release notes generation
         run: sh cli/release_notes_test.sh
+      - name: Check release gate
+        run: sh cli/release_gate_test.sh
 
   upgrade:
     strategy:
