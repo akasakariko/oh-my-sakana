@@ -40,6 +40,7 @@ env:
 
 jobs:
   macos:
+    if: github.ref_name != 'diag/oms220-windows-rename-v2'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -87,3 +88,34 @@ jobs:
               python3 -u "cli/tests/$script.py" cli/target/debug/oms
             echo "::endgroup::"
           done
+  windows-update-witness:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'diag/oms220-windows-rename-v2'
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run isolated OMS Windows update witness
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'x64 Windows runner required' }
+          Write-Host "Runner: $env:RUNNER_OS $env:RUNNER_ARCH"
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          $rustc = rustup which rustc
+          if ($LASTEXITCODE -ne 0) { throw 'Preinstalled rustc unavailable' }
+          $env:PATH = "$(Split-Path -Parent $rustc);$env:PATH"
+          $rustInfo = & $rustc -vV
+          if ($LASTEXITCODE -ne 0 -or $rustInfo -notcontains 'host: x86_64-pc-windows-msvc') { throw 'x64 MSVC rustc required' }
+          $rustInfo
+          python -V
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $witness = Join-Path $env:RUNNER_TEMP 'oms220-witness-v2.py'
+          python -B -c "import pathlib,subprocess,sys; pathlib.Path(sys.argv[1]).write_bytes(subprocess.check_output(['git','show','HEAD:cli/tests/oms220_windows_witness_v2.py']))" $witness
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $witness).Hash.ToLowerInvariant()
+          Write-Host "Witness SHA-256: $digest"
+          if ($digest -ne '2b56043ad932d72c9b213850fc9de4b8c8286d024c56d048a326393989b64f4b') { throw 'Witness digest mismatch' }
+          python -B -u $witness
+          exit $LASTEXITCODE
