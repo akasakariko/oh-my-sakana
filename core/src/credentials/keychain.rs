@@ -6,8 +6,6 @@ use anyhow::{Context, Result};
 
 use super::KeyStore;
 
-const SERVICE: &str = "sakanacode";
-
 pub fn get(qualified: &str) -> Option<String> {
     match entry(qualified).ok()?.get_password() {
         Ok(value) => Some(value),
@@ -27,6 +25,7 @@ pub fn set(qualified: &str, value: &str) -> Result<KeyStore> {
     Ok(KeyStore::Keychain)
 }
 
+#[cfg(any(feature = "keychain", test))]
 pub fn delete(qualified: &str) -> Result<bool> {
     match entry(qualified)?.delete_credential() {
         Ok(()) => Ok(true),
@@ -36,5 +35,33 @@ pub fn delete(qualified: &str) -> Result<bool> {
 }
 
 fn entry(qualified: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE, &format!("cred:{qualified}")).context("open keychain entry")
+    #[cfg(all(windows, not(feature = "keychain")))]
+    let service = windows_profile_service()?;
+    // Existing explicit keychain builds must keep their original service.
+    #[cfg(not(all(windows, not(feature = "keychain"))))]
+    let service = "sakanacode";
+    keyring::Entry::new(service.as_ref(), &format!("cred:{qualified}"))
+        .context("open keychain entry")
+}
+
+// Unlike a vault file, Credential Manager is shared across a user's profile
+// directories. Scope the new default Windows backend to the default profile;
+// neither a redirected HOME nor a test profile can adopt another one's keys.
+// Canonicalize the existing profile root so ordinary path aliases stay stable.
+#[cfg(all(windows, not(feature = "keychain")))]
+fn windows_profile_service() -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let home = std::env::home_dir().context("no default Windows profile")?;
+    anyhow::ensure!(
+        crate::project_config::global_config_dir() == Some(home.join(".sakana")),
+        "Windows credential storage is limited to the default OMS profile"
+    );
+    let root = home.canonicalize().context("identify Windows profile")?;
+    let mut digest = Sha256::new();
+    for unit in root.as_os_str().encode_wide() {
+        digest.update(unit.to_le_bytes());
+    }
+    Ok(format!("oh-my-sakana/api-v1/{:x}", digest.finalize()))
 }

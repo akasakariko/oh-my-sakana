@@ -5,15 +5,16 @@
 //! modules next) owns its own format, so adding a provider never touches
 //! this file.
 //!
-//! A build has exactly one store, chosen here and nowhere else:
-//! - `keychain` feature on: the OS credential store (`keychain.rs`). Only the
-//!   signed macOS release builds enable it — an unstable ad-hoc signature
-//!   makes the keychain ask for the login password on every rebuild.
+//! Browser registrations and plugin credentials retain their original store:
+//! - `keychain` feature on: the OS credential store (`keychain.rs`).
 //! - off: `~/.sakana/credentials.json` (`file_store.rs`).
+//!
+//! Windows provider API keys use Credential Manager even on ordinary builds.
+//! They never fall back to the file or migrate browser registration blobs.
 
 #[cfg(not(feature = "keychain"))]
 mod file_store;
-#[cfg(feature = "keychain")]
+#[cfg(any(windows, feature = "keychain"))]
 mod keychain;
 
 use std::path::PathBuf;
@@ -24,6 +25,11 @@ use anyhow::Result;
 use file_store as store;
 #[cfg(feature = "keychain")]
 use keychain as store;
+
+#[cfg(windows)]
+use keychain as provider_store;
+#[cfg(not(windows))]
+use store as provider_store;
 
 /// Where a stored blob ended up.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,13 +95,17 @@ fn validate(what: &str, part: &str, allow_separator: bool) -> Result<()> {
 // contain one, even for a module whose name resembles a built-in provider.
 pub(crate) fn provider_key(slot: &str) -> Option<String> {
     validate("provider slot", slot, false).ok()?;
-    store::get(slot)
+    provider_store::get(slot)
 }
 
 pub(crate) fn set_provider_key(slot: &str, key: &str) -> Result<KeyStore> {
     validate("provider slot", slot, false)?;
-    store::set(slot, key)
+    provider_store::set(slot, key)
 }
+
+// Only tests can delete their isolated Windows fixture entries.
+#[cfg(all(windows, test, not(feature = "keychain")))]
+pub(crate) use keychain::delete as delete_test_provider_key;
 
 // ---- The system (sakana) API key ---------------------------------------
 // One well-known tenant of the vault: namespace `system`, key `api_key`.

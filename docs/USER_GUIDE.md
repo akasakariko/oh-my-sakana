@@ -53,8 +53,9 @@ If you have a draft, press Ctrl+L to sign in without clearing or submitting it.
 Use `/login renew` to open the browser even when a saved sign-in is available.
 For future runs and headless use, see the [sign-in instructions](../cli/README.md#auth--environment).
 An environment key takes precedence. Otherwise the picker tells you where the
-key will be kept: the OS store on keychain-enabled builds, an owner-only (0600)
-vault in the default Unix config directory, or memory for this process. Keys
+key will be kept: the OS store on keychain-enabled builds, Windows Credential
+Manager in the default Windows profile, an owner-only (0600) vault in the
+default Unix profile, or memory for this process. Keys
 are not stored in `providers.json`, prompt history, or model preferences. Set
 `SAKANA_API_KEY` for the default Sakana API. For a local Responses API server, use its base URL and
 model ID. Supply a key only if that server requires one.

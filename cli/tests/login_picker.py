@@ -382,6 +382,24 @@ def exercise(binary, root, server, baseline):
                 ready("answer-" + provider)
                 assert server.posts[-1][0] == provider
                 assert "fixture turn" not in json.dumps(server.posts[-1][1]["input"])
+                if provider in ("opencode-go", "openai"):
+                    # Verify authenticated replies, not just a retained footer.
+                    # /clear must preserve the selected provider, but not history.
+                    ids = {server.posts[-1][2]}
+                    previous = "fresh process " + provider
+                    for turn in range(2):
+                        ready("state=done:app=sakana-code")
+                        ask("/clear")
+                        ready("Ask OMS")
+                        marker = f"after clear {provider} {turn}"
+                        ask(marker)
+                        ready("answer-" + provider)
+                        target, request, sid, *_ = server.posts[-1]
+                        body = json.dumps(request["input"])
+                        assert target == provider and request["model"] == model
+                        assert marker in body and previous not in body and sid and sid not in ids
+                        previous = marker
+                        ids.add(sid)
             if provider == "vercel-token-pass":
                 count = len(server.posts)
                 server.pass_error = (429, "rate_limit_exceeded", "Your Vercel Token Pass 5-hour limit is used up.")

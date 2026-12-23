@@ -210,9 +210,17 @@ session expires. Set per-app limits or disconnect the app in
 Choose **API key** in `/login`, select a provider, check its endpoint and enter
 the key in the hidden field. OMS never asks for keys in a slash argument.
 Existing environment keys take priority and aren't copied into storage.
-Keychain builds use the OS credential store. Default Unix builds use the
-private (0600) `~/.sakana/credentials.json`; other builds and non-default
-config locations without a keychain use process memory only. To use an API key
+Keychain builds use the OS credential store. In the default OMS profile,
+ordinary Windows builds keep API keys in **Windows Credential Manager**;
+ordinary Unix builds use the private (0600) `~/.sakana/credentials.json`.
+If Windows cannot store a key (including a key over 1,280 ASCII characters), the
+picker offers to use it in this process only. Cancel leaves the current login
+alone; choosing temporary use does not replace a previously saved key. To stop
+using a durable Windows key, remove its entry in Windows Credential Manager.
+Older Windows builds kept typed keys in memory only: enter the key once after
+upgrading and use `/model` to choose it for new sessions. Changing conversations
+with `/clear` does not require login. Other builds and non-default config
+locations without the keychain feature use process memory only. To use an API key
 across restarts there, supply the provider's environment variable. OMS remembers
 only explicitly selected built-ins using empty files under
 `$SAKANA_HOME/enabled-providers/`. It never copies an environment key. Removing

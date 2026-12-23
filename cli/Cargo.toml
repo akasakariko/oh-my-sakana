@@ -20,9 +20,8 @@ path = "src/main.rs"
 
 [features]
 
-# Off by default: without a stable Apple code signature, the keychain prompts 
-# for the login password after every rebuild. Explicitly enabled when building
-# official Sakana releases.
+# Optional: an unstable Apple code signature can trigger a prompt after every
+# rebuild. The current OMS release workflow builds with default features.
 keychain = ["sakanacode-core/keychain"]
 
 [dev-dependencies]

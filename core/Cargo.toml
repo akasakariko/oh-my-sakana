@@ -21,9 +21,8 @@ include = [
 [features]
 default = []
 
-# Off by default: without a stable Apple code signature, the keychain prompts
-# for the login password after every rebuild. Explicitly enabled when building
-# official Sakana releases.
+# Optional: an unstable Apple code signature can trigger a prompt after every
+# rebuild. The current OMS release workflow builds with default features.
 keychain = ["dep:keyring"]
 
 [profile.release]
@@ -47,7 +46,6 @@ mcp-http = { package = "reqwest", version = "0.13", default-features = false, fe
 rmcp = { version = "3.16", default-features = false, features = ["transport-async-rw", "transport-streamable-http-client-reqwest"] }
 anyhow = "1"
 ts-rs = { version = "11", features = ["serde-json-impl"] }
-keyring = { version = "3", optional = true, features = ["apple-native", "windows-native", "sync-secret-service"] }
 rand = "0.8"
 jsonwebtoken = { version = "9.3", default-features = false }
 serde_urlencoded = "0.7"
@@ -87,7 +85,13 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(not(windows))'.dependencies]
+keyring = { version = "3", optional = true, features = ["apple-native", "sync-secret-service"] }
+
 [target.'cfg(windows)'.dependencies]
+# Only interactive provider API keys use this by default; keep existing
+# browser registrations and plugin credentials in their original backend.
+keyring = { version = "3", features = ["windows-native"] }
 # Microsoft eXecution Containers: the Windows kernel sandbox (`sandbox::windows`).
 winreg = "0.55"
 mxc-sdk = { version = "1.2", default-features = false }

@@ -6,12 +6,10 @@ the known provider hosts. It does not forward connections or modify the system C
 """
 from contextlib import contextmanager
 import errno
-import fcntl
 import http.server
 import json
 import os
 from pathlib import Path
-import pty
 import secrets
 import select
 import signal
@@ -20,7 +18,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
 
@@ -164,6 +161,10 @@ def ephemeral_tls(root, hosts=SERVICES):
 
 @contextmanager
 def tui(binary, args, env, work, fixture):
+    import fcntl
+    import pty
+    import termios
+
     pid, master = pty.fork()
     if not pid:
         os.chdir(work)

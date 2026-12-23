@@ -7,6 +7,30 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
+/// Durable Windows storage failed. A frontend may offer this exact destination
+/// for this process only, leaving any previously saved login untouched.
+#[derive(Debug)]
+pub struct WindowsKeyNotStored(String);
+
+impl std::fmt::Display for WindowsKeyNotStored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Windows Credential Manager could not save this key")
+    }
+}
+
+impl std::error::Error for WindowsKeyNotStored {}
+
+impl WindowsKeyNotStored {
+    /// Called only after the user explicitly chooses temporary custody.
+    pub fn use_for_this_process(&self, provider: &Provider, key: &str) -> Result<()> {
+        ensure!(
+            provider.login_slot().as_ref() == Some(&self.0),
+            "provider destination changed"
+        );
+        provider.finish_login(Some(key), false)
+    }
+}
+
 // Snapshot even a missing credential for this process. A login in *another*
 // OMS process must not change the account of an already-open conversation
 // when a mode change recreates its client. Only this process's explicit
@@ -132,7 +156,9 @@ impl Provider {
 
     /// Safe description of custody, before the user enters a secret.
     pub fn login_storage_label() -> &'static str {
-        if cfg!(feature = "keychain") {
+        if cfg!(windows) && persist_keys() {
+            "Windows Credential Manager"
+        } else if cfg!(feature = "keychain") {
             "OS keychain"
         } else if persist_keys() {
             "owner-only credentials file (0600)"
@@ -147,6 +173,10 @@ impl Provider {
     /// # Errors
     /// If the destination is unsafe, conflicting, or the credential store fails.
     pub fn finish_api_login(&self, key: Option<&str>) -> Result<()> {
+        self.finish_login(key, true)
+    }
+
+    fn finish_login(&self, key: Option<&str>, try_persist: bool) -> Result<()> {
         super::check()?;
         let choices = api_login_choices();
         let pending_route = if choices.contains(self) {
@@ -181,8 +211,11 @@ impl Provider {
                 !key.is_empty() && key.len() <= 8192 && key.bytes().all(|b| b.is_ascii_graphic()),
                 "expected a single API key without whitespace"
             );
-            if persist_keys() {
-                crate::credentials::set_provider_key(&slot, key)?;
+            if try_persist && persist_keys() {
+                let saved = crate::credentials::set_provider_key(&slot, key);
+                #[cfg(all(windows, not(feature = "keychain")))]
+                let saved = saved.with_context(|| WindowsKeyNotStored(slot.clone()));
+                saved?;
             }
             SESSION_KEYS
                 .lock()
@@ -226,11 +259,12 @@ fn lock_new_route(path: &std::path::Path, expected: &[u8]) -> Result<std::fs::Fi
     Ok(file)
 }
 
-// The file fallback is safe only on Unix and in the sandbox's protected
-// default credential location. An overridden SAKANA_HOME may be a workspace.
+// Outside explicit keychain builds, only the default OMS profile is durable.
+// Windows uses Credential Manager, never a plaintext Windows file; Unix keeps
+// its protected owner-only file. A custom SAKANA_HOME remains isolated.
 fn persist_keys() -> bool {
     cfg!(feature = "keychain")
-        || cfg!(unix)
+        || cfg!(any(unix, windows))
             && std::env::home_dir().is_some_and(|home| {
                 crate::project_config::global_config_dir() == Some(home.join(".sakana"))
             })
@@ -239,6 +273,143 @@ fn persist_keys() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Separate processes are essential: the process credential snapshot would
+    // otherwise let every check pass even on the original memory-only build.
+    #[cfg(all(windows, not(feature = "keychain")))]
+    #[test]
+    fn windows_restores_api_keys_in_fresh_processes() {
+        const STEP: &str = "OMS_TEST_WINDOWS_LOGIN_STEP";
+        if let Ok(step) = std::env::var(STEP) {
+            verify_windows_step(&step);
+            return;
+        }
+        // Only the temporary profile's isolated OS store is used by both
+        // production OMS and fixture subprocesses.
+        let profile = tempfile::tempdir().unwrap();
+        let scope = uuid::Uuid::new_v4().to_string();
+        std::fs::write(profile.path().join("fixture-228"), &scope).unwrap();
+        let run = |step| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "providers::api_login::tests::windows_restores_api_keys_in_fresh_processes",
+                ])
+                .env_clear()
+                .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+                .env("USERPROFILE", profile.path())
+                .env("SAKANA_HOME", profile.path().join(".sakana"))
+                .env("OMS_TEST_PROFILE_ID", &scope)
+                .env(STEP, step)
+                .output()
+                .unwrap();
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        };
+        let stored = ["save", "saved", "saved"].into_iter().all(run);
+        let cli = stored
+            && std::env::var_os("OMS_TEST_WINDOWS_CLI").is_none_or(|binary| {
+                let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../cli/tests/windows_provider_chats.py");
+                std::process::Command::new("python")
+                    .arg("-B")
+                    .arg(script)
+                    .arg(binary)
+                    .arg(profile.path())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+        let verified = cli
+            && ["rotate", "rotated", "long", "after-long"]
+                .into_iter()
+                .all(run);
+        // Attempt cleanup even if any preceding child reported a failure.
+        let removed = run("forget");
+        assert!(
+            verified && removed && run("missing"),
+            "native credential continuity failed"
+        );
+    }
+
+    #[cfg(all(windows, not(feature = "keychain")))]
+    fn verify_windows_step(step: &str) {
+        let fixtures = [
+            (Preset::OpenCodeGo, "fixture-go"),
+            (Preset::OpenAi, "fixture-openai"),
+        ];
+        let home = crate::project_config::global_config_dir().unwrap();
+        let profile = std::env::home_dir().unwrap();
+        assert_eq!(profile.join(".sakana"), home);
+        assert_eq!(
+            std::fs::read_to_string(profile.join("fixture-228")).unwrap(),
+            std::env::var("OMS_TEST_PROFILE_ID").unwrap()
+        );
+        assert_eq!(
+            Provider::login_storage_label(),
+            "Windows Credential Manager"
+        );
+        for (preset, key) in fixtures {
+            let p = preset.provider();
+            match step {
+                "save" => p.finish_api_login(Some(key)).unwrap(),
+                "saved" | "rotated" => {
+                    let p = configured().iter().find(|p| p.id == preset.id()).unwrap();
+                    let expected = if step == "rotated" && preset == Preset::OpenAi {
+                        "replacement-fixture"
+                    } else {
+                        key
+                    };
+                    assert!(p.api_key().as_deref() == Some(expected));
+                }
+                "long" if preset == Preset::OpenCodeGo => {
+                    exercise_temporary_key(&p);
+                }
+                "long" => {}
+                "after-long" => {
+                    let expected = if preset == Preset::OpenCodeGo {
+                        "z".repeat(1280)
+                    } else {
+                        "replacement-fixture".to_owned()
+                    };
+                    assert!(p.api_key().as_deref() == Some(expected.as_str()));
+                }
+                "rotate" => {
+                    if preset == Preset::OpenAi {
+                        p.finish_api_login(Some("replacement-fixture")).unwrap();
+                    }
+                }
+                "forget" => {
+                    // Keep cleaning both slots after an incomplete save.
+                    crate::credentials::delete_test_provider_key(&p.login_slot().unwrap()).unwrap();
+                }
+                "missing" => assert!(p.api_key().is_none()),
+                _ => panic!("unknown fixture step"),
+            }
+        }
+        assert!(!home.join("credentials.json").exists(), "no file fallback");
+    }
+
+    #[cfg(all(windows, not(feature = "keychain")))]
+    fn exercise_temporary_key(provider: &Provider) {
+        let mut current = "z".repeat(1280);
+        provider.finish_api_login(Some(&current)).unwrap();
+        for length in [1281, 8192] {
+            let temporary = "x".repeat(length);
+            let error = provider.finish_api_login(Some(&temporary)).unwrap_err();
+            let retry = error.downcast_ref::<WindowsKeyNotStored>().unwrap();
+            // Cancelling at the prompt keeps the current account. A temporary
+            // selection changes RAM only; the next independent process must
+            // still observe the original 1,280-character saved credential.
+            assert!(provider.api_key().as_ref() == Some(&current));
+            retry.use_for_this_process(provider, &temporary).unwrap();
+            assert!(provider.api_key().as_ref() == Some(&temporary));
+            current = temporary;
+        }
+        assert!(provider
+            .finish_api_login(Some(&"x".repeat(8193)))
+            .unwrap_err()
+            .downcast_ref::<WindowsKeyNotStored>()
+            .is_none());
+    }
+
     #[test]
     fn anthropic_key_slots_isolate_official_and_each_gateway_path() {
         let official = Preset::Anthropic.provider();

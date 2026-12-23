@@ -209,6 +209,7 @@ jobs:
         python3 cli/tests/provider_presets.py cli/target/debug/oms
         python3 cli/tests/plan_review.py cli/target/debug/oms
         python3 cli/tests/login_picker.py cli/target/debug/oms
+        python3 cli/tests/chatgpt_new_chats.py cli/target/debug/oms
         python3 cli/tests/login_smoke.py cli/target/debug/oms
 
     - name: Exercise headless limit recovery against a local Responses server
@@ -325,6 +326,10 @@ jobs:
       uses: taiki-e/install-action@v2
       with:
         tool: nextest
+    - name: Verify Windows Credential Manager and fresh Go/OpenAI requests
+      env:
+        OMS_TEST_WINDOWS_CLI: ${{ github.workspace }}/cli/target/debug/oms.exe
+      run: cargo test --locked --manifest-path core/Cargo.toml --lib windows_restores_api_keys_in_fresh_processes
     - name: Test session writer ownership and replay
       run: cargo nextest run --locked --manifest-path cli/Cargo.toml --test session_owner
     - name: Test doctor with closed pipes and the platform shell

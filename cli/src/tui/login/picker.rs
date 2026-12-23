@@ -182,6 +182,45 @@ async fn menu(
     }
 }
 
+// This decision changes key custody, not just menu navigation. The consequence
+// and both choices must fit on the same frame; a tiny or resized panel cannot
+// authorize temporary use against an unseen warning.
+async fn confirm_temporary_key(
+    guard: &mut impl FullScreen,
+    input: &mut mpsc::UnboundedReceiver<Event>,
+) -> Result<bool> {
+    guard.clear()?;
+    let mut temporary = false;
+    loop {
+        let mut visible = false;
+        guard.draw(|frame| {
+            let area = frame.area();
+            visible = area.width >= 30 && area.height >= 8;
+            let text = if visible {
+                format!(
+                    "The key wasn't saved.\nNext launch uses the previous\nsaved key, if any.\n\n↑/↓ choose · Enter · Esc\n{} Cancel\n{} Use until OMS exits",
+                    if temporary { " " } else { "›" },
+                    if temporary { "›" } else { " " },
+                )
+            } else {
+                temporary = false;
+                "Key not saved.\nResize or Esc.".to_owned()
+            };
+            frame.render_widget(Paragraph::new(text), area);
+        })?;
+        match event(input).await? {
+            Event::Resize(..) => temporary = false,
+            Event::Key(key) => match key.code {
+                KeyCode::Up => temporary = false,
+                KeyCode::Down if visible => temporary = true,
+                KeyCode::Enter => return Ok(visible && temporary),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
 async fn event(input: &mut mpsc::UnboundedReceiver<Event>) -> Result<Event> {
     loop {
         let event = input.recv().await.context("Sign-in cancelled")?;
@@ -277,7 +316,21 @@ pub(in crate::tui) async fn api_key(
                     invalid = true;
                     continue;
                 }
-                provider.finish_api_login((!secret.is_empty()).then_some(secret.as_str()))?;
+                if let Err(error) =
+                    provider.finish_api_login((!secret.is_empty()).then_some(secret.as_str()))
+                {
+                    let Some(retry) = error.downcast_ref::<providers::WindowsKeyNotStored>() else {
+                        return Err(error);
+                    };
+                    anyhow::ensure!(
+                        confirm_temporary_key(guard, input).await?,
+                        "Sign-in cancelled"
+                    );
+                    retry.use_for_this_process(provider, &secret)?;
+                    return Ok(
+                        "Temporary key selected; previously stored credentials unchanged".into(),
+                    );
+                }
                 return Ok(if env {
                     "Environment key selected".into()
                 } else if secret.is_empty() {
@@ -314,5 +367,76 @@ pub(in crate::tui) async fn api_key(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Frame, Terminal};
+
+    struct Screen(Terminal<TestBackend>);
+
+    impl FullScreen for Screen {
+        fn clear(&mut self) -> Result<()> {
+            Ok(self.0.clear()?)
+        }
+
+        fn draw<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
+            self.0.draw(render)?;
+            Ok(())
+        }
+    }
+
+    async fn choice(width: u16, events: &[Event]) -> (Result<bool>, String) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for event in events {
+            tx.send(event.clone()).unwrap();
+        }
+        drop(tx);
+        let mut screen = Screen(Terminal::new(TestBackend::new(width, 10)).unwrap());
+        let result = confirm_temporary_key(&mut screen, &mut rx).await;
+        let rendered = screen
+            .0
+            .backend()
+            .buffer()
+            .content()
+            .chunks(usize::from(width))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (result, rendered)
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test]
+    async fn temporary_key_requires_a_visible_deliberate_choice() {
+        let enter = key(KeyCode::Enter);
+        let down = key(KeyCode::Down);
+        let (default, text) = choice(80, std::slice::from_ref(&enter)).await;
+        assert!(!default.unwrap());
+        assert!(text.contains("Next launch uses the previous\nsaved key, if any."));
+        assert!(text.contains("› Cancel") && text.contains("Use until OMS exits"));
+        assert!(choice(80, &[down.clone(), enter.clone()]).await.0.unwrap());
+        assert!(choice(80, &[down.clone(), key(KeyCode::Esc)])
+            .await
+            .0
+            .is_err());
+        assert!(
+            !choice(80, &[down.clone(), Event::Resize(80, 10), enter.clone()])
+                .await
+                .0
+                .unwrap()
+        );
+        assert!(!choice(20, &[down, enter]).await.0.unwrap());
     }
 }
