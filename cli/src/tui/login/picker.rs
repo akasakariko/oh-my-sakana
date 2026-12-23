@@ -311,19 +311,29 @@ pub(in crate::tui) async fn api_key(
             }
         )
     };
+    // A locator is not a credential. It is shown only for the selected
+    // destination, below the normal controls, and is never added to history.
+    let locator = provider
+        .windows_credential_target()
+        .map_or_else(String::new, |target| {
+            format!("\n\nWindows Credential Manager target (if saved):\n{target}")
+        });
     let mut secret = String::new();
     let mut invalid = false;
+    let mut missing = false;
     loop {
         guard.draw(|frame| {
             let feedback = if invalid {
                 "Invalid key. Enter one key without whitespace."
+            } else if secret.is_empty() && missing {
+                "No saved key available. Retry Enter or enter a key."
             } else if secret.is_empty() {
                 ""
             } else {
                 "••••••••"
             };
             let text = format!(
-                "{} · {endpoint}\n{notice}{prompt} · esc cancel\n\n{feedback}",
+                "{} · {endpoint}\n{notice}{prompt} · esc cancel\n\n{feedback}{locator}",
                 provider.id
             );
             frame.render_widget(
@@ -333,8 +343,13 @@ pub(in crate::tui) async fn api_key(
         })?;
         match event(input).await? {
             Event::Key(k) if k.code == KeyCode::Enter => {
-                if invalid || secret.is_empty() && !existing {
-                    invalid = true;
+                if invalid {
+                    continue;
+                }
+                // Recheck an unknown vault on an explicit blank-key retry. A
+                // confirmed missing account remains pinned by the provider.
+                if secret.is_empty() && provider.api_key().is_none() {
+                    missing = true;
                     continue;
                 }
                 if let Err(error) =

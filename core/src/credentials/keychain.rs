@@ -6,16 +6,36 @@ use anyhow::{Context, Result};
 
 use super::KeyStore;
 
-pub fn get(qualified: &str) -> Option<String> {
-    match entry(qualified).ok()?.get_password() {
-        Ok(value) => Some(value),
-        Err(keyring::Error::NoEntry) => None,
-        // Locked keychain or a denied prompt: not the same as signed out.
-        Err(e) => {
-            log::warn!("keychain read failed for {qualified}: {e}");
-            None
-        }
+// Only the native store's explicit "no entry" is a confirmed absence.
+pub(super) fn lookup(qualified: &str) -> Result<Option<String>> {
+    match entry(qualified)?.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        // Backend diagnostics can contain entry metadata. Expose only the
+        // availability failure to the caller; never print a credential.
+        Err(_) => anyhow::bail!("credential store entry could not be read"),
     }
+}
+
+#[cfg(feature = "keychain")]
+pub fn get(qualified: &str) -> Option<String> {
+    lookup(qualified)
+        .inspect_err(|_| log::warn!("keychain read failed for {qualified}"))
+        .ok()
+        .flatten()
+}
+
+// This obtains only the native entry descriptor, not its stored password.
+#[cfg(windows)]
+pub(super) fn provider_target(qualified: &str) -> Option<String> {
+    Some(
+        entry(qualified)
+            .ok()?
+            .get_credential()
+            .downcast_ref::<keyring::windows::WinCredential>()?
+            .target_name
+            .clone(),
+    )
 }
 
 pub fn set(qualified: &str, value: &str) -> Result<KeyStore> {

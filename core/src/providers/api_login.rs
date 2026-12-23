@@ -14,7 +14,7 @@ pub struct WindowsKeyNotStored(String);
 
 impl std::fmt::Display for WindowsKeyNotStored {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Windows Credential Manager could not save this key")
+        f.write_str("Windows Credential Manager could not safely save this key")
     }
 }
 
@@ -37,6 +37,24 @@ impl WindowsKeyNotStored {
 // login updates the snapshot. This is also the memory-only fallback.
 static SESSION_KEYS: LazyLock<Mutex<BTreeMap<String, Option<String>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+// A missing map entry means "not known": a transient store error must leave
+// it vacant. A pinned None is distinct: another process must not sign in an
+// already-open, confirmed-signed-out session.
+fn pin_key<'a, R>(
+    keys: &'a mut BTreeMap<String, Option<String>>,
+    slot: &str,
+    read: R,
+) -> Result<&'a Option<String>>
+where
+    R: FnOnce() -> Result<Option<String>>,
+{
+    use std::collections::btree_map::Entry;
+    Ok(match keys.entry(slot.to_owned()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(read()?),
+    })
+}
 
 // Each empty marker names only a pinned integration explicitly selected
 // through /login, independent of where its credential came from.
@@ -137,13 +155,15 @@ impl Provider {
     pub(super) fn stored_login_key(&self) -> Option<String> {
         let slot = self.login_slot()?;
         let mut keys = SESSION_KEYS.lock().ok()?;
-        keys.entry(slot.clone())
-            .or_insert_with(|| {
-                persist_keys()
-                    .then(|| crate::credentials::provider_key(&slot))
-                    .flatten()
-            })
-            .clone()
+        pin_key(&mut keys, &slot, || {
+            if persist_keys() {
+                crate::credentials::provider_key(&slot)
+            } else {
+                Ok(None)
+            }
+        })
+        .ok()?
+        .clone()
     }
 
     /// Explicit environment configuration always takes precedence.
@@ -165,6 +185,16 @@ impl Provider {
         } else {
             "memory only, until OMS exits"
         }
+    }
+
+    /// Exact non-secret Windows Credential Manager target for this selected
+    /// destination. Never enumerate other entries or retrieve a password here.
+    pub fn windows_credential_target(&self) -> Option<String> {
+        #[cfg(windows)]
+        if persist_keys() {
+            return crate::credentials::windows_provider_target(&self.login_slot()?);
+        }
+        None
     }
 
     /// Register a user-selected provider, with a masked key or its existing
@@ -243,13 +273,11 @@ impl Provider {
                 .map_err(|_| anyhow::anyhow!("credential store unavailable"))?;
             // Pin the old account in this process until activation succeeds.
             // A persisted write cannot be safely undone across simultaneous OMS sessions.
-            let current = keys.entry(slot.clone()).or_insert_with(|| {
-                durable
-                    .then(|| crate::credentials::provider_key(&slot))
-                    .flatten()
-            });
             if durable {
-                let saved = crate::credentials::set_provider_key(&slot, key);
+                // Refuse to rotate an unreadable, unpinned account. Cancellation
+                // leaves it unknown so a later successful read can recover it.
+                let saved = pin_key(&mut keys, &slot, || crate::credentials::provider_key(&slot))
+                    .and_then(|_| crate::credentials::set_provider_key(&slot, key));
                 #[cfg(all(windows, not(feature = "keychain")))]
                 let saved = saved.with_context(|| WindowsKeyNotStored(slot.clone()));
                 saved?;
@@ -259,7 +287,8 @@ impl Provider {
             } else {
                 activate()?;
             }
-            *current = Some(key.to_owned());
+            // In particular, failed/cancelled temporary use never pins None.
+            keys.insert(slot, Some(key.to_owned()));
             drop(keys);
         } else {
             ensure!(
@@ -344,7 +373,9 @@ mod tests {
             binary.is_some() || std::env::var_os("CI").is_none(),
             "Windows CI must set OMS_TEST_WINDOWS_CLI to the OMS binary"
         );
-        let stored = ["save", "saved", "saved"].into_iter().all(run);
+        let stored = ["save", "saved", "transient-read", "saved"]
+            .into_iter()
+            .all(run);
         let cli = stored
             && binary.is_none_or(|binary| {
                 let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -393,6 +424,10 @@ mod tests {
             Provider::login_storage_label(),
             "Windows Credential Manager"
         );
+        if step == "transient-read" {
+            recover_unavailable_windows_key();
+            return;
+        }
         for (preset, key) in fixtures {
             let p = preset.provider();
             match step {
@@ -405,6 +440,12 @@ mod tests {
                         key
                     };
                     assert!(p.api_key().as_deref() == Some(expected));
+                    // The read-only target shown in /login must identify
+                    // precisely this synthetic credential, not another slot.
+                    let target = p.windows_credential_target().unwrap();
+                    let entry =
+                        keyring::Entry::new_with_target(&target, "oms-fixture", "probe").unwrap();
+                    assert!(entry.get_password().is_ok_and(|value| value == expected));
                 }
                 "blocked-marker" if preset == Preset::OpenAi => {
                     let marker = activation_path(preset.id()).unwrap();
@@ -449,6 +490,57 @@ mod tests {
     }
 
     #[cfg(all(windows, not(feature = "keychain")))]
+    fn recover_unavailable_windows_key() {
+        // This exact test runs in its own process against a synthetic profile.
+        // Only replace its in-process test adapter; never move a home or vault.
+        struct Unreadable;
+        impl keyring::credential::CredentialBuilderApi for Unreadable {
+            fn build(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+            ) -> keyring::Result<Box<keyring::Credential>> {
+                Ok(Box::new(Self))
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        impl keyring::credential::CredentialApi for Unreadable {
+            fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+                Err(keyring::Error::NoStorageAccess(
+                    std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+                ))
+            }
+
+            fn set_secret(&self, _: &[u8]) -> keyring::Result<()> {
+                panic!("must not replace an unknown account")
+            }
+
+            fn delete_credential(&self) -> keyring::Result<()> {
+                panic!("must not delete the saved fixture")
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        keyring::set_default_credential_builder(Box::new(Unreadable));
+        let p = Preset::OpenAi.provider();
+        assert!(p.api_key().is_none());
+        let err = p.finish_api_login(Some("must-not-rotate")).unwrap_err();
+        assert!(err.downcast_ref::<WindowsKeyNotStored>().is_some());
+        // Simulate recovery, then actually retrieve the previously seeded key
+        // from native Credential Manager and resume the same process's login.
+        keyring::set_default_credential_builder(keyring::windows::default_credential_builder());
+        assert!(p.api_key().as_deref() == Some("fixture-openai"));
+        p.finish_api_login(None).unwrap();
+        assert!(p.api_key().as_deref() == Some("fixture-openai"));
+    }
+
+    #[cfg(all(windows, not(feature = "keychain")))]
     fn exercise_temporary_key(provider: &Provider) {
         let mut current = "z".repeat(1280);
         provider.finish_api_login(Some(&current)).unwrap();
@@ -469,6 +561,33 @@ mod tests {
             .unwrap_err()
             .downcast_ref::<WindowsKeyNotStored>()
             .is_none());
+    }
+
+    #[test]
+    fn temporary_read_failure_is_not_a_missing_or_changed_account() {
+        let mut keys = BTreeMap::new();
+        let failed = || anyhow::bail!("fixture vault unavailable");
+        assert!(pin_key(&mut keys, "provider-a", failed).is_err());
+        assert!(!keys.contains_key("provider-a"));
+        assert_eq!(
+            pin_key(&mut keys, "provider-a", || Ok(Some("original".into())))
+                .unwrap()
+                .as_deref(),
+            Some("original")
+        );
+        // Once identified, an account is not refreshed from another process.
+        assert_eq!(
+            pin_key(&mut keys, "provider-a", failed).unwrap().as_deref(),
+            Some("original")
+        );
+        assert!(pin_key(&mut keys, "provider-b", || Ok(None))
+            .unwrap()
+            .is_none());
+        assert!(
+            pin_key(&mut keys, "provider-b", || Ok(Some("other".into())))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

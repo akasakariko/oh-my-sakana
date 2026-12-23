@@ -93,9 +93,22 @@ fn validate(what: &str, part: &str, allow_separator: bool) -> Result<()> {
 
 // Host-owned entries have no slash. Module-qualified names *always*
 // contain one, even for a module whose name resembles a built-in provider.
-pub(crate) fn provider_key(slot: &str) -> Option<String> {
+pub(crate) fn provider_key(slot: &str) -> Result<Option<String>> {
+    validate("provider slot", slot, false)?;
+    #[cfg(any(windows, feature = "keychain"))]
+    {
+        keychain::lookup(slot)
+    }
+    #[cfg(not(any(windows, feature = "keychain")))]
+    {
+        Ok(provider_store::get(slot))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_provider_target(slot: &str) -> Option<String> {
     validate("provider slot", slot, false).ok()?;
-    provider_store::get(slot)
+    keychain::provider_target(slot)
 }
 
 pub(crate) fn set_provider_key(slot: &str, key: &str) -> Result<KeyStore> {

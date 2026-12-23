@@ -335,6 +335,9 @@ def exercise(binary, root, server, baseline):
 
         choose_api(1)
         see("API key (hidden)")
+        send(b"\r")
+        see("No saved key available")
+        assert not server.posts
         rejected = "cancelled-" + secrets.token_hex(14)
         paste(rejected)
         send(b"\x1b")

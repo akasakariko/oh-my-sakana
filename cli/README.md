@@ -216,8 +216,20 @@ ordinary Unix builds use the private (0600) `~/.sakana/credentials.json`.
 If Windows cannot store a key (including a key over 1,280 ASCII characters), the
 picker offers to use it in this process only. Cancel leaves the current login
 alone; choosing temporary use does not replace a previously saved key.
-Removing an entry in Windows Credential Manager prevents future OMS processes
-from loading that saved copy. Quit all OMS processes that already loaded it;
+If Windows temporarily cannot read a saved key, restore access and retry
+`/login` for that provider with the field blank. If this process has not yet established the saved key's state, a read failure
+prevents it from overwriting that copy. If OMS exits during a rotation, Windows
+may already have saved the replacement before the success message appears.
+When unsure, restart and explicitly enter the intended key via `/login` before
+sending a prompt.
+
+To identify the local entry, open `/login`, select the exact provider and
+endpoint, and note the full **Windows Credential Manager target (if saved)**
+shown below the key field. You can press Esc without changing anything.
+In **Credential Manager → Windows Credentials → Generic Credentials**, remove
+only the entry matching that full target; hashes distinguish profiles and
+endpoints. If you cannot match it, do not guess. Removing the entry prevents
+future OMS processes from loading that saved copy. Quit all OMS processes that already loaded it;
 `/clear` starts a conversation, not a new process. To invalidate the key itself,
 revoke it at the provider. A separately configured environment key still applies.
 Older Windows builds kept typed keys in memory only: enter the key once after
