@@ -496,7 +496,7 @@ impl Conversation {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_none_or(|task| task.is_finished()),
+                .is_none_or(JoinHandle::is_finished),
             "the conversation is still finishing a turn"
         );
         // Recheck the FIFO, busy slot and queue after observing task completion.
