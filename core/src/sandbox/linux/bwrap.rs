@@ -419,7 +419,11 @@ mod tests {
     /// the layout, nothing writable lies inside what a trap name leads to.
     fn line(policy: &Policy) -> String {
         let fixture_home = tempfile::tempdir().unwrap();
-        let (args, _sources) = mounts(policy, fixture_home.path()).unwrap();
+        line_at_home(policy, fixture_home.path())
+    }
+
+    fn line_at_home(policy: &Policy, home: &Path) -> String {
+        let (args, _sources) = mounts(policy, home).unwrap();
         let mut words: Vec<String> = args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -520,18 +524,23 @@ mod tests {
     /// The CLI lists the current folder before the repository around it.
     #[test]
     fn roots_in_either_order_give_the_same_mounts() {
-        let (_dir, ws, _outside) = tree();
+        let (_fixture, ws, _outside) = tree();
+        let home = ws.join("profile");
+        std::fs::create_dir_all(&home).unwrap();
         let sub = ws.join("sub");
         std::fs::create_dir_all(sub.join(".cargo")).unwrap();
         std::fs::write(sub.join(".cargo/config.toml"), "").unwrap();
-        let inner_first = line(&Policy::workspace_write([sub.clone(), ws.clone()]));
-        let outer_first = line(&Policy::workspace_write([ws.clone(), sub.clone()]));
+        // Home is part of the mount plan. Only the ordering of the two
+        // workspace roots may differ between these measurements.
+        let inner_first = line_at_home(&Policy::workspace_write([sub.clone(), ws.clone()]), &home);
+        let outer_first = line_at_home(&Policy::workspace_write([ws.clone(), sub.clone()]), &home);
 
         assert_eq!(inner_first, outer_first);
         let at = |arg: String| inner_first.find(&arg).unwrap();
         let outer = at(format!("--bind-fd FD {} ", ws.display()));
         let inner = at(format!("--bind-fd FD {}/.cargo ", sub.display()));
-        assert!(outer < inner, "{inner_first}");
+        let profile = at(format!("--bind-fd FD {} ", home.display()));
+        assert!(outer < inner && outer < profile, "{inner_first}");
     }
 
     #[test]

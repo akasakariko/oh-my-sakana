@@ -34,8 +34,7 @@ pub(crate) use windows::{mcp_stdio, powershell_prefix, spawn, Sandboxed};
 /// Reject invalid profile context *before* attempting to construct or start
 /// a confined child. The unrestricted branch does not invoke this function.
 fn confined_credential_home(home: Option<&Path>) -> anyhow::Result<&Path> {
-    crate::policy::absolute_credential_home(home)
-        .filter(|home| home.is_dir())
+    crate::policy::existing_credential_home(home)
         .ok_or_else(|| anyhow::anyhow!(
             "refusing to start confined process: an existing absolute home directory is required to protect credentials"
         ))

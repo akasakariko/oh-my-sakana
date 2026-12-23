@@ -36,10 +36,10 @@ use crate::pathutils::{
     anchor, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
 };
 
-/// A credential policy must be anchored to an absolute profile; a relative
-/// or absent home must never turn the mandatory floor into an empty list.
-pub(crate) fn absolute_credential_home(home: Option<&Path>) -> Option<&Path> {
-    home.filter(|home| home.is_absolute())
+/// The mandatory credential floor needs an existing, absolute profile
+/// directory. Missing or untrustworthy context is never an empty deny list.
+pub(crate) fn existing_credential_home(home: Option<&Path>) -> Option<&Path> {
+    home.filter(|home| home.is_absolute() && home.is_dir())
 }
 
 /// How much filesystem write access the agent's tools have.
@@ -102,7 +102,7 @@ impl ReadMode {
         Q: AsRef<Path>,
     {
         let cleaned = p.as_ref().clean();
-        let home = absolute_credential_home(home.as_deref());
+        let home = existing_credential_home(home.as_deref());
         self.grants_location(&cleaned, workspaces, home)
             && home.is_some_and(|home| !within_secret_subpath(&cleaned, home))
     }
@@ -282,7 +282,7 @@ impl Policy {
     fn check_write_under_home(&self, path: &Path, home: Option<&Path>) -> bool {
         self.write_mode.check(path, &self.workspaces)
             && !within_protected_subpath(path, &self.protected_paths())
-            && absolute_credential_home(home).is_some_and(|home| !within_secret_subpath(path, home))
+            && existing_credential_home(home).is_some_and(|home| !within_secret_subpath(path, home))
     }
 
     /// The `(root, writable)` mounts this policy maps onto, the single source
@@ -404,12 +404,7 @@ impl Policy {
     ///
     /// [`check_write`]: Policy::check_write
     fn locate_write(&self, path: &Path, follow_leaf: bool) -> anyhow::Result<(PathBuf, PathBuf)> {
-        let deny = || {
-            anyhow::anyhow!(
-                "denied: writing {} is not allowed by the policy",
-                path.display()
-            )
-        };
+        let deny = || self.file_policy_denial("writing", path);
         let target = path.clean();
         if !target.is_absolute() || !self.check_write(&target) {
             return Err(deny());
@@ -432,7 +427,7 @@ impl Policy {
         let home = self
             .credential_home()
             .and_then(|home| resolve_symlinks(&home));
-        if !absolute_credential_home(home.as_deref())
+        if !existing_credential_home(home.as_deref())
             .is_some_and(|home| !within_secret_subpath(&effective, home))
         {
             return Err(deny());
@@ -468,14 +463,21 @@ impl Policy {
             .ok_or_else(deny)
     }
 
+    fn file_policy_denial(&self, action: &str, path: &Path) -> anyhow::Error {
+        if existing_credential_home(self.credential_home().as_deref()).is_none() {
+            return anyhow::anyhow!(
+                "denied: {action} requires an existing absolute home directory to protect credentials"
+            );
+        }
+        anyhow::anyhow!(
+            "denied: {action} {} is not allowed by the policy",
+            path.display()
+        )
+    }
+
     /// Open `path` for reading if both it and its symlink-resolved target pass the read policy.
     pub(crate) fn open_confined_read(&self, path: &Path) -> anyhow::Result<std::fs::File> {
-        let deny = || {
-            anyhow::anyhow!(
-                "denied: reading {} is not allowed by the policy",
-                path.display()
-            )
-        };
+        let deny = || self.file_policy_denial("reading", path);
         if !self.check_read(path) {
             return Err(deny());
         }
@@ -699,7 +701,12 @@ impl ReadChecker {
         roots: Vec<PathBuf>,
         home: Option<PathBuf>,
     ) -> Self {
-        let secret_floor = absolute_credential_home(home.as_deref()).map(SecretFloor::for_home);
+        // Cache lexical names only: the directory may appear or disappear
+        // during a listing. Its current existence is checked on each entry.
+        let secret_floor = home
+            .as_deref()
+            .filter(|p| p.is_absolute())
+            .map(SecretFloor::for_home);
         Self {
             read_mode,
             workspace_reads_only,
@@ -714,8 +721,11 @@ impl ReadChecker {
         if self.workspace_reads_only && !within_roots_cleaned(&cleaned, &self.roots) {
             return false;
         }
+        let Some(home) = existing_credential_home(self.home.as_deref()) else {
+            return false;
+        };
         self.read_mode
-            .grants_location(&cleaned, &self.roots, self.home.as_deref())
+            .grants_location(&cleaned, &self.roots, Some(home))
             && self
                 .secret_floor
                 .as_ref()
@@ -1339,6 +1349,45 @@ mod tests {
             .unwrap();
         let wrote = rx.recv_timeout(std::time::Duration::from_secs(10));
         wrote.expect("the writer never woke").unwrap();
+    }
+
+    #[test]
+    fn credential_floor_rechecks_profile_directory_and_explains_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("profile");
+        let ordinary = root.join("ordinary.txt");
+        std::fs::write(&ordinary, b"original").unwrap();
+        let modes = [
+            Policy::read_only([root.clone()]),
+            Policy::workspace_write([root.clone()]),
+            Policy::full_access(),
+        ];
+        for base in modes {
+            assert!(!base.read_mode.check_under_home(&ordinary, [&root], None));
+            for invalid in [Path::new("relative"), ordinary.as_path(), home.as_path()] {
+                let p = base.clone().with_fixture_home(invalid);
+                assert!(!p.check_read(&ordinary));
+                assert!(!p.read_checker()(&ordinary));
+                assert!(!p.check_write(&ordinary));
+                for error in [
+                    p.open_confined_read(&ordinary).unwrap_err(),
+                    p.confined_write(&ordinary, b"changed").unwrap_err(),
+                ] {
+                    assert!(error
+                        .to_string()
+                        .contains("existing absolute home directory"));
+                }
+            }
+            let p = base.with_fixture_home(&home);
+            let check = p.read_checker();
+            assert!(!check(&ordinary));
+            std::fs::create_dir_all(&home).unwrap();
+            assert!(check(&ordinary));
+            std::fs::remove_dir(&home).unwrap();
+            assert!(!check(&ordinary));
+        }
+        assert_eq!(std::fs::read(&ordinary).unwrap(), b"original");
     }
 
     #[test]

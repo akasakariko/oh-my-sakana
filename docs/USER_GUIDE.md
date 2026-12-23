@@ -331,6 +331,11 @@ may also be unable to create a new sibling directly in a directory that holds
 a reserved name; an ordinary project subdirectory remains writable in
 workspace-write mode.
 
+The native file tools and confined processes require the account's home to
+resolve to an existing absolute directory. Without it, OMS refuses access
+rather than treating the protected list as empty, including inside the
+workspace. Configure a valid home for the account running OMS before retrying.
+
 This is a path policy for known stores, not a scan for secret contents or
 a guarantee about every application's custom storage. It doesn't change
 OMS's own login flow. The native file-tool check is **not** an OS sandbox

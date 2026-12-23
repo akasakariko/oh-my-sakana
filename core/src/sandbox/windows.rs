@@ -67,10 +67,13 @@ pub fn name(_policy: &Policy) -> anyhow::Result<String> {
 /// MXC starts confined processes itself: they come from [`spawn`].
 pub fn confine(
     _policy: &Policy,
-    _home: Option<&Path>,
+    home: Option<&Path>,
     _cwd: &Path,
     program: &str,
 ) -> anyhow::Result<tokio::process::Command> {
+    // This constructor never starts a Windows process. Report missing
+    // profile context consistently with the real MXC launcher first.
+    super::confined_credential_home(home)?;
     anyhow::bail!(
         "cannot run {program} from a Command: on Windows the sandbox (MXC) starts confined \
          processes itself; refusing to run unsandboxed (use Full Access to run unconfined)"
@@ -168,6 +171,19 @@ pub fn mcp_stdio(
     program: &Path,
     args: &[String],
 ) -> anyhow::Result<(Sandboxed, tokio::fs::File)> {
+    mcp_stdio_at_home(policy, dirs::home_dir().as_deref(), cwd, program, args)
+}
+
+fn mcp_stdio_at_home(
+    policy: &Policy,
+    home: Option<&Path>,
+    cwd: &Path,
+    program: &Path,
+    args: &[String],
+) -> anyhow::Result<(Sandboxed, tokio::fs::File)> {
+    // Diagnose the policy context before asking the host for launch data.
+    // The shared MXC spawn path validates it again before confining a child.
+    let home = super::confined_credential_home(home)?;
     let program = program.to_str().context("invalid executable name")?;
     anyhow::ensure!(!program.contains('"'), "invalid executable name");
     let mut line = format!(r#""{program}""#);
@@ -180,8 +196,7 @@ pub fn mcp_stdio(
         "server command too long"
     );
     let environment = mcp_environment()?;
-    let (child, stdin) =
-        spawn_with_environment(policy, dirs::home_dir().as_deref(), cwd, &line, environment)?;
+    let (child, stdin) = spawn_with_environment(policy, Some(home), cwd, &line, environment)?;
     Ok((child, stdin.context("stdio server input unavailable")?))
 }
 
@@ -597,11 +612,12 @@ mod tests {
         std::fs::write(&plain, []).unwrap();
         let policy = Policy::workspace_write([cwd.clone()]);
         for invalid in [None, Some(Path::new("relative")), Some(plain.as_path())] {
-            let outcome = spawn_with_environment(&policy, invalid, &cwd, "unused", Vec::new());
-            let err = outcome
-                .err()
-                .expect("invalid context must not produce a process");
-            assert!(err.to_string().contains("absolute home directory"));
+            let shell = spawn_with_environment(&policy, invalid, &cwd, "unused", Vec::new()).err();
+            let stdio = mcp_stdio_at_home(&policy, invalid, &cwd, &plain, &[]).err();
+            for err in [shell, stdio] {
+                let err = err.expect("invalid context must not produce a process");
+                assert!(err.to_string().contains("absolute home directory"));
+            }
         }
     }
 

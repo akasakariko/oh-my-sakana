@@ -2,14 +2,20 @@ name: macOS TUI
 
 # Native macOS coverage for the CLI/TUI. The main Rust workflow tests on
 # Ubuntu and Windows only; install_script.yml touches macOS but only for the
-# installer. Run on CLI changes and the shared credential registry, with a
-# weekly safety net for other core-only changes.
+# installer. Run on CLI and native credential-policy changes, with a weekly
+# safety net for unrelated core-only changes.
 on:
   push:
     branches: [main]
     paths: &paths
       - cli/**
       - core/src/constants.rs
+      - core/src/policy.rs
+      - core/src/pathutils.rs
+      - core/src/sandbox.rs
+      - core/src/sandbox/macos.rs
+      - core/src/tools/builtins/fs.rs
+      - core/src/tools/builtins/code/reads.rs
       - .github/workflows/macos_tui.yml
   pull_request:
     paths: *paths
