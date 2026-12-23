@@ -23,10 +23,12 @@ mod op;
 mod pending;
 mod picker;
 mod plan;
+mod prompt_mouse;
 mod replay;
 mod rewind;
 mod rewind_files;
 mod scrollback;
+mod selection;
 mod slash;
 mod stream;
 mod tool;
@@ -157,6 +159,8 @@ pub struct App {
     // ── committed transcript ──
     transcript: transcript::Transcript,
     fullscreen: Option<scrollback::Scrollback>,
+    selection: selection::Selection,
+    prompt_mouse: prompt_mouse::PromptMouse,
 
     // ── live (current operation) ──
     /// What the session is doing right now (see [`op::Operation`]).
@@ -326,6 +330,8 @@ impl App {
             cwd,
             transcript: transcript::Transcript::new(),
             fullscreen: None,
+            selection: selection::Selection::default(),
+            prompt_mouse: prompt_mouse::PromptMouse::default(),
             op: op::Operation::Idle(None),
             anim_frame: 0,
             swim: fish::Swim::default(),
@@ -757,12 +763,19 @@ impl App {
     /// The next visible hint to clear. Keep a past deadline armed until it
     /// has been processed, in case it elapsed between painting and waiting.
     pub(super) fn feedback_deadline(&self) -> Option<Instant> {
-        self.tool_view
-            .as_ref()
-            .and_then(|view| view.notice.deadline())
+        [
+            self.selection.feedback.deadline(),
+            self.tool_view
+                .as_ref()
+                .and_then(|view| view.notice.deadline()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub(super) fn expire_feedback(&mut self, now: Instant) {
+        self.selection.feedback.expire(now);
         if let Some(view) = &mut self.tool_view {
             view.notice.expire(now);
         }

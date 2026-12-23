@@ -173,6 +173,17 @@ fn parse_elapsed(line: &str) -> Option<Duration> {
 
 /// Render the activity row(s). Returns one `Line` per visual row.
 pub fn render(view: CardView) -> Vec<Line<'static>> {
+    render_with_tabs(view, None)
+}
+
+/// Only folded on-screen output can be copied from the transcript. Keep its
+/// source tab positions while rendering, not by guessing from display spaces.
+pub(super) type TabRows = Vec<(usize, Box<[super::row::TabFragment]>)>;
+
+pub(super) fn render_with_tabs(
+    view: CardView,
+    mut tabs: Option<&mut TabRows>,
+) -> Vec<Line<'static>> {
     let width = view.width;
     let marker = theme::call_marker(width);
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -416,6 +427,22 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     for &raw in &lines[window] {
         let text = if edit.is_some() {
             super::edits::literal(raw)
+        } else if let Some(tabs) = tabs.as_deref_mut().filter(|_| !open) {
+            let mut fragments = Vec::new();
+            let text = ui::printable_with_tabs(raw, |_, cols| {
+                // A clipped/partially selected tab remains its visible spaces.
+                if cols.end <= body_width {
+                    fragments.push(super::row::TabFragment {
+                        width: cols.len(),
+                        cols,
+                        offset: 0,
+                    });
+                }
+            });
+            if !fragments.is_empty() {
+                tabs.push((out.len() + rows.len(), fragments.into_boxed_slice()));
+            }
+            text
         } else {
             ui::printable(raw)
         };

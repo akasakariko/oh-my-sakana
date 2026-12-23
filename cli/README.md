@@ -34,7 +34,11 @@ current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 Interactive chat uses the alternate screen. The conversation scrolls above a
 fixed composer and status. Use the wheel or Page Up / Page Down to read older
 output without losing your place as replies arrive; Ctrl+End returns to live
-output. Exiting restores the previous shell screen and scrollback.
+output. Drag with the left mouse button to select transcript text or part of
+your draft; releasing the button copies the highlighted text. Soft wraps
+and the transcript gutter are not copied. To turn off automatic copying, set
+`copy_on_select = "never"` in the `[runtime.tui]` section of the global config.
+Exiting restores the previous shell screen and scrollback.
 Use `oms --classic` to run inline instead, with native terminal search and text
 selection. In either mode, `/copy` copies the last reply. Over SSH or without a
 local clipboard tool, this uses OSC 52, which the terminal must allow.

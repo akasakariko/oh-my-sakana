@@ -96,6 +96,10 @@ impl App {
         }
     }
     pub fn on_term_event(&mut self, ev: CtEvent) {
+        if !matches!(ev, CtEvent::Mouse(_)) {
+            self.selection.cancel();
+            self.prompt_mouse.invalidate();
+        }
         self.route_term_event(ev);
         self.sync_mentions();
     }
@@ -142,9 +146,26 @@ impl App {
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
             CtEvent::Mouse(mouse) if self.fullscreen.is_some() => match mouse.kind {
-                MouseEventKind::ScrollUp => self.on_scroll_wheel(true),
-                MouseEventKind::ScrollDown => self.on_scroll_wheel(false),
-                _ => {}
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.selection.cancel();
+                    self.prompt_mouse.invalidate();
+                    self.on_scroll_wheel(mouse.kind == MouseEventKind::ScrollUp);
+                }
+                _ if self.tool_view.is_none() && self.modal.is_none() => {
+                    if let Some(text) = self.mouse_selection(mouse) {
+                        self.selection.report(match clipboard::copy_text(&text) {
+                            Ok(clipboard::Delivery::Local) => "Copied ",
+                            Ok(clipboard::Delivery::Terminal) => {
+                                "Sent to terminal clipboard (OSC 52) "
+                            }
+                            Err(_) => "Clipboard unavailable ",
+                        });
+                    }
+                }
+                _ => {
+                    self.selection.cancel();
+                    self.prompt_mouse.invalidate();
+                }
             },
             _ => {}
         }
