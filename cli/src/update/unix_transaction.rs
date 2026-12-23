@@ -863,6 +863,96 @@ fn validate_private(dir: &Dir) -> Result<()> {
     Ok(())
 }
 
+/// An existing legacy updater already holds the lock on the public inode.
+/// This entry point can neither acquire a substitute lock nor create state.
+pub(super) fn publish_legacy(
+    target: &super::LocatedUpdate,
+    stage: super::StagedRelease<'_>,
+) -> Result<()> {
+    let install = &target.install_dir;
+    let parent = target.exe.parent().context("no OMS install directory")?;
+    let scratch = stage.path.parent().context("no OMS staging directory")?;
+    ensure!(
+        target.managed.is_none()
+            && scratch.parent() == Some(parent)
+            && stage.path.file_name() == Some(OsStr::new(BIN)),
+        "expected install-local legacy OMS release"
+    );
+    let public_parent = std::fs::metadata(parent)?;
+    let bound = install.dir_metadata()?;
+    ensure!(
+        FileId(public_parent.dev(), public_parent.ino()) == FileId::of(&bound),
+        "OMS install directory changed; retry"
+    );
+    let staged = install.open_dir_nofollow(
+        scratch
+            .file_name()
+            .context("unnamed OMS staging directory")?,
+    )?;
+    validate_private(&staged)?;
+    let mut file = open_file(&staged, BIN)?;
+    let meta = file.metadata()?;
+    ensure!(
+        owned(&meta)
+            && meta.nlink() == 1
+            && meta.mode() & 0o7111 == 0o111
+            && meta.dev() == bound.dev(),
+        "invalid fresh OMS release stage"
+    );
+    stage
+        .member
+        .as_ref()
+        .context("missing extracted OMS member identity")?
+        .verify(&mut file)?;
+
+    // First enrollment of an incumbent uses this same public-inode guard.
+    // A pre-existing transaction directory additionally needs the *existing*
+    // exclusive writer through the rename; a shared preflight is insufficient.
+    let state = private_child(install, STATE, false)?;
+    let writer = state.as_ref().map(pin_existing_writer).transpose()?;
+    if let Some(state) = state.as_ref() {
+        validate_parent(install)?;
+        super::unix_runtime::validate_prepared_parent(parent, install)?;
+        for entry in state.entries()? {
+            let name = entry?.file_name();
+            ensure!(
+                name == OsStr::new(LOCK) || name == OsStr::new(INSTALL_KEY),
+                "managed or unconfirmed OMS state; cannot publish a legacy update"
+            );
+        }
+        read_install_key(install, state, false)?
+            .context("missing identity of prepared OMS installation")?;
+    }
+    let observed_state = private_child(install, STATE, false)?;
+    fn dir_id(d: &Dir) -> io::Result<FileId> {
+        Ok(FileId::of(&d.dir_metadata()?))
+    }
+    ensure!(
+        state.as_ref().map(dir_id).transpose()?
+            == observed_state.as_ref().map(dir_id).transpose()?,
+        "OMS update state changed; retry"
+    );
+    if let Some((state, writer)) = state.as_ref().zip(writer.as_ref()) {
+        let wm = writer.0.metadata()?;
+        ensure!(
+            FileId(wm.dev(), wm.ino()) == FileId::of(&state.symlink_metadata(LOCK)?),
+            "OMS writer changed; retry"
+        );
+    }
+    let incumbent = target.file.metadata()?;
+    ensure!(
+        FileId(incumbent.dev(), incumbent.ino()) == FileId::of(&install.symlink_metadata(BIN)?),
+        "OMS executable changed; retry"
+    );
+    ensure!(
+        FileId::of(&meta) == FileId::of(&staged.symlink_metadata(BIN)?),
+        "OMS release stage changed; retry"
+    );
+    staged
+        .rename(BIN, install, BIN)
+        .context("replace the installed oms binary")
+}
+
 fn valid_generation(name: &OsStr) -> bool {
     name.to_str().is_some_and(|n| {
         n.len() == 32

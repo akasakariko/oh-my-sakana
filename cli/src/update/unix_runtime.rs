@@ -39,6 +39,16 @@ fn walk(path: &Path) -> Result<Dir> {
     walk_checked(path, |_, _, _| Ok(()))
 }
 
+/// Match the same ownership/path policy as the managed reader when a state
+/// directory first appears after locating what was a stateless installation.
+pub(super) fn validate_prepared_parent(path: &Path, pinned: &Dir) -> Result<()> {
+    ensure!(
+        identity(&walk(path)?)? == identity(pinned)?,
+        "OMS prepared install directory changed; retry"
+    );
+    Ok(())
+}
+
 fn walk_checked(
     path: &Path,
     mut inspect: impl FnMut(&Dir, &OsStr, &Dir) -> Result<()>,
@@ -721,6 +731,91 @@ mod tests {
             } else {
                 assert!(!parent.join(tx::STATE).exists());
                 assert_eq!(fs::read_dir(&cfg)?.count(), 0);
+            }
+        }
+        Ok(())
+    }
+
+    // Run the actual updater callback, with no explicit enrollment request.
+    // A stopped initializer directory is not permission to invent a writer;
+    // valid key-only preparation must remain key-only after an ordinary update.
+    #[tokio::test]
+    async fn legacy_archive_respects_existing_writer_and_preserves_preparation() -> Result<()> {
+        use super::super::{LocatedUpdate, ReleaseArchive, Sha256};
+        use sha2::Digest;
+        let old = Version::new(1, 2, 0);
+        let new = Version::new(1, 3, 0);
+        let name = super::super::asset(std::env::consts::OS, std::env::consts::ARCH)?;
+        let archive = fixture_archive(&[(EXE_NAME, STAMP_FIXTURE)])?;
+        let sum = format!("{:x}  {name}\n", Sha256::digest(&archive));
+        for case in [
+            "key-only",
+            "writer-only",
+            "missing-writer",
+            "unknown-entry",
+            "busy-writer",
+        ] {
+            let temp = tempfile::tempdir()?;
+            let parent = temp.path().canonicalize()?.join("install");
+            let dir = private(&parent)?;
+            dir.write(EXE_NAME, b"old")?;
+            let target = LocatedUpdate::locate(&parent.join(EXE_NAME), &old)?;
+            let state = parent.join(tx::STATE);
+            let mut key = None;
+            let mut held = None;
+            if case == "missing-writer" || case == "writer-only" {
+                let prepared = private(&state)?;
+                if case == "writer-only" {
+                    prepared.write("writer", b"")?;
+                    fs::set_permissions(state.join("writer"), fs::Permissions::from_mode(0o600))?;
+                }
+            } else {
+                let _ = tx::ensure_install_key(&dir)?;
+                key = Some(fs::read(state.join("install-id"))?);
+                if case == "unknown-entry" {
+                    fs::write(state.join("unfinished"), b"fixture")?;
+                } else if case == "busy-writer" {
+                    let lock = fs::File::open(state.join("writer"))?;
+                    lock.try_lock()?;
+                    held = Some(lock);
+                }
+            }
+            let before = fs::metadata(parent.join(EXE_NAME))?.ino();
+            let result = target
+                .install_archive(
+                    &old,
+                    &new,
+                    ReleaseArchive {
+                        name: &name,
+                        bytes: &archive,
+                        checksum: sum.as_bytes(),
+                    },
+                    None,
+                )
+                .await;
+            drop(held);
+            if case == "key-only" {
+                result?;
+                assert_eq!(dir.read(EXE_NAME)?, STAMP_FIXTURE);
+            } else {
+                assert!(result.is_err(), "{case} should defer the update");
+                assert_eq!(dir.read(EXE_NAME)?, b"old");
+                assert_eq!(fs::metadata(parent.join(EXE_NAME))?.ino(), before);
+            }
+            if let Some(key) = key {
+                assert_eq!(key, fs::read(state.join("install-id"))?);
+                assert_eq!(
+                    fs::read_dir(&state)?.count(),
+                    2 + usize::from(case == "unknown-entry")
+                );
+            } else {
+                assert_eq!(
+                    fs::read_dir(&state)?.count(),
+                    usize::from(case == "writer-only")
+                );
+                if case == "writer-only" {
+                    assert!(fs::read(state.join("writer"))?.is_empty());
+                }
             }
         }
         Ok(())

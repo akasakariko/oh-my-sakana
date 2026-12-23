@@ -52,10 +52,8 @@ impl fmt::Display for CheckReport<'_> {
         }
         write!(
             f,
-            "Installed: OMS {}\nLatest ({}): OMS {}",
-            self.installed,
-            self.requested.unwrap_or(self.configured),
-            self.latest
+            "Installed: OMS {}\nLatest:    OMS {}",
+            self.installed, self.latest
         )
     }
 }
@@ -536,7 +534,7 @@ mod metadata_fixture {
 
     #[tokio::test]
     async fn distinguishes_requested_channel_from_configuration_and_install() -> Result<()> {
-        let expected="Current channel: stable (default)\nInstalled: OMS 1.2.3-nightly.20261221.1\nLatest (stable): OMS 1.2.3";
+        let expected="Current channel: stable (default)\nInstalled: OMS 1.2.3-nightly.20261221.1\nLatest:    OMS 1.2.3";
         assert_eq!(query(None, None, vec![stable()]).await?, expected);
         let a = json!([
             row("v8.0.0-nightly.20261231.1", true, true),
@@ -551,9 +549,9 @@ mod metadata_fixture {
             row("v1.99.0-nightly.20261230.70", false, true)
         ]);
         assert_eq!(query(Some("stable"),Some("nightly"),vec![page(1,true,a.clone()),page(2,false,b)]).await?,
-            "Configured channel: stable\nRequested channel:  nightly\nInstalled: OMS 1.2.3-nightly.20261221.1\nLatest (nightly): OMS 2.0.0-nightly.20261222.11");
+            "Configured channel: stable\nRequested channel:  nightly\nInstalled: OMS 1.2.3-nightly.20261221.1\nLatest:    OMS 2.0.0-nightly.20261222.11");
         assert_eq!(query(Some("nightly"),None,vec![page(1,false,a)]).await?,
-            "Configured channel: nightly\nInstalled: OMS 1.2.3-nightly.20261221.1\nLatest (nightly): OMS 2.0.0-nightly.20261222.10");
+            "Configured channel: nightly\nInstalled: OMS 1.2.3-nightly.20261221.1\nLatest:    OMS 2.0.0-nightly.20261222.10");
         assert!(query(Some("nightly"), Some("stable"), vec![stable()])
             .await?
             .contains("Configured channel: nightly\nRequested channel:  stable"));

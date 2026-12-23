@@ -120,11 +120,18 @@ struct LocatedUpdate {
     file: fs::File,
     #[cfg(unix)]
     managed: Option<unix_runtime::Managed>,
+    #[cfg(unix)]
+    install_dir: cap_std::fs::Dir,
 }
 
 impl LocatedUpdate {
     fn locate(path: &Path, stamp: &Version) -> Result<Self> {
         let (exe, file) = lock_binary(path)?;
+        #[cfg(unix)]
+        let install_dir = cap_std::fs::Dir::open_ambient_dir(
+            exe.parent().context("no OMS install directory")?,
+            cap_std::ambient_authority(),
+        )?;
         #[cfg(unix)]
         let managed = unix_runtime::Managed::existing(&exe, stamp)?;
         #[cfg(not(unix))]
@@ -134,6 +141,8 @@ impl LocatedUpdate {
             file,
             #[cfg(unix)]
             managed,
+            #[cfg(unix)]
+            install_dir,
         })
     }
 
@@ -145,17 +154,13 @@ impl LocatedUpdate {
         #[cfg(all(test, unix))] adoption: Option<&unix_runtime::IncumbentAdoption<'_>>,
     ) -> Result<()> {
         let exe = &self.exe;
-        #[cfg(unix)]
-        let bind_member = self.managed.is_some();
-        #[cfg(all(test, unix))]
-        let bind_member = bind_member || adoption.is_some();
         install_with(
             exe,
             &self.file,
             latest,
             package,
             #[cfg(unix)]
-            bind_member,
+            true,
             |stage| {
                 #[cfg(all(test, unix))]
                 if let Some(request) = adoption {
@@ -173,13 +178,11 @@ impl LocatedUpdate {
                             .context("missing extracted OMS member identity")?,
                     );
                 }
-                // A previously legacy target must still be legacy before using
-                // the plain rename route, even if its public inode did not change.
                 #[cfg(unix)]
-                ensure!(
-                    unix_runtime::Managed::existing(exe, installed)?.is_none(),
-                    "OMS install channel changed; retry"
-                );
+                {
+                    unix_transaction::publish_legacy(self, stage)
+                }
+                #[cfg(not(unix))]
                 replace_binary(stage.path, exe)
             },
         )
@@ -660,7 +663,7 @@ fn lock_binary(executable: &Path) -> Result<(PathBuf, fs::File)> {
     Ok((exe, file))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn install(
     exe: &Path,
     installed_file: &fs::File,
@@ -810,7 +813,7 @@ async fn install_with(
 /// aside first (allowed for a running image), move the new one in, then
 /// best-effort remove the old copy; a leftover `.old` is cleaned up by the
 /// next update.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(test, not(unix))))]
 fn replace_binary(staged: &Path, exe: &Path) -> Result<()> {
     fs::rename(staged, exe).context("replace the installed oms binary")
 }
@@ -1321,8 +1324,12 @@ mod tests {
             "fixture child did not run: {output:?}"
         );
         let stdout = String::from_utf8(output.stdout)?;
-        assert!(stdout.contains("Current channel: stable (default)\nInstalled: OMS 1.2.0\nLatest (stable): OMS 1.3.0"),
-                "read-only report omitted channel-bound version information: {stdout}");
+        assert!(
+            stdout.contains(
+                "Current channel: stable (default)\nInstalled: OMS 1.2.0\nLatest:    OMS 1.3.0"
+            ),
+            "read-only report omitted channel-bound version information: {stdout}"
+        );
         assert!(stdout.contains("Run `oms update` to install 1.3.0."));
         assert_eq!(fs::read(&exe)?, b"inert legacy Stable");
         assert_eq!(fs::read_dir(root)?.count(), 1);
