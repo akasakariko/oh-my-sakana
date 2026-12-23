@@ -62,6 +62,16 @@ fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
     sakanacode_core::sandbox::enter()?;
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        let argv: Vec<_> = std::env::args_os().skip(1).collect();
+        if let [op, tag] = argv.as_slice() {
+            if op == OsStr::new("--oms-check-nightly-installer-identity-v2") {
+                return update::check_nightly_installer_identity(tag);
+            }
+        }
+    }
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
     // License notices must be readable offline, even if configuration is broken.
