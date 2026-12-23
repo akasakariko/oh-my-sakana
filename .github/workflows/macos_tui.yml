@@ -2,14 +2,14 @@ name: macOS TUI
 
 # Native macOS coverage for the CLI/TUI. The main Rust workflow tests on
 # Ubuntu and Windows only; install_script.yml touches macOS but only for the
-# installer. This runs in parallel as its own workflow, only when cli/ (where
-# the TUI lives) changes, plus a weekly run so core-only changes that break
-# macOS are still caught without slowing every PR.
+# installer. Run on CLI changes and the shared credential registry, with a
+# weekly safety net for other core-only changes.
 on:
   push:
     branches: [main]
     paths: &paths
       - cli/**
+      - core/src/constants.rs
       - .github/workflows/macos_tui.yml
   pull_request:
     paths: *paths
@@ -67,7 +67,7 @@ jobs:
       # Bound each native exercise individually so a timeout identifies the script.
       - name: Exercise the headless CLI
         run: |
-          for script in headless_resume headless_tool_status local_trace; do
+          for script in headless_resume headless_tool_status local_trace credential_policy; do
             echo "::group::$script"
             perl -e 'alarm shift; exec @ARGV' 240 \
               python3 -u "cli/tests/$script.py" cli/target/debug/oms

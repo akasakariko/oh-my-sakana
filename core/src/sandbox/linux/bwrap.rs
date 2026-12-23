@@ -166,6 +166,7 @@ fn unusable(version: &[u8], help: &[u8]) -> Option<String> {
 /// - `--chdir`: `bwrap` would start in home.
 pub(super) fn confine(
     policy: &Policy,
+    home: &Path,
     cwd: &Path,
     ruleset: OwnedFd,
     program: &str,
@@ -183,7 +184,7 @@ pub(super) fn confine(
     launch.env_clear();
     launch.args(["--unshare-user", "--cap-drop", "ALL", "--die-with-parent"]);
     launch.arg("--chdir").arg(cwd);
-    let (mounts, mut held) = mounts(policy)?;
+    let (mounts, mut held) = mounts(policy, home)?;
     launch.args(mounts);
     if !policy.allows_network() {
         let filter = seccomp::network_filter().map_err(|err| io::Error::other(err.to_string()))?;
@@ -296,7 +297,7 @@ impl Mount {
 /// The mount arguments enforcing `policy`'s write rules, and the descriptors
 /// they name. An open that fails stops the command: a trap file under a
 /// folder the agent made unsearchable must not go unmounted.
-pub(super) fn mounts(policy: &Policy) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
+pub(super) fn mounts(policy: &Policy, home: &Path) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
     let everywhere = [PathBuf::from("/")];
     let writable = policy.writable_paths();
     let writable = held(writable.as_deref().unwrap_or(&everywhere))?;
@@ -316,7 +317,7 @@ pub(super) fn mounts(policy: &Policy) -> io::Result<(Vec<OsString>, Vec<OwnedFd>
             Mount::held(Layer::Root, "--bind-fd", root, &at)
         });
     }
-    for (pin, at) in held(&policy.unlink_denied_paths())? {
+    for (pin, at) in held(&policy.unlink_denied_paths(Some(home)))? {
         // This bind is writable, so only inside a root that already is: a pin
         // linked elsewhere (`.cargo -> ~`) must not open its target. A root
         // is a mount point already.
@@ -417,7 +418,8 @@ mod tests {
     /// The arguments as one line, each descriptor number as `FD`. Whatever
     /// the layout, nothing writable lies inside what a trap name leads to.
     fn line(policy: &Policy) -> String {
-        let (args, _sources) = mounts(policy).unwrap();
+        let fixture_home = tempfile::tempdir().unwrap();
+        let (args, _sources) = mounts(policy, fixture_home.path()).unwrap();
         let mut words: Vec<String> = args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -505,7 +507,8 @@ mod tests {
         let (_dir, ws, _outside) = tree();
         let closed = std::fs::Permissions::from_mode(0o000);
         std::fs::set_permissions(ws.join(".git"), closed).unwrap();
-        let planned = mounts(&Policy::workspace_write([ws.clone()]));
+        let fixture_home = tempfile::tempdir().unwrap();
+        let planned = mounts(&Policy::workspace_write([ws.clone()]), fixture_home.path());
         let open = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(ws.join(".git"), open).unwrap();
         // Root opens the folder all the same, and plans the trap.

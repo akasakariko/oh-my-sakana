@@ -239,11 +239,8 @@ fn spawn_with_environment(
     command_line: &str,
     environment: Vec<(String, String)>,
 ) -> anyhow::Result<(Sandboxed, Option<tokio::fs::File>)> {
+    let home = Some(super::confined_credential_home(home)?);
     probe().map_err(|e| anyhow::anyhow!("refusing to run unsandboxed: {e}"))?;
-    anyhow::ensure!(
-        home.is_some(),
-        "refusing to run: cannot locate the home directory to protect its credentials"
-    );
     // MXC would start the command in System32 instead, and report success.
     anyhow::ensure!(
         cwd.is_dir(),
@@ -593,6 +590,43 @@ mod tests {
     }
 
     #[test]
+    fn windows_credential_floor_rejects_invalid_home_before_launch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let plain = cwd.join("ordinary.txt");
+        std::fs::write(&plain, []).unwrap();
+        let policy = Policy::workspace_write([cwd.clone()]);
+        for invalid in [None, Some(Path::new("relative")), Some(plain.as_path())] {
+            let outcome = spawn_with_environment(&policy, invalid, &cwd, "unused", Vec::new());
+            let err = outcome
+                .err()
+                .expect("invalid context must not produce a process");
+            assert!(err.to_string().contains("absolute home directory"));
+        }
+    }
+
+    #[test]
+    fn windows_credential_floor_rules() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = profile.path();
+        for dir in [".codex", ".config/Claude", ".local/share/opencode"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let policy = Policy::workspace_write([home.to_owned()]);
+        let rules = path_rules(&policy, Some(home));
+        for name in [
+            ".ssh",
+            ".dsh",
+            r".codex\auth.json",
+            r".config\Claude\claude_desktop_config.json",
+            r".local\share\opencode\opencode.db-wal",
+            "oauth.json",
+        ] {
+            assert!(rules.denied.contains(&spelled(&home.join(name))), "{name}");
+        }
+    }
+
+    #[test]
     fn a_file_in_place_of_a_folder_is_read_only_as_a_whole() {
         let ws = tempfile::tempdir().unwrap();
         std::fs::write(ws.path().join(".git"), "gitdir: ../elsewhere").unwrap();
@@ -882,6 +916,51 @@ mod tests {
         );
         assert!(!escape.exists(), "wrote the shared temp folder");
         assert!(!temp.exists(), "{} outlived the command", temp.display());
+    }
+
+    // The live-MXC workflow requires a working backend. Test actual file
+    // opens (not empty output) in a writable fake home. Neither file is read
+    // or modified; the ordinary sibling must allow the same two open modes.
+    #[tokio::test]
+    async fn native_mxc_protects_exact_release_store_but_not_its_neighbor() {
+        let Some(f) = fixture() else {
+            assert!(
+                std::env::var_os("OMS_REQUIRE_LIVE_MXC").is_none(),
+                "the required native MXC credential fixture must not be skipped"
+            );
+            return;
+        };
+        let store = f.home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&store).unwrap();
+        let reserved = store.join("opencode.db");
+        let ordinary = store.join("ordinary.txt");
+        std::fs::write(&reserved, []).unwrap();
+        std::fs::write(&ordinary, []).unwrap();
+        let policy = Policy::workspace_write([f.home.path().to_owned()]);
+        let result = f.run_in(&policy, &store, r"
+            $ErrorActionPreference = 'Stop'
+            $ordinary = Join-Path (Get-Location).Path 'ordinary.txt'
+            $reserved = Join-Path (Get-Location).Path 'opencode.db'
+            foreach ($access in @([IO.FileAccess]::Read, [IO.FileAccess]::Write)) {
+                $control = [IO.File]::Open($ordinary, [IO.FileMode]::Open, $access, [IO.FileShare]::ReadWrite)
+                $control.Dispose()
+                try {
+                    $file = [IO.File]::Open($reserved, [IO.FileMode]::Open, $access, [IO.FileShare]::ReadWrite)
+                    $file.Dispose()
+                    exit 12
+                } catch {
+                    $cause = $_.Exception.GetBaseException()
+                    if ($cause -isnot [System.UnauthorizedAccessException] -and
+                        $cause -isnot [IO.FileNotFoundException] -and
+                        $cause -isnot [IO.DirectoryNotFoundException]) { throw }
+                }
+            }
+            Write-Output 'ordinary-allowed-reserved-denied'
+        ").await;
+        assert_eq!(result.code, 0);
+        assert_eq!(result.stdout, "ordinary-allowed-reserved-denied");
+        assert_eq!(std::fs::metadata(reserved).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(ordinary).unwrap().len(), 0);
     }
 
     #[tokio::test]
