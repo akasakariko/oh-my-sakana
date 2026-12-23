@@ -16,9 +16,10 @@
 //! by name as a case-insensitive volume compares names and by what entry a
 //! path reaches; [`Policy::check_write`] alone goes by name only.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::Context;
 use cap_fs_ext::MetadataExt as _;
@@ -30,7 +31,8 @@ use either::*;
 use path_clean::PathClean;
 
 use crate::constants::policy::{
-    ALWAYS_WRITABLE, PROTECTED_WRITE_SUBPATHS, SECRET_SUBPATHS, UNMOVABLE_DIR_SUBPATHS,
+    ALWAYS_WRITABLE, PROTECTED_WRITE_SUBPATHS, SECRET_APP_SUPPORT_DIRS, SECRET_HOME_TOP_PREFIXES,
+    SECRET_SCAN_SKIP_SUBPATHS, SECRET_SUBPATHS, UNMOVABLE_DIR_SUBPATHS,
 };
 use crate::pathutils::{
     anchor, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
@@ -78,6 +80,14 @@ pub enum ReadMode {
 }
 
 impl ReadMode {
+    /// Whether this read mode enforces the home credential floor.
+    pub(crate) const fn confines_secrets(&self) -> bool {
+        matches!(
+            self,
+            Self::Denied | Self::Workspace | Self::WorkspaceAndConfinedHome
+        )
+    }
+
     pub fn check<P, I, Q>(&self, p: P, workspaces: I) -> bool
     where
         I: IntoIterator<Item = Q>,
@@ -97,18 +107,28 @@ impl ReadMode {
         match self {
             Self::Denied => false,
             Self::Full => true,
-            Self::Workspace => within_roots(p, workspaces),
+            Self::Workspace => {
+                let collected: Vec<PathBuf> = workspaces
+                    .into_iter()
+                    .map(|root| root.as_ref().clean())
+                    .collect();
+                let cleaned = p.as_ref().clean();
+                within_roots_cleaned(&cleaned, &collected)
+                    && !home
+                        .as_deref()
+                        .is_some_and(|home| within_secret_subpath(&cleaned, home, &collected))
+            }
             Self::WorkspaceAndConfinedHome => {
                 let collected: Vec<PathBuf> = workspaces
                     .into_iter()
-                    .map(|p| p.as_ref().to_owned())
+                    .map(|root| root.as_ref().clean())
                     .collect();
                 home.map_or_else(
                     || within_roots(p.as_ref(), &collected),
                     |home| {
                         let cleaned = p.as_ref().clean();
                         (within_roots_cleaned(&cleaned, &collected) || cleaned.starts_with(&home))
-                            && !within_secret_subpath(&cleaned, &home)
+                            && !within_secret_subpath(&cleaned, &home, &collected)
                     },
                 )
             }
@@ -129,6 +149,8 @@ pub struct Policy {
     /// Whether sandboxed `bash` may reach the network. Off by default in
     /// confined modes (the exfiltration channel); ignored for `FullAccess`.
     allow_network: bool,
+    #[cfg(test)]
+    home_override: Option<PathBuf>,
 }
 
 impl Policy {
@@ -150,6 +172,8 @@ impl Policy {
             workspaces,
             workspace_reads_only: false,
             allow_network: false,
+            #[cfg(test)]
+            home_override: None,
         }
     }
 
@@ -196,6 +220,8 @@ impl Policy {
             workspaces: Vec::new(),
             workspace_reads_only: false,
             allow_network: false,
+            #[cfg(test)]
+            home_override: None,
         }
     }
 
@@ -207,13 +233,37 @@ impl Policy {
             workspaces: Vec::new(),
             workspace_reads_only: false,
             allow_network: true,
+            #[cfg(test)]
+            home_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_home(mut self, home: PathBuf) -> Self {
+        self.home_override = Some(home);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_home_opt(mut self, home: Option<PathBuf>) -> Self {
+        self.home_override = home;
+        self
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref home) = self.home_override {
+            return Some(home.clone());
+        }
+        dirs::home_dir()
     }
 
     /// May the tools read `path`? `path` must be absolute and normalized.
     pub fn check_read(&self, path: &Path) -> bool {
         (!self.workspace_reads_only || within_roots(path, &self.workspaces))
-            && self.read_mode.check(path, &self.workspaces)
+            && self
+                .read_mode
+                .check_under_home(path, &self.workspaces, self.home_dir())
     }
 
     /// Prepare immutable names for repeated lexical checks. Filesystem-derived
@@ -223,10 +273,10 @@ impl Policy {
             self.read_mode.clone(),
             self.workspace_reads_only,
             self.workspaces.clone(),
-            dirs::home_dir(),
+            self.home_dir(),
         );
         move |path| {
-            if checker.home == dirs::home_dir() {
+            if checker.home == self.home_dir() {
                 checker.check(path)
             } else {
                 self.check_read(path)
@@ -244,6 +294,12 @@ impl Policy {
     pub fn check_write(&self, path: &Path) -> bool {
         self.write_mode.check(path, &self.workspaces)
             && !within_protected_subpath(path, &self.protected_paths())
+            && !(self.write_mode == WriteMode::Workspace
+                && self.read_mode.confines_secrets()
+                && self
+                    .home_dir()
+                    .as_deref()
+                    .is_some_and(|home| within_secret_lexical(path, home, &self.workspaces)))
     }
 
     /// The `(root, writable)` mounts this policy maps onto, the single source
@@ -312,7 +368,11 @@ impl Policy {
         let actual = project.join(rel);
         let (root, sub) = self.locate_write(&cwd.join(rel), false)?;
         anyhow::ensure!(root.join(sub) == actual, "redirected write target");
-        Self::workspace_write([project]).confined_write_nofollow(&actual, content)
+        #[cfg(test)]
+        let inner = Self::workspace_write([project]).with_home_opt(self.home_override.clone());
+        #[cfg(not(test))]
+        let inner = Self::workspace_write([project]);
+        inner.confined_write_nofollow(&actual, content)
     }
 
     /// Apply a reviewed, fixed-path edit. Unlike ordinary file-tool writes,
@@ -408,7 +468,12 @@ impl Policy {
         let traps: Vec<_> = roots.iter().flat_map(|root| trap_paths(root)).collect();
         if self.write_mode == WriteMode::Workspace
             && (within_protected_subpath(&effective, &traps)
-                || within_protected_entry(&effective, &traps))
+                || within_protected_entry(&effective, &traps)
+                || (self.read_mode.confines_secrets()
+                    && self.home_dir().is_some_and(|home| {
+                        let resolved_home = resolve_symlinks(&home).unwrap_or(home);
+                        within_secret_subpath(&effective, &resolved_home, &roots)
+                    })))
         {
             return Err(deny());
         }
@@ -450,7 +515,9 @@ impl Policy {
                 .iter()
                 .filter_map(|root| resolve_symlinks(root))
                 .collect();
-            let home = dirs::home_dir().map(|home| resolve_symlinks(&home).unwrap_or(home));
+            let home = self
+                .home_dir()
+                .map(|home| resolve_symlinks(&home).unwrap_or(home));
             (!self.workspace_reads_only || within_roots(real, &roots))
                 && self.read_mode.check_under_home(real, &roots, home)
         }
@@ -489,16 +556,83 @@ impl Policy {
     /// Paths inside the workspace that are not allowed to be unlinked.
     ///
     /// This is to prevent a jailbreak attempt via renaming the protected directory.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn unlink_denied_paths(&self) -> Vec<PathBuf> {
+        let home = self.home_dir();
+        let secrets = if self.write_mode == WriteMode::Workspace
+            && self.read_mode.confines_secrets()
+            && home
+                .as_deref()
+                .is_some_and(|h| self.workspaces_contain_home(h))
+        {
+            self.secret_paths(home.as_deref())
+        } else {
+            Vec::new()
+        };
+        self.unlink_denied_paths_with_secrets(home.as_deref(), &secrets)
+    }
+
+    /// Variant of [`Self::unlink_denied_paths`] reusing an already-computed
+    /// `secret_paths` slice so sandbox setup does not scan `$HOME` twice.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn unlink_denied_paths_with_secrets(
+        &self,
+        home: Option<&Path>,
+        secrets: &[PathBuf],
+    ) -> Vec<PathBuf> {
         match self.write_mode {
-            WriteMode::Workspace => self
-                .workspaces
-                .iter()
-                .flat_map(enumerate_unlink_policy_denied_paths)
-                .collect(),
+            WriteMode::Workspace => {
+                let mut set = BTreeSet::new();
+                for root in &self.workspaces {
+                    collect_workspace_unlink_denied_paths(root, &mut set);
+                }
+                if self.read_mode.confines_secrets() {
+                    if let Some(home) = home {
+                        let resolved_roots: Vec<PathBuf> = self
+                            .workspaces
+                            .iter()
+                            .flat_map(|ws| {
+                                let cleaned = ws.clean();
+                                let resolved = resolve_symlinks(&cleaned);
+                                std::iter::once(cleaned).chain(resolved)
+                            })
+                            .collect();
+                        for secret in secrets {
+                            let cleaned_secret = secret.clean();
+                            let in_ws = resolved_roots
+                                .iter()
+                                .any(|ws| cleaned_secret.starts_with(ws));
+                            if !in_ws {
+                                continue;
+                            }
+                            if let Ok(rel) = cleaned_secret.strip_prefix(home) {
+                                for ans in rel.ancestors() {
+                                    add_unlink_denied_entry(&mut set, home.join(ans));
+                                }
+                            }
+                        }
+                    }
+                }
+                set.into_iter().collect()
+            }
             WriteMode::Denied | WriteMode::Full => Vec::new(),
         }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    fn workspaces_contain_home(&self, home: &Path) -> bool {
+        let cleaned_home = home.clean();
+        let resolved_home = resolve_symlinks(&cleaned_home);
+        self.workspaces.iter().any(|ws| {
+            let cleaned_ws = ws.clean();
+            if cleaned_home.starts_with(&cleaned_ws) {
+                return true;
+            }
+            resolved_home.as_ref().is_some_and(|rhome| {
+                let resolved_ws = resolve_symlinks(&cleaned_ws).unwrap_or(cleaned_ws);
+                rhome.starts_with(&resolved_ws)
+            })
+        })
     }
 
     /// File contents a confined process may not read.
@@ -515,15 +649,40 @@ impl Policy {
         }
     }
 
+    /// Whether this policy enforces the home credential floor.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn confines_secrets(&self) -> bool {
+        self.read_mode.confines_secrets()
+    }
+
+    /// The configured workspace roots.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn workspaces(&self) -> &[PathBuf] {
+        &self.workspaces
+    }
+
     /// Secrets a confined process may never read, overriding everything.
+    ///
+    /// Includes both the explicit [`SECRET_SUBPATHS`] list and any existing
+    /// pattern-matched credential files discovered under `home`.
     pub(crate) fn secret_paths(&self, home: Option<&Path>) -> Vec<PathBuf> {
-        let confines_home = matches!(
-            self.read_mode,
-            ReadMode::Denied | ReadMode::Workspace | ReadMode::WorkspaceAndConfinedHome
-        );
-        home.filter(|_| confines_home)
+        home.filter(|_| self.read_mode.confines_secrets())
             .map_or_else(Vec::new, |home| {
-                SECRET_SUBPATHS.iter().map(|s| home.join(s)).collect()
+                let mut seen = HashSet::new();
+                let mut paths = Vec::new();
+                for sub in SECRET_SUBPATHS {
+                    let candidate = home.join(sub);
+                    if seen.insert(candidate.clone()) {
+                        paths.push(candidate);
+                    }
+                }
+                for rel in discover_home_secret_relative_paths(home) {
+                    let candidate = home.join(rel);
+                    if seen.insert(candidate.clone()) {
+                        paths.push(candidate);
+                    }
+                }
+                paths
             })
     }
 
@@ -565,46 +724,102 @@ where
 /// parent classifications are stable across entries in a directory scan.
 struct SecretFloor {
     home: PathBuf,
+    folded_home: PathBuf,
     subpaths: &'static [&'static str],
     folded_secrets: Vec<PathBuf>,
+    match_patterns: bool,
+    folded_workspaces: Vec<PathBuf>,
+    /// Lazily populated only if a candidate path may hard-link or alias an
+    /// undiscovered home credential file (e.g. `nlink > 1` on Unix).
+    discovered_subpaths: OnceLock<Vec<PathBuf>>,
 }
 
 impl SecretFloor {
-    fn for_home(home: &Path) -> Self {
-        Self::with_subpaths(home, SECRET_SUBPATHS)
+    fn for_home(home: &Path, workspaces: &[PathBuf]) -> Self {
+        let cleaned_home = home.clean();
+        let resolved_home = resolve_symlinks(&cleaned_home);
+        let folded_secrets = SECRET_SUBPATHS
+            .iter()
+            .map(|sub| name_folded(&cleaned_home.join(sub).clean()))
+            .collect();
+        let folded_home = name_folded(&cleaned_home);
+        let folded_resolved_home = resolved_home.as_deref().map(name_folded);
+        let folded_workspaces = collect_non_home_folded_workspaces(
+            workspaces,
+            &folded_home,
+            folded_resolved_home.as_deref(),
+        );
+        Self {
+            home: cleaned_home,
+            folded_home,
+            subpaths: SECRET_SUBPATHS,
+            folded_secrets,
+            match_patterns: true,
+            folded_workspaces,
+            discovered_subpaths: OnceLock::new(),
+        }
     }
 
+    #[cfg(test)]
     fn with_subpaths(home: &Path, subpaths: &'static [&'static str]) -> Self {
-        let home = home.clean();
+        let cleaned_home = home.clean();
         let folded_secrets = subpaths
             .iter()
-            .map(|sub| name_folded(&home.join(sub).clean()))
+            .map(|sub| name_folded(&cleaned_home.join(sub).clean()))
             .collect();
+        let folded_home = name_folded(&cleaned_home);
         Self {
-            home,
+            home: cleaned_home,
+            folded_home,
             subpaths,
             folded_secrets,
+            match_patterns: false,
+            folded_workspaces: Vec::new(),
+            discovered_subpaths: OnceLock::new(),
         }
     }
 
     fn contains(&self, cleaned: &Path) -> bool {
         let folded = name_folded(cleaned);
-        if self.folded_secrets.iter().any(|at| folded.starts_with(at)) {
+        let firmlink_stripped = strip_macos_firmlink_prefix(&folded);
+        if self.folded_secrets.iter().any(|at| {
+            folded.starts_with(at)
+                || firmlink_stripped
+                    .as_deref()
+                    .is_some_and(|stripped| stripped.starts_with(at))
+        }) {
             return true;
         }
 
         // Share work for common missing prefixes only within this decision.
         // The next candidate (even a sibling) gets fresh identities.
         let resolved_home = resolve_symlinks(&self.home);
+        let folded_resolved_home = resolved_home.as_deref().map(name_folded);
+        if self.match_patterns
+            && (matches_home_secret_pattern(
+                &folded,
+                &self.folded_home,
+                folded_resolved_home.as_deref(),
+                &self.folded_workspaces,
+            ) || firmlink_stripped.as_deref().is_some_and(|stripped| {
+                matches_home_secret_pattern(
+                    stripped,
+                    &self.folded_home,
+                    folded_resolved_home.as_deref(),
+                    &self.folded_workspaces,
+                )
+            }))
+        {
+            return true;
+        }
+
         let home_anchor = resolved_home.as_deref().and_then(entry_id);
         let mut top_missing: HashMap<&OsStr, bool> = HashMap::new();
         let mut anchors: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
-        for sub in self.subpaths {
+        for &sub in self.subpaths {
+            let sub_path = Path::new(sub);
             let entry = if let (Some(rhome), Some(hid)) = (&resolved_home, home_anchor) {
-                let first = Path::new(sub)
-                    .components()
-                    .next()
-                    .map(std::path::Component::as_os_str);
+                let first = sub_path.components().next().map(Component::as_os_str);
                 let missing = first.is_some_and(|name| {
                     *top_missing.entry(name).or_insert_with(|| {
                         matches!(
@@ -614,21 +829,106 @@ impl SecretFloor {
                     })
                 });
                 if missing {
-                    Some((hid, name_folded(Path::new(sub))))
+                    Some((hid, name_folded(sub_path)))
                 } else {
-                    resolve_symlinks(&rhome.join(sub))
+                    resolve_symlinks(&rhome.join(sub_path))
                         .and_then(|resolved| deepest_anchor(&resolved))
                 }
             } else {
-                resolve_symlinks(&self.home.join(sub))
+                resolve_symlinks(&self.home.join(sub_path))
                     .and_then(|resolved| deepest_anchor(&resolved))
             };
             if let Some((anchor, names)) = entry {
                 anchors.entry(anchor).or_default().push(names);
             }
         }
-        matches_current_anchors(cleaned, &anchors)
+        if matches_current_anchors(cleaned, &anchors) {
+            return true;
+        }
+
+        // Only scan `$HOME` for pattern-matched secrets on the rare path where
+        // `cleaned` could be a hard-link or volume/firmlink alias to one.
+        if self.match_patterns && may_hardlink_discovered_secret(cleaned) {
+            let discovered = self
+                .discovered_subpaths
+                .get_or_init(|| discover_home_secret_relative_paths(&self.home));
+            if !discovered.is_empty() {
+                let mut extra_anchors: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
+                let base = resolved_home.as_deref().unwrap_or(&self.home);
+                for sub in discovered {
+                    if let Some((anchor, names)) =
+                        resolve_symlinks(&base.join(sub)).and_then(|r| deepest_anchor(&r))
+                    {
+                        extra_anchors.entry(anchor).or_default().push(names);
+                    }
+                }
+                if matches_current_anchors(cleaned, &extra_anchors) {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
+}
+
+/// Whether `cleaned` could be a hard-link to an existing pattern-matched
+/// credential file under `home`. Regular single-link files outside `$HOME`
+/// (e.g. `/repo/.env`) return `false` so they never trigger a `$HOME` scan;
+/// macOS APFS firmlinks are handled directly in O(1) via
+/// [`strip_macos_firmlink_prefix`].
+fn may_hardlink_discovered_secret(cleaned: &Path) -> bool {
+    std::fs::symlink_metadata(cleaned)
+        .is_ok_and(|meta| meta.is_file() && cap_fs_ext::MetadataExt::nlink(&meta) > 1)
+}
+
+/// Strip a macOS APFS data-volume firmlink prefix (`/System/Volumes/Data/...`)
+/// case-insensitively so `/System/Volumes/Data/Users/u/.claude-code/x` maps to
+/// `/Users/u/.claude-code/x` for O(1) secret-floor matching.
+fn strip_macos_firmlink_prefix(folded: &Path) -> Option<PathBuf> {
+    let mut comps = folded.components();
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    let next_eq = |comps: &mut std::path::Components<'_>, expected: &str| {
+        matches!(
+            comps.next(),
+            Some(Component::Normal(s)) if s.to_string_lossy().eq_ignore_ascii_case(expected)
+        )
+    };
+    (next_eq(&mut comps, "system") && next_eq(&mut comps, "volumes") && next_eq(&mut comps, "data"))
+        .then(|| {
+            let mut out = PathBuf::from("/");
+            out.push(comps.as_path());
+            out
+        })
+}
+
+/// Collect folded representations of workspaces that are NOT `$HOME` itself
+/// (checking both lexical and symlink-resolved forms so a symlink pointing to
+/// `$HOME` cannot exempt credential files under `$HOME`).
+fn collect_non_home_folded_workspaces(
+    workspaces: &[PathBuf],
+    folded_home: &Path,
+    folded_resolved_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let is_home = |p: &Path| p == folded_home || folded_resolved_home == Some(p);
+    let mut out = Vec::new();
+    for root in workspaces {
+        let cleaned = root.clean();
+        let folded = name_folded(&cleaned);
+        let resolved_folded = resolve_symlinks(&cleaned).map(|r| name_folded(&r));
+        if is_home(&folded) || resolved_folded.as_deref().is_some_and(is_home) {
+            continue;
+        }
+        out.push(folded);
+        if let Some(rf) = resolved_folded {
+            if !out.contains(&rf) {
+                out.push(rf);
+            }
+        }
+    }
+    out
 }
 
 struct ReadChecker {
@@ -646,8 +946,9 @@ impl ReadChecker {
         roots: Vec<PathBuf>,
         home: Option<PathBuf>,
     ) -> Self {
-        let secret_floor = if read_mode == ReadMode::WorkspaceAndConfinedHome {
-            home.as_deref().map(SecretFloor::for_home)
+        let secret_floor = if read_mode.confines_secrets() {
+            home.as_deref()
+                .map(|home| SecretFloor::for_home(home, &roots))
         } else {
             None
         };
@@ -668,7 +969,13 @@ impl ReadChecker {
         match self.read_mode {
             ReadMode::Denied => false,
             ReadMode::Full => true,
-            ReadMode::Workspace => within_roots_cleaned(&cleaned, &self.roots),
+            ReadMode::Workspace => {
+                within_roots_cleaned(&cleaned, &self.roots)
+                    && !self
+                        .secret_floor
+                        .as_ref()
+                        .is_some_and(|floor| floor.contains(&cleaned))
+            }
             ReadMode::WorkspaceAndConfinedHome => match (&self.home, &self.secret_floor) {
                 (Some(home), Some(floor)) => {
                     (within_roots_cleaned(&cleaned, &self.roots) || cleaned.starts_with(home))
@@ -793,11 +1100,456 @@ fn entry_id(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
-/// Whether `path` falls under the credential floor in `home`, under any
-/// spelling of its names or at its symlink-resolved location.
-fn within_secret_subpath(path: &Path, home: &Path) -> bool {
+/// Secret-floor check for [`Policy::check_write`]: covers explicit
+/// [`SECRET_SUBPATHS`] and home credential filename/prefix patterns against
+/// both `home` and its symlink-resolved form, without scanning `$HOME`.
+fn within_secret_lexical(path: &Path, home: &Path, workspaces: &[PathBuf]) -> bool {
     let cleaned = path.clean();
-    SecretFloor::for_home(home).contains(&cleaned)
+    let cleaned_home = home.clean();
+    let resolved_home = resolve_symlinks(&cleaned_home);
+    let folded = name_folded(&cleaned);
+    let firmlink_stripped = strip_macos_firmlink_prefix(&folded);
+    let folded_home = name_folded(&cleaned_home);
+    let folded_resolved_home = resolved_home.as_deref().map(name_folded);
+
+    let matches_explicit = |cand: &Path| {
+        SECRET_SUBPATHS.iter().any(|sub| {
+            cand.starts_with(name_folded(&cleaned_home.join(sub).clean()))
+                || resolved_home
+                    .as_deref()
+                    .is_some_and(|rhome| cand.starts_with(name_folded(&rhome.join(sub).clean())))
+        })
+    };
+    if matches_explicit(&folded) || firmlink_stripped.as_deref().is_some_and(matches_explicit) {
+        return true;
+    }
+
+    let folded_workspaces = collect_non_home_folded_workspaces(
+        workspaces,
+        &folded_home,
+        folded_resolved_home.as_deref(),
+    );
+    matches_home_secret_pattern(
+        &folded,
+        &folded_home,
+        folded_resolved_home.as_deref(),
+        &folded_workspaces,
+    ) || firmlink_stripped.as_deref().is_some_and(|stripped| {
+        matches_home_secret_pattern(
+            stripped,
+            &folded_home,
+            folded_resolved_home.as_deref(),
+            &folded_workspaces,
+        )
+    })
+}
+
+/// Whether `path` falls under the credential floor in `home`, under any
+/// spelling of its names, by credential filename pattern, or at its
+/// symlink-resolved / hard-linked location.
+fn within_secret_subpath(path: &Path, home: &Path, workspaces: &[PathBuf]) -> bool {
+    let cleaned = path.clean();
+    SecretFloor::for_home(home, workspaces).contains(&cleaned)
+}
+
+/// Whether a case-folded filename matches a credential file pattern.
+///
+/// Covers private keys (`id_*` extensionless or key/backup extensions,
+/// `*.pem`, `*.key`, `*.p12`, `*.pfx`), environment files (`.env`, `.envrc`,
+/// and `.env.*` excluding safe templates), dot-prefixed credential stores
+/// (`.credentials*`, `.token*`, `.oauth*`, `.auth.*`), `auth.{json,yaml,yml,toml}`,
+/// and data/config files named `credentials*`, `token*` (excluding `tokenizer*`),
+/// or `oauth*`.
+pub(crate) fn is_secret_filename(folded_name: &str) -> bool {
+    if folded_name.is_empty() {
+        return false;
+    }
+
+    // `.env`, `.envrc`, and `.env.*` except well-known template files.
+    if folded_name == ".env" || folded_name == ".envrc" {
+        return true;
+    }
+    if let Some(rest) = folded_name.strip_prefix(".env.") {
+        let is_template = matches!(rest, "example" | "sample" | "template" | "dist")
+            || rest.ends_with(".example")
+            || rest.ends_with(".sample")
+            || rest.ends_with(".template")
+            || rest.ends_with(".dist");
+        return !is_template;
+    }
+
+    // `.credentials*`, `.token*`, `.oauth*`, and `auth` / `.auth` configs.
+    if folded_name.starts_with(".credentials")
+        || folded_name.starts_with(".token")
+        || folded_name.starts_with(".oauth")
+        || matches!(
+            folded_name,
+            "auth.json"
+                | ".auth.json"
+                | "auth.yaml"
+                | ".auth.yaml"
+                | "auth.yml"
+                | ".auth.yml"
+                | "auth.toml"
+                | ".auth.toml"
+        )
+    {
+        return true;
+    }
+
+    // Private key / certificate / keystore extensions.
+    if (folded_name.ends_with(".pem") && folded_name.len() > 4)
+        || (folded_name.ends_with(".key") && folded_name.len() > 4)
+        || (folded_name.ends_with(".p12") && folded_name.len() > 4)
+        || (folded_name.ends_with(".pfx") && folded_name.len() > 4)
+    {
+        return true;
+    }
+
+    let ext = folded_name
+        .rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, ext)| ext);
+
+    // SSH-style private keys (`id_rsa`, `id_ed25519`, `id_ed25519_sk`, etc.):
+    // extensionless or key/backup extensions only, avoiding false positives on
+    // `.pub`, `.json`, `.pdf`, `.png`, and source files.
+    if folded_name.starts_with("id_") && folded_name.len() > 3 && ext.is_none_or(is_ssh_key_ext) {
+        return true;
+    }
+
+    // `credentials`, `credentials.<data>`, `credentials[-_]*` (extensionless or
+    // data/config/secret extensions only, so `credentials.rs` is never matched).
+    if let Some(rest) = folded_name.strip_prefix("credentials") {
+        let valid_boundary = rest.is_empty()
+            || rest.starts_with('.')
+            || rest.starts_with('-')
+            || rest.starts_with('_');
+        if valid_boundary && ext.is_none_or(is_secret_data_ext) {
+            return true;
+        }
+    }
+
+    // `token*` (excluding `tokenizer*`) and `oauth*`, extensionless or with a
+    // data/config/secret extension.
+    !folded_name.starts_with("tokenizer")
+        && (folded_name.starts_with("token") || folded_name.starts_with("oauth"))
+        && ext.is_none_or(is_secret_data_ext)
+}
+
+fn is_ssh_key_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "ppk" | "priv" | "sk" | "bak" | "old" | "pem" | "key" | "p12" | "pfx"
+    )
+}
+
+fn is_secret_data_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "txt"
+            | "dat"
+            | "bin"
+            | "db"
+            | "sqlite"
+            | "sqlite3"
+            | "env"
+            | "secret"
+            | "store"
+            | "bak"
+            | "old"
+            | "xml"
+            | "properties"
+            | "key"
+            | "pem"
+            | "p12"
+            | "pfx"
+    )
+}
+
+/// Whether `folded_rel` (a case-folded path relative to `home`) falls inside a
+/// toolchain cache subtree skipped by pattern matching.
+fn in_pattern_skip_subtree(folded_rel: &Path) -> bool {
+    SECRET_SCAN_SKIP_SUBPATHS
+        .iter()
+        .any(|skip| folded_rel.starts_with(name_folded(Path::new(skip))))
+}
+
+/// Whether `folded` (a case-folded absolute path) matches any home credential
+/// pattern (top-level prefixes such as `.claude*`, credential filenames inside
+/// dot-directories / app-support directories / home top-level, or credential
+/// filenames anywhere under `home` outside non-home workspace roots).
+fn matches_home_secret_pattern(
+    folded: &Path,
+    folded_home: &Path,
+    folded_resolved_home: Option<&Path>,
+    folded_workspaces: &[PathBuf],
+) -> bool {
+    let rel = folded
+        .strip_prefix(folded_home)
+        .ok()
+        .or_else(|| folded_resolved_home.and_then(|rhome| folded.strip_prefix(rhome).ok()));
+    let Some(rel) = rel else {
+        return false;
+    };
+
+    let mut comps = rel.components();
+    let Some(Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    let first_str = first.to_string_lossy();
+
+    // Top-level `$HOME/.claude*` (directory or file, e.g. `.claude.json.backup`).
+    if SECRET_HOME_TOP_PREFIXES
+        .iter()
+        .any(|prefix| first_str.starts_with(prefix))
+    {
+        return true;
+    }
+
+    if in_pattern_skip_subtree(rel) {
+        return false;
+    }
+
+    let Some(leaf) = rel.file_name() else {
+        return false;
+    };
+    let leaf_str = leaf.to_string_lossy();
+    if !is_secret_filename(&leaf_str) {
+        return false;
+    }
+
+    // Always block credential filenames directly in `$HOME`, inside any
+    // `$HOME/.<dotdir>/...`, or inside desktop app-support directories, even
+    // when `$HOME` itself is opened as a workspace.
+    let is_top_level = comps.next().is_none();
+    let is_home_dotdir = first_str.starts_with('.');
+    let is_app_support = SECRET_APP_SUPPORT_DIRS
+        .iter()
+        .any(|dir| rel.starts_with(name_folded(Path::new(dir))));
+    if is_top_level || is_home_dotdir || is_app_support {
+        return true;
+    }
+
+    // Outside those home-config locations, still block credential filenames
+    // under `$HOME` unless the path sits inside a non-home workspace root.
+    let in_non_home_workspace = folded_workspaces.iter().any(|ws| {
+        ws != folded_home && folded_resolved_home != Some(ws.as_path()) && folded.starts_with(ws)
+    });
+    !in_non_home_workspace
+}
+
+/// Deterministic, bounded BFS scan of `$HOME` top-level entries,
+/// dot-directories, and desktop app-support directories for existing
+/// pattern-matched credential files.
+///
+/// Follows directory symlinks (with `(dev, ino)` cycle detection) so
+/// dotfiles-managed `~/.config` or `~/.mytool` links are covered. Used to
+/// populate concrete paths for kernel sandboxes (`secret_paths`), unlink
+/// protection, and lazy hard-link / firmlink matching.
+fn discover_home_secret_relative_paths(home: &Path) -> Vec<PathBuf> {
+    const MAX_TOP_ENTRIES: usize = 1024;
+    const MAX_ENTRIES_PER_DOTDIR: usize = 512;
+    const MAX_ENTRIES_PER_APP_SUPPORT: usize = 2048;
+    const MAX_TOTAL_DOTDIR_ENTRIES: usize = 6144;
+    const MAX_FOUND: usize = 256;
+    const MAX_DOTDIR_DEPTH: usize = 3;
+    const MAX_APPSUPPORT_DEPTH: usize = 3;
+
+    let mut found = Vec::new();
+    let mut seen_dirs: HashSet<(u64, u64)> = HashSet::new();
+
+    if let Some(id) = resolve_symlinks(home).as_deref().and_then(entry_id) {
+        seen_dirs.insert(id);
+    }
+
+    let explicit_folded: Vec<PathBuf> = SECRET_SUBPATHS
+        .iter()
+        .map(|s| name_folded(Path::new(s)))
+        .collect();
+    let already_explicit = |rel: &Path| {
+        let f = name_folded(rel);
+        explicit_folded.iter().any(|e| f.starts_with(e))
+    };
+
+    let mut dotdir_roots: Vec<PathBuf> = Vec::new();
+    for entry in read_sorted_dir(home).into_iter().take(MAX_TOP_ENTRIES) {
+        if found.len() >= MAX_FOUND {
+            break;
+        }
+        let name = entry.file_name();
+        let rel = PathBuf::from(&name);
+        if already_explicit(&rel) {
+            continue;
+        }
+        let folded_name = name_folded(&rel).to_string_lossy().into_owned();
+        if SECRET_HOME_TOP_PREFIXES
+            .iter()
+            .any(|prefix| folded_name.starts_with(prefix))
+        {
+            found.push(rel);
+            continue;
+        }
+        let full = home.join(&rel);
+        let is_dir = std::fs::metadata(&full).is_ok_and(|m| m.is_dir());
+        if is_dir {
+            if folded_name.starts_with('.')
+                && !in_pattern_skip_subtree(&PathBuf::from(&folded_name))
+            {
+                dotdir_roots.push(rel);
+            }
+        } else if is_secret_filename(&folded_name) {
+            found.push(rel);
+        }
+    }
+
+    // Scan desktop app-support directories with their own dedicated budget so
+    // large dotdirs can never starve them.
+    for app_dir in SECRET_APP_SUPPORT_DIRS {
+        if found.len() >= MAX_FOUND {
+            break;
+        }
+        let rel = PathBuf::from(app_dir);
+        if std::fs::metadata(home.join(&rel)).is_ok_and(|m| m.is_dir()) {
+            bfs_secret_subtree(
+                home,
+                rel,
+                MAX_APPSUPPORT_DEPTH,
+                MAX_ENTRIES_PER_APP_SUPPORT,
+                &already_explicit,
+                &mut seen_dirs,
+                &mut found,
+                MAX_FOUND,
+            );
+        }
+    }
+
+    // Scan each top-level dotdir with a per-root cap so one noisy dotdir
+    // (e.g. `.local` or `.config`) cannot starve later dotdirs.
+    let mut dotdir_budget_left = MAX_TOTAL_DOTDIR_ENTRIES;
+    for rel in dotdir_roots {
+        if dotdir_budget_left == 0 || found.len() >= MAX_FOUND {
+            break;
+        }
+        let cap = MAX_ENTRIES_PER_DOTDIR.min(dotdir_budget_left);
+        let used = bfs_secret_subtree(
+            home,
+            rel,
+            MAX_DOTDIR_DEPTH,
+            cap,
+            &already_explicit,
+            &mut seen_dirs,
+            &mut found,
+            MAX_FOUND,
+        );
+        dotdir_budget_left = dotdir_budget_left.saturating_sub(used);
+    }
+
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bfs_secret_subtree<F>(
+    home: &Path,
+    root_rel: PathBuf,
+    max_depth: usize,
+    max_entries: usize,
+    already_explicit: &F,
+    seen_dirs: &mut HashSet<(u64, u64)>,
+    found: &mut Vec<PathBuf>,
+    max_found: usize,
+) -> usize
+where
+    F: Fn(&Path) -> bool,
+{
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    enqueue_unseen_dir(
+        &home.join(&root_rel),
+        root_rel,
+        max_depth,
+        seen_dirs,
+        &mut queue,
+    );
+    let mut visited = 0;
+    while let Some((rel_dir, depth_left)) = queue.pop_front() {
+        if depth_left == 0 || visited >= max_entries || found.len() >= max_found {
+            continue;
+        }
+        for entry in read_sorted_dir(&home.join(&rel_dir)) {
+            if visited >= max_entries || found.len() >= max_found {
+                break;
+            }
+            visited += 1;
+            let rel = rel_dir.join(entry.file_name());
+            if already_explicit(&rel) {
+                continue;
+            }
+            let folded_rel = name_folded(&rel);
+            if in_pattern_skip_subtree(&folded_rel) {
+                continue;
+            }
+            let folded_name = name_folded(Path::new(&entry.file_name()))
+                .to_string_lossy()
+                .into_owned();
+            if is_skipped_scan_dir(&folded_name) {
+                continue;
+            }
+            let full = home.join(&rel);
+            let is_dir = std::fs::metadata(&full).is_ok_and(|m| m.is_dir());
+            if is_dir {
+                if depth_left > 1 {
+                    enqueue_unseen_dir(&full, rel, depth_left - 1, seen_dirs, &mut queue);
+                }
+            } else if is_secret_filename(&folded_name) {
+                found.push(rel);
+            }
+        }
+    }
+    visited
+}
+
+fn enqueue_unseen_dir(
+    full: &Path,
+    rel: PathBuf,
+    depth: usize,
+    seen_dirs: &mut HashSet<(u64, u64)>,
+    queue: &mut VecDeque<(PathBuf, usize)>,
+) {
+    if let Some(id) = resolve_symlinks(full).as_deref().and_then(entry_id) {
+        if seen_dirs.insert(id) {
+            queue.push_back((rel, depth));
+        }
+    }
+}
+
+fn read_sorted_dir(dir: &Path) -> Vec<std::fs::DirEntry> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    entries
+}
+
+fn is_skipped_scan_dir(folded_name: &str) -> bool {
+    matches!(
+        folded_name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | "extensions"
+            | "venv"
+            | ".venv"
+            | "__pycache__"
+            | "site-packages"
+    )
 }
 
 /// The trap files of a root that IS a git dir itself.
@@ -836,56 +1588,64 @@ where
 /// the final component is kept, matching the path the kernel sees for an
 /// unlink, so callers can emit each path verbatim as a literal deny.
 #[cfg_attr(windows, allow(dead_code))]
-fn enumerate_unlink_policy_denied_paths<P>(root: P) -> impl Iterator<Item = PathBuf>
-where
-    P: AsRef<Path>,
-{
-    let root = root.as_ref();
-    let mut return_set: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut add_to_return_set = |candidate: PathBuf| {
-        // Skip what does not exist; a dangling symlink is still an entry.
-        if std::fs::symlink_metadata(&candidate).is_err() {
-            return false;
-        }
+fn add_unlink_denied_entry(return_set: &mut BTreeSet<PathBuf>, candidate: PathBuf) {
+    // Skip what does not exist; a dangling symlink is still an entry.
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return;
+    }
 
-        // Resolve the parent, keep the leaf, matching
-        // `confined_write_handle`: the kernel resolves everything above an
-        // entry but unlinks it as named (`/var` is really `/private/var`).
-        let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) else {
-            return false;
-        };
-
-        resolve_symlinks(parent).is_some_and(|parent| {
-            return_set.insert(parent.join(name));
-            true
-        })
+    // Resolve the parent, keep the leaf, matching `confined_write_handle`:
+    // the kernel resolves everything above an entry but unlinks it as named
+    // (`/var` is really `/private/var`).
+    let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) else {
+        return;
     };
 
+    if let Some(parent) = resolve_symlinks(parent) {
+        return_set.insert(parent.join(name));
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn collect_workspace_unlink_denied_paths(root: &Path, return_set: &mut BTreeSet<PathBuf>) {
     for subpath in UNMOVABLE_DIR_SUBPATHS.iter() {
         // A rename is an unlink of the entry, so guard the entry itself and
         // every directory enclosing it (the last is `""`, i.e. `root`):
         // `mv .git .git-moved` would otherwise leave the traps naming a path
-        // that no longer exists. The entry's own deny is redundant for a write
-        // trap but not for a read-denied secret.
+        // that no longer exists.
         for subpath_ans in Path::new(subpath).ancestors() {
-            let candidate = root.join(subpath_ans);
-            add_to_return_set(candidate);
+            add_unlink_denied_entry(return_set, root.join(subpath_ans));
         }
     }
+}
 
-    // `~/P` where `P in SECRET_SUBPATHS` are also protected. This is for
-    // when user opened the directory that includes whole home directory
-    // as a workspace.
+#[cfg(all(test, not(windows)))]
+fn collect_home_secret_unlink_denied_paths(home: &Path, return_set: &mut BTreeSet<PathBuf>) {
+    // `~/P` where `P in SECRET_SUBPATHS` (or discovered pattern secrets) are
+    // also protected when the workspace includes the home directory.
+    for subpath in SECRET_SUBPATHS.iter() {
+        for subpath_ans in Path::new(subpath).ancestors() {
+            add_unlink_denied_entry(return_set, home.join(subpath_ans));
+        }
+    }
+    for rel in discover_home_secret_relative_paths(home) {
+        for subpath_ans in rel.ancestors() {
+            add_unlink_denied_entry(return_set, home.join(subpath_ans));
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+fn enumerate_unlink_policy_denied_paths<P>(root: P) -> impl Iterator<Item = PathBuf>
+where
+    P: AsRef<Path>,
+{
+    let mut set = BTreeSet::new();
+    collect_workspace_unlink_denied_paths(root.as_ref(), &mut set);
     if let Some(home) = dirs::home_dir() {
-        for subpath in SECRET_SUBPATHS.iter() {
-            for subpath_ans in Path::new(subpath).ancestors() {
-                let candidate = home.join(subpath_ans);
-                add_to_return_set(candidate);
-            }
-        }
+        collect_home_secret_unlink_denied_paths(&home, &mut set);
     }
-
-    return_set.into_iter()
+    set.into_iter()
 }
 
 #[cfg(test)]
@@ -1640,5 +2400,276 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn secret_floor_blocks_additional_credential_stores_and_patterns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = resolve_symlinks(tmp.path()).unwrap();
+        let ws = home.join("projects/app");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let check = |path: &Path| {
+            ReadMode::WorkspaceAndConfinedHome.check_under_home(path, [&ws], Some(home.clone()))
+        };
+
+        // Explicit credential stores added for #198.
+        for rel in [
+            ".ssh/akasakariko_commit_signing",
+            ".ssh/known_hosts",
+            ".ssh/id_ed25519",
+            ".codex/auth.json",
+            ".dsh/.credentials.yaml",
+            ".dsh/.env",
+            ".claude.json",
+            ".claude.json.backup",
+            ".claude-code/session.json",
+            ".claude/settings.json",
+            ".config/opencode/config.json",
+            "Library/Application Support/Claude/claude_desktop_config.json",
+            ".zsh_history",
+            ".bash_history",
+        ] {
+            assert!(!check(&home.join(rel)), "expected denied: {rel}");
+        }
+
+        // Pattern-matched credentials in unknown home dotdirs, app support, and home top-level.
+        for rel in [
+            ".custom-tool/.env",
+            ".custom-tool/.env.production",
+            ".custom-tool/.credentials.yaml",
+            ".custom-tool/auth.json",
+            ".custom-tool/token.json",
+            ".custom-tool/token.v2.json",
+            ".custom-tool/oauth_tokens.yaml",
+            ".custom-tool/oauth.prod.yaml",
+            ".custom-tool/credentials-prod.json",
+            ".custom-tool/auth.yaml",
+            ".custom-tool/.envrc",
+            ".custom-tool/id_rsa",
+            ".custom-tool/private.key",
+            ".custom-tool/client.pem",
+            "Library/Application Support/SomeApp/auth.json",
+            "Library/Application Support/SomeApp/token.json",
+            "keys/id_ed25519",
+            "my-cert.pem",
+            ".env",
+        ] {
+            assert!(!check(&home.join(rel)), "expected pattern-denied: {rel}");
+        }
+
+        // Non-secret files, templates, public keys, skills, and project source files stay readable.
+        for rel in [
+            ".sakana/skills/demo/SKILL.md",
+            ".custom-tool/.env.example",
+            ".custom-tool/.env.prod.dist",
+            ".custom-tool/id_ed25519.pub",
+            ".custom-tool/id_map.json",
+            ".custom-tool/id_scan.pdf",
+            ".custom-tool/tokenizer.json",
+            ".cargo/registry/src/some-crate/cert.pem",
+            "projects/app/src/credentials.rs",
+            "projects/app/src/tokenizer.rs",
+            "projects/app/src/oauth.ts",
+            "projects/app/.env.example",
+            "projects/app/tests/fixture.pem",
+        ] {
+            assert!(check(&home.join(rel)), "expected allowed: {rel}");
+        }
+    }
+
+    #[test]
+    fn workspace_read_mode_enforces_secret_floor_when_workspace_includes_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = resolve_symlinks(tmp.path()).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(home.join(".codex/auth.json"), "secret").unwrap();
+        std::fs::create_dir_all(home.join(".custom")).unwrap();
+        std::fs::write(home.join(".custom/.env"), "API_KEY=1").unwrap();
+        std::fs::write(home.join("README.md"), "ok").unwrap();
+
+        let checker = ReadChecker::new(
+            ReadMode::Workspace,
+            false,
+            vec![home.clone()],
+            Some(home.clone()),
+        );
+        assert!(ReadMode::Workspace.check_under_home(
+            home.join("README.md"),
+            [&home],
+            Some(home.clone())
+        ));
+        assert!(checker.check(&home.join("README.md")));
+
+        for secret in [".codex/auth.json", ".custom/.env", ".ssh/id_ed25519"] {
+            assert!(
+                !ReadMode::Workspace.check_under_home(
+                    home.join(secret),
+                    [&home],
+                    Some(home.clone())
+                ),
+                "Workspace mode check_under_home must deny {secret}"
+            );
+            assert!(
+                !checker.check(&home.join(secret)),
+                "Workspace mode ReadChecker must deny {secret}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovered_home_secrets_are_included_in_secret_paths_and_hardlink_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = resolve_symlinks(tmp.path()).unwrap();
+        let ws = home.join("projects/app");
+        std::fs::create_dir_all(home.join(".unknown-cli")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let secret = home.join(".unknown-cli/auth.json");
+        std::fs::write(&secret, r#"{"token":"x"}"#).unwrap();
+        let hardlink = ws.join("disguised.txt");
+        std::fs::hard_link(&secret, &hardlink).unwrap();
+
+        let p = Policy::workspace_write([ws.clone()]);
+        let paths = p.secret_paths(Some(&home));
+        assert!(
+            paths.contains(&secret),
+            "discovered secret must be in secret_paths: {paths:?}"
+        );
+        assert!(
+            !ReadMode::WorkspaceAndConfinedHome.check_under_home(&hardlink, [&ws], Some(home)),
+            "hardlink to discovered secret must be denied"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_home_secrets_follows_symlinked_dotdirs_without_looping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_raw = tmp.path().join("home");
+        std::fs::create_dir_all(&home_raw).unwrap();
+        let home = resolve_symlinks(&home_raw).unwrap();
+        let dotfiles = tmp.path().join("dotfiles/mytool");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("auth.json"), "{}").unwrap();
+        // Symlinked dotdir + intentional loop back to home.
+        std::os::unix::fs::symlink(&dotfiles, home.join(".mytool")).unwrap();
+        std::os::unix::fs::symlink(&home, dotfiles.join("loop")).unwrap();
+
+        let p = Policy::workspace_write([tmp.path().to_path_buf()]);
+        let paths = p.secret_paths(Some(&home));
+        assert!(
+            paths.contains(&home.join(".mytool/auth.json")),
+            "symlinked dotdir secret must be discovered: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn firmlink_path_to_claude_prefix_subtree_is_denied_in_o1() {
+        let home = PathBuf::from("/Users/alice");
+        let ws = PathBuf::from("/Users/alice/projects/app");
+        let floor = SecretFloor::for_home(&home, &[ws]);
+        assert!(
+            floor.contains(Path::new(
+                "/System/Volumes/Data/Users/alice/.claude-code/sessions/data.json"
+            )),
+            "firmlinked .claude-code descendant must be denied"
+        );
+        assert!(
+            floor.contains(Path::new(
+                "/System/Volumes/Data/Users/alice/.custom/auth.json"
+            )),
+            "firmlinked pattern secret must be denied"
+        );
+        assert!(
+            !floor.contains(Path::new(
+                "/System/Volumes/Data/Users/alice/projects/app/tests/fixture.pem"
+            )),
+            "firmlinked workspace fixture must remain allowed"
+        );
+    }
+
+    #[test]
+    fn noisy_early_dotdir_does_not_starve_later_dotdirs_or_app_support() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = resolve_symlinks(tmp.path()).unwrap();
+        let noisy = home.join(".aaa_noisy");
+        std::fs::create_dir_all(&noisy).unwrap();
+        for i in 0..600 {
+            std::fs::write(noisy.join(format!("file_{i:04}.txt")), "x").unwrap();
+        }
+        std::fs::create_dir_all(home.join(".zzz_secret")).unwrap();
+        std::fs::write(home.join(".zzz_secret/auth.json"), "{}").unwrap();
+        std::fs::create_dir_all(home.join("Library/Application Support/MyApp")).unwrap();
+        std::fs::write(
+            home.join("Library/Application Support/MyApp/token.json"),
+            "{}",
+        )
+        .unwrap();
+
+        let p = Policy::workspace_write([tmp.path().to_path_buf()]);
+        let paths = p.secret_paths(Some(&home));
+        assert!(
+            paths.contains(&home.join(".zzz_secret/auth.json")),
+            "later dotdir secret must not be starved: {paths:?}"
+        );
+        assert!(
+            paths.contains(&home.join("Library/Application Support/MyApp/token.json")),
+            "app-support secret must not be starved: {paths:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_workspace_pointing_to_home_does_not_exempt_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_raw = tmp.path().join("home");
+        std::fs::create_dir_all(home_raw.join("keys")).unwrap();
+        let home = resolve_symlinks(&home_raw).unwrap();
+        let home_link = tmp.path().join("home_link");
+        std::os::unix::fs::symlink(&home, &home_link).unwrap();
+
+        let floor = SecretFloor::for_home(&home, std::slice::from_ref(&home_link));
+        assert!(
+            floor.contains(&home.join("keys/id_ed25519")),
+            "symlinked workspace pointing to home must not exempt ~/keys/id_ed25519"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unlink_denied_paths_with_secrets_only_pins_home_when_workspace_overlaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_raw = tmp.path().join("home");
+        let outside_ws_raw = tmp.path().join("other_repo");
+        std::fs::create_dir_all(home_raw.join(".codex")).unwrap();
+        std::fs::write(home_raw.join(".codex/auth.json"), "{}").unwrap();
+        std::fs::create_dir_all(&outside_ws_raw).unwrap();
+        let home = resolve_symlinks(&home_raw).unwrap();
+        let outside_ws = resolve_symlinks(&outside_ws_raw).unwrap();
+
+        let p_outside = Policy::workspace_write([outside_ws]).with_home(home.clone());
+        let secrets = p_outside.secret_paths(Some(&home));
+        let denied_outside = p_outside.unlink_denied_paths_with_secrets(Some(&home), &secrets);
+        assert!(
+            !denied_outside.contains(&home.join(".codex")),
+            "non-overlapping workspace should not pin home secret dirs"
+        );
+
+        let proj_under_home = home.join("projects/app");
+        std::fs::create_dir_all(&proj_under_home).unwrap();
+        let p_proj = Policy::workspace_write([proj_under_home]).with_home(home.clone());
+        let denied_proj = p_proj.unlink_denied_paths_with_secrets(Some(&home), &secrets);
+        assert!(
+            !denied_proj.contains(&home.join(".codex")),
+            "project subdir under home should not pin sibling ~/.codex"
+        );
+
+        let p_home = Policy::workspace_write([home.clone()]).with_home(home.clone());
+        let denied_home = p_home.unlink_denied_paths_with_secrets(Some(&home), &secrets);
+        assert!(
+            denied_home.contains(&home.join(".codex")),
+            "home workspace must pin home secret dirs"
+        );
     }
 }

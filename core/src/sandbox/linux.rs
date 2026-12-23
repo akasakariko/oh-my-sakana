@@ -124,7 +124,8 @@ fn build_command(
     program: &str,
     environment: Environment,
 ) -> anyhow::Result<Command> {
-    let ruleset = landlock::ruleset(policy, home)?;
+    let secrets = policy.secret_paths(home);
+    let ruleset = landlock::ruleset_with_secrets(policy, home, &secrets)?;
     let exposed = exposed(policy).context("refusing to run: cannot check the sandbox")?;
     anyhow::ensure!(
         environment != Environment::Isolated || exposed.is_none(),
@@ -135,7 +136,7 @@ fn build_command(
     }
     // No descriptor: this kernel has no Landlock, and nothing would be enforced.
     let ruleset = Option::<OwnedFd>::from(ruleset).context("no Landlock ruleset was made")?;
-    bwrap::confine(policy, cwd, ruleset, program, environment)
+    bwrap::confine(policy, home, &secrets, cwd, ruleset, program, environment)
         .context("refusing to run: cannot build the sandbox")
 }
 

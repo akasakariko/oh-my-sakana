@@ -766,4 +766,253 @@ mod tests {
         validate_utf8_chunk(&mut pending, &[0xC3]).unwrap();
         assert!(validate_utf8_chunk(&mut pending, &[0xA9, 0x80]).is_err());
     }
+
+    #[tokio::test]
+    async fn read_file_and_write_file_enforce_secret_floor() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let home = fake_home.path().to_path_buf();
+        let ws = tempfile::tempdir().unwrap();
+
+        // Real existing files: positive controls in both workspace and fake home.
+        let ok_file = ws.path().join("notes.txt");
+        std::fs::write(&ok_file, "hello").unwrap();
+        let home_ok_file = home.join("public_note.txt");
+        std::fs::write(&home_ok_file, "home-ok").unwrap();
+
+        // Real existing secret files inside fake home so denials cannot pass vacuously.
+        let real_secrets = [
+            ".ssh/id_ed25519",
+            ".codex/auth.json",
+            ".dsh/.credentials.yaml",
+            ".dsh/.env",
+            ".claude.json",
+            ".config/opencode/config.json",
+            ".unknown-tool/auth.json",
+            ".unknown-tool/token.v2.json",
+            "Library/Application Support/Claude/claude_desktop_config.json",
+        ];
+        for rel in real_secrets {
+            let p = home.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, "SUPER_SECRET").unwrap();
+        }
+
+        let policy = Policy::workspace_write([home.clone(), ws.path().to_path_buf()])
+            .with_home(home.clone());
+
+        // Positive controls: workspace file and non-secret home file are readable/writable.
+        let read_ok = read_file(tool_args(
+            &serde_json::json!({ "path": ok_file }).to_string(),
+            ws.path(),
+            &policy,
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read_ok.output, "hello");
+
+        let home_read_ok = read_file(tool_args(
+            &serde_json::json!({ "path": home_ok_file }).to_string(),
+            &home,
+            &policy,
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(home_read_ok.output, "home-ok");
+
+        let write_ok = write_file(tool_args(
+            &serde_json::json!({ "path": "out.txt", "content": "ok" }).to_string(),
+            ws.path(),
+            &policy,
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap();
+        assert!(write_ok.output.contains("wrote 2 bytes"));
+
+        // Positive control for a project workspace under `$HOME`: test fixtures and
+        // source files named `credentials.rs` or `fixture.pem` remain readable.
+        let proj = home.join("projects/app");
+        std::fs::create_dir_all(proj.join("tests")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("tests/fixture.pem"), "TEST-CERT").unwrap();
+        std::fs::write(proj.join("src/credentials.rs"), "pub fn ok() {}").unwrap();
+        let proj_policy = Policy::workspace_write([proj.clone()]).with_home(home.clone());
+        for rel in ["tests/fixture.pem", "src/credentials.rs"] {
+            let res = read_file(tool_args(
+                &serde_json::json!({ "path": proj.join(rel) }).to_string(),
+                &proj,
+                &proj_policy,
+                &nocancel(),
+                AgentState::test_default(LlmClient::new_null()),
+            ))
+            .await
+            .unwrap();
+            assert!(
+                !res.output.is_empty(),
+                "{rel} in project should be readable"
+            );
+        }
+
+        // Negative controls: explicit stores, pattern matches, case variants, and `..` traversal.
+        for rel in [
+            ".ssh/id_ed25519",
+            ".SSH/ID_ED25519",
+            ".codex/auth.json",
+            ".dsh/.credentials.yaml",
+            ".dsh/.env",
+            ".claude.json",
+            ".config/opencode/config.json",
+            ".unknown-tool/auth.json",
+            ".unknown-tool/token.v2.json",
+            "Library/Application Support/Claude/claude_desktop_config.json",
+            ".unknown-tool/../.codex/auth.json",
+        ] {
+            assert_fs_tools_deny(&home.join(rel), &home, &policy, rel).await;
+        }
+    }
+
+    async fn assert_fs_tools_deny(target: &Path, cwd: &Path, policy: &Policy, label: &str) {
+        let path_args = serde_json::json!({ "path": target }).to_string();
+        let write_args = serde_json::json!({ "path": target, "content": "nope" }).to_string();
+        for (name, res) in [
+            (
+                "read_file",
+                read_file(tool_args(
+                    &path_args,
+                    cwd,
+                    policy,
+                    &nocancel(),
+                    AgentState::test_default(LlmClient::new_null()),
+                ))
+                .await,
+            ),
+            (
+                "read_image",
+                read_image(tool_args(
+                    &path_args,
+                    cwd,
+                    policy,
+                    &nocancel(),
+                    AgentState::test_default(LlmClient::new_null()),
+                ))
+                .await,
+            ),
+            (
+                "write_file",
+                write_file(tool_args(
+                    &write_args,
+                    cwd,
+                    policy,
+                    &nocancel(),
+                    AgentState::test_default(LlmClient::new_null()),
+                ))
+                .await,
+            ),
+        ] {
+            let err = res.unwrap_err();
+            assert!(
+                err.to_string().contains("denied"),
+                "{name} should deny {label}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_project_write_and_symlinks_enforce_secret_floor() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let home = fake_home.path().to_path_buf();
+        let ws = tempfile::tempdir().unwrap();
+
+        // Create real files inside fake home (both a secret and a non-secret control).
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let secret_file = home.join(".codex/auth.json");
+        std::fs::write(&secret_file, "SECRET_TOKEN").unwrap();
+        let public_file = home.join("public.txt");
+        std::fs::write(&public_file, "PUBLIC_OK").unwrap();
+
+        let policy = Policy::workspace_write([home.clone(), ws.path().to_path_buf()])
+            .with_home(home.clone());
+
+        // Positive control: fixed_project_write succeeds for a normal file in home.
+        let fixed_ok = write_file(tool_args(
+            &serde_json::json!({
+                "path": "allowed.txt",
+                "content": "ok",
+                "fixed_project_path": true
+            })
+            .to_string(),
+            &home,
+            &policy,
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap();
+        assert!(fixed_ok.output.contains("wrote 2 bytes"));
+
+        // Negative control: fixed_project_write denies writing to a secret file.
+        let fixed_err = write_file(tool_args(
+            &serde_json::json!({
+                "path": ".codex/auth.json",
+                "content": "nope",
+                "fixed_project_path": true
+            })
+            .to_string(),
+            &home,
+            &policy,
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            fixed_err.to_string().contains("denied"),
+            "fixed_project_write should deny .codex/auth.json, got: {fixed_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&secret_file).unwrap(),
+            "SECRET_TOKEN"
+        );
+
+        // Symlink inside workspace pointing to a real existing home secret is denied,
+        // while a symlink to a real non-secret home file succeeds.
+        #[cfg(unix)]
+        {
+            let ok_link = ws.path().join("public-link");
+            std::os::unix::fs::symlink(&public_file, &ok_link).unwrap();
+            let ok_res = read_file(tool_args(
+                &serde_json::json!({ "path": ok_link }).to_string(),
+                ws.path(),
+                &policy,
+                &nocancel(),
+                AgentState::test_default(LlmClient::new_null()),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(ok_res.output, "PUBLIC_OK");
+
+            let secret_link = ws.path().join("codex-link");
+            std::os::unix::fs::symlink(&secret_file, &secret_link).unwrap();
+            let err = read_file(tool_args(
+                &serde_json::json!({ "path": secret_link }).to_string(),
+                ws.path(),
+                &policy,
+                &nocancel(),
+                AgentState::test_default(LlmClient::new_null()),
+            ))
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("denied"),
+                "symlink to existing secret should be denied, got: {err}"
+            );
+        }
+    }
 }
