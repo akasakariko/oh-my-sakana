@@ -152,6 +152,17 @@ impl App {
         }
     }
 
+    pub(in crate::tui) fn plan_start_blocked(&mut self, task: String, error: &anyhow::Error) {
+        // A hotkey never consumes the composer. For a submitted inline task,
+        // give back the command when it would not replace a newer draft.
+        if !task.is_empty() && self.composer.is_empty() {
+            self.composer.set(format!("/plan {task}"));
+        }
+        self.note(format!(
+            "· Could not enter Plan mode: {error:#}. No task sent; current mode unchanged."
+        ));
+    }
+
     /// A new turn/attempt/segment invalidates an earlier candidate. A stream
     /// without its final message is still displayed, but never approved.
     pub(super) fn accept_plan_event(&mut self, msg: &EventMsg, matches_active: bool) -> bool {

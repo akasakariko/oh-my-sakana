@@ -443,6 +443,37 @@ impl Conversation {
         Ok(())
     }
 
+    /// Enter the built-in read-only planner without releasing this session's
+    /// writer. Refusal leaves the original conversation active and sends no
+    /// input. The frontend must own submissions for the whole transition.
+    pub async fn begin_planning(&mut self) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context as _};
+
+        let current = self.session.upgrade().context("the session has ended")?;
+        ensure!(!current.agent_state.planning, "already in Plan mode");
+        ensure!(
+            matches!(current.agent_state.ui_kind(), crate::agent::UiKind::Cli)
+                && current.agent_state.parent_agent().is_none()
+                && current
+                    .agent_state
+                    .policy()
+                    .check_read(current.agent_state.cwd()),
+            "Plan is unavailable for this session profile"
+        );
+        ensure!(
+            !current.is_busy() && current.queue.lock().unwrap().is_empty(),
+            "the conversation is not idle"
+        );
+        let (agent, engine, rx_event) =
+            Self::prepare_agent(current.agent_state.planner_for_current_session())?;
+        let handoff = Self::prepare_agent_handoff(current, agent)?;
+        // The handoff holds an Arc to the current session and locked writer.
+        // All fallible checks precede shutdown; this never reopens a path.
+        self.shutdown().await;
+        *self = Self::launch(handoff(), engine, rx_event);
+        Ok(())
+    }
+
     /// Replace the idle planner only after its investigation is recoverable.
     /// The same-session path transfers the live history and locked writer
     /// without ever reopening the transcript or releasing the lock.
@@ -825,6 +856,54 @@ mod handoff_tests {
             enabled: false,
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn begin_planning_keeps_writer_and_refusal_keeps_the_bound_session() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let state = AgentState::new(LlmClient::new_null(), cwd)
+            .with_policy(crate::policy::Policy::read_only([cwd.to_owned()]))
+            .with_ui_kind(&crate::agent::UiKind::Cli)
+            .with_session_store(Arc::new(super::super::store::SessionStore::in_memory()));
+        let mut convo = Conversation::spawn(state).unwrap();
+        let id = convo.session_id().to_owned();
+        let writer = Arc::downgrade(&convo.session.upgrade().unwrap().transcript);
+        convo.begin_planning().await.unwrap();
+        let planner = convo.session.upgrade().unwrap();
+        assert!(planner.agent_state.planning);
+        assert_eq!(planner.agent_state.cwd(), cwd);
+        assert_eq!(convo.session_id(), id);
+        assert!(Weak::ptr_eq(&writer, &Arc::downgrade(&planner.transcript)));
+        assert!(convo.begin_planning().await.is_err());
+        assert!(Arc::ptr_eq(&planner, &convo.session.upgrade().unwrap()));
+        assert!(!planner.is_busy() && planner.queue.lock().unwrap().is_empty());
+        drop(planner);
+        convo.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn begin_planning_refuses_an_ineligible_profile_without_rebinding() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        for (ui, policy) in [
+            (
+                crate::agent::UiKind::Unknown,
+                crate::policy::Policy::read_only([cwd.to_owned()]),
+            ),
+            (crate::agent::UiKind::Cli, crate::policy::Policy::strict()),
+        ] {
+            let agent = AgentState::new(LlmClient::new_null(), cwd)
+                .with_ui_kind(&ui)
+                .with_policy(policy)
+                .with_session_store(Arc::new(super::super::store::SessionStore::in_memory()));
+            let mut convo = Conversation::spawn(agent).unwrap();
+            let original = convo.session.upgrade().unwrap();
+            assert!(convo.begin_planning().await.is_err());
+            assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+            drop(original);
+            convo.shutdown().await;
+        }
     }
 
     async fn mock() -> (MockServer, LlmClient) {

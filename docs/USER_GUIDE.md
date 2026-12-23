@@ -287,7 +287,7 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Enter` | Submit prompt (or insert newline if the line ends with `\`) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move cursor across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
-| `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
+| `Shift+Tab` | From `workspace-write`, switch to `read-only`, then Plan if available. Leave Plan explicitly with `/plan cancel`; the next shortcut returns to `workspace-write`. Never enters `full-access`. |
 | `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Open the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
@@ -307,7 +307,7 @@ failed and cancelled calls are labeled even without color.
 
 ### Permission Modes & Sandboxing
 
-In the TUI, press `Shift+Tab` while idle to switch between `workspace-write` and `read-only`, or pass `--permission-mode` at startup:
+When idle, `Shift+Tab` first narrows `workspace-write` to `read-only`. From `read-only`, it opens Plan if `/plan` is available; otherwise it returns to `workspace-write`. The shortcut never discards an active planner, even an empty one. Use `/plan` to review, or `/plan cancel` to return without implementing. After cancelling a shortcut-opened Plan, another `Shift+Tab` returns to `workspace-write`. `full-access` is startup-only: the shortcut can leave it, never enter it. The startup permission modes are:
 
 - **`workspace-write` (Default):** File writes and shell commands are confined to the workspace directory and temporary directories; `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` are protected from modification by file tools. Outbound network access is enabled by default (disable with `--deny-network`).
 - **`read-only`:** Tools can read files but cannot write to disk; outbound network access in shell commands stays enabled (disable with `--deny-network`).

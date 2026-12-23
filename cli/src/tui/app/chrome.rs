@@ -18,7 +18,6 @@ use ratatui::widgets::{Block as WidgetBlock, Borders, Paragraph, Widget};
 
 use super::super::{fish, theme, ui};
 use super::history_search::HistorySearch;
-use super::modes::mode_status;
 use super::slash;
 use super::App;
 

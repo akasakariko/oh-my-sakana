@@ -152,7 +152,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 | `Enter` | プロンプトを送信（末尾が `\` の場合は改行を挿入） |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | 送信せずに改行を挿入 |
 | `Up` / `Down` | 複数行の下書き内を行移動（先頭・末尾で行移動するとプロンプト入力履歴を呼び出し） |
-| `Shift+Tab` | 権限モードを `workspace-write` と `read-only` で切り替え（`full-access` からは `workspace-write` に戻る） |
+| `Shift+Tab` | `workspace-write` → `read-only` → Plan（利用可能な場合）。`/plan cancel` で終了後、もう一度押すと `workspace-write` に戻ります。`full-access` には切り替わりません。 |
 | `Ctrl+L` | 利用可能なときに、下書きを残したままログインメニューを開く |
 | `Ctrl+G` | 現在の下書きを `$VISUAL` または `$EDITOR` で編集 |
 | `Ctrl+O` | ツール呼び出しビューを開く：`/` で検索、`n/N` で次・前の一致、`f/r` で失敗・実行中の呼び出しを絞り込む。`y/Y` で選択中のコマンド・記録済み出力を折り畳んだままコピー。`End` で最新の表示項目へ。`Esc` は検索を解除してからチャットに戻る（ターンは続行） |
@@ -167,7 +167,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 
 ### 権限モードとサンドボックス
 
-TUI 待機中に `Shift+Tab` で `workspace-write` と `read-only` を切り替えるか、起動時に `--permission-mode` オプションでモードを指定できます：
+TUI 待機中に `Shift+Tab` を押すと、まず `workspace-write` から `read-only` に切り替わります。次に押すと利用可能なら Plan に入り、利用できない場合は `workspace-write` に戻ります。Plan は空でもショートカットだけでは終了しません。`/plan` で確認するか、`/plan cancel` で実行せずに終了してください。その後もう一度押すと `workspace-write` に戻ります。`full-access` は起動時のみ選択でき、ショートカットでは抜けることしかできません。起動時の権限モードは次のとおりです：
 
 - **`workspace-write`（デフォルト）：** ファイル書き込みやシェル実行は対象ワークスペースおよび一時フォルダ内に制限されます。`.git/hooks`、`.git/config`、`.cargo/config.toml`、`.sakana` などの重要設定ファイルは書き換えから保護されます。シェルの外部ネットワーク接続は標準で許可されます（`--deny-network` で拒否可能）。
 - **`read-only`：** ファイルの読み取りのみ可能で、書き込みは禁止されます。シェルの外部ネットワーク接続は標準で許可されます（`--deny-network` で拒否可能）。
