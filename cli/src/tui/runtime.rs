@@ -214,7 +214,7 @@ async fn switch_confined(
     profile: Result<sakanacode_core::agent::AgentState>,
 ) -> bool {
     let result = match profile {
-        Ok(agent) if app.can_bind_confined() => convo.rebind_agent(agent).await,
+        Ok(agent) if app.can_bind_confined() => convo.rebind_confined_mode(agent).await,
         Ok(_) => Err(anyhow::anyhow!("the current mode cannot be changed now")),
         Err(error) => Err(error),
     };

@@ -162,7 +162,7 @@ oms exec "介绍一下这个项目"    # 执行一次任务后退出
 
 | 按键 | 用途 |
 | --- | --- |
-| `Shift+Tab` | 空闲时从 `workspace-write` 切到 `read-only`，再按可进入 Plan（不可用时直接返回）。用 `/plan cancel` 退出后恢复之前的权限模式：从只读退出再按会请求 `workspace-write`；若从 `workspace-write` 手动进入 Plan，退出后再按则请求 `read-only`。快捷键不能进入 `full-access`。 |
+| `Shift+Tab` | 仅内置引擎支持会话内切换。空闲时从 `workspace-write` 切到 `read-only`，再按可进入 Plan（不可用时直接返回）。用 `/plan cancel` 退出后恢复之前的权限模式：从只读退出再按会请求 `workspace-write`；若从 `workspace-write` 手动进入 Plan，退出后再按则请求 `read-only`。快捷键不能进入 `full-access`。 |
 | `Ctrl+J` | 插入换行 |
 | `Ctrl+G` | 用外部编辑器修改草稿 |
 | `Ctrl+O` | 查看工具调用和输出 |

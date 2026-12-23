@@ -395,7 +395,7 @@ impl Conversation {
     fn prepare_agent_handoff(
         current: Arc<Session>,
         next: Arc<AgentState>,
-        recovered_plan_history: Option<Vec<Message>>,
+        saved_mode_history: Option<Vec<Message>>,
     ) -> anyhow::Result<impl FnOnce() -> Session> {
         use anyhow::{ensure, Context as _};
         let old = current.agent_state.client();
@@ -409,28 +409,46 @@ impl Conversation {
                 "{}",
                 crate::providers::NATIVE_ROUTE_REFUSAL
             );
+            if saved_mode_history.is_some() {
+                ensure!(
+                    old.reasoning_effort() == new.reasoning_effort(),
+                    "a mode change cannot change the active reasoning effort"
+                );
+            }
             match (current.agent_state.session_store(), next.session_store()) {
                 // SDK conversations may intentionally run without an index.
                 (None, None) => {}
                 (Some(store), Some(target)) if std::ptr::eq(store, target) => {
                     let key = from.context("missing original API configuration")?;
                     let model = old.model_id().context("missing original model")?;
-                    store.switch_recorded_native_model(
-                        &current.id,
-                        next.cwd(),
-                        key,
-                        model,
-                        model,
-                        new.reasoning_effort(),
-                    )?;
+                    if saved_mode_history.is_some() {
+                        // No route, model or effort was selected. Verify the
+                        // exact saved binding without asking SQLite to write.
+                        store.verify_recorded_native_binding(
+                            &current.id,
+                            next.cwd(),
+                            key,
+                            model,
+                            old.reasoning_effort(),
+                        )?;
+                    } else {
+                        store.switch_recorded_native_model(
+                            &current.id,
+                            next.cwd(),
+                            key,
+                            model,
+                            model,
+                            new.reasoning_effort(),
+                        )?;
+                    }
                 }
                 _ => anyhow::bail!("the session index changed"),
             }
         }
-        // Ordinary agent changes carry their final live history. Entering
-        // Plan takes only the verified replay, never transient media or state.
+        // SDK rebinds can carry pending input. A user-initiated mode-only
+        // handoff takes the verified replay, never transient media or state.
         Ok(move || {
-            let rebound = match recovered_plan_history {
+            let rebound = match saved_mode_history {
                 Some(history) => current.rebind_with_history(next, history),
                 None => current.rebind_after_publication(next),
             };
@@ -445,6 +463,27 @@ impl Conversation {
     /// The frontend must hold off submissions until the switch completes.
     /// Plan mode has its own checked handoff in [`Self::finish_planning`].
     pub async fn rebind_agent(&mut self, agent_state: AgentState) -> anyhow::Result<()> {
+        self.rebind_with_history_source(agent_state, false).await
+    }
+
+    /// Switch to an already selected, confined CLI permission profile. This
+    /// stricter version of `rebind_agent` accepts only a settled, saved replay.
+    /// The CLI owns the submissions and its eligibility checks during the switch.
+    pub async fn rebind_confined_mode(&mut self, agent_state: AgentState) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            agent_state.policy().writable_paths().is_some()
+                && matches!(agent_state.ui_kind(), crate::agent::UiKind::Cli)
+                && agent_state.parent_agent().is_none(),
+            "the target is not a confined CLI profile"
+        );
+        self.rebind_with_history_source(agent_state, true).await
+    }
+
+    async fn rebind_with_history_source(
+        &mut self,
+        agent_state: AgentState,
+        mode_only: bool,
+    ) -> anyhow::Result<()> {
         use anyhow::{ensure, Context as _};
 
         let current = self.session.upgrade().context("the session has ended")?;
@@ -456,10 +495,24 @@ impl Conversation {
             current.agent_state.cwd() == agent_state.cwd(),
             "the project changed"
         );
+        let saved = if mode_only {
+            ensure!(
+                matches!(current.agent_state.ui_kind(), crate::agent::UiKind::Cli)
+                    && current.agent_state.parent_agent().is_none(),
+                "the current session is not an interactive CLI profile"
+            );
+            ensure!(
+                agent_state.engine_builder().is_builtin(),
+                "live mode switching is unavailable with a custom engine"
+            );
+            Some(self.saved_mode_history(&current)?)
+        } else {
+            None
+        };
         let (agent, engine, rx_event) = Self::prepare_agent(agent_state)?;
-        let handoff = Self::prepare_agent_handoff(current, agent, None)?;
-        // Keep the locked writer alive while the old engine drains. Only
-        // then take its final history and pending input into the new engine.
+        let handoff = Self::prepare_agent_handoff(current, agent, saved)?;
+        // Keep the locked writer throughout. A general SDK handoff can
+        // additionally take the old engine's final history and pending input.
         self.shutdown().await;
         *self = Self::launch(handoff(), engine, rx_event);
         Ok(())
@@ -481,6 +534,26 @@ impl Conversation {
                     .policy()
                     .check_read(current.agent_state.cwd()),
             "Plan is unavailable for this session profile"
+        );
+        let history = self.saved_mode_history(&current)?;
+        let (agent, engine, rx_event) =
+            Self::prepare_agent(current.agent_state.planner_for_current_session())?;
+        let handoff = Self::prepare_agent_handoff(current, agent, Some(history))?;
+        // The handoff holds an Arc to the current session and locked writer.
+        // All fallible checks precede shutdown; the writer is never reopened.
+        self.shutdown().await;
+        *self = Self::launch(handoff(), engine, rx_event);
+        Ok(())
+    }
+
+    fn saved_mode_history(&self, current: &Session) -> anyhow::Result<Vec<Message>> {
+        use anyhow::{ensure, Context as _};
+
+        // A custom engine handles even shutdown submissions, so it can
+        // append after a pre-shutdown snapshot. Never stop it to find out.
+        ensure!(
+            current.agent_state.engine_builder().is_builtin(),
+            "live mode switching is unavailable with a custom engine"
         );
         // A previously sent prompt may still be in the FIFO or dispatching.
         // Do not join the task here: the UI must be able to refuse immediately,
@@ -510,16 +583,8 @@ impl Conversation {
         let records = current
             .transcript
             .verified_records()
-            .context("Plan requires a completely saved conversation")?;
-        let history = current.recoverable_plan_history(records)?;
-        let (agent, engine, rx_event) =
-            Self::prepare_agent(current.agent_state.planner_for_current_session())?;
-        let handoff = Self::prepare_agent_handoff(current, agent, Some(history))?;
-        // The handoff holds an Arc to the current session and locked writer.
-        // All fallible checks precede shutdown; the writer is never reopened.
-        self.shutdown().await;
-        *self = Self::launch(handoff(), engine, rx_event);
-        Ok(())
+            .context("mode switching requires a completely saved conversation")?;
+        current.recoverable_mode_history(records)
     }
 
     /// Replace the idle planner only after its investigation is recoverable.
@@ -1102,6 +1167,220 @@ mod handoff_tests {
         assert!(projects_image(&live) && !projects_image(&restored));
         assert!(planner.queue.lock().unwrap().is_empty());
         convo.shutdown().await;
+    }
+
+    fn confined_cli_profile(client: LlmClient, cwd: &Path, write: bool) -> AgentState {
+        let roots = [cwd.to_owned()];
+        let policy = if write {
+            crate::policy::Policy::workspace_write(roots)
+        } else {
+            crate::policy::Policy::read_only(roots)
+        };
+        execution(client, cwd)
+            .with_ui_kind(&crate::agent::UiKind::Cli)
+            .with_policy(policy)
+    }
+
+    #[tokio::test]
+    async fn confined_mode_uses_saved_image_metadata_in_both_directions() {
+        use crate::tools::media::ToolOutputAttachment;
+
+        let work = tempfile::tempdir().unwrap();
+        let profile = |write| confined_cli_profile(LlmClient::new_null(), work.path(), write);
+        let mut convo = Conversation::spawn(profile(false)).unwrap();
+        for write in [true, false] {
+            let initial = convo.session.upgrade().unwrap();
+            let mut result = Message::user("inert tool result");
+            result.tool_output_attachments.push(ToolOutputAttachment {
+                call_id: "ordinary-image".into(),
+                data_url: "data:image/png;base64,AA==".into(),
+                ..Default::default()
+            });
+            initial.record(result);
+            convo.rebind_confined_mode(profile(write)).await.unwrap();
+            let next = convo.session.upgrade().unwrap();
+            assert!(Arc::ptr_eq(&initial.transcript, &next.transcript));
+            assert_eq!(initial.id, next.id);
+            assert_eq!(next.agent_state.policy(), profile(write).policy());
+            assert!(!initial
+                .history
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .tool_output_attachments[0]
+                .data_url
+                .is_empty());
+            let saved = next.history.lock().unwrap().clone();
+            let recovered = saved.last().unwrap();
+            assert_eq!(recovered.content.as_deref(), Some("inert tool result"));
+            assert_eq!(
+                recovered.tool_output_attachments[0].call_id,
+                "ordinary-image"
+            );
+            assert!(recovered.tool_output_attachments[0].data_url.is_empty());
+            assert_eq!(
+                serde_json::to_value(&saved).unwrap(),
+                serde_json::to_value(crate::session::rebuild(
+                    next.transcript.verified_records().unwrap()
+                ))
+                .unwrap(),
+            );
+        }
+        convo.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confined_mode_refuses_unsettled_input_or_incomplete_history_before_shutdown() {
+        let work = tempfile::tempdir().unwrap();
+        let profile = |write| confined_cli_profile(LlmClient::new_null(), work.path(), write);
+        let mut convo = Conversation::spawn(profile(false)).unwrap();
+        let original = convo.session.upgrade().unwrap();
+        let sub = convo.submitter();
+        sub.interrupt(); // an ordinary, already admitted FIFO item
+        let err = convo.rebind_confined_mode(profile(true)).await.unwrap_err();
+        assert!(err.to_string().contains("not settled"), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        while !sub.mailbox_drained() {
+            tokio::task::yield_now().await;
+        }
+        original
+            .transcript
+            .with_failed_write(|| original.record(Message::user("only live")));
+        let err = convo.rebind_confined_mode(profile(true)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("completely saved"), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        assert_eq!(
+            original
+                .history
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("only live")
+        );
+        convo.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confined_mode_and_plan_refuse_custom_engine_without_dispatching() {
+        use crate::engine::EngineBuilder;
+
+        let work = tempfile::tempdir().unwrap();
+        let profile = |write| confined_cli_profile(LlmClient::new_null(), work.path(), write);
+        // The repository's ordinary test component is loaded, but no guest
+        // submission is issued. The mode guard must not send even shutdown.
+        let manifest =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../test_modules/std_engine/manifest.toml");
+        let mut custom = Conversation::spawn(
+            profile(false).with_engine_builder(EngineBuilder::checked_wasm(&manifest).unwrap()),
+        )
+        .unwrap();
+        let original = custom.session.upgrade().unwrap();
+        let initial = original.transcript.verified_records().unwrap().len();
+        for err in [
+            custom.begin_planning().await.unwrap_err(),
+            custom
+                .rebind_confined_mode(profile(true))
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("custom engine"), "{err:#}");
+        }
+        assert!(Arc::ptr_eq(&original, &custom.session.upgrade().unwrap()));
+        assert_eq!(
+            original.transcript.verified_records().unwrap().len(),
+            initial
+        );
+        assert!(custom.sub.mailbox_drained() && custom.main_loop.is_some());
+        let task = custom.main_loop.take().unwrap();
+        task.abort();
+        let _ = task.await;
+
+        let mut builtin = Conversation::spawn(profile(false)).unwrap();
+        let original = builtin.session.upgrade().unwrap();
+        // Reject even an unread target: do not build this manifest.
+        let invalid = profile(true)
+            .with_engine_builder(EngineBuilder::wasm(&work.path().join("missing.toml")));
+        let err = builtin.rebind_confined_mode(invalid).await.unwrap_err();
+        assert!(err.to_string().contains("custom engine"), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &builtin.session.upgrade().unwrap()));
+        builtin.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn confined_mode_and_plan_read_verify_native_index_without_writing_or_recreating() {
+        use crate::client::HttpClient;
+        use crate::session::store::SessionStore;
+
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        let db = cwd.join("index.sqlite");
+        let store = Arc::new(SessionStore::open(&db).unwrap());
+        let key = "anthropic-messages/handoff-fixture";
+        // This metadata-only client has neither a credential nor a usable endpoint.
+        let profile = |write, model: &str, effort: &str| {
+            let client =
+                LlmClient::Http(HttpClient::inert_native_handoff_fixture(model, Some(key)))
+                    .with_reasoning_effort(effort);
+            confined_cli_profile(client, cwd, write).with_session_store(Arc::clone(&store))
+        };
+        let mut convo = Conversation::spawn(profile(false, "first", "low")).unwrap();
+        let id = convo.session_id().to_owned();
+        let before = store.get(&id).unwrap().unwrap();
+        let fixture = rusqlite::Connection::open(&db).unwrap();
+        fixture.execute_batch(
+            "CREATE TRIGGER no_route_updates BEFORE UPDATE OF model, reasoning_effort ON sessions
+             BEGIN SELECT RAISE(ABORT, 'mode switches must not update routes'); END;"
+        ).unwrap();
+        let original = convo.session.upgrade().unwrap();
+        for target in [
+            profile(true, "different", "low"),
+            profile(true, "first", "high"),
+        ] {
+            assert!(convo.rebind_confined_mode(target).await.is_err());
+            assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        }
+        convo
+            .rebind_confined_mode(profile(true, "first", "low"))
+            .await
+            .unwrap();
+        assert_eq!(store.get(&id).unwrap().unwrap(), before);
+        let regular = convo.session.upgrade().unwrap();
+        // Both missing and stale stored identities must still fail closed.
+        fixture
+            .execute("UPDATE sessions SET project='different' WHERE id=?1", [&id])
+            .unwrap();
+        assert!(convo.begin_planning().await.is_err());
+        assert!(convo
+            .rebind_confined_mode(profile(false, "first", "low"))
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&regular, &convo.session.upgrade().unwrap()));
+        fixture
+            .execute(
+                "UPDATE sessions SET project=?1 WHERE id=?2",
+                rusqlite::params![before.project.to_str().unwrap(), id],
+            )
+            .unwrap();
+        convo.begin_planning().await.unwrap();
+        assert_eq!(store.get(&id).unwrap().unwrap(), before);
+        convo.shutdown().await;
+
+        let mut other = Conversation::spawn(profile(false, "first", "low")).unwrap();
+        let id = other.session_id().to_owned();
+        let original = other.session.upgrade().unwrap();
+        store.delete(&id).unwrap();
+        assert!(other
+            .rebind_confined_mode(profile(true, "first", "low"))
+            .await
+            .is_err());
+        assert!(other.begin_planning().await.is_err());
+        assert!(store.get(&id).unwrap().is_none());
+        assert!(Arc::ptr_eq(&original, &other.session.upgrade().unwrap()));
+        other.shutdown().await;
     }
 
     #[tokio::test]

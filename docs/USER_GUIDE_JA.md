@@ -152,7 +152,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 | `Enter` | プロンプトを送信（末尾が `\` の場合は改行を挿入） |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | 送信せずに改行を挿入 |
 | `Up` / `Down` | 複数行の下書き内を行移動（先頭・末尾で行移動するとプロンプト入力履歴を呼び出し） |
-| `Shift+Tab` | `workspace-write` → `read-only` → Plan（利用可能な場合）。`/plan cancel` は直前の権限モードに戻します。次のキー操作は、`read-only` なら `workspace-write`、`workspace-write` なら `read-only` への切り替えです。`full-access` には切り替わりません。 |
+| `Shift+Tab` | 実行中の切り替えには内蔵エンジンが必要です。`workspace-write` → `read-only` → Plan（利用可能な場合）。`/plan cancel` は直前の権限モードに戻します。次のキー操作は、`read-only` なら `workspace-write`、`workspace-write` なら `read-only` への切り替えです。`full-access` には切り替わりません。 |
 | `Ctrl+L` | 利用可能なときに、下書きを残したままログインメニューを開く |
 | `Ctrl+G` | 現在の下書きを `$VISUAL` または `$EDITOR` で編集 |
 | `Ctrl+O` | ツール呼び出しビューを開く：`/` で検索、`n/N` で次・前の一致、`f/r` で失敗・実行中の呼び出しを絞り込む。`y/Y` で選択中のコマンド・記録済み出力を折り畳んだままコピー。`End` で最新の表示項目へ。`Esc` は検索を解除してからチャットに戻る（ターンは続行） |
@@ -167,7 +167,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 
 ### 権限モードとサンドボックス
 
-TUI 待機中に `Shift+Tab` を押すと、まず `workspace-write` から `read-only` に切り替わります。次に押すと利用可能なら Plan に入り、利用できない場合は `workspace-write` に戻ります。Plan は空でもショートカットだけでは終了しません。`/plan` で確認するか、`/plan cancel` で実行せずに終了してください。`read-only` から Plan に入った場合、終了後の次のキー操作は `workspace-write` への切り替えです。`workspace-write` から手入力の `/plan` で入った場合は、終了後は `workspace-write` に戻り、次のキー操作で `read-only` に切り替わります。`full-access` は起動時のみ選択でき、ショートカットでは抜けることしかできません。起動時の権限モードは次のとおりです：
+TUI 待機中に `Shift+Tab` を押すと、まず `workspace-write` から `read-only` に切り替わります。次に押すと利用可能なら Plan に入り、利用できない場合は `workspace-write` に戻ります。Plan は空でもショートカットだけでは終了しません。`/plan` で確認するか、`/plan cancel` で実行せずに終了してください。`read-only` から Plan に入った場合、終了後の次のキー操作は `workspace-write` への切り替えです。`workspace-write` から手入力の `/plan` で入った場合は、終了後は `workspace-write` に戻り、次のキー操作で `read-only` に切り替わります。`full-access` は起動時のみ選択でき、ショートカットでは抜けることしかできません。実行中の権限変更と Plan への移行では、保存済みの会話のみを引き継ぎます。ツール画像の一時データは引き継ぎません。カスタムエンジン、未処理の入力、保存が不完全な履歴、保存済みの接続先との不一致がある場合は、現在の会話とモードを維持します。起動時の権限モードは次のとおりです：
 
 - **`workspace-write`（デフォルト）：** ファイル書き込みやシェル実行は対象ワークスペースおよび一時フォルダ内に制限されます。`.git/hooks`、`.git/config`、`.cargo/config.toml`、`.sakana` などの重要設定ファイルは書き換えから保護されます。シェルの外部ネットワーク接続は標準で許可されます（`--deny-network` で拒否可能）。
 - **`read-only`：** ファイルの読み取りのみ可能で、書き込みは禁止されます。シェルの外部ネットワーク接続は標準で許可されます（`--deny-network` で拒否可能）。
