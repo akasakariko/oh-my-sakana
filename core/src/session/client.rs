@@ -46,7 +46,15 @@ pub struct Submitter {
     // from frontend preferences or the current default provider.
     native_model: Option<String>,
     tx: UnboundedSender<Submission>,
-    next_id: Arc<AtomicU64>,
+    delivery: Arc<SubmissionDelivery>,
+}
+
+#[derive(Default)]
+struct SubmissionDelivery {
+    next_id: AtomicU64,
+    // Submitter clones share this one owner. Each outstanding FIFO item
+    // holds one extra strong reference until the engine has handled it.
+    mailbox: Arc<()>,
 }
 
 impl Submitter {
@@ -54,7 +62,7 @@ impl Submitter {
         Self {
             native_model: None,
             tx,
-            next_id: Arc::new(AtomicU64::new(0)),
+            delivery: Arc::default(),
         }
     }
 
@@ -65,13 +73,22 @@ impl Submitter {
     /// Submit an op and return its generated submission id.
     pub fn submit(&self, op: Op) -> String {
         let id = self.mint_id();
-        let _ = self.tx.send(Submission::new(id.clone(), op));
+        let mut submission = Submission::new(id.clone(), op);
+        submission.mailbox_receipt = Some(Arc::clone(&self.delivery.mailbox));
+        let _ = self.tx.send(submission);
         id
     }
 
     /// Mint the next submission id without sending anything.
     pub(crate) fn mint_id(&self) -> String {
-        format!("sub-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+        format!(
+            "sub-{}",
+            self.delivery.next_id.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn mailbox_drained(&self) -> bool {
+        Arc::strong_count(&self.delivery.mailbox) == 1
     }
 
     /// Start a turn with user text.
@@ -378,6 +395,7 @@ impl Conversation {
     fn prepare_agent_handoff(
         current: Arc<Session>,
         next: Arc<AgentState>,
+        recovered_plan_history: Option<Vec<Message>>,
     ) -> anyhow::Result<impl FnOnce() -> Session> {
         use anyhow::{ensure, Context as _};
         let old = current.agent_state.client();
@@ -409,9 +427,13 @@ impl Conversation {
                 _ => anyhow::bail!("the session index changed"),
             }
         }
-        // Take history and pending inputs only after the old engine drains.
+        // Ordinary agent changes carry their final live history. Entering
+        // Plan takes only the verified replay, never transient media or state.
         Ok(move || {
-            let rebound = current.rebind_after_publication(next);
+            let rebound = match recovered_plan_history {
+                Some(history) => current.rebind_with_history(next, history),
+                None => current.rebind_after_publication(next),
+            };
             if !native {
                 rebound.index_opened();
             }
@@ -435,7 +457,7 @@ impl Conversation {
             "the project changed"
         );
         let (agent, engine, rx_event) = Self::prepare_agent(agent_state)?;
-        let handoff = Self::prepare_agent_handoff(current, agent)?;
+        let handoff = Self::prepare_agent_handoff(current, agent, None)?;
         // Keep the locked writer alive while the old engine drains. Only
         // then take its final history and pending input into the new engine.
         self.shutdown().await;
@@ -460,15 +482,41 @@ impl Conversation {
                     .check_read(current.agent_state.cwd()),
             "Plan is unavailable for this session profile"
         );
+        // A previously sent prompt may still be in the FIFO or dispatching.
+        // Do not join the task here: the UI must be able to refuse immediately,
+        // not wait for that turn's model, tools, or approval. A finished task
+        // can no longer append or send a final internal submission.
         ensure!(
-            !current.is_busy() && current.queue.lock().unwrap().is_empty(),
-            "the conversation is not idle"
+            self.sub.mailbox_drained(),
+            "the conversation has submissions that have not settled"
         );
+        ensure!(
+            current
+                .task
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|task| task.is_finished()),
+            "the conversation is still finishing a turn"
+        );
+        // Recheck the FIFO, busy slot and queue after observing task completion.
+        // The frontend owns new submissions across the entire idle transition.
+        ensure!(
+            self.sub.mailbox_drained()
+                && !current.is_busy()
+                && current.queue.lock().unwrap().is_empty(),
+            "the conversation has submissions that have not settled"
+        );
+        let records = current
+            .transcript
+            .verified_records()
+            .context("Plan requires a completely saved conversation")?;
+        let history = current.recoverable_plan_history(records)?;
         let (agent, engine, rx_event) =
             Self::prepare_agent(current.agent_state.planner_for_current_session())?;
-        let handoff = Self::prepare_agent_handoff(current, agent)?;
+        let handoff = Self::prepare_agent_handoff(current, agent, Some(history))?;
         // The handoff holds an Arc to the current session and locked writer.
-        // All fallible checks precede shutdown; this never reopens a path.
+        // All fallible checks precede shutdown; the writer is never reopened.
         self.shutdown().await;
         *self = Self::launch(handoff(), engine, rx_event);
         Ok(())
@@ -512,7 +560,7 @@ impl Conversation {
                 .context("could not save the new session")?;
             new
         } else {
-            let handoff = Self::prepare_agent_handoff(current, agent)?;
+            let handoff = Self::prepare_agent_handoff(current, agent, None)?;
             handoff()
         };
         // No fallible operation remains once the planner has shut down.
@@ -879,6 +927,213 @@ mod handoff_tests {
         assert!(Arc::ptr_eq(&planner, &convo.session.upgrade().unwrap()));
         assert!(!planner.is_busy() && planner.queue.lock().unwrap().is_empty());
         drop(planner);
+        convo.shutdown().await;
+    }
+
+    fn ordinary_read_only_cli(cwd: &Path) -> Conversation {
+        read_only_cli_with(LlmClient::new_null(), cwd)
+    }
+
+    fn read_only_cli_with(client: LlmClient, cwd: &Path) -> Conversation {
+        let state = execution(client, cwd)
+            .with_policy(crate::policy::Policy::read_only([cwd.to_owned()]))
+            .with_ui_kind(&crate::agent::UiKind::Cli)
+            .with_session_store(Arc::new(super::super::store::SessionStore::in_memory()));
+        Conversation::spawn(state).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn begin_planning_refuses_an_unread_ordinary_prompt_and_keeps_it_in_its_chat() {
+        let work = tempfile::tempdir().unwrap();
+        // Script a successful in-process reply. No provider, retry, network,
+        // optional middleware, or cold WASM compile participates in this turn.
+        let client = LlmClient::new_flaky_mock(
+            0,
+            crate::client::LlmError::Other("unused fixture failure".into()),
+            "ordinary saved answer",
+        );
+        let mut convo = read_only_cli_with(client, work.path());
+        let original = convo.session.upgrade().unwrap();
+        let cloned_submitter = convo.submitter();
+        let id = cloned_submitter.user_input("ordinary input already submitted");
+        // On a single-thread runtime the engine cannot run before this
+        // first refusal. No test-only pause, transport, or external provider.
+        let err = convo.begin_planning().await.unwrap_err();
+        assert!(err.to_string().contains("not settled"), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        assert!(!original.agent_state.planning);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let event = convo.next_event().await.unwrap();
+                if event.id == id && event.msg.ends_turn() {
+                    assert_eq!(event.msg, EventMsg::TurnComplete);
+                    break;
+                }
+            }
+            original.wait_task().await;
+            while !cloned_submitter.mailbox_drained() || original.is_busy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("ordinary in-process fixture turn did not settle");
+        let has_saved_turn = |source: &Session| {
+            let history = source.history.lock().unwrap();
+            history.iter().any(|msg| {
+                msg.role == "user"
+                    && msg.content.as_deref() == Some("ordinary input already submitted")
+            }) && history.iter().any(|msg| {
+                msg.role == "assistant" && msg.content.as_deref() == Some("ordinary saved answer")
+            })
+        };
+        assert!(has_saved_turn(&original));
+        convo.begin_planning().await.unwrap();
+        let planner = convo.session.upgrade().unwrap();
+        assert!(
+            planner.agent_state.planning && Arc::ptr_eq(&original.transcript, &planner.transcript)
+        );
+        assert!(has_saved_turn(&planner));
+        convo.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn begin_planning_never_waits_for_or_detaches_an_ordinary_task() {
+        use futures::FutureExt as _;
+
+        let work = tempfile::tempdir().unwrap();
+        let mut convo = ordinary_read_only_cli(work.path());
+        let original = convo.session.upgrade().unwrap();
+        let (release, held) = tokio::sync::oneshot::channel();
+        *original.task.lock().unwrap() = Some(tokio::spawn(async move {
+            held.await.unwrap();
+        }));
+
+        // An ordinary frontend command already in the FIFO. A single poll
+        // must refuse; joining the task would leave the UI pending indefinitely.
+        let sub = convo.submitter();
+        sub.interrupt();
+        let err = convo
+            .begin_planning()
+            .now_or_never()
+            .expect("must not wait for a queued submission")
+            .unwrap_err();
+        assert!(err.to_string().contains("not settled"), "{err:#}");
+        while !sub.mailbox_drained() {
+            tokio::task::yield_now().await;
+        }
+        // Even after that command has finished, the older task's tail is not
+        // a safe snapshot point. Keep its handle so its owner can finish it.
+        let err = convo
+            .begin_planning()
+            .now_or_never()
+            .expect("must not wait for an unfinished task")
+            .unwrap_err();
+        assert!(err.to_string().contains("still finishing"), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        assert!(original.task.lock().unwrap().is_some());
+
+        release.send(()).unwrap();
+        original.wait_task().await;
+        convo.begin_planning().await.unwrap();
+        convo.shutdown().await;
+    }
+
+    #[test]
+    fn begin_planning_mailbox_receipts_are_local_and_span_dispatch() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sub = Submitter::new(tx);
+        let another = sub.clone();
+        let id = another.interrupt();
+        assert!(!sub.mailbox_drained());
+        let mut message = rx.try_recv().unwrap();
+        assert_eq!(
+            serde_json::to_value(&message).unwrap(),
+            serde_json::to_value(Submission::new(id, Op::Interrupt)).unwrap()
+        );
+        let held = message.mailbox_receipt.take();
+        drop(message);
+        assert!(!another.mailbox_drained());
+        drop(held);
+        assert!(sub.mailbox_drained() && another.mailbox_drained());
+    }
+
+    #[tokio::test]
+    async fn begin_planning_inherits_saved_image_metadata_not_live_bytes() {
+        use crate::tools::media::ToolOutputAttachment;
+
+        let work = tempfile::tempdir().unwrap();
+        let mut convo = ordinary_read_only_cli(work.path());
+        let original = convo.session.upgrade().unwrap();
+        let mut image = Message::user("Synthetic image result");
+        image.tool_output_attachments.push(ToolOutputAttachment {
+            call_id: "image-call".into(),
+            data_url: "data:image/png;base64,AA==".into(), // inert; no decoding or request
+            ..Default::default()
+        });
+        original.record(image);
+        convo.begin_planning().await.unwrap();
+        let planner = convo.session.upgrade().unwrap();
+        assert!(planner.agent_state.planning && !planner.is_busy());
+        assert!(Arc::ptr_eq(&original.transcript, &planner.transcript));
+        assert_eq!(original.id, planner.id);
+        let live = original.history.lock().unwrap().last().unwrap().clone();
+        let restored = planner.history.lock().unwrap().last().unwrap().clone();
+        let saved = crate::session::rebuild(planner.transcript.verified_records().unwrap());
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(saved.last().unwrap()).unwrap()
+        );
+        assert_eq!(restored.content, live.content);
+        assert_eq!(restored.tool_output_attachments[0].call_id, "image-call");
+        assert_eq!(
+            restored.tool_output_attachments[0].meta,
+            live.tool_output_attachments[0].meta
+        );
+        assert!(!live.tool_output_attachments[0].data_url.is_empty());
+        assert!(restored.tool_output_attachments[0].data_url.is_empty());
+        // Check the ordinary request projection offline, without calling a provider.
+        let projects_image = |m: &Message| {
+            m.to_response_items().iter().any(|item| {
+                item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|p| p["type"] == "input_image"))
+            })
+        };
+        assert!(projects_image(&live) && !projects_image(&restored));
+        assert!(planner.queue.lock().unwrap().is_empty());
+        convo.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn begin_planning_refuses_a_previously_incomplete_writer_after_io_recovers() {
+        let work = tempfile::tempdir().unwrap();
+        let mut convo = ordinary_read_only_cli(work.path());
+        let original = convo.session.upgrade().unwrap();
+        original.record(Message::user("saved before failure"));
+        original
+            .transcript
+            .with_failed_write(|| original.record(Message::user("only in this chat")));
+        original.record(Message::user("saved after storage recovered"));
+        let records = transcript::read_records(convo.transcript_path()).unwrap();
+        let saved = crate::session::rebuild(records);
+        assert!(saved
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("saved after storage recovered")));
+        assert!(!saved
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("only in this chat")));
+        let err = convo.begin_planning().await.unwrap_err();
+        assert!(format!("{err:#}").contains("incomplete"), "{err:#}");
+        let still_bound = convo.session.upgrade().unwrap();
+        assert!(Arc::ptr_eq(&original, &still_bound));
+        assert!(!still_bound.agent_state.planning && !still_bound.is_busy());
+        assert!(still_bound
+            .history
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("only in this chat")));
+        assert!(still_bound.queue.lock().unwrap().is_empty());
         convo.shutdown().await;
     }
 

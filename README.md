@@ -184,7 +184,7 @@ Interactive chat opens fullscreen. Scroll through the conversation with the mous
 
 | Key | Action |
 | --- | --- |
-| `Shift+Tab` | Visit `read-only`, then Plan if available. Leave Plan explicitly with `/plan cancel`; press again to return to `workspace-write`. Never enters `full-access`. |
+| `Shift+Tab` | Visit `read-only`, then Plan if available. Cancel explicitly with `/plan cancel` to restore the previous mode. The next shortcut requests `workspace-write` from `read-only`, or `read-only` from `workspace-write`. Never enters `full-access`. |
 | `Ctrl+J` | Insert a newline |
 | `Ctrl+G` | Edit the draft in an external editor |
 | `F3` | Expand/collapse the current group of successful file calls during a turn |

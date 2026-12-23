@@ -47,22 +47,23 @@ def run(binary, classic):
         ui.key(b"\x13")
         ui.wait(caret_has("keep this draft"), "restore the untouched stashed draft")
         ui.key(b"\x15")
-        ui.wait(caret_has("Ask OMS"), "clear only the fixture draft")
+        state = ui.wait(caret_has("Ask OMS"), "clear only the fixture draft")
 
-        # A literal /plan from read-only must advance the same navigation
-        # cursor as the shortcut. Do not send a prompt or approve a plan.
-        ui.key(b"\x1b[Z")
-        ui.wait(mode_is("read-only"), "manual-entry precondition")
-        ui.paste("/plan")
-        ui.wait(caret_has("/plan"), "manual plan command ready")
-        ui.key(b"\r")
-        ui.wait(mode_is("Plan · read-only"), "manual command bound the planner")
-        ui.paste("/plan cancel")
-        ui.wait(caret_has("/plan cancel"), "manual cancel command ready")
-        ui.key(b"\r")
-        ui.wait(mode_is("read-only"), "manual cancellation restored read-only")
-        ui.key(b"\x1b[Z")
-        ui.wait(mode_is("workspace-write"), "shortcut after a manually opened Plan")
+        # A typed /plan restores the permission that was active on entry.
+        # Check the next shortcut in both directions, without sending a turn.
+        for previous, next_mode in [("workspace-write", "read-only"),
+                                    ("read-only", "workspace-write")]:
+            assert mode_is(previous)(state), ("manual-entry precondition", previous, state)
+            ui.paste("/plan")
+            ui.wait(caret_has("/plan"), "manual plan command ready")
+            ui.key(b"\r")
+            ui.wait(mode_is("Plan · read-only"), "manual command bound the planner")
+            ui.paste("/plan cancel")
+            ui.wait(caret_has("/plan cancel"), "manual cancel command ready")
+            ui.key(b"\r")
+            ui.wait(mode_is(previous), "manual cancellation restored " + previous)
+            ui.key(b"\x1b[Z")
+            state = ui.wait(mode_is(next_mode), "next shortcut requested " + next_mode)
 
         ui.quit()
         assert server.requests.empty(), "mode selection must never send a model turn"
