@@ -2,7 +2,7 @@
 
 mod api_login;
 mod presets;
-pub use api_login::api_login_choices;
+pub use api_login::{api_login_choices, WindowsKeyNotStored};
 pub use presets::direct::{
     configure_login as configure_direct_login, login_route as direct_login_route,
 };
