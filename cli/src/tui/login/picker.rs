@@ -6,6 +6,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use sakanacode_core::providers::{self, Provider};
 use tokio::sync::mpsc;
 
+use super::super::terminal::AltScreen;
 use super::FullScreen;
 
 pub(in crate::tui) enum Target {
@@ -182,21 +183,36 @@ async fn menu(
     }
 }
 
+// Use the same strictly flushed surface as other explicit user decisions.
+trait KeyChoiceScreen {
+    fn present<F: FnOnce(&mut ratatui::Frame)>(&mut self, render: F) -> Result<()>;
+    fn live_size(&self) -> Option<(u16, u16)>;
+}
+
+impl KeyChoiceScreen for AltScreen {
+    fn present<F: FnOnce(&mut ratatui::Frame)>(&mut self, render: F) -> Result<()> {
+        self.draw_approval(render)
+    }
+
+    fn live_size(&self) -> Option<(u16, u16)> {
+        crossterm::terminal::size().ok()
+    }
+}
+
 // This decision changes key custody, not just menu navigation. The consequence
 // and both choices must fit on the same frame; a tiny or resized panel cannot
 // authorize temporary use against an unseen warning.
 async fn confirm_temporary_key(
-    guard: &mut impl FullScreen,
+    guard: &mut impl KeyChoiceScreen,
     input: &mut mpsc::UnboundedReceiver<Event>,
 ) -> Result<bool> {
-    guard.clear()?;
     let mut temporary = false;
     loop {
-        let mut visible = false;
-        guard.draw(|frame| {
+        let mut shown = None;
+        guard.present(|frame| {
             let area = frame.area();
-            visible = area.width >= 30 && area.height >= 8;
-            let text = if visible {
+            let text = if area.width >= 30 && area.height >= 8 {
+                shown = Some((area.width, area.height));
                 format!(
                     "The key wasn't saved.\nNext launch uses the previous\nsaved key, if any.\n\n↑/↓ choose · Enter · Esc\n{} Cancel\n{} Use until OMS exits",
                     if temporary { " " } else { "›" },
@@ -209,13 +225,18 @@ async fn confirm_temporary_key(
             frame.render_widget(Paragraph::new(text), area);
         })?;
         match event(input).await? {
-            Event::Resize(..) => temporary = false,
-            Event::Key(key) => match key.code {
-                KeyCode::Up => temporary = false,
-                KeyCode::Down if visible => temporary = true,
-                KeyCode::Enter => return Ok(visible && temporary),
-                _ => {}
-            },
+            Event::Resize(..) | Event::FocusLost => temporary = false,
+            Event::Key(key) if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                match key.code {
+                    KeyCode::Up => temporary = false,
+                    KeyCode::Down if shown.is_some() => temporary = true,
+                    // The terminal can shrink before its Resize event arrives.
+                    KeyCode::Enter => {
+                        return Ok(temporary && shown.is_some() && guard.live_size() == shown)
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -248,7 +269,7 @@ async fn event(input: &mut mpsc::UnboundedReceiver<Event>) -> Result<Event> {
 /// not copy it into another store. Pasting malformed text never closes this
 /// screen and never spills the rest of the paste into the conversation.
 pub(in crate::tui) async fn api_key(
-    guard: &mut impl FullScreen,
+    guard: &mut AltScreen,
     input: &mut mpsc::UnboundedReceiver<Event>,
     provider: &Provider,
 ) -> Result<String> {
@@ -322,6 +343,7 @@ pub(in crate::tui) async fn api_key(
                     let Some(retry) = error.downcast_ref::<providers::WindowsKeyNotStored>() else {
                         return Err(error);
                     };
+                    guard.clear()?;
                     anyhow::ensure!(
                         confirm_temporary_key(guard, input).await?,
                         "Sign-in cancelled"
@@ -375,26 +397,34 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Frame, Terminal};
 
-    struct Screen(Terminal<TestBackend>);
+    struct Screen(Terminal<TestBackend>, Option<(u16, u16)>);
 
-    impl FullScreen for Screen {
-        fn clear(&mut self) -> Result<()> {
-            Ok(self.0.clear()?)
-        }
-
-        fn draw<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
+    impl KeyChoiceScreen for Screen {
+        fn present<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
             self.0.draw(render)?;
             Ok(())
+        }
+
+        fn live_size(&self) -> Option<(u16, u16)> {
+            self.1
         }
     }
 
     async fn choice(width: u16, events: &[Event]) -> (Result<bool>, String) {
+        choice_at(width, Some((width, 10)), events).await
+    }
+
+    async fn choice_at(
+        width: u16,
+        actual: Option<(u16, u16)>,
+        events: &[Event],
+    ) -> (Result<bool>, String) {
         let (tx, mut rx) = mpsc::unbounded_channel();
         for event in events {
             tx.send(event.clone()).unwrap();
         }
         drop(tx);
-        let mut screen = Screen(Terminal::new(TestBackend::new(width, 10)).unwrap());
+        let mut screen = Screen(Terminal::new(TestBackend::new(width, 10)).unwrap(), actual);
         let result = confirm_temporary_key(&mut screen, &mut rx).await;
         let rendered = screen
             .0
@@ -437,6 +467,12 @@ mod tests {
                 .0
                 .unwrap()
         );
+        for live in [None, Some((20, 8)), Some((79, 10))] {
+            assert!(!choice_at(80, live, &[down.clone(), enter.clone()])
+                .await
+                .0
+                .unwrap());
+        }
         assert!(!choice(20, &[down, enter]).await.0.unwrap());
     }
 }

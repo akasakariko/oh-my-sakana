@@ -202,6 +202,32 @@ impl Provider {
             .map(|(path, bytes)| lock_new_route(path, bytes))
             .transpose()
             .context("remember selected provider route")?;
+        // Check an existing marker without creating or truncating it. A marker
+        // that cannot be reopened must not silently rotate an already-saved key.
+        let marker = self
+            .preset
+            .filter(|_| pending_route.is_none() && !self.anthropic_gateway());
+        if let Some(preset) = marker {
+            let path = activation_path(preset.id())
+                .context("no OMS home to remember the selected provider")?;
+            match std::fs::File::options().append(true).open(path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).context("remember selected provider for future sessions")
+                }
+            }
+        }
+        let activate = || -> Result<()> {
+            if let Some((path, bytes)) = pending_route {
+                crate::ioutils::write_atomic(&path, &bytes)
+                    .context("remember selected provider route")?;
+            } else if let Some(preset) = marker {
+                // Preflight is not a promise: the marker may have been removed.
+                remember_activation(preset.id())?;
+            }
+            register_login(self)
+        };
         if let Some(key) = key {
             ensure!(
                 self.api_key_from_env().is_none(),
@@ -211,29 +237,38 @@ impl Provider {
                 !key.is_empty() && key.len() <= 8192 && key.bytes().all(|b| b.is_ascii_graphic()),
                 "expected a single API key without whitespace"
             );
-            if try_persist && persist_keys() {
+            let durable = try_persist && persist_keys();
+            let mut keys = SESSION_KEYS
+                .lock()
+                .map_err(|_| anyhow::anyhow!("credential store unavailable"))?;
+            // Pin the old account in this process until activation succeeds.
+            // A persisted write cannot be safely undone across simultaneous OMS sessions.
+            let current = keys.entry(slot.clone()).or_insert_with(|| {
+                durable
+                    .then(|| crate::credentials::provider_key(&slot))
+                    .flatten()
+            });
+            if durable {
                 let saved = crate::credentials::set_provider_key(&slot, key);
                 #[cfg(all(windows, not(feature = "keychain")))]
                 let saved = saved.with_context(|| WindowsKeyNotStored(slot.clone()));
                 saved?;
+                activate().context(
+                    "API key saved, but provider setup did not finish. Fix the setup error, then restart OMS and select the saved key",
+                )?;
+            } else {
+                activate()?;
             }
-            SESSION_KEYS
-                .lock()
-                .map_err(|_| anyhow::anyhow!("credential store unavailable"))?
-                .insert(slot, Some(key.to_owned()));
+            *current = Some(key.to_owned());
+            drop(keys);
         } else {
             ensure!(
                 self.api_key().is_some(),
                 "no existing credential for this provider"
             );
+            activate()?;
         }
-        if let Some((path, bytes)) = pending_route {
-            crate::ioutils::write_atomic(&path, &bytes)
-                .context("remember selected provider route")?;
-        } else if let Some(preset) = self.preset.filter(|_| !self.anthropic_gateway()) {
-            remember_activation(preset.id())?;
-        }
-        register_login(self)
+        Ok(())
     }
 }
 
@@ -304,9 +339,14 @@ mod tests {
                 .unwrap();
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
         };
+        let binary = std::env::var_os("OMS_TEST_WINDOWS_CLI");
+        assert!(
+            binary.is_some() || std::env::var_os("CI").is_none(),
+            "Windows CI must set OMS_TEST_WINDOWS_CLI to the OMS binary"
+        );
         let stored = ["save", "saved", "saved"].into_iter().all(run);
         let cli = stored
-            && std::env::var_os("OMS_TEST_WINDOWS_CLI").is_none_or(|binary| {
+            && binary.is_none_or(|binary| {
                 let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../cli/tests/windows_provider_chats.py");
                 std::process::Command::new("python")
@@ -318,9 +358,16 @@ mod tests {
                     .is_ok_and(|s| s.success())
             });
         let verified = cli
-            && ["rotate", "rotated", "long", "after-long"]
-                .into_iter()
-                .all(run);
+            && [
+                "rotate",
+                "rotated",
+                "blocked-marker",
+                "rotated",
+                "long",
+                "after-long",
+            ]
+            .into_iter()
+            .all(run);
         // Attempt cleanup even if any preceding child reported a failure.
         let removed = run("forget");
         assert!(
@@ -359,6 +406,20 @@ mod tests {
                     };
                     assert!(p.api_key().as_deref() == Some(expected));
                 }
+                "blocked-marker" if preset == Preset::OpenAi => {
+                    let marker = activation_path(preset.id()).unwrap();
+                    let original = std::fs::metadata(&marker).unwrap().permissions();
+                    let mut readonly = original.clone();
+                    readonly.set_readonly(true);
+                    std::fs::set_permissions(&marker, readonly).unwrap();
+                    let result = p.finish_api_login(Some("must-not-replace"));
+                    std::fs::set_permissions(&marker, original).unwrap();
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains("remember selected provider"));
+                    assert!(error.downcast_ref::<WindowsKeyNotStored>().is_none());
+                    assert!(p.api_key().as_deref() == Some("replacement-fixture"));
+                }
+                "blocked-marker" => {}
                 "long" if preset == Preset::OpenCodeGo => {
                     exercise_temporary_key(&p);
                 }

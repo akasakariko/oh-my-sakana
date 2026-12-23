@@ -455,6 +455,82 @@ def exercise(binary, root, server, baseline):
         see("answer-commandcode-goat")
 
 
+def marker_errors(binary, root, fixture):
+    """Exercise both sides of the key-save boundary with real /login processes."""
+    home, work = root / "marker-home", root / "marker-work"
+    cfg = home / ".sakana"
+    home.mkdir()
+    work.mkdir()
+    env = {"PATH": os.defpath, "HOME": str(home), "SAKANA_HOME": str(cfg),
+           "TERM": "xterm-256color", "SSL_CERT_FILE": str(root / "ca.pem"),
+           "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}"}
+    if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+        env["XDG_CACHE_HOME"] = cache
+    host = "api.openai.com"
+    original, replacement = fixture.keys[host], secrets.token_hex(16)
+
+    def login(send, see, submit, secret=None):
+        submit("/login")
+        see("Sign in to OMS")
+        send(b"\x1b[B")
+        time.sleep(.08)
+        send(b"\r")
+        see("API key provider")
+        send(b"\r")  # OpenAI
+        see("API key (hidden)")
+        if secret is None:
+            see("leave blank to keep saved key")
+            send(b"\r")
+        else:
+            submit(secret)
+
+    with terminal(binary, env, work) as (send, see, _, submit, _):
+        see("Use /login")
+        login(send, see, submit, original)
+        see("Use /model to select a model.")
+        marker = cfg / "enabled-providers" / "openai"
+        marker.unlink()
+        marker.mkdir()  # A directory is not a writable activation marker.
+        vault = cfg / "credentials.json"
+        before = vault.read_bytes()
+        login(send, see, submit, replacement)
+        see("remember selected provider")
+        assert vault.read_bytes() == before
+        print("PASS: blocked activation rejected before replacing the saved key")
+        marker.rmdir()
+        mode = marker.parent.stat().st_mode
+        marker.parent.chmod(0o500)
+        try:
+            if os.access(marker.parent, os.W_OK):
+                print("SKIP: post-save marker denial requires a non-privileged Unix user")
+                return
+            login(send, see, submit, replacement)
+            see("API key saved, but provider setup did not finish")
+            assert replacement in vault.read_text() and original not in vault.read_text()
+        finally:
+            marker.parent.chmod(mode & 0o777)
+        # An error must not swap the account pinned by the existing process.
+        submit("/model openai/gpt-5")
+        see("Model")
+        submit("original account after setup failure")
+        see("answer-openai")
+        see("state=done:app=sakana-code")
+    fixture.keys[host] = replacement
+    try:
+        with terminal(binary, env, work) as (send, see, _, submit, _):
+            see("initial chat frame", matches=lambda output: b"\x1b[?2026l" in output)
+            login(send, see, submit)
+            see("Saved key selected")
+            submit("/model openai/gpt-5")
+            see("Model")
+            submit("new process uses the saved account")
+            see("answer-openai")
+            see("state=done:app=sakana-code")
+            print("PASS: partial save reported, current account unchanged, fresh process recovered")
+    finally:
+        fixture.keys[host] = original
+
+
 def env_restart(binary, root, fixture, expect_missing=False):
     # Non-default config location: no OS store or reusable file credential.
     # One preset is explicitly activated; another key is merely present.
@@ -534,15 +610,20 @@ if __name__ == "__main__":
                 binary = os.path.abspath(sys.argv[1])
                 if "--env-baseline" in sys.argv[2:]:
                     env_restart(binary, root, fixture, expect_missing=True)
+                elif "--marker-errors" in sys.argv[2:]:
+                    marker_errors(binary, root, fixture)
                 else:
                     exercise(binary, root, fixture, baseline)
                     if not baseline:
+                        marker_errors(binary, root, fixture)
                         fixture.targets.clear()
                         env_restart(binary, root, fixture)
             finally:
                 fixture.shutdown()
     if "--env-baseline" in sys.argv[2:]:
         print("PASS: reproduced missing environment-provider activation on restart")
+    elif "--marker-errors" in sys.argv[2:]:
+        pass  # marker_errors reports each executed case.
     elif baseline:
         print("PASS: baseline opens ChatGPT directly")
     else:
