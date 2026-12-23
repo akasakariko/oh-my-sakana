@@ -1648,6 +1648,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_plan_entry_allows_a_separate_key_to_leave_read_only() {
+        use super::super::app::{
+            test_support::{k, mk_with_submitter},
+            ConfinedMode,
+        };
+        use crossterm::event::KeyCode;
+        use sakanacode_core::agent::{AgentState, UiKind};
+
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        // This ordinary, read-only session is not the interactive CLI profile,
+        // so the real planner refuses it independently of sign-in status.
+        let agent = AgentState::new(LlmClient::new_null(), cwd)
+            .with_ui_kind(&UiKind::Unknown)
+            .with_policy(sakanacode_core::policy::Policy::read_only([cwd.to_owned()]))
+            .with_session_store(Arc::new(SessionStore::in_memory()));
+        let mut convo = Conversation::spawn(agent).unwrap();
+        let mut app = mk_with_submitter(cwd.to_owned(), convo.submitter());
+        app.confined_mode_bound(ConfinedMode::ReadOnly);
+        let id = convo.session_id().to_owned();
+        app.on_term_event(k(KeyCode::BackTab));
+        assert_eq!(app.take_request(), Some(Request::StartPlan(String::new())));
+        for _ in 0..2 {
+            // A caller may explicitly retry /plan, with the same result.
+            start_plan(&mut app, &mut convo, String::new()).await;
+            assert_eq!(convo.session_id(), id);
+            assert_eq!(app.mode(), PermissionMode::ReadOnly);
+            assert!(!app.is_busy() && app.take_request().is_none());
+        }
+        app.on_term_event(k(KeyCode::BackTab));
+        assert_eq!(
+            app.take_request(),
+            Some(Request::CycleConfined(ConfinedMode::WorkspaceWrite))
+        );
+        assert_eq!(app.mode(), PermissionMode::ReadOnly, "not bound yet");
+        convo.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn mcp_status_repaints_for_idle_disconnect_and_stops_when_closed() {
         use super::super::app::test_support::{k, mk};
         use crossterm::event::KeyCode;

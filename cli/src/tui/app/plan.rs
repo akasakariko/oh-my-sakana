@@ -146,6 +146,10 @@ impl App {
     /// Called only after the planner has replaced the normal agent.
     pub(in crate::tui) fn start_planning(&mut self, task: String) {
         self.planning = Some(Planning::default());
+        // Both the shortcut and /plan arrive here after a successful bind.
+        // Once back in this session's read-only mode, visit workspace-write next.
+        self.skip_plan_once = self.mode == crate::cli::PermissionMode::ReadOnly;
+        self.plan_bind_refused = false;
         self.note("· Plan mode: read-only. Discuss the task or use /plan cancel to leave.".into());
         if !task.is_empty() {
             self.send_prompt(task, Default::default());
@@ -158,8 +162,14 @@ impl App {
         if !task.is_empty() && self.composer.is_empty() {
             self.composer.set(format!("/plan {task}"));
         }
+        let hint = if self.mode == crate::cli::PermissionMode::ReadOnly && self.planning.is_none() {
+            self.plan_bind_refused = true;
+            " Shift+Tab requests workspace-write; /plan retries."
+        } else {
+            ""
+        };
         self.note(format!(
-            "· Could not enter Plan mode: {error:#}. No task sent; current mode unchanged."
+            "· Could not enter Plan mode: {error:#}. No task sent; current mode unchanged.{hint}"
         ));
     }
 

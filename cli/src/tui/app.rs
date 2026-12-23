@@ -262,6 +262,9 @@ pub struct App {
     /// Navigation cursor, not a permission. Explicit Plan cancellation returns
     /// to read-only; the next shortcut then visits workspace-write.
     skip_plan_once: bool,
+    /// A failed bind does not move the success cursor or change permissions.
+    /// Offer the other confined mode on the next intentional shortcut.
+    plan_bind_refused: bool,
     checklist: checklist::Checklist,
 
     // ── lifecycle ──
@@ -360,6 +363,7 @@ impl App {
             file_checkpoints: Default::default(),
             planning: None,
             skip_plan_once: false,
+            plan_bind_refused: false,
             checklist: Default::default(),
             should_quit: false,
             exit_armed: false,
@@ -723,6 +727,7 @@ impl App {
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
         self.skip_plan_once = false;
+        self.plan_bind_refused = false;
         self.dismiss_side_question();
         self.learning = Default::default();
         self.file_checkpoints = Default::default();

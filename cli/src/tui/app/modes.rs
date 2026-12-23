@@ -30,13 +30,11 @@ impl App {
             PermissionMode::WorkspaceWrite => Some(Request::CycleConfined(ConfinedMode::ReadOnly)),
             PermissionMode::ReadOnly
                 if !self.skip_plan_once
+                    && !self.plan_bind_refused
                     && !self.signed_out()
                     && self.provider_blocked.is_none() =>
             {
                 self.run_slash("plan", "");
-                // Advance the navigation cursor even if binding fails, so an
-                // unavailable planner can never trap the user in read-only.
-                self.skip_plan_once = true;
                 return;
             }
             PermissionMode::ReadOnly | PermissionMode::FullAccess => {
@@ -53,6 +51,7 @@ impl App {
     pub(in crate::tui) fn confined_mode_bound(&mut self, target: ConfinedMode) {
         self.mode = target.permission();
         self.skip_plan_once = false;
+        self.plan_bind_refused = false;
         self.note(format!(
             "{} Permission mode → {}",
             theme::glyph::DOT,
@@ -177,6 +176,37 @@ mod tests {
                 publish_requested(&mut app, ConfinedMode::WorkspaceWrite);
                 assert_eq!(app.composer.text, "/he");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_plan_entry_does_not_move_the_read_only_cycle_cursor() {
+        for (skip, manual) in [(false, false), (false, true), (true, true)] {
+            let mut app = confined_app();
+            app.mode = PermissionMode::ReadOnly;
+            app.composer.set("keep the draft".into());
+            app.skip_plan_once = skip;
+            if manual {
+                app.run_slash("plan", "");
+            } else {
+                app.on_term_event(k(KeyCode::BackTab));
+            }
+            assert_eq!(app.take_request(), Some(Request::StartPlan(String::new())));
+            app.plan_start_blocked(String::new(), &anyhow::anyhow!("fixture refusal"));
+            assert_eq!(app.skip_plan_once, skip);
+            assert!(app.planning.is_none() && app.take_request().is_none());
+            assert_eq!(app.mode(), PermissionMode::ReadOnly);
+            assert_eq!(app.composer.text, "keep the draft");
+            assert!(
+                matches!(app.transcript.blocks().last(), Some(Block::Raw(note)) if note.contains("Shift+Tab requests workspace-write"))
+            );
+            app.on_term_event(k(KeyCode::BackTab));
+            assert_eq!(app.mode(), PermissionMode::ReadOnly, "only a request");
+            publish_requested(&mut app, ConfinedMode::WorkspaceWrite);
+            app.on_term_event(k(KeyCode::BackTab));
+            publish_requested(&mut app, ConfinedMode::ReadOnly);
+            app.on_term_event(k(KeyCode::BackTab));
+            assert_eq!(app.take_request(), Some(Request::StartPlan(String::new())));
         }
     }
 
