@@ -210,9 +210,32 @@ session expires. Set per-app limits or disconnect the app in
 Choose **API key** in `/login`, select a provider, check its endpoint and enter
 the key in the hidden field. OMS never asks for keys in a slash argument.
 Existing environment keys take priority and aren't copied into storage.
-Keychain builds use the OS credential store. Default Unix builds use the
-private (0600) `~/.sakana/credentials.json`; other builds and non-default
-config locations without a keychain use process memory only. To use an API key
+Keychain builds use the OS credential store. In the default OMS profile,
+ordinary Windows builds keep API keys in **Windows Credential Manager**;
+ordinary Unix builds use the private (0600) `~/.sakana/credentials.json`.
+If Windows cannot store a key (including a key over 1,280 ASCII characters), the
+picker offers to use it in this process only. Cancel leaves the current login
+alone; choosing temporary use does not replace a previously saved key.
+If Windows temporarily cannot read a saved key, restore access and retry
+`/login` for that provider with the field blank. If this process has not yet established the saved key's state, a read failure
+prevents it from overwriting that copy. If OMS exits during a rotation, Windows
+may already have saved the replacement before the success message appears.
+When unsure, restart and explicitly enter the intended key via `/login` before
+sending a prompt.
+
+To identify the local entry, open `/login`, select the exact provider and
+endpoint, and note the full **Windows Credential Manager target (if saved)**
+shown below the key field. You can press Esc without changing anything.
+In **Credential Manager → Windows Credentials → Generic Credentials**, remove
+only the entry matching that full target; hashes distinguish profiles and
+endpoints. If you cannot match it, do not guess. Removing the entry prevents
+future OMS processes from loading that saved copy. Quit all OMS processes that already loaded it;
+`/clear` starts a conversation, not a new process. To invalidate the key itself,
+revoke it at the provider. A separately configured environment key still applies.
+Older Windows builds kept typed keys in memory only: enter the key once after
+upgrading and use `/model` to choose it for new sessions. Changing conversations
+with `/clear` does not require login. Other builds and non-default config
+locations without the keychain feature use process memory only. To use an API key
 across restarts there, supply the provider's environment variable. OMS remembers
 only explicitly selected built-ins using empty files under
 `$SAKANA_HOME/enabled-providers/`. It never copies an environment key. Removing
