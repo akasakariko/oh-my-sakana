@@ -39,9 +39,7 @@ manifest's `prompt` parameter:
 ```toml
 [parameters]
 prompt = """
-The user's app lists this conversation under a short title.
-
-If the title does not describe what this conversation has become, ...
+If no earlier assistant reply has a title comment, the session has no title yet. ...
 """
 ```
 
