@@ -1,5 +1,8 @@
 //! Common tasks that can be used by both builtin and WASM engines.
 
+#[path = "compaction_tail.rs"]
+mod compaction_tail;
+
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -225,9 +228,8 @@ fn with_llm_code(message: anyhow::Error, error: &LlmError) -> Coded<anyhow::Erro
 /// Run one compaction. `Ok(true)` if the history was replaced, `Ok(false)` if
 /// there was nothing to fold. Emits only the final `Compacted` event.
 ///
-/// Call only when every tool call has its result. Like
-/// codex, the summary and kept messages are all `user` messages; the system
-/// prefix leads the replacement.
+/// Call only when every tool call has its result. The system prefix leads the
+/// replacement; the recap is always its final row.
 pub async fn run_compaction(
     session: &Session,
     id: &str,
@@ -256,7 +258,7 @@ async fn compact(
     mut recovery: Option<&mut TurnRecovery>,
     prior: Option<PriorStep>,
 ) -> Result<bool, Coded<anyhow::Error>> {
-    let snapshot = session.messages();
+    let (snapshot, completed_tail) = session.compaction_snapshot();
     let user_messages = collect_user_messages(&snapshot);
     // Nothing but the system prefix (and maybe a prior summary): nothing to fold.
     if user_messages.is_empty() {
@@ -301,12 +303,28 @@ async fn compact(
 
     // Replace the history: system prefix + recent user messages + summary.
     let system_prefix = collect_system_prefix(&snapshot);
-    let replacement = build_compacted_history(
+    let mut replacement = build_compacted_history(
         system_prefix,
         &user_messages,
         &summary_text,
         COMPACT_USER_MESSAGE_MAX_TOKENS,
     );
+    let keep = session
+        .compact_config
+        .compact_keep_recent_tokens
+        .unwrap_or(0);
+    if let Some(completed) = completed_tail.filter(|_| keep > 0) {
+        let limit = session.compact_limit();
+        let headroom = limit
+            .saturating_sub(approx_history_tokens(&replacement))
+            .saturating_sub(1);
+        compaction_tail::retain(
+            &snapshot,
+            &mut replacement,
+            keep.min(limit / 8).min(headroom),
+            completed,
+        );
+    }
     let tokens_after = approx_history_tokens(&replacement);
 
     // If the record can't be persisted, apply_compaction leaves history intact —
@@ -371,6 +389,182 @@ mod tests {
                 .with_cwd(cwd)
                 .with_event_sender(tx),
         )
+    }
+
+    /// Isolate the actual global configuration lookup, without touching the
+    /// developer's config or racing other tests' environment. This witness
+    /// also compiles unchanged on the pre-feature baseline.
+    #[tokio::test]
+    async fn configured_compaction_keeps_the_finished_read_in_live_and_resumed_history() {
+        const CHILD: &str = "OMS_TEST_COMPACT_READ_TAIL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(
+                home.path().join("config.toml"),
+                "[runtime.context]\ncompact_keep_recent_tokens = 2048\n",
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "engine::common_tasks::tests::configured_compaction_keeps_the_finished_read_in_live_and_resumed_history"])
+                .env(CHILD,"1").env("SAKANA_HOME",home.path())
+                .env_remove("SAKANA_AUTO_COMPACT_TOKEN_LIMIT")
+                .output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use serde_json::{json, Value};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("example.rs"),
+            "unique synthetic file content",
+        )
+        .unwrap();
+        let server = MockServer::start().await;
+        let summary = |request: &Request| {
+            request.body_json::<Value>().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"] == SUMMARIZATION_PROMPT)
+        };
+        let tool_result = |request: &Request| {
+            request.body_json::<Value>().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool")
+        };
+        let stream = |delta: Value, finish: &str| {
+            let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+            ResponseTemplate::new(200).set_body_raw(
+                format!("data: {event}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            )
+        };
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .and(move |r: &Request| !summary(r) && !tool_result(r))
+            .respond_with(stream(json!({"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":r#"{"path":"example.rs"}"#}}]}),"tool_calls"))
+            .expect(1).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(move |r: &Request| !summary(r) && tool_result(r))
+            .respond_with(stream(json!({"content":"finished"}), "stop"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(summary)
+            .respond_with(stream(json!({"content":"summary"}), "stop"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = LlmClient::Http(crate::client::HttpClient::standard_chat_fixture(
+            &server.uri(),
+        ));
+        let (agent, mut events) = AgentState::test_with_cwd_and_event_rx(client, dir.path());
+        let session = Session::new("read-tail", Arc::clone(&agent));
+        crate::engine::builtin::run_turn(
+            &session,
+            "read",
+            &crate::protocol::UserInputPayload::new("read example.rs"),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|e| e.msg == EventMsg::TurnComplete)
+        );
+        session.record(Message::user("What was in that file?"));
+        assert!(run_compaction(
+            &session,
+            "turn",
+            CompactionReason::Tokens,
+            &CancellationToken::new(),
+            None,
+            None
+        )
+        .await
+        .unwrap());
+        let live = session.messages();
+        drop(session);
+        let resumed = Session::resume("read-tail".into(), agent).unwrap();
+        for history in [live, resumed.messages()] {
+            let i = history
+                .iter()
+                .position(|m| {
+                    m.role == "tool"
+                        && m.tool_call_id.as_deref() == Some("c1")
+                        && m.content
+                            .as_deref()
+                            .is_some_and(|s| s.contains("unique synthetic file content"))
+                })
+                .expect("complete recent read must survive compaction");
+            assert_eq!(history[i - 1].tool_calls.as_ref().unwrap()[0].id, "c1");
+            assert_eq!(history[i + 1].content.as_deref(), Some("finished"));
+            assert_eq!(
+                history[i + 2].content.as_deref(),
+                Some("What was in that file?")
+            );
+            assert!(history.last().unwrap().is_compaction_recap);
+        }
+        server.verify().await;
+    }
+
+    /// Model cancellation may leave a nonempty partial assistant message.
+    /// A real aborted host terminal is not sufficient to grant a receipt,
+    /// even with ordinary tool call/results that look perfectly paired.
+    #[tokio::test]
+    async fn aborted_partial_read_is_not_retained_live_or_after_resume() {
+        for reopen in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (agent, _rx) = AgentState::test_with_cwd_and_event_rx(
+                LlmClient::new_flaky_mock(0, LlmError::Other("unused".into()), "summary"),
+                dir.path(),
+            );
+            let mut session = Session::new("aborted-read", Arc::clone(&agent));
+            session.compact_config.compact_keep_recent_tokens = Some(2048);
+            let start = session.begin_tail_observation();
+            session.record(Message::user("read example.rs"));
+            let call: Message = serde_json::from_value(serde_json::json!({
+                "role":"assistant", "tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":r#"{"path":"example.rs"}"#}}]
+            })).unwrap();
+            session.record(call);
+            session.record(Message::tool_result("c1", "unique synthetic file content"));
+            session.record(Message::assistant("unfinished but nonempty"));
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            session.finish_turn_aborted("aborted").await;
+            assert!(session.compaction_snapshot().1.is_none());
+            // Even if a caller were to attempt to mark a just-cancelled
+            // turn, no new completion receipt can be published.
+            session.complete_tail_observation(start, &cancel);
+            assert!(session.compaction_snapshot().1.is_none());
+            if reopen {
+                drop(session);
+                session = Session::resume("aborted-read".into(), agent).unwrap();
+                session.compact_config.compact_keep_recent_tokens = Some(2048);
+            }
+            assert!(session.compaction_snapshot().1.is_none());
+            assert!(run_compaction(
+                &session,
+                "summary",
+                CompactionReason::Manual,
+                &CancellationToken::new(),
+                None,
+                None
+            )
+            .await
+            .unwrap());
+            assert!(!session.messages().iter().any(|m| m.role == "tool"));
+        }
     }
 
     #[test]
