@@ -677,13 +677,48 @@ impl<'a> History<'a, '_> {
     }
 }
 
+fn is_cacheable_block(block: &Value) -> bool {
+    if !block.is_object() || is_private_block(block) {
+        return false;
+    }
+    if block["type"] == "text" {
+        return block["text"].as_str().is_some_and(|s| !s.is_empty());
+    }
+    true
+}
+
+/// Place explicit ephemeral cache breakpoints on the outgoing wire body only,
+/// after `Prefix` checksums have already been computed from canonical turns.
+fn mark_prompt_cache(tools: &mut [Value], system: &mut [Value], turns: &mut [Turn]) {
+    let ephemeral = json!({"type": "ephemeral"});
+    if let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
+        last_tool.insert("cache_control".to_owned(), ephemeral.clone());
+    }
+    if let Some(last_system) = system.last_mut().and_then(Value::as_object_mut) {
+        last_system.insert("cache_control".to_owned(), ephemeral.clone());
+    }
+    for turn in turns.iter_mut().rev() {
+        if let Some(block) = turn
+            .content
+            .iter_mut()
+            .rev()
+            .find(|block| is_cacheable_block(block))
+            .and_then(Value::as_object_mut)
+        {
+            block.insert("cache_control".to_owned(), ephemeral);
+            break;
+        }
+    }
+}
+
 fn build_body(
     source: Source,
-    turns: Vec<Turn>,
-    system: Vec<Value>,
-    schema: Vec<Value>,
+    mut turns: Vec<Turn>,
+    mut system: Vec<Value>,
+    mut schema: Vec<Value>,
     options: &Options,
 ) -> Result<Request, LlmError> {
+    mark_prompt_cache(&mut schema, &mut system, &mut turns);
     let mut req = json!({"model":source.model,"max_tokens":options.max_tokens,"stream":true,"messages":turns});
     if !system.is_empty() {
         req["system"] = system.into();

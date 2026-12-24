@@ -18,7 +18,7 @@ wasi = true
 hooks = ["model.before_call"]
 
 [permissions]
-middleware_actions = ["model.system.replace"]
+middleware_actions = ["model.system.replace", "model.user.inject"]
 
 [limits]
 timeout_ms = 2000
@@ -44,7 +44,7 @@ Workspace: {{ cwd }}
 {%- endif %}
 Current date (UTC): {{ current_date }}
 {%- if active_model %}
-Active model: {{ active_model }}{% if reasoning_effort %} (reasoning effort: {{ reasoning_effort }}){% endif %}.
+Active model: {{ active_model }}.
 {%- elif not (is_subagent and original_system_prompt) %}
 Active model: unknown. If asked, say it is unknown rather than guessing.
 {%- endif %}

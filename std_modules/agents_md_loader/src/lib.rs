@@ -22,10 +22,21 @@ use bindings::sakanacode::middleware::host;
 use bindings::Guest;
 use protocol::{MiddlewareEventEnvelope, MiddlewareEventPayload};
 use sakanacode_sdk::middleware as protocol;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// The file we look for, relative to the project cwd.
 const AGENTS_FILE: &str = "AGENTS.md";
+
+/// Leave headroom under the host's 64 KiB persistent state limit for JSON escaping.
+const MAX_SNAPSHOT_BYTES: usize = 56 * 1024;
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct AgentsSnapshot {
+    compaction_count: u64,
+    cwd: String,
+    content: Option<String>,
+}
 
 struct Component;
 
@@ -81,47 +92,96 @@ fn handle_inner(event_json: &str) -> String {
     }
 
     let path = format!("{cwd}/{AGENTS_FILE}");
-    let content = match std::fs::read_to_string(&path) {
+    let current = read_agents_md(&path);
+    let (baseline, snapshot_active) =
+        resolve_snapshot(cwd, event.runtime.compaction_count, &current);
+
+    let mut actions = Vec::new();
+    if let Some(base_text) = baseline.as_deref() {
+        let existing_system_prompt = payload
+            .messages
+            .iter()
+            .find(|message| message.role == "system")
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or("");
+
+        let agents_section = format!(
+            "The following project-specific instructions come from the workspace's AGENTS.md file:\n\n{base_text}"
+        );
+        let replacement = append_section(existing_system_prompt, &agents_section);
+
+        host::log(
+            "info",
+            &format!(
+                "agents_md_loader: adding {} bytes from {path} to the base system prompt",
+                base_text.len()
+            ),
+        );
+
+        actions.push(json!({
+            "type": "model.system.replace",
+            "content": replacement,
+        }));
+    }
+
+    if snapshot_active && current != baseline && !ends_with_command(&payload.messages) {
+        let delta = match current.as_deref() {
+            Some(updated) => format!(
+                "The workspace's AGENTS.md file changed during this session. Follow these updated project-specific instructions (superseding any earlier AGENTS.md in the system prompt):\n\n{updated}"
+            ),
+            None => "The workspace's AGENTS.md file was removed or emptied during this session; disregard the earlier AGENTS.md snapshot in the system prompt.".to_owned(),
+        };
+        actions.push(json!({
+            "type": "model.user.inject",
+            "content": delta,
+        }));
+    }
+
+    response(&event.invocation_id, actions)
+}
+
+fn read_agents_md(path: &str) -> Option<String> {
+    let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(_) => {
             // Missing file (or no read access) is the common, non-error case.
             host::log("debug", &format!("agents_md_loader: no readable {path}"));
-            return empty_response(&event.invocation_id);
+            return None;
         }
     };
-
     let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return empty_response(&event.invocation_id);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn ends_with_command(messages: &[protocol::Message]) -> bool {
+    messages
+        .last()
+        .is_some_and(|message| message.role == "user" && message.is_cmd)
+}
+
+fn resolve_snapshot(
+    cwd: &str,
+    compaction_count: u64,
+    current: &Option<String>,
+) -> (Option<String>, bool) {
+    if let Ok(snapshot) = serde_json::from_str::<AgentsSnapshot>(&host::get_state()) {
+        if snapshot.compaction_count == compaction_count && snapshot.cwd == cwd {
+            return (snapshot.content, true);
+        }
     }
-
-    let existing_system_prompt = payload
-        .messages
-        .iter()
-        .find(|message| message.role == "system")
-        .and_then(|message| message.content.as_deref())
-        .unwrap_or("");
-
-    let agents_section = format!(
-        "The following project-specific instructions come from the workspace's AGENTS.md file:\n\n{trimmed}"
-    );
-    let replacement = append_section(existing_system_prompt, &agents_section);
-
-    host::log(
-        "info",
-        &format!(
-            "agents_md_loader: adding {} bytes from {path} to the base system prompt",
-            trimmed.len()
-        ),
-    );
-
-    response(
-        &event.invocation_id,
-        vec![json!({
-            "type": "model.system.replace",
-            "content": replacement,
-        })],
-    )
+    let snapshot = AgentsSnapshot {
+        compaction_count,
+        cwd: cwd.to_owned(),
+        content: current.clone(),
+    };
+    if let Ok(serialized) = serde_json::to_string(&snapshot) {
+        if serialized.len() <= MAX_SNAPSHOT_BYTES {
+            host::set_state(&serialized);
+            return (snapshot.content, true);
+        }
+    }
+    host::set_state("null");
+    (current.clone(), false)
 }
 
 fn append_section(existing_system_prompt: &str, section: &str) -> String {

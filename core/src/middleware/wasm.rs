@@ -803,7 +803,44 @@ mod tests {
         let identity = "You are Oh My Sakana (OMS), a coding agent";
         let first = render(&module, &event).await;
         assert!(first.starts_with(identity));
-        assert!(first.contains("Active model: gpt-example (reasoning effort: high)."));
+        assert!(first.contains("Active model: gpt-example."));
+        assert!(!first.contains("reasoning effort"));
+
+        // Changing reasoning effort keeps the leading system prompt byte-identical.
+        let mut lower_effort = event.clone();
+        lower_effort["runtime"]["reasoning_effort"] = Value::from("low");
+        assert_eq!(render(&module, &lower_effort).await, first);
+
+        // Crossing UTC midnight within a session keeps the leading system
+        // prompt frozen and reports the new date in a trailing user injection.
+        let session_state = Arc::new(Mutex::new(Value::Null));
+        let mut day = event.clone();
+        let invoke = |e: &Value, s: Arc<Mutex<Value>>| {
+            let m = module.clone();
+            let raw_e = e.to_string();
+            async move {
+                serde_json::from_str::<Value>(
+                    &m.invoke_impl(&LlmClient::new_null(), &[], &raw_e, s)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap()
+            }
+        };
+        day["timestamp_ms"] = Value::from(1_793_231_999_999u64); // 2026-10-28T23:59:59.999Z
+        let d1 = invoke(&day, Arc::clone(&session_state)).await;
+        let frozen = d1["actions"][0]["content"].as_str().unwrap();
+        assert_eq!(d1["actions"].as_array().unwrap().len(), 1);
+        assert!(frozen.contains("Current date (UTC): 2026-10-28"));
+
+        day["timestamp_ms"] = Value::from(1_793_232_000_000u64); // 2026-10-29T00:00:00.000Z
+        let d2 = invoke(&day, session_state).await;
+        assert_eq!(d2["actions"][0]["content"].as_str().unwrap(), frozen);
+        assert_eq!(d2["actions"][1]["type"], "model.user.inject");
+        assert!(d2["actions"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("2026-10-29"));
 
         // A switch may produce a new model ID with no catalog metadata.
         event["runtime"]["active_model"] = Value::from("other/model");
