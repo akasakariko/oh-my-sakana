@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="#快速上手">快速上手</a> · <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
+  <a href="https://oh-my-sakana-website.vercel.app">官网</a> · <a href="#快速上手">快速上手</a> · <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
 </p>
 
 Oh My Sakana 是一款可扩展的终端编程助手。你可以在项目目录里启动 `oms` 与它对话，也可以在脚本里调用它来执行任务。

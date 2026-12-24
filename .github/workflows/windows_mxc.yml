@@ -16,6 +16,7 @@ on:
       - 'core/src/sandbox*'
       - 'core/src/sandbox/**'
       - 'core/src/policy.rs'
+      - 'core/src/constants.rs'
       - 'core/src/tools/builtins/powershell.rs'
       - 'core/Cargo.toml'
       - 'core/Cargo.lock'

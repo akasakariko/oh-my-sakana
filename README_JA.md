@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="#クイックスタート">クイックスタート</a> · <a href="#インストール">インストール</a> · <a href="#ドキュメント">ドキュメント</a> · <a href="core/README.md">コアライブラリ</a> · <a href="cli/README.md">CLI</a>
+  <a href="https://oh-my-sakana-website.vercel.app">公式サイト</a> · <a href="#クイックスタート">クイックスタート</a> · <a href="#インストール">インストール</a> · <a href="#ドキュメント">ドキュメント</a> · <a href="core/README.md">コアライブラリ</a> · <a href="cli/README.md">CLI</a>
 </p>
 
 Oh My Sakana は、ターミナルで使える拡張可能なコーディングエージェントです。プロジェクトのディレクトリで `oms` を起動して対話したり、スクリプトからタスクを実行したりできます。

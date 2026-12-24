@@ -17,7 +17,7 @@ use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::tools::macros::define_tool;
 use crate::tools::media;
 use crate::tools::registry::ModuleSpec;
-use crate::tools::tooldefs::{ToolImpl, ToolOutput};
+use crate::tools::tooldefs::{ToolArgs, ToolImpl, ToolOutput};
 use crate::tools::ToolCapability;
 
 pub(super) struct FsModule;
@@ -36,7 +36,7 @@ impl BuiltinModule for FsModule {
         vec![
             (
                 read_file_spec(),
-                ToolImpl::from_async_fn(read_file),
+                ToolImpl::from_async_fn(observed_read_file),
                 vec![ToolCapability::FsRead],
             ),
             (
@@ -51,6 +51,18 @@ impl BuiltinModule for FsModule {
             ),
         ]
     }
+}
+
+pub(super) async fn observed_read_file(args: ToolArgs) -> anyhow::Result<ToolOutput> {
+    let receipt = args
+        .turn
+        .as_ref()
+        .and_then(crate::session::ToolTurn::native_read_receipt);
+    let result = read_file(args).await?;
+    if let Some(receipt) = receipt {
+        receipt.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(result)
 }
 
 #[derive(serde::Deserialize)]
@@ -145,6 +157,22 @@ define_tool!(
         )))
     }
 );
+
+/// Bare text for an explicitly paged Code Mode read. The caller supplies the
+/// already policy-checked, no-follow file handle. Apply a hard scan bound even
+/// if the file is growing or its metadata length is inaccurate.
+pub(super) async fn code_read_page(
+    file: std::fs::File,
+    offset: u64,
+    limit: u64,
+) -> anyhow::Result<String> {
+    const SCAN_LIMIT: u64 = 4 * 1024 * 1024;
+    let mut input = tokio::fs::File::from_std(file).take(SCAN_LIMIT + 1);
+    let page = read_line_window(&mut input, offset, limit).await?;
+    anyhow::ensure!(input.limit() != 0, "page scan exceeds 4 MiB");
+    anyhow::ensure!(!page.any_truncated, "page contains a clipped line");
+    Ok(page.content)
+}
 
 /// A line window read from a stream by [`read_line_window`].
 struct LineWindow {
@@ -353,6 +381,115 @@ mod tests {
     use crate::agent::AgentState;
     use crate::client::LlmClient;
     use crate::policy::Policy;
+
+    const RESERVED_PROBES: &[&str] = &[
+        ".ssh/fixture-signing",
+        ".codex/auth.json",
+        ".dsh/.credentials.yaml",
+        ".dsh/.env",
+        ".claude.json",
+        ".claude/.credentials.json",
+        ".config/opencode/fixture.json",
+        ".local/share/opencode/auth.json",
+        ".local/share/opencode/opencode.db",
+        ".local/share/opencode/opencode.db-wal",
+        ".local/share/opencode/opencode.db-shm",
+        ".local/share/opencode/opencode.db-journal",
+        ".config/Claude/claude_desktop_config.json",
+        "AppData/Roaming/Claude/claude_desktop_config.json",
+        ".credentials.toml",
+        "auth.json",
+        "tokens.json",
+        "oauth.json",
+        ".env.production.local",
+        "Library/Application Support/Claude/claude_desktop_config.json",
+        ".sakana/credentials.json",
+    ];
+    const ORDINARY_PROBES: &[&str] = &[
+        ".codex/skills/example/SKILL.md",
+        ".config/Claude/ordinary.txt",
+        ".local/share/opencode/log/ordinary.txt",
+        ".env.example",
+        "project/auth.json",
+        "project/tokenizer.rs",
+    ];
+
+    // Exercise the production tools, not just a path-list predicate, in an
+    // otherwise writable synthetic profile. The reserved files are empty;
+    // no user profile, broker, shell, or external provider is involved.
+    #[tokio::test]
+    async fn credential_floor_for_file_tools() {
+        use crate::policy::{ReadMode, WriteMode};
+
+        let profile = tempfile::tempdir().unwrap();
+        let home = profile.path().canonicalize().unwrap();
+        for (names, contents) in [(RESERVED_PROBES, ""), (ORDINARY_PROBES, "public fixture")] {
+            for name in names {
+                let file = home.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, contents).unwrap();
+            }
+        }
+        let cancel = nocancel();
+        let agent = AgentState::test_default(LlmClient::new_null());
+        for (policy, writable) in [
+            (Policy::read_only([home.clone()]), false),
+            (Policy::workspace_write([home.clone()]), true),
+            (Policy::full_access(), true),
+            (
+                Policy::new(ReadMode::Workspace, WriteMode::Workspace, [home.clone()]),
+                true,
+            ),
+            (
+                Policy::new(
+                    ReadMode::WorkspaceAndHome,
+                    WriteMode::Workspace,
+                    [home.clone()],
+                ),
+                true,
+            ),
+        ] {
+            let policy = policy.with_fixture_home(&home);
+            let args = |json: &str| {
+                tool_args(json, &home, &policy, &cancel, std::sync::Arc::clone(&agent))
+            };
+            for name in RESERVED_PROBES {
+                let read = serde_json::json!({"path":name}).to_string();
+                let write =
+                    serde_json::json!({"path":name,"content":"ordinary fixture"}).to_string();
+                assert!(
+                    read_file(args(&read))
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("denied: reading"),
+                    "{name}"
+                );
+                assert!(
+                    write_file(args(&write))
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("denied: writing"),
+                    "{name}"
+                );
+                assert_eq!(std::fs::metadata(home.join(name)).unwrap().len(), 0);
+                assert!(!policy.read_checker()(&home.join(name)));
+            }
+            for name in ORDINARY_PROBES {
+                let read = serde_json::json!({"path":name}).to_string();
+                assert_eq!(
+                    read_file(args(&read)).await.unwrap().output,
+                    "public fixture"
+                );
+            }
+            let output = write_file(args(r#"{"path":"notes.txt","content":"ok"}"#)).await;
+            assert_eq!(output.is_ok(), writable);
+            if writable {
+                assert_eq!(std::fs::read(home.join("notes.txt")).unwrap(), b"ok");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn read_image_defaults_to_high_and_allows_original_detail() {
