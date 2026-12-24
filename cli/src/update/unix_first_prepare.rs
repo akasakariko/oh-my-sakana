@@ -574,7 +574,10 @@ mod tests {
         drop(guard);
         f.run(Start::Legacy(&f.snapshot), &f.artifact())?;
         let guard = hold()?;
-        assert_eq!(f.publish(None).unwrap_err().to_string(), "old OMS is locked");
+        assert_eq!(
+            f.publish(None).unwrap_err().to_string(),
+            "old OMS is locked"
+        );
         f.check_original(true)?;
         assert!(!f.state().join("a").exists());
         assert_eq!(fs::read_dir(f.receipts())?.count(), 0);
@@ -586,7 +589,18 @@ mod tests {
     #[test]
     fn first_publication_resumes_exact_anchor_and_bound_receipt_then_selects_nightly() -> Result<()>
     {
-        for original in [true, false] {
+        let originals: &[bool] = if cfg!(any(
+            all(
+                target_os = "linux",
+                any(target_env = "gnu", target_env = "musl")
+            ),
+            target_os = "macos"
+        )) {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        for &original in originals {
             let mut f = Fixture::new(original)?;
             f.version = "2.4.1-nightly.20261222.1".parse()?;
             f.channel = Channel::Nightly;
@@ -639,6 +653,86 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+        target_os = "macos"
+    ))]
+    #[test]
+    fn absent_commit_refuses_target_created_after_final_validation() -> Result<()> {
+        for kind in ["file", "dangling symlink", "directory"] {
+            let f = Fixture::new(false)?;
+            let prep = f.run(Start::InitialAbsence, &f.artifact())?;
+            let target = f.root.path().join("install/oms");
+            let before = fs::read(f.intent().join("descriptor"))?;
+            let mut inserted = None;
+            let result = commit::commit(
+                &f.install,
+                &f.config,
+                &f.request(),
+                &f.artifact(),
+                |point| {
+                    if point == commit::Point::BeforeAbsentPublish {
+                        match kind {
+                            "file" => fs::write(&target, b"other installer")?,
+                            "dangling symlink" => {
+                                std::os::unix::fs::symlink("not-present", &target)?;
+                            }
+                            "directory" => fs::create_dir(&target)?,
+                            _ => unreachable!(),
+                        }
+                        let m = fs::symlink_metadata(&target)?;
+                        inserted = Some((m.dev(), m.ino()));
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.is_err(), "{kind}: absent commit clobbered a target");
+            let m = fs::symlink_metadata(&target)?;
+            assert_eq!(inserted, Some((m.dev(), m.ino())), "{kind}");
+            match kind {
+                "file" => assert_eq!(fs::read(&target)?, b"other installer"),
+                "dangling symlink" => assert_eq!(fs::read_link(&target)?, Path::new("not-present")),
+                "directory" => assert!(m.is_dir()),
+                _ => unreachable!(),
+            }
+            assert_eq!(fs::read(f.intent().join("descriptor"))?, before);
+            assert_eq!(fs::read(f.intent().join("next"))?, BYTES);
+            assert_eq!(fs::read(f.state().join("a").join(prep.generation))?, BYTES);
+            assert_eq!(f.inspect(), Admission::Unconfirmed);
+            assert!(f.ordinary_channel().is_err());
+            assert!(f.publish(None).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+        target_os = "macos"
+    )))]
+    #[test]
+    fn unsupported_absent_publish_refuses_without_consuming_source() -> Result<()> {
+        let f = Fixture::new(false)?;
+        let prep = f.run(Start::InitialAbsence, &f.artifact())?;
+        let before = fs::read(f.intent().join("descriptor"))?;
+        for _ in 0..2 {
+            assert_eq!(
+                f.publish(None).unwrap_err().to_string(),
+                "exclusive first publication unsupported"
+            );
+            assert!(Observed::open(&f.install)?.is_none());
+            assert!(f.ordinary_channel().is_err());
+            assert_eq!(f.inspect(), Admission::RetryPrepared);
+            assert_eq!(fs::read(f.intent().join("descriptor"))?, before);
+            assert_eq!(fs::read(f.intent().join("next"))?, BYTES);
+            assert_eq!(fs::read(f.state().join("a").join(&prep.generation))?, BYTES);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+        target_os = "macos"
+    ))]
     #[test]
     fn consumed_first_source_cannot_repair_lost_public_or_missing_active_receipt() -> Result<()> {
         let f = Fixture::new(false)?;

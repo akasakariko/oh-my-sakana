@@ -8,6 +8,7 @@ use super::*;
 pub(super) enum Point {
     Anchor,
     Receipt,
+    BeforeAbsentPublish,
 }
 
 // A positive shared-lock observation is not an input. Reopen everything
@@ -135,6 +136,64 @@ pub(super) fn commit_held(
     // Single commit point. The persistent A anchor is *not* a rename source.
     // No fallible checks after success; independent ordinary readers check
     // the result after we release the lock.
-    final_state.intent.rename("next", install, BIN)?;
+    if original.is_none() {
+        // Test-only injection point immediately before the filesystem commit,
+        // after absence and the complete receipt have both been rechecked.
+        checkpoint(Point::BeforeAbsentPublish)?;
+        publish_absent(&final_state.intent, install)?;
+    } else {
+        final_state.intent.rename("next", install, BIN)?;
+    }
     Ok(Published::Replaced)
+}
+
+// Absence carries no compatibility inode lock. Even after we recheck under
+// the writer lock, a nonparticipating installer could appear. Use one native
+// no-replace rename of the pinned intent's fixed basename. A successful move
+// consumes next atomically; linking then unlinking would leave a crash window
+// in which an already-published (and subsequently removed) image could be
+// revived from the retained next. Unsupported filesystems/platforms fail
+// closed, and there is no ordinary-rename fallback.
+#[cfg(any(
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+    target_os = "macos"
+))]
+fn publish_absent(intent: &Dir, install: &Dir) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: both descriptors belong to live pinned directory handles,
+    // both names are static NUL-terminated single-component names, and
+    // these APIs do not retain pointers. The flags forbid replacement.
+    #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+    let result = unsafe {
+        libc::renameat2(
+            intent.as_raw_fd(),
+            c"next".as_ptr(),
+            install.as_raw_fd(),
+            c"oms".as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            intent.as_raw_fd(),
+            c"next".as_ptr(),
+            install.as_raw_fd(),
+            c"oms".as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error()).context("exclusive first publication");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+    target_os = "macos"
+)))]
+fn publish_absent(_intent: &Dir, _install: &Dir) -> Result<()> {
+    anyhow::bail!("exclusive first publication unsupported")
 }
