@@ -158,6 +158,22 @@ define_tool!(
     }
 );
 
+/// Bare text for an explicitly paged Code Mode read. The caller supplies the
+/// already policy-checked, no-follow file handle. Apply a hard scan bound even
+/// if the file is growing or its metadata length is inaccurate.
+pub(super) async fn code_read_page(
+    file: std::fs::File,
+    offset: u64,
+    limit: u64,
+) -> anyhow::Result<String> {
+    const SCAN_LIMIT: u64 = 4 * 1024 * 1024;
+    let mut input = tokio::fs::File::from_std(file).take(SCAN_LIMIT + 1);
+    let page = read_line_window(&mut input, offset, limit).await?;
+    anyhow::ensure!(input.limit() != 0, "page scan exceeds 4 MiB");
+    anyhow::ensure!(!page.any_truncated, "page contains a clipped line");
+    Ok(page.content)
+}
+
 /// A line window read from a stream by [`read_line_window`].
 struct LineWindow {
     content: String,

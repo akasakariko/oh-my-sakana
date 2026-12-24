@@ -369,6 +369,10 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
 `Promise.allSettled` による個別のエラー処理が可能です。成功時にモデルへ返すのは
 `text(value)` の出力と最後の戻り値だけです。呼び出し間で状態は共有しません。
 
+- 大きなファイルの一部は `await tools.read({path, offset: 101, limit: 8})` で
+  読めます。指定した行の UTF-8 テキストを返します。範囲指定時の開始行は
+  既定で 1、行数は既定で 32 行（最大 48 行）です。末尾を過ぎると空文字列、
+  走査が 4 MiB を超える場合や指定行が切り詰められる場合はエラーになります。
 - `await tools.read({path})`（別名 `read_file`）は UTF-8 テキスト、
   `tools.grep({path, pattern})` は指定した文字列を含む行、
   `tools.ls({path: "."})` は直下の名前（ディレクトリの末尾は `/`）を返します。
@@ -385,4 +389,4 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
   通常のツールやサブエージェントを置き換えるものではありません。
 - 上限はソースと最終出力が各 16 KiB（出力の省略時は明示）、実行時間 5 秒、
   JS ヒープ 16 MiB、WebAssembly メモリ 32 MiB、リクエスト 32 件（同時 4 件）、
-  ファイルあたり 128 KiB、ディレクトリあたり 1,024 項目です。
+  ページ指定なしの場合はファイルあたり 128 KiB、ディレクトリあたり 1,024 項目です。

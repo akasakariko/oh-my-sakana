@@ -528,7 +528,12 @@ individual errors. Only `text(value)` and the final return value go back to
 the model on success. No state carries over between calls.
 
 - `await tools.read({path})` (alias `read_file`) returns UTF-8 text.
-  `tools.grep({path, pattern})` filters that text for a literal substring.
+  For a larger file, use `tools.read({path, offset: 101, limit: 8})` to get
+  lines 101–108 as plain text. When either range option is present, offset
+  defaults to 1 and limit to 32 (maximum 48). Past EOF returns empty text;
+  scanning beyond 4 MiB or clipping a requested line fails rather than
+  returning incomplete text.
+  `tools.grep({path, pattern})` filters a whole file (up to 128 KiB) for a literal substring.
   `tools.ls({path: "."})` lists immediate names, with `/` on directories.
   Use `tools.ls({path, prefix})` to narrow wide listings by a literal name prefix.
   Listings must fit in 16 KiB. If a result filter changes the JSON into other
@@ -544,7 +549,7 @@ the model on success. No state carries over between calls.
   modules or a Node runtime. It does not replace regular tools or subagents.
 - Per invocation: 16 KiB source and 16 KiB final output (marked if truncated);
   5 seconds of execution, 16 MiB JS heap in 32 MiB WebAssembly memory; up to
-  32 requests (4 concurrent), 128 KiB per file and 1,024 directory entries.
+  32 requests (4 concurrent), 128 KiB per unpaged file and 1,024 directory entries.
   Narrow large queries or use the ordinary paged `read_file` tool.
 
 ### Prepare one project file with Code Mode (separate opt-in)
