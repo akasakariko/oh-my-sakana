@@ -36,6 +36,12 @@ use crate::pathutils::{
     anchor, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
 };
 
+/// The mandatory credential floor needs an existing, absolute profile
+/// directory. Missing or untrustworthy context is never an empty deny list.
+pub(crate) fn existing_credential_home(home: Option<&Path>) -> Option<&Path> {
+    home.filter(|home| home.is_absolute() && home.is_dir())
+}
+
 /// How much filesystem write access the agent's tools have.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteMode {
@@ -71,9 +77,10 @@ pub enum ReadMode {
     Workspace,
     /// Reads confined to the workspace roots and home, except credential paths.
     WorkspaceAndConfinedHome,
-    /// Reads confined to the workspace roots and the home directory.
+    /// Reads confined to the workspace roots and the home directory, subject
+    /// to the file tools' common credential floor.
     WorkspaceAndHome,
-    /// No confinement. Explicit, deliberate opt-in.
+    /// No root restriction. Native file tools still protect known credentials.
     Full,
 }
 
@@ -94,26 +101,26 @@ impl ReadMode {
         P: AsRef<Path>,
         Q: AsRef<Path>,
     {
+        let cleaned = p.as_ref().clean();
+        let home = existing_credential_home(home.as_deref());
+        self.grants_location(&cleaned, workspaces, home)
+            && home.is_some_and(|home| !within_secret_subpath(&cleaned, home))
+    }
+
+    /// The location grant is separate from the credential floor: neither a
+    /// wider root nor a different read mode can turn a denied entry readable.
+    fn grants_location<I, Q>(&self, cleaned: &Path, workspaces: I, home: Option<&Path>) -> bool
+    where
+        I: IntoIterator<Item = Q>,
+        Q: AsRef<Path>,
+    {
         match self {
             Self::Denied => false,
             Self::Full => true,
-            Self::Workspace => within_roots(p, workspaces),
-            Self::WorkspaceAndConfinedHome => {
-                let collected: Vec<PathBuf> = workspaces
-                    .into_iter()
-                    .map(|p| p.as_ref().to_owned())
-                    .collect();
-                home.map_or_else(
-                    || within_roots(p.as_ref(), &collected),
-                    |home| {
-                        let cleaned = p.as_ref().clean();
-                        (within_roots_cleaned(&cleaned, &collected) || cleaned.starts_with(&home))
-                            && !within_secret_subpath(&cleaned, &home)
-                    },
-                )
-            }
-            Self::WorkspaceAndHome => {
-                within_roots(p.as_ref(), workspaces) || within_roots(p.as_ref(), home.as_slice())
+            Self::Workspace => within_roots_cleaned(cleaned, workspaces),
+            Self::WorkspaceAndConfinedHome | Self::WorkspaceAndHome => {
+                home.is_some_and(|home| cleaned.starts_with(home))
+                    || within_roots_cleaned(cleaned, workspaces)
             }
         }
     }
@@ -129,6 +136,10 @@ pub struct Policy {
     /// Whether sandboxed `bash` may reach the network. Off by default in
     /// confined modes (the exfiltration channel); ignored for `FullAccess`.
     allow_network: bool,
+    /// Tests exercise the actual file tools without looking up any host
+    /// profile, including on Windows where the known folder ignores HOME.
+    #[cfg(test)]
+    fixture_home: Option<PathBuf>,
 }
 
 impl Policy {
@@ -150,6 +161,8 @@ impl Policy {
             workspaces,
             workspace_reads_only: false,
             allow_network: false,
+            #[cfg(test)]
+            fixture_home: None,
         }
     }
 
@@ -196,10 +209,13 @@ impl Policy {
             workspaces: Vec::new(),
             workspace_reads_only: false,
             allow_network: false,
+            #[cfg(test)]
+            fixture_home: None,
         }
     }
 
-    /// An unconfined policy — every access is allowed.
+    /// Opt out of the child-process sandbox. Native file tools still refuse
+    /// known credential paths; this is not a sandbox for arbitrary commands.
     pub const fn full_access() -> Self {
         Self {
             read_mode: ReadMode::Full,
@@ -207,13 +223,31 @@ impl Policy {
             workspaces: Vec::new(),
             workspace_reads_only: false,
             allow_network: true,
+            #[cfg(test)]
+            fixture_home: None,
         }
+    }
+
+    fn credential_home(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(home) = &self.fixture_home {
+            return Some(home.clone());
+        }
+        dirs::home_dir()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fixture_home(mut self, home: &Path) -> Self {
+        self.fixture_home = Some(home.to_owned());
+        self
     }
 
     /// May the tools read `path`? `path` must be absolute and normalized.
     pub fn check_read(&self, path: &Path) -> bool {
         (!self.workspace_reads_only || within_roots(path, &self.workspaces))
-            && self.read_mode.check(path, &self.workspaces)
+            && self
+                .read_mode
+                .check_under_home(path, &self.workspaces, self.credential_home())
     }
 
     /// Prepare immutable names for repeated lexical checks. Filesystem-derived
@@ -223,10 +257,10 @@ impl Policy {
             self.read_mode.clone(),
             self.workspace_reads_only,
             self.workspaces.clone(),
-            dirs::home_dir(),
+            self.credential_home(),
         );
         move |path| {
-            if checker.home == dirs::home_dir() {
+            if checker.home == self.credential_home() {
                 checker.check(path)
             } else {
                 self.check_read(path)
@@ -242,8 +276,22 @@ impl Policy {
     /// hooks on the user's next commit; cargo honors `rustc-wrapper`), so
     /// writing them turns the workspace into a delayed sandbox escape.
     pub fn check_write(&self, path: &Path) -> bool {
+        self.check_write_under_home(path, self.credential_home().as_deref())
+    }
+
+    fn check_write_under_home(&self, path: &Path, home: Option<&Path>) -> bool {
         self.write_mode.check(path, &self.workspaces)
             && !within_protected_subpath(path, &self.protected_paths())
+            && existing_credential_home(home).is_some_and(|home| !within_secret_subpath(path, home))
+    }
+
+    /// Does the workspace policy explicitly protect the root's own Git
+    /// configuration? This is a property of the Git trap list, not a general
+    /// file-access decision. The caller must separately verify registration
+    /// and pass the resolved directory before adding it as a workspace root.
+    pub fn workspace_root_protects_git_config(root: &Path) -> bool {
+        let config = root.join("config");
+        root.is_absolute() && gitdir_protected_subpaths(root).any(|trap| trap == config)
     }
 
     /// The `(root, writable)` mounts this policy maps onto, the single source
@@ -365,12 +413,7 @@ impl Policy {
     ///
     /// [`check_write`]: Policy::check_write
     fn locate_write(&self, path: &Path, follow_leaf: bool) -> anyhow::Result<(PathBuf, PathBuf)> {
-        let deny = || {
-            anyhow::anyhow!(
-                "denied: writing {} is not allowed by the policy",
-                path.display()
-            )
-        };
+        let deny = || self.file_policy_denial("writing", path);
         let target = path.clean();
         if !target.is_absolute() || !self.check_write(&target) {
             return Err(deny());
@@ -390,6 +433,14 @@ impl Policy {
             };
             resolve_symlinks(parent).ok_or_else(deny)?.join(name)
         };
+        let home = self
+            .credential_home()
+            .and_then(|home| resolve_symlinks(&home));
+        if !existing_credential_home(home.as_deref())
+            .is_some_and(|home| !within_secret_subpath(&effective, home))
+        {
+            return Err(deny());
+        }
         let roots: Vec<PathBuf> = if self.write_mode == WriteMode::Full {
             // Nothing to confine, so the path's own anchor serves: a UNC
             // share has one, while the mounts list drive letters only.
@@ -421,14 +472,21 @@ impl Policy {
             .ok_or_else(deny)
     }
 
+    fn file_policy_denial(&self, action: &str, path: &Path) -> anyhow::Error {
+        if existing_credential_home(self.credential_home().as_deref()).is_none() {
+            return anyhow::anyhow!(
+                "denied: {action} requires an existing absolute home directory to protect credentials"
+            );
+        }
+        anyhow::anyhow!(
+            "denied: {action} {} is not allowed by the policy",
+            path.display()
+        )
+    }
+
     /// Open `path` for reading if both it and its symlink-resolved target pass the read policy.
     pub(crate) fn open_confined_read(&self, path: &Path) -> anyhow::Result<std::fs::File> {
-        let deny = || {
-            anyhow::anyhow!(
-                "denied: reading {} is not allowed by the policy",
-                path.display()
-            )
-        };
+        let deny = || self.file_policy_denial("reading", path);
         if !self.check_read(path) {
             return Err(deny());
         }
@@ -450,13 +508,16 @@ impl Policy {
                 .iter()
                 .filter_map(|root| resolve_symlinks(root))
                 .collect();
-            let home = dirs::home_dir().map(|home| resolve_symlinks(&home).unwrap_or(home));
+            let home = self
+                .credential_home()
+                .and_then(|home| resolve_symlinks(&home));
             (!self.workspace_reads_only || within_roots(real, &roots))
                 && self.read_mode.check_under_home(real, &roots, home)
         }
     }
 
-    /// Whether this policy restricts nothing, so no sandbox is needed.
+    /// Whether child processes run without the OS sandbox. This is not a
+    /// shortcut around native file admission.
     pub fn is_unrestricted(&self) -> bool {
         self.read_mode == ReadMode::Full && self.write_mode == WriteMode::Full && self.allow_network
     }
@@ -490,12 +551,12 @@ impl Policy {
     ///
     /// This is to prevent a jailbreak attempt via renaming the protected directory.
     #[cfg_attr(windows, allow(dead_code))]
-    pub(crate) fn unlink_denied_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn unlink_denied_paths(&self, home: Option<&Path>) -> Vec<PathBuf> {
         match self.write_mode {
             WriteMode::Workspace => self
                 .workspaces
                 .iter()
-                .flat_map(enumerate_unlink_policy_denied_paths)
+                .flat_map(|root| enumerate_unlink_policy_denied_paths(root, home))
                 .collect(),
             WriteMode::Denied | WriteMode::Full => Vec::new(),
         }
@@ -515,16 +576,19 @@ impl Policy {
         }
     }
 
-    /// Secrets a confined process may never read, overriding everything.
+    /// Credential locations excluded when constructing an OS sandbox. The
+    /// explicitly unconfined shell does not construct a sandbox at all.
     pub(crate) fn secret_paths(&self, home: Option<&Path>) -> Vec<PathBuf> {
-        let confines_home = matches!(
-            self.read_mode,
-            ReadMode::Denied | ReadMode::Workspace | ReadMode::WorkspaceAndConfinedHome
-        );
-        home.filter(|_| confines_home)
-            .map_or_else(Vec::new, |home| {
-                SECRET_SUBPATHS.iter().map(|s| home.join(s)).collect()
-            })
+        home.map_or_else(Vec::new, |home| {
+            SECRET_SUBPATHS
+                .iter()
+                .flat_map(|s| {
+                    let path = home.join(s);
+                    let target = resolve_symlinks(&path).filter(|resolved| resolved != &path);
+                    std::iter::once(path).chain(target)
+                })
+                .collect()
+        })
     }
 
     /// Whether a confined process may reach the network.
@@ -646,11 +710,12 @@ impl ReadChecker {
         roots: Vec<PathBuf>,
         home: Option<PathBuf>,
     ) -> Self {
-        let secret_floor = if read_mode == ReadMode::WorkspaceAndConfinedHome {
-            home.as_deref().map(SecretFloor::for_home)
-        } else {
-            None
-        };
+        // Cache lexical names only: the directory may appear or disappear
+        // during a listing. Its current existence is checked on each entry.
+        let secret_floor = home
+            .as_deref()
+            .filter(|p| p.is_absolute())
+            .map(SecretFloor::for_home);
         Self {
             read_mode,
             workspace_reads_only,
@@ -665,25 +730,15 @@ impl ReadChecker {
         if self.workspace_reads_only && !within_roots_cleaned(&cleaned, &self.roots) {
             return false;
         }
-        match self.read_mode {
-            ReadMode::Denied => false,
-            ReadMode::Full => true,
-            ReadMode::Workspace => within_roots_cleaned(&cleaned, &self.roots),
-            ReadMode::WorkspaceAndConfinedHome => match (&self.home, &self.secret_floor) {
-                (Some(home), Some(floor)) => {
-                    (within_roots_cleaned(&cleaned, &self.roots) || cleaned.starts_with(home))
-                        && !floor.contains(&cleaned)
-                }
-                _ => within_roots_cleaned(&cleaned, &self.roots),
-            },
-            ReadMode::WorkspaceAndHome => {
-                within_roots_cleaned(&cleaned, &self.roots)
-                    || self
-                        .home
-                        .as_deref()
-                        .is_some_and(|home| cleaned.starts_with(home))
-            }
-        }
+        let Some(home) = existing_credential_home(self.home.as_deref()) else {
+            return false;
+        };
+        self.read_mode
+            .grants_location(&cleaned, &self.roots, Some(home))
+            && self
+                .secret_floor
+                .as_ref()
+                .is_some_and(|floor| !floor.contains(&cleaned))
     }
 }
 
@@ -836,7 +891,10 @@ where
 /// the final component is kept, matching the path the kernel sees for an
 /// unlink, so callers can emit each path verbatim as a literal deny.
 #[cfg_attr(windows, allow(dead_code))]
-fn enumerate_unlink_policy_denied_paths<P>(root: P) -> impl Iterator<Item = PathBuf>
+fn enumerate_unlink_policy_denied_paths<P>(
+    root: P,
+    home: Option<&Path>,
+) -> impl Iterator<Item = PathBuf>
 where
     P: AsRef<Path>,
 {
@@ -876,7 +934,7 @@ where
     // `~/P` where `P in SECRET_SUBPATHS` are also protected. This is for
     // when user opened the directory that includes whole home directory
     // as a workspace.
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home {
         for subpath in SECRET_SUBPATHS.iter() {
             for subpath_ans in Path::new(subpath).ancestors() {
                 let candidate = home.join(subpath_ans);
@@ -1214,6 +1272,26 @@ mod tests {
     }
 
     #[test]
+    fn git_config_root_requires_explicit_protection_not_a_generic_write_denial() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let ordinary = base.join("metadata");
+        let git = base.join("repo/.git");
+        let linked = git.join("worktrees/linked");
+        std::fs::create_dir_all(&ordinary).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        let no_home = Policy::workspace_write([ordinary.clone()])
+            .with_fixture_home(&base.join("missing-home"));
+        assert!(!no_home.check_write(&ordinary.join("config")));
+        assert!(!Policy::workspace_root_protects_git_config(&ordinary));
+        assert!(!Policy::workspace_root_protects_git_config(Path::new(
+            ".git"
+        )));
+        assert!(Policy::workspace_root_protects_git_config(&git));
+        assert!(Policy::workspace_root_protects_git_config(&linked));
+    }
+
+    #[test]
     fn workspace_write_denies_outside() {
         let p = ws();
         assert!(!p.check_read(Path::new("/Users/bob/.ssh/id_rsa")));
@@ -1237,7 +1315,7 @@ mod tests {
     }
 
     #[test]
-    fn full_access_allows_everything() {
+    fn full_access_has_no_general_workspace_root_restriction() {
         let p = Policy::full_access();
         assert!(p.is_unrestricted());
         assert!(p.check_read(Path::new("/anywhere")));
@@ -1300,6 +1378,45 @@ mod tests {
             .unwrap();
         let wrote = rx.recv_timeout(std::time::Duration::from_secs(10));
         wrote.expect("the writer never woke").unwrap();
+    }
+
+    #[test]
+    fn credential_floor_rechecks_profile_directory_and_explains_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("profile");
+        let ordinary = root.join("ordinary.txt");
+        std::fs::write(&ordinary, b"original").unwrap();
+        let modes = [
+            Policy::read_only([root.clone()]),
+            Policy::workspace_write([root.clone()]),
+            Policy::full_access(),
+        ];
+        for base in modes {
+            assert!(!base.read_mode.check_under_home(&ordinary, [&root], None));
+            for invalid in [Path::new("relative"), ordinary.as_path(), home.as_path()] {
+                let p = base.clone().with_fixture_home(invalid);
+                assert!(!p.check_read(&ordinary));
+                assert!(!p.read_checker()(&ordinary));
+                assert!(!p.check_write(&ordinary));
+                for error in [
+                    p.open_confined_read(&ordinary).unwrap_err(),
+                    p.confined_write(&ordinary, b"changed").unwrap_err(),
+                ] {
+                    assert!(error
+                        .to_string()
+                        .contains("existing absolute home directory"));
+                }
+            }
+            let p = base.with_fixture_home(&home);
+            let check = p.read_checker();
+            assert!(!check(&ordinary));
+            std::fs::create_dir_all(&home).unwrap();
+            assert!(check(&ordinary));
+            std::fs::remove_dir(&home).unwrap();
+            assert!(!check(&ordinary));
+        }
+        assert_eq!(std::fs::read(&ordinary).unwrap(), b"original");
     }
 
     #[test]
@@ -1455,7 +1572,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".git")).unwrap();
         let p = Policy::workspace_write([home.clone()]);
 
-        let denied = p.unlink_denied_paths();
+        let denied = p.unlink_denied_paths(Some(&home));
         assert!(denied.contains(&home.join(".git")), "{denied:?}");
     }
 
@@ -1463,9 +1580,10 @@ mod tests {
     #[test]
     fn home_secret_entries_are_unlink_denied() {
         let root = tempfile::tempdir().unwrap();
-        let home = resolve_symlinks(&dirs::home_dir().unwrap()).unwrap();
-
-        let denied: Vec<_> = enumerate_unlink_policy_denied_paths(root.path()).collect();
+        let fake = tempfile::tempdir().unwrap();
+        let home = resolve_symlinks(fake.path()).unwrap();
+        let denied: Vec<_> =
+            enumerate_unlink_policy_denied_paths(root.path(), Some(&home)).collect();
 
         // Each secret path includes its ancestors, so the home directory itself
         // must be denied even when the workspace is elsewhere.

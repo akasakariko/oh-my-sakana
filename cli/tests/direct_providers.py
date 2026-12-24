@@ -110,10 +110,11 @@ class API(ModelAPI):
 
 
 def run_suite(binary, root, server, only=None):
-    work = root / "work"
+    home, work = root / "home", root / "work"
+    home.mkdir()
     work.mkdir()
     (work / "note.txt").write_text("DIRECT-FILE-CONTENT")
-    env = {"TERM": "xterm-256color", "HOME": str(root / "home"), "PATH": os.defpath,
+    env = {"TERM": "xterm-256color", "HOME": str(home), "PATH": os.defpath,
            "SAKANA_MAX_RETRIES": "0", "SAKANA_BASE_URL": "http://127.0.0.1:9/unused",
            "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}", "SSL_CERT_FILE": str(root / "ca.pem"),
            "XDG_CACHE_HOME": os.environ.get("OMS_TEST_WASM_CACHE", str(root / "cache")),

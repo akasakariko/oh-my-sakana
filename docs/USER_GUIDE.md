@@ -314,7 +314,38 @@ In the TUI, press `Shift+Tab` while idle to switch between `workspace-write` and
 - **`read-only`:** Tools can read files but cannot write to disk; outbound network access in shell commands stays enabled (disable with `--deny-network`).
 - **`full-access` (or `--yolo`):** Disables OS sandboxing completely.
 
-On Windows, OMS currently refuses PowerShell commands in Read Only and Workspace Write. Full Access allows commands without sandbox restrictions. Check the current mode with `oms doctor`.
+Native file tools refuse reads and writes to **known credential paths** in
+all three modes, even if the workspace includes your home. Confined shell
+processes receive the same home-relative protection list. It includes whole
+stores such as the SSH and DSH directories (regardless of the names inside),
+the Codex and Claude login files, and the [platform-specific Claude Desktop
+configuration](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers).
+For [OpenCode](https://opencode.ai/docs/cli/providers/), the default protection
+includes its configuration, legacy login file, and v2 release database and
+standard SQLite sidecars. A finite set of common credential names is also
+reserved at the home root, for example `auth.json`, `tokens.json`, and
+`.env.production`. This does not block `project/auth.json`, `.env.example`,
+or neighboring skill files. Tools that need files inside a
+protected store may therefore stop working. On Linux, a confined command
+may also be unable to create a new sibling directly in a directory that holds
+a reserved name; an ordinary project subdirectory remains writable in
+workspace-write mode. If a test or CI account places its home under
+`/tmp`, this restriction also applies to the shared temp root. For programs
+that honor `TMPDIR`, create a private scratch directory alongside (not
+inside) that temporary home before starting OMS, and set `TMPDIR` to it.
+Programs that require creating files directly under `/tmp` may still fail.
+
+The native file tools and confined processes require the account's home to
+resolve to an existing absolute directory. Without it, OMS refuses access
+rather than treating the protected list as empty, including inside the
+workspace. Configure a valid home for the account running OMS before retrying.
+
+This is a path policy for known stores, not a scan for secret contents or
+a guarantee about every application's custom storage. It doesn't change
+OMS's own login flow. The native file-tool check is **not** an OS sandbox
+for full-access commands; use a confined session for untrusted work.
+
+On Windows, confined PowerShell requires the native process-isolation backend (MXC). If the host cannot provide it, OMS refuses the command instead of running it unconfined. Check the active backend with `oms doctor`.
 
 On macOS, shell sandboxing uses `/usr/bin/sandbox-exec`. On Linux 6.2+, Landlock and seccomp are always enforced.
 

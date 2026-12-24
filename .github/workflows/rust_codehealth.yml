@@ -193,6 +193,7 @@ jobs:
         python3 cli/tests/headless_bare.py cli/target/debug/oms
         python3 cli/tests/headless_shutdown.py cli/target/debug/oms
         python3 cli/tests/headless_tool_status.py cli/target/debug/oms
+        python3 cli/tests/credential_policy.py cli/target/debug/oms
         python3 cli/tests/local_trace.py cli/target/debug/oms
         python3 cli/tests/provider_switch.py cli/target/debug/oms
         python3 cli/tests/turn_progress.py cli/target/debug/oms
@@ -330,6 +331,8 @@ jobs:
       env:
         OMS_TEST_WINDOWS_CLI: ${{ github.workspace }}/cli/target/debug/oms.exe
       run: cargo test --locked --manifest-path core/Cargo.toml --lib windows_restores_api_keys_in_fresh_processes
+    - name: Verify credential floor on native file tools and Windows path rules
+      run: cargo test --locked --manifest-path core/Cargo.toml --lib credential_floor
     - name: Test session writer ownership and replay
       run: cargo nextest run --locked --manifest-path cli/Cargo.toml --test session_owner
     - name: Test doctor with closed pipes and the platform shell
