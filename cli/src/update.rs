@@ -50,6 +50,7 @@ pub fn describe() -> &'static str {
 #[cfg(unix)]
 mod member_identity;
 mod releases;
+pub use releases::Channel;
 mod startup;
 #[cfg(unix)]
 mod unix_runtime;
@@ -60,7 +61,7 @@ pub(crate) use startup::{check_at_launch, skip_version};
 pub(crate) use unix_runtime::check_nightly_installer_identity;
 
 enum Action<'a> {
-    Check,
+    Check(Option<Channel>),
     Install,
     Confirmed(&'a Version),
 }
@@ -83,13 +84,18 @@ pub(crate) fn install_notice(version: &Version, result: Result<()>) -> String {
     }
 }
 
-pub async fn update(check: bool) -> Result<()> {
-    run(if check {
-        Action::Check
-    } else {
-        Action::Install
-    })
-    .await
+impl Action<'_> {
+    fn from_cli(check: bool, channel: Option<Channel>) -> Result<Self> {
+        match (check, channel) {
+            (true, requested) => Ok(Self::Check(requested)),
+            (false, None) => Ok(Self::Install),
+            (false, Some(_)) => bail!("--channel requires --check"),
+        }
+    }
+}
+
+pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
+    run(Action::from_cli(check, channel)?).await
 }
 
 async fn run(action: Action<'_>) -> Result<()> {
@@ -103,10 +109,18 @@ async fn run(action: Action<'_>) -> Result<()> {
         return Ok(());
     };
     let installed = Version::parse(version).context("invalid OMS release version")?;
-    let client = release_client().build()?;
+    let client = release_client();
+    // Explicit channel queries need only GitHub API metadata, never redirected assets.
+    let client = if matches!(action, Action::Check(Some(_))) {
+        client.redirect(reqwest::redirect::Policy::none())
+    } else {
+        client
+    }
+    .build()?;
     update_from(
         &client,
         LATEST,
+        RELEASES,
         DOWNLOAD,
         &std::env::current_exe()?,
         &installed,
@@ -235,6 +249,7 @@ fn check_advice(installed: &Version, latest: &Version, hint: CheckHint) -> Strin
 async fn update_from(
     client: &reqwest::Client,
     metadata_url: &str,
+    releases_url: &str,
     download_root: &str,
     executable: &Path,
     installed: &Version,
@@ -243,27 +258,33 @@ async fn update_from(
     // Capture the current inode before any network requests. Defer reporting
     // lock/path errors until we know the install actually needs to change.
     let target =
-        (!matches!(action, Action::Check)).then(|| LocatedUpdate::locate(executable, installed));
-    let check_only = matches!(action, Action::Check);
+        (!matches!(action, Action::Check(_))).then(|| LocatedUpdate::locate(executable, installed));
+    let check_only = matches!(action, Action::Check(_));
     #[cfg(unix)]
     let configured = unix_runtime::Managed::check_channel(executable, installed)?;
     #[cfg(not(unix))]
     let configured = None;
     let hint = check_hint(configured, check_only)?;
-    if check_only {
+    if let Action::Check(requested) = action {
         validate_check_stamp(configured, installed)?;
         let report = releases::check(
             client,
             metadata_url,
-            RELEASES,
+            releases_url,
             installed,
             configured,
-            None,
+            requested,
             CHECK_TIMEOUT,
         )
         .await?;
         println!("{report}");
-        println!("{}", check_advice(installed, &report.latest, hint));
+        if requested.is_some() {
+            // Versions on different channels need not be ordered. This request
+            // does not offer an install or change the default for later runs.
+            println!("Query only; no channel or installation was changed.");
+        } else {
+            println!("{}", check_advice(installed, &report.latest, hint));
+        }
         return Ok(());
     }
     let latest = fetch_latest(client, metadata_url, CHECK_TIMEOUT).await?;
@@ -1010,6 +1031,47 @@ async fn smoke_test(bin: &Path, version: &Version) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod channel_cli_tests {
+    use super::*;
+    use clap::{error::ErrorKind, Parser as _};
+
+    #[test]
+    fn unknown_or_mutating_channel_requests_are_rejected_by_clap() {
+        for (args, kind) in [
+            (
+                vec!["--channel", "stable"],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                vec!["--channel", "nightly"],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                vec!["--check", "--channel", "Nightly"],
+                ErrorKind::InvalidValue,
+            ),
+            (
+                vec!["--check", "--channel", "beta"],
+                ErrorKind::InvalidValue,
+            ),
+            (
+                vec!["--check", "--channel", "nightly", "--install"],
+                ErrorKind::UnknownArgument,
+            ),
+        ] {
+            assert_eq!(
+                crate::cli::Cli::try_parse_from(["oms", "update"].into_iter().chain(args))
+                    .unwrap_err()
+                    .kind(),
+                kind
+            );
+        }
+        assert!(Action::from_cli(false, Some(Channel::Stable)).is_err());
+        assert!(Action::from_cli(false, Some(Channel::Nightly)).is_err());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1237,7 +1299,7 @@ mod tests {
     async fn simulate(
         exe: &Path,
         installed: &str,
-        check: bool,
+        action: Action<'_>,
         responses: Vec<(String, Vec<u8>)>,
     ) -> Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1268,21 +1330,11 @@ mod tests {
         };
         let installed = Version::parse(installed)?;
         let latest = format!("{root}/latest");
+        let releases = format!("{root}/releases");
         let (_, result) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
                 server,
-                update_from(
-                    &client,
-                    &latest,
-                    &root,
-                    exe,
-                    &installed,
-                    if check {
-                        Action::Check
-                    } else {
-                        Action::Install
-                    }
-                )
+                update_from(&client, &latest, &releases, &root, exe, &installed, action)
             )
         })
         .await?;
@@ -1301,7 +1353,7 @@ mod tests {
             return tokio::runtime::Runtime::new()?.block_on(simulate(
                 &Path::new(&root).join("oms"),
                 "1.2.0",
-                true,
+                Action::Check(None),
                 vec![("/latest".into(), metadata("v1.3.0"))],
             ));
         }
@@ -1337,18 +1389,63 @@ mod tests {
     }
 
     #[test]
+    fn requested_channel_queries_are_read_only_and_do_not_change_later_checks() -> Result<()> {
+        use clap::Parser as _;
+        const CHILD: &str = "OMS_TEST_REQUESTED_CHANNEL_REPORT_FIXTURE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let exe = Path::new(&root).join(EXE_NAME);
+            let runtime = tokio::runtime::Runtime::new()?;
+            for (args, response) in [
+                (vec!["--check", "--channel", "nightly"], (
+                    "/releases?per_page=20&page=1".into(),
+                    br#"[{"tag_name":"v5.0.0","draft":false,"prerelease":false},{"tag_name":"v2.0.0-nightly.20261222.1","draft":false,"prerelease":true}]"#.to_vec(),
+                )),
+                (vec!["--channel", "stable", "--check"], ("/latest".into(), metadata("v1.3.0"))),
+                (vec!["--check"], ("/latest".into(), metadata("v1.3.0"))),
+            ] {
+                let cli = crate::cli::Cli::try_parse_from(["oms", "update"].into_iter().chain(args))?;
+                let Some(crate::cli::Command::Update { check, channel }) = cli.command else {
+                    bail!("not an update");
+                };
+                runtime.block_on(simulate(&exe, "1.2.0", Action::from_cli(check, channel)?, vec![response]))?;
+            }
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let exe = root.join(EXE_NAME);
+        fs::write(&exe, b"synthetic installed OMS")?;
+        let config = root.join("config");
+        fs::create_dir(&config)?;
+        fs::write(config.join("sentinel"), b"untouched")?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "update::tests::requested_channel_queries_are_read_only_and_do_not_change_later_checks", "--nocapture","--test-threads=1"])
+            .env(CHILD, &root)
+            .env("SAKANA_HOME", &config)
+            .output()?;
+        assert!(output.status.success(), "fixture child failed: {output:?}");
+        let stdout = String::from_utf8(output.stdout)?;
+        let expected = concat!(
+            "Current channel: stable (default)\nRequested channel:  nightly\nInstalled: OMS 1.2.0\nLatest:    OMS 2.0.0-nightly.20261222.1\n",
+            "Query only; no channel or installation was changed.\n",
+            "Current channel: stable (default)\nRequested channel:  stable\nInstalled: OMS 1.2.0\nLatest:    OMS 1.3.0\n",
+            "Query only; no channel or installation was changed.\n",
+            "Current channel: stable (default)\nInstalled: OMS 1.2.0\nLatest:    OMS 1.3.0\nRun `oms update` to install 1.3.0."
+        );
+        assert!(
+            stdout.contains(expected),
+            "unexpected channel reports: {stdout}"
+        );
+        assert_eq!(fs::read(exe)?, b"synthetic installed OMS");
+        assert_eq!(fs::read(config.join("sentinel"))?, b"untouched");
+        assert_eq!(fs::read_dir(config)?.count(), 1);
+        assert_eq!(fs::read_dir(root)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn read_only_check_requires_a_supported_channel_and_offers_only_possible_actions() -> Result<()>
     {
-        use clap::Parser as _;
-        for args in [
-            vec!["oms", "update", "--channel", "nightly"],
-            vec!["oms", "update", "--check", "--channel", "nightly"],
-        ] {
-            assert_eq!(
-                crate::cli::Cli::try_parse_from(args).unwrap_err().kind(),
-                clap::error::ErrorKind::UnknownArgument
-            );
-        }
         let old: Version = "1.0.0".parse()?;
         let nightly: Version = "1.1.0-nightly.20261222.1".parse()?;
         let newer: Version = "1.1.0-nightly.20261222.2".parse()?;
@@ -1426,10 +1523,11 @@ mod tests {
             update_from(
                 &client,
                 &format!("{root}/latest"),
+                &format!("{root}/releases"),
                 &root,
                 &exe,
                 &preview,
-                Action::Check,
+                Action::Check(None),
             ),
         )
         .await?;
@@ -1474,7 +1572,7 @@ mod tests {
             simulate(
                 Path::new("not-installed"),
                 installed,
-                check,
+                Action::from_cli(check, None).unwrap(),
                 vec![("/latest".into(), metadata("v1.10.0"))],
             )
             .await
@@ -1498,7 +1596,7 @@ mod tests {
         simulate(
             &exe,
             "0.2.1-oms.2",
-            false,
+            Action::Install,
             vec![
                 ("/latest".into(), metadata("v1.10.0")),
                 (format!("/v1.10.0/{name}.sha256"), digest(&name, &archive)),

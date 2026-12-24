@@ -306,7 +306,10 @@ There is no startup check for source builds, headless/JSON output, non-terminal
 input/output or `--deny-network`.
 
 For a [prebuilt installation](../README.md#install), run `oms update --check`
-to compare versions without downloading the archive. Run `oms update` to
+to compare versions without downloading the archive. To look up a different
+channel, use `oms update --check --channel stable` or
+`oms update --check --channel nightly`. This only queries release metadata:
+it neither switches the channel nor installs a binary. Run `oms update` to
 install a newer stable release. OMS verifies the archive checksum and
 replaces only the running `oms` binary. Restart open sessions to switch.
 

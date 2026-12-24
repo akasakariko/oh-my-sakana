@@ -215,6 +215,9 @@ pub enum Command {
         /// Show the current channel, installed version and newest version on that channel without installing.
         #[arg(long)]
         check: bool,
+        /// Query this release channel without changing the installed or configured channel.
+        #[arg(long, requires = "check", value_enum)]
+        channel: Option<crate::update::Channel>,
     },
     /// Print the official install command instead of creating a legacy managed layout.
     #[command(hide = true)]

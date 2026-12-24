@@ -4,8 +4,8 @@ use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
 use std::{fmt, time::Duration};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum Channel {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum Channel {
     #[default]
     Stable,
     Nightly,
@@ -66,12 +66,11 @@ pub(super) async fn check<'a>(
     nightly_url: &str,
     installed: &'a Version,
     configured: Option<&str>,
-    requested: Option<&str>,
+    requested: Option<Channel>,
     timeout: Duration,
 ) -> Result<CheckReport<'a>> {
     let defaulted = configured.is_none();
     let configured = configured.map(str::parse).transpose()?.unwrap_or_default();
-    let requested = requested.map(str::parse).transpose()?;
     let latest = match requested.unwrap_or(configured) {
         Channel::Stable => fetch_latest(client, stable_url, timeout).await?,
         Channel::Nightly => {
@@ -483,6 +482,7 @@ mod metadata_fixture {
         requested: Option<&str>,
         pages: Vec<Page>,
     ) -> Result<String> {
+        let requested = requested.map(str::parse).transpose()?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let root = format!("http://{}", listener.local_addr()?);
         let server = async move {
