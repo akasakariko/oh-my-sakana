@@ -81,6 +81,23 @@ pub(super) fn relative(path: &str) -> Result<PathBuf> {
 }
 
 impl Request {
+    fn page_range(&self) -> Result<Option<(u64, u64)>> {
+        if self.offset.is_none() && self.limit.is_none() {
+            return Ok(None);
+        }
+        ensure!(
+            matches!(self.kind, Kind::Read),
+            "ranges require a file read"
+        );
+        let offset = self.offset.unwrap_or(1);
+        let limit = self.limit.unwrap_or(32);
+        ensure!(
+            offset > 0 && (1..=48).contains(&limit),
+            "expected offset >= 1 and limit 1..48"
+        );
+        Ok(Some((offset, limit)))
+    }
+
     async fn execute(&self, args: &ToolArgs, index: usize) -> Result<(String, bool)> {
         let rel = relative(&self.path)?;
         let path = if rel.as_os_str().is_empty() {
@@ -90,21 +107,7 @@ impl Request {
         };
         let prefix = self.prefix.as_deref().unwrap_or_default();
         ensure!(prefix.len() <= 255, "listing prefix exceeds 255 bytes");
-        let page = if self.offset.is_some() || self.limit.is_some() {
-            ensure!(
-                matches!(self.kind, Kind::Read),
-                "ranges require a file read"
-            );
-            let offset = self.offset.unwrap_or(1);
-            let limit = self.limit.unwrap_or(32);
-            ensure!(
-                offset > 0 && (1..=48).contains(&limit),
-                "expected offset >= 1 and limit 1..48"
-            );
-            Some((offset, limit))
-        } else {
-            None
-        };
+        let page = self.page_range()?;
         let (name, input) = match (self.kind, page) {
             (Kind::Read, Some((offset, limit))) => (
                 "read_file",
