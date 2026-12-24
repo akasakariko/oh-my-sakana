@@ -262,6 +262,10 @@ pub struct ContextConfig {
     /// hand-authored.
     #[serde(default)]
     pub auto_compact_tokens: Option<u64>,
+    /// Optional approximate-token allowance for the last completed, portable
+    /// file-read exchange. Zero (the default) preserves the legacy history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_keep_recent_tokens: Option<u64>,
 }
 
 impl ContextConfig {
