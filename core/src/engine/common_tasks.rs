@@ -391,6 +391,51 @@ mod tests {
         )
     }
 
+    async fn mount_read_tail_streams(server: &wiremock::MockServer) {
+        use serde_json::{json, Value};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, Request, ResponseTemplate};
+        let summary = |request: &Request| {
+            request.body_json::<Value>().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"] == SUMMARIZATION_PROMPT)
+        };
+        let tool_result = |request: &Request| {
+            request.body_json::<Value>().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool")
+        };
+        let stream = |delta: Value, finish: &str| {
+            let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+            ResponseTemplate::new(200).set_body_raw(
+                format!("data: {event}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            )
+        };
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .and(move |r: &Request| !summary(r) && !tool_result(r))
+            .respond_with(stream(json!({"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":r#"{"path":"example.rs"}"#}}]}),"tool_calls"))
+            .expect(1).mount(server).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(move |r: &Request| !summary(r) && tool_result(r))
+            .respond_with(stream(json!({"content":"finished"}), "stop"))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(summary)
+            .respond_with(stream(json!({"content":"summary"}), "stop"))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     /// Isolate the actual global configuration lookup, without touching the
     /// developer's config or racing other tests' environment. This witness
     /// also compiles unchanged on the pre-feature baseline.
@@ -418,9 +463,7 @@ mod tests {
             );
             return;
         }
-        use serde_json::{json, Value};
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        use wiremock::MockServer;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("example.rs"),
@@ -428,45 +471,7 @@ mod tests {
         )
         .unwrap();
         let server = MockServer::start().await;
-        let summary = |request: &Request| {
-            request.body_json::<Value>().unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| m["content"] == SUMMARIZATION_PROMPT)
-        };
-        let tool_result = |request: &Request| {
-            request.body_json::<Value>().unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| m["role"] == "tool")
-        };
-        let stream = |delta: Value, finish: &str| {
-            let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-            ResponseTemplate::new(200).set_body_raw(
-                format!("data: {event}\n\ndata: [DONE]\n\n"),
-                "text/event-stream",
-            )
-        };
-        Mock::given(method("POST")).and(path("/chat/completions"))
-            .and(move |r: &Request| !summary(r) && !tool_result(r))
-            .respond_with(stream(json!({"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":r#"{"path":"example.rs"}"#}}]}),"tool_calls"))
-            .expect(1).mount(&server).await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .and(move |r: &Request| !summary(r) && tool_result(r))
-            .respond_with(stream(json!({"content":"finished"}), "stop"))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .and(summary)
-            .respond_with(stream(json!({"content":"summary"}), "stop"))
-            .expect(1)
-            .mount(&server)
-            .await;
+        mount_read_tail_streams(&server).await;
         let client = LlmClient::Http(crate::client::HttpClient::standard_chat_fixture(
             &server.uri(),
         ));

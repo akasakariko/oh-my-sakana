@@ -57,7 +57,7 @@ pub(super) async fn observed_read_file(args: ToolArgs) -> anyhow::Result<ToolOut
     let receipt = args
         .turn
         .as_ref()
-        .and_then(|turn| turn.native_read_receipt());
+        .and_then(crate::session::ToolTurn::native_read_receipt);
     let result = read_file(args).await?;
     if let Some(receipt) = receipt {
         receipt.store(true, std::sync::atomic::Ordering::Relaxed);
