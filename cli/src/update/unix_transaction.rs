@@ -42,6 +42,10 @@ const SLOTS: [&str; 2] = ["a", "b"];
 const PENDING: [&str; 2] = ["a.pending", "b.pending"];
 const MAX_RECEIPT: u64 = 512;
 
+#[path = "unix_official_receipt.rs"]
+mod official_receipt;
+use official_receipt::OfficialReceipt;
+
 /// Fast legacy-presence probe only. Callers must subsequently walk and
 /// validate a pinned directory and acquire the installation lock.
 pub(super) fn has_state(parent: &std::path::Path) -> Result<bool> {
@@ -85,6 +89,9 @@ pub(super) enum Published {
 pub(super) struct Snapshot {
     observed: Option<Observed>,
     configured: Option<Channel>,
+    // A validated publisher-source observation, not a launcher/worker role.
+    // Its absence (including old-format receipts) never grants switching.
+    official: Option<OfficialReceipt>,
 }
 
 impl Snapshot {
@@ -94,6 +101,11 @@ impl Snapshot {
 
     pub(super) fn channel(&self) -> Channel {
         self.configured.unwrap_or(Channel::Stable)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_official_source(&self) -> bool {
+        self.official.is_some()
     }
 
     /// Adoption first takes a compatibility lock on the old inode (if
@@ -174,6 +186,7 @@ pub(super) fn read(
         return Ok(Snapshot {
             observed: before,
             configured: None,
+            official: None,
         });
     };
     let Some(_lock) = lock(&state, false)? else {
@@ -197,6 +210,7 @@ pub(super) fn read(
         return Ok(Snapshot {
             observed: before,
             configured: None,
+            official: None,
         });
     };
     let observed = Observed::open(install)?;
@@ -207,10 +221,18 @@ pub(super) fn read(
     if let Some(dir) = receipts.as_ref() {
         validate_private(dir)?;
     }
-    let configured = selected(receipts.as_ref(), &slots, active, installed_stamp)?;
+    let selected = selected_receipt(receipts.as_ref(), &slots, active, installed_stamp)?;
+    let official = official_receipt::read(
+        install,
+        receipts.as_ref(),
+        active,
+        selected.as_ref(),
+        observed.as_ref(),
+    )?;
     Ok(Snapshot {
         observed,
-        configured,
+        configured: selected.map(|receipt| receipt.channel),
+        official,
     })
 }
 
@@ -379,6 +401,30 @@ pub(super) fn publish<'a>(
     )
 }
 
+// Test-only interruption injection in the same production transaction. The
+// caller obtains the borrowed proof through the real checked download path.
+#[cfg(test)]
+pub(super) fn publish_official_before_commit_fixture(
+    install: &Dir,
+    receipts: &Dir,
+    staged: &Dir,
+    expected: &Snapshot,
+    installed: &Version,
+    proof: &super::selected_release::OfficialMemberProof<'_>,
+    precommit: impl FnOnce() -> Result<()>,
+) -> Result<Published> {
+    publish_with(
+        install,
+        receipts,
+        Stage::OfficialArchive(staged, proof),
+        expected,
+        Some(installed),
+        proof.version(),
+        proof.channel(),
+        precommit,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_with<'a>(
     install: &Dir,
@@ -390,8 +436,8 @@ fn publish_with<'a>(
     channel: Channel,
     precommit: impl FnOnce() -> Result<()>,
 ) -> Result<Published> {
-    let (staged, member) = match stage.into() {
-        Stage::Local(dir) => (dir, None),
+    let (staged, member, official) = match stage.into() {
+        Stage::Local(dir) => (dir, None, None),
         Stage::OfficialArchive(dir, proof) => {
             ensure!(
                 expected.configured == Some(Channel::Stable)
@@ -401,7 +447,7 @@ fn publish_with<'a>(
                     && proof.version() == candidate,
                 "official archive requires an existing managed Stable install and exact selection"
             );
-            (dir, Some(proof.member()))
+            (dir, Some(proof.member()), Some(proof))
         }
         #[cfg(test)]
         Stage::Archive(dir, evidence) => {
@@ -411,7 +457,7 @@ fn publish_with<'a>(
                     && installed_stamp.is_some(),
                 "archive update requires an existing managed Stable install"
             );
-            (dir, Some(evidence))
+            (dir, Some(evidence), None)
         }
         #[cfg(test)]
         Stage::SelectedFixture(dir, proof) => {
@@ -422,7 +468,7 @@ fn publish_with<'a>(
                     && proof.version() == candidate,
                 "fixture archive requires an existing managed install and exact selection"
             );
-            (dir, Some(proof.member()))
+            (dir, Some(proof.member()), None)
         }
         #[cfg(test)]
         Stage::OfficialFixture(dir, proof) => {
@@ -433,7 +479,7 @@ fn publish_with<'a>(
                     && proof.version() == candidate,
                 "official fixture requires existing managed install and exact selection"
             );
-            (dir, Some(proof.member()))
+            (dir, Some(proof.member()), Some(proof))
         }
     };
     ensure!(
@@ -467,7 +513,8 @@ fn publish_with<'a>(
     )?;
     ensure!(
         Observed::same(expected.observed.as_ref(), this.observed.as_ref())
-            && expected.configured == this.configured,
+            && expected.configured == this.configured
+            && expected.official == this.official,
         "OMS changed; retry"
     );
     let noop = current.is_some() && installed_stamp == Some(candidate) && this.channel() == channel;
@@ -496,9 +543,18 @@ fn publish_with<'a>(
     let slots = slots(&state)?;
     let active = active_slot(&slots, current.as_ref())?;
     require_matched_or_unused(&state, &slots, active)?;
+    let selected = selected_receipt(Some(receipts), &slots, active, installed_stamp)?;
+    let bound_official = official_receipt::read(
+        install,
+        Some(receipts),
+        active,
+        selected.as_ref(),
+        current.as_ref(),
+    )?;
     ensure!(
-        selected(Some(receipts), &slots, active, installed_stamp)? == expected.configured,
-        "OMS channel changed; retry"
+        selected.map(|receipt| receipt.channel) == expected.configured
+            && bound_official == expected.official,
+        "OMS channel or official source changed; retry"
     );
     if let Some(member) = member {
         // Already-managed path: no previous inactive names or receipt bytes
@@ -524,6 +580,19 @@ fn publish_with<'a>(
         }
     };
     let generation = generation()?;
+    let prepared_official = official
+        .map(|proof| {
+            OfficialReceipt::prepare(
+                install,
+                index,
+                &generation,
+                &staged_meta,
+                proof,
+                candidate,
+                channel,
+            )
+        })
+        .transpose()?;
     // Reclaim an inactive slot only when another generation is confirmed.
     // With no active generation, both old-format slot names must be absent.
     if let Some(name) = slots[index]
@@ -535,6 +604,7 @@ fn publish_with<'a>(
     }
     remove_receipt(receipts, SLOTS[index])?;
     remove_receipt(receipts, PENDING[index])?;
+    official_receipt::reclaim_inactive(receipts, index)?;
 
     // Preconditions (stage identity, link and all receipt writes) precede
     // the single commit. No chmod, fallback or fallible I/O after rename.
@@ -575,6 +645,9 @@ fn publish_with<'a>(
     // Never expose incomplete bytes as a final receipt, even when another
     // config namespace later reuses this install slot.
     receipts.rename(PENDING[index], receipts, SLOTS[index])?;
+    if let Some(record) = prepared_official {
+        official_receipt::write(receipts, index, &record)?;
+    }
     precommit()?;
     let now = Observed::open(install)?;
     ensure!(
@@ -673,12 +746,18 @@ fn require_matched_or_unused(
     Ok(())
 }
 
-fn selected(
+struct SelectedReceipt {
+    generation: String,
+    version: Version,
+    channel: Channel,
+}
+
+fn selected_receipt(
     receipts: Option<&Dir>,
     slots: &[Option<Slot>; 2],
     active: Option<usize>,
     stamp: Option<&Version>,
-) -> Result<Option<Channel>> {
+) -> Result<Option<SelectedReceipt>> {
     let Some((dir, i)) = receipts.zip(active) else {
         return Ok(None);
     };
@@ -728,7 +807,23 @@ fn selected(
             "OMS executable does not match the bound release stamp"
         );
     }
-    Ok(Some(channel))
+    Ok(Some(SelectedReceipt {
+        generation: generation.to_owned(),
+        version,
+        channel,
+    }))
+}
+
+// The existing test-only first-adoption reader needs the legacy channel
+// classification only. It does not grant official-source or role authority.
+#[cfg(test)]
+fn selected(
+    receipts: Option<&Dir>,
+    slots: &[Option<Slot>; 2],
+    active: Option<usize>,
+    stamp: Option<&Version>,
+) -> Result<Option<Channel>> {
+    Ok(selected_receipt(receipts, slots, active, stamp)?.map(|receipt| receipt.channel))
 }
 
 fn remove_receipt(dir: &Dir, name: &str) -> Result<()> {

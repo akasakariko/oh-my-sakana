@@ -56,7 +56,6 @@ impl MemberIdentity {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn parts(&self) -> (u64, [u8; 32]) {
         (self.length, self.digest)
     }

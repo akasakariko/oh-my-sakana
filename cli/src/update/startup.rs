@@ -18,10 +18,16 @@ pub(crate) fn check_at_launch(enabled: bool) -> Option<oneshot::Receiver<Version
                 let executable = std::env::current_exe().ok()?;
                 // The TUI offers only the Stable installer hint. Do not
                 // show it for managed Nightly or unreadable/ambiguous state.
-                if !allows_stable_hint(unix_runtime::Managed::check_channel(
-                    &executable,
-                    &installed,
-                )) {
+                // A matching official companion requires hashing the bounded
+                // held member. Do not block an async UI worker on local I/O.
+                // Unmanaged/legacy observations do not read executable bytes.
+                let stamp = installed.clone();
+                let channel = tokio::task::spawn_blocking(move || {
+                    unix_runtime::Managed::check_channel(&executable, &stamp)
+                })
+                .await
+                .ok()?;
+                if !allows_stable_hint(channel) {
                     return None;
                 }
             }

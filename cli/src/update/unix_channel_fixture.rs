@@ -708,6 +708,430 @@ async fn official_managed_stable_uses_real_admission_and_rechecks_after_smoke() 
     Ok(())
 }
 
+// Probe the actual durable receipt produced by the official writer. This
+// record is not launcher-role evidence and the executable is synthetic.
+#[tokio::test]
+async fn official_source_receipt_binds_actual_member_and_legacy_record() -> Result<()> {
+    use serde_json::json;
+    let old = Version::parse(STABLE)?;
+    let new = Version::parse("2.1.0")?;
+    let fixture = Fixture::new(&old, Channel::Stable)?;
+    assert!(!fixture
+        .snapshot(&fixture.namespace()?, &old)?
+        .has_official_source());
+    let target = fixture.locate(&old)?;
+    let responses = official_package_responses(&new, 101)?;
+    let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+    let archive_path = format!("/v{new}/{name}");
+    let sidecar_path = format!("{archive_path}.sha256");
+    let entry = |path: &str| -> Result<(u64, String)> {
+        let bytes = &responses
+            .iter()
+            .find(|r| r.path == path)
+            .context("fixture missing response")?
+            .body;
+        Ok((bytes.len() as u64, format!("{:x}", Sha256::digest(bytes))))
+    };
+    let (archive_size, archive_hash) = entry(&archive_path)?;
+    let (sidecar_size, sidecar_hash) = entry(&sidecar_path)?;
+    simulate_official(
+        &target,
+        &old,
+        super::super::Channel::Stable,
+        true,
+        responses,
+        |_| Ok(()),
+    )
+    .await?;
+    let record: serde_json::Value =
+        serde_json::from_slice(&fixture.receipts.read("b.official-v1")?)?;
+    let legacy = fixture.receipts.read_to_string("b")?;
+    let fields = legacy.lines().collect::<Vec<_>>();
+    assert_eq!(fields.len(), 3, "old receipt remains a three-line format");
+    assert_eq!(fields[1..], ["2.1.0", "stable"]);
+    let root = fixture.install.dir_metadata()?;
+    let member = fixture.install.symlink_metadata(EXE_NAME)?;
+    let body = stamp_body(&new);
+    // IDs and MIME come from the same previously selected fixture metadata
+    // emitted by official_tag_document.
+    assert_eq!(record["schema"], json!(1));
+    assert_eq!(record["generation"], json!(fields[0]));
+    assert_eq!(record["slot"], json!("b"));
+    assert_eq!(record["root"], json!([root.dev(), root.ino()]));
+    assert_eq!(record["member"], json!([member.dev(), member.ino()]));
+    assert_eq!(
+        record["source"],
+        json!({
+            "release_id": 101,
+            "tag": "v2.1.0",
+            "channel": "stable",
+            "archive": {
+                "id": 91,
+                "name": name,
+                "size": archive_size,
+                "content_type": "application/x-gtar",
+                "sha256": archive_hash
+            },
+            "sidecar": {
+                "id": 92,
+                "name": format!("{name}.sha256"),
+                "size": sidecar_size,
+                "content_type": "application/octet-stream",
+                "sha256": sidecar_hash
+            },
+            "member_length": body.len(),
+            "member_sha256": format!("{:x}", Sha256::digest(&body)),
+        })
+    );
+    assert!(fixture
+        .snapshot(&fixture.namespace()?, &new)?
+        .has_official_source());
+    fixture.assert_restart(&new, Channel::Stable).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn official_source_receipt_refuses_invalid_current_identity_or_bytes() -> Result<()> {
+    use serde_json::json;
+    let old = Version::parse(STABLE)?;
+    let new = Version::parse("2.1.0")?;
+    let fixture = Fixture::new(&old, Channel::Stable)?;
+    let target = fixture.locate(&old)?;
+    simulate_official(
+        &target,
+        &old,
+        super::super::Channel::Stable,
+        true,
+        official_package_responses(&new, 101)?,
+        |_| Ok(()),
+    )
+    .await?;
+    let name = "b.official-v1";
+    let original = fixture.receipts.read(name)?;
+    let valid: serde_json::Value = serde_json::from_slice(&original)?;
+    for (pointer, value) in [
+        ("/schema", json!(2)),
+        ("/slot", json!("a")),
+        ("/root/1", json!(0)),
+        ("/member/1", json!(0)),
+        ("/source/release_id", json!(0)),
+        ("/source/tag", json!("v1.0.0")),
+        ("/source/channel", json!("nightly")),
+        ("/source/archive/size", json!(0)),
+        ("/source/archive/sha256", json!("invalid")),
+        ("/source/member_length", json!(1)),
+        ("/source/member_sha256", json!("0".repeat(64))),
+    ] {
+        let mut tampered = valid.clone();
+        *tampered
+            .pointer_mut(pointer)
+            .context("bad fixture pointer")? = value;
+        fixture
+            .receipts
+            .write(name, serde_json::to_vec(&tampered)?)?;
+        assert!(
+            fixture.snapshot(&fixture.namespace()?, &new).is_err(),
+            "{pointer}"
+        );
+    }
+    fixture.receipts.write(name, b"{invalid")?;
+    assert!(fixture.snapshot(&fixture.namespace()?, &new).is_err());
+    fixture.receipts.write(name, original)?;
+    // An ordinary same-inode edit of the fixture's installed file must not
+    // keep matching the recorded digest, even though its tag is unchanged.
+    let body = fixture.install.read(EXE_NAME)?;
+    let mut changed = body.clone();
+    changed[0] ^= 1;
+    assert_eq!(changed.len(), body.len());
+    fixture.install.write(EXE_NAME, &changed)?;
+    assert!(fixture.snapshot(&fixture.namespace()?, &new).is_err());
+    changed.push(b'\n');
+    fixture.install.write(EXE_NAME, &changed)?;
+    assert!(fixture.snapshot(&fixture.namespace()?, &new).is_err());
+    fixture.install.write(EXE_NAME, body)?;
+    assert!(fixture
+        .snapshot(&fixture.namespace()?, &new)?
+        .has_official_source());
+    fixture.assert_restart(&new, Channel::Stable).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn official_source_receipt_stale_or_missing_is_unproved_and_held_update_refuses() -> Result<()>
+{
+    use serde_json::json;
+    let old = Version::parse(STABLE)?;
+    let new = Version::parse("2.1.0")?;
+    let next = Version::parse("2.2.0")?;
+    let fixture = Fixture::new(&old, Channel::Stable)?;
+    let target = fixture.locate(&old)?;
+    simulate_official(
+        &target,
+        &old,
+        super::super::Channel::Stable,
+        true,
+        official_package_responses(&new, 101)?,
+        |_| Ok(()),
+    )
+    .await?;
+    drop(target);
+    let fresh = fixture.locate(&new)?;
+    let name = "b.official-v1";
+    let original = fixture.receipts.read(name)?;
+    let mut stale: serde_json::Value = serde_json::from_slice(&original)?;
+    // Simulate a legacy writer leaving an old active-slot companion after
+    // creating a new generation. Mismatch must not bind to the new image.
+    let old_record = fixture.receipts.read_to_string("a")?;
+    stale["generation"] = json!(old_record
+        .lines()
+        .next()
+        .context("old fixture generation")?);
+    fixture.receipts.write(name, serde_json::to_vec(&stale)?)?;
+    assert!(!fixture
+        .snapshot(&fixture.namespace()?, &new)?
+        .has_official_source());
+
+    // A held official snapshot may not turn into a legacy/unproved snapshot
+    // while the same actual selected update is in flight.
+    for missing in [false, true] {
+        if missing {
+            fixture.receipts.remove_file(name)?;
+        }
+        assert!(!fixture
+            .snapshot(&fixture.namespace()?, &new)?
+            .has_official_source());
+        let before = fixture.pair()?;
+        let error = simulate_official(
+            &fresh,
+            &new,
+            super::super::Channel::Stable,
+            true,
+            official_package_responses(&next, 102)?,
+            |_| Ok(()),
+        )
+        .await
+        .expect_err("held source observation changed");
+        assert!(format!("{error:#}").contains("OMS changed; retry"));
+        assert_eq!(fixture.pair()?, before);
+    }
+    // A well-formed owner edit is not a cryptographic attestation; compare
+    // the whole held source record so a changed observation cannot authorize
+    // this in-flight transaction even when its member bytes still match.
+    let mut modified: serde_json::Value = serde_json::from_slice(&original)?;
+    modified["source"]["release_id"] = json!(999);
+    {
+        use cap_std::fs::OpenOptionsExt;
+        use std::io::Write;
+
+        // The preceding missing-source case removed this name. Recreate
+        // it with the same private mode required of a real source record.
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut record = fixture.receipts.open_with(name, &options)?;
+        record.write_all(&serde_json::to_vec(&modified)?)?;
+    }
+    assert!(fixture
+        .snapshot(&fixture.namespace()?, &new)?
+        .has_official_source());
+    let before = fixture.pair()?;
+    let error = simulate_official(
+        &fresh,
+        &new,
+        super::super::Channel::Stable,
+        true,
+        official_package_responses(&next, 102)?,
+        |_| Ok(()),
+    )
+    .await
+    .expect_err("held source observation changed");
+    assert!(format!("{error:#}").contains("OMS changed; retry"));
+    assert_eq!(fixture.pair()?, before);
+    fixture.receipts.write(name, original)?;
+    assert!(fixture
+        .snapshot(&fixture.namespace()?, &new)?
+        .has_official_source());
+    fixture.assert_restart(&new, Channel::Stable).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_inactive_official_source_does_not_change_active_member() -> Result<()> {
+    let old = Version::parse(STABLE)?;
+    let current = Version::parse("2.1.0")?;
+    let next = Version::parse("2.2.0")?;
+    let fixture = Fixture::new(&old, Channel::Stable)?;
+    let target = fixture.locate(&old)?;
+    simulate_official(
+        &target,
+        &old,
+        super::super::Channel::Stable,
+        true,
+        official_package_responses(&current, 101)?,
+        |_| Ok(()),
+    )
+    .await?;
+    drop(target);
+    let active = fixture.locate(&current)?;
+    let before = fixture.install.read(EXE_NAME)?;
+    let inode = fixture.install.symlink_metadata(EXE_NAME)?.ino();
+    let active_receipt = fixture.receipts.read("b")?;
+    let active_source = fixture.receipts.read("b.official-v1")?;
+    // A hostile link is outside the cooperative trust model but must not
+    // become a receipt writer's destination. This reserved inactive entry
+    // is intentionally not a private, independently created regular file.
+    fixture
+        .receipts
+        .hard_link("b.official-v1", &fixture.receipts, "a.official-v1")?;
+    // The active companion now has two links and must be refused before any
+    // update. Remove only the disposable fixture link and test an invalid
+    // *inactive* name independently.
+    assert!(fixture.snapshot(&fixture.namespace()?, &current).is_err());
+    fixture.receipts.remove_file("a.official-v1")?;
+    fixture.receipts.create_dir("a.official-v1")?;
+    let err = simulate_official(
+        &active,
+        &current,
+        super::super::Channel::Stable,
+        true,
+        official_package_responses(&next, 102)?,
+        |_| Ok(()),
+    )
+    .await
+    .expect_err("invalid inactive companion must refuse publication");
+    assert!(format!("{err:#}").contains("invalid inactive OMS channel receipt"));
+    assert_eq!(fixture.install.read(EXE_NAME)?, before);
+    assert_eq!(fixture.install.symlink_metadata(EXE_NAME)?.ino(), inode);
+    assert_eq!(fixture.receipts.read("b")?, active_receipt);
+    assert_eq!(fixture.receipts.read("b.official-v1")?, active_source);
+    assert!(fixture
+        .snapshot(&fixture.namespace()?, &current)?
+        .has_official_source());
+    fixture.assert_restart(&current, Channel::Stable).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_official_source_is_not_active_before_member_rename() -> Result<()> {
+    use super::super::selected_release::OfficialMetadataClient;
+    let old = Version::parse(STABLE)?;
+    let installed = Version::parse("2.1.0")?;
+    let next = Version::parse("2.2.0")?;
+    let fixture = Fixture::new(&old, Channel::Stable)?;
+    let prior = fixture.locate(&old)?;
+    simulate_official(
+        &prior,
+        &old,
+        super::super::Channel::Stable,
+        true,
+        official_package_responses(&installed, 101)?,
+        |_| Ok(()),
+    )
+    .await?;
+    drop(prior);
+    let target = fixture.locate(&installed)?;
+    let managed = target
+        .managed
+        .as_ref()
+        .context("no fixture managed target")?;
+    let before = fixture.pair()?;
+    let active_proof = fixture.receipts.read("b.official-v1")?;
+    let active_receipt = fixture.receipts.read("b")?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let client =
+        OfficialMetadataClient::loopback_fixture(&format!("http://{}", listener.local_addr()?))?;
+    let server = async {
+        for response in official_package_responses(&next, 102)? {
+            serve_one_checked(&listener, response, |_: &str| Ok(())).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let update = async {
+        let asset = client.resolve_stable().await?.platform_asset()?;
+        let snapshot = asset.official_snapshot(&client).await?;
+        let downloaded = asset
+            .download_official(&client, &snapshot, |_, _, _| {})
+            .await?;
+        downloaded
+            .install_official_before_commit_fixture(&target, &client, snapshot, |stage, proof| {
+                let staged = walk(stage.parent().context("missing fixture stage")?)?;
+                tx::publish_official_before_commit_fixture(
+                    &fixture.install,
+                    &fixture.receipts,
+                    &staged,
+                    &managed.expected,
+                    &installed,
+                    proof,
+                    || {
+                        assert_eq!(fixture.install.read(EXE_NAME)?, before.bytes);
+                        assert_eq!(
+                            fixture.install.symlink_metadata(EXE_NAME)?.ino(),
+                            before.active_inode
+                        );
+                        assert_eq!(fixture.receipts.read("b")?, active_receipt);
+                        assert_eq!(fixture.receipts.read("b.official-v1")?, active_proof);
+                        let prepared: serde_json::Value =
+                            serde_json::from_slice(&fixture.receipts.read("a.official-v1")?)?;
+                        assert_eq!(prepared["source"]["tag"], "v2.2.0");
+                        let prepared_channel = fixture.receipts.read_to_string("a")?;
+                        assert_eq!(
+                            prepared["generation"],
+                            prepared_channel
+                                .lines()
+                                .next()
+                                .context("prepared generation")?
+                        );
+                        let staged_metadata = staged.symlink_metadata(EXE_NAME)?;
+                        assert_eq!(
+                            prepared["member"][1],
+                            serde_json::json!(staged_metadata.ino())
+                        );
+                        assert_ne!(staged_metadata.ino(), before.active_inode);
+                        anyhow::bail!(
+                            "controlled stop after official companion before executable commit"
+                        );
+                    },
+                )?;
+                Ok(())
+            })
+            .await
+    };
+    let (served, result) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(server, update)
+    })
+    .await?;
+    served?;
+    assert!(
+        format!("{:#}", result.expect_err("controlled pre-commit stop"))
+            .contains("controlled stop after official companion")
+    );
+    assert_eq!(fixture.receipts.read("b.official-v1")?, active_proof);
+    assert_eq!(fixture.receipts.read("b")?, active_receipt);
+    assert!(fixture
+        .snapshot(&fixture.namespace()?, &installed)?
+        .has_official_source());
+    assert!(fixture.snapshot(&fixture.namespace()?, &next).is_err());
+    fixture.assert_restart(&installed, Channel::Stable).await?;
+
+    // Retry through the real production Stable fixture path. The previous
+    // inactive preparation cannot suppress or select the current source.
+    drop(target);
+    let fresh = fixture.locate(&installed)?;
+    simulate_official(
+        &fresh,
+        &installed,
+        super::super::Channel::Stable,
+        true,
+        official_package_responses(&next, 102)?,
+        |_| Ok(()),
+    )
+    .await?;
+    assert!(fixture
+        .snapshot(&fixture.namespace()?, &next)?
+        .has_official_source());
+    fixture.assert_restart(&next, Channel::Stable).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn official_selected_channel_fixture_switches_both_ways() -> Result<()> {
     let stable = Version::parse(STABLE)?;

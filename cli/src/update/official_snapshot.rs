@@ -154,7 +154,8 @@ struct RemoteAsset {
     digest: Option<String>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AssetStamp {
     id: u64,
     name: String,
@@ -166,19 +167,39 @@ struct AssetStamp {
 impl AssetStamp {
     fn checked(asset: RemoteAsset, max_size: usize, sidecar: bool) -> Result<Self> {
         ensure!(
-            asset.id != 0 && asset.state == "uploaded",
+            asset.state == "uploaded",
             "selected OMS release asset is not uploaded"
         );
+        let digest = asset
+            .digest
+            .as_deref()
+            .context("missing selected OMS API asset digest")?;
+        let sha256 = digest
+            .strip_prefix("sha256:")
+            .context("expected OMS API SHA-256 digest")?;
+        let stamp = Self {
+            id: asset.id,
+            name: asset.name,
+            size: asset.size,
+            content_type: asset.content_type,
+            sha256: sha256.to_ascii_lowercase(),
+        };
+        stamp.validate(max_size, sidecar)?;
+        Ok(stamp)
+    }
+
+    fn validate(&self, max_size: usize, sidecar: bool) -> Result<()> {
+        ensure!(self.id != 0, "invalid selected OMS API asset identity");
         ensure!(
-            asset.size != 0 && asset.size <= max_size as u64,
+            self.size != 0 && self.size <= max_size as u64,
             "invalid selected OMS release asset size"
         );
-        // MIME is only a supplementary consistency check. The member
-        // extractor and exact SHA-256/size remain the authority for bytes.
-        let content_type = asset.content_type.as_str();
+        // MIME is a supplementary check; hashes and the actual extractor
+        // are still the authority for member bytes.
+        let content_type = self.content_type.as_str();
         let kind = if sidecar {
             matches!(content_type, "application/octet-stream" | "text/plain")
-        } else if asset.name.ends_with(".zip") {
+        } else if self.name.ends_with(".zip") {
             matches!(
                 content_type,
                 "application/zip" | "application/x-zip-compressed" | "application/octet-stream"
@@ -193,24 +214,11 @@ impl AssetStamp {
             )
         };
         ensure!(kind, "unexpected selected OMS release asset kind");
-        let digest = asset
-            .digest
-            .as_deref()
-            .context("missing selected OMS API asset digest")?;
-        let sha256 = digest
-            .strip_prefix("sha256:")
-            .context("expected OMS API SHA-256 digest")?;
         ensure!(
-            sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            canonical_sha256(&self.sha256),
             "invalid OMS API SHA-256 digest"
         );
-        Ok(Self {
-            id: asset.id,
-            name: asset.name,
-            size: asset.size,
-            content_type: asset.content_type,
-            sha256: sha256.to_ascii_lowercase(),
-        })
+        Ok(())
     }
 
     fn verify(&self, bytes: &[u8]) -> Result<()> {
@@ -226,6 +234,92 @@ impl AssetStamp {
         );
         Ok(())
     }
+}
+
+fn canonical_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Durable source observation only. Deserialization is not a constructor of
+/// OfficialMemberProof and grants no managed role, authorization to switch,
+/// or signed/immutable artifact assurance. No URLs or transport credentials
+/// are persisted. The transaction reader revalidates this against its own
+/// pinned generation, channel, and executable, not a caller's claimed role.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::update) struct OfficialSourceObservation {
+    release_id: u64,
+    tag: String,
+    channel: String,
+    archive: AssetStamp,
+    sidecar: AssetStamp,
+    member_length: u64,
+    member_sha256: String,
+}
+
+impl OfficialSourceObservation {
+    pub(in crate::update) fn validate(&self, version: &Version, channel: &str) -> Result<()> {
+        let valid_channel = match channel {
+            "stable" => version.pre.is_empty() && version.build.is_empty(),
+            "nightly" => releases::is_canonical_nightly(version),
+            _ => false,
+        };
+        ensure!(
+            valid_channel
+                && self.release_id != 0
+                && self.tag == format!("v{version}")
+                && self.channel == channel,
+            "official observation differs from bound OMS release"
+        );
+        let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+        ensure!(
+            self.archive.name == name
+                && self.sidecar.name == format!("{name}.sha256")
+                && self.archive.id != self.sidecar.id,
+            "invalid official observation asset pair"
+        );
+        self.archive.validate(MAX_ARCHIVE, false)?;
+        self.sidecar.validate(MAX_SIDECAR, true)?;
+        ensure!(
+            (1..=MAX_BINARY).contains(&self.member_length) && canonical_sha256(&self.member_sha256),
+            "invalid official observation member identity"
+        );
+        Ok(())
+    }
+
+    pub(in crate::update) fn verify_member(
+        &self,
+        observed_size: u64,
+        reader: &mut dyn Read,
+    ) -> Result<()> {
+        ensure!(
+            observed_size == self.member_length,
+            "installed OMS size differs from recorded official source member"
+        );
+        let (_, observed) = member_identity::MemberIdentity::copy_member(
+            reader,
+            &mut io::sink(),
+            self.member_length,
+        )?;
+        ensure!(
+            digest_hex(&observed.parts().1) == self.member_sha256,
+            "installed OMS differs from recorded official source member"
+        );
+        Ok(())
+    }
+}
+
+fn digest_hex(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut value = String::with_capacity(64);
+    for byte in digest {
+        // Formatting to String cannot fail.
+        write!(&mut value, "{byte:02x}").expect("format digest");
+    }
+    value
 }
 
 /// Nonconstructible outside this module; contains only the selected
@@ -450,6 +544,19 @@ impl OfficialMemberProof<'_> {
         match self.snapshot.channel {
             Channel::Stable => unix_transaction::Channel::Stable,
             Channel::Nightly => unix_transaction::Channel::Nightly,
+        }
+    }
+
+    pub(in crate::update) fn observation(&self) -> OfficialSourceObservation {
+        let (member_length, digest) = self.member.parts();
+        OfficialSourceObservation {
+            release_id: self.snapshot.id,
+            tag: format!("v{}", self.snapshot.version),
+            channel: self.snapshot.channel.to_string(),
+            archive: self.snapshot.archive.clone(),
+            sidecar: self.snapshot.sidecar.clone(),
+            member_length,
+            member_sha256: digest_hex(&digest),
         }
     }
 

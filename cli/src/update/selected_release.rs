@@ -10,7 +10,9 @@ use super::*;
 #[path = "official_snapshot.rs"]
 mod official_snapshot;
 #[cfg(unix)]
-pub(super) use official_snapshot::{OfficialMemberProof, OfficialMetadataClient, OfficialSnapshot};
+pub(super) use official_snapshot::{
+    OfficialMemberProof, OfficialMetadataClient, OfficialSnapshot, OfficialSourceObservation,
+};
 
 pub(super) struct SelectedRelease {
     version: Version,
@@ -223,6 +225,20 @@ impl DownloadedRelease {
             )
         })
         .await
+    }
+
+    // Only the isolated fixture can inject a stop between receipt preparation
+    // and publication. Still use the authentic checked extraction callback.
+    #[cfg(all(test, unix))]
+    pub(super) async fn install_official_before_commit_fixture(
+        self,
+        target: &LocatedUpdate,
+        metadata_client: &OfficialMetadataClient,
+        snapshot: OfficialSnapshot,
+        publish: impl FnOnce(&Path, &OfficialMemberProof<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.install_official_bound(target, metadata_client, snapshot, publish)
+            .await
     }
 
     #[cfg(unix)]
