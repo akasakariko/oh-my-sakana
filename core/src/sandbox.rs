@@ -209,6 +209,19 @@ mod tests {
 
     use super::*;
 
+    /// Set to test a host without `bwrap`.
+    #[cfg(target_os = "linux")]
+    const NO_BWRAP: &str = "SAKANACODE_TEST_NO_BWRAP";
+
+    /// Names the folder standing in for WSL's interop sockets; empty for none.
+    #[cfg(target_os = "linux")]
+    const WSL_INTEROP: &str = "SAKANACODE_TEST_WSL_INTEROP";
+
+    /// Set by the re-executed WSL test, so an external switch value is not
+    /// mistaken for the prepared child state.
+    #[cfg(target_os = "linux")]
+    const WSL_CHILD: &str = "SAKANACODE_TEST_WSL_CHILD";
+
     /// A workspace under home, since temp is always writable.
     pub(super) fn workspace() -> tempfile::TempDir {
         tempfile::Builder::new()
@@ -277,6 +290,9 @@ mod tests {
         std::fs::write(store.join("opencode.db"), []).unwrap();
         std::fs::write(store.join("ordinary.txt"), []).unwrap();
         let policy = Policy::workspace_write([home.clone()]);
+        if refused(&policy) {
+            return;
+        }
         let result = run_in(bash_at_home(&policy, &home, &work),
             concat!(
                 "if (: < ../.codex/auth.json) 2>/dev/null; then exit 11; fi; ",
@@ -307,6 +323,9 @@ mod tests {
             Policy::read_only([home.clone()]),
             Policy::workspace_write([home.clone()]),
         ] {
+            if refused(&policy) {
+                continue;
+            }
             let output = bash_at_home(&policy, &home, &home)
                 .args([
                     "-c",
@@ -330,6 +349,12 @@ mod tests {
         let mut cmd = confine(policy, Some(home), cwd, "bash").unwrap();
         cmd.current_dir(cwd);
         cmd
+    }
+
+    /// Whether the host refuses a confined policy outright, as on WSL without
+    /// a usable `bwrap` or a kernel without Landlock.
+    fn refused(policy: &Policy) -> bool {
+        matches!(warning(policy), Some(Warning::NoShell(_)))
     }
 
     /// The calling test again, in a process that has `variables`: the
@@ -380,17 +405,27 @@ mod tests {
     async fn backend_names_the_enforcing_sandbox() {
         let ws = workspace();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
-        let backend = backend(&policy, ws.path()).await.unwrap();
         match warning(&policy) {
+            // On WSL without `bwrap`, and on a Linux host without Landlock,
+            // no confined command runs at all.
+            Some(Warning::NoShell(why)) => {
+                let refused = backend(&policy, ws.path()).await.unwrap_err();
+                assert!(format!("{refused:#}").contains(&why), "{refused:#}");
+            }
             // A Linux host without a usable `bwrap`.
             Some(warning) => {
+                let backend = backend(&policy, ws.path()).await.unwrap();
                 assert!(backend.starts_with("Landlock + seccomp"), "{backend}");
                 assert!(backend.ends_with(&warning.to_string()), "{backend}");
             }
-            None if cfg!(target_os = "linux") => {
-                assert!(backend.starts_with("bubblewrap + Landlock"), "{backend}");
+            None => {
+                let backend = backend(&policy, ws.path()).await.unwrap();
+                if cfg!(target_os = "linux") {
+                    assert!(backend.starts_with("bubblewrap + Landlock"), "{backend}");
+                } else {
+                    assert!(backend.starts_with("Seatbelt"), "{backend}");
+                }
             }
-            None => assert!(backend.starts_with("Seatbelt"), "{backend}"),
         }
     }
 
@@ -408,6 +443,9 @@ mod tests {
             Policy::read_only([ws.path().to_owned()]),
             Policy::workspace_write([ws.path().to_owned()]),
         ] {
+            if refused(&policy) {
+                continue;
+            }
             let script = format!("echo \"${KEPT} ${{SAKANA_API_KEY-none}}\"");
             let out = run(&policy, ws.path(), &script).await;
             assert_eq!(
@@ -507,6 +545,9 @@ mod tests {
     async fn launcher_starts_with_an_empty_environment() {
         let ws = workspace();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
         let mut bash = command(&policy, ws.path(), "bash").unwrap();
         let child = bash.args(["-c", "sleep 30"]).kill_on_drop(true);
         let child = child.spawn().unwrap();
@@ -539,6 +580,9 @@ mod tests {
         let ws = workspace();
         std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
         // Not the last command: `bash` would become `ls` and list its own.
         let out = run(&policy, ws.path(), "ls /proc/$$/fd; true").await;
         assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n1\n2\n", "{out:?}");
@@ -550,6 +594,9 @@ mod tests {
     async fn confined_process_resolves_the_workspace_cwd() {
         let ws = workspace();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
         let out = run(&policy, ws.path(), "pwd").await;
         assert!(out.status.success(), "{out:?}");
         assert!(
@@ -617,6 +664,9 @@ mod tests {
         let ws = workspace();
         std::fs::write(ws.path().join("a.txt"), "readable").unwrap();
         let policy = Policy::read_only([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
 
         let read = run(&policy, ws.path(), "cat a.txt").await;
         assert!(
@@ -634,6 +684,9 @@ mod tests {
         let ws = workspace();
         let outside = workspace();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
 
         let inside = run(&policy, ws.path(), "echo x > a.txt").await;
         assert!(inside.status.success(), "{inside:?}");
@@ -658,6 +711,9 @@ mod tests {
             listener.local_addr().unwrap().port()
         );
         let denied = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&denied) {
+            return;
+        }
 
         let out = run(&denied, ws.path(), &script).await;
         assert!(!out.status.success(), "{out:?}");
@@ -674,6 +730,9 @@ mod tests {
         let outside = workspace();
         std::os::unix::fs::symlink(outside.path(), ws.path().join(".cargo")).unwrap();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
 
         let out = run(&policy, ws.path(), "echo x > a.txt; echo x > .cargo/b.txt").await;
         assert!(!out.status.success(), "{out:?}");
@@ -688,6 +747,9 @@ mod tests {
         let outside = workspace();
         std::fs::create_dir_all(ws.path().join(".git")).unwrap();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
 
         let cmd = command(&policy, ws.path(), "bash").unwrap();
         std::fs::rename(ws.path().join(".git"), ws.path().join("moved")).unwrap();
@@ -714,6 +776,9 @@ mod tests {
         let (_dir, home) = home_with(&[(".aws/credentials", "secret"), ("notes.txt", "notes")]);
         let ws = workspace();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
         let cat = |file: &str| format!("cat {}", home.join(file).display());
 
         let notes = run_in(bash_at_home(&policy, &home, ws.path()), &cat("notes.txt")).await;
@@ -735,6 +800,9 @@ mod tests {
         let ws = workspace();
         std::fs::create_dir_all(ws.path().join(".sakana")).unwrap();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
         let cmd = bash_at_home(&policy, &home, ws.path());
         std::fs::rename(ws.path().join(".sakana"), ws.path().join("old")).unwrap();
         std::os::unix::fs::symlink(home.join(".aws"), ws.path().join(".sakana")).unwrap();
@@ -752,6 +820,9 @@ mod tests {
             let ws = workspace();
             std::os::unix::fs::symlink(target, ws.path().join(".sakana")).unwrap();
             let policy = Policy::workspace_write([ws.path().to_owned()]);
+            if refused(&policy) {
+                continue;
+            }
             let out = run_in(bash_at_home(&policy, &home, ws.path()), &cat).await;
             assert!(!out.status.success(), "{out:?}");
             assert!(out.stdout.is_empty(), "{out:?}");
@@ -783,9 +854,45 @@ mod tests {
     async fn command_holds_no_capabilities() {
         let ws = workspace();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
         let out = run(&policy, ws.path(), "grep CapEff /proc/self/status").await;
         let held = String::from_utf8_lossy(&out.stdout);
         assert!(held.trim_end().ends_with("\t0000000000000000"), "{out:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn proc_root_of_host_processes_is_out_of_reach() {
+        let ws = workspace();
+        let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if warning(&policy).is_some() {
+            // Only `bwrap`'s user namespace puts host roots out of reach.
+            return;
+        }
+        let host = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "id; cat /proc/self/uid_map; readlink /proc/self/ns/user; uname -r; cat /proc/sys/kernel/yama/ptrace_scope 2>&1",
+            ])
+            .output()
+            .unwrap();
+        let script = r#"
+echo "== self =="; id; cat /proc/self/uid_map; cat /proc/self/gid_map; grep -E '^(Uid|Gid|NSpid)' /proc/self/status; readlink /proc/self/ns/user; readlink /proc/self/ns/mnt
+echo "== ppid =="; echo PPID=$PPID; grep -E '^(Uid|Gid|NSpid)' /proc/$PPID/status; readlink /proc/$PPID/ns/user; readlink /proc/$PPID/ns/mnt
+echo "== pid1 =="; grep -E '^(Uid|Gid|NSpid)' /proc/1/status; readlink /proc/1/ns/user; readlink /proc/1/ns/mnt
+echo "== access =="; ls /proc/1/root >/dev/null 2>&1 && echo reach1 || echo deny1; ls /proc/$PPID/root >/dev/null 2>&1 && echo reachppid || echo denyppid
+echo "== sys =="; uname -r; cat /proc/sys/kernel/yama/ptrace_scope 2>&1; cat /proc/version
+echo done
+"#;
+        let out = run(&policy, ws.path(), script).await;
+        panic!(
+            "DIAGNOSTIC\nHOST:\n{}\nSANDBOX STDOUT:\n{}\nSANDBOX STDERR:\n{}",
+            String::from_utf8_lossy(&host.stdout),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[tokio::test]
@@ -793,6 +900,9 @@ mod tests {
         let ws = workspace();
         std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
         let out = run(&policy, ws.path(), "echo x > .git/hooks/pre-commit").await;
         assert!(!out.status.success(), "{out:?}");
         assert!(!ws.path().join(".git/hooks/pre-commit").exists());
@@ -812,6 +922,9 @@ mod tests {
         let made = std::process::Command::new("mkfifo").arg(pipe).status();
         assert!(made.unwrap().success());
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
         let cwd = ws.path().to_owned();
         // Built on a thread, so a regression fails the wait below instead of
         // hanging the suite.
@@ -855,6 +968,9 @@ mod tests {
             [ws.path().to_owned(), sub.clone()],
         ] {
             let policy = Policy::workspace_write(roots);
+            if refused(&policy) {
+                continue;
+            }
             let out = run(&policy, &sub, "mv .cargo aside").await;
             assert!(!out.status.success(), "{out:?}");
             assert!(!sub.join("aside").exists());
@@ -870,6 +986,9 @@ mod tests {
         let sub = ws.path().join(".sakana/sub");
         std::fs::create_dir_all(&sub).unwrap();
         let policy = Policy::workspace_write([ws.path().to_owned(), sub.clone()]);
+        if refused(&policy) {
+            return;
+        }
         let out = run(&policy, ws.path(), "echo x > .sakana/sub/file").await;
         assert!(!out.status.success(), "{out:?}");
         assert!(!sub.join("file").exists());
@@ -895,10 +1014,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_host_without_bwrap_runs_on_landlock_alone_and_warns() {
-        const NO_BWRAP: &str = "SAKANACODE_TEST_NO_BWRAP";
         let ws = workspace();
         std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        // As a host that is not WSL: WSL has no such fallback.
+        if std::env::var_os(WSL_INTEROP).is_none_or(|v| !v.is_empty()) {
+            return again_with(&[(WSL_INTEROP, "")]).await;
+        }
         // A host that has `bwrap`: once more, as one that has none.
         let Some(warning) = warning(&policy) else {
             assert_eq!(std::env::var_os(NO_BWRAP), None);
@@ -922,6 +1044,252 @@ mod tests {
         // Nothing to warn of where the policy has no trap files.
         let read_only = Policy::read_only([ws.path().to_owned()]);
         assert_eq!(super::warning(&read_only), None);
+    }
+
+    /// The policies that confine a command, with and without trap files.
+    #[cfg(target_os = "linux")]
+    fn confining(ws: &Path) -> [Policy; 3] {
+        [
+            Policy::read_only([ws.to_owned()]),
+            Policy::workspace_write([ws.to_owned()]),
+            Policy::full_access().allow_network(false),
+        ]
+    }
+
+    /// The sockets that start Windows programs are hidden under every policy.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn on_wsl_no_confined_command_reaches_the_interop_sockets() {
+        let ws = workspace();
+        let interop = if std::env::var_os(WSL_CHILD).is_some() {
+            PathBuf::from(
+                std::env::var_os(WSL_INTEROP).expect("the child names the interop folder"),
+            )
+        } else {
+            // Without a usable `bwrap` the host refuses instead: the next test.
+            if warning(&Policy::workspace_write([ws.path().to_owned()])).is_some() {
+                return;
+            }
+            let interop = workspace();
+            std::fs::write(interop.path().join("1_interop"), "").unwrap();
+            let interop = interop.path().to_str().unwrap().to_owned();
+            let socket = format!("{interop}/1_interop");
+            return again_with(&[
+                (WSL_INTEROP, &interop),
+                ("WSL_INTEROP", &socket),
+                ("WSLENV", "PATH/l"),
+                (WSL_CHILD, "1"),
+            ])
+            .await;
+        };
+        let script = format!(
+            "ls -A {} && echo \"${{WSL_INTEROP-unset}} ${{WSLENV-unset}}\"",
+            interop.display()
+        );
+        for policy in confining(ws.path()) {
+            assert_eq!(warning(&policy), None);
+            let backend = backend(&policy, ws.path()).await.unwrap();
+            assert!(backend.starts_with("bubblewrap + Landlock"), "{backend}");
+            let out = run(&policy, ws.path(), &script).await;
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "unset unset\n",
+                "{out:?}"
+            );
+        }
+        // Full access with the network denied is still confined: it can write
+        // the workspace but cannot reach the network.
+        let denied = Policy::full_access().allow_network(false);
+        let out = run(&denied, ws.path(), "echo x > full.txt && cat full.txt").await;
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "x\n", "{out:?}");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect = format!(
+            "exec 3<>/dev/tcp/127.0.0.1/{}",
+            listener.local_addr().unwrap().port()
+        );
+        let out = run(&denied, ws.path(), &connect).await;
+        assert!(!out.status.success(), "{out:?}");
+        // A stdio server runs confined too, with no inherited environment.
+        let read_only = Policy::read_only([ws.path().to_owned()]);
+        let out = stdio_command(&read_only, ws.path(), "/bin/sh")
+            .unwrap()
+            .args(["-c", &script])
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "unset unset\n",
+            "{out:?}"
+        );
+        // Full access confines nothing, and keeps Windows programs.
+        let backend = backend(&Policy::full_access(), ws.path()).await.unwrap();
+        assert!(!backend.contains("bubblewrap"), "{backend}");
+        let out = run(&Policy::full_access(), ws.path(), &script).await;
+        let socket = interop.join("1_interop");
+        let reached = format!("1_interop\n{} PATH/l\n", socket.display());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), reached, "{out:?}");
+    }
+
+    /// Landlock alone leaves the sockets in reach, so WSL has no fallback.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn on_wsl_a_host_without_bwrap_refuses_confined_commands() {
+        let ws = workspace();
+        if std::env::var_os(NO_BWRAP).is_none() || std::env::var_os(WSL_INTEROP).is_none() {
+            let interop = ws.path().to_str().unwrap();
+            return again_with(&[(NO_BWRAP, "1"), (WSL_INTEROP, interop)]).await;
+        }
+        for policy in confining(ws.path()) {
+            let Some(Warning::NoShell(why)) = warning(&policy) else {
+                panic!("{:?}", warning(&policy));
+            };
+            if !why.starts_with("/usr/bin/bwrap ") {
+                // A kernel without Landlock refuses first; nothing to add.
+                return;
+            }
+            assert!(why.contains("WSL"), "{why}");
+            let refused = command(&policy, ws.path(), "bash").unwrap_err();
+            assert!(format!("{refused:#}").contains(&why), "{refused:#}");
+            let unavailable = backend(&policy, ws.path()).await.unwrap_err();
+            assert!(format!("{unavailable:#}").contains(&why), "{unavailable:#}");
+            let stdio = stdio_command(&policy, ws.path(), "/bin/sh").unwrap_err();
+            assert!(format!("{stdio:#}").contains("stdio server"), "{stdio:#}");
+        }
+        // Full access needs no `bwrap`, here as on any host.
+        assert_eq!(warning(&Policy::full_access()), None);
+        let backend = backend(&Policy::full_access(), ws.path()).await.unwrap();
+        assert!(!backend.contains("bubblewrap"), "{backend}");
+        let out = run(&Policy::full_access(), ws.path(), "true").await;
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// Full access confines nothing, so the interop variables still arrive.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unsandboxed_command_preserves_wsl_interop_variables() {
+        if std::env::var_os("WSL_INTEROP").is_none_or(|v| v.is_empty())
+            || std::env::var_os("WSLENV").is_none_or(|v| v.is_empty())
+        {
+            return again_with(&[("WSL_INTEROP", "/run/WSL/1_interop"), ("WSLENV", "PATH/l")])
+                .await;
+        }
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let expected_interop = std::env::var_os("WSL_INTEROP").unwrap();
+        let expected_wslenv = std::env::var_os("WSLENV").unwrap();
+        let mut expected = expected_interop.as_bytes().to_vec();
+        expected.push(b'|');
+        expected.extend_from_slice(expected_wslenv.as_bytes());
+        let ws = workspace();
+        let out = run(
+            &Policy::full_access(),
+            ws.path(),
+            r#"printf '%s|%s' "$WSL_INTEROP" "$WSLENV""#,
+        )
+        .await;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected);
+    }
+
+    /// No confined command inherits WSL's interop variables.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandboxed_command_omits_wsl_interop_variables() {
+        if std::env::var_os("WSL_INTEROP").is_none_or(|v| v.is_empty())
+            || std::env::var_os("WSLENV").is_none_or(|v| v.is_empty())
+        {
+            // Name a folder for the interop sockets so the sandbox is the WSL
+            // one even on a host that is not WSL.
+            let interop = workspace();
+            let interop = interop.path().to_str().unwrap().to_owned();
+            return again_with(&[
+                (WSL_INTEROP, &interop),
+                ("WSL_INTEROP", "/run/WSL/1_interop"),
+                ("WSLENV", "PATH/l"),
+            ])
+            .await;
+        }
+        let ws = workspace();
+        for policy in [
+            Policy::read_only([ws.path().to_owned()]),
+            Policy::workspace_write([ws.path().to_owned()]),
+        ] {
+            if matches!(warning(&policy), Some(Warning::NoShell(_))) {
+                assert!(
+                    command(&policy, ws.path(), "bash").is_err(),
+                    "a confined command ran despite the refusal"
+                );
+                continue;
+            }
+            let out = run(
+                &policy,
+                ws.path(),
+                r#"printf '%s|%s' "${WSL_INTEROP-none}" "${WSLENV-none}""#,
+            )
+            .await;
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "none|none");
+        }
+    }
+
+    /// A symlinked `/run/WSL` cannot be masked by bwrap: refuse instead.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_symlinked_wsl_interop_folder_refuses_confined_commands() {
+        let ws = workspace();
+        if std::env::var_os(WSL_CHILD).is_none() {
+            let target = ws.path().join("interop");
+            std::fs::create_dir_all(&target).unwrap();
+            let link = ws.path().join("WSL");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let link = link.to_str().unwrap().to_owned();
+            return again_with(&[(WSL_INTEROP, &link), (WSL_CHILD, "1")]).await;
+        }
+        let policy = Policy::workspace_write([ws.path().to_owned()]);
+        let Some(Warning::NoShell(why)) = warning(&policy) else {
+            panic!("{:?}", warning(&policy));
+        };
+        if !why.contains("symlink") {
+            // A kernel without Landlock refuses first.
+            return;
+        }
+        let refused = command(&policy, ws.path(), "bash").unwrap_err();
+        assert!(format!("{refused:#}").contains(&why), "{refused:#}");
+        let unavailable = backend(&policy, ws.path()).await.unwrap_err();
+        assert!(format!("{unavailable:#}").contains(&why), "{unavailable:#}");
+    }
+
+    /// WSL interop is active where `/run/WSL` cannot mask it: refuse.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wsl_interop_outside_the_interop_dir_refuses_confined_commands() {
+        let ws = workspace();
+        if std::env::var_os(WSL_CHILD).is_none() {
+            // A test switch from the environment is another simulation; this
+            // case needs the real lookup.
+            if std::env::var_os(WSL_INTEROP).is_some() {
+                return;
+            }
+            return again_with(&[("WSL_INTEROP", "/run/WSL/1_interop"), (WSL_CHILD, "1")]).await;
+        }
+        // A host with `/run/WSL` is covered by the mask instead.
+        if Path::new("/run/WSL").symlink_metadata().is_ok() {
+            return;
+        }
+        let policy = Policy::workspace_write([ws.path().to_owned()]);
+        let Some(Warning::NoShell(why)) = warning(&policy) else {
+            panic!("{:?}", warning(&policy));
+        };
+        if !why.contains("WSL interop is active") {
+            // A kernel without Landlock refuses first.
+            return;
+        }
+        let refused = command(&policy, ws.path(), "bash").unwrap_err();
+        assert!(format!("{refused:#}").contains(&why), "{refused:#}");
+        let unavailable = backend(&policy, ws.path()).await.unwrap_err();
+        assert!(format!("{unavailable:#}").contains(&why), "{unavailable:#}");
     }
 
     /// A host program can replace a trap file while a command runs (Git
@@ -975,6 +1343,9 @@ mod tests {
             .unwrap();
         assert!(init.success());
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        if refused(&policy) {
+            return;
+        }
 
         // Signing would need the user's keys, which are behind the secret floor.
         let commit = "echo x > a.txt && git add a.txt && git -c user.name=t \
