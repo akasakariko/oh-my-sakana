@@ -329,7 +329,11 @@ or neighboring skill files. Tools that need files inside a
 protected store may therefore stop working. On Linux, a confined command
 may also be unable to create a new sibling directly in a directory that holds
 a reserved name; an ordinary project subdirectory remains writable in
-workspace-write mode.
+workspace-write mode. If a test or CI account places its home under
+`/tmp`, this restriction also applies to the shared temp root. For programs
+that honor `TMPDIR`, create a private scratch directory alongside (not
+inside) that temporary home before starting OMS, and set `TMPDIR` to it.
+Programs that require creating files directly under `/tmp` may still fail.
 
 The native file tools and confined processes require the account's home to
 resolve to an existing absolute directory. Without it, OMS refuses access

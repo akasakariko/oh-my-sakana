@@ -285,6 +285,15 @@ impl Policy {
             && existing_credential_home(home).is_some_and(|home| !within_secret_subpath(path, home))
     }
 
+    /// Does the workspace policy explicitly protect the root's own Git
+    /// configuration? This is a property of the Git trap list, not a general
+    /// file-access decision. The caller must separately verify registration
+    /// and pass the resolved directory before adding it as a workspace root.
+    pub fn workspace_root_protects_git_config(root: &Path) -> bool {
+        let config = root.join("config");
+        root.is_absolute() && gitdir_protected_subpaths(root).any(|trap| trap == config)
+    }
+
     /// The `(root, writable)` mounts this policy maps onto, the single source
     /// for both the sandbox preopens and the host-import write confinement.
     pub(crate) fn write_mounts(&self) -> Vec<(PathBuf, bool)> {
@@ -1260,6 +1269,26 @@ mod tests {
         assert!(p.check_read(Path::new("/work/space/src/main.rs")));
         assert!(p.check_write(Path::new("/work/space/out.txt")));
         assert!(p.check_read(Path::new("/app/uploads/file.pdf")));
+    }
+
+    #[test]
+    fn git_config_root_requires_explicit_protection_not_a_generic_write_denial() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let ordinary = base.join("metadata");
+        let git = base.join("repo/.git");
+        let linked = git.join("worktrees/linked");
+        std::fs::create_dir_all(&ordinary).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        let no_home = Policy::workspace_write([ordinary.clone()])
+            .with_fixture_home(&base.join("missing-home"));
+        assert!(!no_home.check_write(&ordinary.join("config")));
+        assert!(!Policy::workspace_root_protects_git_config(&ordinary));
+        assert!(!Policy::workspace_root_protects_git_config(Path::new(
+            ".git"
+        )));
+        assert!(Policy::workspace_root_protects_git_config(&git));
+        assert!(Policy::workspace_root_protects_git_config(&linked));
     }
 
     #[test]

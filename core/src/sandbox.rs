@@ -289,6 +289,38 @@ mod tests {
         assert!(result.status.success(), "{result:?}");
     }
 
+    /// With an isolated HOME below Linux's shared temp root, a program
+    /// still has a usable temp location in an existing private sibling.
+    /// No grant to create arbitrary names at the shared root is needed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn private_temp_sibling_supports_ordinary_temporary_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut private = tempfile::Builder::new();
+        private.permissions(std::fs::Permissions::from_mode(0o700));
+        let fixture = private.tempdir_in("/tmp").unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let scratch = private.tempdir_in(&base).unwrap();
+        for policy in [
+            Policy::read_only([home.clone()]),
+            Policy::workspace_write([home.clone()]),
+        ] {
+            let output = bash_at_home(&policy, &home, &home)
+                .args([
+                    "-c",
+                    r#"export TMPDIR="$1"; f=$(mktemp) && test "${f%/*}" = "$TMPDIR" && rm -- "$f""#,
+                    "fixture",
+                ])
+                .arg(scratch.path())
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
+
     async fn run(policy: &Policy, cwd: &Path, script: &str) -> Output {
         run_in(command(policy, cwd, "bash").unwrap(), script).await
     }
