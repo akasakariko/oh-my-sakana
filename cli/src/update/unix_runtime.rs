@@ -298,6 +298,18 @@ impl ConfigPlan {
     }
 }
 
+// Only the test variant accepts a selected archive from a different channel.
+// Production retains the existing Stable-only admission.
+enum ArchiveAdmission<'a> {
+    OfficialStable(&'a super::selected_release::OfficialMemberProof<'a>),
+    #[cfg(test)]
+    Stable(&'a super::member_identity::MemberIdentity),
+    #[cfg(test)]
+    SelectedFixture(&'a super::selected_release::SelectedFixture<'a>),
+    #[cfg(test)]
+    OfficialFixture(&'a super::selected_release::OfficialMemberProof<'a>),
+}
+
 pub(super) struct Managed {
     dir: Dir,
     namespace: Namespace,
@@ -389,6 +401,27 @@ impl Managed {
     /// Only the already-managed updater supplies an identity copied out of
     /// its selected, checksum-checked release archive. Unlike first setup,
     /// do not create missing config or identity state on this path.
+    pub(super) fn publish_official_archive(
+        &self,
+        stage: &Path,
+        old: &Version,
+        proof: &super::selected_release::OfficialMemberProof<'_>,
+    ) -> Result<()> {
+        ensure!(
+            self.expected.configured_channel() == Some(Channel::Stable)
+                && proof.channel() == Channel::Stable,
+            "archive update requires managed Stable"
+        );
+        self.publish_checked_archive(
+            stage,
+            old,
+            proof.version(),
+            ArchiveAdmission::OfficialStable(proof),
+        )
+    }
+
+    // Raw prior local archive fixtures cannot admit a shipping update.
+    #[cfg(test)]
     pub(super) fn publish_archive(
         &self,
         stage: &Path,
@@ -400,6 +433,54 @@ impl Managed {
             self.expected.configured_channel() == Some(Channel::Stable),
             "archive update requires managed Stable"
         );
+        self.publish_checked_archive(stage, old, new, ArchiveAdmission::Stable(member))
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish_channel_fixture(
+        &self,
+        stage: &Path,
+        old: &Version,
+        proof: &super::selected_release::SelectedFixture<'_>,
+    ) -> Result<()> {
+        ensure!(
+            self.expected.configured_channel().is_some(),
+            "fixture requires an already-managed installation"
+        );
+        self.publish_checked_archive(
+            stage,
+            old,
+            proof.version(),
+            ArchiveAdmission::SelectedFixture(proof),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish_official_fixture(
+        &self,
+        stage: &Path,
+        old: &Version,
+        proof: &super::selected_release::OfficialMemberProof<'_>,
+    ) -> Result<()> {
+        ensure!(
+            self.expected.configured_channel().is_some(),
+            "fixture requires an already-managed installation"
+        );
+        self.publish_checked_archive(
+            stage,
+            old,
+            proof.version(),
+            ArchiveAdmission::OfficialFixture(proof),
+        )
+    }
+
+    fn publish_checked_archive(
+        &self,
+        stage: &Path,
+        old: &Version,
+        new: &Version,
+        admission: ArchiveAdmission<'_>,
+    ) -> Result<()> {
         let staged = walk(stage)?;
         let mut resolved = None;
         tx::read(
@@ -421,14 +502,31 @@ impl Managed {
         let (key, receipts) = resolved.context("missing active config namespace")?;
         self.namespace
             .validate(&self.dir, &receipts, &key, (stage, &staged))?;
+        let (stage, channel) = match admission {
+            ArchiveAdmission::OfficialStable(proof) => {
+                (tx::Stage::OfficialArchive(&staged, proof), Channel::Stable)
+            }
+            #[cfg(test)]
+            ArchiveAdmission::Stable(member) => {
+                (tx::Stage::Archive(&staged, member), Channel::Stable)
+            }
+            #[cfg(test)]
+            ArchiveAdmission::SelectedFixture(proof) => {
+                (tx::Stage::SelectedFixture(&staged, proof), proof.channel())
+            }
+            #[cfg(test)]
+            ArchiveAdmission::OfficialFixture(proof) => {
+                (tx::Stage::OfficialFixture(&staged, proof), proof.channel())
+            }
+        };
         tx::publish(
             &self.dir,
             &receipts,
-            tx::Stage::Archive(&staged, member),
+            stage,
             &self.expected,
             Some(old),
             new,
-            Channel::Stable,
+            channel,
         )?;
         Ok(())
     }
@@ -1387,3 +1485,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "unix_channel_fixture.rs"]
+mod channel_fixture;

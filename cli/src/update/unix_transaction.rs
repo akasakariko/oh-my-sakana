@@ -333,7 +333,19 @@ pub(super) fn private_locations(install: &Dir) -> Result<Vec<Dir>> {
 // managed updater has the identity of the extracted archive member.
 pub(super) enum Stage<'a> {
     Local(&'a Dir),
+    OfficialArchive(
+        &'a Dir,
+        &'a super::selected_release::OfficialMemberProof<'a>,
+    ),
+    #[cfg(test)]
     Archive(&'a Dir, &'a super::member_identity::MemberIdentity),
+    #[cfg(test)]
+    SelectedFixture(&'a Dir, &'a super::selected_release::SelectedFixture<'a>),
+    #[cfg(test)]
+    OfficialFixture(
+        &'a Dir,
+        &'a super::selected_release::OfficialMemberProof<'a>,
+    ),
 }
 
 impl<'a> From<&'a Dir> for Stage<'a> {
@@ -380,6 +392,18 @@ fn publish_with<'a>(
 ) -> Result<Published> {
     let (staged, member) = match stage.into() {
         Stage::Local(dir) => (dir, None),
+        Stage::OfficialArchive(dir, proof) => {
+            ensure!(
+                expected.configured == Some(Channel::Stable)
+                    && channel == Channel::Stable
+                    && installed_stamp.is_some()
+                    && proof.channel() == channel
+                    && proof.version() == candidate,
+                "official archive requires an existing managed Stable install and exact selection"
+            );
+            (dir, Some(proof.member()))
+        }
+        #[cfg(test)]
         Stage::Archive(dir, evidence) => {
             ensure!(
                 expected.configured == Some(Channel::Stable)
@@ -388,6 +412,28 @@ fn publish_with<'a>(
                 "archive update requires an existing managed Stable install"
             );
             (dir, Some(evidence))
+        }
+        #[cfg(test)]
+        Stage::SelectedFixture(dir, proof) => {
+            ensure!(
+                expected.configured.is_some()
+                    && installed_stamp.is_some()
+                    && proof.channel() == channel
+                    && proof.version() == candidate,
+                "fixture archive requires an existing managed install and exact selection"
+            );
+            (dir, Some(proof.member()))
+        }
+        #[cfg(test)]
+        Stage::OfficialFixture(dir, proof) => {
+            ensure!(
+                expected.configured.is_some()
+                    && installed_stamp.is_some()
+                    && proof.channel() == channel
+                    && proof.version() == candidate,
+                "official fixture requires existing managed install and exact selection"
+            );
+            (dir, Some(proof.member()))
         }
     };
     ensure!(

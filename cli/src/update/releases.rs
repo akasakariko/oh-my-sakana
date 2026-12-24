@@ -2,7 +2,7 @@
 use super::{fetch_latest, fetch_response, Release};
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
-use std::{fmt, time::Duration};
+use std::{collections::HashSet, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
 pub enum Channel {
@@ -95,23 +95,68 @@ async fn latest_nightly(
     root: &str,
     timeout: Duration,
 ) -> Result<Version> {
-    let mut best: Option<Version> = None;
+    nightly_selection(client, root, timeout, false)
+        .await
+        .map(|(version, _)| version)
+}
+
+#[cfg(all(test, unix))]
+pub(super) async fn strict_nightly_fixture(
+    client: &reqwest::Client,
+    root: &str,
+    timeout: Duration,
+) -> Result<(Version, u64)> {
+    let (version, id) =
+        tokio::time::timeout(timeout, nightly_selection(client, root, timeout, true))
+            .await
+            .context("timed out checking all OMS nightly release pages")??;
+    Ok((
+        version,
+        id.context("missing selected official OMS release identity")?,
+    ))
+}
+
+async fn nightly_selection(
+    client: &reqwest::Client,
+    root: &str,
+    timeout: Duration,
+    strict: bool,
+) -> Result<(Version, Option<u64>)> {
+    let mut best: Option<(Version, Option<u64>)> = None;
+    let mut selected_tags = HashSet::new();
+    let mut selected_ids = HashSet::new();
     // GitHub doesn't guarantee SemVer ordering across pages. Finish
     // traversal before returning any candidate; never accept a partial scan.
     let mut page = 1u32;
     loop {
         let url = format!("{root}?per_page=20&page={page}");
-        let (body, headers) = fetch_response(client, &url, timeout, 1024 * 1024, |_, _, _| {})
-            .await
-            .context("could not check OMS nightly releases")?;
+        let (body, headers) = if strict {
+            super::fetch_response_impl(client, &url, timeout, 1024 * 1024, |_, _, _| {}, true).await
+        } else {
+            fetch_response(client, &url, timeout, 1024 * 1024, |_, _, _| {}).await
+        }
+        .context("could not check OMS nightly releases")?;
         let releases: Vec<Release> =
             serde_json::from_slice(&body).context("invalid GitHub release list")?;
-        for version in releases.iter().filter_map(nightly_version) {
+        for release in &releases {
+            let Some(version) = nightly_version(release) else {
+                continue;
+            };
+            if strict {
+                let id = release
+                    .id
+                    .filter(|id| *id != 0)
+                    .context("missing selected official OMS release identity")?;
+                ensure!(
+                    selected_tags.insert(version.clone()) && selected_ids.insert(id),
+                    "ambiguous selected OMS nightly release identity"
+                );
+            }
             if best
                 .as_ref()
-                .is_none_or(|old| version.cmp_precedence(old).is_gt())
+                .is_none_or(|(old, _)| version.cmp_precedence(old).is_gt())
             {
-                best = Some(version);
+                best = Some((version, release.id));
             }
         }
         // The releases endpoint uses numbered pages. Read only GitHub's
@@ -408,6 +453,7 @@ mod tests {
             ("20261231", true),
         ] {
             let release = Release {
+                id: None,
                 tag_name: format!("v1.2.3-nightly.{date}.1"),
                 draft: false,
                 prerelease: true,
@@ -433,6 +479,7 @@ mod tests {
         ] {
             assert!(
                 nightly_version(&Release {
+                    id: None,
                     tag_name: tag.into(),
                     draft: false,
                     prerelease: true

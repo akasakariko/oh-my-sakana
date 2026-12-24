@@ -173,31 +173,26 @@ impl LocatedUpdate {
             if let Some(request) = adoption {
                 return request.publish_for(self, stage).map(|_| ());
             }
-            self.publish_stage(stage, installed, latest)
+            if let Some(managed) = &self.managed {
+                return managed.publish_archive(
+                    stage.path.parent().context("no OMS stage")?,
+                    installed,
+                    latest,
+                    stage.member.as_ref().context("missing extracted member")?,
+                );
+            }
+            self.publish_stage(stage)
         })
         .await
     }
 
-    fn publish_stage(
-        &self,
-        stage: StagedRelease<'_>,
-        #[cfg(unix)] installed: &Version,
-        #[cfg(unix)] latest: &Version,
-    ) -> Result<()> {
-        #[cfg(unix)]
-        if let Some(managed) = &self.managed {
-            return managed.publish_archive(
-                stage.path.parent().context("no OMS stage")?,
-                installed,
-                latest,
-                stage
-                    .member
-                    .as_ref()
-                    .context("missing extracted OMS member identity")?,
-            );
-        }
+    fn publish_stage(&self, stage: StagedRelease<'_>) -> Result<()> {
         #[cfg(unix)]
         {
+            ensure!(
+                self.managed.is_none(),
+                "managed OMS updates require selected official asset metadata"
+            );
             unix_transaction::publish_legacy(self, stage)
         }
         #[cfg(not(unix))]
@@ -288,6 +283,20 @@ async fn update_from(
         }
         return Ok(());
     }
+    #[cfg(unix)]
+    let managed_metadata = if configured == Some("stable") {
+        Some(selected_release::OfficialMetadataClient::production()?)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let release = if let Some(metadata) = &managed_metadata {
+        metadata.resolve_stable().await?
+    } else {
+        selected_release::SelectedRelease::resolve_stable(client, metadata_url, download_root)
+            .await?
+    };
+    #[cfg(not(unix))]
     let release =
         selected_release::SelectedRelease::resolve_stable(client, metadata_url, download_root)
             .await?;
@@ -306,6 +315,24 @@ async fn update_from(
     let target = target.context("missing OMS update target")??;
     let exe = &target.exe;
     let asset = release.platform_asset()?;
+    // Managed installs require authenticated official API snapshot metadata.
+    // Do not weaken this path to the older checksum-only legacy behaviour.
+    // A dedicated fixed HTTPS no-redirect client is used for tag metadata.
+    #[cfg(unix)]
+    let official = if let Some(metadata_client) = managed_metadata {
+        ensure!(
+            target.managed.is_some(),
+            "OMS managed install changed; retry"
+        );
+        let snapshot = asset.official_snapshot(&metadata_client).await?;
+        Some((metadata_client, snapshot))
+    } else {
+        ensure!(
+            target.managed.is_none(),
+            "OMS managed install changed; retry"
+        );
+        None
+    };
     let name = asset.name();
     let stderr = io::stderr();
     let columns = if stderr.is_terminal()
@@ -327,26 +354,37 @@ async fn update_from(
         None
     };
 
-    let downloaded = asset
-        .download(client, |received, total, finished| {
-            if let Some(progress) = progress.as_mut() {
-                progress.draw(received, total, finished, stderr_columns(), Instant::now());
-            }
-        })
-        .await?;
+    let mut draw = |received, total, finished| {
+        if let Some(progress) = progress.as_mut() {
+            progress.draw(received, total, finished, stderr_columns(), Instant::now());
+        }
+    };
+    #[cfg(unix)]
+    let downloaded = if let Some((metadata, snapshot)) = &official {
+        asset
+            .download_official(metadata, snapshot, &mut draw)
+            .await?
+    } else {
+        asset.download(client, &mut draw).await?
+    };
+    #[cfg(not(unix))]
+    let downloaded = asset.download(client, &mut draw).await?;
     let interactive = progress.is_some();
     drop(progress);
     if interactive {
         eprintln!("Verifying and installing OMS {latest}…");
     }
-    downloaded
-        .install(
-            &target,
-            #[cfg(unix)]
-            installed,
-        )
-        .await
-        .with_context(|| format!("could not update {}", exe.display()))?;
+    #[cfg(unix)]
+    let result = if let Some((client, snapshot)) = official {
+        downloaded
+            .install_official(&target, installed, &client, snapshot)
+            .await
+    } else {
+        downloaded.install(&target).await
+    };
+    #[cfg(not(unix))]
+    let result = downloaded.install(&target).await;
+    result.with_context(|| format!("could not update {}", exe.display()))?;
     // Publication has already committed. An output/cleanup error cannot
     // turn the successful install into a reported refusal.
     let _ = writeln!(
@@ -392,7 +430,51 @@ async fn fetch_response(
     url: &str,
     timeout: Duration,
     limit: usize,
+    progress: impl FnMut(usize, Option<u64>, bool),
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap)> {
+    fetch_response_impl(client, url, timeout, limit, progress, false).await
+}
+
+// Strict managed transport diagnostics suppress reqwest's redirected URL
+// and source chain (CDN query parameters may be short-lived credentials).
+#[cfg(unix)]
+async fn fetch_official(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    progress: impl FnMut(usize, Option<u64>, bool),
+) -> Result<Vec<u8>> {
+    Ok(
+        fetch_response_impl(client, url, timeout, limit, progress, true)
+            .await?
+            .0,
+    )
+}
+
+fn http_error(error: reqwest::Error, redact: bool) -> anyhow::Error {
+    if !redact {
+        return error.into();
+    }
+    if let Some(status) = error.status() {
+        return anyhow::anyhow!("managed OMS HTTP status {status}");
+    }
+    if error.is_timeout() {
+        anyhow::anyhow!("managed OMS HTTP request timed out")
+    } else if error.is_redirect() {
+        anyhow::anyhow!("managed OMS HTTP redirect refused")
+    } else {
+        anyhow::anyhow!("managed OMS HTTP request failed")
+    }
+}
+
+async fn fetch_response_impl(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
     mut progress: impl FnMut(usize, Option<u64>, bool),
+    redact: bool,
 ) -> Result<(Vec<u8>, reqwest::header::HeaderMap)> {
     let mut response = client
         .get(url)
@@ -400,6 +482,7 @@ async fn fetch_response(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| http_error(error, redact))
         .with_context(|| format!("GET {url}"))?;
     ensure!(
         response.status() == reqwest::StatusCode::OK,
@@ -409,7 +492,11 @@ async fn fetch_response(
     let total = response.content_length().filter(|&n| n != 0);
     let mut bytes = Vec::new();
     progress(0, total, false);
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| http_error(error, redact))?
+    {
         ensure!(
             chunk.len() <= limit - bytes.len(),
             "response too large: {url}"
@@ -594,6 +681,9 @@ fn format_bytes(bytes: u64) -> String {
 
 #[derive(Deserialize)]
 struct Release {
+    // Old metadata-only and legacy fixtures need no ID. The strict managed
+    // selector requires a positive official identity from the selection.
+    id: Option<u64>,
     tag_name: String,
     draft: bool,
     prerelease: bool,
@@ -609,6 +699,10 @@ fn stable_version(version: &Version) -> bool {
 }
 
 fn latest_version(bytes: &[u8]) -> Result<Version> {
+    stable_selection(bytes).map(|(version, _)| version)
+}
+
+fn stable_selection(bytes: &[u8]) -> Result<(Version, Option<u64>)> {
     // GitHub's latest endpoint excludes drafts and marked prereleases.
     let release: Release =
         serde_json::from_slice(bytes).context("invalid GitHub release metadata")?;
@@ -627,7 +721,7 @@ fn latest_version(bytes: &[u8]) -> Result<Version> {
         stable_version(&version),
         "release tag is not a stable OMS version: {version}"
     );
-    Ok(version)
+    Ok((version, release.id))
 }
 
 fn asset(os: &str, arch: &str) -> Result<String> {
@@ -759,6 +853,7 @@ impl CheckedArchive<'_> {
     }
 }
 
+#[cfg(all(test, unix))]
 async fn install_with(
     exe: &Path,
     installed_file: &fs::File,
@@ -767,6 +862,34 @@ async fn install_with(
     #[cfg(unix)] bind_managed_member: bool,
     publish: impl FnOnce(StagedRelease<'_>) -> Result<()>,
 ) -> Result<()> {
+    install_with_admission(
+        exe,
+        installed_file,
+        version,
+        package,
+        #[cfg(unix)]
+        bind_managed_member,
+        || async { Ok(()) },
+        |stage, ()| publish(stage),
+    )
+    .await
+}
+
+// The strict managed route must revalidate authenticated metadata after the
+// actual extraction/smoke step, before entering the local writer admission.
+// Do not hold the on-disk writer mutex during a network request.
+async fn install_with_admission<F, A>(
+    exe: &Path,
+    installed_file: &fs::File,
+    version: &Version,
+    package: ReleaseArchive<'_>,
+    #[cfg(unix)] bind_managed_member: bool,
+    revalidate: impl FnOnce() -> F,
+    publish: impl FnOnce(StagedRelease<'_>, A) -> Result<()>,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<A>>,
+{
     let checked = package.check()?;
 
     let parent = exe.parent().context("no install directory")?;
@@ -789,6 +912,7 @@ async fn install_with(
     #[cfg(not(unix))]
     extract(checked.name, checked.bytes, &staged).context("invalid OMS release archive")?;
     smoke_test(&staged, version).await?;
+    let admitted = revalidate().await?;
 
     // On Windows this handle locks a sidecar, not the executable inode.
     #[cfg(not(unix))]
@@ -806,13 +930,16 @@ async fn install_with(
         );
     }
 
-    publish(StagedRelease {
-        selected: version,
-        asset_name: checked.name,
-        path: &staged,
-        #[cfg(unix)]
-        member,
-    })
+    publish(
+        StagedRelease {
+            selected: version,
+            asset_name: checked.name,
+            path: &staged,
+            #[cfg(unix)]
+            member,
+        },
+        admitted,
+    )
 }
 
 /// Swap the staged binary into place. On Unix a same-filesystem rename is
