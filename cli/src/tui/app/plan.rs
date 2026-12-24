@@ -3,6 +3,7 @@
 
 use ratatui::text::{Line, Span};
 use sakanacode_core::protocol::EventMsg;
+use sakanacode_core::session::client::CustomEngineModeSwitch;
 
 use super::super::ui;
 use super::modal::{Modal, Panel};
@@ -162,8 +163,14 @@ impl App {
         if !task.is_empty() && self.composer.is_empty() {
             self.composer.set(format!("/plan {task}"));
         }
-        let hint = if self.mode == crate::cli::PermissionMode::ReadOnly && self.planning.is_none() {
+        let read_only =
+            self.mode == crate::cli::PermissionMode::ReadOnly && self.planning.is_none();
+        if read_only {
             self.plan_bind_refused = true;
+        }
+        let hint = if error.is::<CustomEngineModeSwitch>() {
+            " To use Plan, start a new session with the built-in engine."
+        } else if read_only {
             " Shift+Tab requests workspace-write; /plan retries."
         } else {
             ""

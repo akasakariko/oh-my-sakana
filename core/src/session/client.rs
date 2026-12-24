@@ -25,6 +25,18 @@ use crate::session::OpenSessionError;
 use crate::session::Session;
 use crate::transcript;
 
+/// A custom engine cannot be replaced in a live confined-mode or Plan handoff.
+#[derive(Debug)]
+pub struct CustomEngineModeSwitch;
+
+impl std::fmt::Display for CustomEngineModeSwitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("live mode switching is unavailable with a custom engine")
+    }
+}
+
+impl std::error::Error for CustomEngineModeSwitch {}
+
 /// Optional metadata for a user input submission.
 #[derive(Debug, Clone, Default)]
 pub struct UserInputOptions {
@@ -503,7 +515,7 @@ impl Conversation {
             );
             ensure!(
                 agent_state.engine_builder().is_builtin(),
-                "live mode switching is unavailable with a custom engine"
+                CustomEngineModeSwitch
             );
             Some(self.saved_mode_history(&current)?)
         } else {
@@ -553,7 +565,7 @@ impl Conversation {
         // append after a pre-shutdown snapshot. Never stop it to find out.
         ensure!(
             current.agent_state.engine_builder().is_builtin(),
-            "live mode switching is unavailable with a custom engine"
+            CustomEngineModeSwitch
         );
         // A previously sent prompt may still be in the FIFO or dispatching.
         // Do not join the task here: the UI must be able to refuse immediately,
@@ -1287,7 +1299,7 @@ mod handoff_tests {
                 .await
                 .unwrap_err(),
         ] {
-            assert!(err.to_string().contains("custom engine"), "{err:#}");
+            assert!(err.is::<CustomEngineModeSwitch>(), "{err:#}");
         }
         assert!(Arc::ptr_eq(&original, &custom.session.upgrade().unwrap()));
         assert_eq!(
@@ -1295,6 +1307,7 @@ mod handoff_tests {
             initial
         );
         assert!(custom.sub.mailbox_drained() && custom.main_loop.is_some());
+        assert_eq!(custom.sub.delivery.next_id.load(Ordering::Relaxed), 0);
         let task = custom.main_loop.take().unwrap();
         task.abort();
         let _ = task.await;
@@ -1305,7 +1318,7 @@ mod handoff_tests {
         let invalid = profile(true)
             .with_engine_builder(EngineBuilder::wasm(&work.path().join("missing.toml")));
         let err = builtin.rebind_confined_mode(invalid).await.unwrap_err();
-        assert!(err.to_string().contains("custom engine"), "{err:#}");
+        assert!(err.is::<CustomEngineModeSwitch>(), "{err:#}");
         assert!(Arc::ptr_eq(&original, &builtin.session.upgrade().unwrap()));
         builtin.shutdown().await;
     }

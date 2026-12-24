@@ -1647,6 +1647,67 @@ mod tests {
         convo.shutdown().await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn plan_refusal_hint_distinguishes_custom_engine_from_unsettled_builtin() {
+        use super::super::app::{
+            test_support::{mk_with_submitter, turn_id, typ},
+            ConfinedMode,
+        };
+        use sakanacode_core::{
+            agent::{AgentState, UiKind},
+            engine::EngineBuilder,
+            policy::Policy,
+        };
+
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        for custom in [true, false] {
+            let mut agent = AgentState::new(LlmClient::new_null(), cwd)
+                .with_ui_kind(&UiKind::Cli)
+                .with_policy(Policy::read_only([cwd.to_owned()]))
+                .with_session_store(Arc::new(SessionStore::in_memory()));
+            if custom {
+                let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../test_modules/std_engine/manifest.toml");
+                agent = agent.with_engine_builder(EngineBuilder::checked_wasm(&manifest).unwrap());
+            }
+            let mut convo = Conversation::spawn(agent).unwrap();
+            let mut app = mk_with_submitter(cwd.to_owned(), convo.submitter());
+            app.confined_mode_bound(ConfinedMode::ReadOnly);
+            typ(&mut app, "retained draft");
+            if !custom {
+                // Still queued when begin_planning checks the FIFO on this thread.
+                convo.submitter().interrupt();
+            }
+            let id = convo.session_id().to_owned();
+            start_plan(&mut app, &mut convo, "must not be sent".into()).await;
+            assert_eq!(convo.session_id(), id);
+            assert_eq!(app.mode(), PermissionMode::ReadOnly);
+            assert!(turn_id(&app).is_none() && app.take_request().is_none());
+
+            let mut painted = Vec::new();
+            draw_frame_at(&mut app, &mut Screen::new(), &mut painted, (240, 32)).unwrap();
+            let shown = String::from_utf8_lossy(&painted);
+            assert!(shown.contains("retained draft"), "{shown}");
+            assert!(
+                shown.contains("No task sent; current mode unchanged"),
+                "{shown}"
+            );
+            assert_eq!(
+                shown.contains("start a new session with the built-in engine"),
+                custom
+            );
+            assert_eq!(
+                shown.contains("Shift+Tab requests workspace-write; /plan retries"),
+                !custom
+            );
+            if !custom {
+                assert!(shown.contains("not settled"), "{shown}");
+            }
+            convo.shutdown().await;
+        }
+    }
+
     #[tokio::test]
     async fn rejected_plan_entry_allows_a_separate_key_to_leave_read_only() {
         use super::super::app::{
