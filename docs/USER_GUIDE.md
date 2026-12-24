@@ -480,6 +480,7 @@ All configuration sections are organized under `[runtime.<section>]` tables. Sav
 | --- | --- | --- | --- | --- | --- |
 | `[runtime.client]` | `web_search` | boolean | `true` | Global | Controls whether the CLI enables the provider-side web search tool by default. Set to `false` to disable web search across CLI runs (can also be disabled per run with `--no-web-search`). |
 | `[runtime.context]` | `auto_compact_tokens` | integer | Derived from model | Global | Threshold in tokens at which automatic conversation history compaction triggers. When unset, the threshold is automatically calculated from the active model's context window. |
+| `[runtime.context]` | `compact_keep_recent_tokens` | integer | 0 (off) | Global | At an existing compaction, retain observed plain-text `read_file` output from the immediately preceding successfully completed live builtin turn, only if it contains an eligible file-read-only exchange and fits (including the native read's own pagination or line-truncation notices). It does not search older turns; the observed native read receipt is not proof that the whole file was read. Requires the Standard Chat codec and a strictly recognized portable event schema (xAI, Groq and Mistral use this codec; provider-specific or unknown fields, such as Groq extensions, can disable retention for a turn). Older or resumed exchanges are not newly admitted. This is an approximate size budget, capped at 4,096 and at one eighth of the trigger. Does not trigger earlier compaction. Private/native provider state, intercepted or rewritten reads, host-truncated results, interrupted, mixed-tool, or oversized exchanges are not copied. |
 | `[runtime.tool_activation.modules]` | `"<module-id>"` | boolean | Module default | Global | Explicitly enable (`true`) or disable (`false`) individual tool modules by ID (e.g., `"@std/fs"`, `"@std/shell"`, `"@std/continue"`). Omitted modules keep their own default. |
 | `[runtime.tool_services."<module-id>"]` | `"<service-id>"` | boolean | Manifest default | Global | Granular service toggles for multi-service modules (e.g., enabling or disabling specific Google Workspace services). |
 | `[runtime.component_parameters.components."<module-id>"]` | `<parameter-name>` | string / integer / boolean | Manifest default | Global | Overrides default parameters declared under `[parameters]` in an extension manifest (e.g. `max_bytes = 40000` for `@std/output-limit`). |
@@ -558,7 +559,12 @@ individual errors. Only `text(value)` and the final return value go back to
 the model on success. No state carries over between calls.
 
 - `await tools.read({path})` (alias `read_file`) returns UTF-8 text.
-  `tools.grep({path, pattern})` filters that text for a literal substring.
+  For a larger file, use `tools.read({path, offset: 101, limit: 8})` to get
+  lines 101–108 as plain text. When either range option is present, offset
+  defaults to 1 and limit to 32 (maximum 48). Past EOF returns empty text;
+  scanning beyond 4 MiB or clipping a requested line fails rather than
+  returning incomplete text.
+  `tools.grep({path, pattern})` filters a whole file (up to 128 KiB) for a literal substring.
   `tools.ls({path: "."})` lists immediate names, with `/` on directories.
   Use `tools.ls({path, prefix})` to narrow wide listings by a literal name prefix.
   Listings must fit in 16 KiB. If a result filter changes the JSON into other
@@ -574,7 +580,7 @@ the model on success. No state carries over between calls.
   modules or a Node runtime. It does not replace regular tools or subagents.
 - Per invocation: 16 KiB source and 16 KiB final output (marked if truncated);
   5 seconds of execution, 16 MiB JS heap in 32 MiB WebAssembly memory; up to
-  32 requests (4 concurrent), 128 KiB per file and 1,024 directory entries.
+  32 requests (4 concurrent), 128 KiB per unpaged file and 1,024 directory entries.
   Narrow large queries or use the ordinary paged `read_file` tool.
 
 ### Prepare one project file with Code Mode (separate opt-in)

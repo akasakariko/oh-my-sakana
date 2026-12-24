@@ -17,7 +17,7 @@ use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::tools::macros::define_tool;
 use crate::tools::media;
 use crate::tools::registry::ModuleSpec;
-use crate::tools::tooldefs::{ToolImpl, ToolOutput};
+use crate::tools::tooldefs::{ToolArgs, ToolImpl, ToolOutput};
 use crate::tools::ToolCapability;
 
 pub(super) struct FsModule;
@@ -36,7 +36,7 @@ impl BuiltinModule for FsModule {
         vec![
             (
                 read_file_spec(),
-                ToolImpl::from_async_fn(read_file),
+                ToolImpl::from_async_fn(observed_read_file),
                 vec![ToolCapability::FsRead],
             ),
             (
@@ -51,6 +51,18 @@ impl BuiltinModule for FsModule {
             ),
         ]
     }
+}
+
+pub(super) async fn observed_read_file(args: ToolArgs) -> anyhow::Result<ToolOutput> {
+    let receipt = args
+        .turn
+        .as_ref()
+        .and_then(crate::session::ToolTurn::native_read_receipt);
+    let result = read_file(args).await?;
+    if let Some(receipt) = receipt {
+        receipt.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(result)
 }
 
 #[derive(serde::Deserialize)]
@@ -145,6 +157,22 @@ define_tool!(
         )))
     }
 );
+
+/// Bare text for an explicitly paged Code Mode read. The caller supplies the
+/// already policy-checked, no-follow file handle. Apply a hard scan bound even
+/// if the file is growing or its metadata length is inaccurate.
+pub(super) async fn code_read_page(
+    file: std::fs::File,
+    offset: u64,
+    limit: u64,
+) -> anyhow::Result<String> {
+    const SCAN_LIMIT: u64 = 4 * 1024 * 1024;
+    let mut input = tokio::fs::File::from_std(file).take(SCAN_LIMIT + 1);
+    let page = read_line_window(&mut input, offset, limit).await?;
+    anyhow::ensure!(input.limit() != 0, "page scan exceeds 4 MiB");
+    anyhow::ensure!(!page.any_truncated, "page contains a clipped line");
+    Ok(page.content)
+}
 
 /// A line window read from a stream by [`read_line_window`].
 struct LineWindow {

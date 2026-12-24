@@ -123,6 +123,82 @@ fn invalid(why: &str) -> LlmError {
     LlmError::Stream(format!("Invalid chat-completion stream: {why}"))
 }
 
+// This is only admission to optional compaction retention, not the wire
+// parser. Extensions and unknown content still follow their existing decoding
+// behavior, but cannot earn a positive replay receipt.
+fn portable_chat_event(event: &Value) -> bool {
+    fn known(v: &Value, valid: impl Fn(&str, &Value) -> bool) -> bool {
+        v.as_object()
+            .is_some_and(|m| m.iter().all(|(k, v)| valid(k, v)))
+    }
+    fn string_or_null(v: &Value) -> bool {
+        v.is_string() || v.is_null()
+    }
+    fn call(v: &Value) -> bool {
+        known(v, |k, v| match k {
+            "index" => v.is_u64(),
+            "id" => string_or_null(v),
+            "type" => v.is_null() || v.as_str() == Some("function"),
+            "function" => {
+                v.is_null()
+                    || known(v, |k, v| {
+                        matches!(k, "name" | "arguments") && string_or_null(v)
+                    })
+            }
+            _ => false,
+        })
+    }
+    fn delta(v: &Value) -> bool {
+        known(v, |k, v| match k {
+            "role" => v.is_null() || v.as_str() == Some("assistant"),
+            "content" => string_or_null(v),
+            "tool_calls" => v.is_null() || v.as_array().is_some_and(|cs| cs.iter().all(call)),
+            "reasoning_content" => v.is_null() || v.as_str() == Some(""),
+            _ => false,
+        })
+    }
+    fn choice(v: &Value) -> bool {
+        v.get("delta").is_some_and(delta)
+            && v.get("finish_reason").is_some()
+            && known(v, |k, v| match k {
+                "index" => v.as_u64() == Some(0),
+                "delta" => delta(v),
+                "finish_reason" => v.is_null() || matches!(v.as_str(), Some("stop" | "tool_calls")),
+                "logprobs" => v.is_null(),
+                _ => false,
+            })
+    }
+    fn usage(v: &Value) -> bool {
+        v.is_null()
+            || known(v, |k, v| match k {
+                "prompt_tokens" | "completion_tokens" | "total_tokens" => v.is_u64(),
+                "prompt_tokens_details" | "completion_tokens_details" => {
+                    v.is_null()
+                        || known(v, |k, v| {
+                            matches!(
+                                k,
+                                "cached_tokens"
+                                    | "audio_tokens"
+                                    | "reasoning_tokens"
+                                    | "accepted_prediction_tokens"
+                                    | "rejected_prediction_tokens"
+                            ) && v.is_u64()
+                        })
+                }
+                _ => false,
+            })
+    }
+    known(event, |k, v| match k {
+        "id" | "object" | "model" | "system_fingerprint" | "service_tier" => string_or_null(v),
+        "created" => v.is_u64(),
+        "choices" => v
+            .as_array()
+            .is_some_and(|choices| choices.iter().all(choice)),
+        "usage" => usage(v),
+        _ => false,
+    })
+}
+
 pub(super) struct Accumulator<H> {
     handler: H,
     dialect: Dialect,
@@ -133,6 +209,7 @@ pub(super) struct Accumulator<H> {
     // Responses. The public headless usage schema remains unchanged.
     usage: Value,
     thinking: bool,
+    portable_schema: bool,
     finish_reason: Option<String>,
     active: bool,
     done: bool,
@@ -152,6 +229,7 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             retained: String::new(),
             usage: Value::Null,
             thinking: false,
+            portable_schema: true,
             finish_reason: None,
             active: false,
             done: false,
@@ -167,6 +245,9 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             return Ok(true);
         }
         let event: Value = serde_json::from_str(data).map_err(|_| invalid("malformed JSON"))?;
+        if self.dialect == Dialect::Standard {
+            self.portable_schema &= portable_chat_event(&event);
+        }
         if let Some(error) = event.get("error").filter(|e| !e.is_null()) {
             if self.dialect != Dialect::Glm {
                 return Err(LlmError::Other("Provider rejected the chat stream; check model tool support and authentication".into()));
@@ -365,6 +446,11 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             return Err(invalid("stop without assistant content"));
         }
         let mut msg = Message::assistant(self.text);
+        // Standard Chat completion has an explicit successful finish reason
+        // and [DONE], verified above. No admission for other codecs or any
+        // response that emitted private reasoning.
+        msg.portable_chat_complete = self.dialect == Dialect::Standard && self.portable_schema;
+
         let mut ids = BTreeSet::new();
         let mut calls = Vec::new();
         for c in self.calls.into_values() {
@@ -407,6 +493,66 @@ mod tests {
             "data: {}",
             json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]})
         )
+    }
+
+    #[test]
+    fn only_standard_chat_with_success_terminal_and_no_reasoning_earns_tail_receipt() {
+        for (dialect, opaque, expected) in [
+            (Dialect::Standard, false, true),
+            (Dialect::Standard, true, false),
+            (Dialect::Glm, false, false),
+            (Dialect::Azure, false, false),
+        ] {
+            let mut acc = Accumulator::with_mode(NullHandler, dialect);
+            if opaque {
+                acc.ingest(&chunk(
+                    json!({"reasoning_content":"synthetic opaque"}),
+                    Value::Null,
+                ))
+                .unwrap();
+            }
+            acc.ingest(&chunk(json!({"content":"visible"}), json!("stop")))
+                .unwrap();
+            acc.ingest("data: [DONE]").unwrap();
+            let reply = acc.finish().unwrap();
+            assert_eq!(reply.message().portable_chat_complete, expected);
+        }
+        let mut acc = Accumulator::with_mode(NullHandler, Dialect::Standard);
+        acc.ingest(&chunk(json!({"content":"partial"}), Value::Null))
+            .unwrap();
+        assert!(acc.finish().is_err());
+    }
+
+    #[test]
+    fn unknown_standard_chat_fields_never_earn_portable_receipt() {
+        for delta in [
+            json!({"content":"visible", "reasoning":"synthetic"}),
+            json!({"content":"visible", "signature":"synthetic"}),
+            json!({"content":"visible", "reasoning_content":{"opaque":"synthetic"}}),
+            json!({"content":[{"type":"text","text":"synthetic"}]}),
+            json!({"content":"visible","tool_calls":[{"index":0,"signature":"synthetic"}]}),
+        ] {
+            assert!(!portable_chat_event(
+                &json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]})
+            ));
+        }
+        for delta in [
+            json!({"content":"visible","reasoning":"synthetic"}),
+            json!({"content":"visible","reasoning_content":{"opaque":"synthetic"}}),
+        ] {
+            let mut acc = Accumulator::with_mode(NullHandler, Dialect::Standard);
+            acc.ingest(&chunk(delta, json!("stop"))).unwrap();
+            acc.ingest("data: [DONE]").unwrap();
+            let reply = acc.finish().unwrap();
+            assert_eq!(reply.message().content.as_deref(), Some("visible"));
+            assert!(!reply.message().portable_chat_complete);
+        }
+        assert!(!portable_chat_event(
+            &json!({"choices":[],"usage":{"prompt_tokens":2},"private":"opaque"})
+        ));
+        assert!(portable_chat_event(
+            &json!({"id":"normal","object":"chat.completion.chunk","model":"m","created":1,"choices":[{"index":0,"delta":{"role":"assistant","content":"visible"},"finish_reason":null,"logprobs":null}]})
+        ));
     }
 
     #[test]
