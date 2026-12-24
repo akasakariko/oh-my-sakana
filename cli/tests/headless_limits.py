@@ -52,7 +52,7 @@ def run(binary, scenario, baseline, cache):
             if compact and n == 1:
                 if changed:
                     (work / "AGENTS.md").write_text("instructions-after")
-                frames = [call("accepted", '{"path":"fixture.txt","limit":514}'),
+                frames = [call("accepted", '{"path":"fixture.txt"}'),
                           {"type":"response.completed","response":{"usage":{
                               "input_tokens":1000000,"output_tokens":1,"total_tokens":1000001}}}]
             elif compact and n == 2:
@@ -61,7 +61,7 @@ def run(binary, scenario, baseline, cache):
                               "input_tokens":100,"output_tokens":1,"total_tokens":101,
                               "input_tokens_details":{"cached_tokens":0 if changed else 17}}}}]
             elif n == 1:
-                frames = [call("accepted", '{"path":"fixture.txt","limit":514}'), DONE]
+                frames = [call("accepted", '{"path":"fixture.txt"}'), DONE]
             elif n == 2 or repeated:
                 if context:
                     self.send_body(400, "application/json", b'{"error":{"code":"context_length_exceeded","message":"context limit"}}')

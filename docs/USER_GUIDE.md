@@ -499,7 +499,7 @@ enabled = true
 
 ### Reading source files
 
-When the model calls `read_file` without a limit, OMS returns up to 400
+When the model calls `read_file` without a limit, OMS returns up to 2,000
 lines. A partial page gives the next 1-based `offset`; the model can request
 a different `limit` for a narrower or larger range. The existing line and
 output byte limits still apply.

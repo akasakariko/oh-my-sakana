@@ -396,7 +396,7 @@ pub(crate) mod tool {
         ///
         /// The tool description mentions this value, so update it if the
         /// default changes.
-        pub const READ_FILE_DEFAULT_LINES: u64 = 400;
+        pub const READ_FILE_DEFAULT_LINES: u64 = 2000;
 
         /// Maximum number of bytes retained from a single line by `read_file`.
         ///

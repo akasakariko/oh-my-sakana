@@ -77,7 +77,7 @@ def check(binary, root, server):
     schemas = {t.get("name"): t for t in baseline["tools"]}
     patch = schemas["apply_patch"]["description"]
     assert len(patch.encode()) < 1800 and "*** Begin Patch" in patch and "*** End Patch" in patch
-    assert "default 400" in schemas["read_file"]["parameters"]["properties"]["limit"]["description"]
+    assert "default 2000" in schemas["read_file"]["parameters"]["properties"]["limit"]["description"]
     for args, data in [(["exec", "--bare", "direct probe"], None),
                        (["--bare", "-p"], "piped probe")]:
         request = run(args, stdin=data)

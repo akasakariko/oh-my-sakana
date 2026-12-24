@@ -96,7 +96,7 @@ define_tool!(
 
 define_tool!(
     name = "read_file",
-    description = "Read UTF-8 text before editing. Page with offset/limit. Lines over 2000 bytes are clipped; inspect them with bash. Oversized results may be middle-truncated; use a smaller page.",
+    description = "Read UTF-8 text before editing or overwriting. Page with offset/limit. Lines over 2000 bytes are clipped; inspect them with bash. Oversized results may be middle-truncated; use a smaller page.",
     args = {
         path: String => ( type = "string", description = "Path to the file." ),
         offset: Option<u64> => (
@@ -105,7 +105,7 @@ define_tool!(
         ),
         limit: Option<u64> => (
             type = "integer",
-            description = "Maximum lines to return (default 400)."
+            description = "Maximum lines to return (default 2000)."
         ),
     },
     required = ["path"],
@@ -534,20 +534,46 @@ mod tests {
     async fn read_file_default_page_and_explicit_override() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.txt");
-        let first = "α\n".repeat(400);
+        let first = "α\n".repeat(2000);
         let source = format!("{first}last");
         std::fs::write(&path, &source).unwrap();
 
         let page = read_page(&path, "").await.unwrap().output;
         assert_eq!(
             page,
-            format!("[read_file: lines 1-400; continue with offset 401]\n{first}")
+            format!("[read_file: lines 1-2000; continue with offset 2001]\n{first}")
         );
-        let last = read_page(&path, r#","offset":401"#).await.unwrap().output;
-        assert_eq!(last, "[read_file: lines 401-401; end of file]\nlast");
+        let last = read_page(&path, r#","offset":2001"#).await.unwrap().output;
+        assert_eq!(last, "[read_file: lines 2001-2001; end of file]\nlast");
         assert_eq!(
-            read_page(&path, r#","limit":401"#).await.unwrap().output,
+            read_page(&path, r#","limit":2001"#).await.unwrap().output,
             source
+        );
+    }
+
+    /// Keep the previous default coverage until the cooperative
+    /// read-before-write guard can distinguish complete from partial reads.
+    #[tokio::test]
+    async fn read_file_default_covers_former_complete_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.txt");
+        for line_count in [401, 1000, 2000] {
+            let source = format!("{}last", "α\n".repeat(line_count - 1));
+            std::fs::write(&path, &source).unwrap();
+            assert_eq!(
+                read_page(&path, "").await.unwrap().output,
+                source,
+                "{line_count} lines"
+            );
+        }
+        // A smaller page is still available by explicit request.
+        let partial = read_page(&path, r#","limit":400"#).await.unwrap();
+        assert_eq!(
+            partial.output,
+            format!(
+                "[read_file: lines 1-400; continue with offset 401]\n{}",
+                "α\n".repeat(400)
+            )
         );
     }
 
@@ -597,7 +623,7 @@ mod tests {
         let line = format!("{}\n", "y".repeat(999));
         std::fs::write(&path, line.repeat(2000)).unwrap();
 
-        let out = read_page(&path, r#","limit":2000"#).await.unwrap();
+        let out = read_page(&path, "").await.unwrap();
         assert!(out.output.starts_with("[read_file: lines 1-"));
         assert!(out.output.contains("continue with offset"));
         assert!(out.output.len() <= CAPTURE_MAX_BYTES + 1024);
