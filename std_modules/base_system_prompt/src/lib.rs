@@ -15,7 +15,7 @@ use jiff::tz::Offset;
 use jiff::Timestamp;
 use minijinja::{context, Environment, UndefinedBehavior};
 use sakanacode_sdk::middleware as protocol;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use protocol::MiddlewareEventEnvelope as Envelope;
@@ -27,6 +27,12 @@ const PLUGIN_API: &str = "sakanacode.middleware.v0";
 struct Parameters {
     #[serde(default)]
     template: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct PromptState {
+    compaction_count: u64,
+    current_date: String,
 }
 
 struct Component;
@@ -83,7 +89,8 @@ fn handle_inner(event_json: &str) -> String {
     };
 
     let project_name = project_name(&event.runtime.cwd);
-    let current_date = utc_date(event.timestamp_ms);
+    let live_date = utc_date(event.timestamp_ms);
+    let current_date = resolve_session_date(&live_date, event.runtime.compaction_count);
     let active_model = event.runtime.active_model.unwrap_or_default();
     let active_model_metadata = event.runtime.active_model_metadata.as_ref();
     let reasoning_effort = event
@@ -146,15 +153,50 @@ fn handle_inner(event_json: &str) -> String {
         }
     };
 
+    let mut actions = vec![json!({
+        "type": "model.system.replace",
+        "content": rendered,
+    })];
+    if live_date != current_date
+        && !event.runtime.is_subagent
+        && !ends_with_command(&payload.messages)
+    {
+        actions.push(json!({
+            "type": "model.user.inject",
+            "content": format!(
+                "Current date (UTC) is now {live_date} (superseding {current_date} in the system prompt)."
+            ),
+        }));
+    }
+
     json!({
         "plugin_api": PLUGIN_API,
         "invocation_id": event.invocation_id,
-        "actions": [{
-            "type": "model.system.replace",
-            "content": rendered,
-        }],
+        "actions": actions,
     })
     .to_string()
+}
+
+fn ends_with_command(messages: &[protocol::Message]) -> bool {
+    messages
+        .last()
+        .is_some_and(|message| message.role == "user" && message.is_cmd)
+}
+
+fn resolve_session_date(live_date: &str, compaction_count: u64) -> String {
+    if let Ok(state) = serde_json::from_str::<PromptState>(&host::get_state()) {
+        if state.compaction_count == compaction_count && !state.current_date.is_empty() {
+            return state.current_date;
+        }
+    }
+    let snapshot = PromptState {
+        compaction_count,
+        current_date: live_date.to_owned(),
+    };
+    if let Ok(serialized) = serde_json::to_string(&snapshot) {
+        host::set_state(&serialized);
+    }
+    snapshot.current_date
 }
 
 fn project_name(cwd: &str) -> String {
@@ -254,7 +296,8 @@ mod tests {
         };
 
         let rendered = render("fugu-max", Some(metadata.clone()), "high");
-        assert!(rendered.contains("Active model: fugu-max (reasoning effort: high)."));
+        assert!(rendered.contains("Active model: fugu-max."));
+        assert!(!rendered.contains("reasoning effort"));
 
         let without_window = protocol::ModelMetadata {
             context_window: None,

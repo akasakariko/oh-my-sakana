@@ -436,6 +436,10 @@ impl Preset {
         )
     }
 
+    pub(crate) const fn supports_prompt_cache_key(self) -> bool {
+        matches!(self, Self::OpenAi)
+    }
+
     /// Only Ergo advertises the 8,192-token minimum; other configured AWS
     /// models use their own service defaults rather than an assumed limit.
     pub(crate) fn requires_ergo_output_budget(self, model: &str) -> bool {

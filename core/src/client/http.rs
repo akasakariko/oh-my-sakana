@@ -607,6 +607,15 @@ impl Client {
         if let Some(effort) = self.request_effort() {
             body["reasoning"] = serde_json::json!({ "effort": effort });
         }
+        if matches!(self.auth, Auth::ChatGpt)
+            || self
+                .preset
+                .is_some_and(crate::providers::Preset::supports_prompt_cache_key)
+        {
+            if let Some(session_id) = &self.session_id {
+                body["prompt_cache_key"] = prompt_cache_key(session_id).into_owned().into();
+            }
+        }
 
         let mut tools: Vec<Value> = tools.iter().map(ToolSpec::to_json_value).collect();
         if matches!(self.auth, Auth::ChatGpt) {
@@ -993,6 +1002,23 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
         .parse::<u64>()
         .ok()
         .map(Duration::from_secs)
+}
+
+/// OpenAI caps `prompt_cache_key` at 64 characters; hash longer caller IDs so
+/// routing stays deterministic without triggering 400 validation errors.
+fn prompt_cache_key(session_id: &str) -> Cow<'_, str> {
+    const MAX_LEN: usize = 64;
+    if session_id.len() <= MAX_LEN {
+        return Cow::Borrowed(session_id);
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(session_id.as_bytes());
+    let mut hex = String::with_capacity(MAX_LEN);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Cow::Owned(hex)
 }
 
 #[cfg(test)]
@@ -1848,5 +1874,65 @@ mod tests {
             assert!(err.is_retryable(), "{header:?}");
             assert_eq!(err.retry_after(), None, "{header:?}");
         }
+    }
+
+    #[test]
+    fn prompt_cache_key_rides_openai_and_chatgpt_bodies_within_limit() {
+        let messages = [Message::system("policy"), Message::user("hello")];
+        let openai = crate::providers::Preset::OpenAi.provider();
+        let openai_client = Client::new(openai.resolved_base_url(), "sk-test", "gpt-5")
+            .with_provider(&openai)
+            .with_web_search(false)
+            .with_session_id("1793231999999-a1b2c3d4");
+        let body = openai_client.build_request_payload(&messages, &[]);
+        assert_eq!(body["prompt_cache_key"], "1793231999999-a1b2c3d4");
+        let prefix = PreparedPrefix {
+            origin: openai_client.response_origin().unwrap(),
+            session: "1793231999999-a1b2c3d4".into(),
+            body,
+        };
+        let summary = openai_client
+            .clone()
+            .for_summary(prefix, &messages, &[], &[])
+            .unwrap();
+        assert_eq!(
+            summary.summary_body.as_ref().unwrap().body["prompt_cache_key"],
+            "1793231999999-a1b2c3d4"
+        );
+
+        let chatgpt = Client::chatgpt("gpt-5").with_session_id("1793231999999-a1b2c3d4");
+        assert_eq!(
+            chatgpt.build_request_payload(&messages, &[])["prompt_cache_key"],
+            "1793231999999-a1b2c3d4"
+        );
+
+        let long_id = "s".repeat(120);
+        let hashed_a = openai_client
+            .clone()
+            .with_session_id(&long_id)
+            .build_request_payload(&messages, &[])["prompt_cache_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let hashed_b = openai_client
+            .with_session_id(&long_id)
+            .build_request_payload(&messages, &[])["prompt_cache_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(hashed_a, hashed_b);
+        assert!(hashed_a.len() <= 64 && !hashed_a.is_empty());
+
+        let router = crate::providers::Preset::OpenRouter.provider();
+        let router_body = Client::new(router.resolved_base_url(), "sk-or", "openai/gpt-5")
+            .with_provider(&router)
+            .with_session_id("1793231999999-a1b2c3d4")
+            .build_request_payload(&messages, &[]);
+        assert!(router_body.get("prompt_cache_key").is_none());
+
+        let custom_body = Client::new("https://custom.invalid/v1", "sk-c", "model")
+            .with_session_id("1793231999999-a1b2c3d4")
+            .build_request_payload(&messages, &[]);
+        assert!(custom_body.get("prompt_cache_key").is_none());
     }
 }

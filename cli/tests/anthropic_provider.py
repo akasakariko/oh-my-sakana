@@ -51,11 +51,25 @@ SWITCH = [
 ]
 
 
+def strip_cache_control(messages):
+    return [
+        {
+            **m,
+            "content": [
+                {k: v for k, v in b.items() if k != "cache_control"}
+                for b in m["content"]
+            ],
+        }
+        for m in messages
+    ]
+
+
 def switch_response(state, req):
     assert state.switch_step < len(state.switch_steps), "extra inference"
     model, prompt, output, tool = state.switch_steps[state.switch_step]
     assert req["model"] == model
-    messages = req["messages"]
+    messages = strip_cache_control(req["messages"])
+    assert req["messages"][-1]["content"][-1].get("cache_control") == {"type": "ephemeral"}
     n = len(state.switch_prefix)
     assert messages[:n] == state.switch_prefix, "settled conversation changed"
     tail = messages[n:]
