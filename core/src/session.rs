@@ -1611,7 +1611,12 @@ impl Session {
         let mut tool_specs = agent_state.tool_specs();
         let (mut messages, short_circuit, request_audit) = self
             .middleware_host()
-            .reduce_model_request(self.middleware_turn_context(id), history, &mut tool_specs)
+            .reduce_model_request(
+                self.middleware_turn_context(id),
+                agent_state.is_headless(),
+                history,
+                &mut tool_specs,
+            )
             .await;
         if let Some(audit) = request_audit {
             self.record_middleware(id, None, audit);
@@ -1764,6 +1769,7 @@ impl Session {
             .middleware_host()
             .preview_model_request(
                 self.middleware_turn_context(id),
+                self.agent_state.is_headless(),
                 self.with_current_default_prompt(history.to_vec()),
                 &mut tools,
             )
