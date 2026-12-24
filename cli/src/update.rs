@@ -50,6 +50,7 @@ pub fn describe() -> &'static str {
 #[cfg(unix)]
 mod member_identity;
 mod releases;
+mod selected_release;
 pub use releases::Channel;
 mod startup;
 #[cfg(unix)]
@@ -160,47 +161,47 @@ impl LocatedUpdate {
         })
     }
 
+    #[cfg(all(test, unix))]
     async fn install_archive(
         &self,
-        #[cfg(unix)] installed: &Version,
+        installed: &Version,
         latest: &Version,
         package: ReleaseArchive<'_>,
-        #[cfg(all(test, unix))] adoption: Option<&unix_runtime::IncumbentAdoption<'_>>,
+        adoption: Option<&unix_runtime::IncumbentAdoption<'_>>,
     ) -> Result<()> {
-        let exe = &self.exe;
-        install_with(
-            exe,
-            &self.file,
-            latest,
-            package,
-            #[cfg(unix)]
-            true,
-            |stage| {
-                #[cfg(all(test, unix))]
-                if let Some(request) = adoption {
-                    return request.publish_for(self, stage).map(|_| ());
-                }
-                #[cfg(unix)]
-                if let Some(managed) = &self.managed {
-                    return managed.publish_archive(
-                        stage.path.parent().context("no OMS stage")?,
-                        installed,
-                        latest,
-                        stage
-                            .member
-                            .as_ref()
-                            .context("missing extracted OMS member identity")?,
-                    );
-                }
-                #[cfg(unix)]
-                {
-                    unix_transaction::publish_legacy(self, stage)
-                }
-                #[cfg(not(unix))]
-                replace_binary(stage.path, exe)
-            },
-        )
+        install_with(&self.exe, &self.file, latest, package, true, |stage| {
+            if let Some(request) = adoption {
+                return request.publish_for(self, stage).map(|_| ());
+            }
+            self.publish_stage(stage, installed, latest)
+        })
         .await
+    }
+
+    fn publish_stage(
+        &self,
+        stage: StagedRelease<'_>,
+        #[cfg(unix)] installed: &Version,
+        #[cfg(unix)] latest: &Version,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(managed) = &self.managed {
+            return managed.publish_archive(
+                stage.path.parent().context("no OMS stage")?,
+                installed,
+                latest,
+                stage
+                    .member
+                    .as_ref()
+                    .context("missing extracted OMS member identity")?,
+            );
+        }
+        #[cfg(unix)]
+        {
+            unix_transaction::publish_legacy(self, stage)
+        }
+        #[cfg(not(unix))]
+        replace_binary(stage.path, &self.exe)
     }
 }
 
@@ -287,7 +288,10 @@ async fn update_from(
         }
         return Ok(());
     }
-    let latest = fetch_latest(client, metadata_url, CHECK_TIMEOUT).await?;
+    let release =
+        selected_release::SelectedRelease::resolve_stable(client, metadata_url, download_root)
+            .await?;
+    let latest = release.version().clone();
     if let Action::Confirmed(shown) = action {
         ensure!(
             &latest == shown,
@@ -301,9 +305,8 @@ async fn update_from(
     }
     let target = target.context("missing OMS update target")??;
     let exe = &target.exe;
-    let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
-    // Pin both downloads to the same tag, even if another release is published.
-    let url = format!("{download_root}/v{latest}/{name}");
+    let asset = release.platform_asset()?;
+    let name = asset.name();
     let stderr = io::stderr();
     let columns = if stderr.is_terminal()
         && std::env::var_os("CI").is_none()
@@ -324,36 +327,23 @@ async fn update_from(
         None
     };
 
-    let checksum = fetch(client, &format!("{url}.sha256"), CHECK_TIMEOUT, 1024).await?;
-    let archive = fetch_with_progress(
-        client,
-        &url,
-        DOWNLOAD_TIMEOUT,
-        MAX_ARCHIVE,
-        |received, total, finished| {
+    let downloaded = asset
+        .download(client, |received, total, finished| {
             if let Some(progress) = progress.as_mut() {
                 progress.draw(received, total, finished, stderr_columns(), Instant::now());
             }
-        },
-    )
-    .await?;
+        })
+        .await?;
     let interactive = progress.is_some();
     drop(progress);
     if interactive {
         eprintln!("Verifying and installing OMS {latest}…");
     }
-    target
-        .install_archive(
+    downloaded
+        .install(
+            &target,
             #[cfg(unix)]
             installed,
-            &latest,
-            ReleaseArchive {
-                name: &name,
-                checksum: &checksum,
-                bytes: &archive,
-            },
-            #[cfg(all(test, unix))]
-            None,
         )
         .await
         .with_context(|| format!("could not update {}", exe.display()))?;
@@ -710,9 +700,7 @@ async fn install(
 }
 
 struct StagedRelease<'a> {
-    #[cfg(all(test, unix))]
     selected: &'a Version,
-    #[cfg(all(test, unix))]
     asset_name: &'a str,
     path: &'a Path,
     #[cfg(unix)]
@@ -819,9 +807,7 @@ async fn install_with(
     }
 
     publish(StagedRelease {
-        #[cfg(all(test, unix))]
         selected: version,
-        #[cfg(all(test, unix))]
         asset_name: checked.name,
         path: &staged,
         #[cfg(unix)]
@@ -1302,6 +1288,16 @@ mod tests {
         action: Action<'_>,
         responses: Vec<(String, Vec<u8>)>,
     ) -> Result<()> {
+        simulate_before_response(exe, installed, action, responses, |_| Ok(())).await
+    }
+
+    async fn simulate_before_response(
+        exe: &Path,
+        installed: &str,
+        action: Action<'_>,
+        responses: Vec<(String, Vec<u8>)>,
+        mut before_response: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let root = format!("http://{}", listener.local_addr()?);
         let client = reqwest::Client::builder().no_proxy().build()?;
@@ -1319,6 +1315,7 @@ mod tests {
                         break;
                     }
                 }
+                before_response(&path)?;
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -1327,17 +1324,19 @@ mod tests {
                 reader.write_all(&body).await.unwrap();
             }
             drop(listener);
+            Ok::<_, anyhow::Error>(())
         };
         let installed = Version::parse(installed)?;
         let latest = format!("{root}/latest");
         let releases = format!("{root}/releases");
-        let (_, result) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (served, result) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
                 server,
                 update_from(&client, &latest, &releases, &root, exe, &installed, action)
             )
         })
         .await?;
+        served?;
         result
     }
 
@@ -1609,6 +1608,119 @@ mod tests {
         assert_eq!(fs::metadata(&exe)?.permissions().mode() & 0o777, 0o755);
         smoke_test(&exe, &Version::new(1, 10, 0)).await?;
         assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
+    }
+
+    // Exercise the selected-release route through update_from, not the
+    // raw archive fixture entry point. The loopback server checks every
+    // requested tag and platform asset path; nothing contacts GitHub.
+    #[tokio::test]
+    async fn selected_release_rejects_wrong_sidecar_bytes_and_stamp() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join(BIN);
+        fs::write(&exe, "original")?;
+        let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+        let good = tarball(BIN, "1.10.0");
+        let wrong_stamp = tarball(BIN, "1.11.0");
+        let selected_path = format!("/v1.10.0/{name}");
+        for (checksum, bytes, diagnostic) in [
+            (
+                digest("wrong.tar.gz", &good),
+                &good,
+                format!("expected a SHA-256 checksum for {name}"),
+            ),
+            (
+                digest(&name, &wrong_stamp),
+                &good,
+                format!("SHA-256 mismatch for {name}"),
+            ),
+            (
+                digest(&name, &wrong_stamp),
+                &wrong_stamp,
+                format!(
+                    "the new binary answered --version with \"{BIN} 1.11.0\", expected \"{BIN} 1.10.0\""
+                ),
+            ),
+        ] {
+            let result = simulate(
+                &exe,
+                "1.9.0",
+                Action::Install,
+                vec![
+                    ("/latest".into(), metadata("v1.10.0")),
+                    (format!("{selected_path}.sha256"), checksum),
+                    (selected_path.clone(), bytes.to_vec()),
+                ],
+            )
+            .await;
+            let err = result.expect_err("mismatched selected release");
+            assert_eq!(err.root_cause().to_string(), diagnostic, "{err:#}");
+            assert_eq!(fs::read(&exe)?, b"original");
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        }
+
+        let shown = Version::new(1, 10, 0);
+        let err = simulate(
+            &exe,
+            "1.9.0",
+            Action::Confirmed(&shown),
+            vec![("/latest".into(), metadata("v1.11.0"))],
+        )
+        .await
+        .expect_err("stale confirmation");
+        assert!(err.to_string().contains("Latest release changed"));
+        assert_eq!(fs::read(&exe)?, b"original");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn selected_release_refuses_stale_incumbent_after_asset_request() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join(BIN);
+        let replacement = dir.path().join("replacement");
+        fs::write(&exe, b"original")?;
+        fs::write(&replacement, b"newer fixture")?;
+        let newer = fs::metadata(&replacement)?;
+        let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+        let package = tarball(BIN, "1.10.0");
+        let selected_path = format!("/v1.10.0/{name}");
+        let mut replaced = false;
+
+        let err = simulate_before_response(
+            &exe,
+            "1.9.0",
+            Action::Install,
+            vec![
+                ("/latest".into(), metadata("v1.10.0")),
+                (format!("{selected_path}.sha256"), digest(&name, &package)),
+                (selected_path.clone(), package),
+            ],
+            |path| {
+                // The actual update has locked its original executable and
+                // fetched its selected checksum. Replace only our temporary
+                // path before sending the complete, valid selected archive.
+                if path == selected_path.as_str() {
+                    assert!(!replaced);
+                    fs::rename(&replacement, &exe)?;
+                    replaced = true;
+                }
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("stale incumbent");
+        assert!(replaced);
+        assert_eq!(
+            err.root_cause().to_string(),
+            "oms changed during the update; run `oms update` again"
+        );
+        let retained = fs::metadata(&exe)?;
+        assert_eq!((retained.dev(), retained.ino()), (newer.dev(), newer.ino()));
+        assert_eq!(fs::read(&exe)?, b"newer fixture");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 
