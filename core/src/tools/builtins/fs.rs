@@ -17,7 +17,7 @@ use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::tools::macros::define_tool;
 use crate::tools::media;
 use crate::tools::registry::ModuleSpec;
-use crate::tools::tooldefs::{ToolImpl, ToolOutput};
+use crate::tools::tooldefs::{ToolArgs, ToolImpl, ToolOutput};
 use crate::tools::ToolCapability;
 
 pub(super) struct FsModule;
@@ -36,7 +36,7 @@ impl BuiltinModule for FsModule {
         vec![
             (
                 read_file_spec(),
-                ToolImpl::from_async_fn(read_file),
+                ToolImpl::from_async_fn(observed_read_file),
                 vec![ToolCapability::FsRead],
             ),
             (
@@ -51,6 +51,18 @@ impl BuiltinModule for FsModule {
             ),
         ]
     }
+}
+
+pub(super) async fn observed_read_file(args: ToolArgs) -> anyhow::Result<ToolOutput> {
+    let receipt = args
+        .turn
+        .as_ref()
+        .and_then(crate::session::ToolTurn::native_read_receipt);
+    let result = read_file(args).await?;
+    if let Some(receipt) = receipt {
+        receipt.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(result)
 }
 
 #[derive(serde::Deserialize)]
