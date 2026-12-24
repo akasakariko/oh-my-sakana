@@ -46,19 +46,22 @@ pub(super) fn commit_held(
     validate_private(req.fresh_stage)?;
     check_request(req, artifact)?;
     let original = Observed::open(install)?;
-    if let Some((snapshot, target)) = held {
+    let _incumbent_lock = if let Some((snapshot, target)) = held {
         require_incumbent(
             snapshot,
             target,
             original.as_ref().context("lost incumbent")?,
         )?;
+        None
     } else if let Some(old) = &original {
         ensure!(
             owned_std(&old.handle.metadata()?),
             "unconfirmed public image"
         );
-        old.handle.try_lock().context("old OMS is locked")?;
-    }
+        Some(lock_incumbent(old)?)
+    } else {
+        None
+    };
     let state = private_child(install, STATE, false)?.context("missing existing state")?;
     let _writer = pin_existing_writer(&state)?;
     let (len, sha256) = artifact.member.parts();

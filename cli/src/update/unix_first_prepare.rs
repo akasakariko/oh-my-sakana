@@ -43,6 +43,14 @@ fn check_request(req: &Request<'_>, artifact: &Artifact<'_>) -> Result<()> {
     Ok(())
 }
 
+// Acquire on the same pinned open-file-description. HeldLock explicitly
+// unlocks at transaction end even if a fork temporarily retains a duplicate.
+fn lock_incumbent(original: &Observed) -> Result<HeldLock> {
+    let file = original.handle.try_clone()?;
+    file.try_lock().context("old OMS is locked")?;
+    Ok(HeldLock(file))
+}
+
 fn require_incumbent(
     snapshot: &Snapshot,
     target: &crate::update::LocatedUpdate,
@@ -109,8 +117,8 @@ fn prepare(
     validate_private(req.fresh_stage)?;
     check_request(req, artifact)?;
     let old = Observed::open(install)?;
-    match (&start, &old) {
-        (Start::InitialAbsence, None) => {}
+    let _incumbent_lock = match (&start, &old) {
+        (Start::InitialAbsence, None) => None,
         (Start::Legacy(s), Some(o)) => {
             ensure!(
                 s.configured.is_none()
@@ -119,13 +127,14 @@ fn prepare(
                 "old observation changed"
             );
             // Existing updater/installer compatibility lock before install lock.
-            o.handle.try_lock().context("old OMS is locked")?;
+            Some(lock_incumbent(o)?)
         }
         (Start::Held(s, target), Some(o)) => {
             require_incumbent(s, target, o)?;
+            None
         }
         _ => anyhow::bail!("original presence changed"),
-    }
+    };
     let state = private_child(install, STATE, false)?.context("missing existing state")?;
     let _writer = pin_existing_writer(&state)?;
     ensure!(
@@ -527,6 +536,51 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn incumbent_lock_ends_even_if_a_duplicate_outlives_the_transaction() -> Result<()> {
+        let f = Fixture::new(true)?;
+        let original = Observed::open(&f.install)?.unwrap();
+        let guard = lock_incumbent(&original)?;
+        // Like fork, try_clone retains this open-file-description; a second
+        // open of the pathname below uses an independent description.
+        let inherited = original.handle.try_clone()?;
+        drop(original);
+        let contender = Observed::open(&f.install)?.unwrap();
+        assert!(matches!(
+            contender.handle.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        let _next = lock_incumbent(&contender)?;
+        drop(inherited);
+        Ok(())
+    }
+
+    #[test]
+    fn independent_live_incumbent_blocks_preparation_and_publication() -> Result<()> {
+        let f = Fixture::new(true)?;
+        let original = Observed::open(&f.install)?.unwrap();
+        let hold = || lock_incumbent(&original);
+        let guard = hold()?;
+        assert_eq!(
+            f.run(Start::Legacy(&f.snapshot), &f.artifact())
+                .unwrap_err()
+                .to_string(),
+            "old OMS is locked"
+        );
+        assert!(!f.intent().exists());
+        drop(guard);
+        f.run(Start::Legacy(&f.snapshot), &f.artifact())?;
+        let guard = hold()?;
+        assert_eq!(f.publish(None).unwrap_err().to_string(), "old OMS is locked");
+        f.check_original(true)?;
+        assert!(!f.state().join("a").exists());
+        assert_eq!(fs::read_dir(f.receipts())?.count(), 0);
+        drop(guard);
+        assert_eq!(f.publish(None)?, Published::Replaced);
+        Ok(())
     }
 
     #[test]
