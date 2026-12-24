@@ -142,6 +142,20 @@ pub struct Client {
 }
 
 impl Client {
+    /// Exercise the Standard Chat codec in a loopback test, without a
+    /// real provider identity, credential, or usable remote destination.
+    #[cfg(test)]
+    pub(crate) fn standard_chat_fixture(base: &str) -> Self {
+        let url = reqwest::Url::parse(base).unwrap();
+        assert_eq!(url.scheme(), "http");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        let mut client = Self::new(base, "", "fixture");
+        client.preset = Some(crate::providers::Preset::Direct(
+            crate::providers::direct::Direct::Xai,
+        ));
+        client
+    }
+
     /// For local metadata tests only: no credential and no usable endpoint.
     #[cfg(test)]
     pub(crate) fn inert_native_handoff_fixture(model: &str, binding: Option<&str>) -> Self {
