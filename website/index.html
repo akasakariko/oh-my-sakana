@@ -5,10 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Oh My Sakana — Open-source AI coding agent for your terminal</title>
   <meta name="description" content="Plan changes, write code, and run tests with Oh My Sakana, an extensible AI coding agent built in Rust for macOS, Linux, and Windows.">
-  <meta name="theme-color" content="#faf8f4">
+  <meta name="theme-color" content="#5274b5">
   <link rel="icon" href="assets/oms.png">
+  <link rel="preload" href="assets/unbounded.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
   <script defer src="assets/sessions.js"></script>
+  <script defer src="sky.js"></script>
   <script defer src="site.js"></script>
 </head>
 <body id="top">
@@ -25,14 +27,21 @@
     <symbol id="replay" viewBox="0 0 24 24"><path d="M4 10a8.5 8.5 0 1 1 1.5 7M4 4v6h6"/></symbol>
     <symbol id="copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="12" height="13" rx="2"/><path d="M15.5 5.5V4A2 2 0 0 0 13.5 2h-9a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2H6"/></symbol>
     <symbol id="check" viewBox="0 0 24 24"><path d="m3.5 13 5.5 5.5 11-13"/></symbol>
+    <symbol id="model" viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="10" ry="4"/><ellipse cx="12" cy="12" rx="4" ry="10" transform="rotate(30 12 12)"/><ellipse cx="12" cy="12" rx="4" ry="10" transform="rotate(-30 12 12)"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 3 5v6q0 7 9 11 9-4 9-11V5zM8 12l3 3 5-6"/></symbol>
+    <symbol id="resume" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 1 7M3 4v6h6m3-3v6l4 2"/></symbol>
+    <symbol id="rules" viewBox="0 0 24 24"><path d="M12 21c-2-2-6-2-10-2V4q7 0 10 2 3-2 10-2v15c-4 0-8 0-10 2V6"/></symbol>
+    <symbol id="plugin" viewBox="0 0 24 24"><path d="M3 3h6a3 3 0 1 0 6 0h6v6a3 3 0 1 0 0 6v6h-6a3 3 0 1 0-6 0H3v-6a3 3 0 1 0 0-6z"/></symbol>
   </svg>
+  <div class="sky" aria-hidden="true"><canvas></canvas></div>
   <a class="skip" href="#main">Skip to content</a>
-  <header class="wrap header">
-    <a class="brand" href="#top"><img src="assets/oms.png" alt="" width="40" height="40">Oh My Sakana</a>
-    <nav id="main-nav" class="nav">
-      <a href="#features">Features</a>
+  <header class="header">
+    <a class="brand" href="#top">Oh My Sakana</a>
+    <button id="toggle" aria-expanded="false" aria-controls="main-nav" aria-label="Menu"><svg viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></svg></button>
+    <nav id="main-nav" class="nav" aria-label="Main">
       <a href="#demo">Demo</a>
-      <a href="#install">Quickstart</a>
+      <a href="#features">Features</a>
+      <a href="#faq">FAQ</a>
       <details class="dropdown">
         <summary><span>Docs</span><svg><use href="#down"/></svg></summary>
         <div class="menu">
@@ -42,84 +51,48 @@
           <a href="https://github.com/akasakariko/oh-my-sakana/blob/main/docs/MCP.md" target="_blank" rel="noopener"><span>MCP tools</span><svg><use href="#external"/></svg></a>
         </div>
       </details>
+      <a class="repo" href="https://github.com/akasakariko/oh-my-sakana" target="_blank" rel="noopener"><svg><use href="#github"/></svg>GitHub</a>
     </nav>
-    <div class="actions">
-      <a class="button dark repo" href="https://github.com/akasakariko/oh-my-sakana" aria-label="GitHub" target="_blank" rel="noopener"><svg><use href="#github"/></svg><span>GitHub</span><svg><use href="#external"/></svg></a>
-      <button id="toggle" aria-expanded="false" aria-controls="main-nav" aria-label="Menu"><svg viewBox="0 0 24 24"><path d="M2 8h20M2 16h20"/></svg></button>
-    </div>
   </header>
   <main id="main">
     <section class="hero" aria-labelledby="title">
-      <img class="seascape" src="assets/koi.webp" alt="" width="2034" height="822" fetchpriority="high">
-      <div class="wrap">
-        <div class="intro">
-          <a class="release" href="https://github.com/akasakariko/oh-my-sakana/releases/tag/v0.2.29" target="_blank" rel="noopener">
-            <span class="fish" aria-hidden="true">&gt;&lt;&gt;</span><span class="version">v0.2.29</span><span>Release notes</span><svg><use href="#right"/></svg>
+      <div class="intro">
+        <h1 id="title">Oh My Sakana is an<br> open-source AI coding<br> agent for your terminal</h1>
+        <p class="promises">
+          <span>Plan before you edit.</span>
+          <span>Fix a failing test.</span>
+          <span>Choose your model.</span>
+          <span>Run tasks in scripts.</span>
+        </p>
+        <p class="platform-label">For macOS, Linux &amp; Windows</p>
+        <div class="cta">
+          <a class="install-link" href="https://github.com/akasakariko/oh-my-sakana#install" aria-haspopup="dialog"><svg><use href="#terminal"/></svg>Install Oh My Sakana<svg><use href="#right"/></svg></a>
+          <a class="community" href="https://github.com/akasakariko/oh-my-sakana" target="_blank" rel="noopener">
+            <img src="assets/school.webp" width="164" height="38" alt="">
+            <span>Explore on GitHub <svg><use href="#external"/></svg><small>Apache 2.0 license</small></span>
           </a>
-          <h1 id="title">Oh My Sakana</h1>
-          <p>An open-source AI coding agent for your terminal. <br>Plan changes, edit files, and run tests in one place.</p>
-          <div class="hero-links">
-            <a class="button dark" href="#install"><svg><use href="#terminal"/></svg><span>Install OMS</span></a>
-            <a class="button light" href="?demo=plan#demo" id="watch" data-watch="plan"><svg><use href="#play"/></svg><span>Watch demo</span></a>
-          </div>
         </div>
       </div>
     </section>
-    <section id="features" class="wrap features">
-      <h2 class="sr-only">Features</h2>
-      <article>
-        <img src="assets/plan.webp" alt="" width="72" height="60">
-        <h3><a href="?demo=plan#demo" data-watch="plan">Review the plan<svg aria-hidden="true"><use href="#external"/></svg></a></h3>
-        <p>Explore your code in read-only mode with <code>/plan</code>. Approve a plan before edits begin.</p>
-      </article>
-      <article>
-        <img src="assets/goal.webp" alt="" width="72" height="60">
-        <h3><a href="?demo=goal#demo" data-watch="goal">Set a goal<svg aria-hidden="true"><use href="#external"/></svg></a></h3>
-        <p>Set a target with <code>/goal</code>, like passing a test suite. Pause and resume work later.</p>
-      </article>
-      <article>
-        <img src="assets/learn.webp" alt="" width="72" height="60">
-        <h3><a href="?demo=learn#demo" data-watch="learn">Save your rules<svg aria-hidden="true"><use href="#external"/></svg></a></h3>
-        <p>Create a project guide with <code>/init</code>. Review new rules proposed by <code>/learn</code>.</p>
-      </article>
-      <article>
-        <img src="assets/modules.webp" alt="" width="72" height="60">
-        <h3><a href="?demo=exec#demo" data-watch="exec">Run in scripts<svg aria-hidden="true"><use href="#external"/></svg></a></h3>
-        <p>Use <code>oms exec</code> to run a task from a script. Save the answer and stream events as JSONL.</p>
-      </article>
-    </section>
-    <section class="demo" id="demo" aria-labelledby="demo-title">
-      <div class="wrap split">
-        <div class="demo-head">
-          <h2 id="demo-title">In the terminal</h2>
-          <p>A Rust parser fails on empty input. Watch OMS investigate, patch the code, and run the tests.</p>
-          <div class="scenes" role="group" aria-label="Command examples">
-            <button data-clip="plan" aria-pressed="true" aria-controls="screen">
-              <code>/plan</code>
-              <span>Plan a change<small>Trace the bug without editing files.</small></span>
-              <span class="length" aria-hidden="true"></span>
-              <svg aria-hidden="true"><use href="#play"/></svg>
-            </button>
-            <button data-clip="goal" aria-pressed="false" aria-controls="screen">
-              <code>/goal</code>
-              <span>Fix a failing test<small>See the failure, patch, and test result.</small></span>
-              <span class="length" aria-hidden="true"></span>
-              <svg aria-hidden="true"><use href="#play"/></svg>
-            </button>
-            <button data-clip="learn" aria-pressed="false" aria-controls="screen">
-              <code>/learn</code>
-              <span>Save a project rule<small>Review a new rule for AGENTS.md.</small></span>
-              <span class="length" aria-hidden="true"></span>
-              <svg aria-hidden="true"><use href="#play"/></svg>
-            </button>
-            <button data-clip="exec" aria-pressed="false" aria-controls="screen">
-              <code>oms exec</code>
-              <span>Run a script<small>Save the reply and log JSONL events.</small></span>
-              <span class="length" aria-hidden="true"></span>
-              <svg aria-hidden="true"><use href="#play"/></svg>
-            </button>
+    <section class="demo" id="demo" aria-label="Terminal demos">
+      <div class="story">
+        <div class="scenes">
+          <div data-scene="plan" class="current">
+            <h2>Plan before<br> you edit</h2>
+            <p>A Rust parser lets empty input through. Use <code>/plan</code> to trace the bug in read-only mode and review the proposed fix before OMS edits a file.</p>
           </div>
-          <div class="recording-note"><span class="fish" aria-hidden="true">&gt;&lt;&gt;</span> Recorded in OMS v0.2.29 · Pauses shortened</div>
+          <div data-scene="goal">
+            <h2>Fix a<br> failing test</h2>
+            <p>Give <code>/goal</code> a concrete target. Watch OMS reproduce the failure, patch the parser, and run <code>cargo test</code> again.</p>
+          </div>
+          <div data-scene="learn">
+            <h2>Save a<br> project rule</h2>
+            <p>Always run the formatter before testing? Use <code>/learn</code> to propose a rule for <code>AGENTS.md</code>. Review it before saving it for future sessions.</p>
+          </div>
+          <div data-scene="exec">
+            <h2>Run OMS<br> in a script</h2>
+            <p>Ask <code>oms exec</code> to list the tests. Save the names to a file and stream the events as JSONL for the next step in your script.</p>
+          </div>
         </div>
         <div class="player">
           <div class="screen" id="screen">
@@ -140,19 +113,116 @@
               <button data-copy="command" aria-label="Copy command"><svg><use href="#copy"/></svg><span>Copy command</span></button>
             </div>
           </div>
+          <div class="scene-picker" role="group" aria-label="Choose a recording">
+            <button data-clip="plan" aria-pressed="true" aria-controls="screen">Plan</button>
+            <button data-clip="goal" aria-pressed="false" aria-controls="screen">Goal</button>
+            <button data-clip="learn" aria-pressed="false" aria-controls="screen">Learn</button>
+            <button data-clip="exec" aria-pressed="false" aria-controls="screen">Exec</button>
+            <span>Recorded in OMS v0.2.29 · Pauses shortened</span>
+          </div>
           <dialog id="theater" aria-label="Terminal recording"></dialog>
         </div>
       </div>
     </section>
-    <section class="wrap split setup" id="install" aria-labelledby="install-title">
-      <div>
-        <h2 id="install-title">Get started</h2>
-        <p>Install Oh My Sakana, connect a model, and try your first task.</p>
-        <a class="more" href="https://github.com/akasakariko/oh-my-sakana/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noopener"><span>Read the user guide</span><svg><use href="#external"/></svg></a>
-        <img class="voyage" src="assets/voyage.webp" alt="" width="1120" height="461" fetchpriority="low">
+    <section id="features" class="wrap features" aria-labelledby="features-title">
+      <h2 id="features-title">Your terminal.<br><span>Your tools, your rules.</span></h2>
+      <div class="benefits">
+        <article>
+          <svg aria-hidden="true"><use href="#model"/></svg>
+          <h3>Choose a model</h3>
+          <p>Switch providers with <code>/model</code>. Use a preset like DeepSeek or connect your own Responses API endpoint.</p>
+        </article>
+        <article>
+          <svg aria-hidden="true"><use href="#shield"/></svg>
+          <h3>Control file access</h3>
+          <p>Explore a project in read-only mode. When you’re ready to edit, allow writes in the workspace.</p>
+        </article>
+        <article>
+          <svg aria-hidden="true"><use href="#resume"/></svg>
+          <h3>Resume a session</h3>
+          <p>Run <code>oms resume</code> to pick up a conversation. Fork it to try another approach without changing the original.</p>
+        </article>
+        <article>
+          <svg aria-hidden="true"><use href="#rules"/></svg>
+          <h3>Keep project rules</h3>
+          <p>Generate <code>AGENTS.md</code> with <code>/init</code>. Teach OMS how your team builds, tests, and formats code.</p>
+        </article>
+        <article>
+          <svg aria-hidden="true"><use href="#terminal"/></svg>
+          <h3>Automate a task</h3>
+          <p>Pipe input to <code>oms exec</code> in a script or CI job. Capture the final answer separately from the event log.</p>
+        </article>
+        <article>
+          <svg aria-hidden="true"><use href="#plugin"/></svg>
+          <h3>Extend OMS</h3>
+          <p>Connect an MCP server or write a WebAssembly plugin with the Rust or Go SDK.</p>
+        </article>
       </div>
-      <div class="steps">
-        <h3>Install OMS</h3>
+    </section>
+    <section class="wrap faq" id="faq" aria-labelledby="faq-title">
+      <div class="faq-title">
+        <small>Before your first session</small>
+        <h2 id="faq-title">Any<br> questions?</h2>
+        <p>About setup, models,<br> and your code.</p>
+      </div>
+      <div class="questions">
+        <details>
+          <summary>What is Oh My Sakana?</summary>
+          <p>OMS is an open-source AI coding agent built in Rust. Run it in your terminal to explore a repository, edit files, and run commands, or use it from a script.</p>
+        </details>
+        <details>
+          <summary>Where can I run OMS?</summary>
+          <p>Prebuilt binaries are available for Apple silicon and Intel Macs, ARM64 and x86_64 Linux, and x86_64 Windows. You don’t need Rust unless you build from source.</p>
+        </details>
+        <details>
+          <summary>Do I need an API key?</summary>
+          <p>You can sign in with a supported ChatGPT subscription using <code>/login</code>, supply a provider API key, or configure a local endpoint. Model usage is subject to your provider’s pricing and limits.</p>
+        </details>
+        <details>
+          <summary>Can I switch models?</summary>
+          <p>Yes. Enter <code>/model</code> to browse models or <code>/model provider/model</code> to switch directly. See the <a href="https://github.com/akasakariko/oh-my-sakana/blob/main/docs/PROVIDER_PRESETS.md">provider presets</a> for configuration examples.</p>
+        </details>
+        <details>
+          <summary>Can I review a plan before OMS edits files?</summary>
+          <p>Start your prompt with <code>/plan</code>. OMS investigates in read-only mode. Review the proposed changes, then choose to implement them or type <code>/plan cancel</code> to leave without editing.</p>
+        </details>
+        <details>
+          <summary>What gets sent to my model provider?</summary>
+          <p>Model requests include your prompt and relevant context, which can include file contents and command output. Check the selected provider and your project’s data policies before working with sensitive code.</p>
+        </details>
+        <details>
+          <summary>How do I continue an earlier task?</summary>
+          <p>In the same project, run <code>oms resume --last</code> to reopen your most recent session or <code>oms resume</code> to choose one from the list.</p>
+        </details>
+        <details>
+          <summary>How do I update OMS?</summary>
+          <p>For a prebuilt installation, run <code>oms update --check</code> to compare versions and <code>oms update</code> to install a newer stable release. For a source build, rerun the Cargo install command.</p>
+        </details>
+        <details>
+          <summary>Is OMS part of Sakana Code?</summary>
+          <p>Oh My Sakana is an independent fork of Sakana Code. The project is experimental, and commands and configuration may change. You can follow development on <a href="https://github.com/akasakariko/oh-my-sakana">GitHub</a>.</p>
+        </details>
+      </div>
+    </section>
+    <section id="install" class="join" aria-labelledby="join-title">
+      <h2 id="join-title">Get started with OMS</h2>
+      <p>Install the CLI and try your first task in a project.</p>
+      <div class="cta">
+        <a class="install-link" href="https://github.com/akasakariko/oh-my-sakana#install" aria-haspopup="dialog"><svg><use href="#terminal"/></svg>Install Oh My Sakana<svg><use href="#right"/></svg></a>
+        <a class="community" href="https://github.com/akasakariko/oh-my-sakana" target="_blank" rel="noopener">
+          <img src="assets/school.webp" width="164" height="38" alt="">
+          <span>Explore on GitHub <svg><use href="#external"/></svg><small>Apache 2.0 license</small></span>
+        </a>
+      </div>
+    </section>
+  </main>
+  <dialog id="setup" aria-labelledby="install-title">
+    <div class="setup-head">
+      <h2 id="install-title">Install Oh My Sakana</h2>
+      <form method="dialog"><button aria-label="Close installation guide"><svg viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></svg></button></form>
+    </div>
+    <div class="steps">
+      <h3>Choose your platform</h3>
         <div class="platforms" role="group" aria-label="Installation method">
           <button aria-pressed="true">macOS / Linux</button>
           <button aria-pressed="false">Windows</button>
@@ -173,13 +243,25 @@ oms --version</code>
           <code id="first-task">/plan Find the test suite and show me how to run a single test.</code>
           <button data-copy="first-task" aria-label="Copy command"><svg><use href="#copy"/></svg></button>
         </div>
-      </div>
-    </section>
-  </main>
+      <a class="more" href="https://github.com/akasakariko/oh-my-sakana/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noopener">Read the user guide <svg><use href="#external"/></svg></a>
+    </div>
+  </dialog>
   <footer>
     <div class="wrap">
+      <h2>Oh My Sakana — resources</h2>
+      <div class="guides">
+        <a href="https://github.com/akasakariko/oh-my-sakana/blob/main/docs/USER_GUIDE.md">User guide</a>
+        <a href="https://github.com/akasakariko/oh-my-sakana/blob/main/cli/README.md">CLI reference</a>
+        <a href="https://github.com/akasakariko/oh-my-sakana/blob/main/docs/PROVIDER_PRESETS.md">Model providers</a>
+        <a href="https://github.com/akasakariko/oh-my-sakana/blob/main/docs/MCP.md">MCP tools</a>
+        <a href="?demo=plan#demo" data-watch="plan">Planning demo</a>
+        <a href="?demo=goal#demo" data-watch="goal">Testing demo</a>
+        <a href="?demo=learn#demo" data-watch="learn">Project rules demo</a>
+        <a href="?demo=exec#demo" data-watch="exec">Scripting demo</a>
+        <a href="#install">Quickstart</a>
+      </div>
       <div class="footer-nav">
-        <a class="brand" href="#top"><img src="assets/oms.png" alt="" width="40" height="40">Oh My Sakana</a>
+        <a href="https://github.com/akasakariko/oh-my-sakana">GitHub</a>
         <a href="https://github.com/akasakariko/oh-my-sakana/releases">Releases</a>
         <a href="https://github.com/akasakariko/oh-my-sakana/blob/main/CONTRIBUTING.md">Contribute</a>
         <a href="https://github.com/akasakariko/oh-my-sakana/issues">Report an issue</a>
@@ -190,6 +272,7 @@ oms --version</code>
         <a href="#top"><span>Back to top</span><svg><use href="#right"/></svg></a>
       </div>
     </div>
+    <div class="wordmark" aria-hidden="true">Oh My Sakana</div>
   </footer>
   <div class="toast" role="status"></div>
 </body>

@@ -3,6 +3,14 @@
 const nav = document.querySelector('#main-nav');
 const toggle = document.querySelector('#toggle');
 const docs = nav.querySelector('details');
+const header = document.querySelector('.header');
+const intro = document.querySelector('.intro');
+const demo = document.querySelector('#demo');
+const features = document.querySelector('#features');
+const faq = document.querySelector('#faq');
+const join = document.querySelector('#install');
+const scenes = [...document.querySelectorAll('[data-scene]')];
+const stacked = matchMedia('(max-width: 900px), (max-height: 640px)');
 
 function setMenu(open) {
   toggle.setAttribute('aria-expanded', String(open));
@@ -30,7 +38,7 @@ document.addEventListener('focusin', (event) => {
   if (!docs.contains(event.target)) docs.open = false;
   if (!nav.contains(event.target) && event.target !== toggle) setMenu(false);
 });
-matchMedia('(max-width: 1000px)').addEventListener('change', () => setMenu(false));
+matchMedia('(max-width: 760px)').addEventListener('change', () => setMenu(false));
 
 // The terminal plays recorded output only. Never interpret its text as HTML or shell input.
 const sceneButtons = document.querySelectorAll('[data-clip]');
@@ -47,6 +55,8 @@ const steps = {
 };
 const command = document.querySelector('#command');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const requestedClip = new URLSearchParams(location.search).get('demo');
+let preview = true;
 let clip;
 let frame;
 let animation;
@@ -102,8 +112,6 @@ function setPlayback(label) {
   playback.querySelector('use').setAttribute('href', '#' + label.toLowerCase());
   playback.querySelector('span').textContent = label;
   playback.setAttribute('aria-label', label + ' recording');
-  const icon = document.querySelector('.scenes [aria-pressed=true] use');
-  icon.setAttribute('href', '#' + label.toLowerCase());
 }
 
 function pause() {
@@ -127,13 +135,13 @@ function play() {
   animation = requestAnimationFrame(tick);
 }
 
-function showScene(name, preview = false) {
+function showScene(name, poster = false) {
   clip = omsRecordings[name];
   frame = null;
   timeline.max = clip.frames.at(-1)[0];
+  scenes.forEach(scene => scene.classList.toggle('current', scene.dataset.scene === name));
   sceneButtons.forEach(button => {
     button.setAttribute('aria-pressed', String(button.dataset.clip === name));
-    button.querySelector('use').setAttribute('href', '#play');
   });
   chapters.replaceChildren(...steps[name].map(([label, time], index) => {
     const jump = document.createElement('button');
@@ -151,15 +159,12 @@ function showScene(name, preview = false) {
   document.querySelector('#session-title').textContent = (name === 'exec' ? 'bash' : 'oms') + ' — parser';
   command.textContent = clip.command;
   output.replaceChildren();
-  seek(!preview && reducedMotion.matches ? timeline.max : 0);
+  seek(poster ? clip.frames[clip.poster][0] : reducedMotion.matches ? timeline.max : 0);
   pause();
-  if (preview) paint(clip.frames.find(item => item[0] >= 4100));
-  else if (!reducedMotion.matches) play();
+  if (!poster && !reducedMotion.matches) play();
 }
 
-function selectClip(name) {
-  showScene(name);
-  // Keep the selected recording shareable without reloading or moving focus.
+function shareClip(name) {
   if (location.protocol === 'file:') return;
   const url = new URL(location.href);
   url.searchParams.set('demo', name);
@@ -167,21 +172,28 @@ function selectClip(name) {
   history.replaceState(null, '', url);
 }
 
+function selectClip(name, jumpToDemo = false) {
+  preview = false;
+  showScene(name);
+  // Keep the story and the sticky terminal in sync, including on deep links.
+  if (!stacked.matches) {
+    const scene = document.querySelector('.scenes .current').getBoundingClientRect();
+    const offset = Math.max(demo.getBoundingClientRect().top, scene.top + (scene.height - innerHeight) / 2);
+    scrollBy({ top: offset, behavior: 'instant' });
+  } else if (jumpToDemo) {
+    demo.scrollIntoView({ behavior: 'instant' });
+  }
+  shareClip(name);
+}
+
 sceneButtons.forEach(button => {
-  const recording = omsRecordings[button.dataset.clip];
-  button.querySelector('.length').textContent = clock(recording.frames.at(-1)[0]);
-  button.addEventListener('click', () => {
-    if (recording !== clip) selectClip(button.dataset.clip);
-    else playback.click();
-  });
+  button.addEventListener('click', () => selectClip(button.dataset.clip));
 });
 document.querySelectorAll('[data-watch]').forEach(link => {
   link.addEventListener('click', event => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    if (location.hash !== '#demo') location.hash = 'demo';
-    else document.querySelector('#demo').scrollIntoView();
-    selectClip(link.dataset.watch);
+    selectClip(link.dataset.watch, true);
   });
 });
 playback.addEventListener('click', () => animation == null ? play() : pause());
@@ -198,21 +210,70 @@ timeline.addEventListener('keydown', event => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && animation != null) pause();
 });
-const requestedClip = new URLSearchParams(location.search).get('demo');
-if (location.hash === '#demo' && Object.hasOwn(omsRecordings, requestedClip)) showScene(requestedClip);
-else showScene('plan', true);
-
 const player = document.querySelector('.player');
 const terminal = document.querySelector('#screen');
 const theater = document.querySelector('#theater');
 const expand = document.querySelector('#expand-player');
+
+// The background follows the sections, not a fixed page height: opening an
+// answer or rotating the phone changes where night ends and dawn starts.
+const fraction = value => Math.max(0, Math.min(1, value));
+let scrollFrame;
+function syncPage() {
+  scrollFrame = null;
+  const height = innerHeight;
+  const story = demo.getBoundingClientRect();
+  const overview = features.getBoundingClientRect().top;
+  const questions = faq.getBoundingClientRect().top;
+  const dawn = join.getBoundingClientRect().top;
+  const compact = scrollY > 76;
+  header.classList.toggle('compact', compact);
+  header.classList.toggle('dark', compact && overview < .5 * height);
+  const progress = reducedMotion.matches ? 0 : fraction(scrollY / (height * .72));
+  intro.style.transform = `translateY(${progress * 20}vh)`;
+  intro.style.opacity = 1 - progress;
+  const dusk = fraction(1 - (overview - height * .5) / (.72 * story.height));
+  const night = fraction(1 - questions / height);
+  updateSky((dusk + night) * fraction(dawn / height));
+
+  if (theater.open) return;
+  if (story.top >= height * .72 || story.bottom <= height * .25) {
+    if (animation != null) pause();
+    return;
+  }
+  const scene = stacked.matches ? document.querySelector('.scenes .current') :
+    scenes.find(item => item.getBoundingClientRect().bottom > height * .5) || scenes.at(-1);
+  const name = scene.dataset.scene;
+  if (preview || clip !== omsRecordings[name]) {
+    preview = false;
+    showScene(name);
+    if (location.hash === '#demo') shareClip(name);
+  }
+}
+function scheduleSync() {
+  if (scrollFrame == null) scrollFrame = requestAnimationFrame(syncPage);
+}
+window.addEventListener('scroll', scheduleSync, { passive: true });
+window.addEventListener('resize', scheduleSync);
+reducedMotion.addEventListener('change', () => {
+  if (reducedMotion.matches) pause();
+  scheduleSync();
+});
+new ResizeObserver(scheduleSync).observe(document.body);
+showScene('plan', true);
+window.addEventListener('load', () => {
+  if (location.hash === '#demo' && Object.hasOwn(omsRecordings, requestedClip)) {
+    selectClip(requestedClip, true);
+  }
+  scheduleSync();
+});
 
 function setExpanded(open) {
   expand.querySelector('use').setAttribute('href', open ? '#shrink' : '#expand');
   expand.setAttribute('aria-label', open ? 'Shrink recording' : 'Expand recording');
   player.style.height = open ? player.offsetHeight + 'px' : '';
   output.parentElement.scrollTop = 0;
-  (open ? theater : player).append(terminal);
+  (open ? theater : player).prepend(terminal);
   toast.textContent = '';
   (open ? theater : document.body).append(toast);
 }
@@ -230,6 +291,25 @@ theater.addEventListener('click', event => {
 });
 
 const installation = document.querySelector('#installation');
+const setup = document.querySelector('#setup');
+document.querySelectorAll('.install-link').forEach(link => {
+  link.addEventListener('click', event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    setup.append(toast);
+    setup.showModal();
+    setup.scrollTop = 0;
+  });
+});
+setup.addEventListener('close', () => {
+  toast.textContent = '';
+  document.body.append(toast);
+});
+setup.addEventListener('click', event => {
+  if (event.target !== setup) return;
+  const { left, right, top, bottom } = setup.getBoundingClientRect();
+  if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) setup.close();
+});
 const requirements = document.querySelector('#requirements');
 const platforms = document.querySelectorAll('.platforms button');
 const installers = [
