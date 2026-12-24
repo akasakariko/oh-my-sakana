@@ -1,5 +1,5 @@
 [config]
-model = "openai/muse-spark-1.3-contributor"
+model = "openai/muse-ember-1.1"
 fallback_models = ["openai/deepseek-v4.1-flash"]
 custom_model_max_tokens = 1000000
 response_language = "en-US"
