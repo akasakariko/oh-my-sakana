@@ -595,3 +595,335 @@ mod tests {
         run_in_isolated_test_process("active-and-conflicting");
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_disposition_prerequisite {
+    // Independent synthetic primitive proof only. The production archive
+    // operation remains Unsupported; this is not recursive session cleanup.
+    use super::*;
+    use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt as _};
+    use cap_std::fs::{
+        File as CapFile, MetadataExt as WindowsMetadataExt, OpenOptions, OpenOptionsExt as _,
+    };
+    use std::os::windows::io::AsRawHandle as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use std::{fs, mem, ptr};
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileDispositionInformation, FileModeInformation, NtQueryInformationFile,
+        NtSetInformationFile, FILE_DISPOSITION_INFORMATION, FILE_MODE_INFORMATION,
+    };
+    use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ, NTSTATUS};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, DELETE,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_NAME_OPENED, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    const ID: &str = "0000000001000-feedface";
+    const LEAF: &str = "0000000001000-feedface.jsonl";
+    const EVENTS: &str = "0000000001000-feedface.events.jsonl";
+    const ATTACHMENT: &str = "0000000001000-feedface.files";
+    const GATE: &str = ".disposition-fixture.lock";
+    const CHILD: &str = "OMS_ARCHIVE_DISPOSITION_SYNTHETIC_CHILD";
+
+    fn require_local_ntfs(dir: &Dir) -> io::Result<()> {
+        let mut filesystem = [0u16; 32];
+        // SAFETY: held handle, bounded UTF-16 output; unused pointers null.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                dir.as_raw_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                filesystem.as_mut_ptr(),
+                filesystem.len().try_into().unwrap(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let end = filesystem.iter().position(|c| *c == 0).unwrap();
+        if &filesystem[..end] != "NTFS".encode_utf16().collect::<Vec<_>>().as_slice() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let mut path = vec![0u16; 32768];
+        // SAFETY: held handle and live bounded output. The returned name is
+        // classification evidence only, never used for accessing a file.
+        let count = unsafe {
+            GetFinalPathNameByHandleW(
+                dir.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len().try_into().unwrap(),
+                FILE_NAME_OPENED | VOLUME_NAME_GUID,
+            )
+        } as usize;
+        if count == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count >= path.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let name = String::from_utf16(&path[..count]).map_err(|_| io::ErrorKind::InvalidData)?;
+        let Some((guid, _)) = name
+            .strip_prefix(r"\\?\Volume{")
+            .and_then(|rest| rest.split_once(r"}\"))
+        else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        if guid.len() != 36
+            || !guid.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        eprintln!(
+            "Disposition fixture host {}/{} local GUID NTFS",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        Ok(())
+    }
+
+    fn stamp(m: &cap_std::fs::Metadata) -> io::Result<(u64, u64, cap_std::time::SystemTime)> {
+        if !m.is_file()
+            || m.nlink() != 1
+            || WindowsMetadataExt::file_attributes(m) & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((m.dev(), m.ino(), m.modified()?))
+    }
+
+    fn named_stamp(dir: &Dir, leaf: &str) -> io::Result<(u64, u64, cap_std::time::SystemTime)> {
+        stamp(&dir.symlink_metadata(leaf)?)
+    }
+
+    fn open_exact(dir: &Dir, leaf: &str) -> io::Result<CapFile> {
+        assert_eq!(leaf, LEAF);
+        let before = named_stamp(dir, leaf)?;
+        if before.0 != dir.dir_metadata()?.dev() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut opt = OpenOptions::new();
+        opt.read(true)
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .follow(FollowSymlinks::No);
+        let source = dir.open_with(leaf, &opt)?;
+        if stamp(&source.metadata()?)? != before || named_stamp(dir, leaf)? != before {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(source)
+    }
+
+    fn require_completed(status: NTSTATUS) -> bool {
+        // This code runs only in a bounded, isolated synthetic child.
+        // Unexpected pending may still reference its buffers: never unwind.
+        if status == 0x103 {
+            std::process::abort();
+        }
+        eprintln!(
+            "Disposition fixture native NTSTATUS: 0x{:08x}",
+            status as u32
+        );
+        status == 0
+    }
+
+    fn delete_exact(source: CapFile) {
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let mut mode = FILE_MODE_INFORMATION::default();
+        // SAFETY: exact typed output and live source. Pending is fatal to
+        // this isolated child, before stack buffers can be reclaimed.
+        let status = unsafe {
+            NtQueryInformationFile(
+                source.as_raw_handle(),
+                &mut iosb,
+                ptr::addr_of_mut!(mode).cast(),
+                mem::size_of_val(&mode).try_into().unwrap(),
+                FileModeInformation,
+            )
+        };
+        assert!(require_completed(status));
+        assert_eq!(iosb.Information, mem::size_of_val(&mode));
+        assert_eq!(mode.Mode & (0x10 | 0x20), 0x20);
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+        assert_eq!(mem::size_of_val(&disposition), 1);
+        // SAFETY: the caller owns the validated exact source with DELETE;
+        // typed buffer remains live until completion. No target pathname.
+        let status = unsafe {
+            NtSetInformationFile(
+                source.as_raw_handle(),
+                &mut iosb,
+                ptr::addr_of!(disposition).cast(),
+                mem::size_of_val(&disposition).try_into().unwrap(),
+                FileDispositionInformation,
+            )
+        };
+        assert!(require_completed(status));
+        // The documented only legal next operation on this handle is close.
+        drop(source);
+    }
+
+    #[test]
+    #[ignore = "run only by the bounded exact synthetic parent"]
+    #[allow(clippy::exit, reason = "exact isolated child completion witness")]
+    fn exact_disposition_child() {
+        assert_eq!(std::env::var(CHILD).as_deref(), Ok("1"));
+        // No external root argument is accepted. The child creates all its
+        // own fixture contents. The ambient setup is not a production proof.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = crate::transcript::sessions_dir(root);
+        fs::create_dir_all(path.join(ATTACHMENT)).unwrap();
+        fs::write(path.join(LEAF), b"synthetic transcript").unwrap();
+        fs::write(path.join(EVENTS), b"synthetic events").unwrap();
+        fs::write(path.join(ATTACHMENT).join("data"), b"synthetic attachment").unwrap();
+        fs::write(path.join("independent"), b"independent").unwrap();
+        fs::File::create_new(path.join(GATE)).unwrap();
+        let dir = sessions(root).unwrap();
+        require_local_ntfs(&dir).unwrap();
+        let original = named_stamp(&dir, LEAF).unwrap();
+        let independent = named_stamp(&dir, "independent").unwrap();
+
+        // Existing real Windows writer sharing is tested, not a fabricated
+        // error. The synthetic gate is exclusive before the deletion probe.
+        let writer = crate::transcript::Transcript::try_open(root, ID).unwrap();
+        let mut gate_opt = OpenOptions::new();
+        gate_opt
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .follow(FollowSymlinks::No);
+        let gate = dir.open_with(GATE, &gate_opt).unwrap();
+        assert_eq!(
+            stamp(&gate.metadata().unwrap()).unwrap(),
+            named_stamp(&dir, GATE).unwrap()
+        );
+        let gate = gate.into_std();
+        gate.try_lock().unwrap();
+        let lease = ScopedLock(gate);
+        let err = open_exact(&dir, LEAF).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        assert_eq!(named_stamp(&dir, LEAF).unwrap(), original);
+        assert_eq!(fs::read(path.join(EVENTS)).unwrap(), b"synthetic events");
+        assert_eq!(
+            fs::read(path.join(ATTACHMENT).join("data")).unwrap(),
+            b"synthetic attachment"
+        );
+        eprintln!("Disposition fixture writer refusal before companion changes");
+        drop(writer);
+
+        // Hard-link aliases are not private files. Refusal must leave both
+        // names and their bytes untouched.
+        fs::hard_link(path.join(LEAF), path.join("alias")).unwrap();
+        assert_eq!(
+            open_exact(&dir, LEAF).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            fs::read(path.join("alias")).unwrap(),
+            b"synthetic transcript"
+        );
+        fs::remove_file(path.join("alias")).unwrap(); // fixture setup/control only
+        assert_eq!(named_stamp(&dir, LEAF).unwrap(), original);
+
+        // Test the reparse refusal with the very same name. This is a
+        // synthetic fixture transformation, not a proposed production move.
+        fs::rename(path.join(LEAF), path.join("saved")).unwrap();
+        std::os::windows::fs::symlink_file(path.join("independent"), path.join(LEAF)).unwrap();
+        assert!(dir.symlink_metadata(LEAF).unwrap().is_symlink());
+        assert_eq!(
+            open_exact(&dir, LEAF).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(named_stamp(&dir, "independent").unwrap(), independent);
+        fs::remove_file(path.join(LEAF)).unwrap(); // remove fixture link, not target
+        fs::rename(path.join("saved"), path.join(LEAF)).unwrap();
+        assert_eq!(named_stamp(&dir, LEAF).unwrap(), original);
+        eprintln!("Disposition fixture alias/reparse refusal");
+
+        let source = open_exact(&dir, LEAF).unwrap();
+        assert_eq!(stamp(&source.metadata().unwrap()).unwrap(), original);
+        delete_exact(source);
+        assert_eq!(
+            dir.symlink_metadata(LEAF).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(named_stamp(&dir, "independent").unwrap(), independent);
+        assert_eq!(fs::read(path.join("independent")).unwrap(), b"independent");
+        assert_eq!(fs::read(path.join(EVENTS)).unwrap(), b"synthetic events");
+        assert_eq!(
+            fs::read(path.join(ATTACHMENT).join("data")).unwrap(),
+            b"synthetic attachment"
+        );
+        assert_eq!(
+            set_location(root, ID, Location::Archived)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        eprintln!(
+            "Disposition fixture exact deletion; all companions and unrelated file preserved"
+        );
+        drop(lease);
+        drop(dir);
+        temp.close().unwrap();
+        std::process::exit(86);
+    }
+
+    #[test]
+    fn native_exact_disposition_isolated() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_archive::windows_disposition_prerequisite::exact_disposition_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    assert_eq!(status.code(), Some(86), "exact child completion");
+                    eprintln!("Windows disposition prerequisite child: exact exit 86");
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                outcome => {
+                    // Only this child is owned by the fixture. Never block
+                    // indefinitely in wait after a failed termination request.
+                    let kill = child.kill();
+                    let cleanup_deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        match child.try_wait() {
+                            Ok(None) if Instant::now() < cleanup_deadline => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            cleanup => panic!(
+                                "synthetic disposition child failed or timed out: {outcome:?}; kill {kill:?}; final reap observation {cleanup:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

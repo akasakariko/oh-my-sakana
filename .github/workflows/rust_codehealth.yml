@@ -469,3 +469,117 @@ jobs:
         }
     - name: Lint the Windows ${{ matrix.dir }} tests
       run: cargo clippy --locked --manifest-path ${{ matrix.dir }}/Cargo.toml --tests -- -D warnings
+
+  # DIAGNOSTIC ONLY (#173). Exact held-file disposition prerequisite; never merge.
+  diagnostic-archive-windows-disposition:
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: -C linker=rust-lld
+    needs: std_modules
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: cli
+        shared-key: windows-build
+        cache-bin: "false"
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Download std module components
+      uses: actions/download-artifact@v8
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    # Symlinks do not survive a Windows checkout; copy the components in.
+    - name: Copy embedded std modules
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+        Get-ChildItem "$env:RUNNER_TEMP/std-modules" -Directory | ForEach-Object {
+          $name = $_.Name
+          Copy-Item "$($_.FullName)/$name.wasm" "std_modules/$name/$name.wasm" -Force
+          # embedded_wasm entries are symlinks into std_modules; remove the
+          # link first or Copy-Item resolves it and copies a file onto itself.
+          Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+          Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+          Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+          Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+        }
+        if (!(Test-Path core/protocol -PathType Container)) {
+          Remove-Item core/protocol -Force
+          Copy-Item protocol core/protocol -Recurse
+        }
+    - name: Verify exact native Windows checkout and format
+      shell: pwsh
+      run: |
+        $rust = rustc -vV
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $rust | Write-Output
+        if ($env:RUNNER_OS -cne 'Windows' -or @($rust | Where-Object { $_ -ceq 'host: x86_64-pc-windows-msvc' }).Count -ne 1) {
+          throw "Expected a native x86_64 Windows host toolchain"
+        }
+        git rev-parse HEAD
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git ls-files --stage -- core/src/session_archive.rs .github/workflows/rust_codehealth.yml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo fmt --manifest-path core/Cargo.toml --check
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Verify exact Windows disposition prerequisite and child
+      shell: pwsh
+      run: |
+        $log = Join-Path $env:RUNNER_TEMP 'oms-archive-windows-disposition.log'
+        cargo test --color never --locked --manifest-path core/Cargo.toml --lib session_archive::windows_disposition_prerequisite:: -- --test-threads=1 --nocapture --color never 2>&1 | Tee-Object -FilePath $log
+        $code = $LASTEXITCODE
+        if ($code -ne 0) { exit $code }
+
+        $text = Get-Content -Raw -LiteralPath $log
+        $prefix = 'test session_archive::windows_disposition_prerequisite::'
+        $parent = [regex]::Escape("$($prefix)native_exact_disposition_isolated ...")
+        $ignored = [regex]::Escape("$($prefix)exact_disposition_child ... ignored, run only by the bounded exact synthetic parent")
+        $summary = '(?m)^test result: ok\. 1 passed; 0 failed; 1 ignored; 0 measured; [0-9]+ filtered out; finished in [^\r\n]+\r?$'
+        $outerCount = '(?m)^running 2 tests\r?$'
+        $innerCount = '(?m)^running 1 test\r?$'
+        if ([regex]::Matches($text, $parent).Count -ne 1 -or
+            [regex]::Matches($text, $ignored).Count -ne 1 -or
+            [regex]::Matches($text, $summary).Count -ne 1 -or
+            [regex]::Matches($text, $outerCount).Count -ne 1 -or
+            [regex]::Matches($text, $innerCount).Count -ne 1) {
+          throw "Expected exactly one native parent, one ignored top-level child, and one actually invoked child"
+        }
+
+        $markers = @(
+          'Disposition fixture host windows/x86_64 local GUID NTFS',
+          'Disposition fixture writer refusal before companion changes',
+          'Disposition fixture alias/reparse refusal',
+          'Disposition fixture exact deletion; all companions and unrelated file preserved',
+          'Windows disposition prerequisite child: exact exit 86'
+        )
+        foreach ($marker in $markers) {
+          if ([regex]::Matches($text, [regex]::Escape($marker)).Count -ne 1) {
+            throw "Missing or duplicate native control: $marker"
+          }
+        }
+        $nativePrefix = [regex]::Escape('Disposition fixture native NTSTATUS: ')
+        $nativeSuccess = [regex]::Escape('Disposition fixture native NTSTATUS: 0x00000000')
+        if ([regex]::Matches($text, $nativePrefix).Count -ne 2 -or
+            [regex]::Matches($text, $nativeSuccess).Count -ne 2) {
+          throw "Expected exactly two completed native success statuses (mode query and disposition)"
+        }
+        if ($text.Contains('synthetic disposition child failed or timed out') -or
+            $text.Contains('final reap observation')) {
+          throw "Synthetic child cleanup outcome was not a confirmed exact completion"
+        }
+        git diff --exit-code -- core/src/session_archive.rs .github/workflows/rust_codehealth.yml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Output 'Verified exact native local GUID NTFS disposition prerequisite: 1 parent passed, 1 ignored top-level child, 1 exact owned child exit 86.'
