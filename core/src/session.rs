@@ -3728,7 +3728,7 @@ mod tests {
     const DISPOSITION_PROBE_TOOL: &str = "dispatch_disposition_probe";
     const DISPOSITION_PROBE_MODULE: &str = "@test/dispatch-disposition-probe";
 
-    fn register_dispatch_disposition_probe() -> Arc<Mutex<Vec<String>>> {
+    fn register_dispatch_disposition_middleware() {
         use crate::middleware::{
             Middleware, MiddlewareAction, MiddlewareEventPayload, MiddlewareState,
             MiddlewareTurnContext, POINT_TOOL_BEFORE_EXECUTE,
@@ -3795,6 +3795,10 @@ mod tests {
             }
         }
         crate::middleware::register_builtin_middleware(Gate).unwrap();
+    }
+
+    fn register_dispatch_disposition_probe() -> Arc<Mutex<Vec<String>>> {
+        register_dispatch_disposition_middleware();
         let invocations = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&invocations);
         let spec = serde_json::from_value(serde_json::json!({
