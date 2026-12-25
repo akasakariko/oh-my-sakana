@@ -262,9 +262,10 @@ impl Runtime {
 
     /// Paint either the borrowed alternate-screen tool view or one inline chat
     /// frame (unless a resize debounce is holding repaints).
-    fn draw(&mut self) -> Result<()> {
+    async fn draw(&mut self) -> Result<()> {
         match (self.app.tool_view_open(), self.alt.is_some()) {
             (true, false) => {
+                self.app.cancel_auto_copy().await?;
                 // Wipe the tail before the alt screen takes over; returning
                 // from Ctrl+O repaints it cleanly from the same row.
                 self.erase_classic_tail()?;
@@ -385,7 +386,9 @@ impl Runtime {
             .app
             .feedback_deadline()
             .map(tokio::time::Instant::from_std);
+        let copy_active = self.app.auto_copy_active();
         tokio::select! {
+            () = self.app.finish_auto_copy(), if copy_active => {},
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
                     // Once the user starts working, a late network response must
@@ -518,6 +521,8 @@ impl Runtime {
     /// Do what the app asked for; each of these needs the terminal or the
     /// conversation, which this loop owns.
     async fn handle(&mut self, request: Request) -> Result<()> {
+        // Requests may transfer the terminal or change session ownership.
+        self.app.cancel_auto_copy().await?;
         match request {
             // A permission-mode change or a `/model` pick: rebuild the
             // conversation, keeping the session id so the transcript context
@@ -1213,6 +1218,7 @@ impl Runtime {
         let Some(request) = self.convo.mcp_approval() else {
             return Ok(());
         };
+        self.app.cancel_auto_copy().await?;
         self.erase_classic_tail()?;
         let result = super::mcp_approval::review(&self.convo, request, &mut self.term_rx).await;
         self.invalidate_chat();
@@ -1230,7 +1236,7 @@ impl Runtime {
                 return Ok(());
             }
             self.review_mcp().await?;
-            self.draw()?;
+            self.draw().await?;
             progress::set(self.app.is_busy());
             status::set(self.app.status());
             self.advertise_resume();
@@ -1252,7 +1258,8 @@ impl Runtime {
     /// on the quitting event flush here), then the terminal restore.
     /// Best-effort: a dying stdout must not skip the restore. Returns the
     /// app for the exit notes.
-    fn shutdown(mut self) -> App {
+    async fn shutdown(mut self) -> App {
+        let _ = self.app.cancel_auto_copy().await;
         if self.alt.is_some() {
             self.close_alt();
         }
@@ -1595,7 +1602,7 @@ pub(crate) async fn run(
     if rt.app.should_quit && rt.advertised.is_some() {
         program_resume::withdraw();
     }
-    let app = rt.shutdown();
+    let app = rt.shutdown().await;
     for note in app.exit_notes() {
         eprintln!("{note}");
     }

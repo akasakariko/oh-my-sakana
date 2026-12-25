@@ -19,7 +19,8 @@ pub(in crate::tui) fn draw_fullscreen(app: &mut App, frame: &mut Frame<'_>) {
 
     let tail_height = app.fullscreen_tail_height(width, height);
     let chat = height.saturating_sub(tail_height);
-    for (y, mut line) in app.fullscreen_rows(width, chat).into_iter().enumerate() {
+    for (y, (original, selected)) in app.selection_frame(width, chat).enumerate() {
+        let mut line = original.clone();
         // Markdown spans carry inline-only OSC metadata. Ratatui paints the
         // visible label, not the hidden URL embedded in the source span.
         for span in &mut line.spans {
@@ -33,6 +34,13 @@ pub(in crate::tui) fn draw_fullscreen(app: &mut App, frame: &mut Frame<'_>) {
         Paragraph::new(line)
             .style(style)
             .render(row, frame.buffer_mut());
+        if let Some(cols) = selected {
+            for x in cols {
+                if let Some(cell) = frame.buffer_mut().cell_mut((area.x + x as u16, row.y)) {
+                    cell.modifier.insert(ratatui::style::Modifier::REVERSED);
+                }
+            }
+        }
     }
 
     let cursor = if tail_height <= height {

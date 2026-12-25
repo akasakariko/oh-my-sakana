@@ -1,12 +1,14 @@
 //! Display-only scrollback for the alternate screen. The classic renderer
 //! keeps its independent native delivery watermark.
 
+use crate::tui::row::Row;
 use std::ops::Range;
 
 use ratatui::text::Line;
 
-use super::super::{markdown, ui};
-use super::{op::Operation, transcript::live_text_line, App, Block};
+use super::super::{markdown, theme};
+use super::{op::Operation, transcript::reply_gutter, App, Block};
+use ratatui::style::Style;
 
 /// The top row in settled history, the held preview, or its later live tail.
 #[derive(Clone, Copy)]
@@ -50,7 +52,7 @@ impl ProseOffset {
         })
     }
 
-    fn capture(block: usize, row: usize, rows: &[Line<'static>]) -> Option<Self> {
+    fn capture(block: usize, row: usize, rows: &[Row]) -> Option<Self> {
         Self::body(rows.get(row)?).next()?;
         let mut payload = String::new();
         let mut byte = 0;
@@ -67,7 +69,7 @@ impl ProseOffset {
         })
     }
 
-    fn matching_row(&self, rows: &[Line<'static>]) -> Option<usize> {
+    fn matching_row(&self, rows: &[Row]) -> Option<usize> {
         let mut original = self.payload.chars();
         let mut byte = 0;
         let mut matching = None;
@@ -91,16 +93,16 @@ impl ProseOffset {
 /// this is held, not rebuilt from the changing turn or the final Markdown.
 #[derive(Default)]
 struct LiveFrame {
-    rows: Vec<Line<'static>>,
+    rows: Vec<Row>,
     fixed: usize,
     text: Option<(String, bool)>,
     starts: Vec<(usize, usize)>,
 }
 
 impl LiveFrame {
-    fn new(mut cards: Vec<Line<'static>>, text: Option<(String, bool)>, width: u16) -> Self {
+    fn new(mut cards: Vec<Row>, text: Option<(String, bool)>, width: u16) -> Self {
         if text.is_some() {
-            cards.push(Line::raw(""));
+            cards.push(Row::from(Line::raw("")));
         }
         let mut frame = Self {
             fixed: cards.len(),
@@ -121,10 +123,15 @@ impl LiveFrame {
         let wrap = usize::from(width).saturating_sub(2).max(1);
         for (line, source) in text.split('\n').enumerate() {
             let mut byte = 0;
-            for row in markdown::wrap_plain(&ui::printable(source), wrap) {
+            for row in markdown::preserved_rows(source, wrap, Style::default().fg(theme::ink())) {
                 self.starts.push((line, byte));
-                byte += row.len();
-                self.rows.push(live_text_line(row, opens));
+                byte += row
+                    .line
+                    .spans
+                    .iter()
+                    .map(|s| s.content.len())
+                    .sum::<usize>();
+                self.rows.push(row.gutter(reply_gutter(opens)));
                 opens = false;
             }
         }
@@ -156,13 +163,13 @@ impl LiveFrame {
 #[derive(Default)]
 struct Settled {
     range: Range<usize>,
-    rows: Vec<Line<'static>>,
+    rows: Vec<Row>,
     /// (source block index, first rendered row). Empty blocks add no entry.
     blocks: Vec<(usize, usize)>,
 }
 
 impl Settled {
-    fn block_rows(&self, block: usize) -> Option<&[Line<'static>]> {
+    fn block_rows(&self, block: usize) -> Option<&[Row]> {
         let i = self
             .blocks
             .binary_search_by_key(&block, |&(at, _)| at)
@@ -261,7 +268,7 @@ impl Scrollback {
         }
     }
 
-    fn settled_block_rows(&self, block: usize) -> Option<&[Line<'static>]> {
+    fn settled_block_rows(&self, block: usize) -> Option<&[Row]> {
         self.prior
             .iter()
             .map(|band| &band.settled)
@@ -333,7 +340,7 @@ impl Scrollback {
         Anchor::Later(self.later_live.anchor_for(top))
     }
 
-    fn rows(&self) -> impl Iterator<Item = &Line<'static>> {
+    fn rows(&self) -> impl Iterator<Item = &Row> {
         self.prior
             .iter()
             .flat_map(|band| band.settled.rows.iter().chain(&band.live.rows))
@@ -369,6 +376,13 @@ impl App {
     pub(in crate::tui) fn set_fullscreen(&mut self, enabled: bool) {
         if enabled != self.fullscreen.is_some() {
             self.fullscreen = enabled.then(Scrollback::default);
+            self.selection = if enabled {
+                super::selection::Selection::new(super::selection::CopyOnSelect::load())
+            } else {
+                Default::default()
+            };
+            self.prompt_mouse.invalidate();
+            self.composer.deselect();
         }
     }
 
@@ -437,7 +451,7 @@ impl App {
         let end = self.current_settled().max(from);
         let mut later_from = from;
         let mut live = self.live_transcript_text();
-        let mut cards = self.live_card_lines(width);
+        let mut cards = self.live_card_rows(width);
 
         if let Some((held, _)) = &mut view.live.text {
             let candidate = if from < end {
@@ -507,7 +521,7 @@ impl App {
                 reflow,
             );
             view.live = LiveFrame::new(
-                self.live_card_lines(width),
+                self.live_card_rows(width),
                 self.live_transcript_text(),
                 width,
             );
@@ -550,11 +564,11 @@ impl App {
         self.fullscreen = Some(view);
     }
 
-    pub(in crate::tui) fn fullscreen_rows(
+    pub(in crate::tui) fn fullscreen_selectable_rows(
         &mut self,
         width: u16,
         height: u16,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<Row> {
         let Some(view) = &mut self.fullscreen else {
             return Vec::new();
         };
@@ -568,6 +582,20 @@ impl App {
             .skip(view.top_row())
             .take(view.height)
             .cloned()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+impl App {
+    pub(in crate::tui) fn fullscreen_rows(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> Vec<Line<'static>> {
+        self.fullscreen_selectable_rows(width, height)
+            .into_iter()
+            .map(|r| r.line)
             .collect()
     }
 }
