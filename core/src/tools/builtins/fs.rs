@@ -344,7 +344,7 @@ fn native_file_writer() -> Arc<ToolImpl> {
     Arc::clone(&WRITER)
 }
 
-pub(crate) fn is_native_file_writer(implementation: &Arc<ToolImpl>) -> bool {
+pub fn is_native_file_writer(implementation: &Arc<ToolImpl>) -> bool {
     Arc::ptr_eq(implementation, &native_file_writer())
 }
 
@@ -353,7 +353,7 @@ pub(crate) fn is_native_file_writer(implementation: &Arc<ToolImpl>) -> bool {
 /// not prove different bytes, current inode identity or authority for a
 /// subsequent action.
 #[cfg(test)]
-pub(crate) struct NativeWriteCommit(());
+pub struct NativeWriteCommit(());
 
 async fn write_file(args: crate::tools::tooldefs::ToolArgs) -> anyhow::Result<ToolOutput> {
     #[cfg(test)]

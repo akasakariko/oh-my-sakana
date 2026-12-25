@@ -151,7 +151,7 @@ async fn write_policy_and_disabled_tool_fail_without_commit_observation() {
 async fn failed_atomic_replacement_does_not_mint_commit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(FIXTURE_NAME);
-    std::fs::create_dir(&path).unwrap();
+    create_fresh_fixture_dir(&path);
     std::fs::write(path.join("keep"), "old").unwrap();
     let (session, mut events) = session(
         dir.path(),
@@ -296,7 +296,13 @@ impl Middleware for Gate {
                     _ => Vec::new(),
                 }
             }
-            _ => Vec::new(),
+            MiddlewareEventPayload::TurnStartPayload(_)
+            | MiddlewareEventPayload::TurnEndPayload(_)
+            | MiddlewareEventPayload::TurnCancelPayload(_)
+            | MiddlewareEventPayload::ModelBeforeCallPayload(_)
+            | MiddlewareEventPayload::ModelAfterResponsePayload(_)
+            | MiddlewareEventPayload::ToolBeforeExecutePayload(_)
+            | MiddlewareEventPayload::ToolAfterExecutePayload(_) => Vec::new(),
         };
         Box::pin(async move { actions })
     }
@@ -621,7 +627,13 @@ impl Middleware for SelectionGate {
                     _ => {}
                 }
             }
-            _ => {}
+            MiddlewareEventPayload::TurnStartPayload(_)
+            | MiddlewareEventPayload::TurnEndPayload(_)
+            | MiddlewareEventPayload::TurnCancelPayload(_)
+            | MiddlewareEventPayload::ModelBeforeCallPayload(_)
+            | MiddlewareEventPayload::ModelAfterResponsePayload(_)
+            | MiddlewareEventPayload::ToolBeforeExecutePayload(_)
+            | MiddlewareEventPayload::ToolAfterExecutePayload(_) => {}
         }
         Box::pin(async move { actions })
     }
@@ -657,6 +669,7 @@ async fn native_write_identity_isolated_child() {
         let native_impl = registry
             .get_impl("write_file", &activation, &services)
             .unwrap();
+        drop(registry);
         (native_spec, native_impl)
     };
     assert!(crate::tools::builtins::is_native_file_writer(&native_impl));
@@ -765,8 +778,8 @@ pub(super) async fn run_isolated_child(test_name: &str, mode: &str, sentinel: &s
     let err = logs.path().join("stderr");
     let home = logs.path().join("home");
     let temp = logs.path().join("tmp");
-    std::fs::create_dir(&home).unwrap();
-    std::fs::create_dir(&temp).unwrap();
+    create_fresh_fixture_dir(&home);
+    create_fresh_fixture_dir(&temp);
     // Do not inherit model credentials, fixture selectors, config locations,
     // or policy overrides. The absolute retained libtest binary needs no PATH.
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
@@ -817,6 +830,23 @@ pub(super) async fn run_isolated_child(test_name: &str, mode: &str, sentinel: &s
         1,
         "{stderr}"
     );
-    // Expose only the verified result/constant marker, never child log data.
+    report_isolated_success(mode, sentinel);
+}
+
+/// Require a genuinely new directory, rather than accepting a collision.
+#[allow(
+    clippy::create_dir,
+    reason = "Fixture directory creation must fail on an existing path"
+)]
+fn create_fresh_fixture_dir(path: &Path) {
+    std::fs::create_dir(path).unwrap();
+}
+
+/// Expose only the verified result/constant marker, never child log data.
+#[allow(
+    clippy::print_stdout,
+    reason = "Verified fixture marker must reach libtest output"
+)]
+fn report_isolated_success(mode: &str, sentinel: &str) {
     println!("isolated {mode}: 1 passed; 0 failed; 0 ignored; {sentinel}");
 }

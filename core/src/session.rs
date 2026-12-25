@@ -2062,13 +2062,7 @@ impl Session {
         let client = self.agent_state.client();
         let native_model = client.native_model_binding().zip(client.model_id());
         let requested_shell = native_shell_request(&call, native_model.is_some());
-        let ToolGateResult {
-            blocked_output,
-            read_receipt,
-            native_write_gate,
-            #[cfg(test)]
-            write_observation,
-        } = self.gate_tool(id, &mut call).await;
+        let mut gate = self.gate_tool(id, &mut call).await;
 
         let mut details = self.emit_tool_begin(id, &call);
         // The model must see the outcome paired with the call it actually made,
@@ -2082,19 +2076,14 @@ impl Session {
         // overflow the next model request.
         let max_bytes = self.tool_output_max_bytes();
         let mut disposition = ToolRunDisposition::MiddlewareIntercepted;
+        let blocked_output = gate.blocked_output.take();
         let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
             cap_tool_output(&mut output, max_bytes);
             (output, exit_code, Vec::new())
         } else {
             let mut prior_edits = Vec::new();
             let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
-            turn.shell_return.clone_from(&shell_return);
-            turn.read_receipt.clone_from(&read_receipt);
-            turn.native_write_gate = native_write_gate;
-            #[cfg(test)]
-            {
-                turn.write_commit_capture = write_observation.capture();
-            }
+            gate.bind_turn(&mut turn, shell_return.as_ref());
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
                 .dispatch_in_turn(
@@ -2145,12 +2134,12 @@ impl Session {
                 )
                 .await;
             observed_native_read = native_read_is_observed(
-                read_receipt.as_deref(),
+                gate.read_receipt.as_deref(),
                 &after,
                 success && image_notice.is_none() && media.is_empty() && !cancel.is_cancelled(),
             );
             #[cfg(test)]
-            if write_observation.settled(
+            if gate.write_observation.settled(
                 &after,
                 success && image_notice.is_none() && media.is_empty(),
                 cancel,
@@ -2747,6 +2736,23 @@ struct ToolGateResult {
     native_write_gate: Option<crate::agent::NativeWriteGate>,
     #[cfg(test)]
     write_observation: NativeWriteObservation,
+}
+
+impl ToolGateResult {
+    /// Transfer the one-use gate binding only into a dispatched turn.
+    fn bind_turn(
+        &mut self,
+        turn: &mut ToolTurn,
+        shell_return: Option<&Arc<std::sync::OnceLock<ShellProcessObservation>>>,
+    ) {
+        turn.shell_return = shell_return.cloned();
+        turn.read_receipt.clone_from(&self.read_receipt);
+        turn.native_write_gate = self.native_write_gate.take();
+        #[cfg(test)]
+        {
+            turn.write_commit_capture = self.write_observation.capture();
+        }
+    }
 }
 
 fn native_read_is_observed(
@@ -3777,7 +3783,13 @@ mod tests {
                             _ => Vec::new(),
                         }
                     }
-                    _ => Vec::new(),
+                    MiddlewareEventPayload::TurnStartPayload(_)
+                    | MiddlewareEventPayload::TurnEndPayload(_)
+                    | MiddlewareEventPayload::TurnCancelPayload(_)
+                    | MiddlewareEventPayload::ModelBeforeCallPayload(_)
+                    | MiddlewareEventPayload::ModelAfterResponsePayload(_)
+                    | MiddlewareEventPayload::ToolBeforeExecutePayload(_)
+                    | MiddlewareEventPayload::ToolAfterExecutePayload(_) => Vec::new(),
                 };
                 Box::pin(async move { actions })
             }
