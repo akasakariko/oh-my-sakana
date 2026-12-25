@@ -221,6 +221,8 @@ impl App {
         area: Rect,
         screen_height: u16,
     ) -> Option<Position> {
+        self.prompt_mouse
+            .set_offset(-i32::from(area.height.saturating_sub(screen_height)));
         let width = area.width;
         let mut activity = self.activity_lines(width);
         if activity[0].spans.is_empty() {
@@ -285,6 +287,7 @@ impl App {
         // The modal stands in for the palette, the composer and the status
         // line. Only the side question's editor has its own real cursor.
         if let Some(modal) = &self.modal {
+            self.prompt_mouse.invalidate();
             let chunks =
                 Layout::vertical([Constraint::Length(live.len() as u16), Constraint::Min(0)])
                     .split(area);
@@ -462,14 +465,17 @@ impl App {
 
         if let Some(search) = &mut self.history_search {
             // The visible editor is the history query, not the draft.
+            self.prompt_mouse.invalidate();
             return search.render(&self.history, buf, area);
         }
 
         let caret = Span::styled("› ", Style::default().fg(theme::brand()));
         if area.is_empty() {
+            self.prompt_mouse.invalidate();
             return None;
         }
         if self.composer.is_empty() {
+            self.prompt_mouse.invalidate();
             // Short screens have no dedicated shortcut row. Keep explicit
             // sign-in and destructive-action notices visible on those screens.
             let hint = if compact_footer {
@@ -495,6 +501,9 @@ impl App {
             .max((cursor_row + 1).saturating_sub(visible))
             .min(rows.len().saturating_sub(visible));
         self.composer_top = top;
+        if self.fullscreen.is_some() {
+            self.prompt_mouse.frame(area, &rows, top);
+        }
 
         // The first row carries the caret; the rest indent to match.
         let ink = Style::default().fg(theme::ink());
@@ -525,6 +534,28 @@ impl App {
             })
             .collect();
         Paragraph::new(lines).render(area, buf);
+
+        // Paint only glyph cells of the draft, never the two-column marker.
+        // A selected explicit newline gets one highlighted trailing cell;
+        // a soft wrap is not a character and adds nothing to the selection.
+        if let Some(selected) = self.composer.selection() {
+            for (dy, row) in rows.iter().skip(top).take(visible).enumerate() {
+                let start = selected.start.max(row.start);
+                let end = selected.end.min(row.end);
+                if start > end {
+                    continue;
+                }
+                let col = |i| 2 + super::composer::cols(&self.composer.text[row.start..i]);
+                let newline =
+                    selected.contains(&row.end) && self.composer.text[row.end..].starts_with('\n');
+                for x in col(start)..(col(end) + usize::from(newline)).min(usize::from(area.width))
+                {
+                    if let Some(cell) = buf.cell_mut((area.x + x as u16, area.y + dy as u16)) {
+                        cell.modifier.insert(Modifier::REVERSED);
+                    }
+                }
+            }
+        }
 
         // Real terminal cursor at the composer offset (caret and continuation
         // indent are both 2 columns, so the base column is constant). The

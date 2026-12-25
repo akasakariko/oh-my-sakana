@@ -294,13 +294,13 @@ fn close_modal(kind: ModalScreen) {
 
 #[cfg(not(windows))]
 fn set_mouse_capture(stdout: &mut impl Write, enable: bool) -> io::Result<()> {
-    // Normal button tracking includes wheel steps. SGR encodes coordinates
-    // without the legacy limits. Unlike crossterm's all-motion mode this does
-    // not flood the input queue as the pointer moves or drags.
+    // Button-event tracking includes wheels and button-held drags. SGR encodes coordinates
+    // without the legacy limits. Unlike crossterm's all-motion mode this never
+    // requests movement reports while no button is held.
     stdout.write_all(if enable {
-        b"\x1b[?1000h\x1b[?1006h"
+        b"\x1b[?1002h\x1b[?1006h"
     } else {
-        b"\x1b[?1006l\x1b[?1000l"
+        b"\x1b[?1006l\x1b[?1002l"
     })?;
     stdout.flush()
 }
@@ -833,8 +833,8 @@ mod tests {
         let enter = open.find("\x1b[?1049h").unwrap();
         assert!(enter < open.find("\x1b[>1u").unwrap());
         assert!(open.contains("\x1b[?2004h") && open.contains("\x1b[?1006h"));
-        assert!(open.contains("\x1b[?1000h"));
-        for unwanted in ["\x1b[?1002h", "\x1b[?1003h"] {
+        assert!(open.contains("\x1b[?1002h"));
+        for unwanted in ["\x1b[?1000h", "\x1b[?1003h"] {
             assert!(!open.contains(unwanted));
         }
 
@@ -894,7 +894,11 @@ mod tests {
         let leave = out.find("\x1b[?1049l").unwrap();
         assert!(out.find("\x1b[>1u").unwrap() < enter);
         assert!(enter < leave && leave < out.find("\x1b[<1u").unwrap());
-        assert!(!out.contains("\x1b[?1000") && !out.contains("\x1b[?1006"));
+        assert!(
+            !out.contains("\x1b[?1000")
+                && !out.contains("\x1b[?1002")
+                && !out.contains("\x1b[?1006")
+        );
     }
 
     /// Leaving the alternate screen emits `CSI ? 1049 l` (`DECRST 1049`),
@@ -913,7 +917,7 @@ mod tests {
             .unwrap();
         let entered = String::from_utf8(entered).unwrap();
         assert_eq!(entered, "\x1b[?1049h");
-        assert!(!entered.contains("\x1b[?1000h") && !entered.contains("\x1b[?1006h"));
+        assert!(!entered.contains("\x1b[?1002h") && !entered.contains("\x1b[?1006h"));
 
         modes.leave_alt(&mut Refusing);
 

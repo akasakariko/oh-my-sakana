@@ -278,6 +278,8 @@ def check_launch(binary, emulator, classic=False):
         start = ui.wait(caret_has("Ask OMS"), "render the empty composer")
         if classic:
             assert start["type"] == "normal" and ALT_ENTER not in ui.wire, start
+            assert not re.search(rb"\x1b\[\?(?:1000|1002|1003|1006)h", ui.wire), (
+                "classic must leave mouse selection to the terminal", start)
             assert all(any(line in row for row in start["history"] + start["live"]) for line in SHELL)
         else:
             assert start["type"] == "alternate" and ALT_ENTER in ui.wire, (
@@ -700,7 +702,8 @@ def check_mixed_tty(binary):
                 assert painted, ("mixed TTY classic startup frame", redirected, len(wire))
                 if require_exit:
                     assert sent and not active, ("mixed TTY /exit on Linux", redirected, len(wire))
-                forbidden = (ALT_ENTER, ALT_LEAVE, b"\x1b[?1000h", b"\x1b[?1003h", b"\x1b[?1006h")
+                forbidden = (ALT_ENTER, ALT_LEAVE, b"\x1b[?1000h", b"\x1b[?1002h",
+                             b"\x1b[?1003h", b"\x1b[?1006h")
                 assert not any(seq in wire for seq in forbidden), (
                     "redirection activated fullscreen or mouse mode", redirected,
                 )

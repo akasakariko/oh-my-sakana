@@ -84,7 +84,7 @@ def exercise(exe, case, temp):
                 assert b"SYNTHETIC_WORKER_PANIC" not in output, "worker panic leaked to the terminal"
                 assert b"AFTER_WORKER_STDERR" not in output, "worker stole stderr from the log"
                 live = output.split(b"BEFORE_WORKER", 1)[1]
-                assert all(seq not in live for seq in (ALT_LEAVE, b"\x1b[?1006l", b"\x1b[?1000l", b"\x1b[?2004l", b"\x1b[<1u"))
+                assert all(seq not in live for seq in (ALT_LEAVE, b"\x1b[?1006l", b"\x1b[?1002l", b"\x1b[?1000l", b"\x1b[?2004l", b"\x1b[<1u"))
                 os.write(master, b"x")
                 checked = True
         else:
@@ -93,6 +93,10 @@ def exercise(exe, case, temp):
         check_restored(before, termios.tcgetattr(slave), case)
         log = (pathlib.Path(temp) / "cli-log.txt").read_bytes()
         assert b"\x1b[?1049h" in output and ALT_LEAVE in output
+        if case != "picker":
+            # The fullscreen RawGuard, unlike the standalone picker, owns both modes.
+            before_leave = output.split(ALT_LEAVE, 1)[0]
+            assert b"\x1b[?1006l" in before_leave and b"\x1b[?1002l" in before_leave, output
         if case == "worker":
             assert checked and proc.returncode == 0, output
             assert b"SYNTHETIC_WORKER_PANIC" in log and b"AFTER_WORKER_STDERR" in log

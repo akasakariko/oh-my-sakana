@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::tui::row::{Join, Row};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -80,21 +81,21 @@ pub(in crate::tui) fn short_id(id: &str) -> String {
 /// `opens_reply` is whether an assistant block is the first of its reply: a
 /// streamed reply commits one block per paragraph, and only the first
 /// carries the reply marker.
-fn render_block(
+fn render_block_rows(
     block: &Block,
     opens_reply: bool,
     width: u16,
     recent: &[(String, String)],
     cwd: &Path,
-) -> Vec<Line<'static>> {
-    let mut out = vec![Line::raw("")];
+) -> Vec<Row> {
+    let mut out = vec![Row::from(Line::raw(""))];
     match block {
         Block::Banner => {
-            out.extend(banner::render(
-                width as usize,
-                Some(crate::update::VERSION),
-                recent,
-            ));
+            out.extend(
+                banner::render(width as usize, Some(crate::update::VERSION), recent)
+                    .into_iter()
+                    .map(Row::from),
+            );
         }
         Block::User(text) => {
             // Every user line carries the brand gutter bar, so the user's
@@ -110,39 +111,36 @@ fn render_block(
                 Style::default().fg(theme::brand_soft()),
             );
             for l in text.split('\n') {
-                for row in markdown::wrap_plain(&ui::printable(l), wrap_w) {
-                    out.push(Line::from(vec![gutter.clone(), Span::styled(row, style)]));
-                }
+                out.extend(
+                    markdown::preserved_rows(l, wrap_w, style)
+                        .map(|row| row.gutter(gutter.clone())),
+                );
             }
         }
         Block::PlanPreview(text) => {
             let width = usize::from(width).max(1);
             let style = Style::default().fg(theme::ink());
-            for row in markdown::wrap_words("· Review the exact text to implement:", width) {
-                out.push(Line::from(Span::styled(
-                    row,
-                    Style::default().fg(theme::dim()),
-                )));
-            }
+            out.extend(markdown::preserved_rows(
+                "· Review the exact text to implement:",
+                width,
+                Style::default().fg(theme::dim()),
+            ));
             for line in text.split('\n') {
-                for row in markdown::wrap_plain(&ui::printable(line), width) {
-                    out.push(Line::from(Span::styled(row, style)));
-                }
+                out.extend(markdown::preserved_rows(line, width, style));
             }
         }
         Block::Assistant(text) => {
             // Markdown wraps to the width left of the 2-col gutter; the
             // reply marker takes the gutter of the first row.
             let w = (width as usize).saturating_sub(2).max(1);
-            let lines = markdown::render(text, w);
+            let lines = markdown::render_rows(text, w);
             if lines.is_empty() {
                 // A comment-only block (a reply's trailing pragma) paints no
                 // row, not even the separator.
                 return Vec::new();
             }
-            for (i, mut line) in lines.into_iter().enumerate() {
-                line.spans.insert(0, reply_gutter(opens_reply && i == 0));
-                out.push(line);
+            for (i, line) in lines.into_iter().enumerate() {
+                out.push(line.gutter(reply_gutter(opens_reply && i == 0)));
             }
         }
         Block::Tool {
@@ -155,7 +153,8 @@ fn render_block(
         } => {
             // The exit code isn't passed separately: the card reads it off
             // the bash output's first line.
-            out.extend(tool_card(
+            let mut tabs = Vec::new();
+            let lines = with_tool_card(
                 tool,
                 args,
                 Some(output),
@@ -164,7 +163,9 @@ fn render_block(
                 width as usize,
                 Detail::Row,
                 cwd,
-            ));
+                |view| toolcard::render_with_tabs(view, Some(&mut tabs)),
+            );
+            out.extend(selectable_card_with_metadata(lines, width, tabs));
         }
         Block::WebSearch {
             action,
@@ -176,23 +177,90 @@ fn render_block(
             } else {
                 CardStatus::Ok
             };
-            out.extend(search_row(action.as_ref(), status, *duration, width));
+            out.extend(selectable_card(
+                search_row(action.as_ref(), status, *duration, width),
+                width,
+            ));
         }
         // Notices wrap too — error messages can be long, and clipped
         // columns in scrollback are unrecoverable.
         Block::Notice(notice) => out.extend(notice.render(width as usize)),
         Block::Raw(text) | Block::Stopped(text) => {
             for l in text.split('\n') {
-                for row in markdown::wrap_words(l, (width as usize).max(1)) {
-                    out.push(Line::from(Span::styled(
-                        row,
-                        Style::default().fg(theme::dim()),
-                    )));
+                for (join, row) in markdown::word_rows(l, (width as usize).max(1)) {
+                    out.push(Row::new(
+                        Line::from(Span::styled(row, Style::default().fg(theme::dim()))),
+                        join,
+                        0,
+                    ));
                 }
             }
         }
     }
     out
+}
+
+fn selectable_card_with_metadata(
+    lines: Vec<Line<'static>>,
+    width: u16,
+    metadata: toolcard::TabRows,
+) -> impl Iterator<Item = Row> {
+    let mut metadata = metadata.into_iter().peekable();
+    selectable_card(lines, width)
+        .enumerate()
+        .map(move |(i, mut row)| {
+            if let Some((_, prefix, fragments)) = metadata.next_if(|(at, _, _)| *at == i) {
+                if let Some(prefix) = prefix {
+                    row.prefix = prefix;
+                }
+                row.tabs = fragments;
+            }
+            row
+        })
+}
+
+fn selectable_card(lines: Vec<Line<'static>>, width: u16) -> impl Iterator<Item = Row> {
+    lines
+        .into_iter()
+        .enumerate()
+        .map(move |row| tool_transcript_row(row, width))
+}
+
+/// A folded tool header is one clipped row; each output row after it
+/// starts with a display-only gutter. Do not include it when copying text.
+fn tool_transcript_row((i, line): (usize, Line<'static>), width: u16) -> Row {
+    let width = usize::from(width);
+    let marker = theme::call_marker(width);
+    let prefix = if i == 0 {
+        marker.indent.len().min(width)
+    } else if width >= 4 {
+        marker.indent.len()
+    } else {
+        // Tiny inline diffs drop the rail to show code. Plain output and
+        // file headers still have a rail (possibly clipped to just "│").
+        line.spans.first().map_or(0, |s| {
+            if s.content.starts_with(marker.rail) || (width == 1 && s.content == "│") {
+                marker.indent.len().min(width)
+            } else {
+                0
+            }
+        })
+    };
+    Row::new(line, Join::Newline, prefix)
+}
+
+#[cfg(test)]
+fn render_block(
+    block: &Block,
+    opens: bool,
+    width: u16,
+    recent: &[(String, String)],
+    cwd: &Path,
+) -> Vec<Line<'static>> {
+    render_block_rows(block, opens, width, recent, cwd)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
 }
 
 /// A provider web search as an activity row: the action's name and input.
@@ -230,6 +298,31 @@ pub(super) fn tool_card(
     detail: Detail,
     cwd: &Path,
 ) -> Vec<Line<'static>> {
+    with_tool_card(
+        tool,
+        args,
+        result,
+        status,
+        duration,
+        width,
+        detail,
+        cwd,
+        toolcard::render,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_tool_card<T>(
+    tool: &str,
+    args: &str,
+    result: Option<&str>,
+    status: CardStatus,
+    duration: Option<Duration>,
+    width: usize,
+    detail: Detail,
+    cwd: &Path,
+    paint: impl FnOnce(CardView<'_>) -> T,
+) -> T {
     let open = matches!(detail, Detail::Open);
     // The arguments arrive with `ToolCallBegin`, so an edit's diff is on
     // screen while it applies — not only once it lands. The open call's
@@ -261,7 +354,7 @@ pub(super) fn tool_card(
             None => (summarize_args(tool, args), false),
         },
     };
-    toolcard::render(CardView {
+    paint(CardView {
         tool: row_name(tool),
         input: &input,
         input_is_path,
@@ -276,7 +369,7 @@ pub(super) fn tool_card(
 
 /// The 2-col gutter of a reply row: the reply marker where the reply opens,
 /// blank on the rest, so a reply is findable among the tool rows around it.
-fn reply_gutter(opens_reply: bool) -> Span<'static> {
+pub(super) fn reply_gutter(opens_reply: bool) -> Span<'static> {
     if opens_reply {
         Span::styled(
             format!("{} ", theme::glyph::REPLY),
@@ -359,12 +452,20 @@ fn path_count_label<'a>(mut paths: impl Iterator<Item = &'a str>) -> &'static st
     }
 }
 
+#[cfg(test)]
 fn render_file_group(
     kind: FileGroup,
     blocks: &[Block],
     width: u16,
     cwd: &Path,
 ) -> Vec<Line<'static>> {
+    render_file_group_rows(kind, blocks, width, cwd)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+fn render_file_group_rows(kind: FileGroup, blocks: &[Block], width: u16, cwd: &Path) -> Vec<Row> {
     let name = match kind {
         FileGroup::Read => return render_read_group(blocks, width, cwd),
         FileGroup::Write => "write_file",
@@ -395,18 +496,21 @@ fn render_file_group(
         ),
         None => format!("{} calls", blocks.len()),
     };
-    let mut lines = vec![Line::raw("")];
-    lines.extend(toolcard::render(CardView {
-        tool: row_name(name),
-        input: &input,
-        input_is_path: false,
-        result: None,
-        diff: None,
-        status: CardStatus::Ok,
-        duration: None,
-        width: width.into(),
-        detail: Detail::Header,
-    }));
+    let mut lines = vec![Row::from(Line::raw(""))];
+    lines.extend(selectable_card(
+        toolcard::render(CardView {
+            tool: row_name(name),
+            input: &input,
+            input_is_path: false,
+            result: None,
+            diff: None,
+            status: CardStatus::Ok,
+            duration: None,
+            width: width.into(),
+            detail: Detail::Header,
+        }),
+        width,
+    ));
     lines
 }
 
@@ -415,7 +519,7 @@ fn render_file_group(
 /// read went through. The files go by name, so a directory they share does
 /// not push the names off the row. No duration: parallel reads overlap, so
 /// their times do not add up.
-fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'static>> {
+fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Row> {
     let mut paths: Vec<String> = Vec::new();
     let mut outputs: Vec<&str> = Vec::new();
     let mut known_paths = true;
@@ -460,18 +564,21 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'stat
         }
     };
     let combined = outputs.join("\n");
-    let mut out = vec![Line::raw("")];
-    out.extend(toolcard::render(CardView {
-        tool: row_name("read_file"),
-        input: &input,
-        input_is_path: known_paths && paths.len() == 1,
-        result: Some(&combined),
-        diff: None,
-        status: CardStatus::Ok,
-        duration: None,
-        width: width as usize,
-        detail: Detail::Row,
-    }));
+    let mut out = vec![Row::from(Line::raw(""))];
+    out.extend(selectable_card(
+        toolcard::render(CardView {
+            tool: row_name("read_file"),
+            input: &input,
+            input_is_path: known_paths && paths.len() == 1,
+            result: Some(&combined),
+            diff: None,
+            status: CardStatus::Ok,
+            duration: None,
+            width: width as usize,
+            detail: Detail::Row,
+        }),
+        width,
+    ));
     out
 }
 
@@ -501,7 +608,7 @@ struct LiveFileRows {
     width: u16,
     cwd: PathBuf,
     expanded: bool,
-    rows: Vec<Line<'static>>,
+    rows: Vec<Row>,
 }
 
 /// Source blocks can always be rendered again at a different width.
@@ -641,7 +748,7 @@ impl Transcript {
     ) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         self.visit_lines(from..to, width, recent, cwd, live, |_, rows| {
-            lines.extend(rows);
+            lines.extend(rows.into_iter().map(|row| row.line));
         });
         lines
     }
@@ -656,7 +763,7 @@ impl Transcript {
         recent: &[(String, String)],
         cwd: &Path,
         live: bool,
-        mut visit: impl FnMut(usize, Vec<Line<'static>>),
+        mut visit: impl FnMut(usize, Vec<Row>),
     ) {
         let mut at = range.start;
         let to = range.end;
@@ -679,16 +786,16 @@ impl Transcript {
                         let mut rows = Vec::new();
                         let skipped = len.saturating_sub(MAX_LIVE_FILE_CARDS);
                         if skipped > 0 {
-                            rows.push(Line::raw(format!(
+                            rows.push(Row::from(Line::raw(format!(
                                 "  {skipped} earlier calls · ctrl+o for all"
-                            )));
+                            ))));
                         }
                         for block in &self.blocks[at + skipped..at + len] {
-                            rows.extend(render_block(block, false, width, recent, cwd));
+                            rows.extend(render_block_rows(block, false, width, recent, cwd));
                         }
                         rows
                     } else {
-                        render_file_group(kind, &self.blocks[at..at + len], width, cwd)
+                        render_file_group_rows(kind, &self.blocks[at..at + len], width, cwd)
                     };
                     visit(at, rows);
                     at += len;
@@ -697,13 +804,13 @@ impl Transcript {
             }
             visit(
                 at,
-                render_block(&self.blocks[at], self.opens_reply(at), width, recent, cwd),
+                render_block_rows(&self.blocks[at], self.opens_reply(at), width, recent, cwd),
             );
             at += 1;
         }
     }
 
-    fn live_file_lines(&self, width: u16, cwd: &Path) -> Vec<Line<'static>> {
+    fn live_file_rows(&self, width: u16, cwd: &Path) -> Vec<Row> {
         let range = self.open_group_from()..self.blocks.len();
         if range.is_empty() {
             return Vec::new();
@@ -719,7 +826,10 @@ impl Transcript {
                 return hit.rows.clone();
             }
         }
-        let rows = self.lines(range.start, range.end, width, &[], cwd, true);
+        let mut rows = Vec::new();
+        self.visit_lines(range.clone(), width, &[], cwd, true, |_, block| {
+            rows.extend(block)
+        });
         *slot = Some(LiveFileRows {
             range,
             width,
@@ -809,7 +919,11 @@ impl App {
 
     /// The scrolling part of the running reply, without fixed composer chrome.
     pub(super) fn live_transcript_lines(&self, width: u16, text_rows: usize) -> Vec<Line<'static>> {
-        let mut out = self.live_card_lines(width);
+        let mut out: Vec<_> = self
+            .live_card_rows(width)
+            .into_iter()
+            .map(|row| row.line)
+            .collect();
         if text_rows > 0 {
             if let Some((live, mut opens)) = self.live_transcript_text() {
                 // WRAP the stream to the width — the buffer would otherwise
@@ -852,18 +966,19 @@ impl App {
 
     /// Volatile tool and search rows only; their settled counterparts are
     /// rendered from the transcript after the turn makes progress.
-    pub(super) fn live_card_lines(&self, width: u16) -> Vec<Line<'static>> {
+    pub(super) fn live_card_rows(&self, width: u16) -> Vec<Row> {
         let mut out = Vec::new();
 
         // The in-flight reply streams under the committed blocks, so it reads
         // as one continuous document that settles into scrollback on finalize.
         if let Operation::Turn(turn) = &self.op {
             // The successful file calls held back so a later one can join them.
-            out.extend(self.transcript.live_file_lines(width, &self.cwd));
+            out.extend(self.transcript.live_file_rows(width, &self.cwd));
             for lt in &turn.tools {
-                out.push(Line::raw(""));
+                out.push(Row::from(Line::raw("")));
                 let build = || {
-                    tool_card(
+                    let mut metadata = Vec::new();
+                    let lines = with_tool_card(
                         &lt.tool,
                         &lt.args,
                         None,
@@ -872,7 +987,9 @@ impl App {
                         width as usize,
                         Detail::Row,
                         &self.cwd,
-                    )
+                        |view| toolcard::render_with_tabs(view, Some(&mut metadata)),
+                    );
+                    selectable_card_with_metadata(lines, width, metadata).collect::<Vec<_>>()
                 };
                 let rows = if matches!(lt.tool.as_str(), "apply_patch" | "edit_file") {
                     let mut slot = turn.edit_rows.borrow_mut();
@@ -882,7 +999,7 @@ impl App {
                         *entry = (width, build());
                     }
                     if let Some(header) = entry.1.first_mut() {
-                        toolcard::repaint_pulse(header, self.anim_frame);
+                        toolcard::repaint_pulse(&mut header.line, self.anim_frame);
                     }
                     entry.1.clone()
                 } else {
@@ -891,7 +1008,7 @@ impl App {
                 out.extend(rows);
             }
             for search in turn.searches.live() {
-                out.push(Line::raw(""));
+                out.push(Row::from(Line::raw("")));
                 // One that ended is only waiting for its action: it reads
                 // as settled, not as still searching.
                 let status = match search.took {
@@ -899,10 +1016,8 @@ impl App {
                     Some(_) => CardStatus::Ok,
                     None => CardStatus::Running(self.anim_frame),
                 };
-                out.extend(search_row(
-                    search.action.as_ref(),
-                    status,
-                    search.took,
+                out.extend(selectable_card(
+                    search_row(search.action.as_ref(), status, search.took, width),
                     width,
                 ));
             }
@@ -932,6 +1047,8 @@ impl App {
         };
         let top_hint = if self.op.is_active() && self.swap_armed {
             hint_line(DRAFT_SWAP_HINT)
+        } else if let Some(feedback) = self.selection.feedback() {
+            hint_line(feedback.trim_end())
         } else if self.op.is_active() && self.draft_stash.is_some() {
             hint_line(DRAFT_SAVED_HINT)
         } else {
@@ -1233,6 +1350,96 @@ mod tests {
     }
 
     /// While a tool runs, the live region shows its running row.
+    #[tokio::test]
+    async fn copying_live_and_grouped_tool_headers_omits_only_the_marker() {
+        use super::super::selection::{CopyOnSelect, Selection};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        fn copy_row(app: &mut App, text: &str) -> String {
+            let (idx, start) = app
+                .selection_frame(80, 40)
+                .enumerate()
+                .find_map(|(i, (line, _))| line.to_string().contains(text).then_some((i as u16, 0)))
+                .expect("visible tool row");
+            let event = |kind, column| MouseEvent {
+                kind,
+                column,
+                row: idx,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.mouse_selection(event(MouseEventKind::Down(MouseButton::Left), start));
+            app.mouse_selection(event(MouseEventKind::Up(MouseButton::Left), 79))
+                .unwrap()
+        }
+        let mut app = mk();
+        app.set_fullscreen(true);
+        app.selection = Selection::new(CopyOnSelect::Always);
+        app.commit(read("unique-a.rs", "one", 1));
+        app.commit(read("unique-b.rs", "two", 2));
+        assert!(copy_row(&mut app, "unique-a.rs").starts_with("Read  "));
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        app.on_core_event(ev(
+            "s",
+            EventMsg::ToolCallBegin {
+                call_id: "sample-id".into(),
+                tool: "bash".into(),
+                args: r#"{"command":"inert fixture text"}"#.into(),
+            },
+        ));
+        assert_eq!(
+            copy_row(&mut app, "inert fixture text"),
+            "Ran  inert fixture text"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_from_stream_and_settled_shell_restores_only_complete_visible_tabs() {
+        use super::super::selection::{CopyOnSelect, Selection};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        fn copy(app: &mut App, width: u16, needle: &str, start: u16, end: u16) -> String {
+            let y = app
+                .selection_frame(width, 40)
+                .position(|(row, _)| row.to_string().contains(needle))
+                .unwrap() as u16;
+            let event = |kind, column| MouseEvent {
+                kind,
+                column,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.mouse_selection(event(MouseEventKind::Down(MouseButton::Left), start));
+            app.mouse_selection(event(MouseEventKind::Up(MouseButton::Left), end))
+                .unwrap()
+        }
+
+        let mut app = mk();
+        app.set_fullscreen(true);
+        app.selection = Selection::new(CopyOnSelect::Always);
+        app.commit(Block::Tool {
+            tool: "bash".into(),
+            args: "inert".into(),
+            output: "exit code 0\nelapsed 0.0s\nXYA\tB\tQ\nXYB     C".into(),
+            status: CardStatus::Ok,
+            duration: None,
+            seq: 0,
+        });
+        assert_eq!(copy(&mut app, 80, "XYA", 0, 79), "XYA\tB\tQ");
+        assert_eq!(copy(&mut app, 80, "XYB", 0, 79), "XYB     C");
+        // At width 12 the rail consumes two columns. Only the first
+        // painted space of the second tab fits; Q must not be copied.
+        assert_eq!(copy(&mut app, 12, "XYA", 0, 11), "XYA\tB ");
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        app.on_core_event(ev(
+            "s",
+            EventMsg::AgentMessageDelta {
+                delta: "AS\t界\tZ".into(),
+            },
+        ));
+        assert_eq!(copy(&mut app, 80, "AS", 0, 79), "AS\t界\tZ");
+        // The first tab spans x4..10 after the two-column reply gutter.
+        assert_eq!(copy(&mut app, 80, "AS", 6, 9), "    ");
+    }
+
     #[tokio::test]
     async fn running_tool_shows_a_running_row() {
         let mut app = mk();
@@ -1551,6 +1758,73 @@ mod tests {
             status: CardStatus::Ok,
             duration: Some(Duration::from_millis(100)),
             seq,
+        }
+    }
+
+    #[tokio::test]
+    async fn numbered_edit_selection_uses_painted_source_in_both_states() {
+        use super::super::selection::{CopyOnSelect, Selection};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = mk();
+        let width = 80;
+        let args = serde_json::json!({
+            "input": "*** Begin Patch\n*** Add File: demo.rs\n+\tSYNTHETIC\n*** End Patch"
+        })
+        .to_string();
+        let mut turn = TurnState::new("test".into());
+        turn.on_tool_begin(super::super::LiveTool {
+            preview: None,
+            call_id: "edit".into(),
+            shell_job_id: None,
+            tool: "apply_patch".into(),
+            args: args.clone(),
+            seq: 1,
+            started: std::time::Instant::now(),
+        });
+        app.op = Operation::Turn(turn);
+        let settled = Block::Tool {
+            tool: "apply_patch".into(),
+            args,
+            output: "Done".into(),
+            status: CardStatus::Ok,
+            duration: None,
+            seq: 1,
+        };
+        // The second live read exercises the cached painted metadata, too.
+        for rows in [
+            app.live_card_rows(width),
+            app.live_card_rows(width),
+            render_block_rows(&settled, false, width, &[], Path::new(".")),
+        ] {
+            let y = rows
+                .iter()
+                .position(|row| row.to_string().contains("SYNTHETIC"))
+                .unwrap();
+            let row = &rows[y];
+            assert!(!row.tabs.is_empty(), "{row:?}");
+            assert!(row.prefix > 3, "{row:?}");
+            let end = (row.width() - 1) as u16;
+            let mut selection = Selection::new(CopyOnSelect::Always);
+            selection.size = (width, rows.len() as u16);
+            selection.rows = rows;
+            let event = |kind, column| MouseEvent {
+                kind,
+                column,
+                row: y as u16,
+                modifiers: KeyModifiers::NONE,
+            };
+            selection.mouse(event(MouseEventKind::Down(MouseButton::Left), 0));
+            selection.mouse(event(MouseEventKind::Drag(MouseButton::Left), end));
+            assert_eq!(
+                selection.selected(y).unwrap().0.start,
+                selection.rows[y].prefix
+            );
+            assert_eq!(
+                selection
+                    .mouse(event(MouseEventKind::Up(MouseButton::Left), end))
+                    .as_deref(),
+                Some("\tSYNTHETIC")
+            );
         }
     }
 

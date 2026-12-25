@@ -19,11 +19,11 @@ mod stream;
 mod table;
 mod wrap;
 
-pub(in crate::tui) use block::render;
+pub(in crate::tui) use block::render as render_rows;
 #[cfg(test)]
 pub(in crate::tui) use stream::stream_commit_boundary;
 pub(in crate::tui) use stream::{visible_live, BoundaryScanner};
-pub(in crate::tui) use wrap::{wrap_plain, wrap_words};
+pub(in crate::tui) use wrap::{preserved_rows, word_rows, wrap_plain, wrap_words};
 
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -45,7 +45,12 @@ fn line_width(line: &Line<'_>) -> usize {
 }
 
 #[cfg(test)]
-pub(super) use block::render as render_markdown;
+pub(super) fn render_markdown(src: &str, width: usize) -> Vec<Line<'static>> {
+    render_rows(src, width)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Tests.
