@@ -28,21 +28,30 @@ impl CopyOnSelect {
         sakanacode_core::project_config::global_config_path()
             .as_deref()
             .map(Self::load_at)
-            .unwrap_or_default()
+            .unwrap_or(Self::Never)
     }
 
     fn load_at(path: &std::path::Path) -> Self {
-        use sakanacode_core::project_config::load_runtime_section;
         #[derive(Default, Deserialize)]
         struct Settings {
             #[serde(default)]
             copy_on_select: CopyOnSelect,
         }
-        load_runtime_section::<Settings>(path, "tui")
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .copy_on_select
+        // An explicitly malformed policy must not arm automatic copy.
+        // Missing file/table is the documented default.
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::Auto,
+            Err(_) => return Self::Never,
+        };
+        let Ok(root) = toml::from_str::<toml::Table>(&text) else {
+            return Self::Never;
+        };
+        let Some(runtime) = root.get("runtime") else { return Self::Auto };
+        let Some(runtime) = runtime.as_table() else { return Self::Never };
+        let Some(tui) = runtime.get("tui") else { return Self::Auto };
+        let settings: Result<Settings, _> = tui.clone().try_into();
+        settings.map_or(Self::Never, |value| value.copy_on_select)
     }
 
     fn enabled(self) -> bool {
@@ -387,6 +396,29 @@ mod tests {
         assert_eq!(view.selected(0), Some((2..7, "first".to_owned())));
         assert!(view.mouse(event(Up(Left), 6, 0)).is_none());
         assert!(!view.active());
+    }
+
+    #[test]
+    fn unknown_clipboard_policy_highlights_but_never_publishes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        for invalid in [
+            "[runtime.tui\n",
+            "runtime = false\n",
+            "[runtime]\ntui = 1\n",
+            "[runtime.tui]\ncopy_on_select = 'unknown'\n",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let mut view = with_markdown("first second", 30);
+            view.mode = CopyOnSelect::load_at(&path);
+            view.mouse(event(Down(Left), 2, 0));
+            view.mouse(event(Drag(Left), 6, 0));
+            assert_eq!(view.selected(0), Some((2..7, "first".to_owned())));
+            assert!(view.mouse(event(Up(Left), 6, 0)).is_none());
+        }
+        // A directory is not a readable config file.
+        assert!(matches!(CopyOnSelect::load_at(root.path()), CopyOnSelect::Never));
+        assert!(matches!(CopyOnSelect::load_at(&root.path().join("missing")), CopyOnSelect::Auto));
     }
 
     #[test]

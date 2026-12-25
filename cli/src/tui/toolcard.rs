@@ -178,7 +178,7 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
 
 /// Only folded on-screen output can be copied from the transcript. Keep its
 /// source tab positions while rendering, not by guessing from display spaces.
-pub(super) type TabRows = Vec<(usize, Box<[super::row::TabFragment]>)>;
+pub(super) type TabRows = Vec<(usize, Option<usize>, Box<[super::row::TabFragment]>)>;
 
 pub(super) fn render_with_tabs(
     view: CardView,
@@ -375,7 +375,8 @@ pub(super) fn render_with_tabs(
     // is the result as the model read it, so nothing is taken from it.
     let lines = if open { &lines[..] } else { &output[..] };
     if let Some(edit) = edit {
-        out.extend(diff::body(edit, width, view.detail, marker));
+        let base = out.len();
+        out.extend(diff::body(edit, width, view.detail, marker, base, tabs.as_deref_mut()));
         if !open || lines.is_empty() {
             return out;
         }
@@ -440,7 +441,7 @@ pub(super) fn render_with_tabs(
                 }
             });
             if !fragments.is_empty() {
-                tabs.push((out.len() + rows.len(), fragments.into_boxed_slice()));
+                tabs.push((out.len() + rows.len(), None, fragments.into_boxed_slice()));
             }
             text
         } else {

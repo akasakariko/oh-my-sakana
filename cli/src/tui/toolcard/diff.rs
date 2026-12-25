@@ -16,6 +16,8 @@ pub(super) fn body(
     width: usize,
     detail: Detail,
     marker: theme::CallMarker,
+    base: usize,
+    mut metadata: Option<&mut super::TabRows>,
 ) -> Vec<Line<'static>> {
     let open = matches!(detail, Detail::Open);
     let limit = if open { usize::MAX } else { RESULT_CAP_DIFF };
@@ -63,7 +65,7 @@ pub(super) fn body(
                 .map_or(0, |v| v.to_string().len());
             let lang = Language::from(file.moved.as_deref().unwrap_or(&file.path));
             for row in visible {
-                paint(row, lang, width, gutter, open, marker.rail, &mut out);
+                paint(row, lang, width, gutter, open, marker.rail, &mut out, base, metadata.as_deref_mut());
             }
         }
         skipped += file.rows.len() - keep;
@@ -85,6 +87,7 @@ pub(super) fn body(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint(
     row: &Row,
     language: Language,
@@ -93,6 +96,8 @@ fn paint(
     open: bool,
     rail: &'static str,
     out: &mut Vec<Line<'static>>,
+    base: usize,
+    mut metadata: Option<&mut super::TabRows>,
 ) {
     let dim = Style::default().fg(theme::dim());
     let rail = if width >= 4 { rail } else { "" };
@@ -102,7 +107,8 @@ fn paint(
         0
     };
     let code_width = width.saturating_sub(rail.width() + usize::from(gutter > 0) + gutter + 1);
-    let clean = edits::literal(&row.text);
+    let mut tabs = Vec::new();
+    let clean = edits::literal_with_tabs(&row.text, |_, cols| tabs.push(cols));
     if row.mark == '@' {
         let label = if clean.is_empty() {
             "@@".to_owned()
@@ -193,6 +199,21 @@ fn paint(
         }
         if let Some(bg) = background {
             line.style = Style::default().bg(bg);
+        }
+        if let Some(metadata) = metadata.as_deref_mut().filter(|_| !open) {
+            // Folded diff rows have one piece. Only source text after the
+            // actual painted rail, number and mark is selectable.
+            let prefix = (rail.width() + if gutter > 0 { gutter + 1 } else { 0 } + 1)
+                .min(line.width());
+            let source_width = line.width().saturating_sub(prefix);
+            let fragments = tabs.iter().filter(|cols| cols.end <= source_width)
+                .map(|cols| crate::tui::row::TabFragment {
+                    width: cols.len(),
+                    cols: cols.clone(),
+                    offset: 0,
+                }).collect::<Vec<_>>().into_boxed_slice();
+            // One row per piece (folded only), so the index is exact.
+            metadata.push((base + out.len(), Some(prefix), fragments));
         }
         out.push(line);
         first = false;

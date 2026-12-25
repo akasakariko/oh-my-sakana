@@ -153,13 +153,14 @@ impl App {
                 }
                 _ if self.tool_view.is_none() && self.modal.is_none() => {
                     if let Some(text) = self.mouse_selection(mouse) {
-                        self.selection.report(match clipboard::copy_text(&text) {
-                            Ok(clipboard::Delivery::Local) => "Copied ",
-                            Ok(clipboard::Delivery::Terminal) => {
-                                "Sent to terminal clipboard (OSC 52) "
+                        if self.auto_copy.is_some() {
+                            self.selection.report("Clipboard busy ");
+                        } else {
+                            match clipboard::AutoCopy::start(text) {
+                                Ok(job) => self.auto_copy = Some(job),
+                                Err(feedback) => self.selection.report(feedback),
                             }
-                            Err(_) => "Clipboard unavailable ",
-                        });
+                        }
                     }
                 }
                 _ => {

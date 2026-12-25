@@ -73,8 +73,8 @@ pub(super) fn copy_text(text: &str) -> Result<Delivery, String> {
         })
 }
 
-fn copy_local(text: &str) -> Result<(), String> {
-    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+fn candidates() -> &'static [(&'static str, &'static [&'static str])] {
+    if cfg!(target_os = "macos") {
         &[("pbcopy", &[])]
     } else if cfg!(target_os = "windows") {
         &[("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command",
@@ -85,10 +85,25 @@ fn copy_local(text: &str) -> Result<(), String> {
             ("xclip", &["-selection", "clipboard"]),
             ("xsel", &["--clipboard", "--input"]),
         ]
-    };
+    }
+}
 
+/// Pick a known display protocol before starting a possibly side-effecting
+/// helper. An installed wl-copy alone does not mean this is a Wayland session.
+fn auto_candidates(
+    wayland: bool,
+    x11: bool,
+) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    candidates().iter().copied().filter(move |(program, _)| match *program {
+        "wl-copy" => wayland,
+        "xclip" | "xsel" => x11,
+        _ => true,
+    })
+}
+
+fn copy_local(text: &str) -> Result<(), String> {
     let mut failures = Vec::new();
-    for (program, args) in candidates {
+    for (program, args) in candidates() {
         match pipe_to_command(program, args, text) {
             Ok(()) => return Ok(()),
             Err(err) => failures.push(err),
@@ -116,4 +131,121 @@ fn pipe_to_command(program: &str, args: &[&str], text: &str) -> Result<(), Strin
         return Err(format!("{program} exited with {status}"));
     }
     written.map_err(|e| format!("{program}: {e}"))
+}
+
+const AUTO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A released gesture owns at most one helper. No queued text or retries
+/// after spawn: even a failed helper may already have modified the clipboard.
+pub(super) struct AutoCopy {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<anyhow::Result<&'static str>>>,
+}
+
+impl AutoCopy {
+    pub(super) fn start(text: String) -> Result<Self, &'static str> {
+        let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+            .iter().any(|k| std::env::var_os(k).is_some());
+        if !remote {
+            let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+            let wayland = present("WAYLAND_DISPLAY") || present("WAYLAND_SOCKET");
+            let x11 = present("DISPLAY");
+            for (program, args) in auto_candidates(wayland, x11) {
+                let mut command = tokio::process::Command::new(program);
+                command.args(args).stdin(Stdio::piped()).stdout(Stdio::null())
+                    .stderr(Stdio::null()).kill_on_drop(true);
+                if let Ok(child) = command.spawn() {
+                    return Ok(Self::own(child, text));
+                }
+            }
+        }
+        // All spawns failed, or no local helper was attempted. Only this
+        // pre-spawn path may fall back to OSC 52, serialized with drawing.
+        let sequence = format!("\x1b]52;c;{}\x1b\\", BASE64.encode(&text));
+        Err(match crate::tui::terminal::try_emit(&sequence) {
+            Ok(()) => "Sent to terminal clipboard (OSC 52) ",
+            Err(_) => "Clipboard unavailable ",
+        })
+    }
+
+    fn own(mut child: tokio::process::Child, text: String) -> Self {
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let completed = tokio::select! {
+                biased;
+                _ = &mut cancelled => false,
+                _ = tokio::time::sleep(AUTO_TIMEOUT) => false,
+                ok = async {
+                    let Some(mut input) = child.stdin.take() else { return false };
+                    let wrote = input.write_all(text.as_bytes()).await.is_ok();
+                    drop(input);
+                    let result = child.wait().await;
+                    wrote && result.is_ok_and(|status| status.success())
+                } => ok,
+            };
+            if completed {
+                Ok("Copied ")
+            } else {
+                // Dropping the write future closes its stdin. Kill and await
+                // the exact direct child before acknowledging cancellation.
+                if child.try_wait()?.is_none() {
+                    let _ = child.start_kill();
+                    // Retain ownership even if the OS cannot kill immediately.
+                    child.wait().await?;
+                }
+                Ok("Clipboard unavailable ")
+            }
+        });
+        Self { cancel: Some(cancel), task: Some(task) }
+    }
+
+    pub(super) async fn finish(&mut self) -> &'static str {
+        let Some(task) = self.task.as_mut() else {
+            return "Clipboard unavailable ";
+        };
+        let result = task.await;
+        self.task = None;
+        result.ok().and_then(Result::ok).unwrap_or("Clipboard unavailable ")
+    }
+
+    pub(super) async fn cancel_and_reap(&mut self) -> anyhow::Result<()> {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        // Do not transfer ownership of the screen if reaping cannot be
+        // confirmed. Keep the owned handle on timeout.
+        let Some(task) = self.task.as_mut() else { return Ok(()) };
+        let result = tokio::time::timeout(AUTO_TIMEOUT, task).await
+            .map_err(|_| anyhow::anyhow!("Clipboard helper did not stop before terminal handoff"))?;
+        self.task = None;
+        result.map_err(|_| anyhow::anyhow!("Clipboard helper task failed"))??;
+        Ok(())
+    }
+}
+
+impl Drop for AutoCopy {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        // Worker normally reaps before handoff/shutdown. An abnormal drop
+        // still cancels it; kill_on_drop covers runtime teardown.
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod auto_backend_tests {
+    use super::auto_candidates;
+
+    #[test]
+    fn auto_copy_selects_display_before_spawn() {
+        let programs = |wayland, x11| {
+            auto_candidates(wayland, x11).map(|(program, _)| program).collect::<Vec<_>>()
+        };
+        assert_eq!(programs(false, true), ["xclip", "xsel"]);
+        assert_eq!(programs(true, false), ["wl-copy"]);
+        assert_eq!(programs(true, true), ["wl-copy", "xclip", "xsel"]);
+        assert!(programs(false, false).is_empty());
+    }
 }

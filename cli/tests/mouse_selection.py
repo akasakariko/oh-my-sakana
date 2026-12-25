@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import signal
 import sys
+import os
+import time
 
 from fullscreen import caret_has, fixture, has, suite_timeout, terminal
 from inline_grid import InlineGrid
@@ -149,19 +151,34 @@ def exercise(binary):
             assert b"\x1b[?1002l" in ui.wire[mark:], "leaked drag capture on exit"
 
 
-def local_clipboard(binary):
+def configure_private_route(env, route):
+    # No actual display/socket or clipboard tool is used; these names only
+    # select a private helper (or OSC to the isolated PTY).
+    for name in ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION", "WAYLAND_DISPLAY",
+                 "WAYLAND_SOCKET", "DISPLAY"):
+        env.pop(name, None)
+    if route == "wayland":
+        env["WAYLAND_DISPLAY"] = "oms-private-fixture"
+    elif route == "x11":
+        env["DISPLAY"] = ":9876"
+
+
+def local_clipboard(binary, route):
     """Exercise the local clipboard route with an isolated stand-in for its writer."""
     with fixture() as (server, work, env):
         home = Path(env["HOME"])
         helpers = home / "helpers"
         helpers.mkdir()
         # No real platform clipboard utility is on this child's PATH.
-        for program in ("pbcopy", "wl-copy"):
+        for program in ("pbcopy", "wl-copy", "xclip"):
             helper = helpers / program
-            helper.write_text('#!/bin/sh\nprintf "BEGIN:" >> "$HOME/copy.log"\n'
+            helper.write_text('#!/bin/sh\n'
+                              'printf "%s" "${0##*/}" > "$HOME/helper-name"\n'
+                              'printf "BEGIN:" >> "$HOME/copy.log"\n'
                               '/bin/cat >> "$HOME/copy.log"\nprintf ":END\\n" >> "$HOME/copy.log"\n')
             helper.chmod(0o700)
         env["PATH"] = str(helpers)
+        configure_private_route(env, route)
         with terminal(binary, work, env, 72, 30, (), None) as ui:
             ui.wait(caret_has("Ask OMS"), "fresh default fullscreen composer")
             ui.paste("before LOCAL-WORD after")
@@ -171,12 +188,105 @@ def local_clipboard(binary):
             ui.paste("localmark")
             ui.wait(caret_has("localmark"), "edit after local release")
             log = home / "copy.log"
-            sent = log.read_bytes() if log.exists() else b""
-            assert sent == b"BEGIN:LOCAL-WORD:END\n", ("local clipboard bytes", sent)
-            assert COPY not in ui.wire and server.requests.empty()
+            if route == "none":
+                assert not log.exists() and not (home / "helper-name").exists()
+                assert copies(ui.wire) == ["LOCAL-WORD"], "no-desktop route must use OSC"
+            else:
+                wait_file(log, 3, suffix=":END\n")
+                sent = log.read_bytes()
+                expected = "pbcopy" if sys.platform == "darwin" else ("wl-copy" if route == "wayland" else "xclip")
+                assert (home / "helper-name").read_text() == expected
+                assert sent == b"BEGIN:LOCAL-WORD:END\n", ("local clipboard bytes", sent)
+                assert COPY not in ui.wire
+            assert server.requests.empty()
             ui.key(b"\x03")
             ui.wait(caret_has("Ask OMS"), "clear local draft")
             ui.quit()
+
+
+def stalled_helper(binary, handoff):
+    """A real PTY and a private, deliberately stalled helper/editor shim."""
+    with fixture() as (server, work, env):
+        home = Path(env["HOME"])
+        helpers = home / "helpers"
+        helpers.mkdir()
+        # OMS runs the configured editor through "sh" on Unix. Expose
+        # only that shell, not the host's clipboard tools.
+        (helpers / "sh").symlink_to("/bin/sh")
+        pid_file = home / "helper.pid"
+        for program in ("pbcopy", "wl-copy"):
+            helper = helpers / program
+            # No descendants or clipboard operations. The same PID stays
+            # alive until the owner kills/reaps it.
+            helper.write_text('#!/bin/sh\nprintf "%s\\n" "$$" > "$HOME/helper.pid"\n'
+                              'while :; do :; done\n')
+            helper.chmod(0o700)
+        editor = helpers / "synthetic-editor"
+        editor.write_text('#!/bin/sh\nIFS= read -r pid < "$HOME/helper.pid"\n'
+                          'if kill -0 "$pid" 2>/dev/null; then\n'
+                          '  printf "alive" > "$HOME/editor-state"\n'
+                          'else\n  printf "reaped" > "$HOME/editor-state"\nfi\n')
+        editor.chmod(0o700)
+        env["PATH"] = str(helpers)
+        env["EDITOR"] = env["VISUAL"] = str(editor)
+        configure_private_route(env, "wayland")
+        with terminal(binary, work, env, 72, 30, (), None) as ui:
+            ui.wait(caret_has("Ask OMS"), "fresh fullscreen composer")
+            ui.paste("PRIVATE-SYNTHETIC")
+            ui.wait(caret_has("PRIVATE-SYNTHETIC"), "draft before stalled selection")
+            start, stop = point(ui, "PRIVATE-SYNTHETIC"), point(ui, "PRIVATE-SYNTHETIC", last=True)
+            before = len(ui.wire)
+            try:
+                started = time.monotonic()
+                ui.key(mouse(0, start) + mouse(32, stop) + mouse(0, stop, up=True))
+                pid = int(wait_file(pid_file, 1))
+                ui.paste("responsive")
+                ui.wait(caret_has("responsive"), "edit while helper is alive")
+                os.kill(pid, 0)
+                assert time.monotonic() - started < 2, "ordinary UI stalled until timeout"
+                if handoff == "editor":
+                    ui.key(b"\x07")  # Ctrl+G, explicitly isolated editor
+                    state = home / "editor-state"
+                    assert wait_file(state, 3) == "reaped", "helper survived terminal handoff"
+                    ui.wait(caret_has("responsive"), "composer returned after synthetic editor")
+                elif handoff == "picker":
+                    ui.key(b"\x0c")  # Ctrl+L, stop at the first menu
+                    ui.wait(lambda state: has(state, "Sign in to OMS"), "login picker reached")
+                    assert _reaped(pid), "helper survived picker handoff"
+                    ui.key(b"\x1b")
+                    ui.wait(caret_has("responsive"), "composer returned after picker cancellation")
+                else:
+                    ui.wait(lambda _: _reaped(pid), "owned timeout kills and reaps helper")
+                assert _reaped(pid)
+                assert COPY not in ui.wire[before:], "unexpected OSC replay after spawn"
+                assert server.requests.empty(), "fixture submitted a model request"
+                ui.key(b"\x03")
+                ui.wait(caret_has("Ask OMS"), "clear stalled fixture draft")
+                ui.quit()
+            finally:
+                if pid_file.exists():
+                    pid = int(pid_file.read_text())
+                    if not _reaped(pid):
+                        os.kill(pid, signal.SIGKILL)
+
+
+def wait_file(path, seconds, suffix=None):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        if path.exists():
+            value = path.read_text()
+            if value and (suffix is None or value.endswith(suffix)):
+                return value
+        time.sleep(.01)
+    raise AssertionError(("private shim did not report", path.name))
+
+
+def _reaped(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 if __name__ == "__main__":
@@ -184,6 +294,12 @@ if __name__ == "__main__":
     signal.alarm(150)
     check_highlight_probe()
     binary = str(Path(sys.argv[1]).resolve())
-    local_clipboard(binary)
+    local_clipboard(binary, route="wayland")
+    if sys.platform.startswith("linux"):
+        local_clipboard(binary, route="x11")
+        local_clipboard(binary, route="none")
+    stalled_helper(binary, handoff=None)
+    stalled_helper(binary, handoff="editor")
+    stalled_helper(binary, handoff="picker")
     exercise(binary)
     print("PASS: fullscreen drag highlight and logical transcript, tool and composer copy on release")

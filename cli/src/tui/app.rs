@@ -160,6 +160,7 @@ pub struct App {
     transcript: transcript::Transcript,
     fullscreen: Option<scrollback::Scrollback>,
     selection: selection::Selection,
+    auto_copy: Option<clipboard::AutoCopy>,
     prompt_mouse: prompt_mouse::PromptMouse,
 
     // ── live (current operation) ──
@@ -286,6 +287,30 @@ pub struct App {
 }
 
 impl App {
+    pub(super) fn auto_copy_active(&self) -> bool {
+        self.auto_copy.is_some()
+    }
+
+    pub(super) async fn finish_auto_copy(&mut self) {
+        if let Some(job) = &mut self.auto_copy {
+            let result = job.finish().await;
+            self.auto_copy = None;
+            self.selection.report(result);
+        }
+    }
+
+    /// Clear both gesture surfaces and reap the owned helper before any
+    /// frontend takes the terminal. Do not replay payloads after returning.
+    pub(super) async fn cancel_auto_copy(&mut self) -> anyhow::Result<()> {
+        self.selection.cancel();
+        self.prompt_mouse.invalidate();
+        if let Some(job) = &mut self.auto_copy {
+            job.cancel_and_reap().await?;
+            self.auto_copy = None;
+        }
+        Ok(())
+    }
+
     pub fn new(
         submitter: Submitter,
         cwd: PathBuf,
@@ -331,6 +356,7 @@ impl App {
             transcript: transcript::Transcript::new(),
             fullscreen: None,
             selection: selection::Selection::default(),
+            auto_copy: None,
             prompt_mouse: prompt_mouse::PromptMouse::default(),
             op: op::Operation::Idle(None),
             anim_frame: 0,

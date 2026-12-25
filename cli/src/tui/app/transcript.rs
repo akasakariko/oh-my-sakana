@@ -165,17 +165,7 @@ fn render_block_rows(
                 cwd,
                 |view| toolcard::render_with_tabs(view, Some(&mut tabs)),
             );
-            let mut tabs = tabs.into_iter().peekable();
-            out.extend(
-                selectable_card(lines, width)
-                    .enumerate()
-                    .map(|(i, mut row)| {
-                        if let Some((_, fragments)) = tabs.next_if(|(at, _)| *at == i) {
-                            row.tabs = fragments;
-                        }
-                        row
-                    }),
-            );
+            out.extend(selectable_card_with_metadata(lines, width, tabs));
         }
         Block::WebSearch {
             action,
@@ -208,6 +198,23 @@ fn render_block_rows(
         }
     }
     out
+}
+
+fn selectable_card_with_metadata(
+    lines: Vec<Line<'static>>,
+    width: u16,
+    metadata: toolcard::TabRows,
+) -> impl Iterator<Item = Row> {
+    let mut metadata = metadata.into_iter().peekable();
+    selectable_card(lines, width).enumerate().map(move |(i, mut row)| {
+        if let Some((_, prefix, fragments)) = metadata.next_if(|(at, _, _)| *at == i) {
+            if let Some(prefix) = prefix {
+                row.prefix = prefix;
+            }
+            row.tabs = fragments;
+        }
+        row
+    })
 }
 
 fn selectable_card(lines: Vec<Line<'static>>, width: u16) -> impl Iterator<Item = Row> {
@@ -968,7 +975,8 @@ impl App {
             for lt in &turn.tools {
                 out.push(Row::from(Line::raw("")));
                 let build = || {
-                    tool_card(
+                    let mut metadata = Vec::new();
+                    let lines = with_tool_card(
                         &lt.tool,
                         &lt.args,
                         None,
@@ -977,7 +985,9 @@ impl App {
                         width as usize,
                         Detail::Row,
                         &self.cwd,
-                    )
+                        |view| toolcard::render_with_tabs(view, Some(&mut metadata)),
+                    );
+                    selectable_card_with_metadata(lines, width, metadata).collect::<Vec<_>>()
                 };
                 let rows = if matches!(lt.tool.as_str(), "apply_patch" | "edit_file") {
                     let mut slot = turn.edit_rows.borrow_mut();
@@ -987,13 +997,13 @@ impl App {
                         *entry = (width, build());
                     }
                     if let Some(header) = entry.1.first_mut() {
-                        toolcard::repaint_pulse(header, self.anim_frame);
+                        toolcard::repaint_pulse(&mut header.line, self.anim_frame);
                     }
                     entry.1.clone()
                 } else {
                     build()
                 };
-                out.extend(selectable_card(rows, width));
+                out.extend(rows);
             }
             for search in turn.searches.live() {
                 out.push(Row::from(Line::raw("")));
@@ -1746,6 +1756,55 @@ mod tests {
             status: CardStatus::Ok,
             duration: Some(Duration::from_millis(100)),
             seq,
+        }
+    }
+
+    #[tokio::test]
+    async fn numbered_edit_selection_uses_painted_source_in_both_states() {
+        use super::super::selection::{CopyOnSelect, Selection};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = mk();
+        let width = 80;
+        let args = serde_json::json!({
+            "input": "*** Begin Patch\n*** Add File: demo.rs\n+\tSYNTHETIC\n*** End Patch"
+        }).to_string();
+        let mut turn = TurnState::new("test".into());
+        turn.on_tool_begin(super::super::LiveTool {
+            preview: None,
+            call_id: "edit".into(),
+            shell_job_id: None,
+            tool: "apply_patch".into(),
+            args: args.clone(),
+            seq: 1,
+            started: std::time::Instant::now(),
+        });
+        app.op = Operation::Turn(turn);
+        let settled = Block::Tool {
+            tool: "apply_patch".into(), args, output: "Done".into(),
+            status: CardStatus::Ok, duration: None, seq: 1,
+        };
+        // The second live read exercises the cached painted metadata, too.
+        for rows in [
+            app.live_card_rows(width),
+            app.live_card_rows(width),
+            render_block_rows(&settled, false, width, &[], Path::new(".")),
+        ] {
+            let y = rows.iter().position(|row| row.to_string().contains("SYNTHETIC")).unwrap();
+            let row = &rows[y];
+            assert!(!row.tabs.is_empty(), "{row:?}");
+            assert!(row.prefix > 3, "{row:?}");
+            let end = (row.width() - 1) as u16;
+            let mut selection = Selection::new(CopyOnSelect::Always);
+            selection.size = (width, rows.len() as u16);
+            selection.rows = rows;
+            let event = |kind, column| MouseEvent {
+                kind, column, row: y as u16, modifiers: KeyModifiers::NONE,
+            };
+            selection.mouse(event(MouseEventKind::Down(MouseButton::Left), 0));
+            selection.mouse(event(MouseEventKind::Drag(MouseButton::Left), end));
+            assert_eq!(selection.selected(y).unwrap().0.start, selection.rows[y].prefix);
+            assert_eq!(selection.mouse(event(MouseEventKind::Up(MouseButton::Left), end)).as_deref(),
+                Some("\tSYNTHETIC"));
         }
     }
 
