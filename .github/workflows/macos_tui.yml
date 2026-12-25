@@ -93,3 +93,23 @@ jobs:
               python3 -u "cli/tests/$script.py" cli/target/debug/oms
             echo "::endgroup::"
           done
+
+  panic_hook_pty_native:
+    # Temporary dedicated #261 witness; independent of the full macOS suite.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+          shared-key: macos-tui
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Same checked-in embedded_wasm symlinks as the full macOS job.
+      - name: Run exact private terminal panic ownership PTY test
+        run: cargo test --locked --manifest-path cli/Cargo.toml --bin oms tui::terminal::tests::panic_hook_respects_terminal_ownership -- --exact --nocapture
