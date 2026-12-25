@@ -688,11 +688,17 @@ mod windows_archive_primitives {
         let name = target.encode_utf16().collect::<Vec<_>>();
         // FILE_RENAME_INFO contains a variable-size WCHAR tail. The flags
         // union stays zero (ReplaceIfExists is false). FileNameLength counts
-        // UTF-16 bytes, not the terminator; allocate room for both.
+        // UTF-16 bytes, not the terminator. Reserve the full fixed struct
+        // plus these bytes (the documented FILE_RENAME_INFORMATION minimum)
+        // and a zero terminator, not just the offset of the flexible tail.
         let offset = mem::offset_of!(FILE_RENAME_INFO, FileName);
         let bytes = name.len() * mem::size_of::<u16>();
-        let buffer_bytes =
-            (offset + bytes + mem::size_of::<u16>()).max(mem::size_of::<FILE_RENAME_INFO>());
+        let fixed = mem::size_of::<FILE_RENAME_INFO>();
+        let buffer_bytes = fixed + bytes + mem::size_of::<u16>();
+        assert!(offset + bytes + mem::size_of::<u16>() <= buffer_bytes);
+        eprintln!(
+            "Windows rename ABI: fixed={fixed} offset={offset} name_bytes={bytes} buffer={buffer_bytes}"
+        );
         assert!(mem::align_of::<u64>() >= mem::align_of::<FILE_RENAME_INFO>());
         let mut storage = vec![0u64; buffer_bytes.div_ceil(mem::size_of::<u64>())];
         let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
