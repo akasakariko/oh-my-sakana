@@ -74,12 +74,31 @@ struct LiveTool {
     started: Instant,
 }
 
+/// Targets the in-session keyboard shortcut may request. The startup-only
+/// unrestricted mode has no representation here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfinedMode {
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+impl ConfinedMode {
+    pub(super) fn permission(self) -> PermissionMode {
+        match self {
+            Self::ReadOnly => PermissionMode::ReadOnly,
+            Self::WorkspaceWrite => PermissionMode::WorkspaceWrite,
+        }
+    }
+}
+
 /// Work the app hands to `tui::run`, which owns the terminal and the
 /// conversation.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     /// Respawn the session on the same id, under the current mode and model.
     Restart,
+    /// Bind a confined mode without giving up the current session writer.
+    CycleConfined(ConfinedMode),
     /// Checked same-session native API switch; no prefs or UI changes until bound.
     SwitchNativeModel(String, Option<String>),
     /// A nonempty native session may never move to a different API configuration.
@@ -245,6 +264,12 @@ pub struct App {
     file_checkpoints: rewind_files::FileCheckpoints,
     /// Present only while bound to the read-only planner.
     planning: Option<plan::Planning>,
+    /// Navigation cursor, not a permission. Explicit Plan cancellation returns
+    /// to read-only; the next shortcut then visits workspace-write.
+    skip_plan_once: bool,
+    /// A failed bind does not move the success cursor or change permissions.
+    /// Offer the other confined mode on the next intentional shortcut.
+    plan_bind_refused: bool,
     checklist: checklist::Checklist,
 
     // ── lifecycle ──
@@ -369,6 +394,8 @@ impl App {
             learning: Default::default(),
             file_checkpoints: Default::default(),
             planning: None,
+            skip_plan_once: false,
+            plan_bind_refused: false,
             checklist: Default::default(),
             should_quit: false,
             exit_armed: false,
@@ -731,6 +758,8 @@ impl App {
 
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
+        self.skip_plan_once = false;
+        self.plan_bind_refused = false;
         self.dismiss_side_question();
         self.learning = Default::default();
         self.file_checkpoints = Default::default();
@@ -1030,8 +1059,12 @@ pub(crate) mod test_support {
             .with_cwd(&cwd)
             .with_policy(Policy::full_access());
         let convo = Conversation::spawn_unchecked(agent_state);
+        mk_with_submitter(cwd, convo.submitter())
+    }
+
+    pub(crate) fn mk_with_submitter(cwd: PathBuf, submitter: Submitter) -> App {
         App::new(
-            convo.submitter(),
+            submitter,
             cwd,
             PermissionMode::WorkspaceWrite,
             "test-session-id".to_string(),

@@ -444,17 +444,52 @@ pub(crate) mod policy {
     /// `/dev` covers `/dev/null` and similar devices.
     pub const ALWAYS_WRITABLE: &[&str] = &["/tmp", "/private/tmp", "/private/var/folders", "/dev"];
 
-    /// Home-relative credential paths denied in the restricted read modes.
-    ///
-    /// When a home directory is known, these paths are blocked even inside a
-    /// workspace root for `Denied`, `Workspace`, and
-    /// `WorkspaceAndConfinedHome` read modes. The rule does not apply to
-    /// `WorkspaceAndHome` or `Full`.
+    /// Known home-relative credential locations shared by file tools and
+    /// confined child processes. A directory protects every basename below
+    /// it; do not try to classify secrets by reading their contents.
     pub const SECRET_SUBPATHS: &[&str] = &[
-        // TODO: ".ssh" protection is disabled because cloning a private
-        //       repository may need it. An ssh-agent sidecar might be a
-        //       better long-term solution.
-        // ".ssh",
+        ".ssh", // signing and login identities need not use an id_* name
+        ".dsh",
+        ".codex/auth.json", // keep ordinary skills/configuration usable
+        ".claude.json",
+        ".claude.json.backup",
+        ".claude/.credentials.json",
+        ".claude/backups",
+        ".config/opencode",
+        ".local/share/opencode/auth.json", // legacy provider login file
+        // V2's default release database and its standard SQLite sidecars.
+        // Do not hide unrelated OpenCode logs and project data directories.
+        ".local/share/opencode/opencode.db",
+        ".local/share/opencode/opencode.db-wal",
+        ".local/share/opencode/opencode.db-shm",
+        ".local/share/opencode/opencode.db-journal",
+        ".config/Claude/claude_desktop_config.json",
+        ".config/claude/claude_desktop_config.json",
+        "Library/Application Support/Claude/claude_desktop_config.json",
+        "AppData/Roaming/Claude/claude_desktop_config.json",
+        // Conventional secret stores at the home root, not arbitrary
+        // projects' sample configuration or similarly named source code.
+        ".credentials",
+        ".credentials.json",
+        ".credentials.yaml",
+        ".credentials.yml",
+        ".credentials.toml",
+        // A finite set of credential filename shapes at HOME itself. Every
+        // backend can reserve these names before they exist, without walking
+        // user directories or blocking projects' files with the same names.
+        "auth.json",
+        "auth.yaml",
+        "auth.yml",
+        "auth.toml",
+        "credentials.json",
+        "token.json",
+        "tokens.json",
+        "oauth.json",
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".env.production.local",
+        ".secrets",
         ".aws",
         ".gnupg",
         ".netrc",

@@ -193,6 +193,44 @@ impl UpdatePaint {
     }
 }
 
+/// Do not publish Plan mode or dispatch the typed task until the existing
+/// conversation has actually switched to the read-only planner.
+async fn start_plan(app: &mut App, convo: &mut Conversation, task: String) {
+    match convo.begin_planning().await {
+        Ok(()) => {
+            app.rebind(convo.submitter());
+            app.start_planning(task);
+        }
+        Err(error) => app.plan_start_blocked(task, &error),
+    }
+}
+
+/// A normal confined-mode switch must not close/reopen the writer. A stale
+/// request or rejected profile never publishes a permission change in the UI.
+async fn switch_confined(
+    app: &mut App,
+    convo: &mut Conversation,
+    target: super::app::ConfinedMode,
+    profile: Result<sakanacode_core::agent::AgentState>,
+) -> bool {
+    let result = match profile {
+        Ok(agent) if app.can_bind_confined() => convo.rebind_confined_mode(agent).await,
+        Ok(_) => Err(anyhow::anyhow!("the current mode cannot be changed now")),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => {
+            app.rebind(convo.submitter());
+            app.confined_mode_bound(target);
+            true
+        }
+        Err(error) => {
+            app.note(format!("· Permission unchanged: {error:#}"));
+            false
+        }
+    }
+}
+
 /// Complete the core transition and submit the approved input as one handoff.
 /// This function deliberately has no terminal: a display failure cannot split
 /// the transition from its first submission. The next ordinary frame replaces
@@ -548,17 +586,19 @@ impl Runtime {
                     self.app.note(format!("· MCP disabled: {denial}"));
                 }
             }
+            Request::CycleConfined(target) => {
+                let profile = self
+                    .client()
+                    .map(|client| self.agent_state_for_mode(client, target.permission()));
+                if switch_confined(&mut self.app, &mut self.convo, target, profile).await {
+                    self.quota_rx = None;
+                    if let Some(denial) = self.mcp_policy_denial() {
+                        self.app.note(format!("· MCP disabled: {denial}"));
+                    }
+                }
+            }
             Request::StartPlan(task) => {
-                let planner =
-                    sakanacode_core::agent::AgentState::planner(self.client()?, &self.cwd)
-                        .with_ui_kind(&sakanacode_core::agent::UiKind::Cli)
-                        .with_session_store(Arc::clone(&self.store));
-                self.convo.shutdown().await;
-                // We already trust the current workspace. Never submit the
-                // task to a normal conversation if binding the planner fails.
-                self.convo = Conversation::resume_unchecked(self.convo.session_id(), planner)?;
-                self.app.rebind(self.convo.submitter());
-                self.app.start_planning(task);
+                start_plan(&mut self.app, &mut self.convo, task).await;
             }
             Request::Implement { plan, fresh } => {
                 let implementer = self.agent_state();
@@ -824,17 +864,25 @@ impl Runtime {
     }
 
     fn agent_state_for(&self, client: LlmClient) -> sakanacode_core::agent::AgentState {
+        self.agent_state_for_mode(client, self.app.mode())
+    }
+
+    fn agent_state_for_mode(
+        &self,
+        client: LlmClient,
+        mode: PermissionMode,
+    ) -> sakanacode_core::agent::AgentState {
         interactive_agent(
             spawn::agent_state(
                 client,
                 &self.cwd,
-                self.app.mode(),
+                mode,
                 self.allow_network,
                 self.engine.builder.clone(),
                 Arc::clone(&self.store),
             ),
             &self.mcp_profile,
-            self.app.mode(),
+            mode,
             self.allow_network,
         )
     }
@@ -1564,6 +1612,147 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_plan_entry_keeps_the_session_mode_and_visible_draft() {
+        use super::super::app::test_support::{mk_with_submitter, typ};
+        use ratatui::{buffer::Buffer, layout::Rect};
+        use sakanacode_core::agent::AgentState;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let state = AgentState::planner(LlmClient::new_null(), cwd)
+            .with_session_store(Arc::new(SessionStore::in_memory()));
+        let mut convo = Conversation::spawn(state).unwrap();
+        let mut app = mk_with_submitter(cwd.to_owned(), convo.submitter());
+        let id = convo.session_id().to_owned();
+        typ(&mut app, "unsent draft");
+        // Exercise a deterministic rejected bind, without racing processes or
+        // ever sending a model request. The backend is already a planner.
+        start_plan(&mut app, &mut convo, String::new()).await;
+        // The same refusal semantics apply to a stale ordinary-mode request.
+        // The bound planner cannot be changed by the normal rebind API.
+        let target = AgentState::new(LlmClient::new_null(), cwd)
+            .with_policy(sakanacode_core::policy::Policy::read_only([cwd.to_owned()]));
+        assert!(
+            !switch_confined(
+                &mut app,
+                &mut convo,
+                super::super::app::ConfinedMode::ReadOnly,
+                Ok(target)
+            )
+            .await
+        );
+        assert_eq!(convo.session_id(), id);
+        assert_eq!(app.mode(), PermissionMode::WorkspaceWrite);
+        assert!(!app.is_busy() && app.take_request().is_none());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, app.tail_height(120, 24)));
+        app.render_tail_into(&mut buf, 24);
+        let shown: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(shown.contains("unsent draft") && shown.contains("workspace-write"));
+        assert!(!shown.contains("Plan · read-only"));
+        convo.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn plan_refusal_hint_distinguishes_custom_engine_from_unsettled_builtin() {
+        use super::super::app::{
+            test_support::{mk_with_submitter, turn_id, typ},
+            ConfinedMode,
+        };
+        use sakanacode_core::{
+            agent::{AgentState, UiKind},
+            engine::EngineBuilder,
+            policy::Policy,
+        };
+
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        for custom in [true, false] {
+            let mut agent = AgentState::new(LlmClient::new_null(), cwd)
+                .with_ui_kind(&UiKind::Cli)
+                .with_policy(Policy::read_only([cwd.to_owned()]))
+                .with_session_store(Arc::new(SessionStore::in_memory()));
+            if custom {
+                let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../test_modules/std_engine/manifest.toml");
+                agent = agent.with_engine_builder(EngineBuilder::checked_wasm(&manifest).unwrap());
+            }
+            let mut convo = Conversation::spawn(agent).unwrap();
+            let mut app = mk_with_submitter(cwd.to_owned(), convo.submitter());
+            app.confined_mode_bound(ConfinedMode::ReadOnly);
+            typ(&mut app, "retained draft");
+            if !custom {
+                // Still queued when begin_planning checks the FIFO on this thread.
+                convo.submitter().interrupt();
+            }
+            let id = convo.session_id().to_owned();
+            start_plan(&mut app, &mut convo, "must not be sent".into()).await;
+            assert_eq!(convo.session_id(), id);
+            assert_eq!(app.mode(), PermissionMode::ReadOnly);
+            assert!(turn_id(&app).is_none() && app.take_request().is_none());
+
+            let mut painted = Vec::new();
+            draw_frame_at(&mut app, &mut Screen::new(), &mut painted, (240, 32)).unwrap();
+            let shown = String::from_utf8_lossy(&painted);
+            assert!(shown.contains("retained draft"), "{shown}");
+            assert!(
+                shown.contains("No task sent; current mode unchanged"),
+                "{shown}"
+            );
+            assert_eq!(
+                shown.contains("start a new session with the built-in engine"),
+                custom
+            );
+            assert_eq!(
+                shown.contains("Shift+Tab requests workspace-write; /plan retries"),
+                !custom
+            );
+            if !custom {
+                assert!(shown.contains("not settled"), "{shown}");
+            }
+            convo.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_entry_allows_a_separate_key_to_leave_read_only() {
+        use super::super::app::{
+            test_support::{k, mk_with_submitter},
+            ConfinedMode,
+        };
+        use crossterm::event::KeyCode;
+        use sakanacode_core::agent::{AgentState, UiKind};
+
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        // This ordinary, read-only session is not the interactive CLI profile,
+        // so the real planner refuses it independently of sign-in status.
+        let agent = AgentState::new(LlmClient::new_null(), cwd)
+            .with_ui_kind(&UiKind::Unknown)
+            .with_policy(sakanacode_core::policy::Policy::read_only([cwd.to_owned()]))
+            .with_session_store(Arc::new(SessionStore::in_memory()));
+        let mut convo = Conversation::spawn(agent).unwrap();
+        let mut app = mk_with_submitter(cwd.to_owned(), convo.submitter());
+        app.confined_mode_bound(ConfinedMode::ReadOnly);
+        let id = convo.session_id().to_owned();
+        app.on_term_event(k(KeyCode::BackTab));
+        assert_eq!(app.take_request(), Some(Request::StartPlan(String::new())));
+        for _ in 0..2 {
+            // A caller may explicitly retry /plan, with the same result.
+            start_plan(&mut app, &mut convo, String::new()).await;
+            assert_eq!(convo.session_id(), id);
+            assert_eq!(app.mode(), PermissionMode::ReadOnly);
+            assert!(!app.is_busy() && app.take_request().is_none());
+        }
+        app.on_term_event(k(KeyCode::BackTab));
+        assert_eq!(
+            app.take_request(),
+            Some(Request::CycleConfined(ConfinedMode::WorkspaceWrite))
+        );
+        assert_eq!(app.mode(), PermissionMode::ReadOnly, "not bound yet");
+        convo.shutdown().await;
+    }
 
     #[tokio::test]
     async fn mcp_status_repaints_for_idle_disconnect_and_stops_when_closed() {

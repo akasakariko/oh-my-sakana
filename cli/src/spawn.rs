@@ -407,7 +407,7 @@ pub fn network_allowed(mode: PermissionMode, allow_network: bool) -> bool {
 /// Write roots: the cwd widened to its enclosing project — the git repo top,
 /// plus (for a linked worktree) the real gitdir and its commondir, since git
 /// writes locks/objects there. Their hooks/config stay trapped by the policy.
-fn workspace_roots(cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn workspace_roots(cwd: &Path) -> Vec<PathBuf> {
     let mut roots = vec![cwd.to_path_buf()];
     for ancestor in cwd.ancestors() {
         let dotgit = ancestor.join(".git");
@@ -455,9 +455,10 @@ fn linked_worktree_dirs(worktree: &Path) -> Option<[PathBuf; 2]> {
         && backlink.parent()?.canonicalize().ok()? == worktree;
     // The policy traps hooks and config only in a root it can tell is a git
     // directory. A bare repository's is not, so its directories stay out.
-    let trapped =
-        |dir: &PathBuf| !Policy::workspace_write([dir.clone()]).check_write(&dir.join("config"));
-    (registered && trapped(&common) && trapped(&gitdir)).then_some([common, gitdir])
+    (registered
+        && Policy::workspace_root_protects_git_config(&common)
+        && Policy::workspace_root_protects_git_config(&gitdir))
+    .then_some([common, gitdir])
 }
 
 /// The text of a regular file of at most [`POINTER_FILE_LIMIT`] bytes.
@@ -648,12 +649,7 @@ mod tests {
                 p.check_read(&home.join(".sakana/skills/demo/SKILL.md")),
                 "{mode:?}: skills under home must be readable"
             );
-            // TODO: ".ssh" is tentatively excluded from the secret to allow CLI tools that
-            //       requires SSH access.
-            // assert!(
-            //     !p.check_read(&home.join(".ssh/id_ed25519")),
-            //     "{mode:?}: the secret floor must hold"
-            // );
+            assert!(!p.check_read(&home.join(".ssh/signing")));
             assert!(
                 !p.check_read(Path::new("/etc/hosts")),
                 "{mode:?}: file-tool reads outside workspace+home stay denied"
@@ -751,6 +747,9 @@ mod tests {
     fn roots_include_worktree_gitdir_and_commondir() {
         let (_fixture, wt, wt_gitdir) = linked_worktree("main/.git");
         let main = wt.with_file_name("main");
+        let roots = workspace_roots(&wt);
+        assert!(roots.contains(&wt_gitdir));
+        assert!(roots.contains(&main.join(".git")));
 
         let p = policy_for(PermissionMode::WorkspaceWrite, &wt, true);
         assert!(p.check_write(&wt.join("src.rs")));
@@ -776,6 +775,8 @@ mod tests {
     fn bare_repository_git_dirs_are_not_roots() {
         let (_fixture, wt, wt_gitdir) = linked_worktree("project.git");
         let bare = wt.with_file_name("project.git");
+        let roots = workspace_roots(&wt);
+        assert!(roots.iter().all(|root| root == &wt));
 
         let p = policy_for(PermissionMode::WorkspaceWrite, &wt, true);
         assert!(p.check_write(&wt.join("src.rs")));

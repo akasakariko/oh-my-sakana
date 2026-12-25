@@ -1,14 +1,16 @@
 //! Permission-mode cycling and its status-line presentation.
 
 use super::super::theme;
-use super::{App, Block, Request};
+use super::{App, Block, ConfinedMode, Request};
 use crate::cli::PermissionMode;
 
 impl App {
-    /// Shift+Tab: step between read-only and workspace-write. Full-access is
-    /// intentionally OUT of the cycle — the unconfined mode must never be one
-    /// keypress away (it is reachable only via `--yolo` / `--permission-mode`).
+    /// The shortcut never enters full access. Plan is a distinct read-only
+    /// session profile, so use its checked command, not a permission relabel.
     pub(super) fn cycle_mode(&mut self) {
+        if self.request.is_some() {
+            return;
+        }
         if self.planning.is_some() {
             const HINT: &str =
                 "· Planning is read-only. Use /plan to review, or /plan cancel to leave.";
@@ -17,22 +19,6 @@ impl App {
             }
             return;
         }
-        let next = match self.mode {
-            PermissionMode::WorkspaceWrite => PermissionMode::ReadOnly,
-            PermissionMode::ReadOnly => PermissionMode::WorkspaceWrite,
-            // Stepping from full-access lands in the safe pair.
-            PermissionMode::FullAccess => PermissionMode::WorkspaceWrite,
-        };
-        self.set_mode(next);
-    }
-
-    /// Apply a mode change. The policy binds at session spawn, so this asks
-    /// `tui::run` to respawn the session (resuming the same id — the transcript
-    /// carries the context). Refused mid-turn: the respawn would kill the turn.
-    fn set_mode(&mut self, mode: PermissionMode) {
-        // A pending continuation counts as a turn in flight: the respawn
-        // would abandon the session that owns it (leaving the new TUI waiting
-        // on a turn that belongs to the old one).
         if self.is_busy() {
             self.commit(Block::Raw(format!(
                 "{} Stop the response (esc) before changing the permission mode",
@@ -40,16 +26,64 @@ impl App {
             )));
             return;
         }
-        if mode == self.mode {
-            return;
-        }
-        self.mode = mode;
-        self.request = Some(Request::Restart);
-        self.commit(Block::Raw(format!(
+        self.request = match self.mode {
+            PermissionMode::WorkspaceWrite => Some(Request::CycleConfined(ConfinedMode::ReadOnly)),
+            PermissionMode::ReadOnly
+                if !self.skip_plan_once
+                    && !self.plan_bind_refused
+                    && !self.signed_out()
+                    && self.provider_blocked.is_none() =>
+            {
+                self.run_slash("plan", "");
+                return;
+            }
+            PermissionMode::ReadOnly | PermissionMode::FullAccess => {
+                Some(Request::CycleConfined(ConfinedMode::WorkspaceWrite))
+            }
+        };
+    }
+
+    pub(in crate::tui) fn can_bind_confined(&self) -> bool {
+        !self.is_busy() && self.planning.is_none()
+    }
+
+    /// Publish a requested mode only after the real conversation has rebound.
+    pub(in crate::tui) fn confined_mode_bound(&mut self, target: ConfinedMode) {
+        self.mode = target.permission();
+        self.skip_plan_once = false;
+        self.plan_bind_refused = false;
+        self.note(format!(
             "{} Permission mode → {}",
             theme::glyph::DOT,
-            mode_status(mode).0
-        )));
+            mode_status(self.mode).0
+        ));
+    }
+}
+
+/// UI snapshot of the profile that is bound, not the permission selection
+/// to restore when leaving a planner.
+#[derive(Clone, Copy)]
+pub(super) enum DisplayMode {
+    Plan,
+    Permission(PermissionMode),
+}
+
+impl App {
+    pub(super) fn display_mode(&self) -> DisplayMode {
+        if self.planning.is_some() {
+            DisplayMode::Plan
+        } else {
+            DisplayMode::Permission(self.mode)
+        }
+    }
+}
+
+impl DisplayMode {
+    pub(super) fn status(self) -> (&'static str, ratatui::style::Color) {
+        match self {
+            Self::Plan => ("Plan · read-only", theme::warn()),
+            Self::Permission(mode) => mode_status(mode),
+        }
     }
 }
 
@@ -65,6 +99,7 @@ pub(super) fn mode_status(mode: PermissionMode) -> (&'static str, ratatui::style
 
 #[cfg(test)]
 mod tests {
+    use super::super::plan::Planning;
     use super::super::test_support::*;
     use super::*;
     use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -76,41 +111,167 @@ mod tests {
         CtEvent::Key(KeyEvent::new(code, mods))
     }
 
-    /// Shift+Tab cycles read-only <-> workspace-write and asks for a respawn.
-    #[tokio::test]
-    async fn shift_tab_cycles_between_confined_modes() {
-        let mut app = mk();
-        assert_eq!(app.mode(), PermissionMode::WorkspaceWrite);
-        app.on_term_event(key(KeyCode::BackTab, KeyModifiers::NONE));
-        assert_eq!(app.mode(), PermissionMode::ReadOnly);
-        assert_eq!(
-            app.take_request(),
-            Some(Request::Restart),
-            "a mode change requests a respawn"
-        );
-        app.on_term_event(key(KeyCode::BackTab, KeyModifiers::NONE));
-        assert_eq!(app.mode(), PermissionMode::WorkspaceWrite);
+    // No real provider, user home, or unrestricted agent is needed to test
+    // the TUI. The submitter comes from a read-only in-memory planner.
+    fn confined_app() -> App {
+        use sakanacode_core::{
+            agent::AgentState, client::LlmClient, session::client::Conversation,
+        };
+        use std::sync::Arc;
+
+        static WORKSPACE: std::sync::LazyLock<tempfile::TempDir> =
+            std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
+        let cwd = WORKSPACE.path().to_owned();
+        let agent = AgentState::planner(LlmClient::new_null(), &cwd)
+            .with_session_store(Arc::new(super::super::SessionStore::in_memory()));
+        let convo = Conversation::spawn(agent).unwrap();
+        mk_with_submitter(cwd, convo.submitter())
     }
 
-    /// Full-access is NOT in the cycle; stepping from it lands in the safe pair.
+    fn footer(app: &mut App) -> String {
+        let height = 24;
+        let rect = ratatui::layout::Rect::new(0, 0, 130, app.tail_height(130, height));
+        let mut buf = ratatui::buffer::Buffer::empty(rect);
+        app.render_tail_into(&mut buf, height);
+        buf.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    fn publish_requested(app: &mut App, target: ConfinedMode) {
+        assert_eq!(app.take_request(), Some(Request::CycleConfined(target)));
+        app.rebind(app.submitter.clone());
+        app.confined_mode_bound(target);
+    }
+
     #[tokio::test]
-    async fn cycle_never_reaches_full_access_and_exits_it_safely() {
-        let mut app = mk();
-        // Drive several cycles: full-access must never appear.
-        for _ in 0..6 {
-            app.on_term_event(key(KeyCode::BackTab, KeyModifiers::NONE));
-            assert_ne!(app.mode(), PermissionMode::FullAccess);
+    async fn shift_tab_visits_bound_plan_but_never_discards_it_or_submits_a_draft() {
+        for (code, mods) in [
+            (KeyCode::BackTab, KeyModifiers::NONE),
+            (KeyCode::Tab, KeyModifiers::SHIFT),
+        ] {
+            let mut app = confined_app();
+            app.composer.set("/he".into()); // Do not complete an open slash palette.
+            for _ in 0..2 {
+                assert_eq!(app.mode(), PermissionMode::WorkspaceWrite);
+                app.on_term_event(key(code, mods));
+                assert_eq!(app.mode(), PermissionMode::WorkspaceWrite, "wait for bind");
+                publish_requested(&mut app, ConfinedMode::ReadOnly);
+                assert_eq!(app.mode(), PermissionMode::ReadOnly);
+                app.on_term_event(key(code, mods));
+                assert_eq!(app.take_request(), Some(Request::StartPlan(String::new())));
+                assert!(
+                    !footer(&mut app).contains("Plan · read-only"),
+                    "not bound yet"
+                );
+                app.start_planning(String::new()); // Runtime calls this only after bind.
+                for _ in 0..2 {
+                    app.on_term_event(key(code, mods));
+                    assert!(footer(&mut app).contains("Plan · read-only"));
+                    assert!(app.take_request().is_none() && !app.is_busy());
+                    assert_eq!(app.composer.text, "/he");
+                }
+                app.run_slash("plan", "cancel"); // Explicit existing command, not the key.
+                assert_eq!(app.take_request(), Some(Request::Restart));
+                assert_eq!(app.mode(), PermissionMode::ReadOnly);
+                app.on_term_event(key(code, mods));
+                publish_requested(&mut app, ConfinedMode::WorkspaceWrite);
+                assert_eq!(app.composer.text, "/he");
+            }
         }
-        // Starting IN full-access, one cycle steps to the safe pair.
+    }
+
+    #[tokio::test]
+    async fn a_refused_plan_entry_does_not_move_the_read_only_cycle_cursor() {
+        for (skip, manual) in [(false, false), (false, true), (true, true)] {
+            let mut app = confined_app();
+            app.mode = PermissionMode::ReadOnly;
+            app.composer.set("keep the draft".into());
+            app.skip_plan_once = skip;
+            if manual {
+                app.run_slash("plan", "");
+            } else {
+                app.on_term_event(k(KeyCode::BackTab));
+            }
+            assert_eq!(app.take_request(), Some(Request::StartPlan(String::new())));
+            app.plan_start_blocked(String::new(), &anyhow::anyhow!("fixture refusal"));
+            assert_eq!(app.skip_plan_once, skip);
+            assert!(app.planning.is_none() && app.take_request().is_none());
+            assert_eq!(app.mode(), PermissionMode::ReadOnly);
+            assert_eq!(app.composer.text, "keep the draft");
+            assert!(
+                matches!(app.transcript.blocks().last(), Some(Block::Raw(note)) if note.contains("Shift+Tab requests workspace-write"))
+            );
+            app.on_term_event(k(KeyCode::BackTab));
+            assert_eq!(app.mode(), PermissionMode::ReadOnly, "only a request");
+            publish_requested(&mut app, ConfinedMode::WorkspaceWrite);
+            app.on_term_event(k(KeyCode::BackTab));
+            publish_requested(&mut app, ConfinedMode::ReadOnly);
+            app.on_term_event(k(KeyCode::BackTab));
+            assert_eq!(app.take_request(), Some(Request::StartPlan(String::new())));
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_out_and_blocked_sessions_visit_only_the_confined_pair() {
+        for signed_out in [false, true] {
+            let mut app = confined_app();
+            if signed_out {
+                app.pending_login = Some(Default::default());
+            } else {
+                app.provider_blocked =
+                    Some(super::super::ProviderBlock::ChooseModel("offline".into()));
+            }
+            for _ in 0..2 {
+                for mode in [ConfinedMode::ReadOnly, ConfinedMode::WorkspaceWrite] {
+                    app.on_term_event(k(KeyCode::BackTab));
+                    publish_requested(&mut app, mode);
+                    assert_eq!(app.mode(), mode.permission());
+                    assert!(app.planning.is_none());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cycle_cannot_abandon_a_proposal_continuation_or_pending_request() {
+        let mut app = confined_app();
+        app.continuation_pending = Some("queued".into());
+        app.on_term_event(k(KeyCode::BackTab));
+        assert!(app.take_request().is_none() && app.planning.is_none());
+        app.continuation_pending = None;
+        app.request = Some(Request::Clear);
+        app.on_term_event(k(KeyCode::BackTab));
+        assert_eq!(app.take_request(), Some(Request::Clear));
+        app.start_planning(String::new());
+        app.planning = Some(Planning::Tagged("reviewed text".into()));
+        app.on_term_event(k(KeyCode::BackTab));
+        assert!(app.take_request().is_none());
+        assert_eq!(
+            app.planning.as_ref().and_then(Planning::text),
+            Some("reviewed text")
+        );
+        app.run_slash("plan", "");
+        app.on_term_event(k(KeyCode::BackTab));
+        assert!(app.plan_review_open());
+        app.on_term_event(k(KeyCode::Esc));
+        assert!(app.take_request().is_none());
+        assert!(app.planning.is_some());
+    }
+
+    /// An existing startup-only mode may be left, never re-entered by cycling.
+    #[tokio::test]
+    async fn cycle_exits_startup_only_mode_to_workspace_write() {
+        let mut app = confined_app();
+        // Only the display model is synthetic here; never bind elevated access.
         app.mode = PermissionMode::FullAccess;
-        app.on_term_event(key(KeyCode::BackTab, KeyModifiers::NONE));
+        app.on_term_event(k(KeyCode::BackTab));
+        publish_requested(&mut app, ConfinedMode::WorkspaceWrite);
         assert_eq!(app.mode(), PermissionMode::WorkspaceWrite);
     }
 
     /// A mode change is refused mid-turn (the respawn would kill the turn).
     #[tokio::test]
     async fn mode_change_refused_while_running() {
-        let mut app = mk();
+        let mut app = confined_app();
         app.on_core_event(ev("s", EventMsg::TurnStarted));
         app.on_term_event(key(KeyCode::BackTab, KeyModifiers::NONE));
         assert_eq!(

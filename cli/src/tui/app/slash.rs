@@ -364,11 +364,7 @@ fn status(app: &mut App, _args: &str) {
         session: transcript::short_id(&app.session_id),
         name: crate::sessions::read_name(&app.store, &app.session_id),
         workspace: app.cwd_label.clone(),
-        mode: if app.planning.is_some() {
-            crate::cli::PermissionMode::ReadOnly
-        } else {
-            app.mode
-        },
+        mode: app.display_mode(),
         allow_network: app.allow_network && app.planning.is_none(),
         web_search: app.web_search && app.planning.is_none(),
         running: app.is_busy(),

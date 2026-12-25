@@ -424,11 +424,11 @@ impl App {
                     self.history_next();
                 }
             }
-            KeyCode::Tab if self.palette_is_open() => self.palette_complete(),
             // Shift+Tab cycles the permission mode. crossterm reports it as
             // BackTab (some terminals send Tab with SHIFT).
             KeyCode::BackTab => self.cycle_mode(),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.cycle_mode(),
+            KeyCode::Tab if self.palette_is_open() => self.palette_complete(),
             KeyCode::Esc => {
                 // A pending continuation counts as work in flight: the press
                 // must reach the core, which drops it and answers with
