@@ -165,7 +165,7 @@ impl Request {
         } else {
             tokio::task::spawn_blocking(move || read(&cwd, &rel, &policy, kind, &prefix)).await??
         };
-        let after = host
+        let (after, _) = host
             .reduce_tool_after(
                 &context,
                 &call,
@@ -175,6 +175,7 @@ impl Request {
                 READ,
                 ToolResultTarget::Intermediate,
                 Vec::new(),
+                None,
                 |_| Vec::new(),
             )
             .await;

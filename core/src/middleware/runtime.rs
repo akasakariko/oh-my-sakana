@@ -3,7 +3,7 @@
 //! Handlers run in registry priority order. Each validated action mutates the
 //! current model/tool environment before the next handler is invoked.
 
-use crate::session::SessionSidecars;
+use crate::session::{NativeReadCoverage, SessionSidecars};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,6 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use tokio_util::sync::CancellationToken;
 
 pub use super::apply::SessionContinuation;
 use super::apply::{
@@ -602,8 +603,9 @@ impl MiddlewareHost {
         used: &[ToolCapability],
         target: ToolResultTarget,
         prior_edits: Vec<&'static str>,
+        native_read: Option<(NativeReadCoverage, &CancellationToken)>,
         host_edit: impl FnOnce(&mut String) -> Vec<&'static str> + Send,
-    ) -> ToolAfterResult {
+    ) -> (ToolAfterResult, Option<NativeReadCoverage>) {
         let (changers, observers): (Vec<_>, Vec<_>) = self
             .handlers(POINT_TOOL_AFTER_EXECUTE)
             .into_iter()
@@ -611,11 +613,20 @@ impl MiddlewareHost {
         if changers.is_empty() && (observers.is_empty() || target == ToolResultTarget::Intermediate)
         {
             let host_edits = host_edit(output);
-            return ToolAfterResult {
-                audit: None,
-                truncated: prior_edits.contains(&ToolResultEdit::TRUNCATED)
-                    || host_edits.contains(&ToolResultEdit::TRUNCATED),
-            };
+            let coverage = final_native_read_coverage(
+                native_read,
+                target,
+                success,
+                prior_edits.is_empty() && host_edits.is_empty() && media.is_empty(),
+            );
+            return (
+                ToolAfterResult {
+                    audit: None,
+                    truncated: prior_edits.contains(&ToolResultEdit::TRUNCATED)
+                        || host_edits.contains(&ToolResultEdit::TRUNCATED),
+                },
+                coverage,
+            );
         }
         let mut edits: Vec<_> = prior_edits
             .into_iter()
@@ -651,12 +662,30 @@ impl MiddlewareHost {
                 action.before = None;
                 action.after = None;
             }
-            return ToolAfterResult {
-                audit: audit.into_nonempty(),
-                truncated,
-            };
+            return (
+                ToolAfterResult {
+                    audit: audit.into_nonempty(),
+                    truncated,
+                },
+                None,
+            );
         }
-        let payload = tool_after_payload(call, output, &edits, media, success, used);
+        // Freeze the optional host proof at the same boundary where the final
+        // immutable observer payload is made, after all changers and host
+        // edits. Changers, intermediates and ordinary tool output never carry it.
+        let coverage = final_native_read_coverage(
+            native_read,
+            target,
+            success,
+            edits.is_empty() && media.is_empty() && audit.is_empty(),
+        );
+        let mut payload = tool_after_payload(call, output, &edits, media, success, used);
+        if let MiddlewareEventPayload::ToolAfterExecutePayload(final_result) = &mut payload {
+            final_result.native_file_read_observation = coverage.map(|coverage| match coverage {
+                NativeReadCoverage::Full => super::types::NativeFileReadObservation::Full,
+                NativeReadCoverage::Partial => super::types::NativeFileReadObservation::Partial,
+            });
+        }
         for imp in &observers {
             let actions = imp
                 .invoke_one(
@@ -672,10 +701,13 @@ impl MiddlewareHost {
                 reject_wrong_hook(POINT_TOOL_AFTER_EXECUTE, imp.id(), &action, &mut audit);
             }
         }
-        ToolAfterResult {
-            audit: audit.into_nonempty(),
-            truncated,
-        }
+        (
+            ToolAfterResult {
+                audit: audit.into_nonempty(),
+                truncated,
+            },
+            coverage,
+        )
     }
 
     /// Collect the slash commands offered by the activated middleware.
@@ -778,6 +810,20 @@ async fn warm_handlers(handlers: &[MiddlewareImpl]) {
     });
     // The actual invocation reports any cached compilation error.
     let _ = futures::future::join_all(cold).await;
+}
+
+/// Neither a successful result nor its text proves completeness. Only the
+/// native receipt survives an unchanged, successful, non-cancelled final
+/// model result. Intermediate reads never qualify.
+fn final_native_read_coverage(
+    candidate: Option<(NativeReadCoverage, &CancellationToken)>,
+    target: ToolResultTarget,
+    success: bool,
+    unchanged_text: bool,
+) -> Option<NativeReadCoverage> {
+    let (coverage, cancel) = candidate?;
+    (target == ToolResultTarget::Model && success && unchanged_text && !cancel.is_cancelled())
+        .then_some(coverage)
 }
 
 fn tool_after_payload(

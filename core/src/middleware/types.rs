@@ -193,6 +193,7 @@ impl MiddlewareEventPayload {
         ToolAfterExecutePayload {
             call_id,
             media,
+            native_file_read_observation: None,
             point: ToolAfterExecutePayloadPoint::ToolAfterExecute,
             result_edit_log,
             success,

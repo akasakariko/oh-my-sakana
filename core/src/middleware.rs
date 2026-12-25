@@ -193,7 +193,16 @@ impl MiddlewareImpl {
             Self::Wasm(imp) => ["tool.result.rewrite", "tool.media.redact"]
                 .iter()
                 .any(|action| imp.manifest().permits(action)),
-            Self::Builtin(_) => true,
+            Self::Builtin(_) => {
+                // Unit-test-only observer standing in for a WASM manifest
+                // without result-change permissions. Never changes production
+                // builtin classification; used only in an isolated subprocess.
+                #[cfg(test)]
+                if self.id() == "@test/read-receipt-immutable-observer" {
+                    return false;
+                }
+                true
+            }
         }
     }
 

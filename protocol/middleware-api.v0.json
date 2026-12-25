@@ -554,6 +554,11 @@
         "tool_input"
       ]
     },
+    "NativeFileReadObservation": {
+      "description": "Coverage of a single native read_file result observed unchanged, not a statement about the current file. Only the host supplies this field to read-only final-result observers.",
+      "type": "string",
+      "enum": ["full", "partial"]
+    },
     "ToolAfterExecutePayload": {
       "description": "The tool call and its result immediately after execution.",
       "type": "object",
@@ -594,6 +599,9 @@
           "items": {
             "$ref": "#/$defs/ToolCapability"
           }
+        },
+        "native_file_read_observation": {
+          "$ref": "#/$defs/NativeFileReadObservation"
         },
         "result_edit_log": {
           "description": "Every change made to the result since the dispatched tool returned it, in order. Empty when tool_result and media are what the tool returned.",

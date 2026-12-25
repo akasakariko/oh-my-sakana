@@ -1026,3 +1026,7 @@ message = "hello"
         assert_eq!(state, serde_json::json!({"count": 2}));
     }
 }
+
+#[cfg(test)]
+#[path = "wasm_read_coverage_tests.rs"]
+mod read_coverage_tests;

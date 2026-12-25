@@ -37,16 +37,14 @@ middleware_actions = ["tool.decision"]
 #
 # One thing is gated: replacing a whole file — a `write_tools` call, a patch's
 # `*** Add File:`, the destination of a patch's move — when the target is on
-# disk and the session has neither read nor written it. An in-place edit, a
+# disk without qualifying credit. An in-place edit, a
 # deletion, and a write to a path that is not there are never gated.
 #
-# A path becomes known when a read, a write, an edit or a patch touches it. A
-# *failed* read whose message ends with an `absent_result_markers` string
-# counts too: it is what lets the model create a file the module cannot see.
-# Any other failure records nothing — an unreadable file must not read as an
-# empty one. The defaults are OS error codes, which read the same on every
-# host and in every locale: 2 is not-found everywhere, 3 is Windows'
-# path-not-found.
+# The updated component source requires host-confirmed full coverage for a
+# native read. A native partial or unproven read is not overwrite credit.
+# Configured non-native readers use cooperative name-based observation and
+# cannot clear a tracked incomplete native read. Writes and edits do not
+# establish native read coverage. A visible missing target can be created.
 #
 # Outside the session cwd, `~/.sakana` and `~/.agents` the module cannot tell a
 # missing file from an existing one, so an unknown path there is denied with
@@ -66,8 +64,8 @@ patch_tools = ["apply_patch"]
 path_keys = ["path", "file_path", "filename"]
 absent_result_markers = ["(os error 2)", "(os error 3)"]
 max_tracked_files = 128
-unread_message = "{path} exists but has not been read in this session. Read it first, then write it with the content you intend to keep. The write was not performed."
-unverifiable_message = "{path} lies outside the workspace, where existing content cannot be checked, so writing it might discard something. Read it first: whether it comes back with content or as missing, the write will then go through. The write was not performed."
+unread_message = "{path} exists but has not been read in full in this session. Read the complete file first, then write it with the content you intend to keep. The write was not performed."
+unverifiable_message = "{path} lies outside the workspace, where existing content cannot be checked. Read the complete file first. The write was not performed."
 
 [limits]
 timeout_ms = 2000

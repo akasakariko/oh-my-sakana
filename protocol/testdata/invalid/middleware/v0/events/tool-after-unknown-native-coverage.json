@@ -1,0 +1,27 @@
+{
+  "plugin_api": "sakanacode.middleware.v0",
+  "invocation_id": "inv-tool-after",
+  "session_id": "session-example",
+  "turn_id": "turn-example",
+  "point": "tool.after_execute",
+  "module_id": "@example/guard",
+  "timestamp_ms": 1725000006123,
+  "payload": {
+    "point": "tool_after_execute",
+    "tool_name": "read_file",
+    "tool_input": "{\"path\":\"sample.txt\"}",
+    "tool_result": "a",
+    "success": true,
+    "native_file_read_observation": "completed_by_tool"
+  },
+  "runtime": {
+    "cwd": "/work/sakanacode",
+    "home": "/home/developer",
+    "is_subagent": false
+  },
+  "limits": {
+    "timeout_ms": 3000,
+    "max_output_bytes": 65536
+  },
+  "state": {}
+}

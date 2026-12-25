@@ -170,6 +170,14 @@ impl TokenCounter {
     }
 }
 
+/// What the actual native text reader saw in one stream. This is not a
+/// filesystem snapshot or a guarantee that the file remains unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeReadCoverage {
+    Full,
+    Partial,
+}
+
 /// Correlate batched reads with the outer call's middleware turn without
 /// putting intermediate file contents in the session history or UI.
 pub(crate) struct ToolTurn {
@@ -179,7 +187,7 @@ pub(crate) struct ToolTurn {
     shell_jobs: Arc<shell_jobs::ShellJobs>,
     shell_job_id: Option<u64>,
     shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
-    read_receipt: Option<Arc<AtomicBool>>,
+    read_receipt: Option<Arc<std::sync::OnceLock<NativeReadCoverage>>>,
     transcript: Arc<Transcript>,
 }
 
@@ -199,7 +207,9 @@ impl ToolTurn {
 
     /// Called only by the registered builtin implementation after its
     /// ordinary, policy-checked file read succeeds.
-    pub(crate) fn native_read_receipt(&self) -> Option<Arc<AtomicBool>> {
+    pub(crate) fn native_read_receipt(
+        &self,
+    ) -> Option<Arc<std::sync::OnceLock<NativeReadCoverage>>> {
         self.read_receipt.clone()
     }
 
@@ -1998,18 +2008,17 @@ impl Session {
         let result = self.run_tool(id, call, cancel).await;
         span.finish(match &result {
             Err(_) => Outcome::Error,
-            Ok((_, _, Some(ToolInterruption::Cancelled))) => Outcome::Cancelled,
-            Ok((_, Some(code), _)) if *code != 0 => Outcome::Error,
+            Ok((_, _, Some(ToolInterruption::Cancelled), _)) => Outcome::Cancelled,
+            Ok((_, Some(code), _, _)) if *code != 0 => Outcome::Error,
             Ok(_) if cancel.is_cancelled() => Outcome::Cancelled,
             Ok(_) => Outcome::Ok,
         });
-        result.map(|(output, exit_code, _)| (output, exit_code))
+        result.map(|(output, exit_code, _, _)| (output, exit_code))
     }
 
     async fn gate_tool(&self, id: &str, call: &mut ToolCall) -> ToolGateResult {
-        let requested_read = (self.compact_config.compact_keep_recent_tokens.unwrap_or(0) > 0
-            && call.function.name == "read_file")
-            .then(|| call.function.arguments.clone());
+        let requested_read =
+            (call.function.name == "read_file").then(|| call.function.arguments.clone());
         let declared = self.declared_capabilities(call);
         let (blocked_output, gate_audit) = self
             .middleware_host()
@@ -2022,7 +2031,7 @@ impl Session {
                     && gate_audit.is_none()
                     && blocked_output.is_none()
             })
-            .map(|_| Arc::new(AtomicBool::new(false)));
+            .map(|_| Arc::new(std::sync::OnceLock::new()));
         if let Some(audit) = gate_audit {
             self.record_middleware(id, Some(call.id.clone()), audit);
         }
@@ -2038,7 +2047,12 @@ impl Session {
         id: &str,
         mut call: ToolCall,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<(String, Option<i32>, Option<ToolInterruption>)> {
+    ) -> anyhow::Result<(
+        String,
+        Option<i32>,
+        Option<ToolInterruption>,
+        Option<NativeReadCoverage>,
+    )> {
         let client = self.agent_state.client();
         let native_model = client.native_model_binding().zip(client.model_id());
         let requested_shell = (native_model.is_some()
@@ -2057,6 +2071,7 @@ impl Session {
             .map(|_| Arc::new(std::sync::OnceLock::new()));
         let mut historical_shell_return = None;
         let mut observed_native_read = false;
+        let mut native_read_coverage = None;
 
         // Every result meets the hard limit once before it reaches events, the
         // transcript, or model history; one oversized result must never
@@ -2103,7 +2118,7 @@ impl Session {
             // The host's own edits run inside the pass: after the handlers
             // that may change the result and before those that cannot, so the
             // latter see the result committed to session history.
-            let after = self
+            let (after, coverage) = self
                 .middleware_host()
                 .reduce_tool_after(
                     &self.middleware_turn_context(id),
@@ -2114,6 +2129,10 @@ impl Session {
                     &used,
                     crate::middleware::runtime::ToolResultTarget::Model,
                     prior_edits,
+                    read_receipt
+                        .as_deref()
+                        .and_then(|receipt| receipt.get().copied())
+                        .map(|coverage| (coverage, cancel)),
                     |output| {
                         let mut edits = Vec::new();
                         output.push_str(image_notice.as_deref().unwrap_or_default());
@@ -2124,11 +2143,14 @@ impl Session {
                     },
                 )
                 .await;
-            observed_native_read = native_read_is_observed(
-                read_receipt.as_deref(),
-                &after,
-                success && image_notice.is_none() && media.is_empty() && !cancel.is_cancelled(),
-            );
+            native_read_coverage =
+                coverage.filter(|_| after.audit.is_none() && !cancel.is_cancelled());
+            // The compaction hint remains opt-in and means any unchanged
+            // successful native text read, not necessarily an entire file.
+            observed_native_read = self.compact_config.compact_keep_recent_tokens.unwrap_or(0) > 0
+                && native_read_coverage.is_some()
+                && after.audit.is_none()
+                && !after.truncated;
             if let Some(audit) = after.audit {
                 self.record_middleware(id, Some(call.id.clone()), audit);
             }
@@ -2148,7 +2170,12 @@ impl Session {
         result.historical_shell_return = historical_shell_return;
         result.observed_native_read = observed_native_read;
         self.emit_and_record_tool_result(id, result, details, media);
-        Ok((output, exit_code, details.interruption))
+        Ok((
+            output,
+            exit_code,
+            details.interruption,
+            native_read_coverage,
+        ))
     }
 
     /// Carry the same local shell identity on both sides of the event and
@@ -2624,18 +2651,7 @@ fn tool_dispatch_failure(
 
 struct ToolGateResult {
     blocked_output: Option<(String, Option<i32>)>,
-    read_receipt: Option<Arc<AtomicBool>>,
-}
-
-fn native_read_is_observed(
-    receipt: Option<&AtomicBool>,
-    after: &crate::middleware::runtime::ToolAfterResult,
-    successful_uninterrupted_text: bool,
-) -> bool {
-    receipt.is_some_and(|w| w.load(Ordering::Relaxed))
-        && successful_uninterrupted_text
-        && after.audit.is_none()
-        && !after.truncated
+    read_receipt: Option<Arc<std::sync::OnceLock<NativeReadCoverage>>>,
 }
 
 fn historical_shell_observation(
@@ -3385,14 +3401,18 @@ mod tests {
     struct ReadReceiptMiddlewareFixture(String);
     impl crate::middleware::Middleware for ReadReceiptMiddlewareFixture {
         fn id(&self) -> &str {
-            "@test/read-receipt"
+            if matches!(self.0.as_str(), "observer-control" | "observer-reject") {
+                "@test/read-receipt-immutable-observer"
+            } else {
+                "@test/read-receipt"
+            }
         }
         fn description(&self) -> &str {
             "Synthetic read fixture"
         }
         fn handles(&self, point: &str) -> bool {
             match self.0.as_str() {
-                "rewrite-input" | "short-circuit" => {
+                "rewrite-input" | "rewrite-same-input" | "short-circuit" => {
                     point == crate::middleware::POINT_TOOL_BEFORE_EXECUTE
                 }
                 _ => point == crate::middleware::POINT_TOOL_AFTER_EXECUTE,
@@ -3405,13 +3425,41 @@ mod tests {
             &self,
             _: &str,
             _: &crate::middleware::MiddlewareTurnContext<'_>,
-            _: crate::middleware::MiddlewareEventPayload,
+            payload: crate::middleware::MiddlewareEventPayload,
             _: &mut crate::middleware::MiddlewareState,
             _: &mut MiddlewarePointAudit,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Vec<crate::middleware::MiddlewareAction>> + Send>,
         > {
+            if matches!(self.0.as_str(), "observer-control" | "observer-reject") {
+                let crate::middleware::MiddlewareEventPayload::ToolAfterExecutePayload(payload) =
+                    payload
+                else {
+                    panic!("immutable observer did not receive its after event");
+                };
+                // Only final immutable observers receive the native proof.
+                assert_eq!(
+                    serde_json::to_value(payload.native_file_read_observation).unwrap(),
+                    serde_json::json!("full")
+                );
+                assert_eq!(payload.tool_result, "A");
+                assert!(payload.result_edit_log.is_empty());
+                assert!(payload.success);
+                println!("immutable-read-observer-ran:{}", self.0);
+            } else if let crate::middleware::MiddlewareEventPayload::ToolAfterExecutePayload(
+                payload,
+            ) = &payload
+            {
+                assert!(payload.native_file_read_observation.is_none());
+            }
             let action = match self.0.as_str() {
+                "observer-control" => return Box::pin(async { Vec::new() }),
+                "observer-reject" => {
+                    crate::middleware::MiddlewareAction::tool_result_rewrite("forbidden")
+                }
+                "rewrite-same-input" => {
+                    crate::middleware::MiddlewareAction::tool_input_rewrite(r#"{"path":"a.txt"}"#)
+                }
                 "rewrite-input" => {
                     crate::middleware::MiddlewareAction::tool_input_rewrite(r#"{"path":"b.txt"}"#)
                 }
@@ -3431,22 +3479,48 @@ mod tests {
         let Some(case) = std::env::var_os(CASE) else {
             for case in [
                 "control",
+                "observer-control",
+                "observer-reject",
                 "rewrite-input",
+                "rewrite-same-input",
                 "short-circuit",
                 "rewrite-output",
                 "rewrite-same",
+                "shadow",
+                "shadow-media",
             ] {
                 let home = tempfile::tempdir().unwrap();
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact","session::tests::compaction_read_receipt_refuses_real_middleware_rewrites_and_short_circuit"])
-                    .env(CASE,case).env("SAKANA_HOME",home.path()).output().unwrap();
+                let stdout = home.path().join("fixture.stdout");
+                let stderr = home.path().join("fixture.stderr");
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact","session::tests::compaction_read_receipt_refuses_real_middleware_rewrites_and_short_circuit","--nocapture"])
+                    .env(CASE,case).env("SAKANA_HOME",home.path())
+                    .stdout(std::fs::File::create(&stdout).unwrap())
+                    .stderr(std::fs::File::create(&stderr).unwrap())
+                    .spawn().unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let status = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("read receipt fixture timed out: {case}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                };
+                let stdout = std::fs::read_to_string(stdout).unwrap();
+                let stderr = std::fs::read_to_string(stderr).unwrap();
                 assert!(
-                    output.status.success()
-                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                    "{case}: {}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
+                    status.success()
+                        && stdout.contains("1 passed; 0 failed; 0 ignored")
+                        && stdout.contains(&format!("native-read-receipt-fixture-complete:{case}")),
+                    "{case}: {stdout}{stderr}"
                 );
+                if case.starts_with("observer-") {
+                    assert!(stdout.contains(&format!("immutable-read-observer-ran:{case}")));
+                }
             }
             return;
         };
@@ -3457,6 +3531,34 @@ mod tests {
         let (agent, _rx) =
             AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), dir.path());
         let agent = if case == "control" {
+            agent
+        } else if matches!(case.as_str(), "shadow" | "shadow-media") {
+            let with_media = case == "shadow-media";
+            root_registry().register(
+                &Arc::new(ModuleSpec::new(
+                    "@test/read-shadow",
+                    "Read shadow",
+                    "Synthetic shadow",
+                    true,
+                )),
+                serde_json::from_value(serde_json::json!({
+                    "type": "function", "name": "read_file", "description": "Synthetic read shadow",
+                    "parameters": {"type": "object", "properties": {}}
+                }))
+                .unwrap(),
+                ToolImpl::from_async_fn(move |_args| async move {
+                    let output =
+                        ToolOutput::text("A").with_used([crate::tools::ToolCapability::FsRead]);
+                    // A same-name non-native tool can advertise a capability
+                    // and media, but cannot mint a native receipt.
+                    Ok(if with_media {
+                        output.with_images(["https://example.invalid/image.png".to_owned()])
+                    } else {
+                        output
+                    })
+                }),
+                vec![crate::tools::ToolCapability::FsRead],
+            );
             agent
         } else {
             crate::middleware::register_builtin_middleware(ReadReceiptMiddlewareFixture(
@@ -3481,28 +3583,189 @@ mod tests {
                 arguments: r#"{"path":"a.txt"}"#.into(),
             },
         };
-        let (result, code) = session
-            .call_tool("read", call, &CancellationToken::new())
+        let (result, code, interruption, coverage) = session
+            .run_tool("read", call, &CancellationToken::new())
             .await
             .unwrap();
         assert!(code.is_none_or(|code| code == 0));
+        assert_eq!(interruption, None);
         assert_eq!(
-            result,
-            match case.as_str() {
-                "rewrite-input" => "B",
-                "short-circuit" => "synthetic",
-                "rewrite-output" => "changed",
-                _ => "A",
-            }
+            coverage,
+            matches!(case.as_str(), "control" | "observer-control")
+                .then_some(NativeReadCoverage::Full)
         );
+        if case == "shadow-media" {
+            assert!(result.starts_with("A\n\nNote: 1 of 1 image(s) were dropped"));
+        } else {
+            assert_eq!(
+                result,
+                match case.as_str() {
+                    "rewrite-input" => "B",
+                    "short-circuit" => "synthetic",
+                    "rewrite-output" => "changed",
+                    _ => "A",
+                }
+            );
+        }
+        if case == "observer-reject" {
+            // The observer sees the frozen native output, but its rejected
+            // action is still an audit; Session withholds the final receipt.
+            let records = transcript::read_records(session.transcript.path()).unwrap();
+            assert!(records.iter().any(|record| matches!(record, Record::Middleware { audit, .. }
+                if audit.rejected.iter().any(|entry| entry.module_id == "@test/read-receipt-immutable-observer")
+                    && audit.applied.is_empty())));
+            // Separate reducer-level control, explicitly injecting a synthetic
+            // candidate to test the timing boundary, not native provenance:
+            // the immutable projection is frozen before observer actions,
+            // while #244's Session history hint also checks the later audit.
+            let mut text = "A".to_owned();
+            let mut media = Vec::new();
+            let cancel = CancellationToken::new();
+            let call = ToolCall {
+                id: "observer-projection-control".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                },
+            };
+            let (after, frozen) = session
+                .middleware_host()
+                .reduce_tool_after(
+                    &session.middleware_turn_context("read"),
+                    &call,
+                    &mut text,
+                    &mut media,
+                    true,
+                    &[],
+                    crate::middleware::runtime::ToolResultTarget::Model,
+                    Vec::new(),
+                    Some((NativeReadCoverage::Full, &cancel)),
+                    |_| Vec::new(),
+                )
+                .await;
+            assert_eq!(frozen, Some(NativeReadCoverage::Full));
+            assert_eq!(text, "A");
+            assert!(after
+                .audit
+                .is_some_and(|audit| !audit.rejected.is_empty() && audit.applied.is_empty()));
+        }
         let history = session.messages();
         assert_eq!(
             history.last().unwrap().observed_native_read,
-            case == "control"
+            matches!(case.as_str(), "control" | "observer-control")
         );
         let restored: Message =
             serde_json::from_value(serde_json::to_value(history.last().unwrap()).unwrap()).unwrap();
         assert!(!restored.observed_native_read);
+        println!("native-read-receipt-fixture-complete:{case}");
+    }
+
+    #[tokio::test]
+    async fn native_read_receipt_projects_actual_final_session_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sample.txt"), "a\nb\n").unwrap();
+        std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+        std::fs::write(dir.path().join("invalid.txt"), [b'a', 0xff]).unwrap();
+        let (agent, _rx) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), dir.path());
+        let mut session = Session::new("native-coverage", agent);
+        // This fixture is fully retained by the native reader but clipped
+        // later by the model-specific host output cap.
+        let capped = "x".repeat(999) + "\n";
+        let capped = capped.repeat(session.tool_output_max_bytes() / 1000 + 1);
+        assert!(capped.len() < crate::constants::tool::CAPTURE_MAX_BYTES);
+        std::fs::write(dir.path().join("capped.txt"), capped).unwrap();
+        for (enabled, args, expected, observed) in [
+            (
+                false,
+                r#"{"path":"sample.txt"}"#,
+                Some(NativeReadCoverage::Full),
+                false,
+            ),
+            (
+                true,
+                r#"{"path":"sample.txt"}"#,
+                Some(NativeReadCoverage::Full),
+                true,
+            ),
+            (
+                true,
+                r#"{"path":"sample.txt","limit":1}"#,
+                Some(NativeReadCoverage::Partial),
+                true,
+            ),
+            (
+                true,
+                r#"{"path":"sample.txt","offset":2}"#,
+                Some(NativeReadCoverage::Partial),
+                true,
+            ),
+            (
+                true,
+                r#"{"path":"sample.txt","offset":3}"#,
+                Some(NativeReadCoverage::Partial),
+                true,
+            ),
+            (
+                true,
+                r#"{"path":"empty.txt"}"#,
+                Some(NativeReadCoverage::Full),
+                true,
+            ),
+            (true, r#"{"path":"missing.txt"}"#, None, false),
+            (true, r#"{"path":"invalid.txt"}"#, None, false),
+            (true, r#"{"path":"capped.txt"}"#, None, false),
+        ] {
+            session.compact_config.compact_keep_recent_tokens = enabled.then_some(2048);
+            let call = ToolCall {
+                id: format!("coverage-{}", session.message_count()),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: args.into(),
+                },
+            };
+            let (output, code, _, coverage) = session
+                .run_tool("read", call, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(coverage, expected, "{args}");
+            assert_eq!(
+                session.messages().last().unwrap().observed_native_read,
+                observed,
+                "{args}"
+            );
+            if args.contains("invalid.txt") {
+                assert_eq!(code, Some(FAILURE_EXIT_CODE));
+                assert!(output.contains("not valid UTF-8"), "{output}");
+            }
+            if args.contains("capped.txt") {
+                assert!(
+                    output.starts_with("Warning: tool output truncated"),
+                    "{output}"
+                );
+            }
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (_, _, _, coverage) = session
+            .run_tool(
+                "read",
+                ToolCall {
+                    id: "cancelled-read".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"sample.txt"}"#.into(),
+                    },
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(coverage, None);
+        assert!(!session.messages().last().unwrap().observed_native_read);
     }
 
     #[tokio::test]
@@ -3550,7 +3813,8 @@ mod tests {
                     arguments: arguments.into(),
                 },
             };
-            let (output, code) = session.call_tool("plan", call, &token).await.unwrap();
+            let (output, code, _, coverage) = session.run_tool("plan", call, &token).await.unwrap();
+            assert_eq!(coverage, succeeds.then_some(NativeReadCoverage::Full));
             assert_eq!(code.is_none_or(|code| code == 0), succeeds);
             if succeeds {
                 assert_eq!(output, "inside fixture");

@@ -4,27 +4,26 @@ An OMS WebAssembly middleware (Rust) that refuses to overwrite an existing file
 the session has neither read nor written — and says why, so the model can fix it
 on the next turn.
 
-## What it does
+## Read coverage (component source)
 
-- Hook points: `tool.after_execute` (track) and `tool.before_execute` (gate).
-- **Track.** Every path a read, a write, an edit or a patch touches becomes
-  *known* to the session: `{absolute path -> at_ms}` in the module's own state.
-  Any read counts, a paged or shortened one included. A read that fails
-  *because the file is not there* counts too — the model now knows the path is
-  empty.
-- **Gate.** Only a call that replaces a whole file is gated: `write_file`, a
-  patch's `*** Add File:`, and the destination of a patch's move.
+The source uses the host's final `native_file_read_observation` on a real
+native `read_file` result. Only `full` grants native replacement credit, for
+the actual unambiguous path argument. A partial page, shortened or invalid
+text, transformed output, a failed read or omitted metadata does not. Reading
+several pages is not combined into a full receipt. V1 timestamps do not
+establish full reads. This is a cooperative, session-local hint about the
+model result, not a file identity, revision check, or atomic write guarantee.
 
-| target | decision |
+A configured non-native reader can separately grant cooperative (not native)
+credit on an unblocked path. Edits, patches and writes do not turn a partial
+native observation into full credit. Another full native read can clear it.
+The host and embedded component must both be rebuilt to ship these semantics.
+
+| target of a whole write, patch add or move | decision |
 | --- | --- |
-| known to the session | allowed |
-| under one of the module's roots, not on disk | allowed: the write creates it |
-| on disk, never read or written here | **denied**, "read it first" |
-| outside the module's roots, never read or written here | **denied**, see *Beyond the sandbox* |
-
-- The host turns the deny reason into the tool result the model sees
-  (`tool call denied by middleware @std/read-before-write: …`), so a denial is a
-  correction the model can act on, not a dead end.
+| whole-read or cooperative credit | allowed |
+| proven absent in a visible root | allowed: the write creates it |
+| present or uninspectable without credit | denied |
 
 ## What is never denied
 
@@ -32,7 +31,7 @@ on the next turn.
   verifies its own anchors.
 - A deletion (`*** Delete File:`).
 - A write to a file that demonstrably is not there yet.
-- A write to a file the session has read or written, whatever happened to it
+- A write to a file with qualifying credit, whatever happened to it
   since: staleness is not tracked.
 - A call with no recognizable path argument (see `path_keys`).
 - Any tool not classified as a write.
@@ -51,9 +50,9 @@ an uninspectable target is exactly where a silent overwrite would hide.
 The module names the two home directories itself, from the `home` the host
 reports. If the host stops preopening one, writes there are denied until read.
 
-That gate still has to be openable, or the model just reaches for `bash`. A read
-in the same session is what opens it: content comes back, or the read fails as
-missing, and either way the path is now known and the write goes through.
+A complete native read can establish credit for an existing file outside the
+visible roots. A native not-found message alone does not establish absence;
+the module cannot authorize creation there from that message.
 
 Making the module's filesystem view follow the active tool policy is a host
 change — the preopens are chosen by the host, not the module.
@@ -85,12 +84,12 @@ Set in `manifest.toml`; edit them without recompiling the component.
 
 | parameter           | default                             | meaning                                          |
 | ------------------- | ----------------------------------- | ------------------------------------------------ |
-| `read_tools`        | `["read_file"]`                     | tools whose success means "the model saw this"   |
+| `read_tools`        | `["read_file"]`                     | native reader plus explicitly configured cooperative readers   |
 | `write_tools`       | `["write_file"]`                    | tools that replace a file's contents             |
 | `edit_tools`        | `["edit_file"]`                     | in-place exact-replacement tools                 |
 | `patch_tools`       | `["apply_patch"]`                   | tools taking a V4A patch as `input`              |
 | `path_keys`         | `["path", "file_path", "filename"]` | argument names that carry the path; a call naming two different files is gated on both and records neither |
-| `absent_result_markers` | `["(os error 2)", "(os error 3)"]` | endings of a failed read's message that prove the file is gone: the OS not-found codes |
+| `absent_result_markers` | `["(os error 2)", "(os error 3)"]` | legacy missing-result hints for configured non-native readers only |
 | `max_tracked_files` | `128`                               | table cap; the oldest entries are evicted first  |
 | `unread_message`    | see manifest                        | deny reason for an existing file never read or written here |
 | `unverifiable_message` | see manifest                     | deny reason for an unknown target outside the roots |
@@ -151,13 +150,13 @@ enabled = true
   dropped by the host permission gate.
 - Paths are resolved textually (`.` and `..` collapse, relative paths join the
   cwd) and whitespace is kept, as the tools keep it. Symlinks are not followed — two spellings that reach the same file
-  through a link are two entries, which costs an extra read, never a lost file.
+  through a link may be distinct entries. The guard does not establish filesystem identity.
 - A link whose destination is missing counts as on disk: the write would
   replace the link itself.
 
 ## Notes / limits
 
 - State is session-local and capped at 64 KiB by the host; `max_tracked_files`
-  keeps the table well inside that.
+  bounds entry count and oversized serialized state is dropped conservatively.
 - A write denied at `tool.before_execute` never reaches `tool.after_execute`, so
   a denial leaves the table untouched.
