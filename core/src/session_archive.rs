@@ -234,8 +234,7 @@ mod tests {
         .unwrap();
         fs::write(dir.join(format!("{ID}.events.jsonl")), b"synthetic events").unwrap();
     }
-    #[test]
-    fn active_and_conflicting_sessions_are_never_overwritten() {
+    fn check_active_and_conflicting_sessions_are_never_overwritten() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         setup(root);
@@ -369,5 +368,218 @@ mod tests {
             );
             assert!(archived_ids(root).unwrap().is_empty());
         }
+    }
+
+    // A forked child owns duplicates of descriptors until exec closes the
+    // close-on-exec copies. Hold that window open using an explicit handshake;
+    // there is no scheduling guess or retry.
+    fn while_inherited<F, V>(when_locked: F, verify: V)
+    where
+        F: FnOnce(&mut dyn FnMut()),
+        V: FnOnce(),
+    {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        // Either side can fail before sending its byte. Bound both directions,
+        // including the raw socket calls in the pre-exec child.
+        let deadline = Some(std::time::Duration::from_secs(15));
+        for socket in [&parent, &child] {
+            socket.set_read_timeout(deadline).unwrap();
+            socket.set_write_timeout(deadline).unwrap();
+        }
+        let parent_fd = parent.as_raw_fd();
+        std::thread::scope(|scope| {
+            let (start, started) = std::sync::mpsc::sync_channel(0);
+            let subprocess = scope.spawn(move || {
+                if started.recv().is_err() {
+                    return;
+                }
+                let fd = child.as_raw_fd();
+                // Re-exec the guarded fixture with no case set: it is a no-op
+                // on both native platforms, without relying on a utility path.
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "session_archive::tests::fork_inheritance_child_fixture",
+                ])
+                .env_remove("OMS_ARCHIVE_SYNTHETIC_FORK_CASE");
+                // SAFETY: parent_fd and fd are distinct ends of the socket
+                // pair, both live at fork. The pre-exec child closes only its
+                // own inherited copy of the unused parent end, so a parent
+                // failure can produce EOF rather than waiting for the timeout.
+                // The parent retains its File ownership. The callback uses
+                // only async-signal-safe close/read/write and OS error codes.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::close(parent_fd) != 0 {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                        if libc::write(fd, b"R".as_ptr().cast(), 1) != 1 {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                        let mut byte = 0u8;
+                        if libc::read(fd, (&mut byte as *mut u8).cast(), 1) != 1 || byte != b'X' {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                        Ok(())
+                    });
+                }
+                assert!(cmd.status().unwrap().success());
+            });
+            let mut start = Some(start);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                when_locked(&mut || {
+                    start.take().unwrap().send(()).unwrap();
+                    let mut ready = [0];
+                    parent.read_exact(&mut ready).unwrap();
+                    assert_eq!(&ready, b"R");
+                });
+                verify();
+            }));
+            // A failing assertion must not leave the pre-exec child blocked.
+            if start.is_none() {
+                let _ = parent.write_all(b"X");
+            }
+            drop(parent);
+            drop(start);
+            subprocess.join().unwrap();
+            if let Err(err) = result {
+                std::panic::resume_unwind(err);
+            }
+        });
+    }
+
+    fn check_exclusive_archive_gate_after_rename() {
+        use std::cell::RefCell;
+        let p = tempfile::tempdir().unwrap();
+        let root = p.path();
+        setup(root);
+        let path = transcript::session_file_path(root, ID);
+        while_inherited(
+            |inherit| {
+                let inherit = RefCell::new(inherit);
+                commit(root, ID, Location::Archived, |phase| {
+                    if phase == Boundary::AfterRename {
+                        // A real different open must still be refused while the gate is held.
+                        let e = set_location(root, ID, Location::Active).unwrap_err();
+                        assert_eq!(e.to_string(), "another session operation is in progress");
+                        let archived = transcript::sessions_dir(root)
+                            .join(format!(".archived-{ID}.transcript"));
+                        let other = fs::OpenOptions::new().write(true).open(archived).unwrap();
+                        assert!(matches!(
+                            other.try_lock(),
+                            Err(std::fs::TryLockError::WouldBlock)
+                        ));
+                        inherit.borrow_mut()();
+                    }
+                })
+                .unwrap();
+            },
+            || {
+                assert_eq!(location(root, ID).unwrap(), Location::Archived);
+                set_location(root, ID, Location::Active)
+                    .expect("completed archive must release gate and inode");
+            },
+        );
+        assert_eq!(fs::read(path).unwrap(), b"original transcript");
+    }
+
+    fn check_shared_archive_gate_after_active_guard_drop() {
+        let p = tempfile::tempdir().unwrap();
+        let root = p.path();
+        setup(root);
+        while_inherited(
+            |inherit| {
+                let guard = active_guard(root, ID).unwrap().unwrap();
+                let e = set_location(root, ID, Location::Archived).unwrap_err();
+                assert_eq!(e.to_string(), "another session operation is in progress");
+                inherit();
+                drop(guard);
+            },
+            || {
+                set_location(root, ID, Location::Archived)
+                    .expect("completed guard must release directory lease");
+            },
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::exit,
+        reason = "the parent must distinguish executing the exact isolated child test from an empty successful test selection"
+    )]
+    fn fork_inheritance_child_fixture() {
+        let Ok(case) = std::env::var("OMS_ARCHIVE_SYNTHETIC_FORK_CASE") else {
+            return;
+        };
+        match case.as_str() {
+            "exclusive" => check_exclusive_archive_gate_after_rename(),
+            "shared" => check_shared_archive_gate_after_active_guard_drop(),
+            "active-and-conflicting" => {
+                check_active_and_conflicting_sessions_are_never_overwritten();
+            }
+            _ => panic!("unknown synthetic lease case"),
+        }
+        std::process::exit(86);
+    }
+
+    fn run_in_isolated_test_process(case: &str) {
+        // Exec first. Only the selected child test owns the later archive
+        // handles: holding its pre-exec child cannot inherit descriptors
+        // from other tests in the parallel main runner.
+        use std::io::Read as _;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::Stdio;
+        const MAX_OUTPUT: u64 = 16_384;
+        let (report, child_output) = UnixStream::pair().unwrap();
+        // Larger than both 15-second inner handshake deadlines. Reap the
+        // dedicated process on every outcome, including a stuck fixture.
+        report
+            .set_read_timeout(Some(std::time::Duration::from_secs(40)))
+            .unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_archive::tests::fork_inheritance_child_fixture",
+                "--test-threads=1",
+            ])
+            .env("OMS_ARCHIVE_SYNTHETIC_FORK_CASE", case)
+            .stdout(Stdio::from(OwnedFd::from(child_output)))
+            .spawn()
+            .unwrap();
+        let mut output = Vec::new();
+        let result = report.take(MAX_OUTPUT).read_to_end(&mut output);
+        let completed = matches!(result, Ok(n) if (n as u64) < MAX_OUTPUT);
+        if !completed {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        assert!(
+            completed && status.code() == Some(86),
+            "{case}: isolated lease fixture: {result:?}, {status}\n{}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[test]
+    fn no_stale_exclusive_archive_gate_after_rename() {
+        run_in_isolated_test_process("exclusive");
+    }
+
+    #[test]
+    fn no_stale_shared_archive_gate_after_active_guard_drop() {
+        run_in_isolated_test_process("shared");
+    }
+
+    #[test]
+    fn active_and_conflicting_sessions_are_never_overwritten() {
+        // Unlike the short-lived archive leases, a live transcript writer
+        // intentionally retains its OS lock until every copy of the file
+        // descriptor is closed. No concurrent test forks in this instance.
+        run_in_isolated_test_process("active-and-conflicting");
     }
 }
