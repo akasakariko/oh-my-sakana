@@ -1,4 +1,4 @@
-use similar::{DiffTag, TextDiff};
+use similar::{DiffOp, DiffTag, TextDiff};
 use std::time::Duration;
 
 const PREVIEW_LINES: usize = 192;
@@ -45,15 +45,7 @@ impl Change {
         let diff = TextDiff::configure()
             .timeout(Duration::from_millis(35))
             .diff_lines(a, b);
-        let (mut plus, mut minus) = (0, 0);
-        // Count entire changed runs without expanding them into individual lines.
-        for op in diff.ops() {
-            let (tag, old, new) = op.as_tag_tuple();
-            if tag != DiffTag::Equal {
-                minus += old.len();
-                plus += new.len();
-            }
-        }
+        let (plus, minus) = changed_totals(diff.ops());
         let mut lines = Vec::new();
         // Reserve one row for truncation and one for an optional status line.
         let limit = PREVIEW_LINES - 1 - usize::from(detail.is_some());
@@ -87,5 +79,43 @@ impl Change {
             lines,
         }
         .with_detail(detail)
+    }
+}
+
+fn changed_totals(ops: &[DiffOp]) -> (usize, usize) {
+    let (mut plus, mut minus) = (0, 0);
+    // Count entire changed runs without expanding them into individual lines.
+    for op in ops {
+        let (tag, old, new) = op.as_tag_tuple();
+        if tag != DiffTag::Equal {
+            minus += old.len();
+            plus += new.len();
+        }
+    }
+    (plus, minus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use similar::ChangeTag;
+
+    #[test]
+    fn changed_totals_match_all_rows_beyond_preview_budget() {
+        let old = (0..30).map(|i| format!("line {i}\n")).collect::<String>();
+        let new = old
+            .replace("line 0\n", &"first hunk\n".repeat(250))
+            .replace("line 29\n", "second hunk\n");
+        let diff = TextDiff::from_lines(old.as_str(), new.as_str());
+        let (mut plus, mut minus) = (0, 0);
+        for change in diff.iter_all_changes() {
+            match change.tag() {
+                ChangeTag::Insert => plus += 1,
+                ChangeTag::Delete => minus += 1,
+                ChangeTag::Equal => {}
+            }
+        }
+        assert!(plus + minus > PREVIEW_LINES);
+        assert_eq!(changed_totals(diff.ops()), (plus, minus));
     }
 }

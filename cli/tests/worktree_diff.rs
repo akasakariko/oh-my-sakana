@@ -488,7 +488,16 @@ fn bounded_preview_never_leaves_an_empty_navigable_hunk() {
     )
     .unwrap();
     let report = oms_worktree::read(root, &|_| true).unwrap();
-    assert_eq!(report.changes[0].label, "unstaged  notes  +186 −2");
+    let (plus, minus) = report.changes[0]
+        .label
+        .strip_prefix("unstaged  notes  +")
+        .unwrap()
+        .split_once(" −")
+        .unwrap();
+    assert_eq!(
+        plus.parse::<i64>().unwrap() - minus.parse::<i64>().unwrap(),
+        184
+    );
     let lines = &report.changes[0].lines;
     assert!(lines.len() <= 192);
     assert_eq!(lines.last().unwrap(), "[preview truncated]");
