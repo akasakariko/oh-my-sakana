@@ -2,7 +2,7 @@
 //!
 //! [`Policy`]: crate::policy::Policy
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::Context;
 use base64::Engine as _;
@@ -46,7 +46,7 @@ impl BuiltinModule for FsModule {
             ),
             (
                 write_file_spec(),
-                ToolImpl::from_async_fn(write_file),
+                native_file_writer(),
                 vec![ToolCapability::FsWrite],
             ),
         ]
@@ -337,6 +337,39 @@ fn validate_utf8_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> anyhow::Result<()
     }
 }
 
+// One exact implementation identity, even if the registry also contains a
+// same-named extension. Ordinary dispatch still selects the enabled winner.
+fn native_file_writer() -> Arc<ToolImpl> {
+    static WRITER: LazyLock<Arc<ToolImpl>> = LazyLock::new(|| ToolImpl::from_async_fn(write_file));
+    Arc::clone(&WRITER)
+}
+
+pub(crate) fn is_native_file_writer(implementation: &Arc<ToolImpl>) -> bool {
+    Arc::ptr_eq(implementation, &native_file_writer())
+}
+
+/// The private native adapter can mint this only after the joined confined
+/// atomic rename returned successfully. It carries no path/content and does
+/// not prove different bytes, current inode identity or authority for a
+/// subsequent action.
+#[cfg(test)]
+pub(crate) struct NativeWriteCommit(());
+
+async fn write_file(args: crate::tools::tooldefs::ToolArgs) -> anyhow::Result<ToolOutput> {
+    #[cfg(test)]
+    let capture = args
+        .turn
+        .as_ref()
+        .and_then(|t| t.write_commit_capture.clone());
+    let output = write_file_native(args).await?;
+    #[cfg(test)]
+    if let Some(capture) = capture {
+        // A fresh per-dispatch cell cannot be overwritten.
+        let _ = capture.set(NativeWriteCommit(()));
+    }
+    Ok(output)
+}
+
 define_tool!(
     name = "write_file",
     description = "Write text to a file, creating or overwriting it. Use it for a new file or a complete rewrite, not to change part of an existing file.",
@@ -347,7 +380,7 @@ define_tool!(
     },
     required = ["path", "content"],
     spec_fn = write_file_spec,
-    async fn write_file(args, cwd, policy, cancel) {
+    async fn write_file_native(args, cwd, policy, cancel) {
         let full = cwd.join(&args.path).clean();
         let bytes = args.content.len();
         let policy = policy.clone();

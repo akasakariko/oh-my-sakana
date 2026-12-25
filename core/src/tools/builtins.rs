@@ -32,6 +32,9 @@ mod tasks;
 #[cfg(test)]
 mod testing;
 
+pub(crate) use fs::is_native_file_writer;
+#[cfg(test)]
+pub(crate) use fs::NativeWriteCommit;
 pub(crate) use process_output::{CommandTimeout, NativeShellOutput};
 
 use std::sync::Arc;

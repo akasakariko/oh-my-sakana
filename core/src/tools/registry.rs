@@ -56,7 +56,7 @@ impl ModuleSpec {
 /// One registered tool: its wire spec, implementation, declared capability
 /// set, and the module it belongs to.
 #[derive(Clone, Debug)]
-struct Registered {
+pub(crate) struct Registered {
     spec: ToolSpec,
     tool_impl: Arc<ToolImpl>,
     declared: Vec<ToolCapability>,
@@ -65,6 +65,14 @@ struct Registered {
 }
 
 impl Registered {
+    pub(crate) fn implementation(&self) -> &Arc<ToolImpl> {
+        &self.tool_impl
+    }
+
+    pub(crate) fn declared(&self) -> &[ToolCapability] {
+        &self.declared
+    }
+
     /// Whether an agent running with `activation` and `services` may see and
     /// call this tool.
     fn is_enabled(&self, activation: &ToolActivation, services: &ToolServiceActivation) -> bool {
@@ -83,7 +91,7 @@ pub struct ToolRegistry {
     ///
     /// Same-named tools from different modules are kept side by side so that
     /// disabling one module never hides another module's tool of that name.
-    all_tools: BTreeMap<String, Vec<Registered>>,
+    all_tools: BTreeMap<String, Vec<Arc<Registered>>>,
 }
 
 impl ToolRegistry {
@@ -134,7 +142,19 @@ impl ToolRegistry {
         activation: &ToolActivation,
         services: &ToolServiceActivation,
     ) -> Option<&Registered> {
-        enabled_entry(self.all_tools.get(name)?, activation, services)
+        enabled_entry(self.all_tools.get(name)?, activation, services).map(Arc::as_ref)
+    }
+
+    /// The exact enabled registration, including its implementation and
+    /// declaration from the same lookup. A replacement registration is a
+    /// different Arc even when it reuses the previous implementation.
+    pub(crate) fn resolve(
+        &self,
+        name: &str,
+        activation: &ToolActivation,
+        services: &ToolServiceActivation,
+    ) -> Option<Arc<Registered>> {
+        enabled_entry(self.all_tools.get(name)?, activation, services).cloned()
     }
 
     /// Register a tool of `module` with its declared capability set — the
@@ -158,22 +178,22 @@ impl ToolRegistry {
         // Registering a module's tool again replaces it; other modules' tools
         // of the same name stay.
         entries.retain(|other| other.module.id != module.id);
-        entries.push(Registered {
+        entries.push(Arc::new(Registered {
             spec,
             tool_impl: impl_.into(),
             declared,
             module: Arc::clone(module),
-        });
+        }));
     }
 }
 
 /// The entry an agent gets for one tool name: the last registered among the
 /// enabled ones, so a later module still overrides an earlier one.
 fn enabled_entry<'a>(
-    entries: &'a [Registered],
+    entries: &'a [Arc<Registered>],
     activation: &ToolActivation,
     services: &ToolServiceActivation,
-) -> Option<&'a Registered> {
+) -> Option<&'a Arc<Registered>> {
     entries
         .iter()
         .rev()
