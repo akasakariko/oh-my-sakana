@@ -16,7 +16,7 @@ use crate::tui::working::{fmt_elapsed, Activity};
 use crate::web_search::Searches;
 use sakanacode_core::session::TurnProgress;
 
-type EditRows = std::collections::HashMap<usize, (u16, Vec<ratatui::text::Line<'static>>)>;
+type EditRows = std::collections::HashMap<usize, (u16, Vec<crate::tui::row::Row>)>;
 
 /// What the session is doing right now.
 pub(super) enum Operation {
@@ -302,8 +302,8 @@ mod tests {
         turn.on_tool_begin(tool("duplicate", 12, Some(2)));
         turn.on_tool_begin(tool("other", 13, None));
         let mut cache = Box::<EditRows>::default();
-        cache.insert(10, (80, vec![ratatui::text::Line::raw("edit one")]));
-        cache.insert(13, (80, vec![ratatui::text::Line::raw("edit two")]));
+        cache.insert(10, (80, vec![ratatui::text::Line::raw("edit one").into()]));
+        cache.insert(13, (80, vec![ratatui::text::Line::raw("edit two").into()]));
         *turn.edit_rows.get_mut() = Some(cache);
 
         assert!(turn.on_tool_end("duplicate", Some(3)).is_none());

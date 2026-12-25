@@ -313,6 +313,41 @@ mod tests {
         assert_eq!(app.composer.cursor, "first @a".len());
     }
     #[tokio::test]
+    async fn tab_after_a_mouse_drag_discards_stale_byte_offsets_before_edit_and_undo() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::layout::Rect;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("日本a.txt"), "").unwrap();
+        let mut app = mk_in(root.path().into());
+        app.composer.set("@a".into());
+        app.sync_mentions();
+        ready(&mut app);
+        let row = 0..app.composer.text.len();
+        app.prompt_mouse
+            .frame(Rect::new(0, 0, 20, 1), std::slice::from_ref(&row), 0);
+        let mouse = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse_selection(mouse(MouseEventKind::Down(MouseButton::Left), 2));
+        app.mouse_selection(mouse(MouseEventKind::Drag(MouseButton::Left), 3));
+        app.mouse_selection(mouse(MouseEventKind::Up(MouseButton::Left), 3));
+        assert_eq!(app.composer.selection(), Some(0..2));
+        app.on_term_event(k(KeyCode::Tab));
+        assert_eq!(app.composer.text, "@日本a.txt");
+        // Byte 2, formerly past "a", now splits 日.
+        app.on_term_event(k(KeyCode::Char('!')));
+        assert_eq!(app.composer.text, "@日本a.txt!");
+        assert!(app.composer.undo());
+        assert_eq!(app.composer.text, "@日本a.txt");
+        assert!(app.composer.undo());
+        assert_eq!(app.composer.text, "@a");
+    }
+
+    #[tokio::test]
     async fn completing_an_unfinished_quote_keeps_text_after_caret() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("design notes.md"), "").unwrap();

@@ -1303,12 +1303,69 @@ pub(crate) fn now_millis() -> u64 {
 mod tests {
     use super::*;
 
+    fn run_failed_append_child(ready: &str, print_panic: &str, complete: &str) {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        // A broken fixture must not turn this regression into a false green.
+        let probe = std::io::stderr().write_all(b"probe");
+        #[cfg(target_os = "linux")]
+        assert_eq!(probe.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        #[cfg(not(target_os = "linux"))]
+        assert!(probe.is_err());
+
+        #[cfg(target_os = "linux")]
+        let mut file = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let mut file = File::open(temp.path()).unwrap();
+        let probe = file.write_all(b"probe");
+        #[cfg(target_os = "linux")]
+        assert_eq!(probe.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        #[cfg(not(target_os = "linux"))]
+        assert!(probe.is_err());
+
+        let tx = Transcript {
+            writer: Mutex::new(Writer {
+                file: Some(file),
+                complete_len: Some(0),
+            }),
+            path: PathBuf::from("synthetic-session.jsonl"),
+            in_use: false,
+        };
+        let record = Record::message(Message::user("fixture"));
+        // The test harness may have printed its heading without a newline.
+        let mark = |marker| {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "\n{marker}").unwrap();
+            out.flush().unwrap();
+        };
+        mark(ready);
+        let written = match catch_unwind(AssertUnwindSafe(|| tx.append(&record))) {
+            Ok(written) => written,
+            Err(payload) => {
+                // A red baseline must be a panic from the actual stderr
+                // diagnostic, not an unrelated failure during setup.
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied());
+                if message.is_some_and(|s| s.starts_with("failed printing to stderr:")) {
+                    mark(print_panic);
+                }
+                panic!("transcript append panicked");
+            }
+        };
+        assert!(!written);
+        assert_eq!(tx.writer.lock().unwrap().complete_len, None);
+        mark(complete);
+    }
+
     /// Exercise both failures inside the real append path without filling a disk
     /// or changing the test runner's stderr. Linux can simulate ENOSPC for both
     /// writes; elsewhere a read-only transcript and closed pipe model I/O failure.
     #[test]
     fn failed_append_with_unwritable_stderr() {
-        use std::panic::{catch_unwind, AssertUnwindSafe};
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
@@ -1317,59 +1374,7 @@ mod tests {
         const PRINT_PANIC: &str = "OMS_APPEND_STDERR_PANIC";
         const COMPLETE: &str = "OMS_APPEND_FIXTURE_COMPLETE";
         if std::env::var_os(CHILD).is_some() {
-            // A broken fixture must not turn this regression into a false green.
-            let probe = std::io::stderr().write_all(b"probe");
-            #[cfg(target_os = "linux")]
-            assert_eq!(probe.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
-            #[cfg(not(target_os = "linux"))]
-            assert!(probe.is_err());
-
-            #[cfg(target_os = "linux")]
-            let mut file = OpenOptions::new().write(true).open("/dev/full").unwrap();
-            #[cfg(not(target_os = "linux"))]
-            let temp = tempfile::NamedTempFile::new().unwrap();
-            #[cfg(not(target_os = "linux"))]
-            let mut file = File::open(temp.path()).unwrap();
-            let probe = file.write_all(b"probe");
-            #[cfg(target_os = "linux")]
-            assert_eq!(probe.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
-            #[cfg(not(target_os = "linux"))]
-            assert!(probe.is_err());
-
-            let tx = Transcript {
-                writer: Mutex::new(Writer {
-                    file: Some(file),
-                    complete_len: Some(0),
-                }),
-                path: PathBuf::from("synthetic-session.jsonl"),
-                in_use: false,
-            };
-            let record = Record::message(Message::user("fixture"));
-            // The test harness may have printed its heading without a newline.
-            let mark = |marker| {
-                let mut out = std::io::stdout().lock();
-                writeln!(out, "\n{marker}").unwrap();
-                out.flush().unwrap();
-            };
-            mark(READY);
-            let written = match catch_unwind(AssertUnwindSafe(|| tx.append(&record))) {
-                Ok(written) => written,
-                Err(payload) => {
-                    // A red baseline must be a panic from the actual stderr
-                    // diagnostic, not an unrelated failure during setup.
-                    let message = payload
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| payload.downcast_ref::<&str>().copied());
-                    if message.is_some_and(|s| s.starts_with("failed printing to stderr:")) {
-                        mark(PRINT_PANIC);
-                    }
-                    panic!("transcript append panicked");
-                }
-            };
-            assert!(!written);
-            assert_eq!(tx.writer.lock().unwrap().complete_len, None);
-            mark(COMPLETE);
+            run_failed_append_child(READY, PRINT_PANIC, COMPLETE);
             return;
         }
 
@@ -1422,7 +1427,10 @@ mod tests {
         };
         let stdout = std::fs::read_to_string(output.path()).unwrap();
         let has_marker = |marker| stdout.lines().any(|line| line == marker);
-        assert!(has_marker(READY), "isolated append fixture did not initialize");
+        assert!(
+            has_marker(READY),
+            "isolated append fixture did not initialize"
+        );
         assert!(
             !has_marker(PRINT_PANIC),
             "reproduced append panic while printing to unwritable stderr"
