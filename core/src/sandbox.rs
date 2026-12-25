@@ -31,6 +31,15 @@ use windows::{confine, name};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{mcp_stdio, powershell_prefix, spawn, Sandboxed};
 
+/// Reject invalid profile context *before* attempting to construct or start
+/// a confined child. The unrestricted branch does not invoke this function.
+fn confined_credential_home(home: Option<&Path>) -> anyhow::Result<&Path> {
+    crate::policy::existing_credential_home(home)
+        .ok_or_else(|| anyhow::anyhow!(
+            "refusing to start confined process: an existing absolute home directory is required to protect credentials"
+        ))
+}
+
 /// What confines the shell under `policy` in `cwd`, proven by running a no-op
 /// there the way a confined tool call does; the error is why such calls are
 /// refused.
@@ -148,8 +157,7 @@ pub(crate) fn stdio_command(policy: &Policy, cwd: &Path, program: &str) -> anyho
     let mut cmd = if policy.is_unrestricted() {
         Command::new(program)
     } else {
-        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("home directory unavailable"))?;
-        confined(policy, Some(&home), cwd, program)?
+        confined(policy, dirs::home_dir().as_deref(), cwd, program)?
     };
     cmd.current_dir(cwd).env_clear();
     detach_from_terminal(&mut cmd);
@@ -231,6 +239,86 @@ mod tests {
 
     async fn run_in(mut cmd: Command, script: &str) -> Output {
         cmd.arg("-c").arg(script).output().await.unwrap()
+    }
+
+    #[test]
+    fn credential_floor_rejects_invalid_home_before_constructing_command() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let regular = cwd.join("regular.txt");
+        std::fs::write(&regular, []).unwrap();
+        for invalid in [None, Some(Path::new("relative")), Some(regular.as_path())] {
+            let policy = Policy::workspace_write([cwd.clone()]);
+            let err = confine(&policy, invalid, &cwd, "unused").unwrap_err();
+            assert!(err.to_string().contains("absolute home directory"));
+            #[cfg(target_os = "linux")]
+            {
+                let err = linux::confine_stdio(&policy, invalid, &cwd, "unused").unwrap_err();
+                assert!(err.to_string().contains("absolute home directory"));
+            }
+        }
+    }
+
+    // Linux Core CI provisions bwrap and verifies its availability before this
+    // binary runs. Check normal opens against inert files, without reading or
+    // exporting any file contents. The ordinary sibling must still work.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_linux_keeps_project_usable_beside_protected_profile() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let work = home.join("project");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(home.join(".codex/auth.json"), []).unwrap();
+        std::fs::write(work.join("ordinary.txt"), []).unwrap();
+        let store = home.join(".local/share/opencode");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("opencode.db"), []).unwrap();
+        std::fs::write(store.join("ordinary.txt"), []).unwrap();
+        let policy = Policy::workspace_write([home.clone()]);
+        let result = run_in(bash_at_home(&policy, &home, &work),
+            concat!(
+                "if (: < ../.codex/auth.json) 2>/dev/null; then exit 11; fi; ",
+                "if (: >> ../.codex/auth.json) 2>/dev/null; then exit 12; fi; ",
+                "if (: < ../.local/share/opencode/opencode.db) 2>/dev/null; then exit 13; fi; ",
+                "if (: >> ../.local/share/opencode/opencode.db) 2>/dev/null; then exit 14; fi; ",
+                ": < ../.local/share/opencode/ordinary.txt && : >> ../.local/share/opencode/ordinary.txt && ",
+                ": < ordinary.txt && : >> ordinary.txt"
+            )).await;
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    /// With an isolated HOME below Linux's shared temp root, a program
+    /// still has a usable temp location in an existing private sibling.
+    /// No grant to create arbitrary names at the shared root is needed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn private_temp_sibling_supports_ordinary_temporary_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut private = tempfile::Builder::new();
+        private.permissions(std::fs::Permissions::from_mode(0o700));
+        let fixture = private.tempdir_in("/tmp").unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let scratch = private.tempdir_in(&base).unwrap();
+        for policy in [
+            Policy::read_only([home.clone()]),
+            Policy::workspace_write([home.clone()]),
+        ] {
+            let output = bash_at_home(&policy, &home, &home)
+                .args([
+                    "-c",
+                    r#"export TMPDIR="$1"; f=$(mktemp) && test "${f%/*}" = "$TMPDIR" && rm -- "$f""#,
+                    "fixture",
+                ])
+                .arg(scratch.path())
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
     }
 
     async fn run(policy: &Policy, cwd: &Path, script: &str) -> Output {
