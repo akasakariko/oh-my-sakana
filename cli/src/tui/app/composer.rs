@@ -663,7 +663,7 @@ pub(super) fn cols(text: &str) -> usize {
 fn col_offset(line: &str, col: usize) -> usize {
     line.char_indices()
         .nth(col)
-        .map_or_else(|| line.len(), |(i, _)| i)
+        .map_or(line.len(), |(i, _)| i)
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────
