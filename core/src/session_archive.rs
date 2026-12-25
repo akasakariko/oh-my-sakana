@@ -595,3 +595,439 @@ mod tests {
         run_in_isolated_test_process("active-and-conflicting");
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_archive_primitives {
+    // Private synthetic prerequisite only. Nothing here enables Windows
+    // archive/restore, changes production sharing, or promises power-loss
+    // durability. The names and roots below are restricted to the fixture.
+    use super::*;
+    use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt as _};
+    use cap_std::fs::{File as CapFile, OpenOptions, OpenOptionsExt as _};
+    use std::os::windows::io::AsRawHandle as _;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    use std::{fs, mem, ptr};
+    use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE,
+        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    const ID: &str = "0000000001000-feedface";
+    const LOCK: &str = ".archive-fixture.lock";
+    const SENTINEL: &str = ".archive-windows-fixture";
+    const SENTINEL_BYTES: &[u8] = b"OMS synthetic Windows archive primitive fixture";
+    const TRANSCRIPT: &[u8] = b"original transcript";
+    const EVENTS: &[u8] = b"synthetic events";
+    const ATTACHMENT: &[u8] = b"synthetic attachment";
+    const ROOT_ENV: &str = "OMS_ARCHIVE_WINDOWS_SYNTHETIC_ROOT";
+    const CASE_ENV: &str = "OMS_ARCHIVE_WINDOWS_SYNTHETIC_CASE";
+
+    fn fixture() -> tempfile::TempDir {
+        let temp = tempfile::Builder::new()
+            .prefix("oms-archive-windows-fixture-")
+            .tempdir()
+            .unwrap();
+        let root = temp.path();
+        fs::write(root.join(SENTINEL), SENTINEL_BYTES).unwrap();
+        let path = crate::transcript::sessions_dir(root);
+        fs::create_dir_all(path.join(format!("{ID}.files"))).unwrap();
+        fs::write(path.join(format!("{ID}.jsonl")), TRANSCRIPT).unwrap();
+        fs::write(path.join(format!("{ID}.events.jsonl")), EVENTS).unwrap();
+        fs::write(path.join(format!("{ID}.files/data")), ATTACHMENT).unwrap();
+        fs::File::create_new(path.join(LOCK)).unwrap();
+        temp
+    }
+
+    fn check_ntfs(dir: &Dir) {
+        let mut filesystem = [0u16; 32];
+        // SAFETY: a live directory handle and a fixed writable UTF-16
+        // output buffer. Unused optional output pointers are null.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                dir.as_raw_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                filesystem.as_mut_ptr(),
+                filesystem.len().try_into().unwrap(),
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "filesystem identity: {}",
+            io::Error::last_os_error()
+        );
+        let end = filesystem.iter().position(|c| *c == 0).unwrap();
+        let filesystem = String::from_utf16(&filesystem[..end]).unwrap();
+        assert_eq!(filesystem, "NTFS");
+        eprintln!(
+            "Archive fixture host {}/{} filesystem: {filesystem}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+    }
+
+    fn open_for_rename(dir: &Dir, name: &str) -> io::Result<CapFile> {
+        let (active, archived) = names(ID).unwrap();
+        assert!(name == active || name == archived);
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .follow(FollowSymlinks::No);
+        let file = dir.open_with(name, &options)?;
+        let metadata = file.metadata()?;
+        assert!(metadata.is_file() && metadata.nlink() == 1);
+        Ok(file)
+    }
+
+    fn rename_noreplace(dir: &Dir, source: &CapFile, target: &str) -> io::Result<()> {
+        let (active, archived) = names(ID).unwrap();
+        assert!(target == active || target == archived);
+        let name = target.encode_utf16().collect::<Vec<_>>();
+        // FILE_RENAME_INFO contains a variable-size WCHAR tail. The flags
+        // union stays zero (ReplaceIfExists is false). FileNameLength counts
+        // UTF-16 bytes, not the terminator; allocate room for both.
+        let offset = mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let bytes = name.len() * mem::size_of::<u16>();
+        let buffer_bytes =
+            (offset + bytes + mem::size_of::<u16>()).max(mem::size_of::<FILE_RENAME_INFO>());
+        assert!(mem::align_of::<u64>() >= mem::align_of::<FILE_RENAME_INFO>());
+        let mut storage = vec![0u64; buffer_bytes.div_ceil(mem::size_of::<u64>())];
+        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: the zeroed allocation is aligned and covers the fixed
+        // struct, its UTF-16 filename and zero terminator. The two handles
+        // stay live throughout the call. The target is a single validated
+        // relative fixture leaf, not an ambient path or alternate stream.
+        let ok = unsafe {
+            ptr::addr_of_mut!((*info).RootDirectory).write(dir.as_raw_handle());
+            ptr::addr_of_mut!((*info).FileNameLength).write(bytes.try_into().unwrap());
+            ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                storage.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+                name.len(),
+            );
+            SetFileInformationByHandle(
+                source.as_raw_handle(),
+                FileRenameInfo,
+                info.cast(),
+                buffer_bytes.try_into().unwrap(),
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn file_stamp(m: &cap_std::fs::Metadata) -> (u64, u64, cap_std::time::SystemTime) {
+        assert!(m.is_file() && m.nlink() == 1);
+        (m.dev(), m.ino(), m.modified().unwrap())
+    }
+
+    fn transcript_stamp(dir: &Dir, name: &str) -> (u64, u64, cap_std::time::SystemTime) {
+        file_stamp(&dir.symlink_metadata(name).unwrap())
+    }
+
+    #[test]
+    fn native_windows_relative_rename_preserves_identity_and_never_replaces() {
+        let temp = fixture();
+        let root = temp.path();
+        let dir = sessions(root).unwrap();
+        check_ntfs(&dir);
+        let (active, archived) = names(ID).unwrap();
+        let original = transcript_stamp(&dir, &active);
+        let path = crate::transcript::sessions_dir(root);
+
+        // The real public archive path is still explicitly unsupported.
+        assert_eq!(
+            set_location(root, ID, Location::Archived)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+
+        fs::write(path.join(&archived), b"independent destination").unwrap();
+        let conflict = transcript_stamp(&dir, &archived);
+        let held = open_for_rename(&dir, &active).unwrap();
+        assert_eq!(file_stamp(&held.metadata().unwrap()), original);
+        let error = rename_noreplace(&dir, &held, &archived).unwrap_err();
+        eprintln!("native no-replace collision: {error}");
+        drop(held);
+        assert_eq!(fs::read(path.join(&active)).unwrap(), TRANSCRIPT);
+        assert_eq!(
+            fs::read(path.join(&archived)).unwrap(),
+            b"independent destination"
+        );
+        assert_eq!(transcript_stamp(&dir, &active), original);
+        assert_eq!(transcript_stamp(&dir, &archived), conflict);
+        // Remove only the intentionally created conflicting fixture leaf.
+        // The exact same API/target must now work, so a permanently invalid
+        // request cannot pass merely by failing on the collision.
+        fs::remove_file(path.join(&archived)).unwrap();
+        let held = open_for_rename(&dir, &active).unwrap();
+        assert_eq!(file_stamp(&held.metadata().unwrap()), original);
+        rename_noreplace(&dir, &held, &archived).unwrap();
+        drop(held);
+        assert_eq!(location(root, ID).unwrap(), Location::Archived);
+        assert_eq!(fs::read(path.join(&archived)).unwrap(), TRANSCRIPT);
+        assert_eq!(transcript_stamp(&dir, &archived), original);
+
+        let held = open_for_rename(&dir, &archived).unwrap();
+        assert_eq!(file_stamp(&held.metadata().unwrap()), original);
+        rename_noreplace(&dir, &held, &active).unwrap();
+        drop(held);
+        assert_eq!(location(root, ID).unwrap(), Location::Active);
+        assert_eq!(fs::read(path.join(&active)).unwrap(), TRANSCRIPT);
+        assert_eq!(transcript_stamp(&dir, &active), original);
+        assert_eq!(
+            fs::read(path.join(format!("{ID}.events.jsonl"))).unwrap(),
+            EVENTS
+        );
+        assert_eq!(
+            fs::read(path.join(format!("{ID}.files/data"))).unwrap(),
+            ATTACHMENT
+        );
+    }
+
+    fn gate_file(dir: &Dir) -> fs::File {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .follow(FollowSymlinks::No);
+        let file = dir.open_with(LOCK, &options).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert!(metadata.is_file() && metadata.nlink() == 1);
+        file.into_std()
+    }
+
+    fn delete_capable_gate(dir: &Dir) -> io::Result<CapFile> {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .follow(FollowSymlinks::No);
+        dir.open_with(LOCK, &options)
+    }
+
+    // A distinct exact child exercises Windows locks and sharing through
+    // independently opened handles. It cannot count as success by returning
+    // from an unmatched test filter or by merely opening the test harness.
+    #[test]
+    #[ignore = "only the bounded synthetic parent launches this child"]
+    #[allow(clippy::exit, reason = "the parent requires the exact fixture exit marker")]
+    fn native_windows_archive_child() {
+        let root = std::path::PathBuf::from(std::env::var_os(ROOT_ENV).unwrap());
+        assert!(root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("oms-archive-windows-fixture-")));
+        assert_eq!(fs::read(root.join(SENTINEL)).unwrap(), SENTINEL_BYTES);
+        let dir = sessions(&root).unwrap();
+        check_ntfs(&dir);
+        match std::env::var(CASE_ENV).unwrap().as_str() {
+            "shared-held" => {
+                let own = gate_file(&dir);
+                own.try_lock_shared().unwrap();
+                own.unlock().unwrap();
+                assert!(matches!(own.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            }
+            "exclusive-held" => {
+                let own = gate_file(&dir);
+                assert!(matches!(
+                    own.try_lock_shared(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                assert!(matches!(own.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            }
+            "released" => {
+                let own = gate_file(&dir);
+                own.try_lock().unwrap();
+                own.unlock().unwrap();
+            }
+            "writer-held" => {
+                let (active, _) = names(ID).unwrap();
+                let error = open_for_rename(&dir, &active).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+            }
+            "archive-held" => {
+                assert!(matches!(
+                    crate::transcript::Transcript::try_open(&root, ID),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+            }
+            "writer-released" => {
+                drop(crate::transcript::Transcript::try_open(&root, ID).unwrap());
+            }
+            phase @ ("archive-before" | "archive-after" | "restore-before" | "restore-after") => {
+                let gate = gate_file(&dir);
+                gate.try_lock().unwrap();
+                let (active, archived) = names(ID).unwrap();
+                let (before, source, target) = if phase.starts_with("archive") {
+                    (Location::Active, active, archived)
+                } else {
+                    (Location::Archived, archived, active)
+                };
+                assert_eq!(location(&root, ID).unwrap(), before);
+                let held = open_for_rename(&dir, &source).unwrap();
+                if phase.ends_with("after") {
+                    rename_noreplace(&dir, &held, &target).unwrap();
+                }
+                // Abrupt synthetic interruption at a real primitive boundary,
+                // before either handle is dropped or its gate unlocked.
+                let _ = std::hint::black_box((&gate, &held));
+                std::process::exit(86);
+            }
+            _ => panic!("unknown fixture case"),
+        }
+        std::process::exit(86);
+    }
+
+    fn run_child(root: &Path, case: &str) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_archive::windows_archive_primitives::native_windows_archive_child",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(ROOT_ENV, root)
+            .env(CASE_ENV, case)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    assert_eq!(status.code(), Some(86), "{case}: exact child {status}");
+                    eprintln!("Windows archive primitive child {case}: exact exit 86");
+                    return;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                outcome => {
+                    // Only the child owned by this fixture may be stopped;
+                    // no name/PID scanning or external process is involved.
+                    let kill = child.kill();
+                    let cleanup_deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        match child.try_wait() {
+                            Ok(None) if Instant::now() < cleanup_deadline => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            cleanup => panic!(
+                                "{case}: child did not finish cleanly: {outcome:?}; kill {kill:?}; \
+                                 final reap observation {cleanup:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_windows_regular_gate_and_writer_sharing_are_cross_process() {
+        let temp = fixture();
+        let root = temp.path();
+        let dir = sessions(root).unwrap();
+        check_ntfs(&dir);
+        let gate = gate_file(&dir);
+        gate.try_lock_shared().unwrap();
+        run_child(root, "shared-held");
+        gate.unlock().unwrap();
+        gate.try_lock().unwrap();
+        run_child(root, "exclusive-held");
+        gate.unlock().unwrap();
+        run_child(root, "released");
+        // A held gate must prevent another DELETE-capable open, even after
+        // releasing its byte lock; after close the same open must succeed.
+        assert_eq!(
+            delete_capable_gate(&dir).unwrap_err().raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION as i32)
+        );
+        drop(gate);
+        drop(delete_capable_gate(&dir).unwrap());
+
+        let owner = crate::transcript::Transcript::try_open(root, ID).unwrap();
+        run_child(root, "writer-held");
+        drop(owner);
+        let (active, _) = names(ID).unwrap();
+        let held = open_for_rename(&dir, &active).unwrap();
+        run_child(root, "archive-held");
+        drop(held);
+        run_child(root, "writer-released");
+        assert_eq!(location(root, ID).unwrap(), Location::Active);
+        assert_eq!(
+            fs::read(crate::transcript::session_file_path(root, ID)).unwrap(),
+            TRANSCRIPT
+        );
+    }
+
+    #[test]
+    fn native_windows_primitive_interruption_has_one_namespace_entry() {
+        for phase in [
+            "archive-before",
+            "archive-after",
+            "restore-before",
+            "restore-after",
+        ] {
+            let temp = fixture();
+            let root = temp.path();
+            let dir = sessions(root).unwrap();
+            check_ntfs(&dir);
+            let (active, archived) = names(ID).unwrap();
+            let original = transcript_stamp(&dir, &active);
+            let restore = phase.starts_with("restore");
+            if restore {
+                let held = open_for_rename(&dir, &active).unwrap();
+                rename_noreplace(&dir, &held, &archived).unwrap();
+            }
+            run_child(root, phase);
+            let is_archived = if restore {
+                phase.ends_with("before")
+            } else {
+                phase.ends_with("after")
+            };
+            let expected = if is_archived {
+                Location::Archived
+            } else {
+                Location::Active
+            };
+            assert_eq!(location(root, ID).unwrap(), expected);
+            // Process exit, not a timing retry, must release the gate.
+            // This deliberately says nothing about power-loss persistence.
+            let gate = gate_file(&dir);
+            gate.try_lock().unwrap();
+            gate.unlock().unwrap();
+            if is_archived {
+                let held = open_for_rename(&dir, &archived).unwrap();
+                rename_noreplace(&dir, &held, &active).unwrap();
+            }
+            let path = crate::transcript::sessions_dir(root);
+            assert_eq!(location(root, ID).unwrap(), Location::Active);
+            assert_eq!(transcript_stamp(&dir, &active), original);
+            assert_eq!(fs::read(path.join(&active)).unwrap(), TRANSCRIPT);
+            assert_eq!(
+                fs::read(path.join(format!("{ID}.events.jsonl"))).unwrap(),
+                EVENTS
+            );
+            assert_eq!(
+                fs::read(path.join(format!("{ID}.files/data"))).unwrap(),
+                ATTACHMENT
+            );
+        }
+    }
+}

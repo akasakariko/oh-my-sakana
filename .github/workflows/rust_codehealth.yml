@@ -469,3 +469,121 @@ jobs:
         }
     - name: Lint the Windows ${{ matrix.dir }} tests
       run: cargo clippy --locked --manifest-path ${{ matrix.dir }}/Cargo.toml --tests -- -D warnings
+
+  # DIAGNOSTIC ONLY (#173). Never merge this temporary job into main.
+  diagnostic-archive-windows-primitives:
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: -C linker=rust-lld
+    needs: std_modules
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: cli
+        shared-key: windows-build
+        cache-bin: "false"
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Download std module components
+      uses: actions/download-artifact@v8
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    # Symlinks do not survive a Windows checkout; copy the components in.
+    - name: Copy embedded std modules
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+        Get-ChildItem "$env:RUNNER_TEMP/std-modules" -Directory | ForEach-Object {
+          $name = $_.Name
+          Copy-Item "$($_.FullName)/$name.wasm" "std_modules/$name/$name.wasm" -Force
+          # embedded_wasm entries are symlinks into std_modules; remove the
+          # link first or Copy-Item resolves it and copies a file onto itself.
+          Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+          Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+          Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+          Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+        }
+        if (!(Test-Path core/protocol -PathType Container)) {
+          Remove-Item core/protocol -Force
+          Copy-Item protocol core/protocol -Recurse
+        }
+    - name: Verify exact native Windows checkout and format
+      shell: pwsh
+      run: |
+        $rust = rustc -vV
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $rust | Write-Output
+        if ($env:RUNNER_OS -cne 'Windows' -or @($rust | Where-Object { $_ -ceq 'host: x86_64-pc-windows-msvc' }).Count -ne 1) {
+          throw "Expected a native x86_64 Windows host toolchain"
+        }
+        git rev-parse HEAD
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git ls-files --stage -- core/src/session_archive.rs .github/workflows/rust_codehealth.yml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo fmt --manifest-path core/Cargo.toml --check
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Verify exact Windows archive primitive and child results
+      shell: pwsh
+      run: |
+        $log = Join-Path $env:RUNNER_TEMP 'oms-archive-windows-primitives.log'
+        cargo test --color never --locked --manifest-path core/Cargo.toml --lib session_archive::windows_archive_primitives:: -- --test-threads=1 --nocapture --color never 2>&1 | Tee-Object -FilePath $log
+        $code = $LASTEXITCODE
+        if ($code -ne 0) { exit $code }
+
+        $text = Get-Content -Raw -LiteralPath $log
+        $prefix = 'test session_archive::windows_archive_primitives::'
+        $parents = @(
+          'native_windows_relative_rename_preserves_identity_and_never_replaces',
+          'native_windows_regular_gate_and_writer_sharing_are_cross_process',
+          'native_windows_primitive_interruption_has_one_namespace_entry'
+        )
+        foreach ($parent in $parents) {
+          $marker = [regex]::Escape("$($prefix)$($parent) ...")
+          if ([regex]::Matches($text, $marker).Count -ne 1) {
+            throw "Missing or duplicate native parent: $parent"
+          }
+        }
+        $ignored = [regex]::Escape("$($prefix)native_windows_archive_child ... ignored, only the bounded synthetic parent launches this child")
+        if ([regex]::Matches($text, $ignored).Count -ne 1) {
+          throw "Expected one ignored top-level child fixture"
+        }
+        $summary = '(?m)^test result: ok\. 3 passed; 0 failed; 1 ignored; 0 measured; [0-9]+ filtered out; finished in [^\r\n]+\r?$'
+        if ([regex]::Matches($text, $summary).Count -ne 1) {
+          throw "Expected exactly three passing native parents, no failure and one ignored child"
+        }
+
+        $cases = @(
+          'shared-held', 'exclusive-held', 'released',
+          'writer-held', 'archive-held', 'writer-released',
+          'archive-before', 'archive-after', 'restore-before', 'restore-after'
+        )
+        foreach ($case in $cases) {
+          $marker = [regex]::Escape("Windows archive primitive child $($case): exact exit 86")
+          if ([regex]::Matches($text, $marker).Count -ne 1) {
+            throw "Missing or duplicate exact owned child result: $case"
+          }
+        }
+        if ([regex]::Matches($text, [regex]::Escape('Windows archive primitive child ')).Count -ne 10) {
+          throw "Unexpected native child result count"
+        }
+        # Six parent-side NTFS checks (one + one + four) and ten child-side checks.
+        $hostMarker = [regex]::Escape('Archive fixture host windows/x86_64 filesystem: NTFS')
+        if ([regex]::Matches($text, $hostMarker).Count -ne 16) {
+          throw "Expected all sixteen actual Windows/NTFS fixture checks"
+        }
+        git diff --exit-code -- core/src/session_archive.rs .github/workflows/rust_codehealth.yml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Output 'Verified exact native Windows NTFS diagnostic: 3 parents passed, 1 ignored child, 10 exact owned child results.'
