@@ -138,14 +138,17 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
             pasted_at = (keys_only && out.iter().any(|ev| matches!(ev, CtEvent::Paste(_))))
                 .then(Instant::now);
             for ev in out {
-                // Classic owns no mouse events. In fullscreen, wheel input
-                // scrolls history, but motion/button reports (notably from
-                // Windows) must not wake the UI or cancel startup checks.
+                // Classic owns no mouse events. In fullscreen, route wheels and left-button
+                // gestures, never unbuttoned motion (including on Windows).
                 if let CtEvent::Mouse(mouse) = &ev {
                     if !fullscreen
                         || !matches!(
                             mouse.kind,
-                            event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown
+                            event::MouseEventKind::ScrollUp
+                                | event::MouseEventKind::ScrollDown
+                                | event::MouseEventKind::Down(event::MouseButton::Left)
+                                | event::MouseEventKind::Drag(event::MouseButton::Left)
+                                | event::MouseEventKind::Up(event::MouseButton::Left)
                         )
                     {
                         continue;

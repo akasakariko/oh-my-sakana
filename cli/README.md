@@ -34,7 +34,11 @@ current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 Interactive chat uses the alternate screen. The conversation scrolls above a
 fixed composer and status. Use the wheel or Page Up / Page Down to read older
 output without losing your place as replies arrive; Ctrl+End returns to live
-output. Exiting restores the previous shell screen and scrollback.
+output. Drag with the left mouse button to select transcript text or part of
+your draft; releasing the button copies the highlighted text. Soft wraps
+and the transcript gutter are not copied. To turn off automatic copying, set
+`copy_on_select = "never"` in the `[runtime.tui]` section of the global config.
+Exiting restores the previous shell screen and scrollback.
 Use `oms --classic` to run inline instead, with native terminal search and text
 selection. In either mode, `/copy` copies the last reply. Over SSH or without a
 local clipboard tool, this uses OSC 52, which the terminal must allow.
@@ -80,7 +84,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Enter` | Submit prompt (or insert newline if the line ends with `\`) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
-| `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
+| `Shift+Tab` | Live mode switching requires the built-in engine. From `workspace-write`, visit `read-only`, then Plan if available. Cancel explicitly with `/plan cancel` to restore the previous mode. The next shortcut requests `workspace-write` from `read-only`, or `read-only` from `workspace-write`. The shortcut can leave `full-access`, never enter it. |
 | `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+T` | Collapse or expand the current task checklist above the composer. Its count reflects explicit step states, including reopened work, not an estimate from tool activity. |

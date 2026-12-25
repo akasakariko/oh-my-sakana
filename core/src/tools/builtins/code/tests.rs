@@ -105,6 +105,35 @@ async fn promise_batch_returns_only_the_aggregate() {
 }
 
 #[tokio::test]
+async fn explicit_line_ranges_read_large_files_without_silent_truncation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lines = "synthetic filler\n".repeat(9_000);
+    fs::write(tmp.path().join("input"), format!("{lines}桜\r\nlast")).unwrap();
+    fs::write(tmp.path().join("clipped"), "a".repeat(3_000)).unwrap();
+    fs::write(tmp.path().join("far"), vec![b'x'; 4 * 1024 * 1024 + 2]).unwrap();
+    let result = run(
+        agent(tmp.path()),
+        r#"
+        const input = {path: "input"};
+        const checks = await Promise.allSettled([
+            tools.read({...input, offset: 9001, limit: 1}),
+            tools.read_file({...input, offset: 9002}),
+            tools.read({...input, offset: 9003}),
+            tools.read(input), tools.read({...input, limit: 49}),
+            tools.read({path: "clipped", limit: 1}), tools.read({path: "far", offset: 2}),
+        ]);
+        return checks.map(c => c.status === "fulfilled" ? c.value : false);
+    "#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&result).unwrap(),
+        json!(["桜\r\n", "last", "", false, false, false, false])
+    );
+}
+
+#[tokio::test]
 async fn file_queries_reject_results_truncated_by_middleware() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -283,7 +312,7 @@ async fn session_policy_and_activation_still_apply() {
         agent(root.path()).with_tool_activation(&off),
     ] {
         let result = run(profile, r#"
-            const results = await Promise.allSettled([tools.ls(), tools.read({path:'plain'}), tools.grep({path:'plain', pattern:'not'})]);
+            const results = await Promise.allSettled([tools.ls(), tools.read({path:'plain'}), tools.read({path:'plain', limit: 1}), tools.grep({path:'plain', pattern:'not'})]);
             return results.every(r => r.status === 'rejected');
         "#).await.unwrap();
         assert_eq!(result, "true");

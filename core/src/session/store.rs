@@ -187,6 +187,32 @@ impl SessionStore {
         Ok(())
     }
 
+    /// A mode-only transition selects no new binding. A read-only index
+    /// is sufficient, but a missing or stale route/model/effort never is.
+    pub(crate) fn verify_recorded_native_binding(
+        &self,
+        id: &str,
+        cwd: &Path,
+        key: &str,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let matches: bool = self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions
+             WHERE id = ?1 AND project = ?2 AND provider = ?3 AND model = ?4
+             AND reasoning_effort = COALESCE(?5, ''))",
+                params![id, project_key(cwd), key, model, effort],
+                |row| row.get(0),
+            )
+        })?;
+        anyhow::ensure!(
+            matches,
+            "the saved session binding no longer matches the live conversation"
+        );
+        Ok(())
+    }
+
     /// A fork of an indexed native transcript keeps the source's recorded
     /// route. The copy is still unbound here; never replace another owner.
     pub fn inherit_native_route(&self, source: &SessionRow, fork_id: &str) -> Result<()> {
@@ -505,6 +531,47 @@ mod tests {
     use super::*;
     use crate::client::message::Message;
     use crate::transcript::{session_file_path, Transcript};
+
+    #[test]
+    fn confined_mode_read_only_index_matches_every_saved_binding_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let store = SessionStore::in_memory();
+        let key = "anthropic-messages/ordinary-index-fixture";
+        store
+            .opened_with_provider(
+                "id",
+                cwd,
+                &UiKind::Cli,
+                Some(key),
+                Some("first"),
+                Some("low"),
+            )
+            .unwrap();
+        store
+            .with_conn(|conn| conn.pragma_update(None, "query_only", true))
+            .unwrap();
+        // This connection accepts reads only. Even a no-op UPDATE fails.
+        assert!(store
+            .switch_recorded_native_model("id", cwd, key, "first", "first", Some("low"))
+            .is_err());
+        store
+            .verify_recorded_native_binding("id", cwd, key, "first", Some("low"))
+            .unwrap();
+        let missing_project = cwd.join("other");
+        for (id, project, provider, model, effort) in [
+            ("absent", cwd, key, "first", Some("low")),
+            ("id", missing_project.as_path(), key, "first", Some("low")),
+            ("id", cwd, "other", "first", Some("low")),
+            ("id", cwd, key, "second", Some("low")),
+            ("id", cwd, key, "first", Some("high")),
+            ("id", cwd, key, "first", None),
+        ] {
+            assert!(store
+                .verify_recorded_native_binding(id, project, provider, model, effort)
+                .is_err());
+        }
+    }
 
     #[test]
     fn public_history_native_fork_inherits_original_selection() {

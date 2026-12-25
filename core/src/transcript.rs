@@ -606,6 +606,15 @@ impl Transcript {
             .unwrap()
     }
 
+    /// Simulate transient storage failure without changing the writer's
+    /// verification state when normal writes resume.
+    #[cfg(test)]
+    pub(crate) fn with_failed_write(&self, write: impl FnOnce()) {
+        let saved = self.inject_write_failure();
+        write();
+        self.writer.lock().unwrap().file = Some(saved);
+    }
+
     /// Path of the on-disk transcript (whether or not it opened successfully).
     pub fn path(&self) -> &Path {
         &self.path

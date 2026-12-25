@@ -179,6 +179,7 @@ pub(crate) struct ToolTurn {
     shell_jobs: Arc<shell_jobs::ShellJobs>,
     shell_job_id: Option<u64>,
     shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
+    read_receipt: Option<Arc<AtomicBool>>,
     transcript: Arc<Transcript>,
 }
 
@@ -191,8 +192,15 @@ impl ToolTurn {
             shell_jobs: Arc::clone(&session.shell_jobs),
             shell_job_id,
             shell_return: None,
+            read_receipt: None,
             transcript: Arc::clone(&session.transcript),
         }
+    }
+
+    /// Called only by the registered builtin implementation after its
+    /// ordinary, policy-checked file read succeeds.
+    pub(crate) fn native_read_receipt(&self) -> Option<Arc<AtomicBool>> {
+        self.read_receipt.clone()
     }
 
     pub(crate) fn audit(&self, call_id: &str, audit: MiddlewarePointAudit) {
@@ -262,7 +270,11 @@ pub struct Session {
     token_count: TokenCounter,
     live_progress: Mutex<progress::Meter>,
     /// The user's cap on the auto-compaction threshold, if any.
-    compact_override: Option<u64>,
+    pub(crate) compact_config: crate::project_config::ContextConfig,
+    // Only a completed builtin turn in this live Session gives permission to
+    // copy its observed outputs into a compaction replacement.
+    tail_generation: AtomicU64,
+    completed_tail: Mutex<Option<std::ops::Range<usize>>>,
     /// Append-only on-disk log of the message history.
     transcript: Arc<Transcript>,
     /// In-flight native shell calls controlled only by this session.
@@ -305,7 +317,9 @@ impl Session {
             history: Mutex::new(Vec::new()),
             token_count: TokenCounter::default_with_context_tokens(context_tokens),
             live_progress: Mutex::default(),
-            compact_override: auto_compact_override(),
+            compact_config: compact_config(),
+            tail_generation: AtomicU64::new(0),
+            completed_tail: Mutex::default(),
             transcript,
             shell_jobs: Arc::default(),
             task_cancellation_token: Mutex::new(None),
@@ -460,7 +474,9 @@ impl Session {
             history: Mutex::new(history),
             token_count: TokenCounter::default_with_context_tokens(context_tokens),
             live_progress: Mutex::default(),
-            compact_override: auto_compact_override(),
+            compact_config: compact_config(),
+            tail_generation: AtomicU64::new(0),
+            completed_tail: Mutex::default(),
             transcript,
             shell_jobs: Arc::default(),
             task_cancellation_token: Mutex::new(None),
@@ -481,33 +497,46 @@ impl Session {
             records.iter().any(|record| matches!(record, Record::Message { message, .. } if message.is_user_input())),
             "the planning transcript has no saved user turn"
         );
+        self.recoverable_mode_history(records).map(drop)
+    }
+
+    /// Restore only what a reopened conversation could supply to a new mode. The
+    /// caller must obtain these records from the checked, still-held writer.
+    /// Comparing persisted fields accepts intentionally transient tool media;
+    /// returning the restored messages (not the live ones) omits their bytes.
+    fn recoverable_mode_history(&self, records: Vec<Record>) -> anyhow::Result<Vec<Message>> {
         let (saved, queued, _) = restore(records);
         anyhow::ensure!(
             queued.is_empty() && self.queue.lock().unwrap().is_empty(),
-            "the planning session still has queued work"
+            "the conversation still has queued work"
         );
         let live = self.history.lock().unwrap();
         anyhow::ensure!(
             live.len() == saved.len(),
-            "the saved transcript does not match the live planning discussion"
+            "the saved transcript does not match the live conversation"
         );
-        for (live, saved) in live.iter().zip(saved) {
+        for (live, saved) in live.iter().zip(&saved) {
             anyhow::ensure!(
-                serde_json::to_vec(live)? == serde_json::to_vec(&saved)?,
-                "the saved transcript does not match the live planning discussion"
+                serde_json::to_vec(live)? == serde_json::to_vec(saved)?,
+                "the saved transcript does not match the live conversation"
             );
         }
         drop(live);
-        Ok(())
+        Ok(saved)
     }
 
     /// Keep the writer (and its exclusive lock) and carry the live history
     /// across an agent change. A new session must use `Session::new` instead.
     fn rebind_after_publication(&self, agent_state: Arc<AgentState>) -> Self {
+        let history = self.history.lock().unwrap().clone();
+        self.rebind_with_history(agent_state, history)
+    }
+
+    fn rebind_with_history(&self, agent_state: Arc<AgentState>, history: Vec<Message>) -> Self {
         let mut session = Self::from_parts(
             self.id.clone(),
             Arc::clone(&self.transcript),
-            self.history.lock().unwrap().clone(),
+            history,
             agent_state,
         );
         session.trace_session = self.trace_session;
@@ -648,6 +677,34 @@ impl Session {
     /// too; the lock is released before any `.await`.
     pub(crate) fn messages(&self) -> Vec<Message> {
         self.history.lock().unwrap().clone()
+    }
+
+    pub(crate) fn begin_tail_observation(&self) -> Option<(u64, usize)> {
+        (self.compact_config.compact_keep_recent_tokens.unwrap_or(0) > 0).then(|| {
+            let history = self.history.lock().unwrap();
+            (self.tail_generation.load(Ordering::Relaxed), history.len())
+        })
+    }
+
+    pub(crate) fn complete_tail_observation(
+        &self,
+        start: Option<(u64, usize)>,
+        cancel: &CancellationToken,
+    ) {
+        let history = self.history.lock().unwrap();
+        let mut completed = self.completed_tail.lock().unwrap();
+        *completed = start
+            .filter(|(generation, start)| {
+                !cancel.is_cancelled()
+                    && *generation == self.tail_generation.load(Ordering::Relaxed)
+                    && *start < history.len()
+            })
+            .map(|(_, start)| start..history.len());
+    }
+
+    pub(crate) fn compaction_snapshot(&self) -> (Vec<Message>, Option<std::ops::Range<usize>>) {
+        let history = self.history.lock().unwrap();
+        (history.clone(), self.completed_tail.lock().unwrap().clone())
     }
 
     fn message_count(&self) -> usize {
@@ -1014,7 +1071,15 @@ impl Session {
         )) {
             return false;
         }
-        *self.history.lock().unwrap() = replacement;
+        {
+            let mut history = self.history.lock().unwrap();
+            *history = replacement;
+            self.tail_generation.fetch_add(1, Ordering::Relaxed);
+            *self.completed_tail.lock().unwrap() = None;
+            // The snapshot must never pair replacement history with the old
+            // completion range. Release only after both are updated.
+            drop(history);
+        }
         self.middleware_host().increment_compaction_count();
         true
     }
@@ -1207,7 +1272,7 @@ impl Session {
     pub(crate) fn compact_limit(&self) -> u64 {
         crate::model_catalog::auto_compact_limit(
             self.agent_state.client().catalog_ref(),
-            self.compact_override,
+            self.compact_config.auto_compact_tokens,
         )
     }
 
@@ -1613,6 +1678,7 @@ impl Session {
             .middleware_host()
             .reduce_model_request(self.middleware_turn_context(id), history, &mut tool_specs)
             .await;
+        let request_changed = request_audit.is_some();
         if let Some(audit) = request_audit {
             self.record_middleware(id, None, audit);
         }
@@ -1654,7 +1720,14 @@ impl Session {
                 .reduce_model_response(&self.middleware_turn_context(id), &mut reply_msg)
                 .await;
             if let Some(audit) = response_audit {
+                reply_msg.portable_chat_complete = false;
                 self.record_middleware(id, None, audit);
+            }
+            if request_changed
+                || cancel.is_cancelled()
+                || recovery.as_ref().is_some_and(|state| state.retries > 0)
+            {
+                reply_msg.portable_chat_complete = false;
             }
             reply_msg
         };
@@ -1933,6 +2006,33 @@ impl Session {
         result.map(|(output, exit_code, _)| (output, exit_code))
     }
 
+    async fn gate_tool(&self, id: &str, call: &mut ToolCall) -> ToolGateResult {
+        let requested_read = (self.compact_config.compact_keep_recent_tokens.unwrap_or(0) > 0
+            && call.function.name == "read_file")
+            .then(|| call.function.arguments.clone());
+        let declared = self.declared_capabilities(call);
+        let (blocked_output, gate_audit) = self
+            .middleware_host()
+            .reduce_tool_before(&self.middleware_turn_context(id), call, &declared)
+            .await;
+        let read_receipt = requested_read
+            .filter(|args| {
+                call.function.name == "read_file"
+                    && *args == call.function.arguments
+                    && gate_audit.is_none()
+                    && blocked_output.is_none()
+            })
+            .map(|_| Arc::new(AtomicBool::new(false)));
+        if let Some(audit) = gate_audit {
+            self.record_middleware(id, Some(call.id.clone()), audit);
+        }
+
+        ToolGateResult {
+            blocked_output,
+            read_receipt,
+        }
+    }
+
     async fn run_tool(
         &self,
         id: &str,
@@ -1944,20 +2044,11 @@ impl Session {
         let requested_shell = (native_model.is_some()
             && matches!(call.function.name.as_str(), "bash" | "powershell"))
         .then(|| (call.function.name.clone(), call.function.arguments.clone()));
-        let declared = self.declared_capabilities(&call);
-        let (blocked_output, gate_audit) = self
-            .middleware_host()
-            .reduce_tool_before(&self.middleware_turn_context(id), &mut call, &declared)
-            .await;
-        if let Some(audit) = gate_audit {
-            self.record_middleware(id, Some(call.id.clone()), audit);
-        }
+        let ToolGateResult {
+            blocked_output,
+            read_receipt,
+        } = self.gate_tool(id, &mut call).await;
 
-        log::info!(
-            "Tool Call: id={}, tool={}, args=[redacted]",
-            call.id,
-            call.function.name
-        );
         let mut details = self.emit_tool_begin(id, &call);
         // The model must see the outcome paired with the call it actually made,
         // not a different command substituted by a gate.
@@ -1965,6 +2056,7 @@ impl Session {
             .filter(|(name, args)| *name == call.function.name && *args == call.function.arguments)
             .map(|_| Arc::new(std::sync::OnceLock::new()));
         let mut historical_shell_return = None;
+        let mut observed_native_read = false;
 
         // Every result meets the hard limit once before it reaches events, the
         // transcript, or model history; one oversized result must never
@@ -1977,6 +2069,7 @@ impl Session {
             let mut prior_edits = Vec::new();
             let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
             turn.shell_return.clone_from(&shell_return);
+            turn.read_receipt.clone_from(&read_receipt);
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
                 .dispatch_in_turn(
@@ -2031,6 +2124,11 @@ impl Session {
                     },
                 )
                 .await;
+            observed_native_read = native_read_is_observed(
+                read_receipt.as_deref(),
+                &after,
+                success && image_notice.is_none() && media.is_empty() && !cancel.is_cancelled(),
+            );
             if let Some(audit) = after.audit {
                 self.record_middleware(id, Some(call.id.clone()), audit);
             }
@@ -2048,6 +2146,7 @@ impl Session {
         result.exit_code = exit_code;
         result.tool_interruption = details.interruption;
         result.historical_shell_return = historical_shell_return;
+        result.observed_native_read = observed_native_read;
         self.emit_and_record_tool_result(id, result, details, media);
         Ok((output, exit_code, details.interruption))
     }
@@ -2055,6 +2154,11 @@ impl Session {
     /// Carry the same local shell identity on both sides of the event and
     /// into native dispatch. The model's reusable call ID is left alone.
     fn emit_tool_begin(&self, id: &str, call: &ToolCall) -> EventDetails {
+        log::info!(
+            "Tool Call: id={}, tool={}, args=[redacted]",
+            call.id,
+            call.function.name
+        );
         let shell_job_id =
             if !self.is_subagent && matches!(call.function.name.as_str(), "bash" | "powershell") {
                 shell_jobs::next_id()
@@ -2463,18 +2567,16 @@ impl Drop for TurnEndGuard {
 
 /// The user's auto-compaction override: the `SAKANA_AUTO_COMPACT_TOKEN_LIMIT`
 /// env var, then `auto_compact_tokens` in the user config's `[runtime.context]`.
-fn auto_compact_override() -> Option<u64> {
-    std::env::var(AUTO_COMPACT_TOKEN_LIMIT_ENV)
+fn compact_config() -> crate::project_config::ContextConfig {
+    let mut config = crate::project_config::global_config_path()
+        .and_then(|path| crate::project_config::ContextConfig::load(&path).ok())
+        .unwrap_or_default();
+    config.auto_compact_tokens = std::env::var(AUTO_COMPACT_TOKEN_LIMIT_ENV)
         .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&n: &u64| n > 0)
-        .or_else(|| {
-            let path = crate::project_config::global_config_path()?;
-            crate::project_config::ContextConfig::load(&path)
-                .ok()?
-                .auto_compact_tokens
-                .filter(|&n| n > 0)
-        })
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .or_else(|| config.auto_compact_tokens.filter(|&n| n > 0));
+    config
 }
 
 /// Resolve the consecutive auto-continuation ceiling from the environment,
@@ -2518,6 +2620,22 @@ fn tool_dispatch_failure(
         (!cancelled).then_some(FAILURE_EXIT_CODE),
         cancelled.then_some(ToolInterruption::Cancelled),
     )
+}
+
+struct ToolGateResult {
+    blocked_output: Option<(String, Option<i32>)>,
+    read_receipt: Option<Arc<AtomicBool>>,
+}
+
+fn native_read_is_observed(
+    receipt: Option<&AtomicBool>,
+    after: &crate::middleware::runtime::ToolAfterResult,
+    successful_uninterrupted_text: bool,
+) -> bool {
+    receipt.is_some_and(|w| w.load(Ordering::Relaxed))
+        && successful_uninterrupted_text
+        && after.audit.is_none()
+        && !after.truncated
 }
 
 fn historical_shell_observation(
@@ -3262,6 +3380,191 @@ mod tests {
                 }
             ] if call_id == end_call_id
         ));
+    }
+
+    struct ReadReceiptMiddlewareFixture(String);
+    impl crate::middleware::Middleware for ReadReceiptMiddlewareFixture {
+        fn id(&self) -> &str {
+            "@test/read-receipt"
+        }
+        fn description(&self) -> &str {
+            "Synthetic read fixture"
+        }
+        fn handles(&self, point: &str) -> bool {
+            match self.0.as_str() {
+                "rewrite-input" | "short-circuit" => {
+                    point == crate::middleware::POINT_TOOL_BEFORE_EXECUTE
+                }
+                _ => point == crate::middleware::POINT_TOOL_AFTER_EXECUTE,
+            }
+        }
+        fn priority(&self) -> i64 {
+            10000
+        }
+        fn invoke_one(
+            &self,
+            _: &str,
+            _: &crate::middleware::MiddlewareTurnContext<'_>,
+            _: crate::middleware::MiddlewareEventPayload,
+            _: &mut crate::middleware::MiddlewareState,
+            _: &mut MiddlewarePointAudit,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Vec<crate::middleware::MiddlewareAction>> + Send>,
+        > {
+            let action = match self.0.as_str() {
+                "rewrite-input" => {
+                    crate::middleware::MiddlewareAction::tool_input_rewrite(r#"{"path":"b.txt"}"#)
+                }
+                "short-circuit" => {
+                    crate::middleware::MiddlewareAction::tool_short_circuit("synthetic")
+                }
+                "rewrite-same" => crate::middleware::MiddlewareAction::tool_result_rewrite("A"),
+                _ => crate::middleware::MiddlewareAction::tool_result_rewrite("changed"),
+            };
+            Box::pin(async move { vec![action] })
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_read_receipt_refuses_real_middleware_rewrites_and_short_circuit() {
+        const CASE: &str = "OMS_TEST_READ_RECEIPT_MIDDLEWARE";
+        let Some(case) = std::env::var_os(CASE) else {
+            for case in [
+                "control",
+                "rewrite-input",
+                "short-circuit",
+                "rewrite-output",
+                "rewrite-same",
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact","session::tests::compaction_read_receipt_refuses_real_middleware_rewrites_and_short_circuit"])
+                    .env(CASE,case).env("SAKANA_HOME",home.path()).output().unwrap();
+                assert!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{case}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let case = case.into_string().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "A").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "B").unwrap();
+        let (agent, _rx) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), dir.path());
+        let agent = if case == "control" {
+            agent
+        } else {
+            crate::middleware::register_builtin_middleware(ReadReceiptMiddlewareFixture(
+                case.clone(),
+            ))
+            .unwrap();
+            Arc::new(
+                Arc::into_inner(agent)
+                    .unwrap()
+                    .with_middleware_activation_config(
+                        crate::project_config::MiddlewareActivation::default(),
+                    ),
+            )
+        };
+        let mut session = Session::new("read-receipt", agent);
+        session.compact_config.compact_keep_recent_tokens = Some(2048);
+        let call = ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+        };
+        let (result, code) = session
+            .call_tool("read", call, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(code.is_none_or(|code| code == 0));
+        assert_eq!(
+            result,
+            match case.as_str() {
+                "rewrite-input" => "B",
+                "short-circuit" => "synthetic",
+                "rewrite-output" => "changed",
+                _ => "A",
+            }
+        );
+        let history = session.messages();
+        assert_eq!(
+            history.last().unwrap().observed_native_read,
+            case == "control"
+        );
+        let restored: Message =
+            serde_json::from_value(serde_json::to_value(history.last().unwrap()).unwrap()).unwrap();
+        assert!(!restored.observed_native_read);
+    }
+
+    #[tokio::test]
+    async fn compaction_plan_native_read_receipt_respects_existing_workspace_only_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("in.txt"), "inside fixture").unwrap();
+        std::fs::write(tmp.path().join("out.txt"), "outside fixture").unwrap();
+        let agent = Arc::new(
+            AgentState::planner(LlmClient::new_null(), &cwd)
+                .with_tool_activation(&crate::project_config::ToolActivation::default()),
+        );
+        let names = agent.tool_specs();
+        assert_eq!(
+            names
+                .iter()
+                .map(crate::client::protocol::ToolSpec::name)
+                .collect::<Vec<_>>(),
+            ["read_file", "search_repo"]
+        );
+        let mut session = Session::new("planning-read", agent);
+        let token = CancellationToken::new();
+        // Exercise the real planning registry, unchanged confined permission
+        // checks, native read implementation, and ordinary result recording.
+        for (enabled, name, arguments, succeeds, receipt) in [
+            (true, "read_file", r#"{"path":"in.txt"}"#, true, true),
+            (true, "read_file", r#"{"path":"../out.txt"}"#, false, false),
+            (true, "read_file", r#"{"path":"missing.txt"}"#, false, false),
+            (
+                true,
+                "write_file",
+                r#"{"path":"in.txt","content":"bad"}"#,
+                false,
+                false,
+            ),
+            (false, "read_file", r#"{"path":"in.txt"}"#, true, false),
+        ] {
+            session.compact_config.compact_keep_recent_tokens = enabled.then_some(2048);
+            let call = ToolCall {
+                id: format!("plan-{}", session.message_count()),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: arguments.into(),
+                },
+            };
+            let (output, code) = session.call_tool("plan", call, &token).await.unwrap();
+            assert_eq!(code.is_none_or(|code| code == 0), succeeds);
+            if succeeds {
+                assert_eq!(output, "inside fixture");
+            }
+            assert!(!output.contains("outside fixture"));
+            assert_eq!(
+                session.messages().last().unwrap().observed_native_read,
+                receipt
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("in.txt")).unwrap(),
+            "inside fixture"
+        );
     }
 
     #[cfg(unix)]
