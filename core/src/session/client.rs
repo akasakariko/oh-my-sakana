@@ -25,6 +25,18 @@ use crate::session::OpenSessionError;
 use crate::session::Session;
 use crate::transcript;
 
+/// A custom engine cannot be replaced in a live confined-mode or Plan handoff.
+#[derive(Debug)]
+pub struct CustomEngineModeSwitch;
+
+impl std::fmt::Display for CustomEngineModeSwitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("live mode switching is unavailable with a custom engine")
+    }
+}
+
+impl std::error::Error for CustomEngineModeSwitch {}
+
 /// Optional metadata for a user input submission.
 #[derive(Debug, Clone, Default)]
 pub struct UserInputOptions {
@@ -46,7 +58,15 @@ pub struct Submitter {
     // from frontend preferences or the current default provider.
     native_model: Option<String>,
     tx: UnboundedSender<Submission>,
-    next_id: Arc<AtomicU64>,
+    delivery: Arc<SubmissionDelivery>,
+}
+
+#[derive(Default)]
+struct SubmissionDelivery {
+    next_id: AtomicU64,
+    // Submitter clones share this one owner. Each outstanding FIFO item
+    // holds one extra strong reference until the engine has handled it.
+    mailbox: Arc<()>,
 }
 
 impl Submitter {
@@ -54,7 +74,7 @@ impl Submitter {
         Self {
             native_model: None,
             tx,
-            next_id: Arc::new(AtomicU64::new(0)),
+            delivery: Arc::default(),
         }
     }
 
@@ -65,13 +85,22 @@ impl Submitter {
     /// Submit an op and return its generated submission id.
     pub fn submit(&self, op: Op) -> String {
         let id = self.mint_id();
-        let _ = self.tx.send(Submission::new(id.clone(), op));
+        let mut submission = Submission::new(id.clone(), op);
+        submission.mailbox_receipt = Some(Arc::clone(&self.delivery.mailbox));
+        let _ = self.tx.send(submission);
         id
     }
 
     /// Mint the next submission id without sending anything.
     pub(crate) fn mint_id(&self) -> String {
-        format!("sub-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+        format!(
+            "sub-{}",
+            self.delivery.next_id.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn mailbox_drained(&self) -> bool {
+        Arc::strong_count(&self.delivery.mailbox) == 1
     }
 
     /// Start a turn with user text.
@@ -378,6 +407,7 @@ impl Conversation {
     fn prepare_agent_handoff(
         current: Arc<Session>,
         next: Arc<AgentState>,
+        saved_mode_history: Option<Vec<Message>>,
     ) -> anyhow::Result<impl FnOnce() -> Session> {
         use anyhow::{ensure, Context as _};
         let old = current.agent_state.client();
@@ -391,27 +421,49 @@ impl Conversation {
                 "{}",
                 crate::providers::NATIVE_ROUTE_REFUSAL
             );
+            if saved_mode_history.is_some() {
+                ensure!(
+                    old.reasoning_effort() == new.reasoning_effort(),
+                    "a mode change cannot change the active reasoning effort"
+                );
+            }
             match (current.agent_state.session_store(), next.session_store()) {
                 // SDK conversations may intentionally run without an index.
                 (None, None) => {}
                 (Some(store), Some(target)) if std::ptr::eq(store, target) => {
                     let key = from.context("missing original API configuration")?;
                     let model = old.model_id().context("missing original model")?;
-                    store.switch_recorded_native_model(
-                        &current.id,
-                        next.cwd(),
-                        key,
-                        model,
-                        model,
-                        new.reasoning_effort(),
-                    )?;
+                    if saved_mode_history.is_some() {
+                        // No route, model or effort was selected. Verify the
+                        // exact saved binding without asking SQLite to write.
+                        store.verify_recorded_native_binding(
+                            &current.id,
+                            next.cwd(),
+                            key,
+                            model,
+                            old.reasoning_effort(),
+                        )?;
+                    } else {
+                        store.switch_recorded_native_model(
+                            &current.id,
+                            next.cwd(),
+                            key,
+                            model,
+                            model,
+                            new.reasoning_effort(),
+                        )?;
+                    }
                 }
                 _ => anyhow::bail!("the session index changed"),
             }
         }
-        // Take history and pending inputs only after the old engine drains.
+        // SDK rebinds can carry pending input. A user-initiated mode-only
+        // handoff takes the verified replay, never transient media or state.
         Ok(move || {
-            let rebound = current.rebind_after_publication(next);
+            let rebound = match saved_mode_history {
+                Some(history) => current.rebind_with_history(next, history),
+                None => current.rebind_after_publication(next),
+            };
             if !native {
                 rebound.index_opened();
             }
@@ -423,6 +475,27 @@ impl Conversation {
     /// The frontend must hold off submissions until the switch completes.
     /// Plan mode has its own checked handoff in [`Self::finish_planning`].
     pub async fn rebind_agent(&mut self, agent_state: AgentState) -> anyhow::Result<()> {
+        self.rebind_with_history_source(agent_state, false).await
+    }
+
+    /// Switch to an already selected, confined CLI permission profile. This
+    /// stricter version of `rebind_agent` accepts only a settled, saved replay.
+    /// The CLI owns the submissions and its eligibility checks during the switch.
+    pub async fn rebind_confined_mode(&mut self, agent_state: AgentState) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            agent_state.policy().writable_paths().is_some()
+                && matches!(agent_state.ui_kind(), crate::agent::UiKind::Cli)
+                && agent_state.parent_agent().is_none(),
+            "the target is not a confined CLI profile"
+        );
+        self.rebind_with_history_source(agent_state, true).await
+    }
+
+    async fn rebind_with_history_source(
+        &mut self,
+        agent_state: AgentState,
+        mode_only: bool,
+    ) -> anyhow::Result<()> {
         use anyhow::{ensure, Context as _};
 
         let current = self.session.upgrade().context("the session has ended")?;
@@ -434,13 +507,96 @@ impl Conversation {
             current.agent_state.cwd() == agent_state.cwd(),
             "the project changed"
         );
+        let saved = if mode_only {
+            ensure!(
+                matches!(current.agent_state.ui_kind(), crate::agent::UiKind::Cli)
+                    && current.agent_state.parent_agent().is_none(),
+                "the current session is not an interactive CLI profile"
+            );
+            ensure!(
+                agent_state.engine_builder().is_builtin(),
+                CustomEngineModeSwitch
+            );
+            Some(self.saved_mode_history(&current)?)
+        } else {
+            None
+        };
         let (agent, engine, rx_event) = Self::prepare_agent(agent_state)?;
-        let handoff = Self::prepare_agent_handoff(current, agent)?;
-        // Keep the locked writer alive while the old engine drains. Only
-        // then take its final history and pending input into the new engine.
+        let handoff = Self::prepare_agent_handoff(current, agent, saved)?;
+        // Keep the locked writer throughout. A general SDK handoff can
+        // additionally take the old engine's final history and pending input.
         self.shutdown().await;
         *self = Self::launch(handoff(), engine, rx_event);
         Ok(())
+    }
+
+    /// Enter the built-in read-only planner without releasing this session's
+    /// writer. Refusal leaves the original conversation active and sends no
+    /// input. The frontend must own submissions for the whole transition.
+    pub async fn begin_planning(&mut self) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context as _};
+
+        let current = self.session.upgrade().context("the session has ended")?;
+        ensure!(!current.agent_state.planning, "already in Plan mode");
+        ensure!(
+            matches!(current.agent_state.ui_kind(), crate::agent::UiKind::Cli)
+                && current.agent_state.parent_agent().is_none()
+                && current
+                    .agent_state
+                    .policy()
+                    .check_read(current.agent_state.cwd()),
+            "Plan is unavailable for this session profile"
+        );
+        let history = self.saved_mode_history(&current)?;
+        let (agent, engine, rx_event) =
+            Self::prepare_agent(current.agent_state.planner_for_current_session())?;
+        let handoff = Self::prepare_agent_handoff(current, agent, Some(history))?;
+        // The handoff holds an Arc to the current session and locked writer.
+        // All fallible checks precede shutdown; the writer is never reopened.
+        self.shutdown().await;
+        *self = Self::launch(handoff(), engine, rx_event);
+        Ok(())
+    }
+
+    fn saved_mode_history(&self, current: &Session) -> anyhow::Result<Vec<Message>> {
+        use anyhow::{ensure, Context as _};
+
+        // A custom engine handles even shutdown submissions, so it can
+        // append after a pre-shutdown snapshot. Never stop it to find out.
+        ensure!(
+            current.agent_state.engine_builder().is_builtin(),
+            CustomEngineModeSwitch
+        );
+        // A previously sent prompt may still be in the FIFO or dispatching.
+        // Do not join the task here: the UI must be able to refuse immediately,
+        // not wait for that turn's model, tools, or approval. A finished task
+        // can no longer append or send a final internal submission.
+        ensure!(
+            self.sub.mailbox_drained(),
+            "the conversation has submissions that have not settled"
+        );
+        ensure!(
+            current
+                .task
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished),
+            "the conversation is still finishing a turn"
+        );
+        // Recheck the FIFO, busy slot and queue after observing task completion.
+        // The frontend owns new submissions across the entire idle transition.
+        ensure!(
+            self.sub.mailbox_drained()
+                && !current.is_busy()
+                && current.queue.lock().unwrap().is_empty(),
+            "the conversation has submissions that have not settled"
+        );
+        let records = current
+            .transcript
+            .verified_records()
+            .context("mode switching requires a completely saved conversation")?;
+        current.recoverable_mode_history(records)
     }
 
     /// Replace the idle planner only after its investigation is recoverable.
@@ -481,7 +637,7 @@ impl Conversation {
                 .context("could not save the new session")?;
             new
         } else {
-            let handoff = Self::prepare_agent_handoff(current, agent)?;
+            let handoff = Self::prepare_agent_handoff(current, agent, None)?;
             handoff()
         };
         // No fallible operation remains once the planner has shut down.
@@ -825,6 +981,476 @@ mod handoff_tests {
             enabled: false,
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn begin_planning_keeps_writer_and_refusal_keeps_the_bound_session() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let state = AgentState::new(LlmClient::new_null(), cwd)
+            .with_policy(crate::policy::Policy::read_only([cwd.to_owned()]))
+            .with_ui_kind(&crate::agent::UiKind::Cli)
+            .with_session_store(Arc::new(super::super::store::SessionStore::in_memory()));
+        let mut convo = Conversation::spawn(state).unwrap();
+        let id = convo.session_id().to_owned();
+        let writer = Arc::downgrade(&convo.session.upgrade().unwrap().transcript);
+        convo.begin_planning().await.unwrap();
+        let planner = convo.session.upgrade().unwrap();
+        assert!(planner.agent_state.planning);
+        assert_eq!(planner.agent_state.cwd(), cwd);
+        assert_eq!(convo.session_id(), id);
+        assert!(Weak::ptr_eq(&writer, &Arc::downgrade(&planner.transcript)));
+        assert!(convo.begin_planning().await.is_err());
+        assert!(Arc::ptr_eq(&planner, &convo.session.upgrade().unwrap()));
+        assert!(!planner.is_busy() && planner.queue.lock().unwrap().is_empty());
+        drop(planner);
+        convo.shutdown().await;
+    }
+
+    fn ordinary_read_only_cli(cwd: &Path) -> Conversation {
+        read_only_cli_with(LlmClient::new_null(), cwd)
+    }
+
+    fn read_only_cli_with(client: LlmClient, cwd: &Path) -> Conversation {
+        let state = execution(client, cwd)
+            .with_policy(crate::policy::Policy::read_only([cwd.to_owned()]))
+            .with_ui_kind(&crate::agent::UiKind::Cli)
+            .with_session_store(Arc::new(super::super::store::SessionStore::in_memory()));
+        Conversation::spawn(state).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn begin_planning_refuses_an_unread_ordinary_prompt_and_keeps_it_in_its_chat() {
+        let work = tempfile::tempdir().unwrap();
+        // Script a successful in-process reply. No provider, retry, network,
+        // optional middleware, or cold WASM compile participates in this turn.
+        let client = LlmClient::new_flaky_mock(
+            0,
+            crate::client::LlmError::Other("unused fixture failure".into()),
+            "ordinary saved answer",
+        );
+        let mut convo = read_only_cli_with(client, work.path());
+        let original = convo.session.upgrade().unwrap();
+        let cloned_submitter = convo.submitter();
+        let id = cloned_submitter.user_input("ordinary input already submitted");
+        // On a single-thread runtime the engine cannot run before this
+        // first refusal. No test-only pause, transport, or external provider.
+        let err = convo.begin_planning().await.unwrap_err();
+        assert!(err.to_string().contains("not settled"), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        assert!(!original.agent_state.planning);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let event = convo.next_event().await.unwrap();
+                if event.id == id && event.msg.ends_turn() {
+                    assert_eq!(event.msg, EventMsg::TurnComplete);
+                    break;
+                }
+            }
+            original.wait_task().await;
+            while !cloned_submitter.mailbox_drained() || original.is_busy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("ordinary in-process fixture turn did not settle");
+        let has_saved_turn = |source: &Session| {
+            let history = source.history.lock().unwrap();
+            history.iter().any(|msg| {
+                msg.role == "user"
+                    && msg.content.as_deref() == Some("ordinary input already submitted")
+            }) && history.iter().any(|msg| {
+                msg.role == "assistant" && msg.content.as_deref() == Some("ordinary saved answer")
+            })
+        };
+        assert!(has_saved_turn(&original));
+        convo.begin_planning().await.unwrap();
+        let planner = convo.session.upgrade().unwrap();
+        assert!(
+            planner.agent_state.planning && Arc::ptr_eq(&original.transcript, &planner.transcript)
+        );
+        assert!(has_saved_turn(&planner));
+        convo.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn begin_planning_never_waits_for_or_detaches_an_ordinary_task() {
+        use futures::FutureExt as _;
+
+        let work = tempfile::tempdir().unwrap();
+        let mut convo = ordinary_read_only_cli(work.path());
+        let original = convo.session.upgrade().unwrap();
+        let (release, held) = tokio::sync::oneshot::channel();
+        *original.task.lock().unwrap() = Some(tokio::spawn(async move {
+            held.await.unwrap();
+        }));
+
+        // An ordinary frontend command already in the FIFO. A single poll
+        // must refuse; joining the task would leave the UI pending indefinitely.
+        let sub = convo.submitter();
+        sub.interrupt();
+        let err = convo
+            .begin_planning()
+            .now_or_never()
+            .expect("must not wait for a queued submission")
+            .unwrap_err();
+        assert!(err.to_string().contains("not settled"), "{err:#}");
+        while !sub.mailbox_drained() {
+            tokio::task::yield_now().await;
+        }
+        // Even after that command has finished, the older task's tail is not
+        // a safe snapshot point. Keep its handle so its owner can finish it.
+        let err = convo
+            .begin_planning()
+            .now_or_never()
+            .expect("must not wait for an unfinished task")
+            .unwrap_err();
+        assert!(err.to_string().contains("still finishing"), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        assert!(original.task.lock().unwrap().is_some());
+
+        release.send(()).unwrap();
+        original.wait_task().await;
+        convo.begin_planning().await.unwrap();
+        convo.shutdown().await;
+    }
+
+    #[test]
+    fn begin_planning_mailbox_receipts_are_local_and_span_dispatch() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sub = Submitter::new(tx);
+        let another = sub.clone();
+        let id = another.interrupt();
+        assert!(!sub.mailbox_drained());
+        let mut message = rx.try_recv().unwrap();
+        assert_eq!(
+            serde_json::to_value(&message).unwrap(),
+            serde_json::to_value(Submission::new(id, Op::Interrupt)).unwrap()
+        );
+        let held = message.mailbox_receipt.take();
+        drop(message);
+        assert!(!another.mailbox_drained());
+        drop(held);
+        assert!(sub.mailbox_drained() && another.mailbox_drained());
+    }
+
+    #[tokio::test]
+    async fn begin_planning_inherits_saved_image_metadata_not_live_bytes() {
+        use crate::tools::media::ToolOutputAttachment;
+
+        let work = tempfile::tempdir().unwrap();
+        let mut convo = ordinary_read_only_cli(work.path());
+        let original = convo.session.upgrade().unwrap();
+        let mut image = Message::user("Synthetic image result");
+        image.tool_output_attachments.push(ToolOutputAttachment {
+            call_id: "image-call".into(),
+            data_url: "data:image/png;base64,AA==".into(), // inert; no decoding or request
+            ..Default::default()
+        });
+        original.record(image);
+        convo.begin_planning().await.unwrap();
+        let planner = convo.session.upgrade().unwrap();
+        assert!(planner.agent_state.planning && !planner.is_busy());
+        assert!(Arc::ptr_eq(&original.transcript, &planner.transcript));
+        assert_eq!(original.id, planner.id);
+        let live = original.history.lock().unwrap().last().unwrap().clone();
+        let restored = planner.history.lock().unwrap().last().unwrap().clone();
+        let saved = crate::session::rebuild(planner.transcript.verified_records().unwrap());
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(saved.last().unwrap()).unwrap()
+        );
+        assert_eq!(restored.content, live.content);
+        assert_eq!(restored.tool_output_attachments[0].call_id, "image-call");
+        assert_eq!(
+            restored.tool_output_attachments[0].meta,
+            live.tool_output_attachments[0].meta
+        );
+        assert!(!live.tool_output_attachments[0].data_url.is_empty());
+        assert!(restored.tool_output_attachments[0].data_url.is_empty());
+        // Check the ordinary request projection offline, without calling a provider.
+        let projects_image = |m: &Message| {
+            m.to_response_items().iter().any(|item| {
+                item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|p| p["type"] == "input_image"))
+            })
+        };
+        assert!(projects_image(&live) && !projects_image(&restored));
+        assert!(planner.queue.lock().unwrap().is_empty());
+        convo.shutdown().await;
+    }
+
+    fn confined_cli_profile(client: LlmClient, cwd: &Path, write: bool) -> AgentState {
+        let roots = [cwd.to_owned()];
+        let policy = if write {
+            crate::policy::Policy::workspace_write(roots)
+        } else {
+            crate::policy::Policy::read_only(roots)
+        };
+        execution(client, cwd)
+            .with_ui_kind(&crate::agent::UiKind::Cli)
+            .with_policy(policy)
+    }
+
+    #[tokio::test]
+    async fn confined_mode_uses_saved_image_metadata_in_both_directions() {
+        use crate::tools::media::ToolOutputAttachment;
+
+        let work = tempfile::tempdir().unwrap();
+        let profile = |write| confined_cli_profile(LlmClient::new_null(), work.path(), write);
+        let mut convo = Conversation::spawn(profile(false)).unwrap();
+        for write in [true, false] {
+            let initial = convo.session.upgrade().unwrap();
+            let mut result = Message::user("inert tool result");
+            result.tool_output_attachments.push(ToolOutputAttachment {
+                call_id: "ordinary-image".into(),
+                data_url: "data:image/png;base64,AA==".into(),
+                ..Default::default()
+            });
+            initial.record(result);
+            convo.rebind_confined_mode(profile(write)).await.unwrap();
+            let next = convo.session.upgrade().unwrap();
+            assert!(Arc::ptr_eq(&initial.transcript, &next.transcript));
+            assert_eq!(initial.id, next.id);
+            assert_eq!(next.agent_state.policy(), profile(write).policy());
+            assert!(!initial
+                .history
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .tool_output_attachments[0]
+                .data_url
+                .is_empty());
+            let saved = next.history.lock().unwrap().clone();
+            let recovered = saved.last().unwrap();
+            assert_eq!(recovered.content.as_deref(), Some("inert tool result"));
+            assert_eq!(
+                recovered.tool_output_attachments[0].call_id,
+                "ordinary-image"
+            );
+            assert!(recovered.tool_output_attachments[0].data_url.is_empty());
+            assert_eq!(
+                serde_json::to_value(&saved).unwrap(),
+                serde_json::to_value(crate::session::rebuild(
+                    next.transcript.verified_records().unwrap()
+                ))
+                .unwrap(),
+            );
+        }
+        convo.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confined_mode_refuses_unsettled_input_or_incomplete_history_before_shutdown() {
+        let work = tempfile::tempdir().unwrap();
+        let profile = |write| confined_cli_profile(LlmClient::new_null(), work.path(), write);
+        let mut convo = Conversation::spawn(profile(false)).unwrap();
+        let original = convo.session.upgrade().unwrap();
+        let sub = convo.submitter();
+        sub.interrupt(); // an ordinary, already admitted FIFO item
+        let err = convo.rebind_confined_mode(profile(true)).await.unwrap_err();
+        assert!(err.to_string().contains("not settled"), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        while !sub.mailbox_drained() {
+            tokio::task::yield_now().await;
+        }
+        original
+            .transcript
+            .with_failed_write(|| original.record(Message::user("only live")));
+        let err = convo.rebind_confined_mode(profile(true)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("completely saved"), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        assert_eq!(
+            original
+                .history
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("only live")
+        );
+        convo.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confined_mode_and_plan_refuse_custom_engine_without_dispatching() {
+        use crate::engine::EngineBuilder;
+
+        let work = tempfile::tempdir().unwrap();
+        let profile = |write| confined_cli_profile(LlmClient::new_null(), work.path(), write);
+        // The repository's ordinary test component is loaded, but no guest
+        // submission is issued. The mode guard must not send even shutdown.
+        let manifest =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../test_modules/std_engine/manifest.toml");
+        let mut custom = Conversation::spawn(
+            profile(false).with_engine_builder(EngineBuilder::checked_wasm(&manifest).unwrap()),
+        )
+        .unwrap();
+        let original = custom.session.upgrade().unwrap();
+        let initial = original.transcript.verified_records().unwrap().len();
+        for err in [
+            custom.begin_planning().await.unwrap_err(),
+            custom
+                .rebind_confined_mode(profile(true))
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(err.is::<CustomEngineModeSwitch>(), "{err:#}");
+        }
+        assert!(Arc::ptr_eq(&original, &custom.session.upgrade().unwrap()));
+        assert_eq!(
+            original.transcript.verified_records().unwrap().len(),
+            initial
+        );
+        assert!(custom.sub.mailbox_drained() && custom.main_loop.is_some());
+        assert_eq!(custom.sub.delivery.next_id.load(Ordering::Relaxed), 0);
+        let task = custom.main_loop.take().unwrap();
+        task.abort();
+        let _ = task.await;
+
+        let mut builtin = Conversation::spawn(profile(false)).unwrap();
+        let original = builtin.session.upgrade().unwrap();
+        // Reject even an unread target: do not build this manifest.
+        let invalid = profile(true)
+            .with_engine_builder(EngineBuilder::wasm(&work.path().join("missing.toml")));
+        let err = builtin.rebind_confined_mode(invalid).await.unwrap_err();
+        assert!(err.is::<CustomEngineModeSwitch>(), "{err:#}");
+        assert!(Arc::ptr_eq(&original, &builtin.session.upgrade().unwrap()));
+        builtin.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn confined_mode_and_plan_read_verify_native_index_without_writing_or_recreating() {
+        use crate::client::HttpClient;
+        use crate::session::store::SessionStore;
+
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        let db = cwd.join("index.sqlite");
+        let store = Arc::new(SessionStore::open(&db).unwrap());
+        let key = "anthropic-messages/handoff-fixture";
+        // This metadata-only client has neither a credential nor a usable endpoint.
+        let profile = |write, model: &str, effort: &str| {
+            let client =
+                LlmClient::Http(HttpClient::inert_native_handoff_fixture(model, Some(key)))
+                    .with_reasoning_effort(effort);
+            confined_cli_profile(client, cwd, write).with_session_store(Arc::clone(&store))
+        };
+        let mut convo = Conversation::spawn(profile(false, "first", "low")).unwrap();
+        let id = convo.session_id().to_owned();
+        let before = store.get(&id).unwrap().unwrap();
+        let fixture = rusqlite::Connection::open(&db).unwrap();
+        fixture.execute_batch(
+            "CREATE TRIGGER no_route_updates BEFORE UPDATE OF model, reasoning_effort ON sessions
+             BEGIN SELECT RAISE(ABORT, 'mode switches must not update routes'); END;"
+        ).unwrap();
+        let original = convo.session.upgrade().unwrap();
+        for target in [
+            profile(true, "different", "low"),
+            profile(true, "first", "high"),
+        ] {
+            assert!(convo.rebind_confined_mode(target).await.is_err());
+            assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+        }
+        convo
+            .rebind_confined_mode(profile(true, "first", "low"))
+            .await
+            .unwrap();
+        assert_eq!(store.get(&id).unwrap().unwrap(), before);
+        let regular = convo.session.upgrade().unwrap();
+        // Both missing and stale stored identities must still fail closed.
+        fixture
+            .execute("UPDATE sessions SET project='different' WHERE id=?1", [&id])
+            .unwrap();
+        assert!(convo.begin_planning().await.is_err());
+        assert!(convo
+            .rebind_confined_mode(profile(false, "first", "low"))
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&regular, &convo.session.upgrade().unwrap()));
+        fixture
+            .execute(
+                "UPDATE sessions SET project=?1 WHERE id=?2",
+                rusqlite::params![before.project.to_str().unwrap(), id],
+            )
+            .unwrap();
+        convo.begin_planning().await.unwrap();
+        assert_eq!(store.get(&id).unwrap().unwrap(), before);
+        convo.shutdown().await;
+
+        let mut other = Conversation::spawn(profile(false, "first", "low")).unwrap();
+        let id = other.session_id().to_owned();
+        let original = other.session.upgrade().unwrap();
+        store.delete(&id).unwrap();
+        assert!(other
+            .rebind_confined_mode(profile(true, "first", "low"))
+            .await
+            .is_err());
+        assert!(other.begin_planning().await.is_err());
+        assert!(store.get(&id).unwrap().is_none());
+        assert!(Arc::ptr_eq(&original, &other.session.upgrade().unwrap()));
+        other.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn begin_planning_refuses_a_previously_incomplete_writer_after_io_recovers() {
+        let work = tempfile::tempdir().unwrap();
+        let mut convo = ordinary_read_only_cli(work.path());
+        let original = convo.session.upgrade().unwrap();
+        original.record(Message::user("saved before failure"));
+        original
+            .transcript
+            .with_failed_write(|| original.record(Message::user("only in this chat")));
+        original.record(Message::user("saved after storage recovered"));
+        let records = transcript::read_records(convo.transcript_path()).unwrap();
+        let saved = crate::session::rebuild(records);
+        assert!(saved
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("saved after storage recovered")));
+        assert!(!saved
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("only in this chat")));
+        let err = convo.begin_planning().await.unwrap_err();
+        assert!(format!("{err:#}").contains("incomplete"), "{err:#}");
+        let still_bound = convo.session.upgrade().unwrap();
+        assert!(Arc::ptr_eq(&original, &still_bound));
+        assert!(!still_bound.agent_state.planning && !still_bound.is_busy());
+        assert!(still_bound
+            .history
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|msg| msg.content.as_deref() == Some("only in this chat")));
+        assert!(still_bound.queue.lock().unwrap().is_empty());
+        convo.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn begin_planning_refuses_an_ineligible_profile_without_rebinding() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        for (ui, policy) in [
+            (
+                crate::agent::UiKind::Unknown,
+                crate::policy::Policy::read_only([cwd.to_owned()]),
+            ),
+            (crate::agent::UiKind::Cli, crate::policy::Policy::strict()),
+        ] {
+            let agent = AgentState::new(LlmClient::new_null(), cwd)
+                .with_ui_kind(&ui)
+                .with_policy(policy)
+                .with_session_store(Arc::new(super::super::store::SessionStore::in_memory()));
+            let mut convo = Conversation::spawn(agent).unwrap();
+            let original = convo.session.upgrade().unwrap();
+            assert!(convo.begin_planning().await.is_err());
+            assert!(Arc::ptr_eq(&original, &convo.session.upgrade().unwrap()));
+            drop(original);
+            convo.shutdown().await;
+        }
     }
 
     async fn mock() -> (MockServer, LlmClient) {

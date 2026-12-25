@@ -335,6 +335,9 @@ def exercise(binary, root, server, baseline):
 
         choose_api(1)
         see("API key (hidden)")
+        send(b"\r")
+        see("No saved key available")
+        assert not server.posts
         rejected = "cancelled-" + secrets.token_hex(14)
         paste(rejected)
         send(b"\x1b")
@@ -382,6 +385,24 @@ def exercise(binary, root, server, baseline):
                 ready("answer-" + provider)
                 assert server.posts[-1][0] == provider
                 assert "fixture turn" not in json.dumps(server.posts[-1][1]["input"])
+                if provider in ("opencode-go", "openai"):
+                    # Verify authenticated replies, not just a retained footer.
+                    # /clear must preserve the selected provider, but not history.
+                    ids = {server.posts[-1][2]}
+                    previous = "fresh process " + provider
+                    for turn in range(2):
+                        ready("state=done:app=sakana-code")
+                        ask("/clear")
+                        ready("Ask OMS")
+                        marker = f"after clear {provider} {turn}"
+                        ask(marker)
+                        ready("answer-" + provider)
+                        target, request, sid, *_ = server.posts[-1]
+                        body = json.dumps(request["input"])
+                        assert target == provider and request["model"] == model
+                        assert marker in body and previous not in body and sid and sid not in ids
+                        previous = marker
+                        ids.add(sid)
             if provider == "vercel-token-pass":
                 count = len(server.posts)
                 server.pass_error = (429, "rate_limit_exceeded", "Your Vercel Token Pass 5-hour limit is used up.")
@@ -435,6 +456,82 @@ def exercise(binary, root, server, baseline):
         see("Resumed")
         submit("after restart")
         see("answer-commandcode-goat")
+
+
+def marker_errors(binary, root, fixture):
+    """Exercise both sides of the key-save boundary with real /login processes."""
+    home, work = root / "marker-home", root / "marker-work"
+    cfg = home / ".sakana"
+    home.mkdir()
+    work.mkdir()
+    env = {"PATH": os.defpath, "HOME": str(home), "SAKANA_HOME": str(cfg),
+           "TERM": "xterm-256color", "SSL_CERT_FILE": str(root / "ca.pem"),
+           "HTTPS_PROXY": f"http://127.0.0.1:{fixture.server_port}"}
+    if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+        env["XDG_CACHE_HOME"] = cache
+    host = "api.openai.com"
+    original, replacement = fixture.keys[host], secrets.token_hex(16)
+
+    def login(send, see, submit, secret=None):
+        submit("/login")
+        see("Sign in to OMS")
+        send(b"\x1b[B")
+        time.sleep(.08)
+        send(b"\r")
+        see("API key provider")
+        send(b"\r")  # OpenAI
+        see("API key (hidden)")
+        if secret is None:
+            see("leave blank to keep saved key")
+            send(b"\r")
+        else:
+            submit(secret)
+
+    with terminal(binary, env, work) as (send, see, _, submit, _):
+        see("Use /login")
+        login(send, see, submit, original)
+        see("Use /model to select a model.")
+        marker = cfg / "enabled-providers" / "openai"
+        marker.unlink()
+        marker.mkdir()  # A directory is not a writable activation marker.
+        vault = cfg / "credentials.json"
+        before = vault.read_bytes()
+        login(send, see, submit, replacement)
+        see("remember selected provider")
+        assert vault.read_bytes() == before
+        print("PASS: blocked activation rejected before replacing the saved key")
+        marker.rmdir()
+        mode = marker.parent.stat().st_mode
+        marker.parent.chmod(0o500)
+        try:
+            if os.access(marker.parent, os.W_OK):
+                print("SKIP: post-save marker denial requires a non-privileged Unix user")
+                return
+            login(send, see, submit, replacement)
+            see("API key saved, but provider setup did not finish")
+            assert replacement in vault.read_text() and original not in vault.read_text()
+        finally:
+            marker.parent.chmod(mode & 0o777)
+        # An error must not swap the account pinned by the existing process.
+        submit("/model openai/gpt-5")
+        see("Model")
+        submit("original account after setup failure")
+        see("answer-openai")
+        see("state=done:app=sakana-code")
+    fixture.keys[host] = replacement
+    try:
+        with terminal(binary, env, work) as (send, see, _, submit, _):
+            see("initial chat frame", matches=lambda output: b"\x1b[?2026l" in output)
+            login(send, see, submit)
+            see("Saved key selected")
+            submit("/model openai/gpt-5")
+            see("Model")
+            submit("new process uses the saved account")
+            see("answer-openai")
+            see("state=done:app=sakana-code")
+            print("PASS: partial save reported, current account unchanged, fresh process recovered")
+    finally:
+        fixture.keys[host] = original
 
 
 def env_restart(binary, root, fixture, expect_missing=False):
@@ -516,15 +613,20 @@ if __name__ == "__main__":
                 binary = os.path.abspath(sys.argv[1])
                 if "--env-baseline" in sys.argv[2:]:
                     env_restart(binary, root, fixture, expect_missing=True)
+                elif "--marker-errors" in sys.argv[2:]:
+                    marker_errors(binary, root, fixture)
                 else:
                     exercise(binary, root, fixture, baseline)
                     if not baseline:
+                        marker_errors(binary, root, fixture)
                         fixture.targets.clear()
                         env_restart(binary, root, fixture)
             finally:
                 fixture.shutdown()
     if "--env-baseline" in sys.argv[2:]:
         print("PASS: reproduced missing environment-provider activation on restart")
+    elif "--marker-errors" in sys.argv[2:]:
+        pass  # marker_errors reports each executed case.
     elif baseline:
         print("PASS: baseline opens ChatGPT directly")
     else:

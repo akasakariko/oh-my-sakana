@@ -88,6 +88,16 @@ pub struct Message {
     #[serde(skip)]
     #[ts(skip)]
     pub(crate) is_compaction_recap: bool,
+    /// Positive receipt from the live Standard Chat decoder. Never restored
+    /// from a transcript or supplied by a plugin.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) portable_chat_complete: bool,
+    /// Host-owned receipt for the unmodified output of a successful native
+    /// file read. Not serializable and not supplied by extension payloads.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) observed_native_read: bool,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,

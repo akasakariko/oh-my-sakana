@@ -116,7 +116,10 @@ impl EngineImpl {
     pub async fn main_loop(self, session: Arc<Session>, mut rx_sub: UnboundedReceiver<Submission>) {
         match self {
             Self::Builtin => {
-                while let Some(submission) = rx_sub.recv().await {
+                while let Some(mut submission) = rx_sub.recv().await {
+                    // Intake can replace a submission with older queued work.
+                    // Keep its own FIFO receipt until dispatch has finished.
+                    let _receipt = submission.mailbox_receipt.take();
                     let Some(submission) = session.intake(submission) else {
                         continue;
                     };
@@ -130,7 +133,10 @@ impl EngineImpl {
                 // while initializing, and reporting that needs an id to
                 // attach the error to.
                 let mut handler = None;
-                while let Some(submission) = rx_sub.recv().await {
+                while let Some(mut submission) = rx_sub.recv().await {
+                    // Intake can replace a submission with older queued work.
+                    // Keep its own FIFO receipt until dispatch has finished.
+                    let _receipt = submission.mailbox_receipt.take();
                     let Some(submission) = session.intake(submission) else {
                         continue;
                     };

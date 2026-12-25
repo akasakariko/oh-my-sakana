@@ -32,7 +32,7 @@ use crate::session::store::SessionStore;
 use crate::session::task_checklist::TaskChecklist;
 use crate::session::Session;
 use crate::tools::capability::ToolCapability;
-use crate::tools::registry::{planning_registry, root_registry, ToolRegistry};
+use crate::tools::registry::{planning_registry, root_registry, Registered, ToolRegistry};
 use crate::tools::tooldefs::{ToolArgs, ToolOutput};
 
 /// Identify the source of a message waiting in an agent's mailbox.
@@ -206,6 +206,38 @@ impl std::fmt::Display for UiKind {
             Self::Unknown => write!(f, "unknown"),
             Self::Gui => write!(f, "gui"),
             Self::Cli => write!(f, "cli"),
+        }
+    }
+}
+
+/// One-use binding of the ordinary write_file gate's actual registration.
+/// This prevents a stale gate from dispatching a changed native writer or
+/// shadow, but is not an approval, permission lease or mutation receipt.
+pub(crate) struct NativeWriteGate {
+    owner: Weak<AgentState>,
+    selected: Option<Arc<Registered>>,
+}
+
+impl NativeWriteGate {
+    fn is_native(entry: Option<&Arc<Registered>>) -> bool {
+        entry.is_some_and(|entry| {
+            crate::tools::builtins::is_native_file_writer(entry.implementation())
+        })
+    }
+
+    fn admits(self, owner: &Arc<AgentState>, current: Option<&Arc<Registered>>) -> bool {
+        if !self.owner.upgrade().is_some_and(|a| Arc::ptr_eq(&a, owner)) {
+            return false;
+        }
+        match (self.selected.as_ref(), current) {
+            (Some(before), Some(now)) => {
+                Arc::ptr_eq(before, now)
+                    && (!Self::is_native(Some(now)) || now.declared() == [ToolCapability::FsWrite])
+            }
+            // Keep the ordinary unknown-tool error if both lookups are absent.
+            // The caller still cannot dispatch without a selected registration.
+            (None, None) => true,
+            _ => false,
         }
     }
 }
@@ -444,6 +476,14 @@ impl AgentState {
             });
         agent.planning = true;
         agent
+    }
+
+    /// Derive only the built-in read-only planner for this exact session.
+    /// A mode shortcut cannot supply a different client, project, or profile.
+    pub(crate) fn planner_for_current_session(&self) -> Self {
+        let mut planner = Self::planner(self.client.clone(), &self.cwd).with_ui_kind(&self.ui_kind);
+        planner.session_store.clone_from(&self.session_store);
+        planner
     }
 
     /// Attach only operator-authorized MCP capabilities to this conversation.
@@ -728,6 +768,34 @@ impl AgentState {
             .declared_for(name, &self.tool_activation, &self.tool_services)
     }
 
+    fn resolve_tool_entry(&self, name: &str) -> Option<Arc<Registered>> {
+        // Use the same reserved-MCP-name priority and activation filters as
+        // the ordinary dispatch resolver. No registry guard crosses an await.
+        self.mcp_registry()
+            .filter(|r| r.contains_name(name))
+            .map_or_else(
+                || {
+                    self.registry()
+                        .resolve(name, &self.tool_activation, &self.tool_services)
+                },
+                |mcp| mcp.resolve(name, &self.tool_activation, &self.tool_services),
+            )
+    }
+
+    pub(crate) fn native_write_gate(self: &Arc<Self>) -> (Vec<ToolCapability>, NativeWriteGate) {
+        let selected = self.resolve_tool_entry("write_file");
+        let declared = selected
+            .as_ref()
+            .map_or_else(Vec::new, |entry| entry.declared().to_vec());
+        (
+            declared,
+            NativeWriteGate {
+                owner: Arc::downgrade(self),
+                selected,
+            },
+        )
+    }
+
     pub const fn policy(&self) -> &Policy {
         &self.policy
     }
@@ -781,19 +849,21 @@ impl AgentState {
         // Checked here, not only when listing specs: the model may still name
         // a tool that is off (from older history, or by guessing), and a
         // default-off module must stay uncallable.
-        let tool = self
-            .mcp_registry()
-            .filter(|r| r.contains_name(name))
-            .map_or_else(
-                || {
-                    self.registry()
-                        .get_impl(name, &self.tool_activation, &self.tool_services)
-                },
-                |mcp| mcp.get_impl(name, &self.tool_activation, &self.tool_services),
-            );
-        let Some(tool) = tool else {
+        let selection = self.resolve_tool_entry(name);
+        let mut turn = turn;
+        if let Some(turn) = turn.as_mut() {
+            if let Some(binding) = turn.native_write_gate.take() {
+                if !binding.admits(&self, selection.as_ref()) {
+                    anyhow::bail!("write_file registration changed after its gate");
+                }
+            } else if name == "write_file" {
+                anyhow::bail!("write_file gate binding is missing");
+            }
+        }
+        let Some(entry) = selection else {
             anyhow::bail!("unknown tool: {name}")
         };
+        let tool = Arc::clone(entry.implementation());
         // A parse failure flows into the caller's error-tool-result
         // path (the model sees it and can correct the call) — an
         // unwrap here panicked the whole turn task with no terminal.
@@ -807,6 +877,16 @@ impl AgentState {
         )
         .context("parse tool arguments")?;
         args.turn = turn;
+        #[cfg(test)]
+        if let Some(turn) = args
+            .turn
+            .as_mut()
+            .filter(|_| !crate::tools::builtins::is_native_file_writer(&tool))
+        {
+            // Never let an enabled same-name replacement inherit this
+            // observation cell, even if it reports a write-like result.
+            turn.write_commit_capture = None;
+        }
         tool.invoke(args).await
     }
 
@@ -1303,5 +1383,88 @@ mod tests {
         task.await.unwrap().unwrap();
 
         assert_eq!(state.sub_task_count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod native_write_gate_tests {
+    use super::*;
+    use crate::tools::registry::ModuleSpec;
+    use crate::tools::tooldefs::ToolImpl;
+
+    fn owner() -> Arc<AgentState> {
+        AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), Path::new("")).0
+    }
+
+    fn register(registry: &mut ToolRegistry, module: &Arc<ModuleSpec>) -> Arc<Registered> {
+        let spec = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "name": "write_file",
+            "description": "inert registration identity fixture",
+            "parameters": {"type": "object", "properties": {}},
+        }))
+        .unwrap();
+        registry.register(
+            module,
+            spec,
+            ToolImpl::from_async_fn(|_| async { Ok(ToolOutput::text("unused")) }),
+            Vec::new(),
+        );
+        registry
+            .resolve(
+                "write_file",
+                &ToolActivation::default(),
+                &ToolServiceActivation::default(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn nonnative_gate_requires_exact_registration_and_live_owner() {
+        let (owner, other) = (owner(), owner());
+        let mut first_registry = ToolRegistry::default();
+        let mut second_registry = ToolRegistry::default();
+        let module = Arc::new(ModuleSpec::new("@test/gate", "Test", "inert", true));
+        let first = register(&mut first_registry, &module);
+        let second = register(&mut second_registry, &module);
+        assert!(!NativeWriteGate::is_native(Some(&first)));
+        assert!(!NativeWriteGate::is_native(Some(&second)));
+        let binding = || NativeWriteGate {
+            owner: Arc::downgrade(&owner),
+            selected: Some(Arc::clone(&first)),
+        };
+
+        assert!(binding().admits(&owner, Some(&first)));
+        assert!(!binding().admits(&owner, Some(&second)));
+        assert!(!binding().admits(&other, Some(&first)));
+        assert!(!binding().admits(&owner, None));
+        let expired = NativeWriteGate {
+            owner: Arc::downgrade(&other),
+            selected: Some(Arc::clone(&first)),
+        };
+        drop(other);
+        assert!(!expired.admits(&owner, Some(&first)));
+    }
+
+    #[test]
+    fn absent_gate_selection_only_matches_absence_with_same_live_owner() {
+        let (owner, other) = (owner(), owner());
+        let mut registry = ToolRegistry::default();
+        let module = Arc::new(ModuleSpec::new("@test/gate", "Test", "inert", true));
+        let selected = register(&mut registry, &module);
+        let binding = || NativeWriteGate {
+            owner: Arc::downgrade(&owner),
+            selected: None,
+        };
+
+        assert!(binding().admits(&owner, None));
+        assert!(!binding().admits(&owner, Some(&selected)));
+        assert!(!binding().admits(&other, None));
+        let expired = NativeWriteGate {
+            owner: Arc::downgrade(&other),
+            selected: None,
+        };
+        drop(other);
+        assert!(!expired.admits(&owner, None));
     }
 }

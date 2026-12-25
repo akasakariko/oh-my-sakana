@@ -152,7 +152,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 | `Enter` | プロンプトを送信（末尾が `\` の場合は改行を挿入） |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | 送信せずに改行を挿入 |
 | `Up` / `Down` | 複数行の下書き内を行移動（先頭・末尾で行移動するとプロンプト入力履歴を呼び出し） |
-| `Shift+Tab` | 権限モードを `workspace-write` と `read-only` で切り替え（`full-access` からは `workspace-write` に戻る） |
+| `Shift+Tab` | 実行中の切り替えには内蔵エンジンが必要です。`workspace-write` → `read-only` → Plan（利用可能な場合）。`/plan cancel` は直前の権限モードに戻します。次のキー操作は、`read-only` なら `workspace-write`、`workspace-write` なら `read-only` への切り替えです。`full-access` には切り替わりません。 |
 | `Ctrl+L` | 利用可能なときに、下書きを残したままログインメニューを開く |
 | `Ctrl+G` | 現在の下書きを `$VISUAL` または `$EDITOR` で編集 |
 | `Ctrl+O` | ツール呼び出しビューを開く：`/` で検索、`n/N` で次・前の一致、`f/r` で失敗・実行中の呼び出しを絞り込む。`y/Y` で選択中のコマンド・記録済み出力を折り畳んだままコピー。`End` で最新の表示項目へ。`Esc` は検索を解除してからチャットに戻る（ターンは続行） |
@@ -167,7 +167,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 
 ### 権限モードとサンドボックス
 
-TUI 待機中に `Shift+Tab` で `workspace-write` と `read-only` を切り替えるか、起動時に `--permission-mode` オプションでモードを指定できます：
+TUI 待機中に `Shift+Tab` を押すと、まず `workspace-write` から `read-only` に切り替わります。次に押すと利用可能なら Plan に入り、利用できない場合は `workspace-write` に戻ります。Plan は空でもショートカットだけでは終了しません。`/plan` で確認するか、`/plan cancel` で実行せずに終了してください。`read-only` から Plan に入った場合、終了後の次のキー操作は `workspace-write` への切り替えです。`workspace-write` から手入力の `/plan` で入った場合は、終了後は `workspace-write` に戻り、次のキー操作で `read-only` に切り替わります。`full-access` は起動時のみ選択でき、ショートカットでは抜けることしかできません。実行中の権限変更と Plan への移行では、保存済みの会話のみを引き継ぎます。ツール画像の一時データは引き継ぎません。カスタムエンジン、未処理の入力、保存が不完全な履歴、保存済みの接続先との不一致がある場合は、現在の会話とモードを維持します。起動時の権限モードは次のとおりです：
 
 - **`workspace-write`（デフォルト）：** ファイル書き込みやシェル実行は対象ワークスペースおよび一時フォルダ内に制限されます。`.git/hooks`、`.git/config`、`.cargo/config.toml`、`.sakana` などの重要設定ファイルは書き換えから保護されます。シェルの外部ネットワーク接続は標準で許可されます（`--deny-network` で拒否可能）。
 - **`read-only`：** ファイルの読み取りのみ可能で、書き込みは禁止されます。シェルの外部ネットワーク接続は標準で許可されます（`--deny-network` で拒否可能）。
@@ -291,6 +291,7 @@ OMS は、ユーザー共通およびプロジェクト個別で、手動編集�
 | --- | --- | --- | --- | --- | --- |
 | `[runtime.client]` | `web_search` | boolean | `true` | グローバル | CLI におけるプロバイダー側 Web 検索ツールの既定の利用可否。`false` にすると CLI 実行時の Web 検索を無効化します（実行時に `--no-web-search` で一時的に無効化も可能）。 |
 | `[runtime.context]` | `auto_compact_tokens` | integer | モデルから自動算出 | グローバル | 会話履歴の自動要約（コンパクション）を開始するトークン数閾値。未設定の場合は選択中のモデルのコンテキスト長から自動算出されます。 |
+| `[runtime.context]` | `compact_keep_recent_tokens` | integer | 0（無効） | グローバル | 通常の要約時に、組み込みエンジンの現在のセッションで正常に完了した直前のターンが対象条件を満たすファイル読み取り専用のやり取りであり、予算内に収まる場合に限り、その `read_file` のテキスト出力（読み取りツール自体のページングや行の切り詰め通知を含む）を保持します。それ以前のターンは探索しません。ネイティブ読み取りの成功記録は、ファイル全体を読み取ったことの証明ではありません。標準 Chat コーデックかつ厳密に認識できるイベント形式に限定されます（xAI、Groq、Mistral はこのコーデックを使用しますが、プロバイダー固有の拡張や不明なフィールドがあるターンでは保持されないことがあります）。過去のセッションから復元した読み取りは新規保持の対象外です。概算トークン数の上限は 4,096 かつ要約閾値の 1/8。要約のタイミングは変わりません。非公開のプロバイダー状態、ミドルウェアによる読み取りの介入や書き換え、ホストによる出力の切り詰め、中断、他のツールとの混在、予算超過がある場合は保持しません。 |
 | `[runtime.tool_activation.modules]` | `"<module-id>"` | boolean | モジュール既定値 | グローバル | ツールモジュール ID（`"@std/fs"`、`"@std/shell"`、`"@std/continue"` など）ごとに有効（`true`）または無効（`false`）を指定します。未指定のモジュールは各モジュールの既定値に従います。 |
 | `[runtime.tool_services."<module-id>"]` | `"<service-id>"` | boolean | マニフェスト既定値 | グローバル | 複数サービスを持つツールモジュール（Google Workspace 等）のサービス単位での有効／無効切り替え。 |
 | `[runtime.component_parameters.components."<module-id>"]` | `<parameter-name>` | string / integer / boolean | マニフェスト既定値 | グローバル | 拡張機能マニフェストの `[parameters]` で定義されたパラメータの上書き（例: `@std/output-limit` の `max_bytes = 40000`）。 |
@@ -368,6 +369,10 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
 `Promise.allSettled` による個別のエラー処理が可能です。成功時にモデルへ返すのは
 `text(value)` の出力と最後の戻り値だけです。呼び出し間で状態は共有しません。
 
+- 大きなファイルの一部は `await tools.read({path, offset: 101, limit: 8})` で
+  読めます。指定した行の UTF-8 テキストを返します。範囲指定時の開始行は
+  既定で 1、行数は既定で 32 行（最大 48 行）です。末尾を過ぎると空文字列、
+  走査が 4 MiB を超える場合や指定行が切り詰められる場合はエラーになります。
 - `await tools.read({path})`（別名 `read_file`）は UTF-8 テキスト、
   `tools.grep({path, pattern})` は指定した文字列を含む行、
   `tools.ls({path: "."})` は直下の名前（ディレクトリの末尾は `/`）を返します。
@@ -384,4 +389,4 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
   通常のツールやサブエージェントを置き換えるものではありません。
 - 上限はソースと最終出力が各 16 KiB（出力の省略時は明示）、実行時間 5 秒、
   JS ヒープ 16 MiB、WebAssembly メモリ 32 MiB、リクエスト 32 件（同時 4 件）、
-  ファイルあたり 128 KiB、ディレクトリあたり 1,024 項目です。
+  ページ指定なしの場合はファイルあたり 128 KiB、ディレクトリあたり 1,024 項目です。

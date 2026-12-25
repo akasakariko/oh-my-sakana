@@ -2,7 +2,7 @@
 
 mod api_login;
 mod presets;
-pub use api_login::api_login_choices;
+pub use api_login::{api_login_choices, WindowsKeyNotStored};
 pub use presets::direct::{
     configure_login as configure_direct_login, login_route as direct_login_route,
 };
@@ -664,7 +664,7 @@ impl Provider {
                             .ok()
                             .map(|url| url.trim().to_owned())
                             .filter(|url| !url.is_empty())
-                            .map_or_else(|| Cow::Borrowed(console_url.as_str()), Cow::Owned),
+                            .map_or(Cow::Borrowed(console_url.as_str()), Cow::Owned),
                     )
                 },
             )
