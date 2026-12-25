@@ -90,7 +90,7 @@ impl InitialImages {
         let mut frame = [0; FRAME_LEN];
         frame[..MARKER.len()].copy_from_slice(MARKER);
         for (field, id) in frame[MARKER.len()..]
-            .chunks_exact_mut(8)
+            .as_chunks_mut::<8>().0.iter_mut()
             .zip([l.0, l.1, w.0, w.1])
         {
             field.copy_from_slice(&id.to_le_bytes());
