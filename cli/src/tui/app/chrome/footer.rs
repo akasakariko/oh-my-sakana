@@ -69,7 +69,7 @@ impl App {
         }
         Paragraph::new(identity).render(row(0), buf);
 
-        let (mode, color) = self.footer_mode();
+        let (mode, color) = self.display_mode().status();
         let mut usage = Line::from(Span::styled(
             format!(" {mode}"),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -184,14 +184,6 @@ impl App {
         })
     }
 
-    fn footer_mode(&self) -> (&'static str, ratatui::style::Color) {
-        if self.planning.is_some() {
-            ("Plan · read-only", theme::warn())
-        } else {
-            mode_status(self.mode)
-        }
-    }
-
     /// The always-on status line under the composer: model · cwd (branch) ·
     /// permission mode.
     ///
@@ -201,7 +193,7 @@ impl App {
         let dim = Style::default().fg(theme::dim());
         let muted = Style::default().fg(theme::muted());
         let dotsep = Span::styled(format!(" {} ", theme::glyph::DOT), dim);
-        let (mode_text, mode_color) = self.footer_mode();
+        let (mode_text, mode_color) = self.display_mode().status();
         let model = if self.signed_out() {
             "Signed out"
         } else {

@@ -497,33 +497,46 @@ impl Session {
             records.iter().any(|record| matches!(record, Record::Message { message, .. } if message.is_user_input())),
             "the planning transcript has no saved user turn"
         );
+        self.recoverable_mode_history(records).map(drop)
+    }
+
+    /// Restore only what a reopened conversation could supply to a new mode. The
+    /// caller must obtain these records from the checked, still-held writer.
+    /// Comparing persisted fields accepts intentionally transient tool media;
+    /// returning the restored messages (not the live ones) omits their bytes.
+    fn recoverable_mode_history(&self, records: Vec<Record>) -> anyhow::Result<Vec<Message>> {
         let (saved, queued, _) = restore(records);
         anyhow::ensure!(
             queued.is_empty() && self.queue.lock().unwrap().is_empty(),
-            "the planning session still has queued work"
+            "the conversation still has queued work"
         );
         let live = self.history.lock().unwrap();
         anyhow::ensure!(
             live.len() == saved.len(),
-            "the saved transcript does not match the live planning discussion"
+            "the saved transcript does not match the live conversation"
         );
-        for (live, saved) in live.iter().zip(saved) {
+        for (live, saved) in live.iter().zip(&saved) {
             anyhow::ensure!(
-                serde_json::to_vec(live)? == serde_json::to_vec(&saved)?,
-                "the saved transcript does not match the live planning discussion"
+                serde_json::to_vec(live)? == serde_json::to_vec(saved)?,
+                "the saved transcript does not match the live conversation"
             );
         }
         drop(live);
-        Ok(())
+        Ok(saved)
     }
 
     /// Keep the writer (and its exclusive lock) and carry the live history
     /// across an agent change. A new session must use `Session::new` instead.
     fn rebind_after_publication(&self, agent_state: Arc<AgentState>) -> Self {
+        let history = self.history.lock().unwrap().clone();
+        self.rebind_with_history(agent_state, history)
+    }
+
+    fn rebind_with_history(&self, agent_state: Arc<AgentState>, history: Vec<Message>) -> Self {
         let mut session = Self::from_parts(
             self.id.clone(),
             Arc::clone(&self.transcript),
-            self.history.lock().unwrap().clone(),
+            history,
             agent_state,
         );
         session.trace_session = self.trace_session;

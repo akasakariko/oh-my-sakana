@@ -288,7 +288,7 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Enter` | Submit prompt (or insert newline if the line ends with `\`) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move cursor across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
-| `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
+| `Shift+Tab` | Live mode switching requires the built-in engine. From `workspace-write`, switch to `read-only`, then Plan if available. Cancel explicitly with `/plan cancel` to restore the previous mode. The next shortcut requests `workspace-write` from `read-only`, or `read-only` from `workspace-write`. Never enters `full-access`. |
 | `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Open the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
@@ -308,13 +308,44 @@ failed and cancelled calls are labeled even without color.
 
 ### Permission Modes & Sandboxing
 
-In the TUI, press `Shift+Tab` while idle to switch between `workspace-write` and `read-only`, or pass `--permission-mode` at startup:
+When idle, `Shift+Tab` first narrows `workspace-write` to `read-only`. From `read-only`, it opens Plan if `/plan` is available; otherwise it returns to `workspace-write`. If starting Plan fails, the current mode is unchanged: press `Shift+Tab` again to request `workspace-write`, or type `/plan` to retry. The shortcut never discards an active planner, even an empty one. Use `/plan` to review, or `/plan cancel` to return without implementing. If you entered Plan from `read-only`, the next `Shift+Tab` after cancellation requests `workspace-write`. If you typed `/plan` from `workspace-write`, cancellation restores `workspace-write`, so the next shortcut requests `read-only`. `full-access` is startup-only: the shortcut can leave it, never enter it. Live permission changes and Plan entry use only the saved conversation; temporary tool-image bytes are not carried over. A custom engine, unsettled input, an incomplete transcript, or a mismatched saved native route leaves the current session and mode unchanged. The startup permission modes are:
 
 - **`workspace-write` (Default):** File writes and shell commands are confined to the workspace directory and temporary directories; `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` are protected from modification by file tools. Outbound network access is enabled by default (disable with `--deny-network`).
 - **`read-only`:** Tools can read files but cannot write to disk; outbound network access in shell commands stays enabled (disable with `--deny-network`).
 - **`full-access` (or `--yolo`):** Disables OS sandboxing completely.
 
-On Windows, OMS currently refuses PowerShell commands in Read Only and Workspace Write. Full Access allows commands without sandbox restrictions. Check the current mode with `oms doctor`.
+Native file tools refuse reads and writes to **known credential paths** in
+all three modes, even if the workspace includes your home. Confined shell
+processes receive the same home-relative protection list. It includes whole
+stores such as the SSH and DSH directories (regardless of the names inside),
+the Codex and Claude login files, and the [platform-specific Claude Desktop
+configuration](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers).
+For [OpenCode](https://opencode.ai/docs/cli/providers/), the default protection
+includes its configuration, legacy login file, and v2 release database and
+standard SQLite sidecars. A finite set of common credential names is also
+reserved at the home root, for example `auth.json`, `tokens.json`, and
+`.env.production`. This does not block `project/auth.json`, `.env.example`,
+or neighboring skill files. Tools that need files inside a
+protected store may therefore stop working. On Linux, a confined command
+may also be unable to create a new sibling directly in a directory that holds
+a reserved name; an ordinary project subdirectory remains writable in
+workspace-write mode. If a test or CI account places its home under
+`/tmp`, this restriction also applies to the shared temp root. For programs
+that honor `TMPDIR`, create a private scratch directory alongside (not
+inside) that temporary home before starting OMS, and set `TMPDIR` to it.
+Programs that require creating files directly under `/tmp` may still fail.
+
+The native file tools and confined processes require the account's home to
+resolve to an existing absolute directory. Without it, OMS refuses access
+rather than treating the protected list as empty, including inside the
+workspace. Configure a valid home for the account running OMS before retrying.
+
+This is a path policy for known stores, not a scan for secret contents or
+a guarantee about every application's custom storage. It doesn't change
+OMS's own login flow. The native file-tool check is **not** an OS sandbox
+for full-access commands; use a confined session for untrusted work.
+
+On Windows, confined PowerShell requires the native process-isolation backend (MXC). If the host cannot provide it, OMS refuses the command instead of running it unconfined. Check the active backend with `oms doctor`.
 
 On macOS, shell sandboxing uses `/usr/bin/sandbox-exec`. On Linux 6.2+, Landlock and seccomp are always enforced.
 

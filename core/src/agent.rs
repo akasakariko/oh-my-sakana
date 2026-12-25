@@ -452,6 +452,14 @@ impl AgentState {
         agent
     }
 
+    /// Derive only the built-in read-only planner for this exact session.
+    /// A mode shortcut cannot supply a different client, project, or profile.
+    pub(crate) fn planner_for_current_session(&self) -> Self {
+        let mut planner = Self::planner(self.client.clone(), &self.cwd).with_ui_kind(&self.ui_kind);
+        planner.session_store.clone_from(&self.session_store);
+        planner
+    }
+
     /// Attach only operator-authorized MCP capabilities to this conversation.
     /// Never inherited by a subagent or available to a planning/side turn.
     #[must_use]
