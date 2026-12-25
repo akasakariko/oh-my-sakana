@@ -7,6 +7,8 @@
 pub mod client;
 mod error;
 mod headless;
+#[cfg(test)]
+mod native_write_observation_tests;
 mod progress;
 pub(crate) mod shell_jobs;
 pub mod side_question;
@@ -180,6 +182,9 @@ pub(crate) struct ToolTurn {
     shell_job_id: Option<u64>,
     shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
     read_receipt: Option<Arc<AtomicBool>>,
+    pub(crate) native_write_gate: Option<crate::agent::NativeWriteGate>,
+    #[cfg(test)]
+    pub(crate) write_commit_capture: Option<NativeWriteCapture>,
     transcript: Arc<Transcript>,
 }
 
@@ -193,6 +198,9 @@ impl ToolTurn {
             shell_job_id,
             shell_return: None,
             read_receipt: None,
+            native_write_gate: None,
+            #[cfg(test)]
+            write_commit_capture: None,
             transcript: Arc::clone(&session.transcript),
         }
     }
@@ -1998,7 +2006,7 @@ impl Session {
         let result = self.run_tool(id, call, cancel).await;
         span.finish(match &result {
             Err(_) => Outcome::Error,
-            Ok((_, _, Some(ToolInterruption::Cancelled))) => Outcome::Cancelled,
+            Ok((_, _, ToolRunDisposition::DispatchCancelled)) => Outcome::Cancelled,
             Ok((_, Some(code), _)) if *code != 0 => Outcome::Error,
             Ok(_) if cancel.is_cancelled() => Outcome::Cancelled,
             Ok(_) => Outcome::Ok,
@@ -2010,11 +2018,20 @@ impl Session {
         let requested_read = (self.compact_config.compact_keep_recent_tokens.unwrap_or(0) > 0
             && call.function.name == "read_file")
             .then(|| call.function.arguments.clone());
-        let declared = self.declared_capabilities(call);
+        #[cfg(test)]
+        let mut write_observation = NativeWriteObservation::new(call);
+        let (declared, native_write_gate) = if call.function.name == "write_file" {
+            let (declared, binding) = self.agent_state.native_write_gate();
+            (declared, Some(binding))
+        } else {
+            (self.declared_capabilities(call), None)
+        };
         let (blocked_output, gate_audit) = self
             .middleware_host()
             .reduce_tool_before(&self.middleware_turn_context(id), call, &declared)
             .await;
+        #[cfg(test)]
+        write_observation.check_gate(call, &declared, gate_audit.as_ref());
         let read_receipt = requested_read
             .filter(|args| {
                 call.function.name == "read_file"
@@ -2030,6 +2047,9 @@ impl Session {
         ToolGateResult {
             blocked_output,
             read_receipt,
+            native_write_gate,
+            #[cfg(test)]
+            write_observation,
         }
     }
 
@@ -2038,23 +2058,16 @@ impl Session {
         id: &str,
         mut call: ToolCall,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<(String, Option<i32>, Option<ToolInterruption>)> {
+    ) -> anyhow::Result<(String, Option<i32>, ToolRunDisposition)> {
         let client = self.agent_state.client();
         let native_model = client.native_model_binding().zip(client.model_id());
-        let requested_shell = (native_model.is_some()
-            && matches!(call.function.name.as_str(), "bash" | "powershell"))
-        .then(|| (call.function.name.clone(), call.function.arguments.clone()));
-        let ToolGateResult {
-            blocked_output,
-            read_receipt,
-        } = self.gate_tool(id, &mut call).await;
+        let requested_shell = native_shell_request(&call, native_model.is_some());
+        let mut gate = self.gate_tool(id, &mut call).await;
 
         let mut details = self.emit_tool_begin(id, &call);
         // The model must see the outcome paired with the call it actually made,
         // not a different command substituted by a gate.
-        let shell_return = requested_shell
-            .filter(|(name, args)| *name == call.function.name && *args == call.function.arguments)
-            .map(|_| Arc::new(std::sync::OnceLock::new()));
+        let shell_return = unchanged_shell_capture(requested_shell, &call);
         let mut historical_shell_return = None;
         let mut observed_native_read = false;
 
@@ -2062,14 +2075,15 @@ impl Session {
         // transcript, or model history; one oversized result must never
         // overflow the next model request.
         let max_bytes = self.tool_output_max_bytes();
+        let mut disposition = ToolRunDisposition::MiddlewareIntercepted;
+        let blocked_output = gate.blocked_output.take();
         let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
             cap_tool_output(&mut output, max_bytes);
             (output, exit_code, Vec::new())
         } else {
             let mut prior_edits = Vec::new();
             let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
-            turn.shell_return.clone_from(&shell_return);
-            turn.read_receipt.clone_from(&read_receipt);
+            gate.bind_turn(&mut turn, shell_return.as_ref());
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
                 .dispatch_in_turn(
@@ -2089,16 +2103,11 @@ impl Session {
                     (output, exit_code, Vec::new(), Vec::new(), false)
                 }
             };
+            disposition = ToolRunDisposition::from_dispatch(dispatch_ok, details.interruption);
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
             // dropped and the model is told in-band.
-            let (mut media, image_notice) = crate::tools::media::validate_all(images);
-            // The attachment is gone before any handler runs, so the log starts
-            // with it. Its note is appended after the handlers that may change
-            // the result, where none can erase it.
-            if image_notice.is_some() {
-                prior_edits.push(ToolResultEdit::ATTACHMENT_DROPPED);
-            }
+            let (mut media, image_notice) = validate_tool_media(images, &mut prior_edits);
             let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
             // The host's own edits run inside the pass: after the handlers
             // that may change the result and before those that cannot, so the
@@ -2125,10 +2134,18 @@ impl Session {
                 )
                 .await;
             observed_native_read = native_read_is_observed(
-                read_receipt.as_deref(),
+                gate.read_receipt.as_deref(),
                 &after,
                 success && image_notice.is_none() && media.is_empty() && !cancel.is_cancelled(),
             );
+            #[cfg(test)]
+            if gate.write_observation.settled(
+                &after,
+                success && image_notice.is_none() && media.is_empty(),
+                cancel,
+            ) {
+                disposition = ToolRunDisposition::NativeWriteCommitObserved;
+            }
             if let Some(audit) = after.audit {
                 self.record_middleware(id, Some(call.id.clone()), audit);
             }
@@ -2148,7 +2165,7 @@ impl Session {
         result.historical_shell_return = historical_shell_return;
         result.observed_native_read = observed_native_read;
         self.emit_and_record_tool_result(id, result, details, media);
-        Ok((output, exit_code, details.interruption))
+        Ok((output, exit_code, disposition))
     }
 
     /// Carry the same local shell identity on both sides of the event and
@@ -2233,6 +2250,97 @@ impl Session {
             // Bound live memory across a long session by total attachment bytes.
             self.retain_tool_images_within_budget(LIVE_TOOL_IMAGE_BUDGET);
         }
+    }
+}
+
+/// Describes which host path settled a tool call. A returned dispatch is not
+/// evidence of a file mutation, tool identity, or permission to run another
+/// tool: implementations can report errors, perform no writes or apply their
+/// own gates. Middleware short-circuits, including those with a zero or absent
+/// status, never count as a dispatch. This metadata stays in the live host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolRunDisposition {
+    MiddlewareIntercepted,
+    DispatchReturned,
+    DispatchFailed,
+    DispatchCancelled,
+    #[cfg(test)]
+    NativeWriteCommitObserved,
+}
+
+impl ToolRunDisposition {
+    /// Only call after the existing dispatch branch has settled. `returned`
+    /// describes its Rust Result, not success of an edit or command.
+    const fn from_dispatch(returned: bool, interruption: Option<ToolInterruption>) -> Self {
+        if returned {
+            Self::DispatchReturned
+        } else if matches!(interruption, Some(ToolInterruption::Cancelled)) {
+            Self::DispatchCancelled
+        } else {
+            Self::DispatchFailed
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) type NativeWriteCapture =
+    Arc<std::sync::OnceLock<crate::tools::builtins::NativeWriteCommit>>;
+
+/// Test-only metadata tied to the ordinary host's actual dispatch. This
+/// proof is intentionally withheld on any gate/after action (including
+/// an unchanged rewrite), truncation, cancellation or non-success. No
+/// follow-up execution, approval, persistence or history entry is attached.
+#[cfg(test)]
+struct NativeWriteObservation {
+    pending: Option<(ToolCall, NativeWriteCapture)>,
+}
+
+#[cfg(test)]
+impl NativeWriteObservation {
+    fn new(call: &ToolCall) -> Self {
+        Self {
+            pending: (call.function.name == "write_file")
+                .then(|| (call.clone(), Arc::new(std::sync::OnceLock::new()))),
+        }
+    }
+
+    fn check_gate(
+        &mut self,
+        call: &ToolCall,
+        declared: &[crate::tools::ToolCapability],
+        audit: Option<&MiddlewarePointAudit>,
+    ) {
+        if declared != [crate::tools::ToolCapability::FsWrite]
+            || audit.is_some()
+            || self.pending.as_ref().is_some_and(|(original, _)| {
+                call.id != original.id
+                    || call.kind != original.kind
+                    || call.function.name != original.function.name
+                    || call.function.arguments != original.function.arguments
+            })
+        {
+            self.pending = None;
+        }
+    }
+
+    fn capture(&self) -> Option<NativeWriteCapture> {
+        self.pending.as_ref().map(|(_, cell)| Arc::clone(cell))
+    }
+
+    fn settled(
+        &self,
+        after: &crate::middleware::runtime::ToolAfterResult,
+        succeeded_without_media: bool,
+        cancel: &CancellationToken,
+    ) -> bool {
+        succeeded_without_media
+            && !cancel.is_cancelled()
+            && !after.truncated
+            && after.audit.is_none()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|(_, cell)| cell.get().is_some())
     }
 }
 
@@ -2625,6 +2733,26 @@ fn tool_dispatch_failure(
 struct ToolGateResult {
     blocked_output: Option<(String, Option<i32>)>,
     read_receipt: Option<Arc<AtomicBool>>,
+    native_write_gate: Option<crate::agent::NativeWriteGate>,
+    #[cfg(test)]
+    write_observation: NativeWriteObservation,
+}
+
+impl ToolGateResult {
+    /// Transfer the one-use gate binding only into a dispatched turn.
+    fn bind_turn(
+        &mut self,
+        turn: &mut ToolTurn,
+        shell_return: Option<&Arc<std::sync::OnceLock<ShellProcessObservation>>>,
+    ) {
+        turn.shell_return = shell_return.cloned();
+        turn.read_receipt.clone_from(&self.read_receipt);
+        turn.native_write_gate = self.native_write_gate.take();
+        #[cfg(test)]
+        {
+            turn.write_commit_capture = self.write_observation.capture();
+        }
+    }
 }
 
 fn native_read_is_observed(
@@ -2636,6 +2764,34 @@ fn native_read_is_observed(
         && successful_uninterrupted_text
         && after.audit.is_none()
         && !after.truncated
+}
+
+fn native_shell_request(call: &ToolCall, native_model_bound: bool) -> Option<(String, String)> {
+    (native_model_bound && matches!(call.function.name.as_str(), "bash" | "powershell"))
+        .then(|| (call.function.name.clone(), call.function.arguments.clone()))
+}
+
+fn unchanged_shell_capture(
+    requested_shell: Option<(String, String)>,
+    call: &ToolCall,
+) -> Option<Arc<std::sync::OnceLock<ShellProcessObservation>>> {
+    requested_shell
+        .filter(|(name, args)| *name == call.function.name && *args == call.function.arguments)
+        .map(|_| Arc::new(std::sync::OnceLock::new()))
+}
+
+fn validate_tool_media(
+    images: Vec<String>,
+    prior_edits: &mut Vec<&'static str>,
+) -> (Vec<ToolOutputImage>, Option<String>) {
+    let (media, image_notice) = crate::tools::media::validate_all(images);
+    // The attachment is gone before any handler runs, so the log starts with
+    // it. Its note is appended after the handlers that may change the result,
+    // where none can erase it.
+    if image_notice.is_some() {
+        prior_edits.push(ToolResultEdit::ATTACHMENT_DROPPED);
+    }
+    (media, image_notice)
 }
 
 fn historical_shell_observation(
@@ -3567,6 +3723,232 @@ mod tests {
             std::fs::read_to_string(cwd.join("in.txt")).unwrap(),
             "inside fixture"
         );
+    }
+
+    const DISPOSITION_PROBE_TOOL: &str = "dispatch_disposition_probe";
+    const DISPOSITION_PROBE_MODULE: &str = "@test/dispatch-disposition-probe";
+
+    fn register_dispatch_disposition_middleware() {
+        use crate::middleware::{
+            Middleware, MiddlewareAction, MiddlewareEventPayload, MiddlewareState,
+            MiddlewareTurnContext, POINT_TOOL_BEFORE_EXECUTE,
+        };
+
+        struct Gate;
+        impl Middleware for Gate {
+            fn id(&self) -> &str {
+                DISPOSITION_PROBE_MODULE
+            }
+            fn handles(&self, point: &str) -> bool {
+                point == POINT_TOOL_BEFORE_EXECUTE
+            }
+            fn priority(&self) -> i64 {
+                0
+            }
+            fn description(&self) -> &str {
+                "test the actual host dispatch boundary"
+            }
+            fn invoke_one(
+                &self,
+                _point: &str,
+                _context: &MiddlewareTurnContext<'_>,
+                payload: MiddlewareEventPayload,
+                _state: &mut MiddlewareState,
+                _audit: &mut MiddlewarePointAudit,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
+                let actions = match payload {
+                    MiddlewareEventPayload::ToolBeforeExecutePayload(payload)
+                        if payload.tool_name == DISPOSITION_PROBE_TOOL =>
+                    {
+                        let input: serde_json::Value =
+                            serde_json::from_str(&payload.tool_input).unwrap();
+                        match input["case"].as_str() {
+                            Some("deny") | Some("ask") | Some("allow") => {
+                                vec![serde_json::from_value(serde_json::json!({
+                                    "type": "tool.decision",
+                                    "decision": input["case"],
+                                    "reason": "disposition probe"
+                                }))
+                                .unwrap()]
+                            }
+                            Some("short-none") => {
+                                vec![MiddlewareAction::tool_short_circuit("same output")]
+                            }
+                            Some("short-zero") => {
+                                vec![MiddlewareAction::tool_short_circuit_with_exit_code(
+                                    "same output",
+                                    0,
+                                )]
+                            }
+                            _ => Vec::new(),
+                        }
+                    }
+                    MiddlewareEventPayload::TurnStartPayload(_)
+                    | MiddlewareEventPayload::TurnEndPayload(_)
+                    | MiddlewareEventPayload::TurnCancelPayload(_)
+                    | MiddlewareEventPayload::ModelBeforeCallPayload(_)
+                    | MiddlewareEventPayload::ModelAfterResponsePayload(_)
+                    | MiddlewareEventPayload::ToolBeforeExecutePayload(_)
+                    | MiddlewareEventPayload::ToolAfterExecutePayload(_) => Vec::new(),
+                };
+                Box::pin(async move { actions })
+            }
+        }
+        crate::middleware::register_builtin_middleware(Gate).unwrap();
+    }
+
+    fn register_dispatch_disposition_probe() -> Arc<Mutex<Vec<String>>> {
+        register_dispatch_disposition_middleware();
+        let invocations = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&invocations);
+        let spec = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "name": DISPOSITION_PROBE_TOOL,
+            "description": "inert test stub",
+            "parameters": { "type": "object", "properties": {} }
+        }))
+        .unwrap();
+        root_registry().register(
+            &Arc::new(ModuleSpec::new(
+                DISPOSITION_PROBE_MODULE,
+                "Dispatch probe",
+                "test stub",
+                false,
+            )),
+            spec,
+            ToolImpl::from_async_fn(move |args| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let case = args.args()["case"].as_str().unwrap();
+                    seen.lock().unwrap().push(case.to_owned());
+                    match case {
+                        "allow" => Ok(ToolOutput::text("same output")),
+                        "nonzero" => {
+                            let mut output = ToolOutput::text("same output");
+                            output.exit_code = Some(7);
+                            Ok(output)
+                        }
+                        "error" => anyhow::bail!("synthetic failure"),
+                        "cancel" => anyhow::bail!(ToolCancelled("synthetic cancellation")),
+                        _ => panic!("intercepted call must not reach dispatch"),
+                    }
+                }
+            }),
+            Vec::new(),
+        );
+        invocations
+    }
+
+    /// Exercise the live host gate/dispatch/result boundary with a registered
+    /// inert tool. No editor, process, network, or provider request is involved.
+    #[tokio::test]
+    async fn tool_run_disposition_distinguishes_dispatch_from_middleware_results() {
+        super::native_write_observation_tests::run_isolated_child(
+            "session::tests::tool_run_disposition_isolated_child",
+            "disposition",
+            "OMS237_DISPOSITION_VERIFIED",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "only the isolated parent fixture registers the dispatch probe"]
+    async fn tool_run_disposition_isolated_child() {
+        if !super::native_write_observation_tests::is_isolated_child("disposition") {
+            return;
+        }
+        let invocations = register_dispatch_disposition_probe();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut activation = ToolActivation::default();
+        activation.set_module_enabled(DISPOSITION_PROBE_MODULE.to_owned(), true);
+        let state = Arc::new(
+            AgentState::new(LlmClient::new_null(), cwd.path()).with_tool_activation(&activation),
+        );
+        let session = Session::new("dispatch-disposition".to_owned(), state);
+        let cases = [
+            (
+                "allow",
+                "same output",
+                None,
+                ToolRunDisposition::DispatchReturned,
+            ),
+            (
+                "nonzero",
+                "same output",
+                Some(7),
+                ToolRunDisposition::DispatchReturned,
+            ),
+            (
+                "error",
+                "error: synthetic failure",
+                Some(FAILURE_EXIT_CODE),
+                ToolRunDisposition::DispatchFailed,
+            ),
+            (
+                "cancel",
+                "error: synthetic cancellation",
+                None,
+                ToolRunDisposition::DispatchCancelled,
+            ),
+            (
+                "deny",
+                "tool call denied by middleware @test/dispatch-disposition-probe: disposition probe",
+                Some(FAILURE_EXIT_CODE),
+                ToolRunDisposition::MiddlewareIntercepted,
+            ),
+            (
+                "ask",
+                "tool call requires approval by middleware @test/dispatch-disposition-probe: disposition probe",
+                None,
+                ToolRunDisposition::MiddlewareIntercepted,
+            ),
+            (
+                "short-none",
+                "same output",
+                None,
+                ToolRunDisposition::MiddlewareIntercepted,
+            ),
+            (
+                "short-zero",
+                "same output",
+                Some(0),
+                ToolRunDisposition::MiddlewareIntercepted,
+            ),
+        ];
+        for (case, expected_output, expected_status, expected_disposition) in cases {
+            let call = ToolCall {
+                id: case.to_owned(),
+                kind: "function".to_owned(),
+                function: FunctionCall {
+                    name: DISPOSITION_PROBE_TOOL.to_owned(),
+                    arguments: serde_json::json!({"case": case}).to_string(),
+                },
+            };
+            session.record(Message::assistant("").with_tool_calls([call.clone()]));
+            let (output, status, disposition) = session
+                .run_tool("turn", call, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                (output.as_str(), status, disposition),
+                (expected_output, expected_status, expected_disposition),
+                "{case}"
+            );
+            let history = session.messages();
+            let result = history.last().unwrap();
+            assert_eq!(result.tool_call_id.as_deref(), Some(case));
+            assert_eq!(result.content.as_deref(), Some(expected_output));
+            assert_eq!(result.exit_code, expected_status);
+            assert_eq!(
+                result.tool_interruption,
+                (case == "cancel").then_some(ToolInterruption::Cancelled)
+            );
+        }
+        assert_eq!(
+            invocations.lock().unwrap().as_slice(),
+            ["allow", "nonzero", "error", "cancel"]
+        );
+        eprintln!("OMS237_DISPOSITION_VERIFIED");
     }
 
     #[cfg(unix)]
