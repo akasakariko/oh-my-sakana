@@ -93,5 +93,22 @@ jobs:
               python3 -u "cli/tests/$script.py" cli/target/debug/oms
             echo "::endgroup::"
           done
+
+  diagnostic-transcript-append:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+          shared-key: macos-tui
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The checked-in embedded_wasm links work as-is, as in the normal job.
       - name: Verify isolated core transcript append stderr failure
-        run: cargo test --locked --manifest-path core/Cargo.toml --target-dir cli/target --lib transcript::tests::failed_append_with_unwritable_stderr -- --exact --nocapture
+        run: cargo test --locked --manifest-path core/Cargo.toml --lib transcript::tests::failed_append_with_unwritable_stderr -- --exact --nocapture
