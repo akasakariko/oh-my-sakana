@@ -4,7 +4,7 @@
 //! with mouse input, while classic shares the main buffer and leaves scrolling
 //! and selection to the terminal. The standalone launch picker (`oms resume`)
 //! owns its own [`TerminalGuard`]; in-session views use [`AltScreen`]. A panic
-//! hook restores the terminal before printing.
+//! hook restores the terminal before printing a panic on its active UI thread.
 //!
 //! While any guard is active, STDERR IS REDIRECTED to the log file
 //! ([`crate::logger::path`]): any `eprintln!` from the core or a dependency
@@ -42,12 +42,13 @@ pub(super) trait FullScreen {
 /// [`RawGuard`] exists.
 pub struct TerminalGuard {
     terminal: Tui,
+    _owner: UiThread,
 }
 
 impl TerminalGuard {
     pub fn new() -> Result<Self> {
-        install_panic_hook();
-        enable_raw_mode()?;
+        let owner = UiThread::new();
+        owner.enable_raw()?;
         // Past this point raw mode is ON. If any later setup step fails we must
         // `restore()` before returning the error — the guard is never built, so
         // `Drop` won't run, and a bare `?` would otherwise leak raw mode + the
@@ -55,7 +56,10 @@ impl TerminalGuard {
         match Self::setup() {
             Ok(terminal) => {
                 redirect_stderr_to_log();
-                Ok(Self { terminal })
+                Ok(Self {
+                    terminal,
+                    _owner: owner,
+                })
             }
             Err(e) => {
                 restore();
@@ -199,19 +203,22 @@ impl Drop for TerminalGuard {
 /// the alternate screen and enables mouse capture.
 pub struct RawGuard {
     fullscreen: bool,
+    owner: UiThread,
 }
 
 impl RawGuard {
     pub fn new(fullscreen: bool) -> Result<Self> {
-        install_panic_hook();
-        let mut guard = Self { fullscreen };
+        let mut guard = Self {
+            fullscreen,
+            owner: UiThread::new(),
+        };
         guard.resume()?;
         Ok(guard)
     }
 
     /// Re-enter the selected terminal mode after the editor/updater returns.
     pub fn resume(&mut self) -> Result<()> {
-        enable_raw_mode()?;
+        self.owner.enable_raw()?;
         let mut stdout = io::stdout();
         let result = with_modes(|m| m.start_session(&mut stdout, self.fullscreen))
             .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()));
@@ -445,6 +452,7 @@ impl ScreenModes {
 /// Reverse setup. A failed/in-progress screen transition can defer the
 /// per-screen keyboard pop, but never restoring stderr or raw mode.
 pub fn restore() {
+    ACTIVE_UI.set(false);
     restore_stderr();
     super::progress::set(false);
     super::status::rest();
@@ -473,17 +481,37 @@ pub(super) fn try_emit(sequence: &str) -> io::Result<()> {
     stdout.flush()
 }
 
-/// Restore the terminal BEFORE the default panic hook prints, so the backtrace
-/// is readable and the terminal isn't left raw.
-fn install_panic_hook() {
-    static HOOK: std::sync::Once = std::sync::Once::new();
-    HOOK.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            restore();
-            prev(info);
-        }));
-    });
+// The root UI future is polled by Runtime::block_on on the calling thread.
+// Keep the guards !Send so this ownership cannot migrate across an await.
+struct UiThread(std::marker::PhantomData<std::rc::Rc<()>>);
+
+thread_local! {
+    static ACTIVE_UI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl UiThread {
+    fn new() -> Self {
+        static HOOK: std::sync::Once = std::sync::Once::new();
+        HOOK.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                // A panic inside a spawned Tokio task is delivered as a
+                // JoinError. The worker does not own the still-live screen.
+                // In an abort build, however, every panic ends the process.
+                if cfg!(panic = "abort") || ACTIVE_UI.get() {
+                    restore();
+                }
+                prev(info);
+            }));
+        });
+        Self(std::marker::PhantomData)
+    }
+
+    fn enable_raw(&self) -> io::Result<()> {
+        enable_raw_mode()?;
+        ACTIVE_UI.set(true);
+        Ok(())
+    }
 }
 
 /// Saved dup of the real stderr fd while redirection is active; `-1` when not.
@@ -558,6 +586,68 @@ fn restore_stderr() {}
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    // libtest's own process may share the developer's terminal and logger.
+    // Only the private PTY child enters raw mode or installs a global hook.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn panic_hook_respects_terminal_ownership() {
+        use std::io::Read;
+        use std::process::Command;
+
+        let Ok(case) = std::env::var("OMS_PRIVATE_PANIC_PTY_CASE") else {
+            let status = Command::new("python3")
+                .arg("-I")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/panic_hook_pty.py"
+                ))
+                .arg(std::env::current_exe().unwrap())
+                .status()
+                .expect("start private panic hook PTY");
+            assert!(status.success(), "panic hook PTY fixture: {status}");
+            return;
+        };
+        assert!(matches!(case.as_str(), "worker" | "owner" | "picker"));
+        // Do not opt into the child branch with the case selector alone.
+        let home = std::env::var_os("SAKANA_HOME").unwrap();
+        assert_eq!(std::env::var_os("HOME").as_ref(), Some(&home));
+        assert_eq!(
+            std::env::current_dir().unwrap(),
+            std::fs::canonicalize(&home).unwrap()
+        );
+        assert!(std::path::Path::new(&home)
+            .join("private-pty-fixture")
+            .is_file());
+        assert!(
+            io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
+        );
+        crate::logger::init();
+        if case == "picker" {
+            let _guard = TerminalGuard::new().unwrap();
+            panic!("SYNTHETIC_OWNER_PANIC");
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _guard = RawGuard::new(true).unwrap();
+            if case == "owner" {
+                panic!("SYNTHETIC_OWNER_PANIC");
+            }
+            println!("BEFORE_WORKER");
+            let error = tokio::spawn(async { panic!("SYNTHETIC_WORKER_PANIC") })
+                .await
+                .unwrap_err();
+            assert!(error.is_panic());
+            eprintln!("AFTER_WORKER_STDERR");
+            println!("AFTER_WORKER");
+            let mut ack = [0];
+            io::stdin().read_exact(&mut ack).unwrap();
+            assert_eq!(ack[0], b'x');
+        });
+    }
 
     /// A terminal that takes no output right now.
     struct Refusing;
