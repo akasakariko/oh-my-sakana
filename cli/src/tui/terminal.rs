@@ -559,6 +559,65 @@ fn restore_stderr() {}
 mod tests {
     use super::*;
 
+    // libtest's own process may share the developer's terminal and logger.
+    // Only the private PTY child enters raw mode or installs a global hook.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn panic_hook_respects_terminal_ownership() {
+        use std::io::Read;
+        use std::process::Command;
+
+        let Ok(case) = std::env::var("OMS_PRIVATE_PANIC_PTY_CASE") else {
+            let status = Command::new("python3")
+                .arg("-I")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/panic_hook_pty.py"))
+                .arg(std::env::current_exe().unwrap())
+                .status()
+                .expect("start private panic hook PTY");
+            assert!(status.success(), "panic hook PTY fixture: {status}");
+            return;
+        };
+        assert!(matches!(case.as_str(), "worker" | "owner" | "picker"));
+        // Do not opt into the child branch with the case selector alone.
+        let home = std::env::var_os("SAKANA_HOME").unwrap();
+        assert_eq!(std::env::var_os("HOME").as_ref(), Some(&home));
+        assert_eq!(
+            std::env::current_dir().unwrap(),
+            std::fs::canonicalize(&home).unwrap()
+        );
+        assert!(std::path::Path::new(&home)
+            .join("private-pty-fixture")
+            .is_file());
+        assert!(
+            io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
+        );
+        crate::logger::init();
+        if case == "picker" {
+            let _guard = TerminalGuard::new().unwrap();
+            panic!("SYNTHETIC_OWNER_PANIC");
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _guard = RawGuard::new(true).unwrap();
+            if case == "owner" {
+                panic!("SYNTHETIC_OWNER_PANIC");
+            }
+            println!("BEFORE_WORKER");
+            let error = tokio::spawn(async { panic!("SYNTHETIC_WORKER_PANIC") })
+                .await
+                .unwrap_err();
+            assert!(error.is_panic());
+            eprintln!("AFTER_WORKER_STDERR");
+            println!("AFTER_WORKER");
+            let mut ack = [0];
+            io::stdin().read_exact(&mut ack).unwrap();
+            assert_eq!(ack[0], b'x');
+        });
+    }
+
     /// A terminal that takes no output right now.
     struct Refusing;
 
