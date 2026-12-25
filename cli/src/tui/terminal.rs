@@ -570,7 +570,10 @@ mod tests {
         let Ok(case) = std::env::var("OMS_PRIVATE_PANIC_PTY_CASE") else {
             let status = Command::new("python3")
                 .arg("-I")
-                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/panic_hook_pty.py"))
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/panic_hook_pty.py"
+                ))
                 .arg(std::env::current_exe().unwrap())
                 .status()
                 .expect("start private panic hook PTY");

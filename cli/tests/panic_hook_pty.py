@@ -10,9 +10,49 @@ import sys
 import tempfile
 import termios
 import time
+import tty
 
 TEST = "tui::terminal::tests::panic_hook_respects_terminal_ownership"
 ALT_LEAVE = b"\x1b[?1049l"
+
+
+def check_restored(before, after, case):
+    if before == after:
+        return
+    names = ("iflag", "oflag", "cflag", "lflag", "ispeed", "ospeed", "cc")
+    changes = {name: (old, new) for name, old, new in zip(names, before, after) if old != new}
+    # Darwin may set PENDIN (a kernel pending-input state bit) on the
+    # noncanonical-to-canonical transition. The fallback value is defined
+    # by Apple's xnu/bsd/sys/termios.h, not the Linux PENDIN value:
+    # https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/termios.h
+    # Never clear flags or mask any other differences on the test's PTY.
+    if sys.platform == "darwin":
+        pendin = getattr(termios, "PENDIN", 0x20000000)
+        if (changes.keys() == {"lflag"}
+                and not before[3] & pendin
+                and after[3] == before[3] | pendin):
+            print(f"{case}: Darwin PENDIN-only kernel transition {before[3]:#x} -> {after[3]:#x}", flush=True)
+            return
+    raise AssertionError(f"{case}: did not restore original terminal mode: {changes!r}")
+
+
+def darwin_restoration_control():
+    # Independently observe the kernel's own TCSANOW round-trip on a
+    # different disposable PTY. Never change the child fixture's flags.
+    master, slave = pty.openpty()
+    try:
+        before = termios.tcgetattr(slave)
+        assert before[3] & termios.ICANON and before[3] & termios.ECHO
+        tty.setraw(slave, termios.TCSANOW)
+        assert not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)
+        termios.tcsetattr(slave, termios.TCSANOW, before)
+        after = termios.tcgetattr(slave)
+        check_restored(before, after, "Darwin independent PTY control")
+        if before == after:
+            print("Darwin independent PTY control: exact mode restoration", flush=True)
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def exercise(exe, case, temp):
@@ -50,7 +90,7 @@ def exercise(exe, case, temp):
         else:
             raise AssertionError(f"{case}: child timeout")
 
-        assert termios.tcgetattr(slave) == before, f"{case}: did not restore original terminal mode"
+        check_restored(before, termios.tcgetattr(slave), case)
         log = (pathlib.Path(temp) / "cli-log.txt").read_bytes()
         assert b"\x1b[?1049h" in output and ALT_LEAVE in output
         if case == "worker":
@@ -70,6 +110,8 @@ def exercise(exe, case, temp):
 
 
 if __name__ == "__main__":
+    if sys.platform == "darwin":
+        darwin_restoration_control()
     for scenario in ("owner", "picker", "worker"):
         with tempfile.TemporaryDirectory() as home:
             exercise(sys.argv[1], scenario, home)
