@@ -7,7 +7,7 @@ English · [简体中文](README_ZH.md) · [日本語](README_JA.md)
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#install">install</a> · <a href="#documentation">docs</a> · <a href="core/README.md">core/</a> · <a href="cli/README.md">cli/</a>
+  <a href="https://oh-my-sakana-website.vercel.app">website</a> · <a href="#quick-start">Quick start</a> · <a href="#install">install</a> · <a href="#documentation">docs</a> · <a href="core/README.md">core/</a> · <a href="cli/README.md">cli/</a>
 </p>
 
 Oh My Sakana is an extensible coding agent for the terminal. Use the
@@ -184,7 +184,7 @@ Interactive chat opens fullscreen. Scroll through the conversation with the mous
 
 | Key | Action |
 | --- | --- |
-| `Shift+Tab` | Switch permission mode |
+| `Shift+Tab` | Live mode switching requires the built-in engine. Visit `read-only`, then Plan if available. Cancel explicitly with `/plan cancel` to restore the previous mode. The next shortcut requests `workspace-write` from `read-only`, or `read-only` from `workspace-write`. Never enters `full-access`. |
 | `Ctrl+J` | Insert a newline |
 | `Ctrl+G` | Edit the draft in an external editor |
 | `F3` | Expand/collapse the current group of successful file calls during a turn |

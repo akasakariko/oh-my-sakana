@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="#快速上手">快速上手</a> · <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
+  <a href="https://oh-my-sakana-website.vercel.app">官网</a> · <a href="#快速上手">快速上手</a> · <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
 </p>
 
 Oh My Sakana 是一款可扩展的终端编程助手。你可以在项目目录里启动 `oms` 与它对话，也可以在脚本里调用它来执行任务。
@@ -162,7 +162,7 @@ oms exec "介绍一下这个项目"    # 执行一次任务后退出
 
 | 按键 | 用途 |
 | --- | --- |
-| `Shift+Tab` | 切换权限模式 |
+| `Shift+Tab` | 仅内置引擎支持会话内切换。空闲时从 `workspace-write` 切到 `read-only`，再按可进入 Plan（不可用时直接返回）。用 `/plan cancel` 退出后恢复之前的权限模式：从只读退出再按会请求 `workspace-write`；若从 `workspace-write` 手动进入 Plan，退出后再按则请求 `read-only`。快捷键不能进入 `full-access`。 |
 | `Ctrl+J` | 插入换行 |
 | `Ctrl+G` | 用外部编辑器修改草稿 |
 | `Ctrl+O` | 查看工具调用和输出 |

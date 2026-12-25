@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="#クイックスタート">クイックスタート</a> · <a href="#インストール">インストール</a> · <a href="#ドキュメント">ドキュメント</a> · <a href="core/README.md">コアライブラリ</a> · <a href="cli/README.md">CLI</a>
+  <a href="https://oh-my-sakana-website.vercel.app">公式サイト</a> · <a href="#クイックスタート">クイックスタート</a> · <a href="#インストール">インストール</a> · <a href="#ドキュメント">ドキュメント</a> · <a href="core/README.md">コアライブラリ</a> · <a href="cli/README.md">CLI</a>
 </p>
 
 Oh My Sakana は、ターミナルで使える拡張可能なコーディングエージェントです。プロジェクトのディレクトリで `oms` を起動して対話したり、スクリプトからタスクを実行したりできます。
@@ -158,7 +158,7 @@ oms exec "このプロジェクトを説明して"   # タスクを一度実行�
 
 | キー | 操作 |
 | --- | --- |
-| `Shift+Tab` | 権限モードを切り替え |
+| `Shift+Tab` | 実行中の切り替えには内蔵エンジンが必要です。`workspace-write` → `read-only` → Plan（利用可能な場合）。`/plan cancel` は直前の権限モードに戻します。次のキー操作は、`read-only` なら `workspace-write`、`workspace-write` なら `read-only` への切り替えです。`full-access` は起動時のみ。 |
 | `Ctrl+J` | 改行を挿入 |
 | `Ctrl+G` | 外部エディターで下書きを編集 |
 | `Ctrl+O` | ツールの呼び出しと出力を確認 |

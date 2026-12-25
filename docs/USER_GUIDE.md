@@ -288,7 +288,7 @@ project trusted. Reopen the CLI to refresh skill commands.
 | `Enter` | Submit prompt (or insert newline if the line ends with `\`) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move cursor across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
-| `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
+| `Shift+Tab` | Live mode switching requires the built-in engine. From `workspace-write`, switch to `read-only`, then Plan if available. Cancel explicitly with `/plan cancel` to restore the previous mode. The next shortcut requests `workspace-write` from `read-only`, or `read-only` from `workspace-write`. Never enters `full-access`. |
 | `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Open the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
@@ -308,13 +308,44 @@ failed and cancelled calls are labeled even without color.
 
 ### Permission Modes & Sandboxing
 
-In the TUI, press `Shift+Tab` while idle to switch between `workspace-write` and `read-only`, or pass `--permission-mode` at startup:
+When idle, `Shift+Tab` first narrows `workspace-write` to `read-only`. From `read-only`, it opens Plan if `/plan` is available; otherwise it returns to `workspace-write`. If starting Plan fails, the current mode is unchanged: press `Shift+Tab` again to request `workspace-write`, or type `/plan` to retry. The shortcut never discards an active planner, even an empty one. Use `/plan` to review, or `/plan cancel` to return without implementing. If you entered Plan from `read-only`, the next `Shift+Tab` after cancellation requests `workspace-write`. If you typed `/plan` from `workspace-write`, cancellation restores `workspace-write`, so the next shortcut requests `read-only`. `full-access` is startup-only: the shortcut can leave it, never enter it. Live permission changes and Plan entry use only the saved conversation; temporary tool-image bytes are not carried over. A custom engine, unsettled input, an incomplete transcript, or a mismatched saved native route leaves the current session and mode unchanged. The startup permission modes are:
 
 - **`workspace-write` (Default):** File writes and shell commands are confined to the workspace directory and temporary directories; `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` are protected from modification by file tools. Outbound network access is enabled by default (disable with `--deny-network`).
 - **`read-only`:** Tools can read files but cannot write to disk; outbound network access in shell commands stays enabled (disable with `--deny-network`).
 - **`full-access` (or `--yolo`):** Disables OS sandboxing completely.
 
-On Windows, OMS currently refuses PowerShell commands in Read Only and Workspace Write. Full Access allows commands without sandbox restrictions. Check the current mode with `oms doctor`.
+Native file tools refuse reads and writes to **known credential paths** in
+all three modes, even if the workspace includes your home. Confined shell
+processes receive the same home-relative protection list. It includes whole
+stores such as the SSH and DSH directories (regardless of the names inside),
+the Codex and Claude login files, and the [platform-specific Claude Desktop
+configuration](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers).
+For [OpenCode](https://opencode.ai/docs/cli/providers/), the default protection
+includes its configuration, legacy login file, and v2 release database and
+standard SQLite sidecars. A finite set of common credential names is also
+reserved at the home root, for example `auth.json`, `tokens.json`, and
+`.env.production`. This does not block `project/auth.json`, `.env.example`,
+or neighboring skill files. Tools that need files inside a
+protected store may therefore stop working. On Linux, a confined command
+may also be unable to create a new sibling directly in a directory that holds
+a reserved name; an ordinary project subdirectory remains writable in
+workspace-write mode. If a test or CI account places its home under
+`/tmp`, this restriction also applies to the shared temp root. For programs
+that honor `TMPDIR`, create a private scratch directory alongside (not
+inside) that temporary home before starting OMS, and set `TMPDIR` to it.
+Programs that require creating files directly under `/tmp` may still fail.
+
+The native file tools and confined processes require the account's home to
+resolve to an existing absolute directory. Without it, OMS refuses access
+rather than treating the protected list as empty, including inside the
+workspace. Configure a valid home for the account running OMS before retrying.
+
+This is a path policy for known stores, not a scan for secret contents or
+a guarantee about every application's custom storage. It doesn't change
+OMS's own login flow. The native file-tool check is **not** an OS sandbox
+for full-access commands; use a confined session for untrusted work.
+
+On Windows, confined PowerShell requires the native process-isolation backend (MXC). If the host cannot provide it, OMS refuses the command instead of running it unconfined. Check the active backend with `oms doctor`.
 
 On macOS, shell sandboxing uses `/usr/bin/sandbox-exec`. On Linux 6.2+, Landlock and seccomp are always enforced.
 
@@ -449,6 +480,7 @@ All configuration sections are organized under `[runtime.<section>]` tables. Sav
 | --- | --- | --- | --- | --- | --- |
 | `[runtime.client]` | `web_search` | boolean | `true` | Global | Controls whether the CLI enables the provider-side web search tool by default. Set to `false` to disable web search across CLI runs (can also be disabled per run with `--no-web-search`). |
 | `[runtime.context]` | `auto_compact_tokens` | integer | Derived from model | Global | Threshold in tokens at which automatic conversation history compaction triggers. When unset, the threshold is automatically calculated from the active model's context window. |
+| `[runtime.context]` | `compact_keep_recent_tokens` | integer | 0 (off) | Global | At an existing compaction, retain observed plain-text `read_file` output from the immediately preceding successfully completed live builtin turn, only if it contains an eligible file-read-only exchange and fits (including the native read's own pagination or line-truncation notices). It does not search older turns; the observed native read receipt is not proof that the whole file was read. Requires the Standard Chat codec and a strictly recognized portable event schema (xAI, Groq and Mistral use this codec; provider-specific or unknown fields, such as Groq extensions, can disable retention for a turn). Older or resumed exchanges are not newly admitted. This is an approximate size budget, capped at 4,096 and at one eighth of the trigger. Does not trigger earlier compaction. Private/native provider state, intercepted or rewritten reads, host-truncated results, interrupted, mixed-tool, or oversized exchanges are not copied. |
 | `[runtime.tool_activation.modules]` | `"<module-id>"` | boolean | Module default | Global | Explicitly enable (`true`) or disable (`false`) individual tool modules by ID (e.g., `"@std/fs"`, `"@std/shell"`, `"@std/continue"`). Omitted modules keep their own default. |
 | `[runtime.tool_services."<module-id>"]` | `"<service-id>"` | boolean | Manifest default | Global | Granular service toggles for multi-service modules (e.g., enabling or disabling specific Google Workspace services). |
 | `[runtime.component_parameters.components."<module-id>"]` | `<parameter-name>` | string / integer / boolean | Manifest default | Global | Overrides default parameters declared under `[parameters]` in an extension manifest (e.g. `max_bytes = 40000` for `@std/output-limit`). |
@@ -527,7 +559,12 @@ individual errors. Only `text(value)` and the final return value go back to
 the model on success. No state carries over between calls.
 
 - `await tools.read({path})` (alias `read_file`) returns UTF-8 text.
-  `tools.grep({path, pattern})` filters that text for a literal substring.
+  For a larger file, use `tools.read({path, offset: 101, limit: 8})` to get
+  lines 101–108 as plain text. When either range option is present, offset
+  defaults to 1 and limit to 32 (maximum 48). Past EOF returns empty text;
+  scanning beyond 4 MiB or clipping a requested line fails rather than
+  returning incomplete text.
+  `tools.grep({path, pattern})` filters a whole file (up to 128 KiB) for a literal substring.
   `tools.ls({path: "."})` lists immediate names, with `/` on directories.
   Use `tools.ls({path, prefix})` to narrow wide listings by a literal name prefix.
   Listings must fit in 16 KiB. If a result filter changes the JSON into other
@@ -543,7 +580,7 @@ the model on success. No state carries over between calls.
   modules or a Node runtime. It does not replace regular tools or subagents.
 - Per invocation: 16 KiB source and 16 KiB final output (marked if truncated);
   5 seconds of execution, 16 MiB JS heap in 32 MiB WebAssembly memory; up to
-  32 requests (4 concurrent), 128 KiB per file and 1,024 directory entries.
+  32 requests (4 concurrent), 128 KiB per unpaged file and 1,024 directory entries.
   Narrow large queries or use the ordinary paged `read_file` tool.
 
 ### Prepare one project file with Code Mode (separate opt-in)

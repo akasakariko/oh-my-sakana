@@ -104,8 +104,8 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "MODE", global = true)]
     pub permission_mode: Option<PermissionMode>,
 
-    /// Shorthand for `--permission-mode full-access`: no sandbox at all.
-    /// Everything is readable and writable, including keys and credentials.
+    /// Shorthand for `--permission-mode full-access`: no OS process sandbox.
+    /// Native file tools still refuse known credential paths.
     #[arg(long, global = true, conflicts_with = "permission_mode")]
     pub yolo: bool,
 

@@ -23,7 +23,7 @@ pub(in crate::tools) fn registry() -> ToolRegistry {
     tools.register(
         &module,
         fs::read_file_spec(),
-        ToolImpl::from_async_fn(fs::read_file),
+        ToolImpl::from_async_fn(fs::observed_read_file),
         vec![ToolCapability::FsRead],
     );
     tools.register(

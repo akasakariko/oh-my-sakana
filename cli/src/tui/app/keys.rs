@@ -96,6 +96,10 @@ impl App {
         }
     }
     pub fn on_term_event(&mut self, ev: CtEvent) {
+        if !matches!(ev, CtEvent::Mouse(_)) {
+            self.selection.cancel();
+            self.prompt_mouse.invalidate();
+        }
         self.route_term_event(ev);
         self.sync_mentions();
     }
@@ -142,9 +146,27 @@ impl App {
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
             CtEvent::Mouse(mouse) if self.fullscreen.is_some() => match mouse.kind {
-                MouseEventKind::ScrollUp => self.on_scroll_wheel(true),
-                MouseEventKind::ScrollDown => self.on_scroll_wheel(false),
-                _ => {}
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.selection.cancel();
+                    self.prompt_mouse.invalidate();
+                    self.on_scroll_wheel(mouse.kind == MouseEventKind::ScrollUp);
+                }
+                _ if self.tool_view.is_none() && self.modal.is_none() => {
+                    if let Some(text) = self.mouse_selection(mouse) {
+                        if self.auto_copy.is_some() {
+                            self.selection.report("Clipboard busy ");
+                        } else {
+                            match clipboard::AutoCopy::start(text) {
+                                Ok(job) => self.auto_copy = Some(job),
+                                Err(feedback) => self.selection.report(feedback),
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.selection.cancel();
+                    self.prompt_mouse.invalidate();
+                }
             },
             _ => {}
         }
@@ -402,11 +424,11 @@ impl App {
                     self.history_next();
                 }
             }
-            KeyCode::Tab if self.palette_is_open() => self.palette_complete(),
             // Shift+Tab cycles the permission mode. crossterm reports it as
             // BackTab (some terminals send Tab with SHIFT).
             KeyCode::BackTab => self.cycle_mode(),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.cycle_mode(),
+            KeyCode::Tab if self.palette_is_open() => self.palette_complete(),
             KeyCode::Esc => {
                 // A pending continuation counts as work in flight: the press
                 // must reach the core, which drops it and answers with

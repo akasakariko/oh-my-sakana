@@ -99,6 +99,44 @@ fn normal_local_absolute(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
+const WORKSPACE_PROFILE: &str = "MCP profile must be outside workspace write roots";
+
+/// Keep handles to every workspace root (including the enclosing checkout
+/// and registered linked Git directories) for this profile open. An unknown
+/// boundary is not evidence of separation.
+fn profile_workspace_roots(cwd: &Path, physical: &Path) -> Result<Vec<Dir>> {
+    let roots = crate::spawn::workspace_roots(cwd);
+    ensure!(!roots.is_empty(), "cannot verify MCP workspace roots");
+    ensure!(
+        !roots.iter().any(|root| physical.starts_with(root)),
+        WORKSPACE_PROFILE
+    );
+    roots
+        .iter()
+        .map(|root| {
+            Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(|_| file_error())
+        })
+        .collect()
+}
+
+fn directory_id(dir: &Dir) -> Result<(u64, u64)> {
+    let metadata = dir.dir_metadata().map_err(|_| file_error())?;
+    let inode = metadata.ino();
+    ensure!(inode != 0, "cannot verify MCP directory identity");
+    Ok((metadata.dev(), inode))
+}
+
+/// Check the directory actually opened in the no-follow walk, so a second
+/// spelling of a workspace root is not mistaken for an outside directory.
+fn verify_profile_directory(dir: &Dir, workspace: &[Dir]) -> Result<()> {
+    ensure!(!workspace.is_empty(), "cannot verify MCP workspace roots");
+    let here = directory_id(dir)?;
+    for root in workspace {
+        ensure!(here != directory_id(root)?, WORKSPACE_PROFILE);
+    }
+    verify_directory(dir)
+}
+
 fn read_profile(path: &Path, cwd: &Path, expected: Option<&str>) -> Result<String> {
     ensure!(
         normal_local_absolute(path),
@@ -120,13 +158,7 @@ fn read_profile(path: &Path, cwd: &Path, expected: Option<&str>) -> Result<Strin
         "MCP profile must be local"
     );
     let cwd = std::fs::canonicalize(cwd).map_err(|_| file_error())?;
-    let policy = crate::spawn::policy_for(crate::cli::PermissionMode::WorkspaceWrite, &cwd, false);
-    // Include linked-worktree write roots, not merely the current subdirectory.
-    // Inspect every ancestor as individual trap filenames may be protected.
-    ensure!(
-        !physical.ancestors().any(|a| policy.check_write(a)),
-        "MCP profile must be outside workspace write roots"
-    );
+    let workspace = profile_workspace_roots(&cwd, &physical)?;
     let temp = std::env::temp_dir().canonicalize().ok();
     ensure!(
         !temp.as_ref().is_some_and(|t| physical.starts_with(t))
@@ -139,7 +171,7 @@ fn read_profile(path: &Path, cwd: &Path, expected: Option<&str>) -> Result<Strin
     let root = path.ancestors().last().ok_or_else(file_error)?;
     let mut dir =
         Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(|_| file_error())?;
-    verify_directory(&dir)?;
+    verify_profile_directory(&dir, &workspace)?;
     let parent = path.parent().ok_or_else(file_error)?;
     for component in parent
         .strip_prefix(root)
@@ -150,7 +182,7 @@ fn read_profile(path: &Path, cwd: &Path, expected: Option<&str>) -> Result<Strin
             return Err(file_error());
         };
         dir = dir.open_dir_nofollow(part).map_err(|_| file_error())?;
-        verify_directory(&dir)?;
+        verify_profile_directory(&dir, &workspace)?;
     }
     let name = path.file_name().ok_or_else(file_error)?;
     let pre = dir.symlink_metadata(name).map_err(|_| file_error())?;
@@ -631,6 +663,60 @@ arguments_json = '{"text":null}'
         let profile = cwd.path().join("fixture.toml");
         std::fs::write(&profile, PROFILE.as_bytes()).unwrap();
         let digest = format!("{:x}", Sha256::digest(PROFILE.as_bytes()));
-        assert!(read_profile(&profile, cwd.path(), Some(&digest)).is_err());
+        let err = read_profile(&profile, cwd.path(), Some(&digest)).unwrap_err();
+        assert_eq!(err.to_string(), WORKSPACE_PROFILE);
+    }
+
+    // Use a separate process: HOME belongs to all tests in a libtest process.
+    // This calls the profile reader only; it neither resolves nor invokes a tool.
+    #[cfg(unix)]
+    #[test]
+    fn uncertain_home_still_refuses_a_workspace_profile() {
+        let fixture = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp::profile::tests::workspace_profile_is_rejected_even_with_an_expected_digest",
+            ])
+            .env("HOME", fixture.path().join("not-created"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn profile_workspace_boundary_is_structural_and_fails_closed() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let repo = base.join("checkout");
+        let cwd = repo.join("sub");
+        let outside = base.join("operator");
+        // The outside control must be owner-controlled even under umask 002.
+        let mut directories = std::fs::DirBuilder::new();
+        directories.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut directories, 0o700);
+        for dir in [&repo.join(".git"), &cwd, &outside] {
+            directories.create(dir).unwrap();
+        }
+        let location = outside.join("profile.toml");
+        let workspace = profile_workspace_roots(&cwd, &location).unwrap();
+        let open = |p: &Path| Dir::open_ambient_dir(p, cap_std::ambient_authority()).unwrap();
+        assert!(verify_profile_directory(&open(&outside), &workspace).is_ok());
+        assert_eq!(
+            verify_profile_directory(&open(&repo), &workspace)
+                .unwrap_err()
+                .to_string(),
+            WORKSPACE_PROFILE
+        );
+        assert_eq!(
+            profile_workspace_roots(&cwd, &repo.join(".git/config"))
+                .unwrap_err()
+                .to_string(),
+            WORKSPACE_PROFILE
+        );
+        assert!(profile_workspace_roots(&base.join("missing"), &location).is_err());
+        assert!(verify_profile_directory(&open(&outside), &[]).is_err());
     }
 }
