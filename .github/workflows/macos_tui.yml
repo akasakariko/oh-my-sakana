@@ -93,3 +93,29 @@ jobs:
               python3 -u "cli/tests/$script.py" cli/target/debug/oms
             echo "::endgroup::"
           done
+
+  diagnostic-archive-leases:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+          shared-key: macos-tui
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Verify exact archive lease and recovery cases
+        run: |
+          set -e
+          git rev-parse HEAD
+          git rev-parse HEAD^{tree}
+          uname -sm
+          sw_vers
+          rustc -vV
+          unset OMS_ARCHIVE_SYNTHETIC_CHILD OMS_ARCHIVE_SYNTHETIC_PHASE OMS_ARCHIVE_SYNTHETIC_FORK_CASE
+          cargo test --locked --manifest-path core/Cargo.toml --lib session_archive::tests:: -- --test-threads=6 --color never
