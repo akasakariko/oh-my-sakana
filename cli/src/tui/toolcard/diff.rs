@@ -65,7 +65,17 @@ pub(super) fn body(
                 .map_or(0, |v| v.to_string().len());
             let lang = Language::from(file.moved.as_deref().unwrap_or(&file.path));
             for row in visible {
-                paint(row, lang, width, gutter, open, marker.rail, &mut out, base, metadata.as_deref_mut());
+                paint(
+                    row,
+                    lang,
+                    width,
+                    gutter,
+                    open,
+                    marker.rail,
+                    &mut out,
+                    base,
+                    metadata.as_deref_mut(),
+                );
             }
         }
         skipped += file.rows.len() - keep;
@@ -203,15 +213,19 @@ fn paint(
         if let Some(metadata) = metadata.as_deref_mut().filter(|_| !open) {
             // Folded diff rows have one piece. Only source text after the
             // actual painted rail, number and mark is selectable.
-            let prefix = (rail.width() + if gutter > 0 { gutter + 1 } else { 0 } + 1)
-                .min(line.width());
+            let prefix =
+                (rail.width() + if gutter > 0 { gutter + 1 } else { 0 } + 1).min(line.width());
             let source_width = line.width().saturating_sub(prefix);
-            let fragments = tabs.iter().filter(|cols| cols.end <= source_width)
+            let fragments = tabs
+                .iter()
+                .filter(|cols| cols.end <= source_width)
                 .map(|cols| crate::tui::row::TabFragment {
                     width: cols.len(),
                     cols: cols.clone(),
                     offset: 0,
-                }).collect::<Vec<_>>().into_boxed_slice();
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
             // One row per piece (folded only), so the index is exact.
             metadata.push((base + out.len(), Some(prefix), fragments));
         }

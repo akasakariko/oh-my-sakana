@@ -47,9 +47,15 @@ impl CopyOnSelect {
         let Ok(root) = toml::from_str::<toml::Table>(&text) else {
             return Self::Never;
         };
-        let Some(runtime) = root.get("runtime") else { return Self::Auto };
-        let Some(runtime) = runtime.as_table() else { return Self::Never };
-        let Some(tui) = runtime.get("tui") else { return Self::Auto };
+        let Some(runtime) = root.get("runtime") else {
+            return Self::Auto;
+        };
+        let Some(runtime) = runtime.as_table() else {
+            return Self::Never;
+        };
+        let Some(tui) = runtime.get("tui") else {
+            return Self::Auto;
+        };
         let settings: Result<Settings, _> = tui.clone().try_into();
         settings.map_or(Self::Never, |value| value.copy_on_select)
     }
@@ -417,8 +423,14 @@ mod tests {
             assert!(view.mouse(event(Up(Left), 6, 0)).is_none());
         }
         // A directory is not a readable config file.
-        assert!(matches!(CopyOnSelect::load_at(root.path()), CopyOnSelect::Never));
-        assert!(matches!(CopyOnSelect::load_at(&root.path().join("missing")), CopyOnSelect::Auto));
+        assert!(matches!(
+            CopyOnSelect::load_at(root.path()),
+            CopyOnSelect::Never
+        ));
+        assert!(matches!(
+            CopyOnSelect::load_at(&root.path().join("missing")),
+            CopyOnSelect::Auto
+        ));
     }
 
     #[test]

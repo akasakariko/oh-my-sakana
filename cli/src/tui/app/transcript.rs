@@ -206,15 +206,17 @@ fn selectable_card_with_metadata(
     metadata: toolcard::TabRows,
 ) -> impl Iterator<Item = Row> {
     let mut metadata = metadata.into_iter().peekable();
-    selectable_card(lines, width).enumerate().map(move |(i, mut row)| {
-        if let Some((_, prefix, fragments)) = metadata.next_if(|(at, _, _)| *at == i) {
-            if let Some(prefix) = prefix {
-                row.prefix = prefix;
+    selectable_card(lines, width)
+        .enumerate()
+        .map(move |(i, mut row)| {
+            if let Some((_, prefix, fragments)) = metadata.next_if(|(at, _, _)| *at == i) {
+                if let Some(prefix) = prefix {
+                    row.prefix = prefix;
+                }
+                row.tabs = fragments;
             }
-            row.tabs = fragments;
-        }
-        row
-    })
+            row
+        })
 }
 
 fn selectable_card(lines: Vec<Line<'static>>, width: u16) -> impl Iterator<Item = Row> {
@@ -1767,7 +1769,8 @@ mod tests {
         let width = 80;
         let args = serde_json::json!({
             "input": "*** Begin Patch\n*** Add File: demo.rs\n+\tSYNTHETIC\n*** End Patch"
-        }).to_string();
+        })
+        .to_string();
         let mut turn = TurnState::new("test".into());
         turn.on_tool_begin(super::super::LiveTool {
             preview: None,
@@ -1780,8 +1783,12 @@ mod tests {
         });
         app.op = Operation::Turn(turn);
         let settled = Block::Tool {
-            tool: "apply_patch".into(), args, output: "Done".into(),
-            status: CardStatus::Ok, duration: None, seq: 1,
+            tool: "apply_patch".into(),
+            args,
+            output: "Done".into(),
+            status: CardStatus::Ok,
+            duration: None,
+            seq: 1,
         };
         // The second live read exercises the cached painted metadata, too.
         for rows in [
@@ -1789,7 +1796,10 @@ mod tests {
             app.live_card_rows(width),
             render_block_rows(&settled, false, width, &[], Path::new(".")),
         ] {
-            let y = rows.iter().position(|row| row.to_string().contains("SYNTHETIC")).unwrap();
+            let y = rows
+                .iter()
+                .position(|row| row.to_string().contains("SYNTHETIC"))
+                .unwrap();
             let row = &rows[y];
             assert!(!row.tabs.is_empty(), "{row:?}");
             assert!(row.prefix > 3, "{row:?}");
@@ -1798,13 +1808,23 @@ mod tests {
             selection.size = (width, rows.len() as u16);
             selection.rows = rows;
             let event = |kind, column| MouseEvent {
-                kind, column, row: y as u16, modifiers: KeyModifiers::NONE,
+                kind,
+                column,
+                row: y as u16,
+                modifiers: KeyModifiers::NONE,
             };
             selection.mouse(event(MouseEventKind::Down(MouseButton::Left), 0));
             selection.mouse(event(MouseEventKind::Drag(MouseButton::Left), end));
-            assert_eq!(selection.selected(y).unwrap().0.start, selection.rows[y].prefix);
-            assert_eq!(selection.mouse(event(MouseEventKind::Up(MouseButton::Left), end)).as_deref(),
-                Some("\tSYNTHETIC"));
+            assert_eq!(
+                selection.selected(y).unwrap().0.start,
+                selection.rows[y].prefix
+            );
+            assert_eq!(
+                selection
+                    .mouse(event(MouseEventKind::Up(MouseButton::Left), end))
+                    .as_deref(),
+                Some("\tSYNTHETIC")
+            );
         }
     }
 

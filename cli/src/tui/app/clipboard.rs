@@ -94,11 +94,14 @@ fn auto_candidates(
     wayland: bool,
     x11: bool,
 ) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    candidates().iter().copied().filter(move |(program, _)| match *program {
-        "wl-copy" => wayland,
-        "xclip" | "xsel" => x11,
-        _ => true,
-    })
+    candidates()
+        .iter()
+        .copied()
+        .filter(move |(program, _)| match *program {
+            "wl-copy" => wayland,
+            "xclip" | "xsel" => x11,
+            _ => true,
+        })
 }
 
 fn copy_local(text: &str) -> Result<(), String> {
@@ -145,15 +148,20 @@ pub(super) struct AutoCopy {
 impl AutoCopy {
     pub(super) fn start(text: String) -> Result<Self, &'static str> {
         let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-            .iter().any(|k| std::env::var_os(k).is_some());
+            .iter()
+            .any(|k| std::env::var_os(k).is_some());
         if !remote {
             let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
             let wayland = present("WAYLAND_DISPLAY") || present("WAYLAND_SOCKET");
             let x11 = present("DISPLAY");
             for (program, args) in auto_candidates(wayland, x11) {
                 let mut command = tokio::process::Command::new(program);
-                command.args(args).stdin(Stdio::piped()).stdout(Stdio::null())
-                    .stderr(Stdio::null()).kill_on_drop(true);
+                command
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
                 if let Ok(child) = command.spawn() {
                     return Ok(Self::own(child, text));
                 }
@@ -197,7 +205,10 @@ impl AutoCopy {
                 Ok("Clipboard unavailable ")
             }
         });
-        Self { cancel: Some(cancel), task: Some(task) }
+        Self {
+            cancel: Some(cancel),
+            task: Some(task),
+        }
     }
 
     pub(super) async fn finish(&mut self) -> &'static str {
@@ -206,7 +217,10 @@ impl AutoCopy {
         };
         let result = task.await;
         self.task = None;
-        result.ok().and_then(Result::ok).unwrap_or("Clipboard unavailable ")
+        result
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or("Clipboard unavailable ")
     }
 
     pub(super) async fn cancel_and_reap(&mut self) -> anyhow::Result<()> {
@@ -215,9 +229,14 @@ impl AutoCopy {
         }
         // Do not transfer ownership of the screen if reaping cannot be
         // confirmed. Keep the owned handle on timeout.
-        let Some(task) = self.task.as_mut() else { return Ok(()) };
-        let result = tokio::time::timeout(AUTO_TIMEOUT, task).await
-            .map_err(|_| anyhow::anyhow!("Clipboard helper did not stop before terminal handoff"))?;
+        let Some(task) = self.task.as_mut() else {
+            return Ok(());
+        };
+        let result = tokio::time::timeout(AUTO_TIMEOUT, task)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Clipboard helper did not stop before terminal handoff")
+            })?;
         self.task = None;
         result.map_err(|_| anyhow::anyhow!("Clipboard helper task failed"))??;
         Ok(())
@@ -241,7 +260,9 @@ mod auto_backend_tests {
     #[test]
     fn auto_copy_selects_display_before_spawn() {
         let programs = |wayland, x11| {
-            auto_candidates(wayland, x11).map(|(program, _)| program).collect::<Vec<_>>()
+            auto_candidates(wayland, x11)
+                .map(|(program, _)| program)
+                .collect::<Vec<_>>()
         };
         assert_eq!(programs(false, true), ["xclip", "xsel"]);
         assert_eq!(programs(true, false), ["wl-copy"]);

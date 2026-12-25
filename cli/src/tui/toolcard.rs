@@ -376,7 +376,14 @@ pub(super) fn render_with_tabs(
     let lines = if open { &lines[..] } else { &output[..] };
     if let Some(edit) = edit {
         let base = out.len();
-        out.extend(diff::body(edit, width, view.detail, marker, base, tabs.as_deref_mut()));
+        out.extend(diff::body(
+            edit,
+            width,
+            view.detail,
+            marker,
+            base,
+            tabs.as_deref_mut(),
+        ));
         if !open || lines.is_empty() {
             return out;
         }
