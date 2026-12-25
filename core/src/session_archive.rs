@@ -607,11 +607,10 @@ mod windows_archive_primitives {
     use std::os::windows::io::AsRawHandle as _;
     use std::process::Command;
     use std::time::{Duration, Instant};
-    use std::{fs, mem, ptr};
-    use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ};
+    use std::{ffi::c_void, fs, mem, ptr};
+    use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ, HANDLE, NTSTATUS};
     use windows_sys::Win32::Storage::FileSystem::{
-        FileRenameInfo, GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE,
-        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetVolumeInformationByHandleW, DELETE, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     const ID: &str = "0000000001000-feedface";
@@ -682,50 +681,129 @@ mod windows_archive_primitives {
         Ok(file)
     }
 
+    // User-mode native ABI, private synthetic fixture only.
+    #[repr(C)]
+    union NativeIoStatus {
+        status: NTSTATUS,
+        pointer: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct NativeIoStatusBlock {
+        status: NativeIoStatus,
+        information: usize,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(
+            file: HANDLE,
+            iosb: *mut NativeIoStatusBlock,
+            info: *mut c_void,
+            length: u32,
+            class: i32,
+        ) -> NTSTATUS;
+        fn NtSetInformationFile(
+            file: HANDLE,
+            iosb: *mut NativeIoStatusBlock,
+            info: *mut c_void,
+            length: u32,
+            class: i32,
+        ) -> NTSTATUS;
+        fn RtlNtStatusToDosError(status: NTSTATUS) -> u32;
+    }
+
+    fn empty_iosb() -> NativeIoStatusBlock {
+        NativeIoStatusBlock {
+            status: NativeIoStatus {
+                pointer: ptr::null_mut(),
+            },
+            information: 0,
+        }
+    }
+
+    fn completed_native_status(status: NTSTATUS) -> io::Result<()> {
+        // A pending operation can still retain caller buffers. Abort this
+        // isolated test process instead of unwinding or releasing them.
+        if status == 0x103 {
+            std::process::abort();
+        }
+        if status != 0 {
+            eprintln!("Native archive NTSTATUS: 0x{:08x}", status as u32);
+            // SAFETY: a scalar NTSTATUS argument, no pointer or I/O lifetime.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        Ok(())
+    }
+
+    fn require_synchronous(source: &CapFile) -> io::Result<()> {
+        const FILE_MODE_INFORMATION: i32 = 16;
+        let mut iosb = empty_iosb();
+        let mut mode = 0u32;
+        // SAFETY: FILE_MODE_INFORMATION is one ULONG, with a live output
+        // status block. Pending is fatal before buffers can be released.
+        let status = unsafe {
+            NtQueryInformationFile(
+                source.as_raw_handle(),
+                &mut iosb,
+                ptr::addr_of_mut!(mode).cast(),
+                mem::size_of::<u32>().try_into().unwrap(),
+                FILE_MODE_INFORMATION,
+            )
+        };
+        completed_native_status(status)?;
+        assert_eq!(iosb.information, mem::size_of::<u32>());
+        assert!(matches!(mode & (0x10 | 0x20), 0x10 | 0x20));
+        eprintln!("Native archive source file mode: 0x{mode:08x}");
+        Ok(())
+    }
+
     fn rename_noreplace(dir: &Dir, source: &CapFile, target: &str) -> io::Result<()> {
+        const FILE_RENAME_INFORMATION: i32 = 10;
         let (active, archived) = names(ID).unwrap();
-        assert!(target == active || target == archived);
+        let old = if target == active {
+            &archived
+        } else {
+            assert_eq!(target, archived);
+            &active
+        };
+        assert_eq!(file_stamp(&source.metadata()?), transcript_stamp(dir, old));
+        require_synchronous(source)?;
         let name = target.encode_utf16().collect::<Vec<_>>();
-        // FILE_RENAME_INFO contains a variable-size WCHAR tail. The flags
-        // union stays zero (ReplaceIfExists is false). FileNameLength counts
-        // UTF-16 bytes, not the terminator. Reserve the full fixed struct
-        // plus these bytes (the documented FILE_RENAME_INFORMATION minimum)
-        // and a zero terminator, not just the offset of the flexible tail.
+        // Native FILE_RENAME_INFORMATION class 10 uses the same fixed
+        // members as FILE_RENAME_INFO. NULL RootDirectory plus a simple
+        // leaf means rename within the actual source's parent directory.
         let offset = mem::offset_of!(FILE_RENAME_INFO, FileName);
         let bytes = name.len() * mem::size_of::<u16>();
         let fixed = mem::size_of::<FILE_RENAME_INFO>();
         let buffer_bytes = fixed + bytes + mem::size_of::<u16>();
         assert!(offset + bytes + mem::size_of::<u16>() <= buffer_bytes);
-        eprintln!(
-            "Windows rename ABI: fixed={fixed} offset={offset} name_bytes={bytes} buffer={buffer_bytes}"
-        );
         assert!(mem::align_of::<u64>() >= mem::align_of::<FILE_RENAME_INFO>());
         let mut storage = vec![0u64; buffer_bytes.div_ceil(mem::size_of::<u64>())];
         let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        // SAFETY: the zeroed allocation is aligned and covers the fixed
-        // struct, its UTF-16 filename and zero terminator. The two handles
-        // stay live throughout the call. The target is a single validated
-        // relative fixture leaf, not an ambient path or alternate stream.
-        let ok = unsafe {
-            ptr::addr_of_mut!((*info).RootDirectory).write(dir.as_raw_handle());
+        let mut iosb = empty_iosb();
+        // SAFETY: both live handles and the exact source identity were
+        // checked. The aligned zeroed buffer covers the structure and
+        // name, with no overwrite flag, stream, separator, or ambient path.
+        // Source mode is synchronous; unexpected pending aborts the fixture.
+        let status = unsafe {
+            ptr::addr_of_mut!((*info).RootDirectory).write(ptr::null_mut());
             ptr::addr_of_mut!((*info).FileNameLength).write(bytes.try_into().unwrap());
             ptr::copy_nonoverlapping(
                 name.as_ptr(),
                 storage.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
                 name.len(),
             );
-            SetFileInformationByHandle(
+            NtSetInformationFile(
                 source.as_raw_handle(),
-                FileRenameInfo,
+                &mut iosb,
                 info.cast(),
                 buffer_bytes.try_into().unwrap(),
+                FILE_RENAME_INFORMATION,
             )
         };
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        completed_native_status(status)
     }
 
     fn file_stamp(m: &cap_std::fs::Metadata) -> (u64, u64, cap_std::time::SystemTime) {
