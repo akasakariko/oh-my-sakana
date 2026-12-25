@@ -1,0 +1,36 @@
+name: "#199 fixed checker isolation validation"
+
+on:
+  push:
+    branches: [validation/199-linux-checker]
+
+# Public repository, no token, secrets, caches, artifacts, deploys or PR comments.
+permissions: {}
+
+jobs:
+  synthetic:
+    if: github.repository == 'akasakariko/oh-my-sakana' && github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the exact push with an unprivileged fixed checker
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(id -u)" -ne 0
+          work="$(mktemp -d "$RUNNER_TEMP/oms-199.XXXXXXXX")"
+          mkdir "$work/home" "$work/tmp"
+          clean=(env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C)
+          git_clean=("${clean[@]}" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git)
+          "${git_clean[@]}" init --bare -q "$work/objects"
+          "${git_clean[@]}" -C "$work/objects" -c credential.helper= fetch --quiet --depth=1 --no-tags \
+            https://github.com/akasakariko/oh-my-sakana.git "$GITHUB_SHA"
+          test "$("${git_clean[@]}" -C "$work/objects" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          for file in probe.c verify.py; do
+            "${git_clean[@]}" -C "$work/objects" show "FETCH_HEAD:scripts/ci/swarm_checker_probe/$file" > "$work/$file"
+          done
+          echo "Testing exact commit $GITHUB_SHA"
+          "${clean[@]}" cc -std=c11 -O2 -Wall -Wextra -Werror -static -no-pie \
+            "$work/probe.c" -o "$work/checker"
+          "${clean[@]}" python3 -I "$work/verify.py" "$work/checker"
