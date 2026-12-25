@@ -23,10 +23,12 @@ mod op;
 mod pending;
 mod picker;
 mod plan;
+mod prompt_mouse;
 mod replay;
 mod rewind;
 mod rewind_files;
 mod scrollback;
+mod selection;
 mod slash;
 mod stream;
 mod tool;
@@ -176,6 +178,9 @@ pub struct App {
     // ── committed transcript ──
     transcript: transcript::Transcript,
     fullscreen: Option<scrollback::Scrollback>,
+    selection: selection::Selection,
+    auto_copy: Option<clipboard::AutoCopy>,
+    prompt_mouse: prompt_mouse::PromptMouse,
 
     // ── live (current operation) ──
     /// What the session is doing right now (see [`op::Operation`]).
@@ -307,6 +312,30 @@ pub struct App {
 }
 
 impl App {
+    pub(super) fn auto_copy_active(&self) -> bool {
+        self.auto_copy.is_some()
+    }
+
+    pub(super) async fn finish_auto_copy(&mut self) {
+        if let Some(job) = &mut self.auto_copy {
+            let result = job.finish().await;
+            self.auto_copy = None;
+            self.selection.report(result);
+        }
+    }
+
+    /// Clear both gesture surfaces and reap the owned helper before any
+    /// frontend takes the terminal. Do not replay payloads after returning.
+    pub(super) async fn cancel_auto_copy(&mut self) -> anyhow::Result<()> {
+        self.selection.cancel();
+        self.prompt_mouse.invalidate();
+        if let Some(job) = &mut self.auto_copy {
+            job.cancel_and_reap().await?;
+            self.auto_copy = None;
+        }
+        Ok(())
+    }
+
     pub fn new(
         submitter: Submitter,
         cwd: PathBuf,
@@ -351,6 +380,9 @@ impl App {
             cwd,
             transcript: transcript::Transcript::new(),
             fullscreen: None,
+            selection: selection::Selection::default(),
+            auto_copy: None,
+            prompt_mouse: prompt_mouse::PromptMouse::default(),
             op: op::Operation::Idle(None),
             anim_frame: 0,
             swim: fish::Swim::default(),
@@ -786,12 +818,19 @@ impl App {
     /// The next visible hint to clear. Keep a past deadline armed until it
     /// has been processed, in case it elapsed between painting and waiting.
     pub(super) fn feedback_deadline(&self) -> Option<Instant> {
-        self.tool_view
-            .as_ref()
-            .and_then(|view| view.notice.deadline())
+        [
+            self.selection.feedback.deadline(),
+            self.tool_view
+                .as_ref()
+                .and_then(|view| view.notice.deadline()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub(super) fn expire_feedback(&mut self, now: Instant) {
+        self.selection.feedback.expire(now);
         if let Some(view) = &mut self.tool_view {
             view.notice.expire(now);
         }
