@@ -1422,7 +1422,10 @@ mod tests {
         };
         let stdout = std::fs::read_to_string(output.path()).unwrap();
         let has_marker = |marker| stdout.lines().any(|line| line == marker);
-        assert!(has_marker(READY), "isolated append fixture did not initialize");
+        assert!(
+            has_marker(READY),
+            "isolated append fixture did not initialize"
+        );
         assert!(
             !has_marker(PRINT_PANIC),
             "reproduced append panic while printing to unwritable stderr"
