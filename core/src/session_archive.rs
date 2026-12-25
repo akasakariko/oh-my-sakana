@@ -656,12 +656,7 @@ mod windows_archive_primitives {
                 filesystem.len().try_into().unwrap(),
             )
         };
-        assert_ne!(
-            ok,
-            0,
-            "filesystem identity: {}",
-            io::Error::last_os_error()
-        );
+        assert_ne!(ok, 0, "filesystem identity: {}", io::Error::last_os_error());
         let end = filesystem.iter().position(|c| *c == 0).unwrap();
         let filesystem = String::from_utf16(&filesystem[..end]).unwrap();
         assert_eq!(filesystem, "NTFS");
@@ -825,7 +820,10 @@ mod windows_archive_primitives {
     // from an unmatched test filter or by merely opening the test harness.
     #[test]
     #[ignore = "only the bounded synthetic parent launches this child"]
-    #[allow(clippy::exit, reason = "the parent requires the exact fixture exit marker")]
+    #[allow(
+        clippy::exit,
+        reason = "the parent requires the exact fixture exit marker"
+    )]
     fn native_windows_archive_child() {
         let root = std::path::PathBuf::from(std::env::var_os(ROOT_ENV).unwrap());
         assert!(root
