@@ -218,6 +218,9 @@ pub enum Command {
         /// Query this release channel without changing the installed or configured channel.
         #[arg(long, requires = "check", value_enum)]
         channel: Option<crate::update::Channel>,
+        /// Verify official candidate release/asset metadata only (no archive download or install).
+        #[arg(long, requires_all = ["check", "channel"])]
+        verify_metadata: bool,
     },
     /// Print the official install command instead of creating a legacy managed layout.
     #[command(hide = true)]

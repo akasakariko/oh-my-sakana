@@ -11,7 +11,8 @@ use super::*;
 mod official_snapshot;
 #[cfg(unix)]
 pub(super) use official_snapshot::{
-    OfficialMemberProof, OfficialMetadataClient, OfficialSnapshot, OfficialSourceObservation,
+    CandidateMetadata, OfficialMemberProof, OfficialMetadataClient, OfficialSnapshot,
+    OfficialSourceObservation,
 };
 
 pub(super) struct SelectedRelease {

@@ -99,6 +99,44 @@ pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
     run(Action::from_cli(check, channel)?).await
 }
 
+/// Explicit metadata-only preflight, separate from every install action.
+pub async fn verify_candidate_metadata(check: bool, channel: Option<Channel>) -> Result<()> {
+    ensure!(check, "--verify-metadata requires --check");
+    let channel = channel.context("--verify-metadata requires --channel")?;
+    #[cfg(not(unix))]
+    {
+        let _ = channel;
+        bail!("official candidate metadata preflight is not supported on this platform");
+    }
+    #[cfg(unix)]
+    {
+        let installed = Version::parse(
+            RELEASE_VERSION.context("source builds cannot verify release candidate metadata")?,
+        )
+        .context("invalid OMS release version")?;
+        let client = selected_release::OfficialMetadataClient::production()?;
+        let observation =
+            candidate_metadata_from(&client, &std::env::current_exe()?, &installed, channel)
+                .await?;
+        println!("Installed: OMS {installed}\n{observation}");
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+async fn candidate_metadata_from(
+    client: &selected_release::OfficialMetadataClient,
+    executable: &Path,
+    installed: &Version,
+    requested: Channel,
+) -> Result<selected_release::CandidateMetadata> {
+    // Preserve the same read-only local-state/stamp guard as ordinary checks.
+    // No locate, binary lock for replacement, stage, asset transfer or writer.
+    let configured = unix_runtime::Managed::check_channel(executable, installed)?;
+    validate_check_stamp(configured, installed)?;
+    client.inspect_candidate_metadata(requested).await
+}
+
 async fn run(action: Action<'_>) -> Result<()> {
     let Some(version) = RELEASE_VERSION else {
         ensure!(
@@ -1183,6 +1221,43 @@ mod channel_cli_tests {
         assert!(Action::from_cli(false, Some(Channel::Stable)).is_err());
         assert!(Action::from_cli(false, Some(Channel::Nightly)).is_err());
     }
+
+    #[test]
+    fn metadata_preflight_requires_explicit_read_only_channel() -> Result<()> {
+        for args in [
+            vec!["--verify-metadata"],
+            vec!["--verify-metadata", "--check"],
+            vec!["--verify-metadata", "--channel", "nightly"],
+        ] {
+            assert_eq!(
+                crate::cli::Cli::try_parse_from(["oms", "update"].into_iter().chain(args))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::MissingRequiredArgument
+            );
+        }
+        for (name, expected) in [("stable", Channel::Stable), ("nightly", Channel::Nightly)] {
+            let cli = crate::cli::Cli::try_parse_from([
+                "oms",
+                "update",
+                "--check",
+                "--channel",
+                name,
+                "--verify-metadata",
+            ])?;
+            assert!(matches!(cli.command, Some(crate::cli::Command::Update {
+                check: true, channel: Some(actual), verify_metadata: true,
+            }) if actual == expected));
+            let ordinary =
+                crate::cli::Cli::try_parse_from(["oms", "update", "--check", "--channel", name])?;
+            assert!(
+                matches!(ordinary.command, Some(crate::cli::Command::Update {
+                check: true, channel: Some(actual), verify_metadata: false,
+            }) if actual == expected)
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1530,7 +1605,7 @@ mod tests {
                 (vec!["--check"], ("/latest".into(), metadata("v1.3.0"))),
             ] {
                 let cli = crate::cli::Cli::try_parse_from(["oms", "update"].into_iter().chain(args))?;
-                let Some(crate::cli::Command::Update { check, channel }) = cli.command else {
+                let Some(crate::cli::Command::Update { check, channel, .. }) = cli.command else {
                     bail!("not an update");
                 };
                 runtime.block_on(simulate(&exe, "1.2.0", Action::from_cli(check, channel)?, vec![response]))?;

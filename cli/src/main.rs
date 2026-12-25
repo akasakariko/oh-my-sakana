@@ -123,8 +123,19 @@ fn main() -> Result<()> {
                 args.json,
             ));
         }
-        Some(Command::Update { check, channel }) => {
-            return runtime.block_on(update::update(check, channel))
+        Some(Command::Update {
+            check,
+            channel,
+            verify_metadata,
+        }) => {
+            if verify_metadata {
+                anyhow::ensure!(
+                    !args.deny_network,
+                    "release metadata verification is disabled by --deny-network"
+                );
+                return runtime.block_on(update::verify_candidate_metadata(check, channel));
+            }
+            return runtime.block_on(update::update(check, channel));
         }
         Some(Command::Install) => {
             println!("Install OMS with:\n  {}", update::INSTALL_HINT);

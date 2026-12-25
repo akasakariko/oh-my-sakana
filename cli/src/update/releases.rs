@@ -100,8 +100,9 @@ async fn latest_nightly(
         .map(|(version, _)| version)
 }
 
-#[cfg(all(test, unix))]
-pub(super) async fn strict_nightly_fixture(
+// Strict release identity for metadata-only preflight and test-only admission.
+#[cfg(unix)]
+pub(super) async fn strict_nightly_identity(
     client: &reqwest::Client,
     root: &str,
     timeout: Duration,

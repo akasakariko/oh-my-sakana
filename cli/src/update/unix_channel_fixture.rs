@@ -655,6 +655,165 @@ async fn simulate_official(
     result
 }
 
+// Metadata-only test path: exact GET sequence, no archive/sidecar response,
+// no LocatedUpdate, download, stage, subprocess or writer admission.
+async fn inspect_candidate_fixture(
+    exe: &Path,
+    installed: &Version,
+    requested: super::super::Channel,
+    responses: Vec<Response>,
+) -> Result<String> {
+    use super::super::selected_release::OfficialMetadataClient;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let root = format!("http://{}", listener.local_addr()?);
+    let client = OfficialMetadataClient::loopback_fixture(&root)?;
+    let server = async {
+        for response in responses {
+            serve_one(&listener, response).await?;
+        }
+        drop(listener);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (served, inspected) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            server,
+            super::super::candidate_metadata_from(&client, exe, installed, requested)
+        )
+    })
+    .await?;
+    served?;
+    inspected.map(|record| record.to_string())
+}
+
+#[tokio::test]
+async fn candidate_metadata_preflight_reports_both_channels_without_asset_requests() -> Result<()> {
+    use super::super::Channel as Requested;
+    let root = tempfile::tempdir()?;
+    let exe = root.path().join(EXE_NAME);
+    let incumbent = b"inert Stable executable";
+    fs::write(&exe, incumbent)?;
+    let installed = Version::parse(STABLE)?;
+    // These are only synthetic metadata digests: neither body is served.
+    let archive = b"unfetched archive fixture";
+    let sidecar = b"unfetched sidecar fixture";
+    let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+    for (requested, tag, id) in [
+        (Requested::Stable, "2.1.0", 101),
+        (Requested::Nightly, NIGHTLY, 202),
+    ] {
+        let version = Version::parse(tag)?;
+        let document = official_tag_document(&version, id, sidecar, archive)?;
+        let mut responses = official_selector_pages(&version, id)?;
+        responses.push(tag_response(&version, &document)?);
+        let report = inspect_candidate_fixture(&exe, &installed, requested, responses).await?;
+        assert!(report.contains(&format!("Candidate channel: {requested}\nCandidate tag: v{version}\nRelease ID: {id}\nPrerelease: {}", requested == Requested::Nightly)));
+        assert!(report.contains(&format!("/releases/tags/v{version}")));
+        assert!(report.contains(&format!(
+            "Archive: {name} (asset ID 91, {} bytes, application/x-gtar, SHA-256 {:x})",
+            archive.len(),
+            Sha256::digest(archive)
+        )));
+        assert!(report.contains(&format!("Checksum sidecar: {name}.sha256 (asset ID 92, {} bytes, application/octet-stream, SHA-256 {:x})", sidecar.len(), Sha256::digest(sidecar))));
+        assert!(report.ends_with("Metadata only; archive and checksum bytes were not downloaded or verified. No channel or installation was changed."));
+        assert_eq!(fs::read(&exe)?, incumbent.to_vec());
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn candidate_metadata_preflight_refuses_ambiguous_or_invalid_api_record() -> Result<()> {
+    use super::super::Channel as Requested;
+    use serde_json::json;
+    let root = tempfile::tempdir()?;
+    let exe = root.path().join(EXE_NAME);
+    let incumbent = b"inert Stable executable";
+    fs::write(&exe, incumbent)?;
+    let installed = Version::parse(STABLE)?;
+    let version = Version::parse("2.1.0")?;
+    let original = official_tag_document(&version, 101, b"sidecar", b"archive")?;
+    for (pointer, value, expected) in [
+        ("/id", json!(202), "does not match channel and tag"),
+        ("/draft", json!(true), "does not match channel and tag"),
+        ("/prerelease", json!(true), "does not match channel and tag"),
+        (
+            "/assets/0/digest",
+            json!(null),
+            "missing selected OMS API asset digest",
+        ),
+        (
+            "/assets/0/size",
+            json!(0),
+            "invalid selected OMS release asset size",
+        ),
+        (
+            "/assets/1/id",
+            json!(91),
+            "invalid or duplicate OMS API asset identity",
+        ),
+    ] {
+        let mut document = original.clone();
+        *document
+            .pointer_mut(pointer)
+            .context("missing test metadata field")? = value;
+        let mut responses = official_selector_pages(&version, 101)?;
+        responses.push(tag_response(&version, &document)?);
+        let err = inspect_candidate_fixture(&exe, &installed, Requested::Stable, responses)
+            .await
+            .expect_err("invalid metadata must not produce an observation");
+        assert!(format!("{err:#}").contains(expected), "{pointer}: {err:#}");
+        assert_eq!(fs::read(&exe)?, incumbent.to_vec());
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn candidate_metadata_preflight_refuses_nightly_without_strict_identity_or_complete_pages(
+) -> Result<()> {
+    use super::super::Channel as Requested;
+    let root = tempfile::tempdir()?;
+    let exe = root.path().join(EXE_NAME);
+    let incumbent = b"inert Stable executable";
+    fs::write(&exe, incumbent)?;
+    let installed = Version::parse(STABLE)?;
+    let nightly = Version::parse(NIGHTLY)?;
+    // No tag or Stable fallback request is served. Invalid/partial pages
+    // must not produce a candidate, even if another row was eligible.
+    let responses = official_selector_pages(&nightly, 0)?;
+    let err = inspect_candidate_fixture(&exe, &installed, Requested::Nightly, responses)
+        .await
+        .expect_err("missing nonzero Nightly identity must refuse");
+    assert!(format!("{err:#}").contains("missing selected official OMS release identity"));
+    let mut responses = official_selector_pages(&nightly, 202)?;
+    responses[1].status = "503 Service Unavailable";
+    let err = inspect_candidate_fixture(&exe, &installed, Requested::Nightly, responses)
+        .await
+        .expect_err("partial Nightly scan must refuse");
+    assert!(format!("{err:#}").contains("could not check OMS nightly releases"));
+    assert_eq!(fs::read(&exe)?, incumbent.to_vec());
+    assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn candidate_metadata_preflight_refuses_unproved_nightly_install_before_requests(
+) -> Result<()> {
+    use super::super::Channel as Requested;
+    let root = tempfile::tempdir()?;
+    let exe = root.path().join(EXE_NAME);
+    let incumbent = b"unproved Nightly executable";
+    fs::write(&exe, incumbent)?;
+    let installed = Version::parse(NIGHTLY)?;
+    let err = inspect_candidate_fixture(&exe, &installed, Requested::Stable, Vec::new())
+        .await
+        .expect_err("unproved installed Nightly must refuse before metadata requests");
+    assert!(format!("{err:#}").contains("missing matching OMS channel receipt"));
+    assert_eq!(fs::read(&exe)?, incumbent.to_vec());
+    assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn official_managed_stable_uses_real_admission_and_rechecks_after_smoke() -> Result<()> {
     let old = Version::parse(STABLE)?;

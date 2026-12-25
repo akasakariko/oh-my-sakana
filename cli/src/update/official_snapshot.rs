@@ -90,7 +90,7 @@ impl OfficialMetadataClient {
         })
     }
 
-    pub(in crate::update) async fn resolve_stable(&self) -> Result<SelectedRelease> {
+    async fn stable_identity(&self) -> Result<(Version, u64)> {
         let bytes = fetch_official(
             &self.metadata,
             &format!("{}/latest", self.releases_root),
@@ -103,12 +103,50 @@ impl OfficialMetadataClient {
         let id = id
             .filter(|id| *id != 0)
             .context("missing selected official OMS release identity")?;
+        Ok((version, id))
+    }
+
+    pub(in crate::update) async fn resolve_stable(&self) -> Result<SelectedRelease> {
+        let (version, id) = self.stable_identity().await?;
         Ok(SelectedRelease {
             version,
             channel: Channel::Stable,
             download_root: self.download_root.clone(),
             official_release_id: Some(id),
         })
+    }
+
+    /// Fixed-origin metadata only. The returned value cannot download bytes,
+    /// become a selected release, or mint any member or publication proof.
+    pub(in crate::update) async fn inspect_candidate_metadata(
+        &self,
+        channel: Channel,
+    ) -> Result<CandidateMetadata> {
+        tokio::time::timeout(CHECK_TIMEOUT * 2, async {
+            let (version, id) = match channel {
+                Channel::Stable => self.stable_identity().await?,
+                Channel::Nightly => {
+                    releases::strict_nightly_identity(
+                        &self.metadata,
+                        &self.releases_root,
+                        CHECK_TIMEOUT,
+                    )
+                    .await?
+                }
+            };
+            let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+            let snapshot = OfficialSnapshot::load(self, &version, channel, &name, id).await?;
+            Ok(CandidateMetadata {
+                version: snapshot.version,
+                channel: snapshot.channel,
+                release_id: snapshot.id,
+                metadata_url: snapshot.metadata_url,
+                archive: snapshot.archive,
+                sidecar: snapshot.sidecar,
+            })
+        })
+        .await
+        .context("timed out inspecting official OMS candidate metadata")?
     }
 
     #[cfg(test)]
@@ -120,7 +158,7 @@ impl OfficialMetadataClient {
             return self.resolve_stable().await;
         }
         let (version, id) =
-            releases::strict_nightly_fixture(&self.metadata, &self.releases_root, CHECK_TIMEOUT)
+            releases::strict_nightly_identity(&self.metadata, &self.releases_root, CHECK_TIMEOUT)
                 .await?;
         Ok(SelectedRelease {
             version,
@@ -233,6 +271,44 @@ impl AssetStamp {
             self.name
         );
         Ok(())
+    }
+}
+
+/// Immutable local observation of the published candidate's metadata. This
+/// is display-only: private fields, no deserializer, no getters returning a
+/// transfer or publication capability, and no conversion to a SelectedRelease,
+/// OfficialSnapshot, VerifiedOfficial, or OfficialMemberProof. It does not
+/// establish the archive/member bytes or server-side release immutability.
+pub(in crate::update) struct CandidateMetadata {
+    version: Version,
+    channel: Channel,
+    release_id: u64,
+    metadata_url: String,
+    archive: AssetStamp,
+    sidecar: AssetStamp,
+}
+
+impl std::fmt::Display for CandidateMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "Candidate channel: {}", self.channel)?;
+        writeln!(f, "Candidate tag: v{}", self.version)?;
+        writeln!(f, "Release ID: {}", self.release_id)?;
+        writeln!(f, "Prerelease: {}", self.channel == Channel::Nightly)?;
+        writeln!(f, "API tag metadata: {}", self.metadata_url)?;
+        for (kind, item) in [
+            ("Archive", &self.archive),
+            ("Checksum sidecar", &self.sidecar),
+        ] {
+            writeln!(
+                f,
+                "{kind}: {} (asset ID {}, {} bytes, {}, SHA-256 {})",
+                item.name, item.id, item.size, item.content_type, item.sha256
+            )?;
+        }
+        write!(
+            f,
+            "Metadata only; archive and checksum bytes were not downloaded or verified. No channel or installation was changed."
+        )
     }
 }
 
