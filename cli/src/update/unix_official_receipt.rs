@@ -30,6 +30,12 @@ pub(super) struct OfficialReceipt {
 }
 
 impl OfficialReceipt {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn check_initial_replica(&self, size: u64, member: &mut File) -> Result<()> {
+        member.seek(SeekFrom::Start(0))?;
+        self.source.verify_member(size, member)
+    }
+
     pub(super) fn prepare(
         install: &Dir,
         index: usize,

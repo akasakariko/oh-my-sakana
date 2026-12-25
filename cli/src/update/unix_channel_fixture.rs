@@ -1585,3 +1585,74 @@ async fn managed_target_rejects_checksum_only_legacy_download_route() -> Result<
     fixture.assert_restart(&old, Channel::Stable).await?;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn initial_roles_require_official_receipt_separate_worker_and_real_process() -> Result<()> {
+    use std::os::unix::net::UnixDatagram;
+    use tx::initial_roles::InitialImages;
+    let old = Version::parse(STABLE)?;
+    let new = Version::parse("2.1.0")?;
+    let fixture = Fixture::new(&old, Channel::Stable)?;
+    let ns = fixture.namespace()?;
+    let resolve = |state: &Dir, active: bool| -> Result<Option<Dir>> {
+        let key = tx::read_install_key(&fixture.install, state, active)?
+            .context("missing fixture key")?;
+        ns.plan(&fixture.install, None)?.resolve(&key, false)
+    };
+    let worker = fixture.path.join("oms-managed-v1");
+    fs::copy(fixture.exe(), &worker)?;
+    assert!(
+        InitialImages::open(&fixture.install, resolve, &old).is_err(),
+        "no prior official receipt"
+    );
+    let target = fixture.locate(&old)?;
+    simulate_official(
+        &target,
+        &old,
+        super::super::Channel::Stable,
+        true,
+        official_package_responses(&new, 101)?,
+        |_: &str| Ok(()),
+    )
+    .await?;
+    drop(target);
+    assert!(
+        InitialImages::open(&fixture.install, resolve, &new).is_err(),
+        "old worker bytes"
+    );
+    fs::remove_file(&worker)?;
+    fs::hard_link(fixture.exe(), &worker)?;
+    assert!(
+        InitialImages::open(&fixture.install, resolve, &new).is_err(),
+        "not an independent copy"
+    );
+    fs::remove_file(&worker)?;
+    std::os::unix::fs::symlink(fixture.exe(), &worker)?;
+    assert!(
+        InitialImages::open(&fixture.install, resolve, &new).is_err(),
+        "symlink must not name a worker"
+    );
+    fs::remove_file(&worker)?;
+    fs::copy(fixture.exe(), &worker)?;
+    let initial = InitialImages::open(&fixture.install, resolve, &new)?;
+    assert!(
+        initial.inherited_endpoint().is_err(),
+        "test binary is not the official launcher"
+    );
+    let (_issuer, endpoint) = UnixDatagram::pair()?;
+    assert!(
+        initial.accept_worker(endpoint).is_err(),
+        "test binary is not the official worker"
+    );
+    drop(initial);
+    let original = fs::read(&worker)?;
+    let mut changed = original;
+    changed[0] ^= 1;
+    fs::write(&worker, changed)?;
+    assert!(
+        InitialImages::open(&fixture.install, resolve, &new).is_err(),
+        "recheck equal-sized worker bytes"
+    );
+    Ok(())
+}

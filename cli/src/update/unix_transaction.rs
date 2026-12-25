@@ -46,6 +46,12 @@ const MAX_RECEIPT: u64 = 512;
 mod official_receipt;
 use official_receipt::OfficialReceipt;
 
+// Native role admission has no production caller until the managed-worker
+// transaction and actual child-process handle inheritance are complete.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "linux_initial_roles.rs"]
+pub(in crate::update) mod initial_roles;
+
 /// Fast legacy-presence probe only. Callers must subsequently walk and
 /// validate a pinned directory and acquire the installation lock.
 pub(super) fn has_state(parent: &std::path::Path) -> Result<bool> {
