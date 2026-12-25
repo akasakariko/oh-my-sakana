@@ -159,12 +159,45 @@ def ephemeral_tls(root, hosts=SERVICES):
     return context
 
 
+class ObservedModelAPI(ModelAPI):
+    # Only used by this standalone test. A selected status does not imply that
+    # the response body was delivered, or that the client accepted its metadata.
+    def send_response(self, code, message=None):
+        if (self.command == "GET" and self.path == SERVICES["opencode.ai"][2]
+                and self.headers.get("Host", "").removesuffix(":443") == "opencode.ai"):
+            slot = {200: 0, 403: 1, 503: 2}.get(code, 3)
+            with self.server.go_status_lock:
+                self.server.go_status_counts[slot] += 1
+        return super().send_response(code, message)
+
+
+def go_status_snapshot(fixture):
+    with fixture.go_status_lock:
+        return tuple(fixture.go_status_counts)
+
+
+def waitable_status(pid):
+    # Never reap here. A slave can already be closed while the child has not
+    # yet become waitable. The existing finally block remains the only reaper.
+    try:
+        child = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except (AttributeError, NotImplementedError, OSError):
+        return "unobserved"
+    if child is None or child.si_pid == 0:
+        return "not-waitable"
+    if child.si_code == os.CLD_EXITED:
+        return f"exit:{child.si_status}"
+    return f"si_code:{child.si_code},status:{child.si_status}"
+
+
 @contextmanager
 def tui(binary, args, env, work, fixture):
     import fcntl
     import pty
     import termios
 
+    initial_gets = go_status_snapshot(fixture)
+    failure = None
     pid, master = pty.fork()
     if not pid:
         os.chdir(work)
@@ -172,7 +205,10 @@ def tui(binary, args, env, work, fixture):
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 132, 0, 0))
     screen = bytearray()
     def wait(predicate, label):
-        deadline = time.monotonic() + 65
+        nonlocal failure
+        began = time.monotonic()
+        deadline = began + 65
+        reason = "deadline"
         while time.monotonic() < deadline:
             if predicate():
                 return
@@ -182,9 +218,28 @@ def tui(binary, args, env, work, fixture):
                 except OSError as e:
                     if e.errno != errno.EIO:
                         raise
+                    reason = "master-EIO"
                     break
-        # Don't print request bodies or process environment on failure.
-        raise AssertionError(f"Timed out: {label}; received inference from {[p[0] for p in fixture.posts]}")
+        # The PTY mixes stdout/stderr; report allowlisted literal *presence*
+        # only (not current rendered state). Never include arbitrary bytes,
+        # paths, session IDs, headers, request bodies, errors or credentials.
+        markers = [name for name, literal in (
+            ("composer", b"Ask OMS"), ("catalog-unavailable", b"catalog unavailable"),
+            ("incomplete-catalog", b"catalog does not describe"),
+            ("damaged-transcript", b"has a damaged transcript"),
+            ("no-session", b"no session in "), ("pinned-route", b"cannot resume with the saved destination"),
+            ("not-a-tty", b"stdout is not a terminal"), ("panic", b"panicked at"),
+        ) if literal in screen]
+        gets = tuple(n - old for n, old in zip(go_status_snapshot(fixture), initial_gets))
+        simulated = {503: "503", 403: "403", "ids": "ids", None: "normal"}.get(
+            getattr(fixture, "go_catalog_failure", None), "other")
+        failure = AssertionError(
+            f"Unsatisfied: {label}; stop={reason}; elapsed_ms={int((time.monotonic() - began) * 1000)};"
+            f" before_cleanup={waitable_status(pid)}; go_case={simulated};"
+            f" go_GET_status_selected[200,403,503,other]={gets}; markers={markers};"
+            f" inference_count={len(fixture.posts)}"
+        )
+        raise failure
     def enter(line):
         os.write(master, b"\x1b[200~" + line.encode() + b"\x1b[201~")
         time.sleep(.3)
@@ -192,12 +247,17 @@ def tui(binary, args, env, work, fixture):
     try:
         yield screen, wait, enter, master
     finally:
+        cleanup_signal = "requested"
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
-            pass
-        os.waitpid(pid, 0)
+            cleanup_signal = "process-not-found"
+        _, status = os.waitpid(pid, 0)
         os.close(master)
+        if failure is not None:
+            # A signal seen after cleanup may be ours, NOT a product crash.
+            failure.args = (f"{failure}; cleanup_SIGKILL={cleanup_signal};"
+                            f" after_cleanup_waitpid_exitcode={os.waitstatus_to_exitcode(status)}",)
 
 
 def exercise(binary, root, fixture):
@@ -501,6 +561,9 @@ if __name__ == "__main__":
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as fixture:
             fixture.keys = {host: secrets.token_hex(12) for host in SERVICES}
             fixture.posts = []
+            fixture.go_status_counts = [0, 0, 0, 0]
+            fixture.go_status_lock = threading.Lock()
+            fixture.model_api = ObservedModelAPI
             fixture.tls = ephemeral_tls(root)
             threading.Thread(target=fixture.serve_forever, daemon=True).start()
             try:
