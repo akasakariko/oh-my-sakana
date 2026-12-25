@@ -93,3 +93,5 @@ jobs:
               python3 -u "cli/tests/$script.py" cli/target/debug/oms
             echo "::endgroup::"
           done
+      - name: Verify isolated core transcript append stderr failure
+        run: cargo test --locked --manifest-path core/Cargo.toml --target-dir cli/target --lib transcript::tests::failed_append_with_unwritable_stderr -- --exact --nocapture
