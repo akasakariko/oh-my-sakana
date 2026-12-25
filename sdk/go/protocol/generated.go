@@ -480,6 +480,11 @@ type ModelUserInjectType string
 
 const ModelUserInjectTypeModelUserInject ModelUserInjectType = "model.user.inject"
 
+type NativeFileReadObservation string
+
+const NativeFileReadObservationFull NativeFileReadObservation = "full"
+const NativeFileReadObservationPartial NativeFileReadObservation = "partial"
+
 // Start another turn after this one ends, with `content` as its input. Legal only
 // at the `turn.end` point.
 type SessionContinue struct {
@@ -555,6 +560,10 @@ type ToolAfterExecutePayload struct {
 
 	// Metadata for each image the call produced.
 	Media []MediaMeta `json:"media,omitempty"`
+
+	// NativeFileReadObservation corresponds to the JSON schema field
+	// "native_file_read_observation".
+	NativeFileReadObservation *NativeFileReadObservation `json:"native_file_read_observation,omitempty"`
 
 	// Point corresponds to the JSON schema field "point".
 	Point ToolAfterExecutePayloadPoint `json:"point"`

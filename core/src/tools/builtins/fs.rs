@@ -14,6 +14,7 @@ use crate::client::protocol::ToolSpec;
 use crate::constants::tool::fs::{READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINE_BYTES};
 use crate::constants::tool::image::MAX_DECODED_BYTES as MAX_DECODED_IMAGE_BYTES;
 use crate::constants::tool::CAPTURE_MAX_BYTES;
+use crate::session::NativeReadCoverage;
 use crate::tools::macros::define_tool;
 use crate::tools::media;
 use crate::tools::registry::ModuleSpec;
@@ -58,11 +59,27 @@ pub(super) async fn observed_read_file(args: ToolArgs) -> anyhow::Result<ToolOut
         .turn
         .as_ref()
         .and_then(crate::session::ToolTurn::native_read_receipt);
-    let result = read_file(args).await?;
+    let result = native_read_file(args).await?;
     if let Some(receipt) = receipt {
-        receipt.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Only this registered adapter supplies evidence from the actual
+        // native reader. No output text, provider input, or capability hint
+        // can supply it. A receipt is fresh for one direct Session dispatch.
+        let _ = receipt.set(result.coverage);
     }
-    Ok(result)
+    Ok(result.output)
+}
+
+#[derive(Debug)]
+pub(super) struct NativeReadResult {
+    output: ToolOutput,
+    coverage: NativeReadCoverage,
+}
+
+// Preserve the ordinary ToolOutput test interface; no receipt is produced by
+// this direct helper. Code Mode has its own bounded page reader.
+#[cfg(test)]
+async fn read_file(args: ToolArgs) -> anyhow::Result<ToolOutput> {
+    Ok(native_read_file(args).await?.output)
 }
 
 #[derive(serde::Deserialize)]
@@ -122,7 +139,7 @@ define_tool!(
     },
     required = ["path"],
     spec_fn = read_file_spec,
-    pub(super) async fn read_file(args, cwd, policy, _cancel) {
+    pub(super) async fn native_read_file(args, cwd, policy, _cancel) -> NativeReadResult {
         let full = cwd.join(&args.path).clean();
         let file = tokio::fs::File::from_std(policy.open_confined_read(&full)?);
         let start = args.offset.unwrap_or(1).max(1);
@@ -131,30 +148,37 @@ define_tool!(
             .await
             .with_context(|| format!("read {}", full.display()))?;
 
-        if window.lines_emitted == 0 {
+        let coverage = if start == 1 && !window.more && !window.any_truncated {
+            NativeReadCoverage::Full
+        } else {
+            NativeReadCoverage::Partial
+        };
+        let output = if window.lines_emitted == 0 {
             // An empty file read from the top is old-behavior bare content;
             // an offset past EOF reports the file's real length instead.
             if start == 1 {
-                return Ok(ToolOutput::text(String::new()));
+                String::new()
+            } else {
+                format!(
+                    "[read_file: offset {start} is past end of file ({} lines)]",
+                    window.lines_seen
+                )
             }
-            return Ok(ToolOutput::text(format!(
-                "[read_file: offset {start} is past end of file ({} lines)]",
-                window.lines_seen
-            )));
-        }
-        if start == 1 && !window.more && !window.any_truncated {
-            return Ok(ToolOutput::text(window.content));
-        }
-        let last = start + window.lines_emitted - 1;
-        let next = if window.more {
-            format!("continue with offset {}", last + 1)
-        } else {
-            "end of file".to_owned()
-        };
-        Ok(ToolOutput::text(format!(
-            "[read_file: lines {start}-{last}; {next}]\n{}",
+        } else if coverage == NativeReadCoverage::Full {
             window.content
-        )))
+        } else {
+            let last = start + window.lines_emitted - 1;
+            let next = if window.more {
+                format!("continue with offset {}", last + 1)
+            } else {
+                "end of file".to_owned()
+            };
+            format!(
+                "[read_file: lines {start}-{last}; {next}]\n{}",
+                window.content
+            )
+        };
+        Ok(NativeReadResult { output: ToolOutput::text(output), coverage })
     }
 );
 
@@ -620,6 +644,53 @@ mod tests {
             AgentState::test_default(LlmClient::new_null()),
         ))
         .await
+    }
+
+    #[tokio::test]
+    async fn native_read_coverage_matches_actual_line_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        let long_line = "x".repeat(READ_FILE_MAX_LINE_BYTES + 1);
+        let capture_clip = format!("{}\n", "y".repeat(1000)).repeat(CAPTURE_MAX_BYTES / 1001 + 2);
+        for (contents, args_tail, expected) in [
+            ("", "", NativeReadCoverage::Full),
+            ("a\nb\n", r#","limit":2"#, NativeReadCoverage::Full),
+            ("a\nb", r#","limit":2"#, NativeReadCoverage::Full),
+            ("a\nb\n", r#","offset":0"#, NativeReadCoverage::Full),
+            ("a\nb\n", r#","limit":1"#, NativeReadCoverage::Partial),
+            ("a\nb", r#","offset":2"#, NativeReadCoverage::Partial),
+            ("a\nb", r#","offset":3"#, NativeReadCoverage::Partial),
+            ("", r#","offset":2"#, NativeReadCoverage::Partial),
+            (&long_line, "", NativeReadCoverage::Partial),
+            (&capture_clip, "", NativeReadCoverage::Partial),
+            // The contents of a file may resemble the tool's pagination text;
+            // only actual stream coverage matters.
+            (
+                "[read_file: lines 1-2; continue with offset 3]\n",
+                "",
+                NativeReadCoverage::Full,
+            ),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let result = native_read_file(tool_args(
+                &format!(r#"{{"path":{:?}{args_tail}}}"#, path.to_str().unwrap()),
+                &cwd(),
+                &nopolicy(),
+                &nocancel(),
+                AgentState::test_default(LlmClient::new_null()),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(
+                result.coverage,
+                expected,
+                "input length {}, args {args_tail}",
+                contents.len()
+            );
+            if expected == NativeReadCoverage::Full {
+                assert_eq!(result.output.output, contents);
+            }
+        }
     }
 
     /// A partial read reports its line window and the offset to continue

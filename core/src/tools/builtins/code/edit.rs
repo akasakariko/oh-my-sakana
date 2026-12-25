@@ -99,7 +99,7 @@ pub(super) async fn commit(
         }
     };
     let used = if success { caps.as_slice() } else { &[] };
-    let after = host
+    let (after, _) = host
         .reduce_tool_after(
             &context,
             &call,
@@ -109,6 +109,7 @@ pub(super) async fn commit(
             used,
             ToolResultTarget::Model,
             Vec::new(),
+            None,
             |_| Vec::new(),
         )
         .await;

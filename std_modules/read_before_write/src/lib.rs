@@ -3,18 +3,15 @@
 //! A Sakana Code WASM middleware component (`sakanacode:middleware` world) that keeps the
 //! model from replacing a file it has never looked at. It runs at two hooks:
 //!
-//! - `tool.after_execute`: remember every path a read, a write, an edit or a
-//!   patch touched. A read that came back "no such file" counts too: the
-//!   model now knows the path is empty.
-//! - `tool.before_execute`: when a call would replace a whole file
-//!   (`write_file`, a patch's `*** Add File:`, the destination of a move) and
-//!   the target is on disk but this session never touched it, return
-//!   `tool.decision: deny` with a reason that tells the model to read it first.
+//! - A genuine, complete native read on the final immutable after hook can
+//!   establish replacement credit for its path. Partial/unknown reads and
+//!   legacy touches do not. Other explicitly configured readers are cooperative.
+//! - Whole-file writes, patch adds and move destinations require credit for
+//!   existing or uninspectable files. Visible missing files can be created;
+//!   anchored edits and deletions retain their own ordinary behavior.
 //!
-//! Nothing else is gated. An in-place edit (`edit_file`, a patch's
-//! `*** Update File:`) verifies its own anchors, a deletion names what it
-//! removes, and a file the session read or wrote is the session's to rewrite:
-//! whether it changed since is not tracked.
+//! This cooperative guard neither binds file identity nor tracks later changes;
+//! it does not provide compare-and-swap or data-loss prevention.
 //!
 //! A deny is a teaching device, not a wall: the host turns the reason into the
 //! tool result the model sees, so the next turn can read the file and retry.
@@ -37,7 +34,7 @@ use bindings::Guest;
 use std::collections::BTreeMap;
 
 use sakanacode_sdk::scoped_fs::resolve;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// Middleware plugin API string every response must carry.
@@ -86,6 +83,11 @@ struct Payload {
     capabilities: Vec<String>,
     #[serde(default)]
     success: bool,
+    /// A host-projected observation on the immutable after payload only. Never
+    /// inspect tool_input, result text or a tool's self-declared capabilities
+    /// for this value. A future/absent value never grants full credit.
+    #[serde(default)]
+    native_file_read_observation: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -140,24 +142,49 @@ impl Default for Parameters {
             ],
             absent_result_markers: vec!["(os error 2)".to_owned(), "(os error 3)".to_owned()],
             max_tracked_files: 128,
-            unread_message: format!(
-                "{PATH_PLACEHOLDER} exists but has not been read in this session. \
-                 Read it first, then write it with the content you intend to keep. \
-                 The write was not performed."
-            ),
-            unverifiable_message: format!(
-                "{PATH_PLACEHOLDER} lies outside the workspace, where existing content \
-                 cannot be checked, so writing it might discard something. Read it first: \
-                 whether it comes back with content or as missing, the write will then go \
-                 through. The write was not performed."
-            ),
+            unread_message: format!("{PATH_PLACEHOLDER} exists but has not been read in full in this session. Read the complete file first, then write it with the content you intend to keep. The write was not performed."),
+            unverifiable_message: format!("{PATH_PLACEHOLDER} lies outside the workspace, where existing content cannot be checked. Read the complete file first. The write was not performed."),
         }
     }
 }
 
-/// The module's persistent state: every path this session read or wrote, keyed
-/// by absolute path, with the time it was last touched.
-type Known = BTreeMap<String, u64>;
+/// V1 timestamps represented any touch. They must never become full reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Credit {
+    Full,
+    Cooperative,
+    Incomplete,
+    Legacy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+struct Sighting {
+    at: u64,
+    credit: Credit,
+}
+
+type Known = BTreeMap<String, Sighting>;
+
+#[derive(Deserialize, Serialize)]
+struct StateV2 {
+    version: u8,
+    entries: Known,
+}
+
+#[derive(Clone, Copy)]
+enum Observation {
+    Full,
+    Incomplete,
+    CustomRead,
+    Touch,
+}
+
+fn permits_replacement(known: &Known, path: &str) -> bool {
+    known
+        .get(path)
+        .is_some_and(|entry| matches!(entry.credit, Credit::Full | Credit::Cooperative))
+}
 
 struct Component;
 
@@ -234,7 +261,10 @@ fn handle_before_execute(event: &Envelope, parameters: &Parameters) -> String {
     }
 
     let known = load_known();
-    for path in targets.iter().filter(|path| !known.contains_key(*path)) {
+    for path in targets
+        .iter()
+        .filter(|path| !permits_replacement(&known, path))
+    {
         let target = inspect(path, &event.runtime);
         if let Some(reason) = deny_reason(path, target, parameters) {
             host::log(
@@ -346,24 +376,93 @@ fn patch_ops(patch: &str) -> Vec<PatchOp> {
 
 /// Remember every path a finished call touched.
 fn handle_after_execute(event: &Envelope, parameters: &Parameters) -> String {
-    let touched = touched_paths(&event.payload, &event.runtime.cwd, parameters);
-    if touched.is_empty() {
+    let name = &event.payload.tool_name;
+    if ![
+        &parameters.read_tools,
+        &parameters.write_tools,
+        &parameters.edit_tools,
+        &parameters.patch_tools,
+    ]
+    .iter()
+    .any(|tools| tools.contains(name))
+    {
         return empty_response(&event.invocation_id);
     }
     let mut known = load_known();
-    for path in touched {
-        remember(
-            &mut known,
-            path,
-            event.timestamp_ms,
-            parameters.max_tracked_files,
-        );
+    if record_observation(
+        &mut known,
+        &event.payload,
+        &event.runtime.cwd,
+        event.timestamp_ms,
+        parameters,
+    ) {
+        save_known(known);
     }
-    save_known(&known);
     empty_response(&event.invocation_id)
 }
 
-/// Every path a finished call makes known to the session: the file a read
+fn record_observation(
+    known: &mut Known,
+    payload: &Payload,
+    cwd: &str,
+    at: u64,
+    parameters: &Parameters,
+) -> bool {
+    let cap = parameters.max_tracked_files;
+    if payload.tool_name == "read_file" && parameters.read_tools.contains(&payload.tool_name) {
+        // Native read_file consumes only its path argument. Never give a
+        // configured path alias (ignored by the native tool) its full credit.
+        let Ok(arguments) = serde_json::from_str::<Value>(&payload.tool_input) else {
+            return false;
+        };
+        let Some(raw) = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+        else {
+            return false;
+        };
+        let path = resolve(cwd, raw);
+        let names = named_paths(&payload.tool_input, cwd, &parameters.path_keys);
+        let single_matching_name = names.len() == 1 && names[0] == path;
+        let obs = if single_matching_name
+            && payload.success
+            && payload.native_file_read_observation.as_deref() == Some("full")
+        {
+            Observation::Full
+        } else {
+            // Unknown values, same-name shadows, failed, transformed or
+            // shortened reads all withhold replacement credit. A not-found
+            // message does not attest a native file's absence.
+            Observation::Incomplete
+        };
+        remember(known, path, at, cap, obs);
+        return true;
+    }
+    let paths = touched_paths(payload, cwd, parameters);
+    if paths.is_empty() {
+        return false;
+    }
+    let obs = if parameters.read_tools.contains(&payload.tool_name)
+        && ![
+            &parameters.write_tools,
+            &parameters.edit_tools,
+            &parameters.patch_tools,
+        ]
+        .iter()
+        .any(|tools| tools.contains(&payload.tool_name))
+    {
+        Observation::CustomRead
+    } else {
+        Observation::Touch
+    };
+    for path in paths {
+        remember(known, path, at, cap, obs);
+    }
+    true
+}
+
+/// Candidate paths only, not authorization. Includes the file a read
 /// showed or found missing, the file a write or an edit left behind, and
 /// every file a patch named — a deleted or moved-away path included, since
 /// the session knows what became of it.
@@ -426,19 +525,28 @@ fn deny_reason(path: &str, target: Target, parameters: &Parameters) -> Option<St
 
 /// Mark `path` as known, then drop the oldest entries beyond the cap so the
 /// state stays under the host's per-module byte limit.
-fn remember(known: &mut Known, path: String, at_ms: u64, max_tracked_files: usize) {
-    known.insert(path, at_ms);
-    let max = max_tracked_files.max(1);
-    if known.len() <= max {
-        return;
-    }
-    let mut by_age = known
-        .iter()
-        .map(|(path, at_ms)| (*at_ms, path.clone()))
-        .collect::<Vec<_>>();
-    by_age.sort();
-    for (_, path) in by_age.iter().take(known.len() - max) {
-        known.remove(path);
+fn remember(known: &mut Known, path: String, at: u64, max_tracked_files: usize, obs: Observation) {
+    let previous = known.get(&path).map(|entry| entry.credit);
+    let credit = match obs {
+        Observation::Full => Credit::Full,
+        Observation::Incomplete => Credit::Incomplete,
+        Observation::CustomRead if previous == Some(Credit::Incomplete) => Credit::Incomplete,
+        Observation::CustomRead => Credit::Cooperative,
+        // An anchored edit, patch or successful write does not prove a full
+        // native read. Do not open a new path or clear a pending restriction.
+        Observation::Touch => match previous {
+            Some(credit) => credit,
+            None => return,
+        },
+    };
+    known.insert(path, Sighting { at, credit });
+    let max = max_tracked_files.clamp(1, 1024);
+    if known.len() > max {
+        let mut oldest: Vec<_> = known.iter().map(|(k, v)| (v.at, k.clone())).collect();
+        oldest.sort_unstable();
+        for (_, key) in oldest.into_iter().take(known.len() - max) {
+            known.remove(&key);
+        }
     }
 }
 
@@ -546,18 +654,53 @@ fn parent_of(path: &str) -> Option<&str> {
     (parent.len() < path.len()).then_some(parent)
 }
 
-fn load_known() -> Known {
-    serde_json::from_str(&host::get_state()).unwrap_or_default()
+fn decode_known(raw: &str) -> Known {
+    if let Ok(state) = serde_json::from_str::<StateV2>(raw) {
+        return if state.version == 2 {
+            state.entries
+        } else {
+            Known::new()
+        };
+    }
+    serde_json::from_str::<BTreeMap<String, u64>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(path, at)| {
+            (
+                path,
+                Sighting {
+                    at,
+                    credit: Credit::Legacy,
+                },
+            )
+        })
+        .collect()
 }
 
-fn save_known(known: &Known) {
-    match serde_json::to_string(known) {
-        Ok(state_json) => host::set_state(&state_json),
-        Err(error) => host::log(
-            "warn",
-            &format!("read_before_write: cannot serialize state: {error}"),
-        ),
+fn load_known() -> Known {
+    decode_known(&host::get_state())
+}
+
+fn encode_known(known: Known) -> String {
+    let mut state = StateV2 {
+        version: 2,
+        entries: known,
+    };
+    // The host refuses oversized state without replacing the previous value:
+    // that must not resurrect a Full credit which this read just revoked.
+    // Fall back to an empty state rather than repeatedly serializing large
+    // tables; absence cannot authorize an existing file.
+    match serde_json::to_string(&state) {
+        Ok(text) if text.len() <= 60 * 1024 => text,
+        _ => {
+            state.entries.clear();
+            serde_json::to_string(&state).expect("an empty state is serializable")
+        }
     }
+}
+
+fn save_known(known: Known) {
+    host::set_state(&encode_known(known));
 }
 
 #[cfg(test)]
@@ -574,6 +717,7 @@ mod tests {
             tool_input: tool_input.to_owned(),
             tool_result: String::new(),
             capabilities: Vec::new(),
+            native_file_read_observation: None,
             success,
         }
     }
@@ -771,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_writes_and_edits_make_a_path_known() {
+    fn reads_writes_and_edits_classify_candidate_paths() {
         let p = parameters();
         let touched = |payload: &Payload| touched_paths(payload, "/work", &p);
         let known = ["/work/a.txt"];
@@ -855,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn a_successful_patch_makes_every_file_it_names_known() {
+    fn a_successful_patch_names_candidate_paths() {
         let p = parameters();
         let patch = "*** Begin Patch\n*** Add File: n.txt\n+x\n+y\n*** Update File: a.py\n*** Move to: b.py\n@@\n-x\n+y\n*** Update File: c.py\n@@\n-q\n+r\n*** Delete File: d.txt\n*** End Patch";
         assert_eq!(
@@ -1019,15 +1163,98 @@ mod tests {
     #[test]
     fn remember_refreshes_an_entry_and_drops_the_oldest_beyond_the_cap() {
         let mut known = Known::new();
-        remember(&mut known, "/a".to_owned(), 1, 2);
-        remember(&mut known, "/b".to_owned(), 2, 2);
-        remember(&mut known, "/a".to_owned(), 3, 2);
+        remember(&mut known, "/a".to_owned(), 1, 2, Observation::Full);
+        remember(&mut known, "/b".to_owned(), 2, 2, Observation::Full);
+        remember(&mut known, "/a".to_owned(), 3, 2, Observation::Full);
         assert_eq!(known.len(), 2);
-        assert_eq!(known["/a"], 3);
+        assert_eq!(known["/a"].at, 3);
 
-        remember(&mut known, "/c".to_owned(), 4, 2);
+        remember(&mut known, "/c".to_owned(), 4, 2, Observation::Full);
         // "/b" was touched longest ago and is the one evicted.
         assert_eq!(known.keys().collect::<Vec<_>>(), ["/a", "/c"]);
+    }
+
+    #[test]
+    fn full_read_then_partial_revokes_whole_replacement_but_not_anchored_edits_or_creation() {
+        let p = parameters();
+        let mut known = Known::new();
+        let mut read = payload("read_file", r#"{"path":"a","limit":1}"#, true);
+        let write = payload("write_file", r#"{"path":"a","content":"z"}"#, true);
+        let edit = payload("edit_file", r#"{"file_path":"a"}"#, true);
+        let targets = overwrite_targets(&write, "/work", &p);
+        assert_eq!(targets, ["/work/a"]);
+        for (value, permitted) in [
+            (Some("full"), true),
+            (Some("partial"), false),
+            (None, false),
+            (Some("future"), false),
+            (Some("full"), true),
+        ] {
+            read.native_file_read_observation = value.map(str::to_owned);
+            assert!(record_observation(&mut known, &read, "/work", 1, &p));
+            assert_eq!(permits_replacement(&known, &targets[0]), permitted);
+        }
+        // Not-found text on an unsuccessful native read is not host proof.
+        read.success = false;
+        read.tool_result = "not found (os error 2)".into();
+        record_observation(&mut known, &read, "/work", 2, &p);
+        assert!(!permits_replacement(&known, &targets[0]));
+        assert!(deny_reason(&targets[0], Target::Present, &p).is_some());
+        assert!(deny_reason(&targets[0], Target::Missing, &p).is_none());
+        assert!(overwrite_targets(&edit, "/work", &p).is_empty());
+        record_observation(&mut known, &edit, "/work", 3, &p);
+        assert!(!permits_replacement(&known, &targets[0]));
+    }
+
+    #[test]
+    fn native_credit_is_not_a_tool_argument_or_a_path_alias() {
+        let p = parameters();
+        let mut known = Known::new();
+        let read = payload(
+            "read_file",
+            r#"{"path":"a","native_file_read_observation":"full"}"#,
+            true,
+        );
+        record_observation(&mut known, &read, "/work", 1, &p);
+        assert!(!permits_replacement(&known, "/work/a"));
+        let mut read = payload("read_file", r#"{"path":"a","file_path":"b"}"#, true);
+        read.native_file_read_observation = Some("full".into());
+        record_observation(&mut known, &read, "/work", 2, &p);
+        assert!(!permits_replacement(&known, "/work/a"));
+        assert!(!permits_replacement(&known, "/work/b"));
+    }
+
+    #[test]
+    fn legacy_credit_is_not_promoted_and_custom_reads_cannot_clear_native_incomplete() {
+        let mut p = parameters();
+        p.read_tools.push("other_read".into());
+        let mut known = decode_known(r#"{"/work/a":14}"#);
+        assert!(!permits_replacement(&known, "/work/a"));
+        let custom = payload("other_read", r#"{"path":"a"}"#, true);
+        record_observation(&mut known, &custom, "/work", 15, &p);
+        assert_eq!(known["/work/a"].credit, Credit::Cooperative);
+        let native = payload("read_file", r#"{"path":"a"}"#, true);
+        record_observation(&mut known, &native, "/work", 16, &p);
+        record_observation(&mut known, &custom, "/work", 17, &p);
+        let roundtrip = decode_known(&encode_known(known));
+        assert_eq!(roundtrip["/work/a"].credit, Credit::Incomplete);
+        assert!(!permits_replacement(&roundtrip, "/work/a"));
+    }
+
+    #[test]
+    fn oversized_state_falls_back_to_no_credit() {
+        let mut known = Known::new();
+        remember(&mut known, "/work/a".into(), 1, 128, Observation::Full);
+        remember(
+            &mut known,
+            "p".repeat(70 * 1024),
+            2,
+            128,
+            Observation::Incomplete,
+        );
+        let encoded = encode_known(known);
+        assert!(encoded.len() < 64 * 1024);
+        assert!(!permits_replacement(&decode_known(&encoded), "/work/a"));
     }
 
     /// Which editing tools a deployment offers is its own choice — each dialect
