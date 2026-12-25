@@ -276,6 +276,12 @@ impl Record {
     }
 }
 
+/// The TUI may redirect stderr to the same full filesystem as the transcript.
+/// A failed diagnostic must not unwind a turn or poison the writer mutex.
+pub(crate) fn diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
 /// Append-only writer for one session's transcript.
 ///
 /// The open handle holds an exclusive lock on the file until it is dropped,
@@ -327,7 +333,10 @@ impl Transcript {
             Err(error) => {
                 let path = session_file_path(cwd, session_id);
                 if let TryLockError::Error(e) = &error {
-                    eprintln!("sakanacode: transcript open {}: {e}", path.display());
+                    diagnostic(format_args!(
+                        "sakanacode: transcript open {}: {e}",
+                        path.display()
+                    ));
                 }
                 Self {
                     writer: Mutex::new(Writer {
@@ -491,7 +500,7 @@ impl Transcript {
         let mut line = match encoded {
             Ok(line) => line,
             Err(e) => {
-                eprintln!("sakanacode: transcript encode failed: {e}");
+                diagnostic(format_args!("sakanacode: transcript encode failed: {e}"));
                 self.writer.lock().unwrap().complete_len = None;
                 return false;
             }
@@ -502,7 +511,10 @@ impl Transcript {
         let written = writer.file.as_mut().is_some_and(|file| {
             file.write_all(line.as_bytes())
                 .inspect_err(|e| {
-                    eprintln!("sakanacode: transcript write {}: {e}", self.path.display());
+                    diagnostic(format_args!(
+                        "sakanacode: transcript write {}: {e}",
+                        self.path.display()
+                    ));
                 })
                 .is_ok()
         });
@@ -527,7 +539,10 @@ impl Transcript {
             .is_some_and(|file| {
                 file.sync_data()
                     .inspect_err(|e| {
-                        eprintln!("sakanacode: transcript sync {}: {e}", self.path.display());
+                        diagnostic(format_args!(
+                            "sakanacode: transcript sync {}: {e}",
+                            self.path.display()
+                        ));
                     })
                     .is_ok()
             })
@@ -1287,6 +1302,136 @@ pub(crate) fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise both failures inside the real append path without filling a disk
+    /// or changing the test runner's stderr. Linux can simulate ENOSPC for both
+    /// writes; elsewhere a read-only transcript and closed pipe model I/O failure.
+    #[test]
+    fn failed_append_with_unwritable_stderr() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "OMS_TEST_FAILED_APPEND_WITH_UNWRITABLE_STDERR";
+        const READY: &str = "OMS_APPEND_FIXTURE_READY";
+        const PRINT_PANIC: &str = "OMS_APPEND_STDERR_PANIC";
+        const COMPLETE: &str = "OMS_APPEND_FIXTURE_COMPLETE";
+        if std::env::var_os(CHILD).is_some() {
+            // A broken fixture must not turn this regression into a false green.
+            let probe = std::io::stderr().write_all(b"probe");
+            #[cfg(target_os = "linux")]
+            assert_eq!(probe.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+            #[cfg(not(target_os = "linux"))]
+            assert!(probe.is_err());
+
+            #[cfg(target_os = "linux")]
+            let mut file = OpenOptions::new().write(true).open("/dev/full").unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let mut file = File::open(temp.path()).unwrap();
+            let probe = file.write_all(b"probe");
+            #[cfg(target_os = "linux")]
+            assert_eq!(probe.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+            #[cfg(not(target_os = "linux"))]
+            assert!(probe.is_err());
+
+            let tx = Transcript {
+                writer: Mutex::new(Writer {
+                    file: Some(file),
+                    complete_len: Some(0),
+                }),
+                path: PathBuf::from("synthetic-session.jsonl"),
+                in_use: false,
+            };
+            let record = Record::message(Message::user("fixture"));
+            // The test harness may have printed its heading without a newline.
+            let mark = |marker| {
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "\n{marker}").unwrap();
+                out.flush().unwrap();
+            };
+            mark(READY);
+            let written = match catch_unwind(AssertUnwindSafe(|| tx.append(&record))) {
+                Ok(written) => written,
+                Err(payload) => {
+                    // A red baseline must be a panic from the actual stderr
+                    // diagnostic, not an unrelated failure during setup.
+                    let message = payload
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied());
+                    if message.is_some_and(|s| s.starts_with("failed printing to stderr:")) {
+                        mark(PRINT_PANIC);
+                    }
+                    panic!("transcript append panicked");
+                }
+            };
+            assert!(!written);
+            assert_eq!(tx.writer.lock().unwrap().complete_len, None);
+            mark(COMPLETE);
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        let sink = Stdio::from(OpenOptions::new().write(true).open("/dev/full").unwrap());
+        #[cfg(not(target_os = "linux"))]
+        let sink = {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            Stdio::from(writer)
+        };
+        // A disposable file avoids blocking on a full stdout pipe while
+        // polling, and avoids needing to manipulate the parent's stderr.
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let fixture_dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        #[cfg(windows)]
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        let mut child = command
+            .args([
+                "--exact",
+                "transcript::tests::failed_append_with_unwritable_stderr",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TMPDIR", fixture_dir.path())
+            .env("TMP", fixture_dir.path())
+            .env("TEMP", fixture_dir.path())
+            .stdout(output.reopen().unwrap())
+            .stderr(sink)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    child.wait().unwrap();
+                    panic!("isolated append fixture failed to exit before deadline");
+                }
+            }
+        };
+        let stdout = std::fs::read_to_string(output.path()).unwrap();
+        let has_marker = |marker| stdout.lines().any(|line| line == marker);
+        assert!(has_marker(READY), "isolated append fixture did not initialize");
+        assert!(
+            !has_marker(PRINT_PANIC),
+            "reproduced append panic while printing to unwritable stderr"
+        );
+        assert!(
+            status.success() && has_marker(COMPLETE) && stdout.contains("1 passed"),
+            "isolated append fixture did not complete"
+        );
+    }
 
     /// A second handle on a held session never writes, so two processes can
     /// not interleave one log; the lock goes with the first handle.

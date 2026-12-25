@@ -410,10 +410,10 @@ impl Session {
                 Err(_) if !path.exists() => (Vec::new(), Vec::new(), VecDeque::new()),
                 // Exists but unreadable (corrupt/partial write): log, don't silently drop.
                 Err(e) => {
-                    eprintln!(
+                    transcript::diagnostic(format_args!(
                         "sakanacode: unreadable transcript {}: {e:#}; starting fresh",
                         path.display()
-                    );
+                    ));
                     (Vec::new(), Vec::new(), VecDeque::new())
                 }
             };
@@ -2742,7 +2742,9 @@ pub(crate) fn rebuild_timed(records: Vec<Record>) -> Vec<(u64, Message)> {
             // An empty replacement would wipe history; ignore it (the constructor
             // rejects empties, but a hand-edited log could carry one).
             Record::Compaction { replacement, .. } if replacement.is_empty() => {
-                eprintln!("sakanacode: compaction record has empty replacement; ignoring");
+                transcript::diagnostic(format_args!(
+                    "sakanacode: compaction record has empty replacement; ignoring"
+                ));
             }
             Record::Compaction {
                 ts,
