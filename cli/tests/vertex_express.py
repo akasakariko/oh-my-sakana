@@ -3,6 +3,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,22 @@ class Vertex(ModelAPI):
                 assert req["generationConfig"]["thinkingConfig"]["thinkingLevel"] == s.expected_effort
             assert any(d["name"] == "read_file" for t in req["tools"] for d in t["functionDeclarations"])
             assert "messages" not in req and "input" not in req
+            if s.cancel:
+                assert len(req["contents"]) == 1 and req["contents"][0]["role"] == "user"
+                frame = {"candidates": [{"index": 0, "content": {
+                    "role": "model", "parts": [{"text": "vertex-cancelled-prefix"}]}}]}
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
+                self.wfile.flush()
+                s.cancel_ready.set()
+                try:
+                    if not s.cancel_release.wait(20):
+                        s.errors.append("cancellation fixture not released")
+                finally:
+                    s.cancel_done.set()
+                return
             if s.text_only:
                 chunks = [[{"text": "vertex-response-with-selected-effort"}]]
             elif s.retry_probe:
@@ -173,6 +190,32 @@ def check(binary, root, s):
     assert s.posts == [HOST, HOST] and not s.errors
     s.posts.clear()
     s.retry_probe = False
+    # Interrupt a fresh turn on the bound synthetic Express endpoint.
+    s.cancel_ready, s.cancel_release, s.cancel_done = (threading.Event() for _ in range(3))
+    s.cancel = True
+    with subprocess.Popen([binary, "--json", "--effort", "high", "--model",
+                           "vertex-express/" + MODEL, "exec", "Cancel the streamed reply."],
+                          env=env, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            assert s.cancel_ready.wait(35), "did not reach Vertex Express streaming inference"
+            proc.send_signal(signal.SIGINT)
+            output, error = proc.communicate(timeout=10)
+            rows = [json.loads(line) for line in output.splitlines()]
+            assert proc.returncode == 130 and rows[-1]["type"] == "turn.failed"
+            assert rows[-1]["error"]["message"] == "interrupted"
+            assert not any(row["type"] in ("turn.completed", "item.started", "item.completed")
+                           for row in rows)
+            assert b"vertex-cancelled-prefix" not in output
+            assert all(x.encode() not in output + error for x in (KEY, DECOY, SIGNATURE))
+        finally:
+            s.cancel_release.set()
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+    assert s.cancel_done.wait(5) and s.posts == [HOST] and not s.errors
+    s.cancel = False
+    s.posts.clear()
+
     # The number/order of other providers is not part of the UI contract.
     # Navigate by the rendered row positions, rather than hardcoding an index.
     with terminal(binary, env, work) as (send, see, _, submit, _):
@@ -216,6 +259,7 @@ if __name__ == "__main__":
             s.posts, s.errors, s.status, s.resume = [], [], None, False
             s.retry_probe, s.retry_payload = False, None
             s.text_only, s.expected_effort = False, "HIGH"
+            s.cancel = False
             threading.Thread(target=s.serve_forever, daemon=True).start()
             try:
                 check(str(Path(sys.argv[1]).resolve()), root, s)
