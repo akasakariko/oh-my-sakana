@@ -210,9 +210,9 @@ pub enum Command {
     },
     /// Check the model endpoint, authentication, and workspace.
     Doctor,
-    /// Update this prebuilt OMS binary from the latest stable GitHub Release.
+    /// Update prebuilt Stable OMS or inspect release metadata.
     Update {
-        /// Show installed and latest versions without downloading or installing an archive.
+        /// Show update status without installing; Nightly-stamped builds require --channel to query metadata.
         #[arg(long)]
         check: bool,
         /// Inspect latest metadata for this channel without switching, downloading, or installing.
