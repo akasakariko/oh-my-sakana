@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,23 @@ class Gemini(ModelAPI):
             elif s.phase not in ("interactive", "invalid-effort"):
                 assert request["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "HIGH"
             rows = request["contents"]
+            if s.phase == "cancel":
+                s.cancel_posts += 1
+                assert len(rows) == 1 and rows[0]["role"] == "user"
+                frame = {"candidates": [{"index": 0, "content": {
+                    "role": "model", "parts": [{"text": "gemini-cancelled-prefix"}]}}]}
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
+                self.wfile.flush()
+                s.cancel_ready.set()
+                try:
+                    if not s.cancel_release.wait(20):
+                        s.errors.append("cancellation fixture not released")
+                finally:
+                    s.cancel_done.set()
+                return
             if s.phase == "tool":
                 assert len(rows) == 1 and rows[0]["role"] == "user"
                 parts = CALLS
@@ -174,6 +192,32 @@ def exercise(binary, root, s):
         assert failed.returncode != 0 and s.error_posts == 1 and not s.errors
         assert f"api error {status}".encode() in data
         assert all(x.encode() not in data for x in (PRIMARY, ALIAS, OPAQUE, "auth error fixture"))
+
+    # Interrupt a fresh turn at the same synthetic AI Studio endpoint.
+    s.cancel_ready, s.cancel_release, s.cancel_done = (threading.Event() for _ in range(3))
+    s.cancel_posts = 0
+    s.phase = "cancel"
+    with subprocess.Popen([binary, "--json", "--effort", "high", "--model", MODEL,
+                           "exec", "Cancel the streamed reply."], env=env, cwd=work,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            assert s.cancel_ready.wait(35), "did not reach AI Studio streaming inference"
+            proc.send_signal(signal.SIGINT)
+            output, error = proc.communicate(timeout=10)
+            rows = [json.loads(line) for line in output.splitlines()]
+            assert proc.returncode == 130 and rows[-1]["type"] == "turn.failed"
+            assert rows[-1]["error"]["message"] == "interrupted"
+            assert not any(row["type"] in ("turn.completed", "item.started", "item.completed")
+                           for row in rows)
+            assert b"gemini-cancelled-prefix" not in output
+            assert all(x.encode() not in output + error for x in
+                       (PRIMARY, ALIAS, OPAQUE, env["OPENAI_API_KEY"]))
+        finally:
+            s.cancel_release.set()
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+    assert s.cancel_done.wait(5) and s.cancel_posts == 1 and not s.errors
 
     # Inspect the displayed selection rather than assuming an index that moves
     # whenever another provider gets added to /login.
