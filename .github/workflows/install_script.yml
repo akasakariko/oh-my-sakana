@@ -97,7 +97,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 4
+          fetch-depth: 5
       - uses: dtolnay/rust-toolchain@stable
       - name: Install sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -159,30 +159,51 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'channel witness source preflight failed' }
           Package-Oms (Build-Oms '0.0.11') "$web/download/v0.0.11"
 
-          $updater = 'cli/src/update.rs'
-          $source = Get-Content -Raw $updater
+          # Work with exact bytes at absolute filesystem paths. PowerShell's
+          # Set-Content provider-specific -Encoding/-NoNewline parameters failed
+          # in the native diagnostic; avoid provider writes for these fixtures.
+          $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+          $updater = (Resolve-Path -LiteralPath 'cli/src/update.rs').ProviderPath
+          $updaterOriginal = [System.IO.File]::ReadAllBytes($updater)
+          $updaterHash = (Get-FileHash -LiteralPath $updater -Algorithm SHA256).Hash
+          $source = $utf8.GetString($updaterOriginal)
           foreach ($pair in @(
             @('https://api.github.com/repos/akasakariko/oh-my-sakana/releases/latest', "$url/latest"),
             @('https://github.com/akasakariko/oh-my-sakana/releases/download', "$url/download"),
             @('.https_only(true)', '.https_only(false)'))) {
-            if (($source.Split($pair[0]).Count - 1) -ne 1) { throw "fixture substitution not unique: $($pair[0])" }
+            if ([regex]::Matches($source, [regex]::Escape($pair[0])).Count -ne 1) { throw "fixture substitution not unique: $($pair[0])" }
             $source = $source.Replace($pair[0], $pair[1])
           }
-          $releases = 'cli/src/update/releases.rs'
-          $releaseSource = Get-Content -Raw $releases
+          $releases = (Resolve-Path -LiteralPath 'cli/src/update/releases.rs').ProviderPath
+          $releasesOriginal = [System.IO.File]::ReadAllBytes($releases)
+          $releasesHash = (Get-FileHash -LiteralPath $releases -Algorithm SHA256).Hash
+          $releaseSource = $utf8.GetString($releasesOriginal)
           $releaseFeed = 'https://api.github.com/repos/akasakariko/oh-my-sakana/releases'
-          if (($releaseSource.Split($releaseFeed).Count - 1) -ne 1) { throw 'fixture release feed substitution not unique' }
+          if ([regex]::Matches($releaseSource, [regex]::Escape($releaseFeed)).Count -ne 1) { throw 'fixture release feed substitution not unique' }
           $releaseSource = $releaseSource.Replace($releaseFeed, "$url/releases")
+          # Encode both replacements before changing any file; original bytes
+          # remain available even if one of the writes or the build fails.
+          $updaterFixture = $utf8.GetBytes($source)
+          $releasesFixture = $utf8.GetBytes($releaseSource)
           try {
-            Set-Content -Encoding utf8 -NoNewline $updater $source
-            Set-Content -Encoding utf8 -NoNewline $releases $releaseSource
+            [System.IO.File]::WriteAllBytes($updater, $updaterFixture)
+            [System.IO.File]::WriteAllBytes($releases, $releasesFixture)
             $fixtureExe = Build-Oms '0.0.10'
             $env:OMS_WITNESS_CANDIDATE_SHA = (Get-FileHash $fixtureExe -Algorithm SHA256).Hash.ToLowerInvariant()
             Package-Oms $fixtureExe "$web/install"
           } finally {
-            git checkout -- $updater $releases
-            if ($LASTEXITCODE -ne 0) { throw 'fixture source restoration failed' }
+            try {
+              [System.IO.File]::WriteAllBytes($updater, $updaterOriginal)
+            } finally {
+              [System.IO.File]::WriteAllBytes($releases, $releasesOriginal)
+            }
+            if ((Get-FileHash -LiteralPath $updater -Algorithm SHA256).Hash -ne $updaterHash -or
+                (Get-FileHash -LiteralPath $releases -Algorithm SHA256).Hash -ne $releasesHash) {
+              throw 'fixture source restoration digest mismatch'
+            }
           }
+          python cli/tests/windows_channel_query_witness.py preflight
+          if ($LASTEXITCODE -ne 0) { throw 'channel witness source restoration preflight failed' }
           Set-Content -Encoding ascii "$web/latest" '{"tag_name":"v0.0.11","draft":false,"prerelease":false}'
 
           $server = Start-Process python -ArgumentList '-m','http.server',"$port",'--bind','127.0.0.1','--directory',$web -PassThru -WindowStyle Hidden
