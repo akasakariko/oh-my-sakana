@@ -38,6 +38,15 @@ def main():
     class Handler(SimpleHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path)
+            if (self.path == "/releases?per_page=20&page=1"
+                    and (Path(self.directory) / ".redirect-channel-query").is_file()):
+                # Only a synthetic local metadata response; the destination
+                # is the same loopback server and contains a valid result.
+                self.send_response(302)
+                self.send_header("Location", "/channel-query-redirect-target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             super().do_GET()
 
     with tempfile.TemporaryDirectory(prefix="oms-update-e2e-") as tmp:
@@ -109,6 +118,11 @@ def exercise(work, web, port, stem, asset, requests):
     replace_once(updater,
                  "https://api.github.com/repos/akasakariko/oh-my-sakana/releases/latest",
                  url + "/latest")
+    channel_query_module = cli / "src/update/releases.rs"
+    if channel_query_module.is_file():
+        replace_once(channel_query_module,
+                     "https://api.github.com/repos/akasakariko/oh-my-sakana/releases",
+                     url + "/releases")
     replace_once(updater, "https://github.com/akasakariko/oh-my-sakana/releases/download",
                  url + "/download")
     replace_once(updater, ".https_only(true)", ".https_only(false)")
@@ -119,6 +133,14 @@ def exercise(work, web, port, stem, asset, requests):
     replace_once(installer, "https://github.com/$repo/releases/latest/download", url + "/install")
     metadata = web / "latest"
     metadata.write_text(json.dumps(dict(tag_name=f"v{NEW}", draft=False, prerelease=False)))
+    nightly_rows = [
+        dict(tag_name="v99.0.0", draft=False, prerelease=False),
+        dict(tag_name="v99.0.0-nightly.20261226.1", draft=True, prerelease=True),
+        dict(tag_name="v0.0.12-nightly.20261226.9", draft=False, prerelease=True),
+        dict(tag_name="v0.0.12-nightly.20261226.10", draft=False, prerelease=True),
+    ]
+    (web / "releases").write_text(json.dumps(nightly_rows))
+    (web / "channel-query-redirect-target").write_text(json.dumps(nightly_rows))
 
     home = work / "home"
     bin_dir = home / "custom bin"
@@ -145,6 +167,68 @@ def exercise(work, web, port, stem, asset, requests):
     assert f"Installed: OMS {OLD}" in checked and f"Latest:    OMS {NEW}" in checked, checked
     assert requests == ["/latest"], requests
     assert oms.stat().st_ino == old_inode
+
+    old_bytes = oms.read_bytes()
+    old_sakana_bytes = sakana.read_bytes()
+    old_home_entries = {p.relative_to(home) for p in home.rglob("*")}
+    assert not (home / ".sakana").exists()
+
+    def assert_query_did_not_write():
+        assert oms.stat().st_ino == old_inode and oms.read_bytes() == old_bytes
+        assert sakana.read_bytes() == old_sakana_bytes
+        assert {p.relative_to(home) for p in home.rglob("*")} == old_home_entries
+        assert not (home / ".sakana").exists()
+
+    requests.clear()
+    # Same ordinary installed executable, cwd, environment, and argument
+    # vector on baseline and candidate. Capture stderr and observed GETs in
+    # the failure diagnostic to distinguish unsupported flag from setup.
+    queried_result = subprocess.run(
+        [oms, "update", "--check", "--channel", "nightly"],
+        cwd=home, env=env, text=True, capture_output=True, timeout=120)
+    assert queried_result.returncode == 0, (queried_result, list(requests))
+    queried = queried_result.stdout + queried_result.stderr
+    assert f"Installed build: OMS {OLD}" in queried, queried
+    assert "Requested channel:  nightly" in queried, queried
+    assert "Latest:    OMS 0.0.12-nightly.20261226.10" in queried, queried
+    assert "Installed channel: not verified." in queried, queried
+    assert "Query only; no channel or installation was changed." in queried, queried
+    assert "Run `oms update`" not in queried, queried
+    assert requests == ["/releases?per_page=20&page=1"], requests
+    assert_query_did_not_write()
+
+    requests.clear()
+    queried = invoke("update", "--check", "--channel", "stable")
+    assert "Requested channel:  stable" in queried and f"Latest:    OMS {NEW}" in queried, queried
+    assert requests == ["/latest"], requests
+    assert_query_did_not_write()
+
+    requests.clear()
+    invoke("update", "--channel", "nightly", success=False)
+    invoke("update", "--check", "--channel", "beta", success=False)
+    assert not requests, requests
+    assert_query_did_not_write()
+
+    # Exercise the actual ordinary CLI production client policy, not just a
+    # unit-test client that separately configures no redirects. A redirect
+    # following implementation would make a second GET and receive valid
+    # metadata; this test requires the original 302 to fail closed.
+    redirect_marker = web / ".redirect-channel-query"
+    redirect_marker.touch()
+    try:
+        requests.clear()
+        refused = invoke("update", "--check", "--channel", "nightly", success=False)
+        assert "OMS release metadata HTTP status 302" in refused, refused
+        assert requests == ["/releases?per_page=20&page=1"], requests
+        assert "Latest:" not in refused, refused
+        assert_query_did_not_write()
+    finally:
+        redirect_marker.unlink()
+
+    requests.clear()
+    assert invoke("update", "--check") == checked
+    assert requests == ["/latest"], requests
+    assert_query_did_not_write()
 
     # Even if a GitHub-like feed misclassifies an RC, it must never be fetched.
     stable_metadata = metadata.read_text()

@@ -46,6 +46,8 @@ pub fn describe() -> &'static str {
     }
 }
 
+mod releases;
+pub use releases::Channel;
 mod startup;
 pub(crate) use startup::{check_at_launch, skip_version};
 
@@ -73,7 +75,11 @@ pub(crate) fn install_notice(version: &Version, result: Result<()>) -> String {
     }
 }
 
-pub async fn update(check: bool) -> Result<()> {
+pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
+    if let Some(channel) = channel {
+        ensure!(check, "--channel requires --check");
+        return releases::explicit(channel).await;
+    }
     run(if check {
         Action::Check
     } else {

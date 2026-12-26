@@ -215,6 +215,9 @@ pub enum Command {
         /// Show installed and latest versions without downloading or installing an archive.
         #[arg(long)]
         check: bool,
+        /// Inspect latest metadata for this channel without switching, downloading, or installing.
+        #[arg(long, requires = "check", value_enum)]
+        channel: Option<crate::update::Channel>,
     },
     /// Print the official install command instead of creating a legacy managed layout.
     #[command(hide = true)]
