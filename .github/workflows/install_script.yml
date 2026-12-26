@@ -96,6 +96,8 @@ jobs:
       NO_PROXY: "127.0.0.1"
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -128,6 +130,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $env:OMS_WITNESS_STARTED = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString()
           $work = Join-Path $env:RUNNER_TEMP 'oms-windows-e2e'
           $web = Join-Path $work 'web'
           $port = 8765
@@ -152,6 +155,8 @@ jobs:
             Set-Content -Encoding ascii "$dest/oms-windows-x86_64.zip.sha256" "$hash  oms-windows-x86_64.zip"
           }
 
+          python cli/tests/windows_channel_query_witness.py preflight
+          if ($LASTEXITCODE -ne 0) { throw 'channel witness source preflight failed' }
           Package-Oms (Build-Oms '0.0.11') "$web/download/v0.0.11"
 
           $updater = 'cli/src/update.rs'
@@ -163,11 +168,20 @@ jobs:
             if (($source.Split($pair[0]).Count - 1) -ne 1) { throw "fixture substitution not unique: $($pair[0])" }
             $source = $source.Replace($pair[0], $pair[1])
           }
-          Set-Content -Encoding utf8 $updater $source
+          $releases = 'cli/src/update/releases.rs'
+          $releaseSource = Get-Content -Raw $releases
+          $releaseFeed = 'https://api.github.com/repos/akasakariko/oh-my-sakana/releases'
+          if (($releaseSource.Split($releaseFeed).Count - 1) -ne 1) { throw 'fixture release feed substitution not unique' }
+          $releaseSource = $releaseSource.Replace($releaseFeed, "$url/releases")
           try {
-            Package-Oms (Build-Oms '0.0.10') "$web/install"
+            Set-Content -Encoding utf8 -NoNewline $updater $source
+            Set-Content -Encoding utf8 -NoNewline $releases $releaseSource
+            $fixtureExe = Build-Oms '0.0.10'
+            $env:OMS_WITNESS_CANDIDATE_SHA = (Get-FileHash $fixtureExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            Package-Oms $fixtureExe "$web/install"
           } finally {
-            git checkout -- $updater
+            git checkout -- $updater $releases
+            if ($LASTEXITCODE -ne 0) { throw 'fixture source restoration failed' }
           }
           Set-Content -Encoding ascii "$web/latest" '{"tag_name":"v0.0.11","draft":false,"prerelease":false}'
 
@@ -219,3 +233,8 @@ jobs:
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
+
+          # Only this isolated diagnostic branch runs the paired query witness.
+          # Keep all ordinary installer/upgrade assertions above unchanged.
+          python cli/tests/windows_channel_query_witness.py witness
+          if ($LASTEXITCODE -ne 0) { throw 'native Windows channel witness inconclusive or failed' }
