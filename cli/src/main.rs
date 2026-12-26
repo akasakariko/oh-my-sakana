@@ -113,7 +113,9 @@ fn main() -> Result<()> {
                 args.json,
             ));
         }
-        Some(Command::Update { check }) => return runtime.block_on(update::update(check)),
+        Some(Command::Update { check, channel }) => {
+            return runtime.block_on(update::update(check, channel))
+        }
         Some(Command::Install) => {
             println!("Install OMS with:\n  {}", update::INSTALL_HINT);
             return Ok(());
