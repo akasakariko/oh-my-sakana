@@ -294,6 +294,24 @@ documents streaming and function calls with this model. See the
 [model card](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)
 for the supported low, medium, and high thinking levels.
 
+### Vertex Express smoke test
+
+Use a new disposable project directory containing only a non-sensitive
+`cloud-note.txt` fixture (for example, the text `Vertex Express smoke fixture`).
+Use the Vertex Express configuration described above. These commands are a
+manual live-inference smoke test, not an offline test; they may incur charges.
+
+```sh
+oms --json --effort high --model vertex-express/gemini-3.8-flash exec 'Read cloud-note.txt and summarize it.'
+oms --json --effort medium exec --resume SESSION_ID 'What did cloud-note.txt contain?'
+```
+
+Check that the first run completes a read tool call and returns a reply about
+the fixture. Replace `SESSION_ID` in the second command with the `thread_id`
+from the first run's `thread.started` JSON event. Run the follow-up from the
+same directory with the same provider configuration and check that it
+continues the recorded conversation under the same session ID.
+
 Amazon Bedrock API-key profiles: [regional setup, model selection, and smoke test](BEDROCK.md).
 
 For xAI, Mistral, Groq, NVIDIA NIM and Azure OpenAI, see [Direct API providers](DIRECT_API_PROVIDERS.md).
