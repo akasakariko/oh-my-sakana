@@ -210,11 +210,17 @@ pub enum Command {
     },
     /// Check the model endpoint, authentication, and workspace.
     Doctor,
-    /// Update this prebuilt OMS binary from the latest stable GitHub Release.
+    /// Check the current release channel or update a prebuilt Stable OMS binary.
     Update {
-        /// Show installed and latest versions without downloading or installing an archive.
+        /// Show the current channel, installed version and newest version on that channel without installing.
         #[arg(long)]
         check: bool,
+        /// Query this release channel without changing the installed or configured channel.
+        #[arg(long, requires = "check", value_enum)]
+        channel: Option<crate::update::Channel>,
+        /// Verify official candidate release/asset metadata only (no archive download or install).
+        #[arg(long, requires_all = ["check", "channel"])]
+        verify_metadata: bool,
     },
     /// Print the official install command instead of creating a legacy managed layout.
     #[command(hide = true)]

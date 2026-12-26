@@ -13,6 +13,24 @@ pub(crate) fn check_at_launch(enabled: bool) -> Option<oneshot::Receiver<Version
     let (mut tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let check = async {
+            #[cfg(unix)]
+            {
+                let executable = std::env::current_exe().ok()?;
+                // The TUI offers only the Stable installer hint. Do not
+                // show it for managed Nightly or unreadable/ambiguous state.
+                // A matching official companion requires hashing the bounded
+                // held member. Do not block an async UI worker on local I/O.
+                // Unmanaged/legacy observations do not read executable bytes.
+                let stamp = installed.clone();
+                let channel = tokio::task::spawn_blocking(move || {
+                    unix_runtime::Managed::check_channel(&executable, &stamp)
+                })
+                .await
+                .ok()?;
+                if !allows_stable_hint(channel) {
+                    return None;
+                }
+            }
             // Never follow release metadata redirects during an unsolicited check.
             let client = release_client()
                 .redirect(reqwest::redirect::Policy::none())
@@ -54,4 +72,25 @@ pub(crate) fn skip_version(version: &Version) -> Result<()> {
     writeln!(tmp, "{version}")?;
     tmp.persist(dir.join(SKIPPED))?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn allows_stable_hint(channel: Result<Option<&str>>) -> bool {
+    matches!(channel, Ok(None | Some("stable")))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::allows_stable_hint;
+
+    #[test]
+    fn automatic_startup_stable_hint_requires_stable_or_unmanaged_state() {
+        assert!(allows_stable_hint(Ok(None)));
+        assert!(allows_stable_hint(Ok(Some("stable"))));
+        assert!(!allows_stable_hint(Ok(Some("nightly"))));
+        assert!(!allows_stable_hint(Ok(Some("unknown"))));
+        assert!(!allows_stable_hint(Err(anyhow::anyhow!(
+            "unreadable receipt"
+        ))));
+    }
 }
