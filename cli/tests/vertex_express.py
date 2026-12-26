@@ -120,7 +120,8 @@ def check(binary, root, s):
     work = root / "project"
     for p in (home, cfg, work):
         p.mkdir()
-    (cfg / "providers.json").write_text(json.dumps({"providers": [{"builtin": "vertex-express"}]}))
+    (cfg / "providers.json").write_text(json.dumps({"providers": [
+        {"builtin": "vertex-express"}, {"builtin": "gemini"}]}))
     (work / "cloud-note.txt").write_text(RESULT)
     env = {"PATH": os.defpath, "HOME": str(home), "TERM":"xterm-256color", "SAKANA_HOME": str(cfg),
            "XDG_CACHE_HOME": os.environ.get("OMS_TEST_WASM_CACHE", str(root / "cache")),
@@ -151,6 +152,15 @@ def check(binary, root, s):
     rc, output = run(env, MODEL, "medium", resume=sid)
     assert rc == 0 and b"vertex-resumed-history" in output, (rc, s.posts, s.errors, output[-1500:])
     assert s.posts == [HOST] * 3 and not s.errors
+
+    # Both Google profiles offer this same model ID and key header. The new
+    # process's AI Studio default must not redirect the saved Vertex turn.
+    rc, output = run(dict(env, SAKANA_PROVIDER="gemini"), MODEL, "medium", resume=sid)
+    assert rc == 0 and b"vertex-resumed-history" in output, (rc, s.posts, s.errors, output[-1500:])
+    assert s.posts == [HOST] * 4 and not s.errors
+    resumed = next(json.loads(line)["thread_id"] for line in output.splitlines()
+                   if line.startswith(b"{") and json.loads(line).get("type") == "thread.started")
+    assert resumed == sid
     s.resume = False
     s.expected_effort = "HIGH"
     s.posts.clear()
