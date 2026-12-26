@@ -244,6 +244,7 @@ fn serialize_parameters(
 pub struct Impl {
     manifest: Arc<WasmMiddlewareManifest>,
     parameter_overrides: BTreeMap<String, toml::Value>,
+    parameters_known: bool,
     parameters_json: Arc<str>,
     compiled: Arc<CompiledMiddleware>,
 }
@@ -259,6 +260,7 @@ impl Impl {
         Ok(Self {
             manifest: Arc::new(manifest),
             parameter_overrides: overrides,
+            parameters_known: false,
             parameters_json,
             compiled: Arc::new(CompiledMiddleware::EmbeddedLazy {
                 wasm: bytes,
@@ -293,7 +295,12 @@ impl Impl {
     }
 
     /// Set configured values overlaid on the manifest parameter defaults.
-    pub(super) fn set_parameter_overrides(&mut self, overrides: &BTreeMap<String, toml::Value>) {
+    pub(super) fn set_parameter_overrides(
+        &mut self,
+        overrides: &BTreeMap<String, toml::Value>,
+        known: bool,
+    ) {
+        self.parameters_known = known;
         if self.parameter_overrides == *overrides {
             return;
         }
@@ -322,6 +329,7 @@ impl Impl {
         Ok(Self {
             manifest: Arc::new(manifest),
             parameter_overrides: overrides,
+            parameters_known: false,
             parameters_json,
             compiled: Arc::new(CompiledMiddleware::Eager(pre)),
         })
@@ -422,6 +430,20 @@ impl Impl {
             limits,
             state: state.get(name).cloned().unwrap_or(Value::Null),
         }
+    }
+
+    /// Exact built-in identity and a known absent override. Explicit
+    /// overrides (including default-equivalent text), unknown parameters and
+    /// unreadable configuration retain the original dispatch.
+    pub(super) fn is_default_title_prompt(&self) -> bool {
+        self.id() == "@std/session-title"
+            && self.manifest().source() == "embedded:session_title.wasm"
+            && matches!(
+                self.compiled.as_ref(),
+                CompiledMiddleware::EmbeddedLazy { .. }
+            )
+            && self.parameters_known
+            && self.parameter_overrides.is_empty()
     }
 
     pub async fn invoke_one(
@@ -837,15 +859,194 @@ mod tests {
         assert!(!subagent.contains("Oh My Sakana"));
         assert!(!subagent.contains("Active model: unknown."));
 
-        module.set_parameter_overrides(&BTreeMap::from([(
-            "template".to_owned(),
-            toml::Value::String("Custom prompt for {{ project_name }}.".to_owned()),
-        )]));
+        module.set_parameter_overrides(
+            &BTreeMap::from([(
+                "template".to_owned(),
+                toml::Value::String("Custom prompt for {{ project_name }}.".to_owned()),
+            )]),
+            true,
+        );
         event["runtime"]["is_subagent"] = Value::Bool(false);
         assert_eq!(
             render(&module, &event).await,
             "Custom prompt for sakanacode."
         );
+    }
+
+    fn embedded_fixture_module(locator: &str) -> Impl {
+        let embedded = crate::std_modules::MIDDLEWARE
+            .iter()
+            .find(|module| module.locator() == locator)
+            .unwrap();
+        Impl::embedded(embedded.manifest().unwrap(), embedded.wasm()).unwrap()
+    }
+
+    async fn invoke_before_fixture(
+        module: &Impl,
+        context: &MiddlewareTurnContext<'_>,
+        is_headless: bool,
+    ) -> Vec<MiddlewareAction> {
+        use crate::middleware::{types::Message, MiddlewareImpl, POINT_MODEL_BEFORE_CALL};
+        MiddlewareImpl::Wasm(module.clone())
+            .invoke_model_before(
+                context,
+                is_headless,
+                MiddlewareEventPayload::model_before_call(vec![Message::system("fixture")], vec![]),
+                &mut MiddlewareState::new(),
+                &mut MiddlewarePointAudit::new(POINT_MODEL_BEFORE_CALL),
+            )
+            .await
+    }
+
+    async fn verify_explicit_title_parameters(
+        module: &mut Impl,
+        context: &MiddlewareTurnContext<'_>,
+    ) {
+        use crate::middleware::runtime::apply_configured_parameters;
+        use crate::project_config::{ComponentParametersConfig, ComponentParametersSnapshot};
+
+        // An unknown/failed config load is not a known empty config.
+        apply_configured_parameters(module, None);
+        assert!(
+            matches!(invoke_before_fixture(module, context, true).await.as_slice(),
+            [MiddlewareAction::ModelSystemReplace(action)] if action.content.contains("pragma[@std/session-title]"))
+        );
+
+        let unknown = ComponentParametersSnapshot {
+            config: ComponentParametersConfig::default(),
+            known: false,
+        };
+        apply_configured_parameters(module, Some(&unknown));
+        assert!(
+            matches!(invoke_before_fixture(module, context, true).await.as_slice(),
+            [MiddlewareAction::ModelSystemReplace(action)] if action.content.contains("pragma[@std/session-title]"))
+        );
+
+        let mut custom = ComponentParametersSnapshot::known(ComponentParametersConfig::default());
+        custom.config.set(
+            "@std/session-title".into(),
+            BTreeMap::from([(
+                "prompt".into(),
+                toml::Value::String("explicit title prompt for {{ ui_kind }}".into()),
+            )]),
+        );
+        apply_configured_parameters(module, Some(&custom));
+        assert!(
+            matches!(invoke_before_fixture(module, context, true).await.as_slice(),
+            [MiddlewareAction::ModelSystemReplace(action)] if action.content == "fixture\n\nexplicit title prompt for cli")
+        );
+        custom.known = false;
+        apply_configured_parameters(module, Some(&custom));
+        assert!(
+            matches!(invoke_before_fixture(module, context, true).await.as_slice(),
+            [MiddlewareAction::ModelSystemReplace(action)] if action.content == "fixture\n\nexplicit title prompt for cli")
+        );
+        custom.known = true;
+        // An override whose value equals the shipped text is still explicit.
+        custom.config.set(
+            "@std/session-title".into(),
+            BTreeMap::from([(
+                "prompt".into(),
+                module.manifest().parameters()["prompt"].clone(),
+            )]),
+        );
+        apply_configured_parameters(module, Some(&custom));
+        assert!(!invoke_before_fixture(module, context, true)
+            .await
+            .is_empty());
+        // Any unknown parameter also preserves the preexisting behavior.
+        custom.config.set(
+            "@std/session-title".into(),
+            BTreeMap::from([("future_parameter".into(), toml::Value::Boolean(true))]),
+        );
+        apply_configured_parameters(module, Some(&custom));
+        assert!(!invoke_before_fixture(module, context, true)
+            .await
+            .is_empty());
+    }
+
+    async fn verify_title_pragma(module: &Impl, context: &MiddlewareTurnContext<'_>) {
+        use crate::middleware::{
+            types::{Message, TokenUsageSummary},
+            POINT_TURN_END,
+        };
+        let reply = Message::assistant(
+            r#"Done. <!--pragma[@std/session-title] {"title":"Fixture title"}-->"#,
+        );
+        let actions = module
+            .invoke_one(
+                POINT_TURN_END,
+                context,
+                MiddlewareEventPayload::turn_end(
+                    Some(reply),
+                    2,
+                    0,
+                    TokenUsageSummary {
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        total_tokens: 0,
+                    },
+                ),
+                &mut MiddlewareState::new(),
+                &mut MiddlewarePointAudit::new(POINT_TURN_END),
+            )
+            .await;
+        assert!(
+            matches!(actions.as_slice(), [MiddlewareAction::SessionTitleSet(action)]
+            if action.title == "Fixture title")
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_only_omits_known_default_embedded_title_prompt() {
+        use crate::agent::{AgentState, UiKind};
+        use crate::middleware::runtime::apply_configured_parameters;
+        use crate::project_config::{ComponentParametersConfig, ComponentParametersSnapshot};
+        use crate::session::tool_context;
+
+        let mut module = embedded_fixture_module("embedded:session_title.wasm");
+        let work = tempfile::tempdir().unwrap();
+        let interactive =
+            AgentState::new(LlmClient::new_null(), work.path()).with_ui_kind(&UiKind::Cli);
+        let unattended = AgentState::new(LlmClient::new_null(), work.path())
+            .with_ui_kind(&UiKind::Cli)
+            .with_headless();
+        let context = tool_context(&unattended, "fixture", "turn", false);
+        let tui = tool_context(&interactive, "fixture", "turn", false);
+        assert_eq!(context.ui_kind.to_string(), tui.ui_kind.to_string());
+        assert!(unattended.is_headless());
+        assert!(!interactive.is_headless());
+
+        let default = ComponentParametersSnapshot::known(ComponentParametersConfig::default());
+        apply_configured_parameters(&mut module, Some(&default));
+        let expected = invoke_before_fixture(&module, &tui, interactive.is_headless()).await;
+        assert!(
+            matches!(expected.as_slice(), [MiddlewareAction::ModelSystemReplace(action)]
+            if action.content.contains("pragma[@std/session-title]"))
+        );
+        assert!(
+            invoke_before_fixture(&module, &context, unattended.is_headless())
+                .await
+                .is_empty()
+        );
+        let mut base = embedded_fixture_module("embedded:base_system_prompt.wasm");
+        apply_configured_parameters(&mut base, Some(&default));
+        assert!(
+            matches!(invoke_before_fixture(&base, &context, unattended.is_headless()).await.as_slice(),
+            [MiddlewareAction::ModelSystemReplace(action)] if action.content.contains("Oh My Sakana"))
+        );
+
+        verify_explicit_title_parameters(&mut module, &context).await;
+        // Resetting parameters re-enables omission; the real guest still handles
+        // an explicit title pragma at turn.end, with the same host permissions.
+        apply_configured_parameters(&mut module, Some(&default));
+        assert!(
+            invoke_before_fixture(&module, &context, unattended.is_headless())
+                .await
+                .is_empty()
+        );
+        verify_title_pragma(&module, &context).await;
     }
 
     #[tokio::test]

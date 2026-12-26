@@ -529,6 +529,13 @@ enabled = true
 "@std/output-limit" = false
 ```
 
+### Reading source files
+
+When the model calls `read_file` without a limit, OMS returns up to 2,000
+lines. A partial page gives the next 1-based `offset`; the model can request
+a different `limit` for a narrower or larger range. The existing line and
+output byte limits still apply.
+
 ### Read-only code mode (opt-in)
 
 In `~/.sakana/config.toml` (or `$SAKANA_HOME/config.toml`), add this to

@@ -275,6 +275,8 @@ pub struct AgentState {
     subtasks: Mutex<BTreeMap<String, SubTask>>,
     /// Type of user interface
     ui_kind: UiKind,
+    // Set only by an unattended frontend, not inferred from the UI kind.
+    headless: bool,
     /// Reference to the parent
     parent_agent: Option<Weak<Self>>,
     /// The project/session index the frontend opened, if any.
@@ -319,6 +321,7 @@ impl AgentState {
             tx_event: EventSender::Null,
             subtasks: Mutex::new(BTreeMap::new()),
             ui_kind: UiKind::Unknown,
+            headless: false,
             parent_agent: Some(Arc::downgrade(self)),
             // Subagents are not listed.
             session_store: None,
@@ -356,6 +359,7 @@ impl AgentState {
             tx_event: tx_event.into(),
             subtasks: Mutex::new(BTreeMap::new()),
             ui_kind: UiKind::Unknown,
+            headless: false,
             parent_agent: None,
             session_store: None,
             ext_cmds: Mutex::new(Vec::new()),
@@ -404,6 +408,7 @@ impl AgentState {
                 tx_event: tx_event.into(),
                 subtasks: Mutex::new(BTreeMap::new()),
                 ui_kind: UiKind::Unknown,
+                headless: false,
                 parent_agent: None,
                 session_store: None,
                 ext_cmds: Mutex::new(Vec::new()),
@@ -445,6 +450,7 @@ impl AgentState {
                 tx_event: tx_event.into(),
                 subtasks: Mutex::new(BTreeMap::new()),
                 ui_kind: UiKind::Unknown,
+                headless: false,
                 parent_agent: None,
                 session_store: None,
                 ext_cmds: Mutex::new(Vec::new()),
@@ -531,6 +537,16 @@ impl AgentState {
     pub fn with_ui_kind(mut self, ui_kind: &UiKind) -> Self {
         self.ui_kind = ui_kind.clone();
         self
+    }
+
+    /// Mark an unattended frontend without changing its client identity.
+    pub fn with_headless(mut self) -> Self {
+        self.headless = true;
+        self
+    }
+
+    pub(crate) const fn is_headless(&self) -> bool {
+        self.headless
     }
 
     /// Allow the built-in engine to recover once per token limit in an unattended turn.

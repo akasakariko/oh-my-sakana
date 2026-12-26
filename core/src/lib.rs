@@ -256,7 +256,7 @@ enabled = true
         let cwd_guard = tempfile::tempdir().unwrap();
         let cwd = cwd_guard.path().to_path_buf();
         let file = cwd.join("big.txt");
-        // 100 KB in 1000 lines: within read_file's line window, over max_bytes.
+        // 100 KB in 1000 lines: within the explicit read window, over max_bytes.
         let original = format!("{}\n", "x".repeat(99)).repeat(1000);
         std::fs::write(&file, &original).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -278,9 +278,13 @@ enabled = true
             )
         };
 
-        let (read, _) = run("c1", "read_file", serde_json::json!({"path": path}))
-            .await
-            .unwrap();
+        let (read, _) = run(
+            "c1",
+            "read_file",
+            serde_json::json!({"path": path, "limit": 1000}),
+        )
+        .await
+        .unwrap();
         assert!(
             read.starts_with("Warning: tool output truncated (original 100000 bytes, 1000 lines)"),
             "{}",
@@ -340,9 +344,13 @@ enabled = true
             )
         };
 
-        let (read, _) = run("c1", "read_file", serde_json::json!({"path": path}))
-            .await
-            .unwrap();
+        let (read, _) = run(
+            "c1",
+            "read_file",
+            serde_json::json!({"path": path, "limit": 2000}),
+        )
+        .await
+        .unwrap();
         assert!(
             read.starts_with(
                 "Warning: tool output truncated (original 300000 bytes, middle removed)"
