@@ -153,6 +153,25 @@ fn explicit_blank_line_at_unterminated_eof_is_distinct_from_deletion() {
     }
 }
 
+#[test]
+fn lone_cr_rows_have_consistent_anchors_and_preserved_endings() {
+    let text = "one\rtwo\rthree";
+    let snapshot = lines::snapshot(Path::new("test"), text);
+    let page = lines::page(text, &snapshot, 1, 3).unwrap();
+    let (same, anchors) = parse(&page);
+    assert_eq!(same, snapshot);
+    assert_eq!(anchors.len(), 3);
+    let edits = serde_json::from_value(json!([
+        {"start":anchors[1],"lines":["改"]},
+        {"op":"after","start":anchors[2],"lines":["尾"]}
+    ]))
+    .unwrap();
+    assert_eq!(
+        lines::apply(text, snapshot.as_str(), edits).unwrap(),
+        "one\r改\rthree\r尾"
+    );
+}
+
 #[tokio::test]
 async fn paged_duplicates_and_unsorted_edits_keep_unicode_crlf_and_mode() {
     let dir = tempfile::tempdir().unwrap();

@@ -31,14 +31,15 @@ fn anchor(snapshot: &str, number: usize) -> String {
 
 pub(super) fn page(text: &str, snapshot: &str, offset: usize, limit: usize) -> Result<String> {
     ensure!(offset > 0 && limit > 0, "offset and limit must be positive");
-    let total = text.lines().count();
+    let source = rows(text);
+    let total = source.len();
     let mut header = format!("[snapshot {snapshot}, {total} lines");
     // Reserve enough space for the continuation even if we stop for bytes
     // before reaching the requested row count.
     let with_next = header.len() + format!(", next offset {total}]\n").len();
     let mut rows = String::new();
     let mut count = 0;
-    for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
+    for (i, (line, _)) in source.iter().enumerate().skip(offset - 1).take(limit) {
         let label = anchor(snapshot, i + 1);
         let header_bytes = if i + 1 < total {
             with_next
@@ -93,7 +94,8 @@ fn position(label: &str, snapshot: &str, total: usize) -> Result<usize> {
 
 pub(super) fn apply(text: &str, snapshot: &str, edits: Vec<Edit>) -> Result<String> {
     ensure!(!edits.is_empty(), "expected at least one edit");
-    let total = text.lines().count();
+    let source = rows(text);
+    let total = source.len();
     let mut ordered = Vec::with_capacity(edits.len());
     for edit in edits {
         let start = position(&edit.start, snapshot, total)?;
@@ -130,22 +132,23 @@ pub(super) fn apply(text: &str, snapshot: &str, edits: Vec<Edit>) -> Result<Stri
 
     // Stream the original once. Preserve untouched rows byte for byte, use
     // the local line ending for new rows and retain an unterminated EOF.
-    let mut source = text.split_inclusive('\n');
     let mut result = String::with_capacity(text.len());
     let mut eol = "\n";
-    let mut consumed = 0;
+    let mut consumed = 0usize;
     for (start, end, edit) in ordered {
-        for line in source.by_ref().take(start - consumed - 1) {
+        for (line, line_ending) in &source[consumed..start - 1] {
             result.push_str(line);
-            eol = ending(line).unwrap_or(eol);
+            result.push_str(line_ending);
+            eol = ending(line_ending).unwrap_or(eol);
         }
-        let first = source.next().context("missing start line")?;
-        eol = ending(first).unwrap_or(eol);
-        let last = source.by_ref().take(end - start).last().unwrap_or(first);
+        let (first, first_ending) = source.get(start - 1).context("missing start line")?;
+        let (_, last_ending) = source.get(end - 1).context("missing end line")?;
+        eol = ending(first_ending).unwrap_or(eol);
         consumed = end;
         if edit.op == Op::After {
             result.push_str(first);
-            if !first.ends_with('\n') {
+            result.push_str(first_ending);
+            if first_ending.is_empty() {
                 result.push_str(eol);
             }
         }
@@ -159,18 +162,20 @@ pub(super) fn apply(text: &str, snapshot: &str, edits: Vec<Edit>) -> Result<Stri
             // from deleting the row. Otherwise keep the original EOF style.
             if index + 1 < edit.lines.len() || edit.op == Op::Before || line.is_empty() {
                 result.push_str(eol);
-            } else if let Some(suffix) = ending(last) {
+            } else if let Some(suffix) = ending(last_ending) {
                 result.push_str(suffix);
             }
         }
         if edit.op == Op::Before {
             result.push_str(first);
+            result.push_str(first_ending);
         }
-        eol = ending(last).unwrap_or(eol);
+        eol = ending(last_ending).unwrap_or(eol);
         ensure!(result.len() <= MAX_BYTES, "edited file exceeds 4 MiB");
     }
-    for line in source {
+    for (line, line_ending) in &source[consumed..] {
         result.push_str(line);
+        result.push_str(line_ending);
     }
     ensure!(result.len() <= MAX_BYTES, "edited file exceeds 4 MiB");
     ensure!(result != text, "no changes");
@@ -180,7 +185,40 @@ pub(super) fn apply(text: &str, snapshot: &str, edits: Vec<Edit>) -> Result<Stri
 fn ending(line: &str) -> Option<&'static str> {
     if line.ends_with("\r\n") {
         Some("\r\n")
+    } else if line.ends_with('\r') {
+        Some("\r")
     } else {
         line.ends_with('\n').then_some("\n")
     }
+}
+
+/// Split a text file into rows while retaining each row's original terminator.
+/// Unlike `str::lines`, this keeps enough information for edits to preserve
+/// lone CR line endings as well as LF and CRLF.
+fn rows(text: &str) -> Vec<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let end = match bytes[index] {
+            b'\n' => index + 1,
+            b'\r' if bytes.get(index + 1) == Some(&b'\n') => index + 2,
+            b'\r' => index + 1,
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        let raw = &text[start..end];
+        let terminator_len = if raw.ends_with("\r\n") { 2 } else { 1 };
+        let split = raw.len() - terminator_len;
+        rows.push((&raw[..split], &raw[split..]));
+        start = end;
+        index = end;
+    }
+    if start < text.len() {
+        rows.push((&text[start..], ""));
+    }
+    rows
 }
