@@ -37,6 +37,8 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ARCHIVE: usize = 128 * 1024 * 1024;
 const MAX_BINARY: u64 = 256 * 1024 * 1024;
+const NIGHTLY_UPDATE_UNAVAILABLE: &str =
+    "Nightly-stamped OMS cannot self-update until channel tracking is supported. Run `oms update --check --channel nightly` to query release metadata without changing channels.";
 
 pub fn describe() -> &'static str {
     if RELEASE_VERSION.is_some() {
@@ -99,6 +101,13 @@ async fn run(action: Action<'_>) -> Result<()> {
         return Ok(());
     };
     let installed = Version::parse(version).context("invalid OMS release version")?;
+    if releases::is_canonical_nightly(&installed) {
+        if matches!(action, Action::Check) {
+            println!("Installed build: OMS {installed}\n{NIGHTLY_UPDATE_UNAVAILABLE}");
+            return Ok(());
+        }
+        bail!("{NIGHTLY_UPDATE_UNAVAILABLE}");
+    }
     let client = release_client().build()?;
     update_from(
         &client,
