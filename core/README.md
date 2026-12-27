@@ -19,7 +19,8 @@ the API landing page.
   see the Windows job in `.github/workflows/rust_codehealth.yml`.
 - macOS uses `/usr/bin/sandbox-exec` for sandboxed `bash`. Linux uses Landlock
   (kernel 6.2+) and, when available, bubblewrap for extra protection. Older
-  kernels cannot run confined shell commands. On Windows, the PowerShell tool
+  kernels cannot run confined shell commands. On WSL, bubblewrap is required
+  outside Full Access to hide Windows interop. On Windows, the PowerShell tool
   currently requires Full Access.
 
 ## Build and test
@@ -32,8 +33,10 @@ cargo fmt --manifest-path core/Cargo.toml -- --check
 ```
 
 The crate enables a broad set of Clippy lints, and CI treats warnings as
-errors. Linux sandbox tests use bubblewrap when it is installed and fall back
-to Landlock and seccomp otherwise.
+errors. On non-WSL Linux hosts, the sandbox tests expect a usable bubblewrap
+(`/usr/bin/bwrap`). On WSL, bubblewrap is required for confined commands:
+without it, the suite checks the refusal and skips the confined-command
+tests.
 
 The `keychain` feature is off by default. It stores credentials in the OS
 credential store instead of `$SAKANA_HOME/credentials.json`; unsigned macOS

@@ -38,6 +38,12 @@ use crate::providers;
 /// folder the agent writes to.
 pub(super) const SYSTEM: &str = "/usr/bin/bwrap";
 
+/// Where WSL keeps the sockets that start Windows programs.
+const WSL_INTEROP_DIR: &str = "/run/WSL";
+
+/// Variables WSL sets for starting Windows programs.
+pub(super) const WSL_INTEROP_ENVS: &[&str] = &["WSL_INTEROP", "WSLENV"];
+
 /// Why this launch goes without [`SYSTEM`], or `None` where it is used.
 /// - That it works is remembered for the run. From then on a launch that
 ///   fails is an error: a command that breaks `bwrap` must not earn the next
@@ -151,6 +157,60 @@ fn unusable(version: &[u8], help: &[u8]) -> Option<String> {
     (!binds).then(|| format!("{version} has no --bind-fd (update bubblewrap)"))
 }
 
+/// The folder of WSL's interop sockets, or `None` on a host without one.
+///
+/// # Errors
+///
+/// The folder could not be looked up, which is no answer; a symlink is an
+/// error too, since `bwrap` refuses to mount over one.
+pub(super) fn interop_dir() -> io::Result<Option<PathBuf>> {
+    // Tests name the folder here, or nothing for a host that is not WSL.
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("SAKANACODE_TEST_WSL_INTEROP") {
+        if dir.is_empty() {
+            return Ok(None);
+        }
+        return interop_dir_at(Path::new(&dir));
+    }
+    interop_dir_at(Path::new(WSL_INTEROP_DIR))
+}
+
+fn interop_dir_at(dir: &Path) -> io::Result<Option<PathBuf>> {
+    // Not `is_dir`/`metadata`: a failed lookup reads as a host that is not
+    // WSL, and `metadata` follows a symlink that `bwrap` then refuses.
+    match std::fs::symlink_metadata(dir) {
+        Ok(found) if found.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: is a symlink, not a directory", dir.display()),
+        )),
+        Ok(found) => Ok(found.is_dir().then(|| dir.to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", dir.display()))),
+    }
+}
+
+/// Whether WSL's Windows interop is active where `/run/WSL` cannot mask it.
+///
+/// The kernel's PE-binary handler says interop is registered, and
+/// `WSL_INTEROP` names the socket the interop helper connects to. Either
+/// means the host is WSL even when `/run/WSL` is missing or hidden from this
+/// mount namespace, and no folder can be masked to stop it.
+pub(super) fn interop_active() -> bool {
+    // The test switch names the host to simulate, so it settles this too.
+    #[cfg(test)]
+    if std::env::var_os("SAKANACODE_TEST_WSL_INTEROP").is_some() {
+        return false;
+    }
+    wsl_binfmt_registered_at(Path::new("/proc/sys/fs/binfmt_misc"))
+        || std::env::var_os("WSL_INTEROP").is_some_and(|socket| !socket.is_empty())
+}
+
+fn wsl_binfmt_registered_at(dir: &Path) -> bool {
+    ["WSLInterop", "WSLInterop-late"]
+        .iter()
+        .any(|name| dir.join(name).exists())
+}
+
 /// `program` under `bwrap`: writes confined to `policy` by mounts, reads by
 /// `ruleset`, which this program enforces as the step inside before it
 /// becomes `program`.
@@ -158,7 +218,10 @@ fn unusable(version: &[u8], help: &[u8]) -> Option<String> {
 /// Each launcher option closes a default that would undo the mounts:
 /// - `--unshare-user`: a setuid `bwrap` makes no user namespace unless told
 ///   to, and without one the command reaches the host's files through
-///   `/proc/<pid>/root`. Host processes stay visible and signalable.
+///   `/proc/<pid>/root`. With one, a process in another user namespace cannot
+///   follow a host process's `/proc/<pid>/root`: the capability check
+///   requires the same user namespace. Host processes stay visible and
+///   signalable.
 /// - `--cap-drop ALL`: started by root, the command would keep root's
 ///   capabilities and could unmount what confines it.
 /// - `--die-with-parent`: `bwrap` stays as the command's parent, so killing
@@ -168,6 +231,7 @@ pub(super) fn confine(
     policy: &Policy,
     home: &Path,
     cwd: &Path,
+    interop: Option<&Path>,
     ruleset: OwnedFd,
     program: &str,
     environment: Environment,
@@ -184,7 +248,7 @@ pub(super) fn confine(
     launch.env_clear();
     launch.args(["--unshare-user", "--cap-drop", "ALL", "--die-with-parent"]);
     launch.arg("--chdir").arg(cwd);
-    let (mounts, mut held) = mounts(policy, home)?;
+    let (mounts, mut held) = mounts(policy, home, interop)?;
     launch.args(mounts);
     if !policy.allows_network() {
         let filter = seccomp::network_filter().map_err(|err| io::Error::other(err.to_string()))?;
@@ -225,8 +289,9 @@ pub(super) fn confine(
 }
 
 /// `variables` as the inner step reads them: `NAME=value` entries, each ended
-/// by a NUL, without the API keys `sandbox::command` withholds. In a file that
-/// exists in memory only: on the command line any user could read them.
+/// by a NUL, without the API keys `sandbox::command` withholds and without
+/// WSL's interop variables. In a file that exists in memory only: on the
+/// command line any user could read them.
 fn inherited<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> io::Result<File> {
     // SAFETY: the name is a C string, and nothing else owns the descriptor.
     let fd = unsafe { libc::memfd_create(c"environment".as_ptr(), libc::MFD_CLOEXEC) };
@@ -235,10 +300,12 @@ fn inherited<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> io::Resu
     }
     // SAFETY: as above.
     let mut file = unsafe { File::from_raw_fd(fd) };
-    let withheld = providers::api_key_envs();
+    let api_keys = providers::api_key_envs();
     let mut entries = Vec::new();
     for (name, value) in variables {
-        if !withheld.iter().any(|key| name == key.as_str()) {
+        let withheld = api_keys.iter().any(|key| name == key.as_str())
+            || WSL_INTEROP_ENVS.iter().any(|key| name == *key);
+        if !withheld {
             entries.extend([name.as_bytes(), b"=", value.as_bytes(), &[0]].concat());
         }
     }
@@ -297,7 +364,13 @@ impl Mount {
 /// The mount arguments enforcing `policy`'s write rules, and the descriptors
 /// they name. An open that fails stops the command: a trap file under a
 /// folder the agent made unsearchable must not go unmounted.
-pub(super) fn mounts(policy: &Policy, home: &Path) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
+///
+/// `interop`, WSL's folder of interop sockets, is covered by an empty folder.
+pub(super) fn mounts(
+    policy: &Policy,
+    home: &Path,
+    interop: Option<&Path>,
+) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
     let everywhere = [PathBuf::from("/")];
     let writable = policy.writable_paths();
     let writable = held(writable.as_deref().unwrap_or(&everywhere))?;
@@ -348,6 +421,11 @@ pub(super) fn mounts(policy: &Policy, home: &Path) -> io::Result<(Vec<OsString>,
     for mount in mounts {
         args.extend(mount.args);
         sources.extend(mount.source);
+    }
+    // Last, so no root at or above it (`/` under full access) brings the
+    // sockets back.
+    if let Some(interop) = interop {
+        args.extend(["--tmpfs".into(), interop.into()]);
     }
     Ok((args, sources))
 }
@@ -401,6 +479,7 @@ fn piped(filter: &[seccompiler::sock_filter]) -> io::Result<PipeReader> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::os::unix::fs::symlink;
 
     use super::*;
@@ -423,7 +502,7 @@ mod tests {
     }
 
     fn line_at_home(policy: &Policy, home: &Path) -> String {
-        let (args, _sources) = mounts(policy, home).unwrap();
+        let (args, _sources) = mounts(policy, home, None).unwrap();
         let mut words: Vec<String> = args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -512,7 +591,11 @@ mod tests {
         let closed = std::fs::Permissions::from_mode(0o000);
         std::fs::set_permissions(ws.join(".git"), closed).unwrap();
         let fixture_home = tempfile::tempdir().unwrap();
-        let planned = mounts(&Policy::workspace_write([ws.clone()]), fixture_home.path());
+        let planned = mounts(
+            &Policy::workspace_write([ws.clone()]),
+            fixture_home.path(),
+            None,
+        );
         let open = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(ws.join(".git"), open).unwrap();
         // Root opens the folder all the same, and plans the trap.
@@ -607,5 +690,98 @@ mod tests {
                 "{help}"
             );
         }
+    }
+
+    /// Whatever the policy mounts, and a root can be the folder itself.
+    #[test]
+    fn the_wsl_interop_folder_is_covered_last_under_every_policy() {
+        let (_dir, ws, interop) = tree();
+        let fixture_home = tempfile::tempdir().unwrap();
+        let nothing = Policy::full_access().allow_network(false);
+        for policy in [
+            Policy::read_only([ws.clone()]),
+            Policy::workspace_write([ws.clone()]),
+            Policy::workspace_write([ws, interop.clone()]),
+            nothing,
+        ] {
+            let (args, _sources) = mounts(&policy, fixture_home.path(), Some(&interop)).unwrap();
+            let last = &args[args.len() - 2..];
+            assert_eq!(last, [OsStr::new("--tmpfs"), interop.as_os_str()]);
+            let (without, _sources) = mounts(&policy, fixture_home.path(), None).unwrap();
+            assert_eq!(without.len(), args.len() - 2);
+            assert!(!without.contains(&"--tmpfs".into()), "{without:?}");
+        }
+    }
+
+    /// WSL's interop variables do not reach a confined command.
+    #[test]
+    fn wsl_interop_variables_are_not_inherited() {
+        use std::io::{Read as _, Seek as _};
+
+        let api_key = providers::api_key_envs()[0].clone();
+        let variables = [
+            (
+                OsString::from("WSL_INTEROP"),
+                OsString::from("/run/WSL/1_interop"),
+            ),
+            (OsString::from("WSLENV"), OsString::from("FOO/p")),
+            (OsString::from(api_key), OsString::from("secret")),
+            (OsString::from("KEEP"), OsString::from("value")),
+        ];
+        let mut environment = inherited(variables.into_iter()).unwrap();
+        environment.rewind().unwrap();
+        let mut entries = Vec::new();
+        environment.read_to_end(&mut entries).unwrap();
+        assert_eq!(entries, b"KEEP=value\0");
+    }
+
+    /// Only a real directory counts as WSL's interop folder.
+    #[test]
+    fn interop_dir_takes_only_a_real_directory() {
+        let (dir, _ws, _outside) = tree();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("WSL");
+        std::fs::create_dir_all(&real).unwrap();
+        assert_eq!(interop_dir_at(&real).unwrap(), Some(real.clone()));
+
+        let file = root.join("wsl-file");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(interop_dir_at(&file).unwrap(), None);
+        assert_eq!(interop_dir_at(&root.join("missing")).unwrap(), None);
+
+        // `bwrap` refuses a tmpfs over a symlink, so a symlink is no answer.
+        let link = root.join("wsl-link");
+        symlink(&real, &link).unwrap();
+        let err = interop_dir_at(&link).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // A failed lookup is an error, not a host that is not WSL.
+        assert!(interop_dir_at(&file.join("child")).is_err());
+    }
+
+    /// Without the test switch, the lookup reads the host's WSL path.
+    #[test]
+    fn interop_dir_reads_the_host_path_without_the_test_switch() {
+        assert_eq!(WSL_INTEROP_DIR, "/run/WSL");
+        if std::env::var_os("SAKANACODE_TEST_WSL_INTEROP").is_some() {
+            return;
+        }
+        match (interop_dir(), interop_dir_at(Path::new(WSL_INTEROP_DIR))) {
+            (Ok(found), Ok(direct)) => assert_eq!(found, direct),
+            (Err(err), Err(direct)) => assert_eq!(err.kind(), direct.kind()),
+            (found, direct) => panic!("lookup disagreed: {found:?} vs {direct:?}"),
+        }
+    }
+
+    /// The kernel's WSL PE-binary handler is recognised by its name.
+    #[test]
+    fn wsl_binfmt_entries_are_recognized() {
+        let (dir, _ws, _outside) = tree();
+        let root = dir.path().canonicalize().unwrap();
+        let binfmt = root.join("binfmt_misc");
+        std::fs::create_dir_all(&binfmt).unwrap();
+        assert!(!wsl_binfmt_registered_at(&binfmt));
+        std::fs::write(binfmt.join("WSLInterop-late"), "").unwrap();
+        assert!(wsl_binfmt_registered_at(&binfmt));
     }
 }
