@@ -199,6 +199,7 @@ pub async fn run(
     } else {
         agent
     }
+    .with_headless()
     .with_token_limit_recovery();
     let (mut convo, mut log) = if let Some(saved) = opts.resume.take() {
         let sidecars = saved.sidecars();

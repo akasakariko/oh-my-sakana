@@ -227,6 +227,25 @@ impl MiddlewareImpl {
         }
     }
 
+    /// Carry the frontend's mode only through the private model-shaping
+    /// dispatch. Native extension contexts and the WASM wire stay unchanged.
+    async fn invoke_model_before(
+        &self,
+        context: &MiddlewareTurnContext<'_>,
+        is_headless: bool,
+        payload: MiddlewareEventPayload,
+        state: &mut MiddlewareState,
+        audit: &mut MiddlewarePointAudit,
+    ) -> Vec<MiddlewareAction> {
+        // Only the shipped default automatic-title instruction is optional.
+        // Every other point, including turn.end, uses the ordinary dispatch.
+        if is_headless && matches!(self, Self::Wasm(imp) if imp.is_default_title_prompt()) {
+            return Vec::new();
+        }
+        self.invoke_one(POINT_MODEL_BEFORE_CALL, context, payload, state, audit)
+            .await
+    }
+
     async fn invoke_one(
         &self,
         point: &str,

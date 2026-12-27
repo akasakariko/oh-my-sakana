@@ -2,7 +2,7 @@
 
 use super::errors::{ModuleLoadError, ModuleLoadReport};
 use super::{MiddlewareImpl, STANDARD_MIDDLEWARE_HOOKS};
-use crate::project_config::{wasm_middleware_dir, ComponentParametersConfig};
+use crate::project_config::{wasm_middleware_dir, ComponentParametersSnapshot};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -96,11 +96,10 @@ impl MiddlewareRegistry {
     /// A component without configured values goes back to its manifest
     /// defaults. Unlike a rebuild, this never re-reads the middleware
     /// directory, so the set of registered modules stays the same.
-    pub(super) fn apply_parameters(&mut self, parameters: &ComponentParametersConfig) {
+    pub(super) fn apply_parameters(&mut self, parameters: Option<&ComponentParametersSnapshot>) {
         for entry in &mut self.entries {
             if let MiddlewareImpl::Wasm(imp) = entry {
-                let overrides = parameters.get(imp.id()).cloned().unwrap_or_default();
-                imp.set_parameter_overrides(&overrides);
+                super::runtime::apply_configured_parameters(imp, parameters);
             }
         }
         self.rebuild_hook_index();
@@ -116,15 +115,15 @@ impl MiddlewareRegistry {
         self.hook_handlers.clear();
         self.user_reports.clear();
         let parameters = super::runtime::configured_parameters();
-        self.load_standard_middlewares(&parameters);
-        self.load_user_middlewares_from(&wasm_middleware_dir(), &parameters);
+        self.load_standard_middlewares(parameters.as_ref());
+        self.load_user_middlewares_from(&wasm_middleware_dir(), parameters.as_ref());
     }
 
     /// Load every `manifest.toml` found in a direct child of `middleware_dir`.
     fn load_user_middlewares_from(
         &mut self,
         middleware_dir: &Path,
-        parameters: &ComponentParametersConfig,
+        parameters: Option<&ComponentParametersSnapshot>,
     ) {
         if let Ok(reader) = middleware_dir.read_dir() {
             let mut manifests: Vec<PathBuf> = reader
@@ -155,7 +154,7 @@ impl MiddlewareRegistry {
     fn register_manifest(
         &mut self,
         manifest: &Path,
-        parameters: &ComponentParametersConfig,
+        parameters: Option<&ComponentParametersSnapshot>,
     ) -> ModuleLoadReport {
         match super::runtime::load_verified_impl_with_parameters(manifest, parameters) {
             Ok(imp) => {
@@ -176,10 +175,7 @@ impl MiddlewareRegistry {
         }
     }
 
-    fn load_standard_middlewares(
-        &mut self,
-        parameters: &crate::project_config::ComponentParametersConfig,
-    ) {
+    fn load_standard_middlewares(&mut self, parameters: Option<&ComponentParametersSnapshot>) {
         // Only the private Goals implementation (fixed hooks/priority) and manifest-based
         // Wasm modules enter through this path. All public native extensions go via register.
         for entry in standard_middlewares() {
@@ -264,6 +260,7 @@ where
 mod tests {
     use super::*;
     use crate::middleware::POINT_TOOL_AFTER_EXECUTE;
+    use crate::project_config::ComponentParametersConfig;
     use std::path::Path;
 
     #[test]
@@ -416,7 +413,12 @@ mod tests {
         let middleware_dir = root.path().join("wasm_middleware");
         install_counter(&middleware_dir.join("counter"), "@test/counter");
         let mut registry = MiddlewareRegistry::new();
-        registry.load_user_middlewares_from(&middleware_dir, &ComponentParametersConfig::default());
+        registry.load_user_middlewares_from(
+            &middleware_dir,
+            Some(&ComponentParametersSnapshot::known(
+                ComponentParametersConfig::default(),
+            )),
+        );
         install_counter(&middleware_dir.join("late"), "@test/late");
         let prefix = |registry: &MiddlewareRegistry| {
             registry.list()[0].middleware_parameters().unwrap()["prefix_prompt"].clone()
@@ -430,11 +432,13 @@ mod tests {
                 toml::Value::String("changed".into()),
             )]),
         );
-        registry.apply_parameters(&configured);
+        registry.apply_parameters(Some(&ComponentParametersSnapshot::known(configured)));
         assert_eq!(prefix(&registry), "changed");
         assert_eq!(registry.list().len(), 1);
 
-        registry.apply_parameters(&ComponentParametersConfig::default());
+        registry.apply_parameters(Some(&ComponentParametersSnapshot::known(
+            ComponentParametersConfig::default(),
+        )));
         assert_ne!(prefix(&registry), "changed");
     }
 
@@ -451,7 +455,12 @@ mod tests {
         install_counter(&middleware_dir.join(".staging"), "@test/incomplete");
 
         let mut registry = MiddlewareRegistry::new();
-        registry.load_user_middlewares_from(&middleware_dir, &ComponentParametersConfig::default());
+        registry.load_user_middlewares_from(
+            &middleware_dir,
+            Some(&ComponentParametersSnapshot::known(
+                ComponentParametersConfig::default(),
+            )),
+        );
 
         assert_eq!(registry.entries.len(), 1);
         assert_eq!(registry.entries[0].id(), "@test/discovered");
@@ -492,7 +501,12 @@ mod tests {
         install("c", "@test/redactor", -200, &["tool.media.redact"]);
 
         let mut registry = MiddlewareRegistry::new();
-        registry.load_user_middlewares_from(&middleware_dir, &ComponentParametersConfig::default());
+        registry.load_user_middlewares_from(
+            &middleware_dir,
+            Some(&ComponentParametersSnapshot::known(
+                ComponentParametersConfig::default(),
+            )),
+        );
 
         let handlers = registry.get_handlers(POINT_TOOL_AFTER_EXECUTE);
         let changes: Vec<_> = handlers
@@ -517,7 +531,12 @@ mod tests {
         let second = install_counter(&middleware_dir.join("b"), "@test/shared");
 
         let mut registry = MiddlewareRegistry::new();
-        registry.load_user_middlewares_from(&middleware_dir, &ComponentParametersConfig::default());
+        registry.load_user_middlewares_from(
+            &middleware_dir,
+            Some(&ComponentParametersSnapshot::known(
+                ComponentParametersConfig::default(),
+            )),
+        );
 
         assert_eq!(registry.entries.len(), 1);
         assert_eq!(
@@ -540,8 +559,15 @@ mod tests {
         install_counter(&middleware_dir.join("counter"), "@std/agents-md-loader");
 
         let mut registry = MiddlewareRegistry::new();
-        registry.load_standard_middlewares(&ComponentParametersConfig::default());
-        registry.load_user_middlewares_from(&middleware_dir, &ComponentParametersConfig::default());
+        registry.load_standard_middlewares(Some(&ComponentParametersSnapshot::known(
+            ComponentParametersConfig::default(),
+        )));
+        registry.load_user_middlewares_from(
+            &middleware_dir,
+            Some(&ComponentParametersSnapshot::known(
+                ComponentParametersConfig::default(),
+            )),
+        );
 
         assert_eq!(
             registry
@@ -564,7 +590,12 @@ mod tests {
         install_counter(&middleware_dir.join("counter"), "@test/counter");
 
         let mut registry = MiddlewareRegistry::new();
-        registry.load_user_middlewares_from(&middleware_dir, &ComponentParametersConfig::default());
+        registry.load_user_middlewares_from(
+            &middleware_dir,
+            Some(&ComponentParametersSnapshot::known(
+                ComponentParametersConfig::default(),
+            )),
+        );
         let before = registry.get_handlers(crate::middleware::POINT_MODEL_BEFORE_CALL);
         assert_eq!(before.len(), 1);
 
@@ -576,7 +607,7 @@ mod tests {
                 toml::Value::String("updated".into()),
             )]),
         );
-        registry.apply_parameters(&configured);
+        registry.apply_parameters(Some(&ComponentParametersSnapshot::known(configured)));
 
         let after = registry.get_handlers(crate::middleware::POINT_MODEL_BEFORE_CALL);
         assert_eq!(after.len(), 1);

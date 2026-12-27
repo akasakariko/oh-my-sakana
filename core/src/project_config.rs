@@ -189,9 +189,46 @@ pub struct ComponentParametersConfig {
     pub components: BTreeMap<String, BTreeMap<String, toml::Value>>,
 }
 
+/// The parsed configuration and its provenance from the same file read.
+/// Unknown fields can coexist with recognized overrides; preserve those
+/// overrides while declining optimizations that require known defaults.
+pub(crate) struct ComponentParametersSnapshot {
+    pub(crate) config: ComponentParametersConfig,
+    pub(crate) known: bool,
+}
+
+#[cfg(test)]
+impl ComponentParametersSnapshot {
+    pub(crate) fn known(config: ComponentParametersConfig) -> Self {
+        Self {
+            config,
+            known: true,
+        }
+    }
+}
+
 impl ComponentParametersConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         Ok(load_runtime_section(path, "component_parameters")?.unwrap_or_default())
+    }
+
+    /// Preserve the ordinary parser's result, but give default-only
+    /// optimizations evidence that the relevant schema is understood.
+    pub(crate) fn load_snapshot(path: &Path) -> Result<ComponentParametersSnapshot, ConfigError> {
+        let root = read_root_table(path)?;
+        let known = match root.get("runtime") {
+            None => true,
+            Some(toml::Value::Table(runtime)) => match runtime.get("component_parameters") {
+                None => true,
+                Some(toml::Value::Table(parameters)) => {
+                    parameters.keys().all(|key| key == "components")
+                }
+                Some(_) => false,
+            },
+            Some(_) => false,
+        };
+        let config = take_runtime_section(root, "component_parameters")?.unwrap_or_default();
+        Ok(ComponentParametersSnapshot { config, known })
     }
 
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
@@ -690,6 +727,72 @@ enabled = true
             UserMiddlewareConfig::load(&path).unwrap().manifests.len(),
             1
         );
+    }
+
+    #[test]
+    fn component_parameter_provenance_requires_a_well_formed_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let check = |known| {
+            let snapshot = ComponentParametersConfig::load_snapshot(&path).unwrap();
+            assert_eq!(snapshot.known, known);
+            assert!(snapshot.config.components.is_empty());
+            assert!(ComponentParametersConfig::load(&path)
+                .unwrap()
+                .components
+                .is_empty());
+        };
+        // Missing or irrelevant valid config establishes absent overrides.
+        check(true);
+        for valid in ["# empty", "[runtime]\n", "[runtime.other]\nenabled = true"] {
+            std::fs::write(&path, valid).unwrap();
+            check(true);
+        }
+        // Wrong runtime shape and missing .components hierarchy retain the
+        // old empty fallback, but are not evidence of known defaults.
+        for invalid in [
+            r#"runtime = "bad""#,
+            "runtime = []",
+            "runtime = true",
+            r#"[runtime.component_parameters."@std/session-title"]
+prompt = "explicit"
+"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            check(false);
+        }
+        for invalid in ["[runtime", "[runtime]\ncomponent_parameters = false"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(ComponentParametersConfig::load_snapshot(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn component_parameter_provenance_preserves_overrides_with_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let correct = r#"[runtime.component_parameters.components."@std/session-title"]
+prompt = "explicit"
+"#;
+        for (text, known) in [
+            (correct.to_owned(), true),
+            (
+                format!("{correct}\n[runtime.component_parameters.other]\nunknown = true\n"),
+                false,
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let snapshot = ComponentParametersConfig::load_snapshot(&path).unwrap();
+            assert_eq!(snapshot.known, known);
+            assert_eq!(
+                snapshot.config.get("@std/session-title").unwrap()["prompt"].as_str(),
+                Some("explicit")
+            );
+            assert_eq!(
+                snapshot.config.components,
+                ComponentParametersConfig::load(&path).unwrap().components
+            );
+        }
     }
 
     #[test]

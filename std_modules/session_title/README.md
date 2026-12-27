@@ -27,9 +27,13 @@ would make the live and settled messages disagree. Invalid, blank, or
 oversized titles are ignored. If several valid comments appear in one final
 reply, the last wins.
 
-The module does not depend on the client: it is active wherever it is
-enabled, except for subagent turns. A client that shows a reply must hide the
-comment itself.
+The module is active wherever enabled, except for subagent turns. On the
+headless CLI (`oms exec` and `oms -p`), the host omits the built-in default
+automatic-title instruction to keep requests smaller. Explicitly configured
+parameters still take effect, and a returned title pragma is handled even
+without the default instruction. Saved sessions, title metadata and manual
+names remain supported. A client that shows a reply must hide the comment
+itself.
 
 ## Prompt parameter
 
@@ -39,9 +43,7 @@ manifest's `prompt` parameter:
 ```toml
 [parameters]
 prompt = """
-The user's app lists this conversation under a short title.
-
-If the title does not describe what this conversation has become, ...
+If no earlier assistant reply has a title comment, the session has no title yet. ...
 """
 ```
 

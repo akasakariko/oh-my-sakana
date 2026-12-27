@@ -428,6 +428,7 @@ impl MiddlewareHost {
     pub(crate) async fn reduce_model_request(
         &self,
         turn: MiddlewareTurnContext<'_>,
+        is_headless: bool,
         messages: Vec<Message>,
         tools: &mut Vec<ToolSpec>,
     ) -> (Vec<Message>, Option<Message>, Option<MiddlewarePointAudit>) {
@@ -438,7 +439,7 @@ impl MiddlewareHost {
         warm_handlers(&handlers).await;
         let _guard = self.invoke_lock.lock().await;
         let mut state = StateLease::take(&self.state, self.state_file(&turn), self.pinned.get());
-        Self::shape_request(&handlers, &turn, messages, tools, &mut state).await
+        Self::shape_request(&handlers, &turn, is_headless, messages, tools, &mut state).await
     }
 
     /// Revalidate dynamic instructions without replaying arbitrary plugins or
@@ -446,6 +447,7 @@ impl MiddlewareHost {
     pub(crate) async fn preview_model_request(
         &self,
         turn: MiddlewareTurnContext<'_>,
+        is_headless: bool,
         messages: Vec<Message>,
         tools: &mut Vec<ToolSpec>,
     ) -> Option<Vec<Message>> {
@@ -471,13 +473,14 @@ impl MiddlewareHost {
             .expect("middleware state poisoned")
             .clone();
         let (messages, short, _) =
-            Self::shape_request(&handlers, &turn, messages, tools, &mut state).await;
+            Self::shape_request(&handlers, &turn, is_headless, messages, tools, &mut state).await;
         short.is_none().then_some(messages)
     }
 
     async fn shape_request(
         handlers: &[MiddlewareImpl],
         turn: &MiddlewareTurnContext<'_>,
+        is_headless: bool,
         mut messages: Vec<Message>,
         tools: &mut Vec<ToolSpec>,
         state: &mut MiddlewareState,
@@ -490,7 +493,7 @@ impl MiddlewareHost {
                 tools.iter().map(ToolSpec::to_summary).collect(),
             );
             let actions = imp
-                .invoke_one(POINT_MODEL_BEFORE_CALL, turn, payload, state, &mut audit)
+                .invoke_model_before(turn, is_headless, payload, state, &mut audit)
                 .await;
             apply_model_before_actions(
                 imp.id(),
@@ -860,12 +863,12 @@ pub fn reload_middleware_parameters() {
     registry::shared()
         .write()
         .expect("middleware registry poisoned")
-        .apply_parameters(&parameters);
+        .apply_parameters(parameters.as_ref());
 }
 
 pub fn check_one_module(path: &Path) -> ModuleLoadReport {
     let parameters = configured_parameters();
-    match load_file_impl_with_parameters(path, &parameters) {
+    match load_file_impl_with_parameters(path, parameters.as_ref()) {
         Ok(imp) => {
             let module_id = Some(imp.id().to_owned());
             let error = imp.verify().err();
@@ -915,12 +918,12 @@ where
 
 pub(super) fn load_verified_impl(path: &Path) -> Result<WasmImpl, ModuleLoadReport> {
     let parameters = configured_parameters();
-    load_verified_impl_with_parameters(path, &parameters)
+    load_verified_impl_with_parameters(path, parameters.as_ref())
 }
 
 pub(super) fn load_verified_impl_with_parameters(
     path: &Path,
-    parameters: &crate::project_config::ComponentParametersConfig,
+    parameters: Option<&crate::project_config::ComponentParametersSnapshot>,
 ) -> Result<WasmImpl, ModuleLoadReport> {
     let imp = load_file_impl_with_parameters(path, parameters)?;
     let module_id = Some(imp.id().to_owned());
@@ -934,7 +937,7 @@ pub(super) fn load_verified_impl_with_parameters(
 
 fn load_file_impl_with_parameters(
     path: &Path,
-    parameters: &crate::project_config::ComponentParametersConfig,
+    parameters: Option<&crate::project_config::ComponentParametersSnapshot>,
 ) -> Result<WasmImpl, ModuleLoadReport> {
     let manifest = load_manifest(path).map_err(|error| ModuleLoadReport {
         manifest_path: path.to_owned(),
@@ -968,19 +971,25 @@ fn load_manifest(path: &Path) -> Result<WasmMiddlewareManifest, ModuleLoadError>
     Ok(manifest)
 }
 
-pub(super) fn configured_parameters() -> crate::project_config::ComponentParametersConfig {
-    crate::project_config::global_config_path()
-        .and_then(|path| crate::project_config::ComponentParametersConfig::load(&path).ok())
-        .unwrap_or_default()
+// Failed reads retain the historical defaults. A successful but unknown
+// schema still applies every recognized override, while declining default-only
+// optimizations.
+pub(super) fn configured_parameters() -> Option<crate::project_config::ComponentParametersSnapshot>
+{
+    crate::project_config::global_config_path().and_then(|path| {
+        crate::project_config::ComponentParametersConfig::load_snapshot(&path).ok()
+    })
 }
 
 pub(super) fn apply_configured_parameters(
     imp: &mut WasmImpl,
-    config: &crate::project_config::ComponentParametersConfig,
+    config: Option<&crate::project_config::ComponentParametersSnapshot>,
 ) {
-    if let Some(overrides) = config.get(imp.id()) {
-        imp.set_parameter_overrides(overrides);
-    }
+    let overrides = config
+        .and_then(|snapshot| snapshot.config.get(imp.id()))
+        .cloned()
+        .unwrap_or_default();
+    imp.set_parameter_overrides(&overrides, config.is_some_and(|snapshot| snapshot.known));
 }
 
 /// Effective parameters of one currently registered middleware component.
@@ -1002,6 +1011,46 @@ pub fn middleware_configuration_schema(module_id: &str) -> Option<MiddlewareConf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Native extensions can construct and exhaustively destructure this
+    // public struct with the original fields. Keep this fixture in the
+    // existing test binary instead of creating a separate linked core.
+    #[test]
+    fn public_turn_context_preserves_original_literal_shape() {
+        use crate::middleware::MiddlewareTurnContext as PublicContext;
+
+        let context = PublicContext {
+            client: Cow::Owned(LlmClient::new_null()),
+            roots: Cow::Borrowed(&[]),
+            session_id: "session",
+            turn_id: "turn",
+            cwd: Path::new("fixture"),
+            is_subagent: false,
+            ui_kind: &UiKind::Cli,
+            compaction_count: 0,
+            session_title: String::new(),
+        };
+        let PublicContext {
+            client,
+            roots,
+            session_id,
+            turn_id,
+            cwd,
+            is_subagent,
+            ui_kind,
+            compaction_count,
+            session_title,
+        } = context;
+        assert!(client.model_id().is_none());
+        assert!(roots.is_empty());
+        assert_eq!(session_id, "session");
+        assert_eq!(turn_id, "turn");
+        assert_eq!(cwd, Path::new("fixture"));
+        assert!(!is_subagent);
+        assert!(matches!(ui_kind, UiKind::Cli));
+        assert_eq!(compaction_count, 0);
+        assert!(session_title.is_empty());
+    }
 
     #[test]
     fn state_lease_saves_changed_snapshots_and_removes_cleared_state() {
