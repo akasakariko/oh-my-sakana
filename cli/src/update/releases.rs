@@ -324,6 +324,54 @@ fn is_gregorian_date(date: &str) -> bool {
 mod tests {
     use super::*;
 
+    // The current local update/startup guard is the calendar predicate.
+    // Keep the same test body when the runtime gets its own predicate.
+    use super::is_canonical_nightly as is_nightly_release_stamp;
+
+    #[test]
+    fn installed_nightly_stamp_shape_and_remote_calendar_are_distinct() {
+        let mut mismatches = Vec::new();
+        for (stamp, local, remote) in [
+            ("1.2.3-nightly.20261222.1", true, true),
+            ("1.2.3-nightly.20000229.1", true, true),
+            ("1.2.3-nightly.20260230.1", true, false),
+            ("1.2.3-nightly.19000229.1", true, false),
+            ("1.2.3-nightly.20260431.1", true, false),
+            ("1.2.3-nightly.20261200.1", true, false),
+            ("1.2.3-nightly.20261301.1", true, false),
+            ("1.2.3-nightly.20261222.18446744073709551616", true, true),
+            ("1.2.3", false, false),
+            ("1.2.3-preview.20261222.1", false, false),
+            ("1.2.3-nightly", false, false),
+            ("1.2.3-nightly.2026122.1", false, false),
+            ("1.2.3-nightly.20261aa2.1", false, false),
+            ("1.2.3-nightly.20261222.0", false, false),
+            ("1.2.3-nightly.20261222.x", false, false),
+            ("1.2.3-nightly.20261222.1.2", false, false),
+            ("1.2.3-nightly.20261222.1+meta", false, false),
+        ] {
+            let version = Version::parse(stamp).expect("test stamp must be valid SemVer");
+            let recognized = is_nightly_release_stamp(&version);
+            if recognized != local {
+                mismatches.push((stamp, recognized, local));
+            }
+            assert_eq!(
+                nightly_version(&Release {
+                    tag_name: format!("v{stamp}"),
+                    draft: false,
+                    prerelease: true,
+                })
+                .is_some(),
+                remote,
+                "remote calendar filter changed for {stamp}"
+            );
+        }
+        assert!(
+            mismatches.is_empty(),
+            "local release stamp mismatches: {mismatches:?}"
+        );
+    }
+
     #[test]
     fn pagination_rejects_incomplete_fields_even_after_next() {
         use reqwest::header::{HeaderMap, HeaderValue, LINK};
