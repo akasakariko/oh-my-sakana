@@ -18,8 +18,8 @@ oms exec … --json          # emit machine-readable JSONL event stream
 oms exec … -o out.md       # write the final assistant message to a file
 oms login chatgpt          # authorize ChatGPT plan usage in a browser
 oms doctor                 # report effective config, auth, and sandbox state
-oms update --check         # compare versions without installing
-oms update                 # update a prebuilt binary from OMS GitHub Releases
+oms update --check         # Stable build: compare versions without installing
+oms update                 # Stable build: install a newer stable release
 oms module list            # list middleware modules + load status
 oms module check <path>    # validate one module (middleware or engine)
 oms module new @me/guard --kind middleware --language go --hooks tool.before_execute
@@ -299,20 +299,37 @@ Built-in [DeepSeek, OpenCode Go and Command Code GOAT](../docs/PROVIDER_PRESETS.
 
 ## Updates
 
-On an interactive release build, OMS checks its GitHub Releases metadata in the
+This section describes `main`; older binaries may not include channel queries or
+Nightly update protection. Check `oms update --help` for available options.
+
+On an interactive Stable release build, OMS checks its GitHub Releases metadata in the
 background. Choose **Update now** to run the manual updater, **Skip for now**
 (or Esc) to continue, or **Skip this version** to remember only the offered
 release across workspaces. Typing before the check finishes takes precedence.
 If the full offer no longer fits after a resize, OMS skips it for this launch.
 Navigation and confirmation wait for the picker to repaint after a resize;
 if the offer hasn't displayed at all, keys still go to the chat composer.
-There is no startup check for source builds, headless/JSON output, non-terminal
-input/output or `--deny-network`.
+There is no startup check for Nightly-stamped builds, source builds, headless/JSON
+output, non-terminal input/output or `--deny-network`.
 
-For a [prebuilt installation](../README.md#install), run `oms update --check`
+For a [prebuilt Stable installation](../README.md#install), run `oms update --check`
 to compare versions without downloading the archive. Run `oms update` to
 install a newer stable release. OMS verifies the archive checksum and
-replaces only the running `oms` binary. Restart open sessions to switch.
+replaces only the running `oms` binary. Restart open sessions to use the new version.
+
+On a Nightly-stamped build, plain `oms update --check` reports the installed build
+without a remote lookup. Plain `oms update` refuses to install an update rather
+than switching to Stable.
+
+To inspect either channel from a release-stamped build:
+
+```sh
+oms update --check --channel stable
+oms update --check --channel nightly
+```
+
+These commands fetch release metadata only. They do not download an archive,
+verify the installed channel, switch channels, or save a channel preference.
 
 Stable releases use plain `vMAJOR.MINOR.PATCH` tags. For a fix, increment the
 patch number (for example, `v0.2.3` to `v0.2.4`). New tags with a suffix such
@@ -326,8 +343,9 @@ For Cargo installations, rerun the original build command, for example:
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-On source builds, both update commands print a rebuild hint without
-contacting GitHub or replacing the binary.
+On source builds, plain `oms update` and `oms update --check` print a rebuild
+hint. Explicit `--channel` queries are unavailable. None of these commands
+contacts GitHub or replaces the binary on a source build.
 
 ## Build
 

@@ -68,10 +68,14 @@ The [installer](install.sh) downloads the archive for your platform, verifies
 its SHA-256 checksum and installs `oms` in `~/.local/bin`. To choose another
 directory, export `OMS_INSTALL_DIR` before running the installer.
 
+For a prebuilt **Stable** installation:
+
 ```sh
 oms update --check  # show the installed and latest stable versions
 oms update          # install the latest stable release if newer
 ```
+
+For Nightly builds, see [channel queries and update limits](cli/README.md#updates). Do not use plain `oms update` to switch channels.
 
 Updates verify the archive's SHA-256 checksum and atomically replace the
 `oms` you ran, even in a custom directory. If you installed v0.2.2 or earlier,
