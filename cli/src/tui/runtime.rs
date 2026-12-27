@@ -956,7 +956,20 @@ impl Runtime {
                 .note("· Session archive and restore currently require Linux or macOS.".to_owned());
             return Ok(());
         }
+        let mut skipped_index_rows = 0;
         let mut sessions = match context {
+            Purpose::InSession => {
+                match crate::sessions::list_for_resume_picker(&self.store, self.app.cwd()) {
+                    Ok((sessions, skipped)) => {
+                        skipped_index_rows = skipped;
+                        sessions
+                    }
+                    Err(e) => {
+                        self.app.note(format!("· Could not list sessions: {e}"));
+                        return Ok(());
+                    }
+                }
+            }
             Purpose::Restore => match crate::sessions::list_archived(&self.store, self.app.cwd()) {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -974,6 +987,9 @@ impl Runtime {
                 match context {
                     Purpose::Archive => "· No other sessions in this workspace to archive",
                     Purpose::Restore => "· No archived sessions in this workspace",
+                    _ if skipped_index_rows > 0 => {
+                        "· No readable sessions to select; check the session index."
+                    }
                     _ => "· No past sessions in this workspace yet",
                 }
                 .to_owned(),
@@ -996,6 +1012,7 @@ impl Runtime {
                 Some(self.convo.session_id().to_string()),
                 context,
                 &self.workspace_label,
+                skipped_index_rows,
             )
             .await
         };
@@ -1379,6 +1396,7 @@ pub(crate) async fn run(
                     None,
                     session_picker::Context::Launch,
                     &workspace_label,
+                    0,
                 )
                 .await;
                 // Park the input thread BEFORE restoring cooked mode so it

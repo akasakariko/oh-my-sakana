@@ -385,6 +385,26 @@ impl SessionStore {
         })
     }
 
+    /// Rows for an explicit in-session picker. A malformed column only
+    /// disqualifies its own row. Cursor, query, and database errors still
+    /// fail the whole listing. Automatic selection must use strict list().
+    pub fn list_for_picker(&self, project: &Path) -> Result<(Vec<SessionRow>, usize)> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(SELECT_SESSIONS_BY_PROJECT)?;
+            let mut rows = stmt.query([project_key(project)])?;
+            let mut result = Vec::new();
+            let mut skipped = 0;
+            while let Some(row) = rows.next()? {
+                match session_row(row) {
+                    Ok(valid) => result.push(valid),
+                    Err(rusqlite::Error::InvalidColumnType(..)) => skipped += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((result, skipped))
+        })
+    }
+
     /// Drop the row. The transcript is the caller's to remove.
     pub fn delete(&self, id: &str) -> Result<()> {
         self.with_conn(|conn| {
