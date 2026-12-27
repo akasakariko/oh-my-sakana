@@ -58,10 +58,14 @@ irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 
 
 [安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
 
+如果安装的是预编译的**稳定版**：
+
 ```sh
 oms update --check  # 仅查看已安装版本和最新稳定版
 oms update          # 有新版本时才更新
 ```
+
+如果使用 Nightly，请参阅[渠道查询与更新限制](cli/README.md#updates)。不要用 `oms update` 切换渠道。
 
 更新时会先校验压缩包的 SHA-256，再原子替换你运行的那个 `oms`，自定义目录也适用。如果安装的是 v0.2.2 或更早版本，请重新运行一次安装脚本以获取更新功能。
 

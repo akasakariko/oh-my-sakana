@@ -34,9 +34,10 @@ Oh My Sakana (OMS) is a terminal coding agent for macOS, Linux, and x86_64 Windo
 
 ### Installation & Authentication
 
-For [prebuilt OMS on macOS, Linux, or Windows](../README.md#install), use
+For [prebuilt Stable OMS on macOS, Linux, or Windows](../README.md#install), use
 `oms update --check` to compare versions and `oms update` to install a
-newer stable release. Updates are manual.
+newer stable release. Updates are manual. For Nightly, see the
+[CLI update guide](../cli/README.md#updates).
 
 To install or update from source:
 
