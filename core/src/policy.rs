@@ -341,6 +341,64 @@ impl Policy {
             .with_context(|| format!("Failed to write file {}", path.display()))
     }
 
+    /// Replace only the regular file held by the caller. Pin the writable
+    /// parent, check the read and write resolutions agree, and revalidate the
+    /// bytes and entry immediately before committing the staged replacement.
+    pub(crate) fn confined_replace<F>(
+        &self,
+        path: &Path,
+        target: &Path,
+        original: &std::fs::File,
+        content: &[u8],
+        verify: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnOnce() -> anyhow::Result<()>,
+    {
+        let (root, rel) = self.locate_write(path, true)?;
+        anyhow::ensure!(root.join(&rel) == target, "write target changed");
+        let (dir, leaf) = open_parent_nofollow(&root, &rel, false)?;
+        let held = cap_std::fs::File::from_std(original.try_clone()?).metadata()?;
+        anyhow::ensure!(!held.permissions().readonly(), "target is read-only");
+        let check_entry = || -> anyhow::Result<()> {
+            let entry = dir.symlink_metadata(leaf)?;
+            anyhow::ensure!(
+                entry.is_file()
+                    && (entry.dev(), entry.ino()) == (held.dev(), held.ino())
+                    && entry.permissions() == held.permissions()
+                    && entry.len() == held.len()
+                    && entry.modified().ok() == held.modified().ok(),
+                "file or permissions changed during edit"
+            );
+            Ok(())
+        };
+        check_entry()?;
+        crate::pathutils::write_atomic_checked(
+            &dir,
+            leaf,
+            content,
+            Some(held.permissions()),
+            || {
+                // Verify the bytes first. A redirect during this potentially
+                // lengthy read must not leave us committing to a detached parent.
+                verify()?;
+                let (current_root, current_rel) = self.locate_write(path, true)?;
+                anyhow::ensure!(
+                    current_root.join(&current_rel) == target,
+                    "write target changed"
+                );
+                let (current, _) = open_parent_nofollow(&current_root, &current_rel, false)?;
+                let before = dir.dir_metadata()?;
+                let now = current.dir_metadata()?;
+                anyhow::ensure!(
+                    (before.dev(), before.ino()) == (now.dev(), now.ino()),
+                    "parent changed"
+                );
+                check_entry()
+            },
+        )
+    }
+
     /// Intersect the session's lexical and resolved write checks with an
     /// independently confined project write, even for a full-access session.
     pub(crate) fn fixed_project_write(
@@ -486,6 +544,14 @@ impl Policy {
 
     /// Open `path` for reading if both it and its symlink-resolved target pass the read policy.
     pub(crate) fn open_confined_read(&self, path: &Path) -> anyhow::Result<std::fs::File> {
+        self.open_confined_read_target(path).map(|(_, file)| file)
+    }
+
+    /// Return the exact resolved path checked and opened, for snapshot binding.
+    pub(crate) fn open_confined_read_target(
+        &self,
+        path: &Path,
+    ) -> anyhow::Result<(PathBuf, std::fs::File)> {
         let deny = || self.file_policy_denial("reading", path);
         if !self.check_read(path) {
             return Err(deny());
@@ -494,7 +560,8 @@ impl Policy {
         let real = resolve_symlinks(path)
             .filter(|real| resolved(real))
             .ok_or_else(deny)?;
-        open_nofollow(&real).with_context(|| format!("open {}", path.display()))
+        let file = open_nofollow(&real).with_context(|| format!("open {}", path.display()))?;
+        Ok((real, file))
     }
 
     /// Check the actual path a reader will open against the policy's own

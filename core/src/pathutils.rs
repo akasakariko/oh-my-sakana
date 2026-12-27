@@ -217,16 +217,33 @@ pub fn write_atomic_in_dir(dir: &Dir, rel: &Path, content: &[u8]) -> io::Result<
         }
     }
     let permissions = dir.metadata(rel).ok().map(|meta| meta.permissions());
+    write_atomic_checked(dir, rel, content, permissions, || Ok(()))
+}
+
+/// Stage the entire file before the final check. A refused commit gets the
+/// same temp-file cleanup as a failed write or rename.
+pub fn write_atomic_checked<E, F>(
+    dir: &Dir,
+    rel: &Path,
+    content: &[u8],
+    permissions: Option<cap_std::fs::Permissions>,
+    check: F,
+) -> Result<(), E>
+where
+    E: From<io::Error>,
+    F: FnOnce() -> Result<(), E>,
+{
     let tmp = temp_sibling_rel(rel);
     let mut file = dir.open_with(&tmp, &atomic_temp_options(permissions.is_some()))?;
-    let write = || -> io::Result<()> {
+    let write = || -> Result<(), E> {
         file.write_all(content)?;
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
         // Windows cannot rename a file that is still open.
         drop(file);
-        dir.rename(&tmp, dir, rel)
+        check()?;
+        Ok(dir.rename(&tmp, dir, rel)?)
     };
     if let Err(error) = write() {
         let _ = dir.remove_file(&tmp);
