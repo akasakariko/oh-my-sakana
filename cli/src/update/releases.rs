@@ -284,22 +284,31 @@ fn nightly_version(release: &Release) -> Option<Version> {
     is_canonical_nightly(&version).then_some(version)
 }
 
-pub(super) fn is_canonical_nightly(version: &Version) -> bool {
-    let Some((date, sequence)) = version
+/// Recognize the local stamp shape accepted by the release scripts, even
+/// when the supplied date is not a valid Gregorian day. This guards against
+/// implicit Stable updates; it does not identify the installed channel.
+pub(super) fn is_nightly_release_stamp(version: &Version) -> bool {
+    nightly_release_stamp_date(version).is_some()
+}
+
+fn is_canonical_nightly(version: &Version) -> bool {
+    // Keep remote Nightly selection restricted to actual calendar dates.
+    nightly_release_stamp_date(version).is_some_and(is_gregorian_date)
+}
+
+fn nightly_release_stamp_date(version: &Version) -> Option<&str> {
+    let (date, sequence) = version
         .pre
         .as_str()
-        .strip_prefix("nightly.")
-        .and_then(|pre| pre.split_once('.'))
-    else {
-        return false;
-    };
-    // Use Gregorian YYYYMMDD and a positive, unpadded sequence. SemVer
-    // also rejects noncanonical numeric identifiers.
-    version.build.is_empty()
-        && is_gregorian_date(date)
+        .strip_prefix("nightly.")?
+        .split_once('.')?;
+    (version.build.is_empty()
+        && date.len() == 8
+        && date.bytes().all(|c| c.is_ascii_digit())
         && !sequence.is_empty()
         && !sequence.starts_with('0')
-        && sequence.bytes().all(|c| c.is_ascii_digit())
+        && sequence.bytes().all(|c| c.is_ascii_digit()))
+    .then_some(date)
 }
 
 fn is_gregorian_date(date: &str) -> bool {
@@ -323,6 +332,50 @@ fn is_gregorian_date(date: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_nightly_stamp_shape_and_remote_calendar_are_distinct() {
+        let mut mismatches = Vec::new();
+        for (stamp, local, remote) in [
+            ("1.2.3-nightly.20261222.1", true, true),
+            ("1.2.3-nightly.20000229.1", true, true),
+            ("1.2.3-nightly.20260230.1", true, false),
+            ("1.2.3-nightly.19000229.1", true, false),
+            ("1.2.3-nightly.20260431.1", true, false),
+            ("1.2.3-nightly.20261200.1", true, false),
+            ("1.2.3-nightly.20261301.1", true, false),
+            ("1.2.3-nightly.20261222.18446744073709551616", true, true),
+            ("1.2.3", false, false),
+            ("1.2.3-preview.20261222.1", false, false),
+            ("1.2.3-nightly", false, false),
+            ("1.2.3-nightly.2026122.1", false, false),
+            ("1.2.3-nightly.20261aa2.1", false, false),
+            ("1.2.3-nightly.20261222.0", false, false),
+            ("1.2.3-nightly.20261222.x", false, false),
+            ("1.2.3-nightly.20261222.1.2", false, false),
+            ("1.2.3-nightly.20261222.1+meta", false, false),
+        ] {
+            let version = Version::parse(stamp).expect("test stamp must be valid SemVer");
+            let recognized = is_nightly_release_stamp(&version);
+            if recognized != local {
+                mismatches.push((stamp, recognized, local));
+            }
+            assert_eq!(
+                nightly_version(&Release {
+                    tag_name: format!("v{stamp}"),
+                    draft: false,
+                    prerelease: true,
+                })
+                .is_some(),
+                remote,
+                "remote calendar filter changed for {stamp}"
+            );
+        }
+        assert!(
+            mismatches.is_empty(),
+            "local release stamp mismatches: {mismatches:?}"
+        );
+    }
 
     #[test]
     fn pagination_rejects_incomplete_fields_even_after_next() {

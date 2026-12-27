@@ -255,6 +255,15 @@ def exercise(work, web, port, stem, asset, requests):
     assert sakana.read_bytes() == b"unrelated existing sakana\n"
     assert {p.name for p in bin_dir.iterdir()} == {"oms", "sakana"}
     assert not (home / ".sakana").exists()
+    # Build the actual CLI from unchanged sources, separately stamped.
+    # The startup fixture will copy it into its own temporary directory and
+    # serve only pinned GitHub metadata over the local proxy. This does not
+    # expose the installer, archive payloads or local configuration.
+    nightly = build(ROOT / "cli/Cargo.toml", NEW + "-nightly.20261226.1")
+    subprocess.run([
+        sys.executable, "-u", ROOT / "cli/tests/startup_update.py",
+        nightly, "--nightly-only",
+    ], cwd=ROOT, check=True, timeout=180)
     print("Root installer and release-marked updater passed")
 
 
