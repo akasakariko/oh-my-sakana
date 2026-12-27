@@ -41,10 +41,16 @@ const NIGHTLY_UPDATE_UNAVAILABLE: &str =
     "Nightly-stamped OMS cannot self-update until channel tracking is supported. Run `oms update --check --channel nightly` to query release metadata without changing channels.";
 
 pub fn describe() -> &'static str {
-    if RELEASE_VERSION.is_some() {
-        "OMS GitHub Release (manual updates: oms update)"
-    } else {
-        "Cargo/source build (rebuild from source to update)"
+    describe_release(RELEASE_VERSION)
+}
+
+fn describe_release(release: Option<&str>) -> &'static str {
+    match release {
+        None => "Cargo/source build (rebuild from source to update)",
+        Some(tag) if Version::parse(tag).is_ok_and(|v| releases::is_nightly_release_stamp(&v)) => {
+            "OMS GitHub Release (Nightly-stamped build; self-update unavailable; metadata only: oms update --check --channel nightly)"
+        }
+        Some(_) => "OMS GitHub Release (manual updates: oms update)",
     }
 }
 
@@ -733,6 +739,37 @@ async fn smoke_test(bin: &Path, version: &Version) -> Result<()> {
         printed.trim()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::describe_release;
+
+    #[test]
+    fn source_and_ordinary_release_guidance_stays_unchanged() {
+        assert_eq!(
+            describe_release(None),
+            "Cargo/source build (rebuild from source to update)"
+        );
+        for version in ["1.2.3", "0.2.1-oms.2", "1.2.3-rc.1"] {
+            assert_eq!(
+                describe_release(Some(version)),
+                "OMS GitHub Release (manual updates: oms update)",
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn nightly_release_shape_never_advertises_self_update() {
+        for version in ["1.2.3-nightly.20261226.1", "1.2.3-nightly.20260230.1"] {
+            assert_eq!(
+                describe_release(Some(version)),
+                "OMS GitHub Release (Nightly-stamped build; self-update unavailable; metadata only: oms update --check --channel nightly)",
+                "{version}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
