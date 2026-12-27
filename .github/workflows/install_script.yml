@@ -96,6 +96,8 @@ jobs:
       NO_PROXY: "127.0.0.1"
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 8
       - uses: dtolnay/rust-toolchain@stable
       - name: Install sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -219,3 +221,10 @@ jobs:
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
+
+      - name: Temporary native Windows Nightly manual paired witness (never merge)
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          python -I -B cli/tests/windows_nightly_guard.py
+          if ($LASTEXITCODE -ne 0) { throw 'Nightly manual paired witness failed or inconclusive' }
