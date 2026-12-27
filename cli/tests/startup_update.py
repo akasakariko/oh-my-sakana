@@ -18,6 +18,7 @@ import pty
 import select
 from pathlib import Path
 import shutil
+import socketserver
 import ssl
 import struct
 import subprocess
@@ -612,6 +613,72 @@ def exercise_nightly(binary, root, server, deadline):
     assert not (root / ".oms-updates-v1").exists()
     if offered or hits:
         failures.append("Nightly startup offered or looked up a Stable update")
+
+    # doctor initializes a normal CLI log. Isolate it from the update
+    # witnesses and from all caller credentials, config, cache, and temp files.
+    lab = root / "doctor-witness"
+    dh, dw, dc, dt = [lab / n for n in ("home", "workspace", "cache", "tmp")]
+    for directory in (dh, dw, dc, dt):
+        directory.mkdir(parents=True)
+    original_home_paths = {p.relative_to(home) for p in home.rglob("*")}
+    original_workspace_paths = {p.relative_to(workspace) for p in workspace.rglob("*")}
+    contacted = threading.Event()
+
+    class Reject(socketserver.BaseRequestHandler):
+        def handle(self):
+            contacted.set()  # accept and close; no responses or forwarding
+
+    with socketserver.TCPServer(("127.0.0.1", 0), Reject) as deny:
+        rejector = threading.Thread(
+            target=deny.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        rejector.start()
+        sink = f"http://127.0.0.1:{deny.server_address[1]}"
+        doctor_env = {
+            "PATH": os.defpath,
+            "HOME": str(dh),
+            "SAKANA_HOME": str(dh / ".sakana"),
+            "XDG_CACHE_HOME": str(dc),
+            "TMPDIR": str(dt),
+            "SAKANA_BASE_URL": sink + "/v1",
+            "HTTP_PROXY": sink,
+            "HTTPS_PROXY": sink,
+            "ALL_PROXY": sink,
+        }
+        try:
+            doctor = subprocess.run(
+                [exe, "doctor", "--engine", "builtin"],
+                env=doctor_env, cwd=dw, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True,
+                timeout=remaining(deadline, 15, "Nightly doctor"),
+            )
+        finally:
+            deny.shutdown()
+            rejector.join()
+        pending_connection = bool(select.select([deny.socket], [], [], 0)[0])
+
+    assert doctor.returncode == 0, (doctor.returncode, doctor.stderr)
+    assert not contacted.is_set() and not pending_connection, "doctor unexpectedly contacted fixture"
+    rows = doctor.stdout.splitlines()
+    assert f"  version    {version}" in rows, doctor.stdout
+    assert "  engine     builtin" in rows, doctor.stdout
+    assert "  api key    unset (no Authorization header)" in rows, doctor.stdout
+    install_rows = [row for row in rows if row.startswith("  install    ")]
+    old_advice = "  install    OMS GitHub Release (manual updates: oms update)"
+    new_advice = (
+        "  install    OMS GitHub Release (Nightly-stamped build; "
+        "self-update unavailable; metadata only: oms update --check --channel nightly)"
+    )
+    assert install_rows in ([old_advice], [new_advice]), (
+        "unexpected doctor install report", install_rows
+    )
+    print(f"Nightly doctor: exit={doctor.returncode} install={install_rows!r}", flush=True)
+    unchanged()
+    assert {p.relative_to(home) for p in home.rglob("*")} == original_home_paths
+    assert {p.relative_to(workspace) for p in workspace.rglob("*")} == original_workspace_paths
+    assert not any(dw.iterdir()), "doctor unexpectedly wrote to workspace"
+    if install_rows == [old_advice]:
+        failures.append("Nightly doctor advertises refused manual update: " + old_advice)
 
     assert not failures, failures
 
