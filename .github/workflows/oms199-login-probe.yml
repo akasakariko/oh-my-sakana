@@ -1,0 +1,86 @@
+name: "OMS #195 fixed public login probe (temporary)"
+on:
+  push:
+    branches: [ "validation/199-fixed-login-probe" ]
+permissions:
+  contents: read
+concurrency:
+  group: oms199-fixed-login-probe
+  cancel-in-progress: true
+jobs:
+  public-fixed-control:
+    if: ${{ github.event.created && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify baseline ancestry and static controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = b1aded55c4a4c5844131ea8aecca6e2bb821983a
+          expected="$(printf '%s\n' .github/validation/OMS199_LOGIN_PROBE.md .github/validation/oms199_login_probe.py .github/workflows/oms199-login-probe.yml)"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$expected"
+          python3 -IB .github/validation/oms199_login_probe.py self-test
+      - name: Prepare trusted setup only (no candidate execution)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Public toolchain inputs must be readable by the container's
+          # unprivileged UID. Install only into an isolated public setup path.
+          umask 022
+          export RUSTUP_HOME="$RUNNER_TEMP/oms195-rustup"
+          mkdir -p "$RUSTUP_HOME"
+          timeout 600 rustup toolchain install 1.100.1 --profile minimal
+          toolchain="$(rustup run 1.100.1 rustc --print sysroot)"
+          test "$toolchain" = "$RUSTUP_HOME/toolchains/1.100.1-x86_64-unknown-linux-gnu"
+          # Only this newly staged public sysroot, never the user's Rust home.
+          chmod -R a+rX "$toolchain"
+          rustup run 1.100.1 rustc -Vv
+          rustup run 1.100.1 cargo -V
+          printf 'OMS195_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+          umask 077
+          # Resolve the official Ubuntu tag once; every execution uses the
+          # resulting immutable image ID. Record both IDs for review. Apt is
+          # trusted setup; no source, credentials, or host writable mounts.
+          timeout 300 docker pull ubuntu:24.04
+          base="$(docker image inspect ubuntu:24.04 --format '{{index .RepoDigests 0}}')"
+          [[ "$base" =~ ^(ubuntu|docker.io/library/ubuntu)@sha256:[a-f0-9]{64}$ ]]
+          echo "base image: $base"
+          setup="$(mktemp -d "$RUNNER_TEMP/oms195-setup.XXXXXXXX")"
+          cat > "$setup/Dockerfile" <<EOF
+          FROM $base
+          RUN apt-get update && apt-get install --no-install-recommends -y python3 openssl ca-certificates build-essential pkg-config libssl-dev clang && rm -rf /var/lib/apt/lists/*
+          EOF
+          timeout 900 docker build --pull=false --no-cache --iidfile "$setup/id" "$setup"
+          image="$(cat "$setup/id")"
+          [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'OMS195_IMAGE_ID=%s\n' "$image" >> "$GITHUB_ENV"
+          # Innocuous capability gate. No network beyond isolated loopback.
+          timeout 20 docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges=true --pids-limit 8 --memory 64m "$image" /usr/bin/python3 -IB -c 'import os,socket; assert set(os.listdir("/sys/class/net")) == {"lo"}; s=socket.socket(); s.bind(("127.0.0.1",0)); s.close()'
+          # No project material, only the read-only public toolchain, with the
+          # real build UID and no network or extra capability.
+          timeout 30 docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges=true --user 10001:10001 --pids-limit 16 --memory 256m --mount "type=bind,src=$toolchain,dst=/toolchain,readonly" "$image" /toolchain/bin/rustc -Vv
+          timeout 30 docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges=true --user 10001:10001 --pids-limit 16 --memory 256m --mount "type=bind,src=$toolchain,dst=/toolchain,readonly" "$image" /toolchain/bin/cargo -V
+      - name: Cold offline builds and separate loopback-only login oracle
+        shell: bash
+        run: |
+          umask 022
+          python3 -IB .github/validation/oms199_login_probe.py run
+      - name: Ensure temporary containers are retired
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          for phase in negative-build negative-oracle restored-build restored-oracle; do
+            name="oms195-$phase"
+            remaining="$(timeout 15 docker container ls -a --filter "name=^/$name$" --format '{{.Names}}')"
+            if [ -n "$remaining" ]; then
+              test "$remaining" = "$name"
+              timeout 30 docker rm -f "$name"
+              test -z "$(timeout 15 docker container ls -a --filter "name=^/$name$" --format '{{.Names}}')"
+            fi
+          done
