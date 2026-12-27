@@ -231,12 +231,16 @@ fn native_system_tool_schema_and_capability_options() {
     let r = build(&options()).unwrap().body;
     assert_eq!(
         r["system"],
-        json!([text_block("policy one"), text_block("policy two")])
+        json!([
+            text_block("policy one"),
+            {"type":"text","text":"policy two","cache_control":{"type":"ephemeral"}}
+        ])
     );
     assert_eq!(
         r["messages"],
-        json!([{"role":"user","content":[text_block("read")]}])
+        json!([{"role":"user","content":[{"type":"text","text":"read","cache_control":{"type":"ephemeral"}}]}])
     );
+    assert_eq!(r["tools"][0]["cache_control"], json!({"type":"ephemeral"}));
     assert_eq!(
         r["tools"][0]["input_schema"],
         tool.to_json_value()["parameters"]
@@ -325,7 +329,7 @@ fn parallel_tools_round_trip_ids_results_and_opaque_blocks_in_order() {
         json!({"role":"user","content":[
       {"type":"tool_result","tool_use_id":"id_b","content":"contents b"},
       {"type":"tool_result","tool_use_id":"id_a","content":"could not read","is_error":true},
-      text_block("summarize")]})
+      {"type":"text","text":"summarize","cache_control":{"type":"ephemeral"}}]})
     );
     let signals = signals.lock().unwrap();
     assert_eq!(signals.thinking, [true, false]);
@@ -891,7 +895,7 @@ fn empty_native_completion_allows_only_a_genuinely_new_user_turn() {
     );
     assert_eq!(
         valid.body["messages"][3],
-        json!({"role":"user","content":[text_block("new question")]})
+        json!({"role":"user","content":[{"type":"text","text":"new question","cache_control":{"type":"ephemeral"}}]})
     );
     assert!(request(
         MODEL,
@@ -971,4 +975,61 @@ fn empty_completion_receipt_round_trips_without_private_content() {
     .unwrap();
     assert!(!r.body.to_string().contains(SIGNATURE));
     assert_eq!(r.body["messages"][3]["content"][0]["text"], "new user turn");
+}
+
+#[test]
+fn prompt_cache_breakpoints_preserve_prefix_and_skip_thinking() {
+    let tool = ToolSpec::function(
+        "read_file".into(),
+        "Read".into(),
+        json!({"type":"object","properties":{"path":{"type":"string","description":"File path"}},"required":["path"]}),
+    )
+    .unwrap();
+    let ephemeral = json!({"type":"ephemeral"});
+    let sys = Message::system("stable policy");
+    let ask = Message::user("inspect");
+    let first = request(
+        MODEL,
+        [(&sys, None), (&ask, None)],
+        std::slice::from_ref(&tool),
+        Some(ORIGIN),
+        &options(),
+    )
+    .unwrap();
+    assert_eq!(first.body["tools"][0]["cache_control"], ephemeral);
+    assert_eq!(first.body["system"][0]["cache_control"], ephemeral);
+    assert_eq!(
+        first.body["messages"][0]["content"][0]["cache_control"],
+        ephemeral
+    );
+
+    let mut acc = Accumulator::new(NullHandler, &first);
+    batch(&mut acc, &multi()).unwrap();
+    let reply = acc.finish(false).unwrap();
+    let a = Message::tool_result("id_a", "a");
+    let b = Message::tool_result("id_b", "b");
+    let second = request(
+        MODEL,
+        [
+            (&sys, None),
+            (&ask, None),
+            (reply.reply.message(), reply.replay.as_ref()),
+            (&a, None),
+            (&b, None),
+        ],
+        std::slice::from_ref(&tool),
+        Some(ORIGIN),
+        &options(),
+    )
+    .unwrap();
+    assert!(second.body["messages"][0]["content"][0]
+        .get("cache_control")
+        .is_none());
+    for block in second.body["messages"][1]["content"].as_array().unwrap() {
+        assert!(block.get("cache_control").is_none());
+    }
+    assert_eq!(
+        second.body["messages"][2]["content"][1]["cache_control"],
+        ephemeral
+    );
 }

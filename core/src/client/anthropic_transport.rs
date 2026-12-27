@@ -957,7 +957,7 @@ mod tests {
         assert_eq!(turns[2]["content"][0]["tool_use_id"], "call_1");
         assert_eq!(
             turns[3],
-            json!({"role":"user","content":[{"type":"text","text":"Continue the example"}]})
+            json!({"role":"user","content":[{"type":"text","text":"Continue the example","cache_control":{"type":"ephemeral"}}]})
         );
     }
 

@@ -1165,4 +1165,119 @@ mod tests {
             .iter()
             .any(|id| id == "@std/agents-md-loader"));
     }
+
+    #[tokio::test]
+    async fn embedded_prompt_middleware_keeps_leading_system_prefix_stable_across_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("AGENTS.md"), "rule-one").unwrap();
+        let skill_dir = cwd.join(".sakana/skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: demo-v1\n---\nbody-v1",
+        )
+        .unwrap();
+
+        // Use only embedded standard middleware so parallel tests that register
+        // test fixtures into the process-wide registry cannot interfere.
+        let mut handlers: Vec<MiddlewareImpl> = crate::std_modules::MIDDLEWARE
+            .iter()
+            .filter_map(|embedded| {
+                let manifest = embedded.manifest().ok()?;
+                manifest.handles(POINT_MODEL_BEFORE_CALL).then(|| {
+                    MiddlewareImpl::Wasm(WasmImpl::embedded(manifest, embedded.wasm()).unwrap())
+                })
+            })
+            .collect();
+        handlers.sort_by_key(|m| std::cmp::Reverse(m.priority()));
+
+        let client_high =
+            LlmClient::new_http("http://localhost", "key", "gpt-5").with_reasoning_effort("high");
+        let roots = vec![cwd.to_owned()];
+        let mut state = MiddlewareState::new();
+        let turn_ctx = |client: &LlmClient, compaction_count: u64| MiddlewareTurnContext {
+            client: Cow::Owned(client.clone()),
+            roots: Cow::Borrowed(&roots),
+            session_id: "sess-prefix",
+            turn_id: "turn-1",
+            cwd,
+            is_subagent: false,
+            ui_kind: &UiKind::Cli,
+            compaction_count,
+            session_title: String::new(),
+        };
+
+        let mut tools1 = Vec::new();
+        let (first, short1, _) = MiddlewareHost::shape_request(
+            &handlers,
+            &turn_ctx(&client_high, 0),
+            vec![Message::system("seed"), Message::user("hello")],
+            &mut tools1,
+            &mut state,
+        )
+        .await;
+        assert!(short1.is_none());
+        let first_system = first[0].content.clone().unwrap();
+        assert!(!first_system.contains("reasoning effort"));
+        assert!(first_system.contains("rule-one"));
+        assert!(first_system.contains("demo-v1"));
+
+        // Mid-session changes: switch /effort, edit AGENTS.md, edit skill description.
+        std::fs::write(cwd.join("AGENTS.md"), "rule-two").unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: demo-v2\n---\nbody-v2",
+        )
+        .unwrap();
+        let client_low =
+            LlmClient::new_http("http://localhost", "key", "gpt-5").with_reasoning_effort("low");
+        let mut tools2 = Vec::new();
+        let (second, short2, _) = MiddlewareHost::shape_request(
+            &handlers,
+            &turn_ctx(&client_low, 0),
+            vec![Message::system("seed"), Message::user("next")],
+            &mut tools2,
+            &mut state,
+        )
+        .await;
+        assert!(short2.is_none());
+        assert_eq!(second[0].content.as_deref(), Some(first_system.as_str()));
+        let tail: String = second[1..]
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(tail.contains("rule-two"), "missing AGENTS.md delta: {tail}");
+        assert!(tail.contains("demo-v2"), "missing skills delta: {tail}");
+
+        // Slash skill expansion still works even with pending deltas.
+        let mut cmd = Message::user("/demo");
+        cmd.is_cmd = true;
+        let mut tools_cmd = Vec::new();
+        let (_, short_cmd, _) = MiddlewareHost::shape_request(
+            &handlers,
+            &turn_ctx(&client_low, 0),
+            vec![Message::system("seed"), cmd],
+            &mut tools_cmd,
+            &mut state,
+        )
+        .await;
+        assert!(short_cmd.is_some(), "/demo slash command must still expand");
+
+        // After compaction, baseline refreshes into the leading system prompt.
+        let mut tools3 = Vec::new();
+        let (third, _, _) = MiddlewareHost::shape_request(
+            &handlers,
+            &turn_ctx(&client_low, 1),
+            vec![Message::system("seed"), Message::user("after compact")],
+            &mut tools3,
+            &mut state,
+        )
+        .await;
+        let third_system = third[0].content.as_deref().unwrap();
+        assert!(third_system.contains("rule-two") && !third_system.contains("rule-one"));
+        assert!(third_system.contains("demo-v2") && !third_system.contains("demo-v1"));
+        assert_eq!(third.len(), 2, "no tail deltas right after re-baseline");
+    }
 }

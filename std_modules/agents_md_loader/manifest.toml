@@ -18,7 +18,7 @@ wasi = true
 hooks = ["model.before_call"]
 
 [permissions]
-middleware_actions = ["model.system.replace"]
+middleware_actions = ["model.system.replace", "model.user.inject"]
 
 [limits]
 timeout_ms = 2000

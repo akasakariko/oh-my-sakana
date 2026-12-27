@@ -38,8 +38,8 @@ use protocol::{
     ExtCmd, FunctionCall, Message, MiddlewareAction, MiddlewareContext, MiddlewareEventEnvelope,
     MiddlewareEventPayload, ModelBeforeCallPayload, ModelShortCircuit, ModelShortCircuitType,
     ModelSystemReplace, ModelSystemReplaceType, ModelToolInject, ModelToolInjectType,
-    SlashCommandsResponse, ToolBeforeExecutePayload, ToolCall, ToolShortCircuit,
-    ToolShortCircuitType,
+    ModelUserInject, ModelUserInjectType, SlashCommandsResponse, ToolBeforeExecutePayload,
+    ToolCall, ToolShortCircuit, ToolShortCircuitType,
 };
 use sakanacode_sdk::middleware as protocol;
 use serde::de::DeserializeOwned;
@@ -422,6 +422,55 @@ fn expand_invoked_skill(
     }))
 }
 
+/// Leave headroom under the host's 64 KiB persistent state limit for JSON escaping.
+const MAX_SNAPSHOT_BYTES: usize = 56 * 1024;
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct SkillsSnapshot {
+    compaction_count: u64,
+    cwd: String,
+    home: String,
+    ui_kind: String,
+    index: Option<String>,
+}
+
+fn ends_with_command(messages: &[Message]) -> bool {
+    messages
+        .last()
+        .is_some_and(|message| message.role == "user" && message.is_cmd)
+}
+
+fn resolve_skills_snapshot(
+    read_skill: &ReadSkillTool<'_>,
+    runtime: &MiddlewareContext,
+    current: &Option<String>,
+) -> (Option<String>, bool) {
+    if let Ok(snapshot) = serde_json::from_str::<SkillsSnapshot>(&host::get_state()) {
+        if snapshot.compaction_count == runtime.compaction_count
+            && snapshot.cwd == read_skill.cwd
+            && snapshot.home == read_skill.home
+            && snapshot.ui_kind == runtime.ui_kind
+        {
+            return (snapshot.index, true);
+        }
+    }
+    let snapshot = SkillsSnapshot {
+        compaction_count: runtime.compaction_count,
+        cwd: read_skill.cwd.to_owned(),
+        home: read_skill.home.to_owned(),
+        ui_kind: runtime.ui_kind.clone(),
+        index: current.clone(),
+    };
+    if let Ok(serialized) = serde_json::to_string(&snapshot) {
+        if serialized.len() <= MAX_SNAPSHOT_BYTES {
+            host::set_state(&serialized);
+            return (snapshot.index, true);
+        }
+    }
+    host::set_state("null");
+    (current.clone(), false)
+}
+
 /// Discover the skills, log how many were found, and build `model.before_call` actions.
 ///
 /// `invocation_id` differs on every call, so it names the `read_skill` call a
@@ -434,29 +483,75 @@ fn build_model_before_actions(
     invocation_id: &str,
 ) -> Vec<MiddlewareAction> {
     let skills = discover_skills(read_skill.cwd, read_skill.home, runtime);
-    if skills.is_empty() {
-        return Vec::new();
-    }
-    host::log(
-        "info",
-        &format!("skills_loader: injecting {} skill(s)", skills.len()),
-    );
-    let mut actions = match before_model_call(payload, read_skill, &skills, template) {
-        Ok(actions) => actions,
-        Err(e) => {
-            host::log(
-                "warn",
-                &format!("skills_loader: template render failed: {e}"),
-            );
-            Vec::new()
+    let call_id = format!("skill-{invocation_id}");
+    let short_circuit = expand_invoked_skill(payload, &skills, &call_id);
+    let current_index = if skills.is_empty() {
+        None
+    } else {
+        match render_index(template, &skills) {
+            Ok(index) => {
+                let trimmed = index.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Err(e) => {
+                host::log(
+                    "warn",
+                    &format!("skills_loader: template render failed: {e}"),
+                );
+                return short_circuit.into_iter().collect();
+            }
         }
     };
-    let call_id = format!("skill-{invocation_id}");
-    actions.extend(expand_invoked_skill(payload, &skills, &call_id));
+
+    let (baseline_index, snapshot_active) =
+        resolve_skills_snapshot(read_skill, runtime, &current_index);
+
+    let mut actions = Vec::new();
+    if let Some(base_index) = baseline_index.as_deref() {
+        host::log(
+            "info",
+            &format!("skills_loader: injecting {} skill(s)", skills.len()),
+        );
+        let existing_system_prompt = payload
+            .messages
+            .iter()
+            .find(|message| message.role == "system")
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or("");
+        let replacement = append_section(existing_system_prompt, base_index);
+        actions.push(MiddlewareAction::ModelSystemReplace(ModelSystemReplace {
+            type_: ModelSystemReplaceType::ModelSystemReplace,
+            content: replacement,
+        }));
+        actions.push(read_skill.inject_action());
+    }
+
+    if snapshot_active
+        && current_index != baseline_index
+        && short_circuit.is_none()
+        && !ends_with_command(&payload.messages)
+    {
+        if baseline_index.is_none() && current_index.is_some() {
+            actions.push(read_skill.inject_action());
+        }
+        let delta = match current_index.as_deref() {
+            Some(updated) => format!(
+                "Available skills changed during this session (superseding the earlier skills index in the system prompt):\n\n{updated}"
+            ),
+            None => "All previously listed skills were removed during this session; disregard the earlier skills index in the system prompt.".to_owned(),
+        };
+        actions.push(MiddlewareAction::ModelUserInject(ModelUserInject {
+            type_: ModelUserInjectType::ModelUserInject,
+            content: delta,
+        }));
+    }
+
+    actions.extend(short_circuit);
     actions
 }
 
 /// Build the `model.before_call` actions when at least one skill is available.
+#[cfg(test)]
 fn before_model_call(
     payload: &ModelBeforeCallPayload,
     read_skill: &ReadSkillTool<'_>,
