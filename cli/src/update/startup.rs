@@ -7,7 +7,7 @@ const SKIPPED: &str = "skipped-release";
 
 pub(crate) fn check_at_launch(enabled: bool) -> Option<oneshot::Receiver<Version>> {
     let installed = Version::parse(RELEASE_VERSION?).ok()?;
-    if releases::is_canonical_nightly(&installed)
+    if releases::is_nightly_release_stamp(&installed)
         || !enabled
         || !io::stdin().is_terminal()
         || !io::stdout().is_terminal()

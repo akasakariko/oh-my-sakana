@@ -101,7 +101,7 @@ async fn run(action: Action<'_>) -> Result<()> {
         return Ok(());
     };
     let installed = Version::parse(version).context("invalid OMS release version")?;
-    if releases::is_canonical_nightly(&installed) {
+    if releases::is_nightly_release_stamp(&installed) {
         if matches!(action, Action::Check) {
             println!("Installed build: OMS {installed}\n{NIGHTLY_UPDATE_UNAVAILABLE}");
             return Ok(());
