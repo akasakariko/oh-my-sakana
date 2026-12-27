@@ -762,10 +762,7 @@ mod describe_tests {
 
     #[test]
     fn nightly_release_shape_never_advertises_self_update() {
-        for version in [
-            "1.2.3-nightly.20261226.1",
-            "1.2.3-nightly.20260230.1",
-        ] {
+        for version in ["1.2.3-nightly.20261226.1", "1.2.3-nightly.20260230.1"] {
             assert_eq!(
                 describe_release(Some(version)),
                 "OMS GitHub Release (Nightly-stamped build; self-update unavailable; metadata only: oms update --check --channel nightly)",
