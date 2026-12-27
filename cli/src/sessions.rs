@@ -51,7 +51,32 @@ impl SessionSummary {
 pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
     let _ = store.backfill(cwd);
     let rows = store.list(Some(cwd)).unwrap_or_default();
-    let mut sessions = summarize_rows(&rows, cwd);
+    sorted_summaries(&rows, cwd)
+}
+
+/// Only for an explicit choice in the interactive /resume picker. A corrupt
+/// row is never a candidate, and unattended selectors remain fail-closed.
+pub fn list_for_resume_picker(
+    store: &SessionStore,
+    cwd: &Path,
+) -> Result<(Vec<SessionSummary>, usize)> {
+    let _ = store.backfill(cwd);
+    let (mut rows, skipped) = store.list_for_picker(cwd)?;
+    if skipped > 0 {
+        // A partial index may only offer unambiguously active, ordinary
+        // transcripts in this workspace, never an archive or a conflict.
+        use sakanacode_core::session_archive::{location, Location};
+        rows.retain(|row| matches!(location(cwd, &row.id), Ok(Location::Active)));
+    }
+    let mut summaries = sorted_summaries(&rows, cwd);
+    if skipped > 0 {
+        summaries.retain(|session| !session.transcript.damaged);
+    }
+    Ok((summaries, skipped))
+}
+
+fn sorted_summaries(rows: &[SessionRow], cwd: &Path) -> Vec<SessionSummary> {
+    let mut sessions = summarize_rows(rows, cwd);
     // Newest activity first; the id (millis-prefixed) breaks ties stably.
     sessions.sort_by(|a, b| {
         let (a, b) = (&a.transcript, &b.transcript);
