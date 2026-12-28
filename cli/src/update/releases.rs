@@ -804,7 +804,7 @@ mod query_tests {
         const NEXT: &str = "v2.0.0-nightly.20261222.10";
         let observed = || page(1, true, json!([row(TOP, false, true)]));
         let mut partial = tags(&[TOP]);
-        partial.headers = "Link: </partial>; rel=next\r\n";
+        partial.headers = "Link: <https://never-follow.invalid/partial>; rel=next\r\n";
         let mut invalid = tags(&[]);
         invalid.body = serde_json::to_vec(&json!([{"ref":"refs/heads/main"}])).unwrap();
         for (reply, expected) in [
