@@ -1,0 +1,1616 @@
+# Validation-only controller: jobs execute its one-parent product snapshot, not this control tree.
+name: OMS PR 199 V6 product checks (one verification cycle)
+'on':
+  push:
+    branches:
+    - validation/199-product-v6
+permissions:
+  contents: read
+concurrency:
+  group: oms199-product-v6-once
+  cancel-in-progress: false
+jobs:
+  admit:
+    name: Verify public ancestry and product tree
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      product: ${{ steps.identity.outputs.product }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 3
+        persist-credentials: false
+    - id: identity
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git cat-file -p HEAD | grep -c '^parent ')" = 1
+        product=$(git rev-parse HEAD^)
+        test "$(git cat-file -p "$product" | grep -c '^parent ')" = 1
+        test "$(git rev-parse "$product^")" = f005e6977a500be4d166284f5033d295fceeb16b
+        test "$(git rev-parse "$product^{tree}")" = 0564f83b8a5d03a606d23c617067706ad0999af2
+        expected=$(printf '%s\n' '.github/workflows/oms199-product-v6-once.yml' 'vercel.json' 'website/vercel.json')
+        test "$(git diff --name-only "$product" HEAD)" = "$expected"
+        test "$(git diff --diff-filter=A --name-only "$product" HEAD)" = "$expected"
+        echo "product=$product" >> "$GITHUB_OUTPUT"
+        printf 'Public candidate %s; product tree %s\n' "$product" 0564f83b8a5d03a606d23c617067706ad0999af2
+  rust_codehealth_protocol:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Fetch and verify the official crate for jsonschema-cli
+      shell: python
+      env:
+        OMS_PUBLIC_ASSETS: '[{"crate":"jsonschema-cli","version":"0.49.7","url":"https://static.crates.io/crates/jsonschema-cli/jsonschema-cli-0.49.7.crate","hash":"ccbfc13b98b103a84e839413ac45e9005f73b2544749a3152798a0e7ce30012f"}]'
+      run: |+
+        import os,pathlib,hashlib,json,tarfile,tempfile,urllib.request,urllib.parse
+        A=json.loads(os.environ['OMS_PUBLIC_ASSETS'])
+        tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+        out=tmp/'oms-ci-bin'
+        out.mkdir(exist_ok=True)
+        class TlsOnly(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,url):
+                if urllib.parse.urlparse(url).scheme!='https':raise ValueError('non-HTTPS redirect')
+                return super().redirect_request(req,fp,code,msg,headers,url)
+        op=urllib.request.build_opener(TlsOnly())
+        for item in A:
+            req=urllib.request.Request(item['url'], headers={'User-Agent':'OMS-public-CI/1'})
+            h=hashlib.sha256()
+            with tempfile.TemporaryFile(dir=tmp) as f:
+                with op.open(req,timeout=60) as response:
+                    if urllib.parse.urlparse(response.geturl()).scheme!='https':raise ValueError('HTTPS required')
+                    for part in iter(lambda:response.read(65536),b''):
+                        h.update(part);f.write(part)
+                        if f.tell()>64*1024*1024:raise ValueError('archive too large')
+                if h.hexdigest()!=item['hash']:raise ValueError('wrong public artifact hash')
+                f.seek(0)
+                with tarfile.open(fileobj=f,mode='r:gz') as archive:
+                    if item.get('crate'):
+                        root=tmp/'oms-ci-src'
+                        root.mkdir(exist_ok=True)
+                        package=item['crate']+'-'+item['version']
+                        size=0;seen=set()
+                        for info in archive:
+                            pp=pathlib.PurePosixPath(info.name);size+=info.size
+                            if pp.is_absolute() or not pp.parts or pp.parts[0]!=package or '..' in pp.parts or '\\' in info.name or size>128*1024*1024 or pp in seen:raise ValueError('unexpected crate member')
+                            seen.add(pp);dest=root.joinpath(*pp.parts)
+                            if info.isdir():dest.mkdir(parents=True,exist_ok=True);continue
+                            if not info.isfile():raise ValueError('unsupported crate member')
+                            dest.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(info) as inp,dest.open('xb') as fd:fd.write(inp.read())
+                            dest.chmod(info.mode & 0o755)
+                        if not (root/package/'Cargo.lock').is_file():raise ValueError('published crate without lockfile')
+                    else:
+                        matches=[i for i in archive if pathlib.PurePosixPath(i.name).name==item['bin']]
+                        if len(matches)!=1 or not matches[0].isfile() or not 0<matches[0].size<=96*1024*1024:raise ValueError('unexpected binary member')
+                        binary=out/item['bin']
+                        with archive.extractfile(matches[0]) as inp,binary.open('xb') as result:result.write(inp.read())
+                        binary.chmod(0o755)
+            print('Verified',item.get('crate') or item['bin'],item['version'],h.hexdigest())
+        with open(os.environ['GITHUB_PATH'],'a',encoding='utf-8') as f:print(out,file=f)
+
+    - name: 'Install exact locked crate in runner temp: jsonschema-cli-0.49.7'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo install --locked --path "$RUNNER_TEMP/oms-ci-src/jsonschema-cli-0.49.7" --root "$RUNNER_TEMP/oms-ci-prefix" --target-dir "$RUNNER_TEMP/oms-ci-tool-target"
+        printf "%s\n" "$RUNNER_TEMP/oms-ci-prefix/bin" >> "$GITHUB_PATH"
+    - name: Check protocol contracts
+      run: protocol/check-contracts.sh
+    - name: Install Go toolchain
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+      with:
+        go-version: 1.23.x
+        cache: false
+    - name: Check generated Go protocol
+      run: |
+        go generate ./protocol
+        git diff --exit-code -- protocol/generated.go
+      working-directory: sdk/go
+    - name: Test generated Go protocol
+      run: go test ./...
+      working-directory: sdk/go
+    - name: Vet generated Go protocol
+      run: go vet ./...
+      working-directory: sdk/go
+    - name: Check generated Go protocol format
+      run: test -z "$(gofmt -l .)"
+      working-directory: sdk/go
+    name: rust_codehealth / protocol
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+    timeout-minutes: 20
+  rust_codehealth_std_modules:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      with:
+        targets: wasm32-wasip1
+    - name: Fetch and verify the official crate for cargo-component
+      shell: python
+      env:
+        OMS_PUBLIC_ASSETS: '[{"crate":"cargo-component","version":"0.21.1","url":"https://static.crates.io/crates/cargo-component/cargo-component-0.21.1.crate","hash":"b5909c9e8cfc35bb77ad11e2cde9edf033e9414680e42c1ad0b06462b6cb78a7"}]'
+      run: |+
+        import os,pathlib,hashlib,json,tarfile,tempfile,urllib.request,urllib.parse
+        A=json.loads(os.environ['OMS_PUBLIC_ASSETS'])
+        tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+        out=tmp/'oms-ci-bin'
+        out.mkdir(exist_ok=True)
+        class TlsOnly(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,url):
+                if urllib.parse.urlparse(url).scheme!='https':raise ValueError('non-HTTPS redirect')
+                return super().redirect_request(req,fp,code,msg,headers,url)
+        op=urllib.request.build_opener(TlsOnly())
+        for item in A:
+            req=urllib.request.Request(item['url'], headers={'User-Agent':'OMS-public-CI/1'})
+            h=hashlib.sha256()
+            with tempfile.TemporaryFile(dir=tmp) as f:
+                with op.open(req,timeout=60) as response:
+                    if urllib.parse.urlparse(response.geturl()).scheme!='https':raise ValueError('HTTPS required')
+                    for part in iter(lambda:response.read(65536),b''):
+                        h.update(part);f.write(part)
+                        if f.tell()>64*1024*1024:raise ValueError('archive too large')
+                if h.hexdigest()!=item['hash']:raise ValueError('wrong public artifact hash')
+                f.seek(0)
+                with tarfile.open(fileobj=f,mode='r:gz') as archive:
+                    if item.get('crate'):
+                        root=tmp/'oms-ci-src'
+                        root.mkdir(exist_ok=True)
+                        package=item['crate']+'-'+item['version']
+                        size=0;seen=set()
+                        for info in archive:
+                            pp=pathlib.PurePosixPath(info.name);size+=info.size
+                            if pp.is_absolute() or not pp.parts or pp.parts[0]!=package or '..' in pp.parts or '\\' in info.name or size>128*1024*1024 or pp in seen:raise ValueError('unexpected crate member')
+                            seen.add(pp);dest=root.joinpath(*pp.parts)
+                            if info.isdir():dest.mkdir(parents=True,exist_ok=True);continue
+                            if not info.isfile():raise ValueError('unsupported crate member')
+                            dest.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(info) as inp,dest.open('xb') as fd:fd.write(inp.read())
+                            dest.chmod(info.mode & 0o755)
+                        if not (root/package/'Cargo.lock').is_file():raise ValueError('published crate without lockfile')
+                    else:
+                        matches=[i for i in archive if pathlib.PurePosixPath(i.name).name==item['bin']]
+                        if len(matches)!=1 or not matches[0].isfile() or not 0<matches[0].size<=96*1024*1024:raise ValueError('unexpected binary member')
+                        binary=out/item['bin']
+                        with archive.extractfile(matches[0]) as inp,binary.open('xb') as result:result.write(inp.read())
+                        binary.chmod(0o755)
+            print('Verified',item.get('crate') or item['bin'],item['version'],h.hexdigest())
+        with open(os.environ['GITHUB_PATH'],'a',encoding='utf-8') as f:print(out,file=f)
+
+    - name: 'Install exact locked crate in runner temp: cargo-component-0.21.1'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo install --locked --path "$RUNNER_TEMP/oms-ci-src/cargo-component-0.21.1" --root "$RUNNER_TEMP/oms-ci-prefix" --target-dir "$RUNNER_TEMP/oms-ci-tool-target"
+        printf "%s\n" "$RUNNER_TEMP/oms-ci-prefix/bin" >> "$GITHUB_PATH"
+    - name: Build modules
+      env:
+        CARGO_TARGET_DIR: ${{ github.workspace }}/std_modules/target
+      run: |
+        set -eu
+        # A shared target dir keeps the SDK and WIT dependencies compiled once.
+        # Cargo serializes builds on that dir's lock, so stay sequential. Iterate
+        # manifests so the cached `std_modules/target/` is not mistaken for a
+        # module.
+        for manifest in std_modules/*/Cargo.toml; do
+          dir=$(dirname "$manifest")
+          name=$(basename "$dir")
+          cargo component build --release --manifest-path "$manifest"
+          cp "$CARGO_TARGET_DIR/wasm32-wasip1/release/$name.wasm" "$dir/$name.wasm"
+        done
+    - name: Bound public module artifact size
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        from pathlib import Path
+        p=sorted(Path("std_modules").glob("*/*.wasm"))
+        assert len(p)==8 and all(x.is_file() and not x.is_symlink() for x in p), p
+        assert sum(x.stat().st_size for x in p)<=32*1024*1024
+        PY
+    - name: Upload components
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: std-modules
+        path: std_modules/*/*.wasm
+        retention-days: 1
+        if-no-files-found: error
+    name: rust_codehealth / std_modules
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+    timeout-minutes: 45
+  rust_codehealth_tests:
+    needs:
+    - admit
+    - rust_codehealth_std_modules
+    strategy:
+      matrix:
+        dir:
+        - core
+        - cli
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      with:
+        targets: x86_64-unknown-linux-gnu,wasm32-wasip1
+    - name: Fetch and verify the official crate for cargo-component
+      shell: python
+      env:
+        OMS_PUBLIC_ASSETS: '[{"crate":"cargo-component","version":"0.21.1","url":"https://static.crates.io/crates/cargo-component/cargo-component-0.21.1.crate","hash":"b5909c9e8cfc35bb77ad11e2cde9edf033e9414680e42c1ad0b06462b6cb78a7"}]'
+      run: |+
+        import os,pathlib,hashlib,json,tarfile,tempfile,urllib.request,urllib.parse
+        A=json.loads(os.environ['OMS_PUBLIC_ASSETS'])
+        tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+        out=tmp/'oms-ci-bin'
+        out.mkdir(exist_ok=True)
+        class TlsOnly(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,url):
+                if urllib.parse.urlparse(url).scheme!='https':raise ValueError('non-HTTPS redirect')
+                return super().redirect_request(req,fp,code,msg,headers,url)
+        op=urllib.request.build_opener(TlsOnly())
+        for item in A:
+            req=urllib.request.Request(item['url'], headers={'User-Agent':'OMS-public-CI/1'})
+            h=hashlib.sha256()
+            with tempfile.TemporaryFile(dir=tmp) as f:
+                with op.open(req,timeout=60) as response:
+                    if urllib.parse.urlparse(response.geturl()).scheme!='https':raise ValueError('HTTPS required')
+                    for part in iter(lambda:response.read(65536),b''):
+                        h.update(part);f.write(part)
+                        if f.tell()>64*1024*1024:raise ValueError('archive too large')
+                if h.hexdigest()!=item['hash']:raise ValueError('wrong public artifact hash')
+                f.seek(0)
+                with tarfile.open(fileobj=f,mode='r:gz') as archive:
+                    if item.get('crate'):
+                        root=tmp/'oms-ci-src'
+                        root.mkdir(exist_ok=True)
+                        package=item['crate']+'-'+item['version']
+                        size=0;seen=set()
+                        for info in archive:
+                            pp=pathlib.PurePosixPath(info.name);size+=info.size
+                            if pp.is_absolute() or not pp.parts or pp.parts[0]!=package or '..' in pp.parts or '\\' in info.name or size>128*1024*1024 or pp in seen:raise ValueError('unexpected crate member')
+                            seen.add(pp);dest=root.joinpath(*pp.parts)
+                            if info.isdir():dest.mkdir(parents=True,exist_ok=True);continue
+                            if not info.isfile():raise ValueError('unsupported crate member')
+                            dest.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(info) as inp,dest.open('xb') as fd:fd.write(inp.read())
+                            dest.chmod(info.mode & 0o755)
+                        if not (root/package/'Cargo.lock').is_file():raise ValueError('published crate without lockfile')
+                    else:
+                        matches=[i for i in archive if pathlib.PurePosixPath(i.name).name==item['bin']]
+                        if len(matches)!=1 or not matches[0].isfile() or not 0<matches[0].size<=96*1024*1024:raise ValueError('unexpected binary member')
+                        binary=out/item['bin']
+                        with archive.extractfile(matches[0]) as inp,binary.open('xb') as result:result.write(inp.read())
+                        binary.chmod(0o755)
+            print('Verified',item.get('crate') or item['bin'],item['version'],h.hexdigest())
+        with open(os.environ['GITHUB_PATH'],'a',encoding='utf-8') as f:print(out,file=f)
+
+    - name: 'Install exact locked crate in runner temp: cargo-component-0.21.1'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo install --locked --path "$RUNNER_TEMP/oms-ci-src/cargo-component-0.21.1" --root "$RUNNER_TEMP/oms-ci-prefix" --target-dir "$RUNNER_TEMP/oms-ci-tool-target"
+        printf "%s\n" "$RUNNER_TEMP/oms-ci-prefix/bin" >> "$GITHUB_PATH"
+    - name: Download std module components
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    - name: Link embedded std modules
+      run: |
+        set -eu
+        mkdir -p core/embedded_wasm
+        for wasm in "$RUNNER_TEMP"/std-modules/*/*.wasm; do
+          name=$(basename "$wasm" .wasm)
+          cp "$wasm" "std_modules/$name/$name.wasm"
+          ln -sf "../../std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm"
+          ln -sf "../../std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
+        done
+    - name: Check TypeScript bindings are up to date
+      if: matrix.dir == 'core'
+      run: |
+        rm -f core/bindings/*.ts
+        cargo test --manifest-path core/Cargo.toml export_bindings
+        if ! git diff --exit-code --stat -- core/bindings; then
+          echo "::error::core/bindings is stale. Run 'cargo test --manifest-path core/Cargo.toml export_bindings' and commit the result."
+          exit 1
+        fi
+        if [ -n "$(git status --porcelain --untracked-files=all -- core/bindings)" ]; then
+          git status --porcelain --untracked-files=all -- core/bindings
+          echo "::error::core/bindings has untracked files. Run 'cargo test --manifest-path core/Cargo.toml export_bindings' and commit the result."
+          exit 1
+        fi
+    - name: Require working runner bubblewrap without changing host permissions
+      if: matrix.dir == 'core'
+      run: |
+        /usr/bin/bwrap --unshare-user --cap-drop ALL --ro-bind / / /usr/bin/bwrap --version
+    - name: Run tests
+      working-directory: ${{ matrix.dir }}
+      run: cargo test --verbose
+    - name: Exercise OpenRouter account catalog, slash IDs and streamed function tools
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/openrouter_provider.py cli/target/debug/oms
+    - name: Exercise GLM standard regional Chat Completions and indexed tool replay
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/glm_provider.py cli/target/debug/oms
+    - name: Exercise Moonshot regional routing and tool replay
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/moonshot_provider.py cli/target/debug/oms
+    - name: Exercise MiniMax billing isolation, streaming and tool replay
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/minimax_provider.py cli/target/debug/oms
+    - name: Exercise the headless CLI and terminal
+      if: matrix.dir == 'cli'
+      run: |
+        python3 cli/tests/skill_links.py cli/target/debug/oms
+        python3 cli/tests/headless_resume.py cli/target/debug/oms
+        python3 cli/tests/headless_bare.py cli/target/debug/oms
+        python3 cli/tests/headless_shutdown.py cli/target/debug/oms
+        python3 cli/tests/headless_tool_status.py cli/target/debug/oms
+        python3 cli/tests/credential_policy.py cli/target/debug/oms
+        python3 cli/tests/local_trace.py cli/target/debug/oms
+        python3 cli/tests/provider_switch.py cli/target/debug/oms
+        python3 cli/tests/turn_progress.py cli/target/debug/oms
+        python3 cli/tests/side_question.py cli/target/debug/oms
+        python3 cli/tests/swarm_board.py cli/target/debug/oms
+        python3 -u cli/tests/swarm_consent.py cli/target/debug/oms
+        python3 -u cli/tests/swarm_project.py cli/target/debug/oms
+        python3 cli/tests/mcp_inventory.py cli/target/debug/oms
+        python3 -u cli/tests/mcp_session.py cli/target/debug/oms
+        python3 cli/tests/pending_messages.py cli/target/debug/oms
+        python3 cli/tests/scroll_profile.py cli/target/debug/oms
+        python3 cli/tests/tool_view.py cli/target/debug/oms
+        python3 cli/tests/shell_jobs.py cli/target/debug/oms
+        python3 cli/tests/worktree_diff.py cli/target/debug/oms
+        python3 cli/tests/rewind.py cli/target/debug/oms
+        python3 cli/tests/file_mentions.py cli/target/debug/oms
+        python3 cli/tests/provider_presets.py cli/target/debug/oms
+        python3 cli/tests/plan_review.py cli/target/debug/oms
+        python3 cli/tests/login_picker.py cli/target/debug/oms
+        python3 cli/tests/chatgpt_new_chats.py cli/target/debug/oms
+        python3 cli/tests/login_smoke.py cli/target/debug/oms
+    - name: Exercise headless limit recovery against a local Responses server
+      if: matrix.dir == 'cli'
+      run: python3 cli/tests/headless_limits.py cli/target/debug/oms
+    name: rust_codehealth / tests (${{ matrix.dir }})
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+    timeout-minutes: 110
+  rust_codehealth_native_headless_linux:
+    needs:
+    - admit
+    - rust_codehealth_std_modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ needs.admit.outputs.product }}
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    - name: Link this run's embedded standard modules
+      run: |
+        set -eu
+        for wasm in "$RUNNER_TEMP"/std-modules/*/*.wasm; do
+          name=$(basename "$wasm" .wasm)
+          cp "$wasm" "std_modules/$name/$name.wasm"
+          ln -sf "../../std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm"
+          ln -sf "../../std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
+        done
+    - name: Build exact release CLI and private Core test binary, exercise native PTYs
+      run: |
+        set -eu
+        export CARGO_TARGET_DIR="$RUNNER_TEMP/native-headless-target"
+        cargo build --locked --release --manifest-path cli/Cargo.toml --bin oms
+        cargo test --locked --manifest-path core/Cargo.toml --features private-committed-source --lib --no-run --message-format=json > "$RUNNER_TEMP/native-headless-build.jsonl"
+        core_test=$(python3 - "$RUNNER_TEMP/native-headless-build.jsonl" <<'PYTHON'
+        import json, sys
+        with open(sys.argv[1]) as stream:
+            matches = [row["executable"] for row in map(json.loads, stream)
+                       if row.get("executable") and row.get("profile", {}).get("test")
+                       and row.get("target", {}).get("kind") == ["lib"]
+                       and row["target"]["name"] == "sakanacode_core"]
+        assert len(matches) == 1, matches
+        print(matches[0])
+        PYTHON
+        )
+        sha256sum "$CARGO_TARGET_DIR/release/oms" "$core_test"
+        # The normal Core job has default features; these real loopback
+        # and publication-race tests need the private project runtime.
+        "$core_test" --list > "$RUNNER_TEMP/native-headless-tests.txt"
+        for suite in 'client::restricted_budget::' '::counted_worker::publication_freeze::' '::counted_worker::parallel_approval::' '::only_a_correlated_broker_retirement_yields_to_the_joined_report' '::targeted_corrections::' '::correction_route_tests::' '::correction_intake_tests::' '::aborted_generic_repair_keeps_historical_review_without_reusing_checks' '::aborted_private_repair_keeps_historical_review_and_skips_final_checks' '::correction_disclosure_tests::' '::board::role_scope::tests::'; do
+          grep -F "$suite" "$RUNNER_TEMP/native-headless-tests.txt" > /dev/null
+          "$core_test" "$suite" --test-threads=2
+        done
+        python3 -Bu cli/tests/swarm_headless_native.py "$CARGO_TARGET_DIR/release/oms" "$core_test"
+        python3 -Bu cli/tests/swarm_benchmark.py "$core_test" --cli "$CARGO_TARGET_DIR/release/oms"
+        python3 -Bu cli/tests/swarm_headless_london.py "$core_test"
+        python3 -Bu cli/tests/swarm_headless_anthropic_contract.py "$core_test"
+        python3 -Bu cli/tests/swarm_headless_two_owners.py "$core_test" both_pass_unrelated repair_only_owner
+        python3 -Bu cli/tests/swarm_live_board.py "$CARGO_TARGET_DIR/release/oms"
+        python3 -Bu cli/tests/swarm_guide_input.py "$CARGO_TARGET_DIR/release/oms"
+        python3 -Bu cli/tests/swarm_guide_budgets.py "$CARGO_TARGET_DIR/release/oms"
+    - name: Witness live targeted repair, recheck and cancellation in the real TUI with an isolated transport
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        # Keep the normal binary, the build cache, and the distinct test-only output separate.
+        cache="$RUNNER_TEMP/native-headless-target"
+        normal="$cache/release/oms"
+        normal_hash=$(sha256sum "$normal" | cut -d' ' -f1)
+        oid=$(git rev-parse HEAD)
+        private=$(mktemp -d "$RUNNER_TEMP/oms-board-sealed.XXXXXXXX")
+        python3 -IB cli/tests/swarm_tui_projection.py prepare "$PWD" "$oid" "$private" --ci-root "$PWD" > "$private/proof.json"
+        field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$private/proof.json" "$1"; }
+        pair=$(field pair)
+        twin=$(field tree)
+        seal=$(field seal)
+        # Never expose/connect this test-only artifact to an actual provider or package it.
+        unset SAKANA_CODE_BUILD_EMBED_MODULES
+        CARGO_TARGET_DIR="$private/test-only-output" CARGO_BUILD_BUILD_DIR="$cache" cargo build --offline --locked --release --manifest-path "$twin/cli/Cargo.toml" --bin oms
+        python3 -IB cli/tests/swarm_tui_projection.py verify "$PWD" "$oid" "$pair" --ci-root "$PWD" --expect-seal "$seal"
+        test "$normal_hash" = "$(sha256sum "$normal" | cut -d' ' -f1)"
+        test "$normal_hash" != "$(sha256sum "$private/test-only-output/release/oms" | cut -d' ' -f1)"
+        # Exact same 16 inert preconnected peers must remain unused by the official TLS binary.
+        python3 -Bu cli/tests/swarm_tui_ordinary_wire_denial.py "$normal"
+        python3 -Bu cli/tests/swarm_headless_peer_retirement.py "$private/test-only-output/release/oms"
+        python3 -Bu cli/tests/swarm_live_board_driver.py "$private/test-only-output/release/oms"
+        # This probe needs a real terminal viewport, not the inline fixture grid.
+        # Read a single verified JS member; do not resolve npm dependencies or run scripts.
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 \
+          https://registry.npmjs.org/@xterm/headless/-/headless-5.5.0.tgz -o "$private/xterm.tgz"
+        printf '%s  %s\n' b4f1f94f36255d9bf8ed3e04f7453385b0a23b21b0fa5978deda19dacb56c7f2 "$private/xterm.tgz" | sha256sum --check --status
+        tar -xOzf "$private/xterm.tgz" package/lib-headless/xterm-headless.js > "$private/xterm-headless.cjs"
+        printf '%s  %s\n' f8d9074ece1bd853cf85fa93a02862e4bd88181d57cb43cdbff63944a23f25b9 "$private/xterm-headless.cjs" | sha256sum --check --status
+        python3 -Bu cli/tests/swarm_live_board_classic_resize.py "$private/test-only-output/release/oms" "$private/xterm-headless.cjs"
+        test "$normal_hash" = "$(sha256sum "$normal" | cut -d' ' -f1)"
+    name: rust_codehealth / native_headless_linux
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+  rust_codehealth_lints:
+    needs:
+    - admit
+    - rust_codehealth_std_modules
+    strategy:
+      matrix:
+        dir:
+        - core
+        - cli
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      with:
+        targets: x86_64-unknown-linux-gnu,wasm32-wasip1
+    - name: Fetch and verify the official crate for cargo-component
+      shell: python
+      env:
+        OMS_PUBLIC_ASSETS: '[{"crate":"cargo-component","version":"0.21.1","url":"https://static.crates.io/crates/cargo-component/cargo-component-0.21.1.crate","hash":"b5909c9e8cfc35bb77ad11e2cde9edf033e9414680e42c1ad0b06462b6cb78a7"}]'
+      run: |+
+        import os,pathlib,hashlib,json,tarfile,tempfile,urllib.request,urllib.parse
+        A=json.loads(os.environ['OMS_PUBLIC_ASSETS'])
+        tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+        out=tmp/'oms-ci-bin'
+        out.mkdir(exist_ok=True)
+        class TlsOnly(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,url):
+                if urllib.parse.urlparse(url).scheme!='https':raise ValueError('non-HTTPS redirect')
+                return super().redirect_request(req,fp,code,msg,headers,url)
+        op=urllib.request.build_opener(TlsOnly())
+        for item in A:
+            req=urllib.request.Request(item['url'], headers={'User-Agent':'OMS-public-CI/1'})
+            h=hashlib.sha256()
+            with tempfile.TemporaryFile(dir=tmp) as f:
+                with op.open(req,timeout=60) as response:
+                    if urllib.parse.urlparse(response.geturl()).scheme!='https':raise ValueError('HTTPS required')
+                    for part in iter(lambda:response.read(65536),b''):
+                        h.update(part);f.write(part)
+                        if f.tell()>64*1024*1024:raise ValueError('archive too large')
+                if h.hexdigest()!=item['hash']:raise ValueError('wrong public artifact hash')
+                f.seek(0)
+                with tarfile.open(fileobj=f,mode='r:gz') as archive:
+                    if item.get('crate'):
+                        root=tmp/'oms-ci-src'
+                        root.mkdir(exist_ok=True)
+                        package=item['crate']+'-'+item['version']
+                        size=0;seen=set()
+                        for info in archive:
+                            pp=pathlib.PurePosixPath(info.name);size+=info.size
+                            if pp.is_absolute() or not pp.parts or pp.parts[0]!=package or '..' in pp.parts or '\\' in info.name or size>128*1024*1024 or pp in seen:raise ValueError('unexpected crate member')
+                            seen.add(pp);dest=root.joinpath(*pp.parts)
+                            if info.isdir():dest.mkdir(parents=True,exist_ok=True);continue
+                            if not info.isfile():raise ValueError('unsupported crate member')
+                            dest.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(info) as inp,dest.open('xb') as fd:fd.write(inp.read())
+                            dest.chmod(info.mode & 0o755)
+                        if not (root/package/'Cargo.lock').is_file():raise ValueError('published crate without lockfile')
+                    else:
+                        matches=[i for i in archive if pathlib.PurePosixPath(i.name).name==item['bin']]
+                        if len(matches)!=1 or not matches[0].isfile() or not 0<matches[0].size<=96*1024*1024:raise ValueError('unexpected binary member')
+                        binary=out/item['bin']
+                        with archive.extractfile(matches[0]) as inp,binary.open('xb') as result:result.write(inp.read())
+                        binary.chmod(0o755)
+            print('Verified',item.get('crate') or item['bin'],item['version'],h.hexdigest())
+        with open(os.environ['GITHUB_PATH'],'a',encoding='utf-8') as f:print(out,file=f)
+
+    - name: 'Install exact locked crate in runner temp: cargo-component-0.21.1'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo install --locked --path "$RUNNER_TEMP/oms-ci-src/cargo-component-0.21.1" --root "$RUNNER_TEMP/oms-ci-prefix" --target-dir "$RUNNER_TEMP/oms-ci-tool-target"
+        printf "%s\n" "$RUNNER_TEMP/oms-ci-prefix/bin" >> "$GITHUB_PATH"
+    - name: Download std module components
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    - name: Link embedded std modules
+      run: |
+        set -eu
+        mkdir -p core/embedded_wasm
+        for wasm in "$RUNNER_TEMP"/std-modules/*/*.wasm; do
+          name=$(basename "$wasm" .wasm)
+          cp "$wasm" "std_modules/$name/$name.wasm"
+          ln -sf "../../std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm"
+          ln -sf "../../std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
+        done
+    - name: Format check
+      working-directory: ${{ matrix.dir }}
+      run: cargo fmt --check
+    - name: clippy
+      working-directory: ${{ matrix.dir }}
+      run: cargo clippy --tests -- -D warnings
+    name: rust_codehealth / lints (${{ matrix.dir }})
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+    timeout-minutes: 90
+  rust_codehealth_windows:
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+      RUSTFLAGS: -C linker=rust-lld
+    needs:
+    - admit
+    - rust_codehealth_std_modules
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      with:
+        targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Download std module components
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    - name: Copy embedded std modules
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+        Get-ChildItem "$env:RUNNER_TEMP/std-modules" -Directory | ForEach-Object {
+          $name = $_.Name
+          Copy-Item "$($_.FullName)/$name.wasm" "std_modules/$name/$name.wasm" -Force
+          # embedded_wasm entries are symlinks into std_modules; remove the
+          # link first or Copy-Item resolves it and copies a file onto itself.
+          Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+          Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+          Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+          Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+        }
+        if (!(Test-Path core/protocol -PathType Container)) {
+          Remove-Item core/protocol -Force
+          Copy-Item protocol core/protocol -Recurse
+        }
+    - name: Build CLI
+      run: cargo build --locked --manifest-path cli/Cargo.toml
+    - name: Smoke test
+      shell: pwsh
+      run: ./cli/target/debug/oms.exe --version
+    - name: Verify and install the official nextest binary in runner temp
+      shell: python
+      env:
+        OMS_PUBLIC_ASSETS: '[{"url":"https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.tar.gz","hash":"f87b8ed439cdcee1a9d623a9535babf964ab02854904c8a25380d8bded267b40","bin":"cargo-nextest.exe","version":"0.9.154"}]'
+      run: |+
+        import os,pathlib,hashlib,json,tarfile,tempfile,urllib.request,urllib.parse
+        A=json.loads(os.environ['OMS_PUBLIC_ASSETS'])
+        tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+        out=tmp/'oms-ci-bin'
+        out.mkdir(exist_ok=True)
+        class TlsOnly(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,url):
+                if urllib.parse.urlparse(url).scheme!='https':raise ValueError('non-HTTPS redirect')
+                return super().redirect_request(req,fp,code,msg,headers,url)
+        op=urllib.request.build_opener(TlsOnly())
+        for item in A:
+            req=urllib.request.Request(item['url'], headers={'User-Agent':'OMS-public-CI/1'})
+            h=hashlib.sha256()
+            with tempfile.TemporaryFile(dir=tmp) as f:
+                with op.open(req,timeout=60) as response:
+                    if urllib.parse.urlparse(response.geturl()).scheme!='https':raise ValueError('HTTPS required')
+                    for part in iter(lambda:response.read(65536),b''):
+                        h.update(part);f.write(part)
+                        if f.tell()>64*1024*1024:raise ValueError('archive too large')
+                if h.hexdigest()!=item['hash']:raise ValueError('wrong public artifact hash')
+                f.seek(0)
+                with tarfile.open(fileobj=f,mode='r:gz') as archive:
+                    if item.get('crate'):
+                        root=tmp/'oms-ci-src'
+                        root.mkdir(exist_ok=True)
+                        package=item['crate']+'-'+item['version']
+                        size=0;seen=set()
+                        for info in archive:
+                            pp=pathlib.PurePosixPath(info.name);size+=info.size
+                            if pp.is_absolute() or not pp.parts or pp.parts[0]!=package or '..' in pp.parts or '\\' in info.name or size>128*1024*1024 or pp in seen:raise ValueError('unexpected crate member')
+                            seen.add(pp);dest=root.joinpath(*pp.parts)
+                            if info.isdir():dest.mkdir(parents=True,exist_ok=True);continue
+                            if not info.isfile():raise ValueError('unsupported crate member')
+                            dest.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(info) as inp,dest.open('xb') as fd:fd.write(inp.read())
+                            dest.chmod(info.mode & 0o755)
+                        if not (root/package/'Cargo.lock').is_file():raise ValueError('published crate without lockfile')
+                    else:
+                        matches=[i for i in archive if pathlib.PurePosixPath(i.name).name==item['bin']]
+                        if len(matches)!=1 or not matches[0].isfile() or not 0<matches[0].size<=96*1024*1024:raise ValueError('unexpected binary member')
+                        binary=out/item['bin']
+                        with archive.extractfile(matches[0]) as inp,binary.open('xb') as result:result.write(inp.read())
+                        binary.chmod(0o755)
+            print('Verified',item.get('crate') or item['bin'],item['version'],h.hexdigest())
+        with open(os.environ['GITHUB_PATH'],'a',encoding='utf-8') as f:print(out,file=f)
+
+    - name: Verify Windows Credential Manager and fresh Go/OpenAI requests
+      env:
+        OMS_TEST_WINDOWS_CLI: ${{ github.workspace }}/cli/target/debug/oms.exe
+      run: cargo test --locked --manifest-path core/Cargo.toml --lib windows_restores_api_keys_in_fresh_processes
+    - name: Verify credential floor on native file tools and Windows path rules
+      run: cargo test --locked --manifest-path core/Cargo.toml --lib credential_floor
+    - name: Test session writer ownership and replay
+      run: cargo nextest run --locked --manifest-path cli/Cargo.toml --test session_owner
+    - name: Test doctor with closed pipes and the platform shell
+      run: cargo nextest run --locked --manifest-path cli/Cargo.toml --test doctor
+    name: rust_codehealth / windows
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    timeout-minutes: 100
+  rust_codehealth_windows_mxc:
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+      RUSTFLAGS: -C linker=rust-lld
+    needs:
+    - admit
+    - rust_codehealth_std_modules
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      with:
+        targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Download std module components
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    - name: Copy embedded std modules
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+        Get-ChildItem "$env:RUNNER_TEMP/std-modules" -Directory | ForEach-Object {
+          $name = $_.Name
+          Copy-Item "$($_.FullName)/$name.wasm" "std_modules/$name/$name.wasm" -Force
+          # embedded_wasm entries are symlinks into std_modules; remove the
+          # link first or Copy-Item resolves it and copies a file onto itself.
+          Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+          Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+          Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+          Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+        }
+        if (!(Test-Path core/protocol -PathType Container)) {
+          Remove-Item core/protocol -Force
+          Copy-Item protocol core/protocol -Recurse
+        }
+    - name: Identify MXC capability and run sandbox policy tests
+      run: |
+        cargo test --locked --manifest-path core/Cargo.toml --lib sandbox::windows:: -- --nocapture --test-threads=1
+    - name: Exercise restricted PowerShell or verify fail-closed refusal
+      run: |
+        cargo test --locked --manifest-path core/Cargo.toml --lib builtins::powershell:: -- --nocapture --test-threads=1
+    - name: Check the release SDK cannot report required telemetry
+      run: |
+        $sdk = cargo pkgid --locked --manifest-path core/Cargo.toml -p mxc-sdk
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $messages = cargo build --release --locked --manifest-path core/Cargo.toml -p mxc-sdk --lib --message-format=json
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # Use the current Cargo invocation's exact SDK package and output directory.
+        $builds = @($messages | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+          Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -ceq $sdk })
+        if (!$builds.Count) { throw "No release MXC provider build found" }
+        foreach ($build in $builds) {
+          $disabled = $false
+          foreach ($variable in $build.env) {
+            if ($variable[0] -ceq 'MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE') {
+              if ($variable[1] -cne '0') { throw "Release MXC is eligible for required collection" }
+              $disabled = $true
+            }
+          }
+          $generated = Get-Content -Raw -LiteralPath (Join-Path $build.out_dir 'provider_def.rs')
+          if (!$disabled -or !$generated.Contains("IS_UTC_ROUTED: bool = false;")) {
+            throw "Release MXC did not explicitly disable both telemetry flags"
+          }
+        }
+    name: rust_codehealth / windows-mxc
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    timeout-minutes: 100
+  rust_codehealth_windows_lint:
+    strategy:
+      matrix:
+        dir:
+        - core
+        - cli
+      fail-fast: false
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+      RUSTFLAGS: -C linker=rust-lld
+    needs:
+    - admit
+    - rust_codehealth_std_modules
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      with:
+        targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Download std module components
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    - name: Copy embedded std modules
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+        Get-ChildItem "$env:RUNNER_TEMP/std-modules" -Directory | ForEach-Object {
+          $name = $_.Name
+          Copy-Item "$($_.FullName)/$name.wasm" "std_modules/$name/$name.wasm" -Force
+          # embedded_wasm entries are symlinks into std_modules; remove the
+          # link first or Copy-Item resolves it and copies a file onto itself.
+          Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+          Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+          Copy-Item "$($_.FullName)/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+          Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+        }
+        if (!(Test-Path core/protocol -PathType Container)) {
+          Remove-Item core/protocol -Force
+          Copy-Item protocol core/protocol -Recurse
+        }
+    - name: Lint the Windows ${{ matrix.dir }} tests
+      run: cargo clippy --locked --manifest-path ${{ matrix.dir }}/Cargo.toml --tests -- -D warnings
+    name: rust_codehealth / windows-lint (${{ matrix.dir }})
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    timeout-minutes: 90
+  install_script_test:
+    strategy:
+      matrix:
+        include:
+        - os: ubuntu-latest
+          shells: sh dash bash
+        - os: macos-latest
+          shells: sh dash
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    steps:
+    - name: Check out the repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Test the install script
+      env:
+        SHELLS: ${{ matrix.shells }}
+      run: |
+        # shellcheck disable=SC2086 # SHELLS is a space-separated shell list
+        cli/install_test.sh $SHELLS
+    - name: Check release tag validation
+      run: sh cli/release_metadata_test.sh
+    - name: Check release notes generation
+      run: sh cli/release_notes_test.sh
+    - name: Check release gate
+      run: sh cli/release_gate_test.sh
+    name: install_script / test (${{ matrix.os }})
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+    timeout-minutes: 15
+  install_script_upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - ubuntu-latest
+        - macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+    - name: Exercise installer and release-marked update
+      run: |
+        export CARGO_TARGET_DIR="$RUNNER_TEMP/existing-target"
+        mkdir -p "$CARGO_TARGET_DIR/release"
+        echo "existing build" > "$CARGO_TARGET_DIR/release/oms"
+        python3 cli/update_e2e.py
+        grep -Fxq "existing build" "$CARGO_TARGET_DIR/release/oms"
+    name: install_script / upgrade (${{ matrix.os }})
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+  install_script_windows:
+    runs-on: windows-latest
+    steps:
+    - name: Check out the repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Parse the PowerShell installer
+      shell: pwsh
+      run: |
+        $null = [scriptblock]::Create((Get-Content -Raw install.ps1))
+        Write-Host 'install.ps1 parses'
+    name: install_script / windows
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+    timeout-minutes: 15
+  install_script_windows_e2e:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: -C linker=rust-lld
+      NO_PROXY: 127.0.0.1
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+    - name: Copy embedded std modules
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force core/embedded_wasm | Out-Null
+        Get-ChildItem std_modules -Directory | Where-Object {
+          Test-Path "$($_.FullName)/manifest.toml"
+        } | ForEach-Object {
+          $name = $_.Name
+          Remove-Item "core/embedded_wasm/$name.wasm" -Force -ErrorAction SilentlyContinue
+          Remove-Item "core/embedded_wasm/$name.toml" -Force -ErrorAction SilentlyContinue
+          Copy-Item "std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm" -Force
+          Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml" -Force
+        }
+    - name: Exercise install.ps1 and oms update end to end
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $work = Join-Path $env:RUNNER_TEMP 'oms-windows-e2e'
+        $web = Join-Path $work 'web'
+        $port = 8765
+        $url = "http://127.0.0.1:$port"
+        New-Item -ItemType Directory -Force "$web/download/v0.0.11", "$web/install" | Out-Null
+
+        function Build-Oms($version) {
+          $env:OMS_RELEASE_TAG = "v$version"
+          cargo build --release --locked --manifest-path cli/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $version" }
+          $exe = 'cli/target/release/oms.exe'
+          $got = (& $exe --version).Trim()
+          if ($got -ne "oms $version") { throw "expected 'oms $version', got '$got'" }
+          return $exe
+        }
+        function Package-Oms($exe, $dest) {
+          $stage = Join-Path $work 'stage'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item $exe "$stage/oms.exe" -Force
+          Compress-Archive -Path "$stage/oms.exe" -DestinationPath "$dest/oms-windows-x86_64.zip" -Force
+          $hash = (Get-FileHash "$dest/oms-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Encoding ascii "$dest/oms-windows-x86_64.zip.sha256" "$hash  oms-windows-x86_64.zip"
+        }
+
+        Package-Oms (Build-Oms '0.0.11') "$web/download/v0.0.11"
+
+        $updater = 'cli/src/update.rs'
+        $source = Get-Content -Raw $updater
+        foreach ($pair in @(
+          @('https://api.github.com/repos/akasakariko/oh-my-sakana/releases/latest', "$url/latest"),
+          @('https://github.com/akasakariko/oh-my-sakana/releases/download', "$url/download"),
+          @('.https_only(true)', '.https_only(false)'))) {
+          if (($source.Split($pair[0]).Count - 1) -ne 1) { throw "fixture substitution not unique: $($pair[0])" }
+          $source = $source.Replace($pair[0], $pair[1])
+        }
+        Set-Content -Encoding utf8 $updater $source
+        try {
+          Package-Oms (Build-Oms '0.0.10') "$web/install"
+        } finally {
+          git checkout -- $updater
+        }
+        Set-Content -Encoding ascii "$web/latest" '{"tag_name":"v0.0.11","draft":false,"prerelease":false}'
+
+        $server = Start-Process python -ArgumentList '-m','http.server',"$port",'--bind','127.0.0.1','--directory',$web -PassThru -WindowStyle Hidden
+        try {
+          foreach ($attempt in 1..50) {
+            try {
+              Invoke-WebRequest -Uri "$url/latest" -UseBasicParsing | Out-Null
+              break
+            } catch {
+              if ($attempt -eq 50) { throw }
+              Start-Sleep -Milliseconds 200
+            }
+          }
+          $installer = Join-Path $work 'install.ps1'
+          $script = (Get-Content -Raw install.ps1).Replace(
+            'https://github.com/$repo/releases/latest/download', "$url/install")
+          if ($script -notlike "*$url/install*") { throw 'installer substitution failed' }
+          Set-Content -Encoding utf8 $installer $script
+          $binDir = Join-Path $work 'bin'
+          $env:OMS_INSTALL_DIR = $binDir
+          & pwsh -NoProfile -File $installer
+          if ($LASTEXITCODE -ne 0) { throw 'install.ps1 failed' }
+          $oms = Join-Path $binDir 'oms.exe'
+          if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'installed version is not 0.0.10' }
+
+          $checked = (& $oms update --check | Out-String)
+          if ($checked -notmatch 'Latest:\s+OMS 0\.0\.11') { throw "update --check unexpected: $checked" }
+
+          $checksum = "$web/download/v0.0.11/oms-windows-x86_64.zip.sha256"
+          $good = Get-Content -Raw $checksum
+          Set-Content -Encoding ascii $checksum ("$('0' * 64)  oms-windows-x86_64.zip")
+          & $oms update
+          if ($LASTEXITCODE -eq 0) { throw 'update accepted a bad checksum' }
+          if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'refused update changed the binary' }
+          Set-Content -Encoding ascii $checksum $good
+
+          & $oms update
+          if ($LASTEXITCODE -ne 0) { throw 'oms update failed' }
+          if ((& $oms --version).Trim() -ne 'oms 0.0.11') { throw 'updated version is not 0.0.11' }
+          # By design the renamed running exe stays as .old until the
+          # next install/update cleans it up; it must be the old binary.
+          if (Test-Path "$oms.old") {
+            $oldCopy = Join-Path $work 'oms-old.exe'
+            Copy-Item "$oms.old" $oldCopy -Force
+            if ((& $oldCopy --version).Trim() -ne 'oms 0.0.10') { throw 'oms.exe.old is not the old binary' }
+          }
+          Write-Host 'install.ps1 and oms update end to end passed'
+        } finally {
+          Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+        }
+    name: install_script / windows-e2e
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+  macos_tui_macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+    - name: Verify and install the official nextest binary in runner temp
+      shell: python
+      env:
+        OMS_PUBLIC_ASSETS: '[{"url":"https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-universal-apple-darwin.tar.gz","hash":"0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8","bin":"cargo-nextest","version":"0.9.154"}]'
+      run: |+
+        import os,pathlib,hashlib,json,tarfile,tempfile,urllib.request,urllib.parse
+        A=json.loads(os.environ['OMS_PUBLIC_ASSETS'])
+        tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+        out=tmp/'oms-ci-bin'
+        out.mkdir(exist_ok=True)
+        class TlsOnly(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,url):
+                if urllib.parse.urlparse(url).scheme!='https':raise ValueError('non-HTTPS redirect')
+                return super().redirect_request(req,fp,code,msg,headers,url)
+        op=urllib.request.build_opener(TlsOnly())
+        for item in A:
+            req=urllib.request.Request(item['url'], headers={'User-Agent':'OMS-public-CI/1'})
+            h=hashlib.sha256()
+            with tempfile.TemporaryFile(dir=tmp) as f:
+                with op.open(req,timeout=60) as response:
+                    if urllib.parse.urlparse(response.geturl()).scheme!='https':raise ValueError('HTTPS required')
+                    for part in iter(lambda:response.read(65536),b''):
+                        h.update(part);f.write(part)
+                        if f.tell()>64*1024*1024:raise ValueError('archive too large')
+                if h.hexdigest()!=item['hash']:raise ValueError('wrong public artifact hash')
+                f.seek(0)
+                with tarfile.open(fileobj=f,mode='r:gz') as archive:
+                    if item.get('crate'):
+                        root=tmp/'oms-ci-src'
+                        root.mkdir(exist_ok=True)
+                        package=item['crate']+'-'+item['version']
+                        size=0;seen=set()
+                        for info in archive:
+                            pp=pathlib.PurePosixPath(info.name);size+=info.size
+                            if pp.is_absolute() or not pp.parts or pp.parts[0]!=package or '..' in pp.parts or '\\' in info.name or size>128*1024*1024 or pp in seen:raise ValueError('unexpected crate member')
+                            seen.add(pp);dest=root.joinpath(*pp.parts)
+                            if info.isdir():dest.mkdir(parents=True,exist_ok=True);continue
+                            if not info.isfile():raise ValueError('unsupported crate member')
+                            dest.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(info) as inp,dest.open('xb') as fd:fd.write(inp.read())
+                            dest.chmod(info.mode & 0o755)
+                        if not (root/package/'Cargo.lock').is_file():raise ValueError('published crate without lockfile')
+                    else:
+                        matches=[i for i in archive if pathlib.PurePosixPath(i.name).name==item['bin']]
+                        if len(matches)!=1 or not matches[0].isfile() or not 0<matches[0].size<=96*1024*1024:raise ValueError('unexpected binary member')
+                        binary=out/item['bin']
+                        with archive.extractfile(matches[0]) as inp,binary.open('xb') as result:result.write(inp.read())
+                        binary.chmod(0o755)
+            print('Verified',item.get('crate') or item['bin'],item['version'],h.hexdigest())
+        with open(os.environ['GITHUB_PATH'],'a',encoding='utf-8') as f:print(out,file=f)
+
+    - name: Run CLI tests
+      run: cargo nextest run --locked --manifest-path cli/Cargo.toml
+    - name: Build CLI binary for the headless exercises
+      run: cargo build --locked --manifest-path cli/Cargo.toml
+    - name: Exercise the headless CLI
+      run: |
+        for script in headless_resume headless_tool_status local_trace credential_policy; do
+          echo "::group::$script"
+          perl -e 'alarm shift; exec @ARGV' 240 \
+            python3 -u "cli/tests/$script.py" cli/target/debug/oms
+          echo "::endgroup::"
+        done
+    - name: Exercise headless limit recovery against a local Responses server
+      run: perl -e 'alarm shift; exec @ARGV' 240 python3 -u cli/tests/headless_limits.py cli/target/debug/oms
+    - name: Exercise the shipped skills component with local relative links
+      run: perl -e 'alarm shift; exec @ARGV' 360 python3 -u cli/tests/skill_links.py cli/target/debug/oms
+    - name: Exercise native MCP tools in headless and interactive sessions
+      run: perl -e 'alarm shift; exec @ARGV' 420 python3 -u cli/tests/mcp_session.py cli/target/debug/oms
+    - name: Exercise interactive CLI flows in a native PTY
+      run: |
+        for script in provider_switch turn_progress side_question login_picker chatgpt_new_chats swarm_board swarm_consent swarm_project; do
+          echo "::group::$script"
+          perl -e 'alarm shift; exec @ARGV' 240 \
+            python3 -u "cli/tests/$script.py" cli/target/debug/oms
+          echo "::endgroup::"
+        done
+    name: macos_tui / macos
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+  windows_mxc_processcontainer:
+    runs-on: windows-11-arm
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      OMS_REQUIRE_LIVE_MXC: '1'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+    - name: Share the test target across Cargo projects
+      run: '"CARGO_TARGET_DIR=$env:RUNNER_TEMP/oms-mxc-target" >> $env:GITHUB_ENV'
+    - name: Materialize the checked-in components
+      shell: pwsh
+      run: |
+        Get-ChildItem std_modules -Directory | ForEach-Object {
+          $n = $_.Name
+          $wasm = "$($_.FullName)/$n.wasm"
+          if (Test-Path $wasm) {
+            Remove-Item "core/embedded_wasm/$n.wasm", "core/embedded_wasm/$n.toml" -Force -ErrorAction SilentlyContinue
+            Copy-Item $wasm "core/embedded_wasm/$n.wasm"
+            Copy-Item "$($_.FullName)/manifest.toml" "core/embedded_wasm/$n.toml"
+          }
+        }
+        if (!(Test-Path core/protocol -PathType Container)) {
+          Remove-Item core/protocol -Force
+          Copy-Item protocol core/protocol -Recurse
+        }
+    - name: Require live MXC and test its permission boundaries
+      run: |
+        cargo test --locked --manifest-path core/Cargo.toml --lib sandbox::windows:: -- --nocapture
+    - name: Check Windows MCP stdio policy combinations
+      run: |
+        cargo test --locked --manifest-path core/Cargo.toml --lib mcp::stdio:: -- --nocapture
+    - name: Test the PowerShell tool under restricted and explicit Full Access modes
+      run: |
+        cargo test --locked --manifest-path core/Cargo.toml --lib builtins::powershell:: -- --nocapture
+    - name: Check oms doctor using the same live backend
+      env:
+        SAKANA_BASE_URL: http://127.0.0.1:1/v1
+      run: |
+        $report = cargo run --locked --manifest-path cli/Cargo.toml -- --permission-mode read-only --deny-network doctor
+        $report
+        if ($LASTEXITCODE -ne 0 -or !(($report -join "`n").Contains("enforced by MXC ProcessContainer"))) { throw "doctor did not confirm live MXC" }
+    - name: Run a native MCP tool through headless OMS in the live MXC sandbox
+      timeout-minutes: 4
+      run: python -B -u cli/tests/mcp_session_windows.py "$env:CARGO_TARGET_DIR/debug/oms.exe"
+    name: windows_mxc / processcontainer
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+  docs_links_internal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Check internal links and anchors (offline)
+      uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8
+      with:
+        args: --offline --include-fragments --no-progress './*.md' './docs/*.md' './core/README.md' './cli/README.md'
+        fail: true
+        token: ''
+    name: docs-links / internal
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+  lint_lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Require the preinstalled ShellCheck; do not install or replace host packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v shellcheck
+        shellcheck --version
+    - name: Verify and install actionlint 1.7.12 in runner temp
+      shell: python
+      env:
+        OMS_PUBLIC_ASSETS: '[{"url":"https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz","hash":"8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8","bin":"actionlint","version":"1.7.12"}]'
+      run: |+
+        import os,pathlib,hashlib,json,tarfile,tempfile,urllib.request,urllib.parse
+        A=json.loads(os.environ['OMS_PUBLIC_ASSETS'])
+        tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+        out=tmp/'oms-ci-bin'
+        out.mkdir(exist_ok=True)
+        class TlsOnly(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,url):
+                if urllib.parse.urlparse(url).scheme!='https':raise ValueError('non-HTTPS redirect')
+                return super().redirect_request(req,fp,code,msg,headers,url)
+        op=urllib.request.build_opener(TlsOnly())
+        for item in A:
+            req=urllib.request.Request(item['url'], headers={'User-Agent':'OMS-public-CI/1'})
+            h=hashlib.sha256()
+            with tempfile.TemporaryFile(dir=tmp) as f:
+                with op.open(req,timeout=60) as response:
+                    if urllib.parse.urlparse(response.geturl()).scheme!='https':raise ValueError('HTTPS required')
+                    for part in iter(lambda:response.read(65536),b''):
+                        h.update(part);f.write(part)
+                        if f.tell()>64*1024*1024:raise ValueError('archive too large')
+                if h.hexdigest()!=item['hash']:raise ValueError('wrong public artifact hash')
+                f.seek(0)
+                with tarfile.open(fileobj=f,mode='r:gz') as archive:
+                    if item.get('crate'):
+                        root=tmp/'oms-ci-src'
+                        root.mkdir(exist_ok=True)
+                        package=item['crate']+'-'+item['version']
+                        size=0;seen=set()
+                        for info in archive:
+                            pp=pathlib.PurePosixPath(info.name);size+=info.size
+                            if pp.is_absolute() or not pp.parts or pp.parts[0]!=package or '..' in pp.parts or '\\' in info.name or size>128*1024*1024 or pp in seen:raise ValueError('unexpected crate member')
+                            seen.add(pp);dest=root.joinpath(*pp.parts)
+                            if info.isdir():dest.mkdir(parents=True,exist_ok=True);continue
+                            if not info.isfile():raise ValueError('unsupported crate member')
+                            dest.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(info) as inp,dest.open('xb') as fd:fd.write(inp.read())
+                            dest.chmod(info.mode & 0o755)
+                        if not (root/package/'Cargo.lock').is_file():raise ValueError('published crate without lockfile')
+                    else:
+                        matches=[i for i in archive if pathlib.PurePosixPath(i.name).name==item['bin']]
+                        if len(matches)!=1 or not matches[0].isfile() or not 0<matches[0].size<=96*1024*1024:raise ValueError('unexpected binary member')
+                        binary=out/item['bin']
+                        with archive.extractfile(matches[0]) as inp,binary.open('xb') as result:result.write(inp.read())
+                        binary.chmod(0o755)
+            print('Verified',item.get('crate') or item['bin'],item['version'],h.hexdigest())
+        with open(os.environ['GITHUB_PATH'],'a',encoding='utf-8') as f:print(out,file=f)
+
+    - name: Lint workflows with actionlint
+      run: actionlint -color
+    - name: Lint shell scripts with ShellCheck
+      if: always()
+      run: |
+        set -euo pipefail
+        mapfile -t scripts < <(git ls-files '*.sh')
+        printf 'checking %s\n' "${scripts[@]}"
+        shellcheck "${scripts[@]}"
+    name: lint / lint
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit
+  security_audit_audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.admit.outputs.product }}
+        persist-credentials: false
+    - name: Verify tested commit and frozen tree
+      shell: bash
+      env:
+        EXPECTED_PRODUCT: ${{ needs.admit.outputs.product }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_PRODUCT"
+        test "$(git rev-parse HEAD^{tree})" = 0564f83b8a5d03a606d23c617067706ad0999af2
+    - name: Verify and install audit tools in runner temp
+      shell: python
+      env:
+        OMS_PUBLIC_ASSETS: '[{"url":"https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz","hash":"4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811","bin":"cargo-audit","version":"0.23.0"},{"url":"https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz","hash":"f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c","bin":"cargo-deny","version":"0.22.3"}]'
+      run: |+
+        import os,pathlib,hashlib,json,tarfile,tempfile,urllib.request,urllib.parse
+        A=json.loads(os.environ['OMS_PUBLIC_ASSETS'])
+        tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+        out=tmp/'oms-ci-bin'
+        out.mkdir(exist_ok=True)
+        class TlsOnly(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,url):
+                if urllib.parse.urlparse(url).scheme!='https':raise ValueError('non-HTTPS redirect')
+                return super().redirect_request(req,fp,code,msg,headers,url)
+        op=urllib.request.build_opener(TlsOnly())
+        for item in A:
+            req=urllib.request.Request(item['url'], headers={'User-Agent':'OMS-public-CI/1'})
+            h=hashlib.sha256()
+            with tempfile.TemporaryFile(dir=tmp) as f:
+                with op.open(req,timeout=60) as response:
+                    if urllib.parse.urlparse(response.geturl()).scheme!='https':raise ValueError('HTTPS required')
+                    for part in iter(lambda:response.read(65536),b''):
+                        h.update(part);f.write(part)
+                        if f.tell()>64*1024*1024:raise ValueError('archive too large')
+                if h.hexdigest()!=item['hash']:raise ValueError('wrong public artifact hash')
+                f.seek(0)
+                with tarfile.open(fileobj=f,mode='r:gz') as archive:
+                    if item.get('crate'):
+                        root=tmp/'oms-ci-src'
+                        root.mkdir(exist_ok=True)
+                        package=item['crate']+'-'+item['version']
+                        size=0;seen=set()
+                        for info in archive:
+                            pp=pathlib.PurePosixPath(info.name);size+=info.size
+                            if pp.is_absolute() or not pp.parts or pp.parts[0]!=package or '..' in pp.parts or '\\' in info.name or size>128*1024*1024 or pp in seen:raise ValueError('unexpected crate member')
+                            seen.add(pp);dest=root.joinpath(*pp.parts)
+                            if info.isdir():dest.mkdir(parents=True,exist_ok=True);continue
+                            if not info.isfile():raise ValueError('unsupported crate member')
+                            dest.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(info) as inp,dest.open('xb') as fd:fd.write(inp.read())
+                            dest.chmod(info.mode & 0o755)
+                        if not (root/package/'Cargo.lock').is_file():raise ValueError('published crate without lockfile')
+                    else:
+                        matches=[i for i in archive if pathlib.PurePosixPath(i.name).name==item['bin']]
+                        if len(matches)!=1 or not matches[0].isfile() or not 0<matches[0].size<=96*1024*1024:raise ValueError('unexpected binary member')
+                        binary=out/item['bin']
+                        with archive.extractfile(matches[0]) as inp,binary.open('xb') as result:result.write(inp.read())
+                        binary.chmod(0o755)
+            print('Verified',item.get('crate') or item['bin'],item['version'],h.hexdigest())
+        with open(os.environ['GITHUB_PATH'],'a',encoding='utf-8') as f:print(out,file=f)
+
+    - name: Audit both lockfiles
+      run: |
+        set +e
+        set -uo pipefail
+        status=0
+        : > audit-report.txt
+        for lock in core/Cargo.lock cli/Cargo.lock; do
+          echo "::group::cargo audit --file $lock"
+          cargo audit --file "$lock" 2>&1 | tee -a audit-report.txt
+          rc=${PIPESTATUS[0]}
+          echo "::endgroup::"
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::cargo audit reported problems for $lock (exit $rc)"
+            status=1
+          fi
+        done
+        for manifest in core/Cargo.toml cli/Cargo.toml; do
+          echo "::group::cargo deny check ($manifest)"
+          cargo deny --manifest-path "$manifest" --config deny.toml \
+            check advisories bans sources 2>&1 | tee -a audit-report.txt
+          rc=${PIPESTATUS[0]}
+          echo "::endgroup::"
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::cargo deny reported problems for $manifest (exit $rc)"
+            status=1
+          fi
+        done
+        {
+          echo "## Dependency audit"
+          echo
+          echo '```text'
+          cat audit-report.txt
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit "$status"
+    name: security-audit / audit
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-product-v6' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+      && github.run_attempt == 1 }}
+    permissions:
+      contents: read
+    needs:
+    - admit

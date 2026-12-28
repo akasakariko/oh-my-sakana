@@ -1,0 +1,7 @@
+{
+  "git": {
+    "deploymentEnabled": {
+      "validation/199-product-v6": false
+    }
+  }
+}
