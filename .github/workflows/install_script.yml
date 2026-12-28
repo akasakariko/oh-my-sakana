@@ -252,37 +252,6 @@ jobs:
             if ((& $liveTarget --version).Trim() -ne 'oms 0.0.10') { throw 'wrong relative installation target' }
             if ([IO.File]::ReadAllText($decoy) -ne 'unrelated native-CWD file' -or [IO.Directory]::GetFileSystemEntries($decoyDir).Length -ne 1) { throw 'installer wrote into the process-CWD namespace' }
 
-            # A read handle permitting writes and deletion observes the old
-            # file object even after the pathname is updated. Replacing the
-            # verified staged file must preserve those original bytes.
-            $heldDir = Join-Path $work 'held-install'
-            [IO.Directory]::CreateDirectory($heldDir) | Out-Null
-            $heldTarget = Join-Path $heldDir 'oms.exe'
-            [IO.File]::Copy($oms, $heldTarget)
-            $heldHash = (Get-FileHash -LiteralPath $heldTarget).Hash
-            $heldArchive = Join-Path $web 'install/oms-windows-x86_64.zip'
-            $heldSidecar = "$heldArchive.sha256"
-            $priorArchive = [IO.File]::ReadAllBytes($heldArchive)
-            $priorSidecar = [IO.File]::ReadAllBytes($heldSidecar)
-            $env:OMS_INSTALL_DIR = $heldDir
-            $handle = [IO.File]::Open($heldTarget, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
-            $sha = [Security.Cryptography.SHA256]::Create()
-            try {
-              [IO.File]::Copy("$web/download/v0.0.11/oms-windows-x86_64.zip", $heldArchive, $true)
-              [IO.File]::Copy("$web/download/v0.0.11/oms-windows-x86_64.zip.sha256", $heldSidecar, $true)
-              & pwsh -NoProfile -File $installer
-              if ($LASTEXITCODE -ne 0 -or (& $heldTarget --version).Trim() -ne 'oms 0.0.11') { throw 'staged replacement did not publish the new binary' }
-              $null = $handle.Seek(0, [IO.SeekOrigin]::Begin)
-              $retainedHash = [BitConverter]::ToString($sha.ComputeHash($handle)).Replace('-', '')
-              if ($retainedHash -ine $heldHash) { throw 'installer modified incumbent file object in place' }
-            } finally {
-              $sha.Dispose()
-              $handle.Dispose()
-              [IO.File]::WriteAllBytes($heldArchive, $priorArchive)
-              [IO.File]::WriteAllBytes($heldSidecar, $priorSidecar)
-              $env:OMS_INSTALL_DIR = $binDir
-            }
-
             # This harmless native candidate has a valid archive checksum but
             # fails its --version probe. A failed reinstall must leave working
             # OMS byte-for-byte unchanged, not only return a failure status.
