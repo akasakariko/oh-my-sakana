@@ -391,6 +391,15 @@ impl PinnedDir {
     pub(crate) fn require_private(&self) -> io::Result<()> {
         security::validate(self.dir(), true)
     }
+    pub(crate) fn beneath(&self, parent: &Self) -> io::Result<bool> {
+        let id = parent.id()?;
+        for ancestor in self.pins.iter().take(self.pins.len().saturating_sub(1)) {
+            if object_id(ancestor)? == id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub(crate) fn overlaps(&self, other: &Self) -> io::Result<bool> {
         let own = self.id()?;
         let theirs = other.id()?;
@@ -661,6 +670,35 @@ impl PinnedDir {
         stdout: Stdio,
         stderr: Stdio,
     ) -> io::Result<Child> {
+        self.spawn_checked(image, args, verify, (stdin, stdout, stderr), false)
+    }
+    /// Scratch directories created by the archive reader may inherit a DACL
+    /// instead of protecting it. The coordinator first requires this directory
+    /// to be below its private root and supplies its exact official digest.
+    pub(crate) fn spawn_archive_probe(
+        &self,
+        image: &OsStr,
+        args: &[OsString],
+        verify: impl FnOnce(&mut File) -> io::Result<()>,
+        capture: File,
+    ) -> io::Result<Child> {
+        self.spawn_checked(
+            image,
+            args,
+            verify,
+            (Stdio::null(), capture.into(), Stdio::null()),
+            true,
+        )
+    }
+    fn spawn_checked(
+        &self,
+        image: &OsStr,
+        args: &[OsString],
+        verify: impl FnOnce(&mut File) -> io::Result<()>,
+        stdio: (Stdio, Stdio, Stdio),
+        archive: bool,
+    ) -> io::Result<Child> {
+        let (stdin, stdout, stderr) = stdio;
         let path = self.child(image)?;
         if path
             .extension()
@@ -669,8 +707,13 @@ impl PinnedDir {
             return Err(invalid("expected .exe worker"));
         }
         let mut f = checked(options(READ, SHARE_READ).open(&path)?, false)?;
-        security::validate(self.dir(), true)?;
-        security::validate(&f, false)?;
+        if archive {
+            security::trusted_parent(self.dir())?;
+            security::trusted_parent(&f)?;
+        } else {
+            security::validate(self.dir(), true)?;
+            security::validate(&f, false)?;
+        }
         verify(&mut f)?;
         Command::new(path)
             .args(args)

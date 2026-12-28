@@ -91,6 +91,7 @@ pub(super) struct Layout {
     pub(super) gens: PinnedDir,
     pub(super) state: PinnedDir,
     fresh: bool,
+    home_record: Vec<u8>,
 }
 impl Layout {
     fn home(path: &Path, create: bool) -> io::Result<PinnedDir> {
@@ -108,6 +109,63 @@ impl Layout {
             }
             Err(e) => Err(e),
         }
+    }
+    fn bind_home(home: &PinnedDir) -> io::Result<Vec<u8>> {
+        use std::os::windows::ffi::OsStrExt;
+        let mut record = format!("OMS-CHANNEL-HOME/2 {}\n", home.id()?.key()).into_bytes();
+        for w in home.path().as_os_str().encode_wide() {
+            record.extend_from_slice(&w.to_le_bytes());
+        }
+        if record.len() > 8192 {
+            return Err(bad("OMS channel-home locator is too long"));
+        }
+        Ok(record)
+    }
+    fn bound_home(gens: &PinnedDir) -> io::Result<(PinnedDir, Vec<u8>)> {
+        use std::os::windows::ffi::OsStringExt;
+        let record = gens.record(OsStr::new("config-home"))?;
+        let newline = record
+            .iter()
+            .position(|&c| c == b'\n')
+            .ok_or_else(|| bad("invalid managed config-home locator"))?;
+        let key = std::str::from_utf8(&record[..newline])
+            .ok()
+            .and_then(|h| h.strip_prefix("OMS-CHANNEL-HOME/2 "))
+            .ok_or_else(|| bad("invalid managed home record header"))?;
+        if key.len() != 49
+            || !key.bytes().enumerate().all(|(i, b)| {
+                if i == 16 {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+                }
+            })
+        {
+            return Err(bad("invalid managed home identity"));
+        }
+        let raw = &record[newline + 1..];
+        if raw.is_empty() || raw.len() % 2 != 0 {
+            return Err(bad("invalid managed UTF-16 config-home locator"));
+        }
+        let words: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|w| u16::from_le_bytes([w[0], w[1]]))
+            .collect();
+        if words.contains(&0) {
+            return Err(bad("NUL in managed config-home locator"));
+        }
+        let prefix: Vec<u16> = r"\\?\Volume{".encode_utf16().collect();
+        if !words.starts_with(&prefix) {
+            return Err(bad("managed home must be a canonical local volume path"));
+        }
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&words));
+        // PinnedDir restricts the input to a fixed local NTFS volume, checks
+        // every component, and yields a canonical volume-GUID spelling.
+        let home = PinnedDir::open(&path)?;
+        if Self::bind_home(&home)? != record {
+            return Err(bad("original OMS channel-home directory changed"));
+        }
+        Ok((home, record))
     }
     fn common(home: &PinnedDir, create: bool) -> io::Result<PinnedDir> {
         match home.private_child(OsStr::new(CONFIG)) {
@@ -133,6 +191,7 @@ impl Layout {
         if root.overlaps(&home)? {
             return Err(bad("overlapping install and user config"));
         }
+        let home_record = Self::bind_home(&home)?;
         let gens = root.create_private_dir(OsStr::new(STORE))?;
         let base = Self::common(&home, true)?;
         let ns = Self::key(root.id()?, gens.id()?);
@@ -141,6 +200,7 @@ impl Layout {
         let result = (|| -> io::Result<()> {
             let binding = format!("{}\n", state.id()?.key());
             gens.record_new(OsStr::new(BIND), binding.as_bytes())?;
+            gens.record_new(OsStr::new("config-home"), &home_record)?;
             gens.record_new(OsStr::new("coordinator.json"), bootstrap)?;
             state.create_writer()?;
             Ok(())
@@ -156,16 +216,17 @@ impl Layout {
             gens,
             state,
             fresh: true,
+            home_record,
         })
     }
-    pub(super) fn open(root: &Path, config: &Path) -> io::Result<Self> {
+    pub(super) fn open(root: &Path) -> io::Result<Self> {
         if !is(root.file_name(), PUBLIC_DIR) {
             return Err(bad("expected reserved OMS install root"));
         }
         let root = PinnedDir::open(root)?;
         root.require_private()?;
         let gens = root.private_child(OsStr::new(STORE))?;
-        let home = Self::home(config, false)?;
+        let (home, home_record) = Self::bound_home(&gens)?;
         if root.overlaps(&home)? {
             return Err(bad("overlapping install and user config"));
         }
@@ -176,6 +237,7 @@ impl Layout {
             gens,
             state,
             fresh: false,
+            home_record,
         };
         s.check_config()?;
         Ok(s)
@@ -191,7 +253,9 @@ impl Layout {
         self.gens.require_private()?;
         self.state.require_private()?;
         let expected = format!("{}\n", self.state.id()?.key());
-        if self.gens.record(OsStr::new(BIND))? != expected.as_bytes() {
+        if self.gens.record(OsStr::new(BIND))? != expected.as_bytes()
+            || self.gens.record(OsStr::new("config-home"))? != self.home_record
+        {
             return Err(bad("managed OMS user config identity changed"));
         }
         Ok(())
