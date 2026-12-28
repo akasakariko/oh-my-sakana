@@ -194,6 +194,23 @@ jobs:
             $oms = Join-Path $binDir 'oms.exe'
             if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'installed version is not 0.0.10' }
 
+            # This harmless native candidate has a valid archive checksum but
+            # fails its --version probe. A failed reinstall must leave working
+            # OMS byte-for-byte unchanged, not only return a failure status.
+            $originalHash = (Get-FileHash $oms -Algorithm SHA256).Hash
+            $badSource = Join-Path $work 'unusable.rs'
+            $badExe = Join-Path $work 'unusable.exe'
+            Set-Content -Encoding ascii $badSource 'fn main() { assert_eq!(std::env::args().nth(1).as_deref(), Some("--version")); eprintln!("fixture: candidate version probe failed"); std::process::exit(23) }'
+            rustc --crate-name unusable $badSource -o $badExe
+            if ($LASTEXITCODE -ne 0) { throw 'cannot build the synthetic candidate' }
+            Package-Oms $badExe "$web/install"
+            $probeLog = & pwsh -NoProfile -File $installer 2>&1 | Out-String
+            $probeExit = $LASTEXITCODE
+            if ($probeLog -notmatch 'fixture: candidate version probe failed') { throw "did not exercise failed probe: $probeLog" }
+            if ((Get-FileHash $oms -Algorithm SHA256).Hash -ne $originalHash) { throw 'failed version probe replaced working OMS' }
+            if ($probeExit -eq 0) { throw 'failed version probe reported a successful install' }
+            if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'incumbent no longer runs' }
+
             $checked = (& $oms update --check | Out-String)
             if ($checked -notmatch 'Latest:\s+OMS 0\.0\.11') { throw "update --check unexpected: $checked" }
 
