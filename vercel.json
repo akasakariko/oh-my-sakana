@@ -1,0 +1,7 @@
+{
+  "git": {
+    "deploymentEnabled": {
+      "validation/199-login-capability-v3": false
+    }
+  }
+}
