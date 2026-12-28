@@ -44,7 +44,11 @@ OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+if [ -x "$HOME/.oms-managed/oms" ]; then
+  export PATH="$HOME/.oms-managed:$PATH"
+else
+  export PATH="$HOME/.local/bin:$PATH"
+fi
 oms --version
 ```
 
@@ -56,20 +60,40 @@ irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 
 
 支持 MXC 的构建可以在兼容的 Windows 环境中通过 [Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc) 执行受限的 PowerShell 命令。运行 `oms doctor` 检查当前设备。只读模式禁止写入工作区；工作区写入模式允许写入项目目录，但不能写入受保护的路径。`--deny-network` 在容器内同样生效。MXC 不可用时会拒绝执行，不会回退到 Full Access 重试。本地 `.ps1` 脚本遵循宿主机的执行策略，不会使用比 RemoteSigned 更宽松的设置。
 
-[安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
+安装脚本会校验平台压缩包的 SHA-256。全新默认安装仍然选择 Stable。只有在发布支持托管安装的 Stable 引导版本后，全新默认安装才会使用 macOS/Linux 的 `~/.oms-managed` 或 Windows 的 `$HOME\oms-managed-v2`。已有普通安装仍保留原先的 Stable 布局（`~/.local/bin` 或 `$HOME\.local\bin`），不自动迁移。以安装脚本输出的实际路径为准，并让它在 PATH 中优先于其他 `oms`。
 
-如果安装的是预编译的**稳定版**：
+如需显式安装 Nightly，请选择一个**尚不存在的目录**：
 
 ```sh
-oms update --check  # 仅查看已安装版本和最新稳定版
-oms update          # 有新版本时才更新
+curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | OMS_CHANNEL=nightly sh
+export PATH="$HOME/.oms-managed:$PATH"
+oms update --check
 ```
 
-如果使用 Nightly，请参阅[渠道查询与更新限制](cli/README.md#updates)。不要用 `oms update` 切换渠道。
+Windows PowerShell：
 
-更新时会先校验压缩包的 SHA-256，再原子替换你运行的那个 `oms`，自定义目录也适用。如果安装的是 v0.2.2 或更早版本，请重新运行一次安装脚本以获取更新功能。
+```powershell
+$env:OMS_CHANNEL = 'nightly'
+irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
+Remove-Item Env:OMS_CHANNEL
+$env:Path = "$HOME\oms-managed-v2;$env:Path"
+oms update --check
+```
 
-上面的 `export` 只对当前终端生效。要让新终端也能找到 `oms`，请将安装目录加入 shell 启动文件中的 `PATH`。
+将 `nightly` 改为 `stable` 即可显式安装托管 Stable。可提前设置 `OMS_INSTALL_DIR` 自定义尚不存在的目标目录（Windows 的末级目录名必须为 `oms-managed-v2`）。当前已发布的旧 Stable 引导程序可能尚未支持托管安装；此时显式选择渠道会报错，不会安装到目标目录，也不会悄悄改装 Stable。
+
+托管安装完成后：
+
+```sh
+oms update --check           # 查看已保存渠道、当前版本、可用版本
+oms update                   # 在已保存的渠道内更新
+oms update --channel nightly # 显式切换 Nightly
+oms update --channel stable  # 显式切换 Stable
+```
+
+只读渠道查询、旧版限制、保留的历史可执行文件以及重启生效规则详见[CLI 更新指南](cli/README.md#updates)。更新失败或被拒绝时不会切换已保存的渠道。不要对托管安装目录运行旧式覆盖安装。
+
+PATH 设置只影响当前终端；如需在新终端中生效，请将实际安装目录加入 shell 启动配置，可通过 `command -v oms`（macOS/Linux）或 `Get-Command oms`（PowerShell）确认当前运行的版本路径。
 
 ### 从源码安装（main 分支）
 

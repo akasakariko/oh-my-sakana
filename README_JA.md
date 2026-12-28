@@ -45,7 +45,11 @@ Apple シリコン搭載 Mac、Intel 搭載 Mac、ARM64 または x86_64 の Lin
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+if [ -x "$HOME/.oms-managed/oms" ]; then
+  export PATH="$HOME/.oms-managed:$PATH"
+else
+  export PATH="$HOME/.local/bin:$PATH"
+fi
 oms --version
 ```
 
@@ -57,20 +61,40 @@ irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 
 
 MXC 対応ビルドでは、対応する Windows 環境で [Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc) を使って PowerShell コマンドを制限付きで実行できます。`oms doctor` で確認してください。Read Only ではワークスペースへの書き込みが禁止され、Workspace Write ではプロジェクト内への書き込みが可能ですが、保護対象のパスには書き込めません。`--deny-network` はコンテナー内でも有効です。MXC を利用できない場合は実行を拒否し、Full Access に切り替えて再試行することはありません。ローカルの `.ps1` はホストの実行ポリシーに従い、RemoteSigned より緩い設定では実行されません。
 
-[インストールスクリプト](install.sh)は、OS と CPU に合ったアーカイブをダウンロードし、SHA-256 チェックサムを検証してから `oms` を `~/.local/bin` にインストールします。インストール先を変更する場合は、事前に環境変数 `OMS_INSTALL_DIR` を設定してください。
+インストーラーは各プラットフォーム用のアーカイブと SHA-256 チェックサムを検証します。新規の既定インストールは Stable を選びます。**管理型インストールに対応する Stable リリース**が公開されている場合、新規の既定インストール先は macOS/Linux では `~/.oms-managed`、Windows では `$HOME\oms-managed-v2` です。既存の通常インストールは従来の Stable の配置（`~/.local/bin` または `$HOME\.local\bin`）のままで、自動移行しません。インストーラーが表示した実際のパスを PATH の先頭側に追加してください。
 
-ビルド済みの**安定版**を更新する場合：
+Nightly を明示的に選ぶには、**まだ存在しないディレクトリ**にインストールします。
 
 ```sh
-oms update --check  # インストール済みのバージョンと最新の安定版を確認
-oms update          # 新しい安定版がある場合のみ更新
+curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | OMS_CHANNEL=nightly sh
+export PATH="$HOME/.oms-managed:$PATH"
+oms update --check
 ```
 
-Nightly をお使いの場合は[チャネルの確認方法と更新の制限](cli/README.md#updates)を参照してください。チャネルの切り替えに `oms update` は使わないでください。
+Windows PowerShell：
 
-更新時はアーカイブの SHA-256 チェックサムを検証してから、実行中の `oms` をアトミックに置き換えます。インストール先を変更していても同様です。v0.2.2 以前をお使いの場合は、更新機能を利用するために一度だけインストールスクリプトを再実行してください。
+```powershell
+$env:OMS_CHANNEL = 'nightly'
+irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
+Remove-Item Env:OMS_CHANNEL
+$env:Path = "$HOME\oms-managed-v2;$env:Path"
+oms update --check
+```
 
-上記の `export` は現在のシェルでのみ有効です。新しいターミナルでも `oms` を使えるようにするには、シェルの起動ファイルでインストール先を `PATH` に追加してください。
+管理型 Stable を明示的にインストールする場合は `nightly` を `stable` に変更します。`OMS_INSTALL_DIR` で未作成のインストール先を指定できます（Windows では末尾のディレクトリ名を `oms-managed-v2` にする必要があります）。既に公開されている古い Stable が管理型インストールに対応していない場合、明示的なチャネル指定はインストール先を書き換えずに失敗します。
+
+管理型インストール後：
+
+```sh
+oms update --check           # 保存済みチャネル、インストール済み・利用可能バージョンの確認
+oms update                   # 保存済みチャネル内で更新
+oms update --channel nightly # Nightly へ明示的に切り替え
+oms update --channel stable  # Stable へ明示的に切り替え
+```
+
+読み取り専用の確認、旧バージョンの制限、過去の実行ファイルの保持、再起動による反映については [CLI 更新ガイド](cli/README.md#updates)を参照してください。更新が失敗または拒否された場合、保存済みのチャネルは切り替わりません。管理型インストール先に従来の上書きインストーラーを実行しないでください。
+
+PATH の設定は現在のシェルに適用されます。新しいターミナルでも使うには実際のインストール先を起動設定に追加してください。`command -v oms`（macOS/Linux）または `Get-Command oms`（PowerShell）で、どの実行ファイルが選ばれているか確認できます。
 
 ### ソースからビルドする（main ブランチ）
 

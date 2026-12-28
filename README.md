@@ -46,7 +46,11 @@ Install the [latest release](https://github.com/akasakariko/oh-my-sakana/release
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+if [ -x "$HOME/.oms-managed/oms" ]; then
+  export PATH="$HOME/.oms-managed:$PATH"
+else
+  export PATH="$HOME/.local/bin:$PATH"
+fi
 oms --version
 ```
 
@@ -64,26 +68,57 @@ writes; Workspace Write permits writes in the project, not to protected paths.
 commands are refused, never retried with Full Access. Local `.ps1` scripts are
 subject to the host's execution policy, capped at RemoteSigned.
 
-The [installer](install.sh) downloads the archive for your platform, verifies
-its SHA-256 checksum and installs `oms` in `~/.local/bin`. To choose another
-directory, export `OMS_INSTALL_DIR` before running the installer.
+The installer verifies the platform archive and its SHA-256 checksum. A fresh
+default install follows Stable. When a **managed-install capable Stable**
+release is published, the default new installation uses `~/.oms-managed` on
+macOS/Linux or `$HOME\oms-managed-v2` on Windows. An existing ordinary
+installation retains the legacy Stable layout (`~/.local/bin` or
+`$HOME\.local\bin`); installers do not silently migrate it. Use the path
+printed by the installer and make sure it precedes other `oms` executables
+on PATH.
 
-For a prebuilt **Stable** installation:
+To explicitly install Nightly into a **new** managed directory:
 
 ```sh
-oms update --check  # show the installed and latest stable versions
-oms update          # install the latest stable release if newer
+curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | OMS_CHANNEL=nightly sh
+export PATH="$HOME/.oms-managed:$PATH"
+oms update --check
 ```
 
-For Nightly builds, see [channel queries and update limits](cli/README.md#updates). Do not use plain `oms update` to switch channels.
+On Windows PowerShell:
 
-Updates verify the archive's SHA-256 checksum and atomically replace the
-`oms` you ran, even in a custom directory. If you installed v0.2.2 or earlier,
-rerun the installer once to get the updater.
+```powershell
+$env:OMS_CHANNEL = 'nightly'
+irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
+Remove-Item Env:OMS_CHANNEL
+$env:Path = "$HOME\oms-managed-v2;$env:Path"
+oms update --check
+```
 
-The `export` above applies to the current shell. To make `oms` available
-in new terminals, add the installation directory to `PATH` in your shell
-startup file.
+Use `stable` instead of `nightly` for an explicit managed Stable install.
+Set `OMS_INSTALL_DIR` before installation to choose a different **new**
+directory (on Windows its final directory name must be `oms-managed-v2`).
+An older published Stable bootstrap may not support managed installs; an
+explicit channel choice then fails without installing the requested target.
+
+Once managed:
+
+```sh
+oms update --check           # saved channel, installed version, available version
+oms update                   # update within the saved channel
+oms update --channel nightly # explicitly move to Nightly
+oms update --channel stable  # explicitly move to Stable
+```
+
+See the [CLI update guide](cli/README.md#updates) for read-only channel
+queries, older releases, retained generations and restart behavior. A failed
+or refused activation does not select a different channel. Do not rerun a
+legacy installer over a managed directory.
+
+The PATH export applies to the current shell. To use OMS in new terminals,
+add the actual installation directory to your shell startup file. Check
+`command -v oms` (macOS/Linux) or `Get-Command oms` (PowerShell) to confirm
+which installation is running.
 
 ### Build from source (main branch)
 

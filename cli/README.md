@@ -18,8 +18,8 @@ oms exec … --json          # emit machine-readable JSONL event stream
 oms exec … -o out.md       # write the final assistant message to a file
 oms login chatgpt          # authorize ChatGPT plan usage in a browser
 oms doctor                 # report effective config, auth, and sandbox state
-oms update --check         # Stable build: compare versions without installing
-oms update                 # Stable build: install a newer stable release
+oms update --check         # compare installed and available release versions
+oms update                 # update within the verified saved channel (managed install)
 oms module list            # list middleware modules + load status
 oms module check <path>    # validate one module (middleware or engine)
 oms module new @me/guard --kind middleware --language go --hooks tool.before_execute
@@ -299,54 +299,97 @@ Built-in [DeepSeek, OpenCode Go and Command Code GOAT](../docs/PROVIDER_PRESETS.
 
 ## Updates
 
-This section describes `main`; older binaries may not include channel queries or
-Nightly update protection. Check `oms update --help` for available options.
+This section describes the managed installer and updater in the source tree.
+A published **Stable** release with the managed bootstrap role is required
+before these managed-install commands can work. Downloading a newer installer
+does not upgrade an older release binary's capabilities. Run `oms update --help` and see the [install guide](../README.md#install).
 
-On an interactive Stable release build, OMS checks its GitHub Releases metadata in the
-background. Choose **Update now** to run the manual updater, **Skip for now**
-(or Esc) to continue, or **Skip this version** to remember only the offered
-release across workspaces. Typing before the check finishes takes precedence.
-If the full offer no longer fits after a resize, OMS skips it for this launch.
-Navigation and confirmation wait for the picker to repaint after a resize;
-if the offer hasn't displayed at all, keys still go to the chat composer.
-There is no startup check for Nightly-stamped builds, source builds, headless/JSON
-output, non-terminal input/output or `--deny-network`.
+### Managed installation
 
-For a [prebuilt Stable installation](../README.md#install), run `oms update --check`
-to compare versions without downloading the archive. Run `oms update` to
-install a newer stable release. OMS verifies the archive checksum and
-replaces only the running `oms` binary. Restart open sessions to use the new version.
+A fresh default install uses Stable. Once a compatible Stable bootstrap has
+been published, an implicit fresh default (without `OMS_CHANNEL` or an existing
+legacy executable) can enroll at `~/.oms-managed` on Unix or
+`$HOME\oms-managed-v2` on Windows. An implicit custom installation retains
+legacy behavior. Set `OMS_CHANNEL=stable` or `OMS_CHANNEL=nightly` explicitly
+to require managed enrollment in a new dedicated installation directory.
+Use `OMS_INSTALL_DIR` to choose that new directory; Windows requires the final
+directory name `oms-managed-v2`. A rejected explicit install does not fall
+back to a legacy Stable copy. An incumbent installation is not migrated or
+overwritten by a fresh managed install. Add the directory actually reported
+by the installer to PATH before any older OMS installation.
 
-On a Nightly-stamped build, plain `oms update --check` compares the installed build
-with the newest Nightly in GitHub release metadata. This read-only check uses the
-build stamp, not a saved channel preference. Plain `oms update` still refuses to
-install an update rather than switching to Stable.
-
-To inspect either channel from a release-stamped build:
+The coordinator owns the selected worker and channel for this installation.
+It authenticates the official release and asset identities, verifies the
+named checksum and actual archive/member bytes, and admits only compatible
+worker roles. The selected channel survives process restarts. Changing the
+normal application profile does not choose a different installation channel.
 
 ```sh
-oms update --check --channel stable
-oms update --check --channel nightly
+oms update --check            # read the active channel and its available version
+oms update                    # update on that saved channel
+oms update --check --channel nightly # inspect Nightly without changing channel
+oms update --channel nightly  # explicitly switch to Nightly
+oms update --channel stable   # explicitly switch to Stable
 ```
 
-These commands fetch release metadata only. They do not download an archive,
-verify the installed channel, switch channels, or save a channel preference.
+Stable means GitHub's Latest Stable release, with plain `vMAJOR.MINOR.PATCH`
+tags. Nightly selects the newest published canonical Nightly prerelease
+(`vMAJOR.MINOR.PATCH-nightly.YYYYMMDD.N`) by SemVer, not by publication date.
+The check-only forms do not download executable assets or activate releases.
+`oms update --check --verify-metadata` additionally inspects the selected
+release ID and expected platform asset metadata; it does not prove those
+bytes have been downloaded or that an installation changed.
+An explicit cross-channel switch may intentionally select a lower SemVer;
+same-channel updates never replace the active version with an older one.
+Failed or refused activation leaves the previously selected release and
+channel active. Restart open sessions to use the newly activated worker.
 
-Stable releases use plain `vMAJOR.MINOR.PATCH` tags. For a fix, increment the
-patch number (for example, `v0.2.3` to `v0.2.4`). New tags with a suffix such
-as `-rc.1`, `-oms.1` or `+build.1` are published as previews. Download previews
-from their release assets, not the stable installer. The updater still recognizes
-the two historical stable tags `v0.2.1-oms.1` and `v0.2.1-oms.2`.
+Interactive managed workers check their saved channel's metadata and can
+offer a manual update. Choose **Update now** to confirm the displayed release,
+**Skip for now** (or Esc) to continue, or **Skip this version** to remember
+that offer within its channel. Typing before the check finishes takes
+precedence. If the offer no longer fits after resize, OMS skips it for this
+launch. There is no interactive startup check on source builds, headless/JSON
+output, non-terminal input/output or `--deny-network`.
 
-For Cargo installations, rerun the original build command, for example:
+### Legacy installations and recovery
+
+An older or unmanaged Stable installation continues its original Stable
+updater. Existing unmanaged Nightly-stamped builds can use read-only channel
+queries but cannot safely switch or self-update. A managed directory must be
+opened through its coordinator; an ordinary installer refuses recognized
+managed locations rather than replacing the coordinator. If an old published
+bootstrap cannot manage a new installation, wait for a compatible release
+instead of using a hidden command, moving binaries into the namespace, or
+copying the channel receipt. An explicit Stable or Nightly request will fail
+without silently choosing another channel.
+
+Managed installs retain inactive distinct worker binaries because previous
+sessions may still use them. Each successfully activated version can consume
+approximately one additional binary's disk space. There is no automatic
+generation garbage collection or manual rollback command. Do not remove
+individual worker files, coordinator files or receipts; doing so can leave
+an installation unusable. To reclaim an installation's old generations,
+stop all of its OMS processes, install a compatible release into a separate
+new directory, verify the new path and sessions, then remove only the
+retired installation's own directories. Do not delete shared `~/.sakana`
+profiles or another installation's namespace.
+
+For release-stamped legacy builds, `oms update --check --channel stable`
+and `oms update --check --channel nightly` are metadata-only and do not enroll
+or switch. Other historical preview tags such as `-rc.1`, `-oms.1` or
+`+build.1` are not canonical Nightlies; the old Stable updater still recognizes
+historical Stable tags `v0.2.1-oms.1` and `v0.2.1-oms.2`.
+
+For Cargo installations, rerun the original build command:
 
 ```sh
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-On source builds, plain `oms update` and `oms update --check` print a rebuild
-hint. Explicit `--channel` queries are unavailable. None of these commands
-contacts GitHub or replaces the binary on a source build.
+Source builds print a rebuild hint for plain update checks. Explicit channel
+selection is unsupported; these commands do not contact GitHub to replace
+the source-built executable.
 
 ## Build
 

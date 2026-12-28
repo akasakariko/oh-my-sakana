@@ -31,7 +31,7 @@ Oh My Sakana（OMS）は macOS、Linux、Windows（x86_64）で動作するタ�
 
 ### インストールと認証
 
-[macOS・Linux・Windows 向けのビルド済み安定版](../README_JA.md#インストール)では、`oms update --check` でバージョンを比較し、`oms update` で新しい安定版に更新できます。自動更新は行いません。Nightly については [CLI の更新ガイド](../cli/README.md#updates)を参照してください。
+[macOS・Linux・Windows 向けのビルド済み OMS](../README_JA.md#インストール)は既定で Stable を選びます。管理型インストール対応リリースが公開されていれば、新しい専用ディレクトリで Stable または Nightly を選択できます。`oms update --check` で保存済みチャネルと利用可能なバージョンを確認し、`oms update` で同じチャネル内を更新します。明示的に切り替えるには `oms update --channel stable` または `oms update --channel nightly` を使います。既存の通常インストールは自動移行せず、旧 Stable は管理型インストールを拒否する場合があります。公開条件や読み取り専用の確認方法は [CLI の更新ガイド](../cli/README.md#updates)を参照してください。
 
 ソースからインストールまたは更新する場合は、次のコマンドを実行します。
 
