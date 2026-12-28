@@ -195,6 +195,37 @@ Set-Acl -LiteralPath $Path -AclObject $acl
             success=False)
         assert not install.exists(), "failed enrollment created its final directory"
         assert not any(p.startswith(BASE) for p in server.calls), "overlap reached release API"
+    # A Unicode sibling profile is not an overlap. Exercise the same real
+    # installer, child coordinator, and explicit profile on native NTFS.
+    unicode_root = work / "unicode-profile-parent"
+    unicode_root.mkdir()
+    fixture_acl(unicode_root, normal=True)
+    unicode_target = unicode_root / "oms-managed-v2"
+    unicode_profile = unicode_root / "配置"
+    custom = {"OMS_CHANNEL":"stable", "OMS_INSTALL_DIR":str(unicode_target),
+              "SAKANA_HOME":str(unicode_profile)}
+    run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer, extra=custom)
+    assert run(unicode_target / "oms.exe", "--version", extra=custom).strip() == "oms " + STABLE
+    assert len(list((unicode_profile / ".oms-channels-v2").glob("*/active.json"))) == 1
+    # NTFS's uppercase table can differ from an ASCII casefold. Test a
+    # non-ASCII alias only if it resolves to the same directory on this volume.
+    check_parent = work / "alias-check-parent"
+    check_parent.mkdir()
+    fixture_acl(check_parent, normal=True)
+    normal_name = check_parent / "oms-managed-v2"
+    alias_name = check_parent / "omſ-managed-v2"
+    normal_name.mkdir()
+    aliases = alias_name.exists() and alias_name.samefile(normal_name)
+    normal_name.rmdir()
+    if aliases:
+        bad = dict(custom, OMS_INSTALL_DIR=str(normal_name), SAKANA_HOME=str(alias_name))
+        run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer, extra=bad, success=False)
+        assert not normal_name.exists() and not alias_name.exists()
+        good = dict(bad, SAKANA_HOME=str(check_parent / "retry-config"))
+        run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer, extra=good)
+        assert run(normal_name / "oms.exe", "--version", extra=good).strip() == "oms " + STABLE
+    else:
+        print("Unicode alias test not applicable on this native NTFS directory", flush=True)
     server.calls.clear()
     run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer,
         extra={"OMS_CHANNEL":"stable", "OMS_INSTALL_DIR":str(install)})
