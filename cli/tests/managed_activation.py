@@ -141,6 +141,7 @@ def exercise(root, server, packages, asset):
         try:
             server.requests.clear()
             run(oms, "update", fail=True)
+            run(oms, "-C", home, "update", "--check", "--channel", "nightly", "--verify-metadata", fail=True)
             assert not server.requests and record.read_bytes() == prior
             assert (oms.stat().st_ino, digest(oms)) == original
         finally:
@@ -198,6 +199,13 @@ def exercise(root, server, packages, asset):
     add(N1, packages[1], 2)
     assert "Activated OMS " + N1 in run(oms, "update", "--channel", "nightly")
     assert run(oms, "--version").strip() == "oms " + N1
+    previous_record = record.read_bytes()
+    for global_args in ([], ["-C", home]):
+        server.requests.clear()
+        verified = run(oms, *global_args, "update", "--check", "--channel", "nightly", "--verify-metadata")
+        assert "Installed: OMS " + N1 in verified and "Candidate tag: v" + N1 in verified, verified
+        assert server.requests and not any("/assets/" in path for path in server.requests)
+        assert record.read_bytes() == previous_record
     # A new process follows the saved channel, even though SemVer of Stable
     # was higher than the selected Nightly. A newer nightly is installed.
     server.nightly = N2

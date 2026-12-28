@@ -187,6 +187,25 @@ pub async fn verify_candidate_metadata(check: bool, channel: Option<Channel>) ->
     }
     #[cfg(unix)]
     {
+        let exe = std::env::current_exe()?;
+        if let Some(role) = managed_entry::role(&exe)? {
+            let (install, prior) = match role {
+                managed_entry::Role::Coordinator(install) => {
+                    let prior = install.read()?;
+                    (install, prior)
+                }
+                managed_entry::Role::Worker(install, prior) => (install, prior),
+            };
+            install.validate_active(&prior)?;
+            let api = selected_release::OfficialMetadataClient::production()?;
+            let candidate = api.inspect_candidate_metadata(channel).await?;
+            println!(
+                "Installed channel: {}\nInstalled: OMS {}\n{candidate}",
+                prior.channel()?,
+                prior.version
+            );
+            return Ok(());
+        }
         let installed = Version::parse(
             RELEASE_VERSION.context("source builds cannot verify release candidate metadata")?,
         )

@@ -135,13 +135,14 @@ pub(super) fn dispatch(argv: &[OsString]) -> Result<bool> {
     };
     match role {
         Role::Coordinator(install) => {
-            // If a global CLI option precedes "update", Clap in the worker
-            // parses it normally, and update() re-enters the same coordinator.
-            if argv
-                .first()
-                .is_some_and(|s| s == "update" || s == "__managed-confirm-v2")
-            {
-                return Ok(false);
+            // Determine the route using exactly the parser that will execute it.
+            // Raw argv position is not reliable with global options like -C.
+            use clap::Parser as _;
+            let args = std::iter::once(OsString::from("oms")).chain(argv.iter().cloned());
+            if let Ok(cli) = crate::cli::Cli::try_parse_from(args) {
+                if matches!(cli.command, Some(crate::cli::Command::Update { .. })) {
+                    return Ok(false);
+                }
             }
             let receipt = install.read()?;
             let worker = install.executable(&receipt)?;
