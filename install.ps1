@@ -43,22 +43,27 @@ try {
         throw "oms: another install or update is in progress ($lockPath is locked)"
     }
     try {
+        # Copy-Item treats an existing directory as a container rather than
+        # the executable to replace. Refuse it while holding the writer lock.
+        if (Test-Path -LiteralPath $target -PathType Container) {
+            throw "oms: target is a directory: $target"
+        }
         try {
-            Copy-Item $candidate $target -Force
+            Copy-Item -LiteralPath $candidate -Destination $target -Force
         } catch {
             # A running oms.exe cannot be overwritten; rename it aside first.
             $old = "$target.old"
-            if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
-            Rename-Item $target $old
+            if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+            [IO.File]::Move($target, $old)
             try {
-                Copy-Item $candidate $target -Force
+                Copy-Item -LiteralPath $candidate -Destination $target -Force
             } catch {
                 # Never leave the install directory without an oms.exe.
-                Remove-Item $target -Force -ErrorAction SilentlyContinue
-                Rename-Item $old $target
+                Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+                [IO.File]::Move($old, $target)
                 throw
             }
-            Remove-Item $old -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
         }
     } finally {
         $lock.Dispose()

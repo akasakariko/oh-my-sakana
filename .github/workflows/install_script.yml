@@ -194,6 +194,23 @@ jobs:
             $oms = Join-Path $binDir 'oms.exe'
             if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'installed version is not 0.0.10' }
 
+            # Literal custom install directories remain supported. A directory
+            # occupying oms.exe is never interpreted as a destination folder.
+            $literalDir = Join-Path $work 'custom [bin]'
+            $env:OMS_INSTALL_DIR = $literalDir
+            & pwsh -NoProfile -File $installer
+            if ($LASTEXITCODE -ne 0) { throw 'literal bracket-path install failed' }
+            $literalExe = Join-Path $literalDir 'oms.exe'
+            if ((& $literalExe --version).Trim() -ne 'oms 0.0.10') { throw 'wrong bracket-path binary' }
+            Remove-Item -LiteralPath $literalExe
+            [IO.Directory]::CreateDirectory($literalExe) | Out-Null
+            $sentinel = Join-Path $literalExe 'keep'
+            [IO.File]::WriteAllText($sentinel, 'untouched')
+            $dirLog = & pwsh -NoProfile -File $installer 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $dirLog -notmatch 'target is a directory') { throw "installer accepted directory target: $dirLog" }
+            if ([IO.File]::ReadAllText($sentinel) -ne 'untouched' -or [IO.Directory]::GetFileSystemEntries($literalExe).Length -ne 1) { throw 'directory target contents changed' }
+            $env:OMS_INSTALL_DIR = $binDir
+
             # This harmless native candidate has a valid archive checksum but
             # fails its --version probe. A failed reinstall must leave working
             # OMS byte-for-byte unchanged, not only return a failure status.
