@@ -40,11 +40,15 @@ fn private_stage(parent: &PinnedDir) -> Result<(String, PinnedDir, Id)> {
 }
 fn discard_file(dir: &PinnedDir, leaf: &str) -> io::Result<()> {
     let n = OsStr::new(leaf);
-    match dir.image(n) {
-        Ok((id, _)) => dir.discard_file(n, id),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+    let id = match dir.image(n) {
+        Ok((id, file)) => {
+            drop(file);
+            id
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    dir.discard_file(n, id)
 }
 fn discard_stage(parent: &PinnedDir, leaf: &str, expected: Id, worker: Option<&str>) -> Result<()> {
     // Never recursively wipe an arbitrary tree or follow a link. In an

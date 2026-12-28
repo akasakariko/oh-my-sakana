@@ -150,6 +150,32 @@ impl Install {
             "official staging outside the protected OMS install"
         );
         let source_name = staged.file_name().context("missing stage name")?;
+        let finish = |candidate: &Receipt| -> Result<()> {
+            self.verify_image(candidate)?;
+            self.revalidate()?;
+            if let Some(prior) = prior {
+                self.validate_active(prior)?;
+            }
+            let mut bytes = serde_json::to_vec(candidate)?;
+            bytes.push(b'\n');
+            writer.commit(&bytes, prior.is_none())?;
+            Ok(())
+        };
+        // A still-running worker of the same digest may remain mapped after
+        // A -> B. Reuse only verified bytes; don't ask NTFS to rename over
+        // that immutable name. The selected official member must still smoke.
+        match self.layout.gens.image(OsStr::new(&r.file())) {
+            Ok((_, mut existing)) => {
+                r.official
+                    .verify_member(existing.metadata()?.len(), &mut existing)?;
+                drop(existing);
+                probe_observed(&src_dir, source_name, &r.version, &r.official, true)?;
+                finish(&r)?;
+                return Ok(r);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
         let mut source = src_dir.regular(source_name)?;
         let mut tmp = None;
         for _ in 0..32 {
@@ -188,14 +214,7 @@ impl Install {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(e) => return Err(e.into()),
             }
-            self.verify_image(&r)?;
-            self.revalidate()?;
-            if let Some(prior) = prior {
-                self.validate_active(prior)?;
-            }
-            let mut bytes = serde_json::to_vec(&r)?;
-            bytes.push(b'\n');
-            writer.commit(&bytes, prior.is_none())?;
+            finish(&r)?;
             Ok(r)
         })();
         // If already published there is nothing under the temporary name. An
