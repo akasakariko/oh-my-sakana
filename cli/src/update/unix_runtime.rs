@@ -1,7 +1,7 @@
 //! Unix runtime bridge. Do not use preferences or installer flags as an
 //! executable selector. Each write ultimately goes through unix_transaction.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use cap_fs_ext::DirExt;
 use cap_std::{
     ambient_authority,
@@ -47,6 +47,12 @@ pub(super) fn validate_prepared_parent(path: &Path, pinned: &Dir) -> Result<()> 
         "OMS prepared install directory changed; retry"
     );
     Ok(())
+}
+
+// Validate ownership, no-follow traversal and writable ancestors before a
+// v2 coordinator opens its per-install state or promotes a fresh directory.
+pub(super) fn checked_install_dir(path: &Path) -> Result<()> {
+    walk(path).map(|_| ())
 }
 
 fn walk_checked(
@@ -721,11 +727,10 @@ mod tests {
         validate_nightly_installer_identity(&nightly, nightly_tag)?;
         assert!(validate_nightly_installer_identity(&nightly, stable_tag).is_err());
         assert!(validate_nightly_installer_identity(&stable, stable_tag).is_err());
-        assert!(validate_nightly_installer_identity(
-            &invalid,
-            OsStr::new("v1.3.0-nightly.20230229.10")
-        )
-        .is_err());
+        assert!(
+            validate_nightly_installer_identity(&invalid, OsStr::new("v1.3.0-nightly.20230229.10"))
+                .is_err()
+        );
         Ok(())
     }
 
@@ -817,10 +822,12 @@ mod tests {
                 assert_eq!(fs::read(intent.join("previous"))?, b"incumbent");
                 assert!(!intent.join("next").exists());
                 let meta = fs::metadata(&exe)?;
-                assert!(target
-                    .install_archive(&old, &new, package(), Some(&request))
-                    .await
-                    .is_err());
+                assert!(
+                    target
+                        .install_archive(&old, &new, package(), Some(&request))
+                        .await
+                        .is_err()
+                );
                 assert_eq!(fs::metadata(&exe)?.ino(), meta.ino()); // stale guard, not a second commit
                 assert_eq!(
                     observe(&dir, &request.ns, &new)?.configured_channel(),
@@ -1025,13 +1032,15 @@ mod tests {
         let wrong_name = format!("{:x}  other.tar.gz\n", Sha256::digest(&bytes));
         let bad_sum = format!("{:064x}  {name}\n", 0);
         for checksum in [&wrong_name, &bad_sum] {
-            assert!(ReleaseArchive {
-                name,
-                bytes: &bytes,
-                checksum: checksum.as_bytes()
-            }
-            .check()
-            .is_err());
+            assert!(
+                ReleaseArchive {
+                    name,
+                    bytes: &bytes,
+                    checksum: checksum.as_bytes()
+                }
+                .check()
+                .is_err()
+            );
         }
         for (i, inputs) in [
             vec![("another", body.as_slice())],
@@ -1048,9 +1057,11 @@ mod tests {
                 checksum: sum.as_bytes(),
             }
             .check()?;
-            assert!(checked
-                .extract_managed(&temp.path().join(format!("reject-{i}")))
-                .is_err());
+            assert!(
+                checked
+                    .extract_managed(&temp.path().join(format!("reject-{i}")))
+                    .is_err()
+            );
         }
         let sum = format!("{:x}  {name}\n", Sha256::digest(&bytes));
         let checked = ReleaseArchive {
@@ -1165,13 +1176,15 @@ mod tests {
         let install = private(&top.join("legacy"))?;
         install.write(EXE_NAME, b"synthetic legacy image")?;
         let _key = tx::ensure_install_key(&install)?;
-        assert!(Managed::observe(
-            &top.join("legacy"),
-            install,
-            Some(&Version::new(1, 0, 0)),
-            false,
-        )?
-        .is_none());
+        assert!(
+            Managed::observe(
+                &top.join("legacy"),
+                install,
+                Some(&Version::new(1, 0, 0)),
+                false,
+            )?
+            .is_none()
+        );
         Ok(())
     }
 
