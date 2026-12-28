@@ -1,0 +1,41 @@
+# Diagnostic only: fixed inputs, two inert guests, one ordinary hosted job, no product verdict.
+name: OMS 199 nested launcher observation (one run)
+'on':
+  push:
+    branches: [validation/199-nested-launch-diagnostic-v1]
+permissions:
+  contents: read
+concurrency:
+  group: oms199-nested-launch-diagnostic-v1-once
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-nested-launch-diagnostic-v1' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Admit only the unchanged V3 parent and the four named control files
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git cat-file -p HEAD | grep -c '^parent ')" = 1
+        test "$(git rev-parse HEAD^)" = 8ffe60e473dd4a7d0f1b64e2ebe3bd251a1cd192
+        test "$(git rev-parse HEAD^^{tree})" = 215a07d19c2ac92abfc4b1b04dab5a8d6bb58fcb
+        test "$(git rev-parse HEAD:scripts/oms199-login-capability-v3.py)" = 58abd3d53f42fd066c7a3c897ff02741a4da2487
+        added=$(printf '%s\n' '.github/workflows/oms199-nested-launch-diagnostic-v1.yml' 'scripts/oms199-nested-launch-diagnostic-v1.py')
+        changed=$(printf '%s\n' 'vercel.json' 'website/vercel.json')
+        test "$(git diff --name-only --diff-filter=A HEAD^ HEAD)" = "$added"
+        test "$(git diff --name-only --diff-filter=M HEAD^ HEAD)" = "$changed"
+        test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n%s\n' "$added" "$changed")"
+    - name: Compare nested inert launchers in an admitted, private-network supervisor
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(id -u)" -ne 0
+        env -i PATH=/usr/bin:/bin LANG=C /usr/bin/timeout --signal=TERM --kill-after=5s 80s /usr/bin/python3 -I -B scripts/oms199-nested-launch-diagnostic-v1.py

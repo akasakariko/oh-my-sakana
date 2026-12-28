@@ -1,7 +1,1 @@
-{
-  "git": {
-    "deploymentEnabled": {
-      "validation/199-login-capability-v3": false
-    }
-  }
-}
+{"git":{"deploymentEnabled":{"validation/199-login-capability-v3":false,"validation/199-nested-launch-diagnostic-v1":false}}}
