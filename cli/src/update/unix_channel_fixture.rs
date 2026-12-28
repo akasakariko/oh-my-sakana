@@ -250,6 +250,8 @@ async fn read_request(
     let mut line = String::new();
     io.read_line(&mut line).await?;
     assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+    let wants_bytes = path.starts_with("/releases/assets/");
+    let mut octet_stream = false;
     loop {
         line.clear();
         ensure!(
@@ -259,7 +261,16 @@ async fn read_request(
         if line == "\r\n" {
             break;
         }
+        if wants_bytes {
+            let (name, value) = line.split_once(':').context("malformed request header")?;
+            if name.eq_ignore_ascii_case("accept") && value.trim() == "application/octet-stream" {
+                octet_stream = true;
+            }
+            assert!(!name.eq_ignore_ascii_case("authorization"));
+            assert!(!name.eq_ignore_ascii_case("referer"));
+        }
     }
+    assert!(!wants_bytes || octet_stream, "GitHub requires binary negotiation by asset ID");
     Ok(io)
 }
 
@@ -591,6 +602,13 @@ fn tag_response(selected: &Version, metadata: &serde_json::Value) -> Result<Resp
     ))
 }
 
+fn official_asset_responses(checksum: Vec<u8>, bytes: Vec<u8>) -> Vec<Response> {
+    vec![
+        Response::plain("/releases/assets/92", checksum),
+        Response::plain("/releases/assets/91", bytes),
+    ]
+}
+
 fn official_package_responses(selected: &Version, release_id: u64) -> Result<Vec<Response>> {
     let bytes = archive(selected)?;
     let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
@@ -598,7 +616,7 @@ fn official_package_responses(selected: &Version, release_id: u64) -> Result<Vec
     let metadata = official_tag_document(selected, release_id, &checksum, &bytes)?;
     let mut responses = official_selector_pages(selected, release_id)?;
     responses.push(tag_response(selected, &metadata)?);
-    responses.extend(asset_responses(selected, checksum, bytes)?);
+    responses.extend(official_asset_responses(checksum, bytes));
     responses.push(tag_response(selected, &metadata)?);
     Ok(responses)
 }
@@ -815,6 +833,53 @@ async fn candidate_metadata_preflight_refuses_unproved_nightly_install_before_re
 }
 
 #[tokio::test]
+async fn managed_update_fetches_only_the_selected_asset_ids() -> Result<()> {
+    let old = Version::parse(STABLE)?;
+    let new = Version::parse("2.1.0")?;
+    let fixture = Fixture::new(&old, Channel::Stable)?;
+    let target = fixture.locate(&old)?;
+    let before = fixture.pair()?;
+    let bytes = archive(&new)?;
+    let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+    let checksum = digest(&name, &bytes);
+    let mut doc = official_tag_document(&new, 101, &checksum, &bytes)?;
+    doc["assets"][0]["id"] = 1001.into();
+    doc["assets"][1]["id"] = 2002.into();
+    let sidecar = "/releases/assets/2002";
+    let archive = "/releases/assets/1001";
+
+    // Missing selected bytes cannot be retrieved from any other name or
+    // release. The incumbent and receipt remain untouched.
+    let mut absent = official_selector_pages(&new, 101)?;
+    absent.push(tag_response(&new, &doc)?);
+    absent.push(Response {
+        path: sidecar.into(),
+        status: "404 Not Found",
+        headers: "",
+        body: Vec::new(),
+    });
+    let error = simulate_official(
+        &target, &old, super::super::Channel::Stable, true, absent, |_| Ok(()),
+    )
+    .await
+    .expect_err("missing selected ID must refuse");
+    assert!(format!("{error:#}").contains("404 Not Found"));
+    assert_eq!(fixture.pair()?, before);
+
+    let mut present = official_selector_pages(&new, 101)?;
+    present.push(tag_response(&new, &doc)?);
+    present.push(Response::plain(sidecar, checksum));
+    present.push(Response::plain(archive, bytes));
+    present.push(tag_response(&new, &doc)?);
+    simulate_official(
+        &target, &old, super::super::Channel::Stable, true, present, |_| Ok(()),
+    )
+    .await?;
+    fixture.assert_restart(&new, Channel::Stable).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn official_managed_stable_uses_real_admission_and_rechecks_after_smoke() -> Result<()> {
     let old = Version::parse(STABLE)?;
     let new = Version::parse("2.1.0")?;
@@ -881,8 +946,8 @@ async fn official_source_receipt_binds_actual_member_and_legacy_record() -> Resu
     let target = fixture.locate(&old)?;
     let responses = official_package_responses(&new, 101)?;
     let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
-    let archive_path = format!("/v{new}/{name}");
-    let sidecar_path = format!("{archive_path}.sha256");
+    let archive_path = "/releases/assets/91";
+    let sidecar_path = "/releases/assets/92";
     let entry = |path: &str| -> Result<(u64, String)> {
         let bytes = &responses
             .iter()
@@ -891,8 +956,8 @@ async fn official_source_receipt_binds_actual_member_and_legacy_record() -> Resu
             .body;
         Ok((bytes.len() as u64, format!("{:x}", Sha256::digest(bytes))))
     };
-    let (archive_size, archive_hash) = entry(&archive_path)?;
-    let (sidecar_size, sidecar_hash) = entry(&sidecar_path)?;
+    let (archive_size, archive_hash) = entry(archive_path)?;
+    let (sidecar_size, sidecar_hash) = entry(sidecar_path)?;
     simulate_official(
         &target,
         &old,
@@ -1525,7 +1590,7 @@ async fn official_download_requires_api_sizes_digests_and_named_sidecar() -> Res
         *bad.pointer_mut(pointer).context("wrong fixture pointer")? = value;
         let mut responses = official_selector_pages(&new, 101)?;
         responses.push(tag_response(&new, &bad)?);
-        responses.extend(asset_responses(&new, checksum.clone(), bytes.clone())?);
+        responses.extend(official_asset_responses(checksum.clone(), bytes.clone()));
         let err = simulate_official(
             &target,
             &old,
@@ -1563,7 +1628,7 @@ async fn official_download_requires_api_sizes_digests_and_named_sidecar() -> Res
         let document = official_tag_document(&new, 101, &checksum, &bytes)?;
         let mut responses = official_selector_pages(&new, 101)?;
         responses.push(tag_response(&new, &document)?);
-        responses.extend(asset_responses(&new, checksum, bytes)?);
+        responses.extend(official_asset_responses(checksum, bytes));
         let err = simulate_official(
             &target,
             &old,
@@ -1622,7 +1687,7 @@ async fn official_recheck_refuses_changed_metadata_before_local_commit() -> Resu
             .context("wrong fixture pointer")? = value;
         let mut responses = official_selector_pages(&new, 101)?;
         responses.push(tag_response(&new, &original)?);
-        responses.extend(asset_responses(&new, checksum.clone(), bytes.clone())?);
+        responses.extend(official_asset_responses(checksum.clone(), bytes.clone()));
         responses.push(tag_response(&new, &changed)?);
         let mut tags = 0;
         let tag_path = format!("/releases/tags/v{new}");
