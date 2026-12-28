@@ -1,0 +1,199 @@
+//! Per-install, coordinator-owned state. Each generation is immutable. The
+//! sole commit point for a switch is replacement of the active receipt; a
+//! staged generation can never change the effective channel by itself.
+use super::{member_identity::MemberIdentity, selected_release::{OfficialMemberProof, OfficialSourceObservation}, Channel};
+use anyhow::{bail, ensure, Context, Result};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use std::{ffi::OsStr, fs::{self, File, OpenOptions}, io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}};
+
+pub(super) const STORE: &str = ".oms-generations-v2";
+const CONFIG: &str = ".oms-channels-v2";
+const MAX_RECORD: u64 = 8192;
+const W: &str = "oms-worker-";
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receipt {
+    schema: u8,
+    pub(super) generation: u64,
+    pub(super) version: Version,
+    channel: String,
+    member: String,
+    official: OfficialSourceObservation,
+}
+impl Receipt {
+    pub(super) fn channel(&self) -> Result<Channel> {
+        match self.channel.as_str() {
+            "stable" => Ok(Channel::Stable), "nightly" => Ok(Channel::Nightly),
+            _ => bail!("invalid managed OMS channel"),
+        }
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(self.schema == 2 && self.generation != 0 && self.member.len() == 64
+            && self.member.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid managed OMS generation");
+        self.channel()?;
+        self.official.validate(&self.version, &self.channel)
+    }
+    fn file(&self) -> String { format!("{W}{}", self.member) }
+}
+
+fn private_dir(p: &Path) -> Result<fs::Metadata> {
+    // Reuse the v1 no-follow/owner checks on every ancestor. Reject writable
+    // directories, including a writable same-group shared installation.
+    super::unix_runtime::checked_install_dir(p)?;
+    let m = fs::symlink_metadata(p)?;
+    ensure!(m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
+        "OMS managed directory must be private to the current user");
+    Ok(m)
+}
+fn file(p: &Path) -> Result<File> {
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)?;
+    let m = f.metadata()?;
+    ensure!(m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
+        "untrusted managed OMS file");
+    Ok(f)
+}
+fn create_private_dir(p: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(p)
+}
+
+pub(super) struct Install {
+    pub(super) root: PathBuf,
+    gens: PathBuf,
+    state: PathBuf,
+}
+impl Install {
+    fn paths(root: &Path, create_home: bool) -> Result<Self> {
+        let rm = private_dir(root)?;
+        let gens = root.join(STORE);
+        let gm = private_dir(&gens)?;
+        let home = sakanacode_core::project_config::global_config_dir().context("no OMS config directory")?;
+        if create_home && !home.try_exists()? {
+            let parent = home.parent().context("no parent of OMS configuration")?;
+            super::unix_runtime::checked_install_dir(parent)?;
+            match create_private_dir(&home) {
+                Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let home = fs::canonicalize(&home)?;
+        super::unix_runtime::checked_install_dir(&home)?;
+        let state = home.join(CONFIG).join(format!("{:x}-{:x}-{:x}-{:x}", rm.dev(), rm.ino(), gm.dev(), gm.ino()));
+        ensure!(!root.starts_with(&home) && !home.starts_with(root), "overlapping install and configuration");
+        Ok(Self { root: root.to_owned(), gens, state })
+    }
+    pub(super) fn open(root: &Path) -> Result<Self> {
+        let s = Self::paths(root, false)?;
+        private_dir(s.state.parent().context("missing state parent")?)?;
+        let identified = private_dir(&s.state)?;
+        let mut id = String::new();
+        file(&s.gens.join("config-id"))?.take(129).read_to_string(&mut id)?;
+        ensure!(id == format!("{}:{}\n", identified.dev(), identified.ino()), "OMS configuration namespace changed");
+        Ok(s)
+    }
+    // Caller owns a fresh directory, not the incumbent or its parent. A
+    // collision with an old config namespace is refused, never reclaimed.
+    pub(super) fn initialize(root: &Path) -> Result<Self> {
+        create_private_dir(&root.join(STORE))?;
+        let s = Self::paths(root, true)?;
+        let base = s.state.parent().context("missing state parent")?;
+        match create_private_dir(base) {
+            Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+        private_dir(base)?;
+        create_private_dir(&s.state)?;
+        let identified = private_dir(&s.state)?;
+        let mut id = OpenOptions::new().write(true).create_new(true).mode(0o600).open(s.gens.join("config-id"))?;
+        writeln!(id, "{}:{}", identified.dev(), identified.ino())?;
+        id.sync_all()?;
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(s.state.join("writer"))?.sync_all()?;
+        File::open(&s.state)?.sync_all()?;
+        Ok(s)
+    }
+    pub(super) fn read(&self) -> Result<Receipt> {
+        let mut bytes=Vec::new();
+        file(&self.state.join("active.json"))?.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= MAX_RECORD, "oversized OMS active receipt");
+        let r: Receipt = serde_json::from_slice(&bytes)?;
+        r.check()?;
+        Ok(r)
+    }
+    pub(super) fn executable(&self, r: &Receipt) -> Result<PathBuf> {
+        r.check()?;
+        let path = self.gens.join(r.file());
+        let mut f = file(&path)?;
+        let m = f.metadata()?;
+        ensure!(m.mode() & 0o100 != 0 && m.nlink() == 1, "invalid managed OMS worker");
+        r.official.verify_member(m.len(), &mut f)?;
+        Ok(path)
+    }
+    pub(super) fn coordinator(&self) -> PathBuf { self.root.join("oms") }
+    pub(super) fn confirm_current(&self, image: &Path) -> Result<Receipt> {
+        let receipt = self.read()?;
+        let actual = file(image)?.metadata()?;
+        let expected = file(&self.executable(&receipt)?)?.metadata()?;
+        ensure!(actual.dev() == expected.dev() && actual.ino() == expected.ino(),
+            "not the active managed OMS worker; restart OMS");
+        Ok(receipt)
+    }
+    pub(super) fn remove_own_unpublished_config(&self) {
+        // Called only for a freshly created, still-unpublished namespace.
+        let _ = fs::remove_file(self.state.join("active.json"));
+        let _ = fs::remove_file(self.state.join("writer"));
+        let _ = fs::remove_dir(&self.state);
+    }
+    pub(super) fn worker_root(exe: &Path) -> Option<&Path> {
+        let store = exe.parent()?;
+        (store.file_name() == Some(OsStr::new(STORE)) && exe.file_name()?.to_str()?.starts_with(W)).then(|| store.parent()).flatten()
+    }
+
+    pub(super) fn activate(&self, prior: Option<&Receipt>, staged: &Path, proof: &OfficialMemberProof<'_>) -> Result<Receipt> {
+        let lock = file(&self.state.join("writer"))?;
+        lock.try_lock().context("another OMS channel change is in progress")?;
+        let active = self.state.join("active.json");
+        match prior {
+            Some(r) => ensure!(self.read()? == *r, "OMS active generation changed; retry"),
+            None => match fs::symlink_metadata(&active) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => bail!("refusing to initialize occupied OMS channel state"),
+            },
+        }
+        let (len, digest) = proof.member().parts();
+        let member = digest.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let generation = prior.map_or(0, |r| r.generation).checked_add(1).context("OMS generation counter exhausted")?;
+        let candidate = Receipt { schema: 2, generation, version: proof.version().clone(),
+            channel: match proof.channel() { super::unix_transaction::Channel::Stable => "stable", super::unix_transaction::Channel::Nightly => "nightly" }.to_owned(),
+            member, official: proof.observation() };
+        candidate.check()?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.gens)?;
+        let mut input = file(staged)?;
+        let (copied, bytes) = MemberIdentity::copy_member(&mut input, tmp.as_file_mut(), len)?;
+        ensure!(copied == len && bytes.parts() == proof.member().parts(), "staged OMS differs from verified member");
+        tmp.as_file().set_permissions(fs::Permissions::from_mode(0o500))?;
+        tmp.as_file().sync_all()?;
+        let dst=self.gens.join(candidate.file());
+        match tmp.persist_noclobber(&dst) {
+            Ok(f) => drop(f), Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+        let worker = self.executable(&candidate)?;
+        super::managed_entry::probe(&worker, &candidate.version)?;
+        File::open(&self.gens)?.sync_all()?;
+        let mut rec = tempfile::NamedTempFile::new_in(&self.state)?;
+        serde_json::to_writer(&mut rec, &candidate)?;
+        rec.write_all(b"\n")?;
+        rec.as_file().sync_all()?;
+        rec.persist(&active)?;
+        // Publication has already succeeded. A directory-sync error cannot
+        // truthfully be reported as "nothing changed". Surface durability.
+        if let Err(e) = File::open(&self.state).and_then(|d| d.sync_all()) {
+            eprintln!("oms: channel activated, but config sync failed: {e}");
+        }
+        Ok(candidate)
+    }
+}

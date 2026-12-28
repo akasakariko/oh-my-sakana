@@ -49,6 +49,34 @@ pub fn describe() -> &'static str {
 
 #[cfg(unix)]
 mod member_identity;
+#[cfg(unix)]
+mod managed_v2;
+#[cfg(unix)]
+mod managed_entry;
+#[cfg(unix)]
+mod managed_control;
+#[cfg(unix)]
+pub(crate) fn managed_entrypoint() -> Result<bool> {
+    use managed_entry::Role;
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some((channel, destination)) = managed_entry::enrollment(&argv)? {
+        ensure!(RELEASE_VERSION.is_some(), "managed enrollment requires an official Stable release");
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?
+            .block_on(managed_control::fresh(channel, &destination))?;
+        return Ok(true);
+    }
+    if let Some((generation, channel, shown)) = managed_control::confirm_args(&argv)? {
+        let Some(Role::Coordinator(install)) = managed_entry::role(&std::env::current_exe()?)?
+            else { bail!("only the active OMS coordinator can confirm an update"); };
+        let prior = install.read()?;
+        ensure!(prior.generation == generation && prior.channel()? == channel,
+            "active OMS channel or generation changed; check again");
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?
+            .block_on(managed_control::update(&install, &prior, false, None, Some(&shown)))?;
+        return Ok(true);
+    }
+    managed_entry::dispatch(&argv)
+}
 mod releases;
 mod selected_release;
 pub use releases::Channel;
@@ -75,6 +103,15 @@ fn release_client() -> reqwest::ClientBuilder {
 }
 
 pub(crate) async fn install_confirmed(version: &Version) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(managed_entry::Role::Worker(install, receipt)) = managed_entry::role(&std::env::current_exe()?)? {
+        let status = tokio::process::Command::new(install.coordinator()).arg("__managed-confirm-v2")
+            .arg(receipt.generation.to_string()).arg(receipt.channel()?.to_string()).arg(version.to_string())
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).status().await?;
+        ensure!(status.success(), "active release or channel changed, or update failed; run oms update");
+        return Ok(());
+    }
     run(Action::Confirmed(version)).await
 }
 
@@ -96,6 +133,16 @@ impl Action<'_> {
 }
 
 pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(role) = managed_entry::role(&std::env::current_exe()?)? {
+        return match role {
+            managed_entry::Role::Coordinator(install) => {
+                let prior = install.read()?;
+                managed_control::update(&install, &prior, check, channel, None).await
+            }
+            managed_entry::Role::Worker(install, _) => managed_entry::return_to_coordinator(&install, check, channel),
+        };
+    }
     run(Action::from_cli(check, channel)?).await
 }
 
