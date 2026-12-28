@@ -23,6 +23,9 @@ on:
       - cli/src/cli.rs
       - cli/src/main.rs
       - cli/tests/managed_activation.py
+      - cli/tests/managed_windows_e2e.py
+      - cli/tests/startup_update.py
+      - cli/tests/provider_presets.py
       - cli/src/update/**
       - cli/src/update.rs
       - .github/workflows/install_script.yml
@@ -286,3 +289,7 @@ jobs:
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
+
+      - name: Exercise verified Stable and Nightly managed channels on Windows
+        shell: pwsh
+        run: python cli/tests/managed_windows_e2e.py

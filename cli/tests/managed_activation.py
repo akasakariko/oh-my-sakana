@@ -111,8 +111,8 @@ def exercise(root, server, packages, asset):
             shutil.copyfileobj(src, out)
     bootstrap.chmod(0o500)
 
-    def run(binary, *args, fail=False, timeout=150):
-        p = subprocess.run([str(binary), *map(str, args)], env=env, cwd=home,
+    def run(binary, *args, fail=False, timeout=150, extra=None):
+        p = subprocess.run([str(binary), *map(str, args)], env=dict(env, **(extra or {})), cwd=home,
                            capture_output=True, text=True, timeout=timeout)
         assert (p.returncode != 0) == fail, (args, p.returncode, p.stdout, p.stderr)
         return p.stdout + p.stderr
@@ -146,11 +146,44 @@ def exercise(root, server, packages, asset):
             assert (oms.stat().st_ino, digest(oms)) == original
         finally:
             hidden.rename(damaged)
+    # A fixed coordinator with a lost selector must not fall through to
+    # its Stable build stamp, query a release, or create default state.
+    aside = record.with_name("receipt-fixture-aside")
+    record.rename(aside)
+    try:
+        server.requests.clear()
+        run(oms, "-C", home, "update", "--check", "--channel", "nightly", "--verify-metadata", fail=True)
+        assert not server.requests and not record.exists()
+    finally:
+        aside.rename(record)
     # Occupied enrollment has no authority to overwrite the target.
     server.requests.clear()
     assert "new directory" in run(bootstrap, "__managed-install-v2", "--channel", "nightly",
                                   "--target", target, fail=True)
     assert not server.requests and record.read_bytes() == prior
+    # An ambiguous catalog or changed sidecar bytes must leave this exact
+    # installation/receipt untouched. The action uses the real public CLI.
+    row = server.rows[N1]
+    row["assets"].append(dict(row["assets"][0]))
+    try:
+        server.requests.clear()
+        run(oms, "update", "--channel", "nightly", fail=True)
+        assert not any("/assets/" in path for path in server.requests) and record.read_bytes() == prior
+    finally:
+        row["assets"].pop()
+    sidecar_id = str(row["assets"][1]["id"])
+    genuine = server.files[sidecar_id]
+    damaged_sidecar = root / "fixture-sidecar"
+    original_sidecar = genuine.read_bytes()
+    damaged_sidecar.write_bytes(bytes([ord('a') if original_sidecar[0] != ord('a') else ord('b')]) + original_sidecar[1:])
+    server.files[sidecar_id] = damaged_sidecar
+    try:
+        server.requests.clear()
+        run(oms, "update", "--channel", "nightly", fail=True)
+        assert BASE + "/assets/" + sidecar_id in server.requests and record.read_bytes() == prior
+        assert run(oms, "--version").strip() == "oms " + STABLE
+    finally:
+        server.files[sidecar_id] = genuine
     server.refuse = asset
     run(oms, "update", "--channel", "nightly", fail=True)
     assert record.read_bytes() == prior and run(oms, "--version").strip() == "oms " + STABLE
@@ -209,6 +242,12 @@ def exercise(root, server, packages, asset):
     add(N1, packages[1], 2)
     assert "Activated OMS " + N1 in run(oms, "update", "--channel", "nightly")
     assert run(oms, "--version").strip() == "oms " + N1
+    # Application profiles are independent of the installed release channel.
+    moved = home / "different-profile"
+    app_profile = {"SAKANA_HOME": str(moved)}
+    assert run(oms, "--version", extra=app_profile).strip() == "oms " + N1
+    assert "Installed channel: nightly" in run(oms, "update", "--check", extra=app_profile)
+    assert not moved.exists()
     previous_record = record.read_bytes()
     for global_args in ([], ["-C", home]):
         server.requests.clear()
