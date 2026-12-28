@@ -45,12 +45,20 @@ pub(super) struct State {
     wasi: p1::WasiP1Ctx,
     limits: StoreLimits,
     cancel: CancellationToken,
+    other_cancels: Vec<CancellationToken>,
     deadline: Instant,
 }
 
 impl State {
+    fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+            || self
+                .other_cancels
+                .iter()
+                .any(CancellationToken::is_cancelled)
+    }
     fn interrupted(&self) -> bool {
-        self.cancel.is_cancelled() || Instant::now() >= self.deadline
+        self.cancelled() || Instant::now() >= self.deadline
     }
 }
 
@@ -64,6 +72,8 @@ pub(super) struct Vm<'a> {
     qjs_get_prop_string: TypedFunc<(u32, u32), u32>,
     qjs_call: TypedFunc<(u32, u32, i32, u32), u32>,
     qjs_is_exception: TypedFunc<u32, i32>,
+    qjs_is_string: TypedFunc<u32, i32>,
+    qjs_is_function: TypedFunc<u32, i32>,
     qjs_get_exception: TypedFunc<(), u32>,
     qjs_get_string_len: TypedFunc<(u32, u32), u32>,
     qjs_free_cstring: TypedFunc<u32, ()>,
@@ -78,17 +88,46 @@ pub(super) fn run<T>(
     timeout: Duration,
     execute: impl FnOnce(&mut Vm<'_>) -> Result<T>,
 ) -> Result<T> {
+    run_until(pre, cancel, Vec::new(), Instant::now() + timeout, execute)
+}
+
+fn bounded_store(
+    pre: &InstancePre<State>,
+    cancel: CancellationToken,
+    other_cancels: Vec<CancellationToken>,
+    deadline: Instant,
+) -> Result<Store<State>> {
+    ensure!(
+        !cancel.is_cancelled()
+            && !other_cancels.iter().any(CancellationToken::is_cancelled)
+            && Instant::now() < deadline,
+        "code cancelled or timed out before guest start"
+    );
     let mut store = Store::new(
         pre.module().engine(),
         State {
             wasi: WasiCtxBuilder::new().build_p1(),
             limits: store_limits(32),
             cancel,
-            deadline: Instant::now() + timeout,
+            other_cancels,
+            deadline,
         },
     );
     store.limiter(|s| &mut s.limits);
-    run_wasm_with_deadline(&mut store, timeout.as_millis() as u64, |store| {
+    Ok(store)
+}
+
+fn run_until<T>(
+    pre: &InstancePre<State>,
+    cancel: CancellationToken,
+    other_cancels: Vec<CancellationToken>,
+    deadline: Instant,
+    execute: impl FnOnce(&mut Vm<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut store = bounded_store(pre, cancel, other_cancels, deadline)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    ensure!(!remaining.is_zero(), "code timed out before instantiation");
+    run_wasm_with_deadline(&mut store, remaining.as_millis() as u64, |store| {
         let instance = pre.instantiate(&mut *store).map_err(|e| anyhow!("{e}"))?;
         let memory = instance
             .get_memory(&mut *store, "memory")
@@ -130,6 +169,12 @@ pub(super) fn run<T>(
             qjs_is_exception: instance
                 .get_typed_func(&mut *store, "qjs_is_exception")
                 .map_err(|e| anyhow!("qjs_is_exception: {e}"))?,
+            qjs_is_string: instance
+                .get_typed_func(&mut *store, "qjs_is_string")
+                .map_err(|e| anyhow!("qjs_is_string: {e}"))?,
+            qjs_is_function: instance
+                .get_typed_func(&mut *store, "qjs_is_function")
+                .map_err(|e| anyhow!("qjs_is_function: {e}"))?,
             qjs_get_exception: instance
                 .get_typed_func(&mut *store, "qjs_get_exception")
                 .map_err(|e| anyhow!("qjs_get_exception: {e}"))?,
@@ -171,6 +216,132 @@ pub(super) fn run<T>(
     })
 }
 
+/// Actual Wasmtime epoch interrupts can fall just before the absolute
+/// Instant because the shared epoch ticks every ten milliseconds. Such an
+/// interrupted invocation never supplies a behavioral check receipt.
+#[derive(Debug)]
+struct GuestInterrupted;
+impl std::fmt::Display for GuestInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("guest execution interrupted")
+    }
+}
+impl std::error::Error for GuestInterrupted {}
+
+fn validate_pure_imports(pre: &InstancePre<State>) -> Result<()> {
+    // A future vendor update must not silently introduce imports that can
+    // open files/sockets, wait in a host syscall, or invoke arbitrary host
+    // callbacks. The fixed binary's module/host-call imports are trapped by
+    // PRE. The remaining WASI calls have only empty stdio and clocks/random.
+    ensure!(
+        pre.module().imports().all(|import| matches!(
+            (import.module(), import.name()),
+            (
+                "env",
+                "host_get_timezone_offset"
+                    | "host_interrupt"
+                    | "host_promise_rejection"
+                    | "host_module_normalize"
+                    | "host_module_load"
+                    | "host_call"
+            ) | (
+                "wasi_snapshot_preview1",
+                "clock_time_get"
+                    | "fd_close"
+                    | "fd_fdstat_get"
+                    | "fd_seek"
+                    | "fd_write"
+                    | "random_get"
+            )
+        )),
+        "pure JS checker VM import set changed"
+    );
+    Ok(())
+}
+
+/// Prepare the fixed trusted VM before any role request for a run that
+/// requires the checker. No selected source or oracle is available here.
+pub(super) fn prepare_pure_js_checker(cancels: Vec<CancellationToken>) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(30);
+    ensure!(
+        cancels.iter().all(|token| !token.is_cancelled()),
+        "pure JS preparation retired"
+    );
+    let pre = compile()?;
+    validate_pure_imports(pre)?;
+    // Cold trusted compilation cannot be made interruptible by a guest
+    // epoch. Join it, then refuse work if retired or the preparation expired.
+    ensure!(
+        cancels.iter().all(|token| !token.is_cancelled()) && Instant::now() < end,
+        "pure JS preparation retired or expired"
+    );
+    let execution_end = end.min(Instant::now() + Duration::from_secs(5));
+    let ready = evaluate_pure_js_case("raw => raw", "0", 32, cancels, execution_end)?;
+    ensure!(
+        ready.as_deref() == Some("0"),
+        "fixed pure JS checker self-test failed"
+    );
+    Ok(())
+}
+
+/// Standalone synchronous pure function, not the code/code_edit tools.
+pub(super) fn evaluate_pure_js_case(
+    source: &str,
+    input: &str,
+    max_output: usize,
+    mut cancels: Vec<CancellationToken>,
+    deadline: Instant,
+) -> Result<Option<String>> {
+    let cancel = cancels
+        .pop()
+        .context("missing checker cancellation authority")?;
+    ensure!(
+        source.len() <= 128 * 1024 && input.len() <= 4096 && max_output <= 4096,
+        "pure JS case exceeds bound"
+    );
+    ensure!(
+        !cancel.is_cancelled()
+            && !cancels.iter().any(CancellationToken::is_cancelled)
+            && Instant::now() < deadline,
+        "pure JS check retired"
+    );
+    // Cold compilation is of the trusted fixed VM, not project code.
+    // Recheck all cancellation and the original absolute deadline after it.
+    let pre = compile()?;
+    validate_pure_imports(pre)?;
+    run_until(pre, cancel, cancels, deadline, |vm| {
+        // Host initialization errors above propagate as blocked; a real
+        // guest failure below is a behavioral failure with no raw output.
+        let outcome = (|| -> Result<String> {
+            let this = vm.eval_handle("undefined")?;
+            let callable = vm.eval_handle(&format!("({source}\n)"))?;
+            ensure!(
+                invoke_func(vm.store, "qjs_is_function", &vm.qjs_is_function, callable)? != 0,
+                "pure JS source is not a function"
+            );
+            let result = vm.call_with_str_handle(callable, this, input)?;
+            ensure!(
+                invoke_func(vm.store, "qjs_is_string", &vm.qjs_is_string, result)? != 0,
+                "pure JS function must return a JSON string"
+            );
+            ensure!(
+                invoke_func(vm.store, "qjs_is_job_pending", &vm.qjs_is_job_pending, ())? == 0,
+                "pure JS function left asynchronous jobs"
+            );
+            let output = vm.string(result, max_output)?;
+            vm.free_value(result)?;
+            vm.free_value(callable)?;
+            vm.free_value(this)?;
+            ensure!(!vm.store.data().interrupted(), "pure JS check retired");
+            Ok(output)
+        })();
+        match outcome {
+            Err(error) if error.is::<GuestInterrupted>() => Err(error),
+            other => Ok(other.ok()),
+        }
+    })
+}
+
 fn invoke_func<P: WasmParams, R: WasmResults>(
     store: &mut Store<State>,
     name: &str,
@@ -178,12 +349,18 @@ fn invoke_func<P: WasmParams, R: WasmResults>(
     args: P,
 ) -> Result<R> {
     let state = store.data();
-    if state.cancel.is_cancelled() {
+    if state.cancelled() {
         bail!(ToolCancelled("code cancelled"));
     }
     ensure!(Instant::now() < state.deadline, "code timed out");
-    func.call(&mut *store, args)
-        .map_err(|_| anyhow!("code stopped (guest trap or timeout in {name})"))
+    func.call(&mut *store, args).map_err(|error| {
+        let message = format!("code stopped (guest trap or timeout in {name})");
+        if error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
+            anyhow::Error::new(GuestInterrupted).context(message)
+        } else {
+            anyhow!(message)
+        }
+    })
 }
 
 impl Vm<'_> {
@@ -307,6 +484,11 @@ impl Vm<'_> {
     }
 
     pub(super) fn call_with_str(&mut self, func: u32, this_val: u32, arg: &str) -> Result<()> {
+        let result = self.call_with_str_handle(func, this_val, arg)?;
+        self.free_value(result)
+    }
+
+    fn call_with_str_handle(&mut self, func: u32, this_val: u32, arg: &str) -> Result<u32> {
         let len = u32::try_from(arg.len())?;
         let str_ptr = self.alloc(len + 1)?;
         self.memory
@@ -334,8 +516,7 @@ impl Vm<'_> {
         self.free(argv_ptr)?;
         self.free_value(str_val)?;
         self.check_exception(ret)?;
-        self.free_value(ret)?;
-        Ok(())
+        Ok(ret)
     }
 
     pub(super) fn drain_jobs(&mut self) -> Result<()> {

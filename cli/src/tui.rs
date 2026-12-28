@@ -19,6 +19,8 @@ mod row;
 mod runtime;
 mod session_picker;
 mod status;
+pub mod swarm_consent;
+mod swarm_source_import;
 mod terminal;
 mod theme;
 mod toolcard;

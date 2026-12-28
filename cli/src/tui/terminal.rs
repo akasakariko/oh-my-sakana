@@ -15,8 +15,8 @@ use std::io::{self, IsTerminal, Stdout, Write};
 
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 #[cfg(windows)]
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -26,7 +26,7 @@ use crossterm::terminal::{
     EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::{Frame, Terminal};
+use ratatui::{layout::Rect, Frame, Terminal, TerminalOptions, Viewport};
 
 pub type Tui = Terminal<CrosstermBackend<Stdout>>;
 
@@ -128,15 +128,94 @@ fn synchronized_chat_update(
 /// mode, bracketed paste, and stderr redirection stay in place.
 pub struct AltScreen {
     terminal: Tui,
-    kind: ModalScreen,
+    kind: Option<ModalScreen>,
+}
+
+/// Only the explicit successful terminal handoff produces this receipt.
+/// Ordinary teardown and best-effort retries never authorize a decision.
+pub(super) struct RestoredApprovalScreen(());
+
+#[cfg(test)]
+pub(super) fn test_restore_approval_screen(
+    output: &mut impl Write,
+    fullscreen: bool,
+) -> io::Result<RestoredApprovalScreen> {
+    let mut modes = ScreenModes::default();
+    modes.start_session(&mut Vec::new(), fullscreen)?;
+    let kind = modes.enter_modal(&mut Vec::new())?;
+    modes.finish_approval(output, kind)
+}
+
+/// Validate the actual approval dimensions before changing screen ownership or
+/// constructing any ratatui allocation. Fixed viewports also prevent a resize
+/// racing the preflight from enlarging either backing buffer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ApprovalViewport(Rect);
+
+impl ApprovalViewport {
+    pub(super) const MAX_WIDTH: u16 = 512;
+    const MAX_HEIGHT: u16 = 256;
+    // ratatui 0.29 Buffer::pos_of narrows a linear cell index to u16
+    // before reconstructing the coordinates. Keep the whole area within
+    // that representable range (not just each of its two dimensions).
+    const MAX_CELLS: usize = u16::MAX as usize;
+
+    pub(super) fn dimensions(size: (u16, u16)) -> Result<Self> {
+        let (width, height) = size;
+        let cells = usize::from(width).checked_mul(usize::from(height));
+        anyhow::ensure!(
+            width <= Self::MAX_WIDTH && height <= Self::MAX_HEIGHT
+                && cells.is_some_and(|count| count <= Self::MAX_CELLS),
+            "Shrink the terminal to at most 512 columns, 256 rows, and 65,535 total cells for native approval."
+        );
+        anyhow::ensure!(
+            width >= 64 && height >= 12,
+            "Enlarge the terminal to at least 64 columns and 12 rows for native approval."
+        );
+        Ok(Self(Rect::new(0, 0, width, height)))
+    }
+    pub(super) fn current() -> Result<Self> {
+        Self::dimensions(crossterm::terminal::size()?)
+    }
+    pub(super) fn verify_current(self) -> Result<()> {
+        anyhow::ensure!(
+            crossterm::terminal::size()? == (self.0.width, self.0.height),
+            "Terminal dimensions changed before native approval; retry at a supported size."
+        );
+        Ok(())
+    }
+    fn options(self) -> TerminalOptions {
+        TerminalOptions {
+            viewport: Viewport::Fixed(self.0),
+        }
+    }
 }
 
 impl AltScreen {
     pub fn enter() -> Result<Self> {
+        Self::enter_with_viewport(None)
+    }
+
+    pub(super) fn enter_approval(viewport: ApprovalViewport) -> Result<Self> {
+        viewport.verify_current()?;
+        Self::enter_with_viewport(Some(viewport))
+    }
+
+    fn enter_with_viewport(viewport: Option<ApprovalViewport>) -> Result<Self> {
         let mut stdout = io::stdout();
-        let kind = with_modes(|m| m.enter_modal(&mut stdout))
-            .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))?;
-        let terminal = Terminal::new(CrosstermBackend::new(stdout));
+        let kind = with_modes(|m| {
+            if viewport.is_some() {
+                m.enter_approval_modal(&mut stdout)
+            } else {
+                m.enter_modal(&mut stdout)
+            }
+        })
+        .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))?;
+        let backend = CrosstermBackend::new(stdout);
+        let terminal = match viewport {
+            Some(viewport) => Terminal::with_options(backend, viewport.options()),
+            None => Terminal::new(backend),
+        };
         let mut terminal = match terminal {
             Ok(terminal) => terminal,
             Err(error) => {
@@ -153,7 +232,10 @@ impl AltScreen {
                 return Err(error.into());
             }
         }
-        Ok(Self { terminal, kind })
+        Ok(Self {
+            terminal,
+            kind: Some(kind),
+        })
     }
 
     /// Clear ratatui's diff buffer (e.g. after `SIGCONT` or when switching
@@ -175,6 +257,23 @@ impl AltScreen {
         io::stdout().flush()?;
         Ok(())
     }
+
+    /// Consume the approval screen and return a receipt only when cleanup was
+    /// observed to succeed. On failure, Drop still attempts normal recovery,
+    /// but neither that attempt nor terminal geometry can authorize anything.
+    pub(super) fn finish_approval(mut self) -> io::Result<RestoredApprovalScreen> {
+        let kind = self
+            .kind
+            .ok_or_else(|| io::Error::other("approval screen ownership is unavailable"))?;
+        // ratatui would otherwise try to show the hidden cursor in Drop and
+        // discard the output error. Complete that work before issuing proof.
+        self.terminal.show_cursor()?;
+        let mut stdout = io::stdout().lock();
+        let receipt = with_modes(|m| m.finish_approval(&mut stdout, kind))
+            .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))?;
+        self.kind = None;
+        Ok(receipt)
+    }
 }
 
 impl FullScreen for AltScreen {
@@ -189,7 +288,9 @@ impl FullScreen for AltScreen {
 
 impl Drop for AltScreen {
     fn drop(&mut self) {
-        close_modal(self.kind);
+        if let Some(kind) = self.kind.take() {
+            close_modal(kind);
+        }
     }
 }
 
@@ -263,12 +364,14 @@ struct ScreenModes {
     alt: Option<AlternateScreen>,
     keyboard: Option<KeyboardScreen>,
     mouse_enabled: bool,
+    approval_focus: bool,
 }
 
 static MODES: std::sync::Mutex<ScreenModes> = std::sync::Mutex::new(ScreenModes {
     alt: None,
     keyboard: None,
     mouse_enabled: false,
+    approval_focus: false,
 });
 
 fn with_modes<T>(f: impl FnOnce(&mut ScreenModes) -> T) -> Option<T> {
@@ -286,6 +389,29 @@ fn with_modes<T>(f: impl FnOnce(&mut ScreenModes) -> T) -> Option<T> {
 fn enter_alt_screen(stdout: &mut impl Write) -> io::Result<()> {
     with_modes(|m| m.enter_alt(stdout, AlternateScreen::Picker))
         .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
+}
+
+/// Unlike Unix terminal::size(), do not fall back to tput/environment values:
+/// only a nonzero size actually returned by the tty can locate a parked row.
+pub(super) fn classic_board_size() -> Option<(u16, u16)> {
+    #[cfg(unix)]
+    let measured = crossterm::terminal::window_size().map(|s| (s.columns, s.rows));
+    // This backend reads the current Console screen buffer directly.
+    #[cfg(windows)]
+    let measured = crossterm::terminal::size();
+    #[cfg(not(any(unix, windows)))]
+    let measured = Err(io::ErrorKind::Unsupported.into());
+    measured_board_size(measured)
+}
+
+fn measured_board_size(measured: io::Result<(u16, u16)>) -> Option<(u16, u16)> {
+    measured
+        .ok()
+        .filter(|&(columns, rows)| columns != 0 && rows != 0)
+}
+
+pub(super) fn primary_restored() -> bool {
+    with_modes(|m| m.alt.is_none()).unwrap_or(false)
 }
 
 fn close_modal(kind: ModalScreen) {
@@ -358,7 +484,59 @@ impl ScreenModes {
         }
     }
 
+    /// Ask only the private approval panel for focus-change notifications.
+    /// The terminal can ignore the request; this is not proof of physical focus.
+    fn enter_approval_modal(&mut self, stdout: &mut impl Write) -> io::Result<ModalScreen> {
+        let kind = self.enter_modal(stdout)?;
+        // Even a failed flush can have delivered DECSET 1004. Keep its
+        // cleanup obligation until a later successful reset and flush.
+        self.approval_focus = true;
+        if let Err(err) = execute!(stdout, EnableFocusChange) {
+            self.close_modal(stdout, kind);
+            return Err(err);
+        }
+        Ok(kind)
+    }
+
+    fn disable_approval_focus(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        if self.approval_focus {
+            execute!(stdout, DisableFocusChange)?;
+            self.approval_focus = false;
+        }
+        Ok(())
+    }
+
+    fn finish_approval(
+        &mut self,
+        stdout: &mut impl Write,
+        kind: ModalScreen,
+    ) -> io::Result<RestoredApprovalScreen> {
+        match (kind, self.alt) {
+            (ModalScreen::Owned, Some(AlternateScreen::Picker)) => {
+                // The classic modal did not push an alternate keyboard
+                // scope. Do not guess at ownership of an unexpected stack.
+                if self.keyboard == Some(KeyboardScreen::Alternate) {
+                    return Err(io::Error::other("unexpected approval keyboard ownership"));
+                }
+                self.disable_approval_focus(stdout)?;
+                execute!(stdout, EndSynchronizedUpdate, Clear(ClearType::All))?;
+                crossterm::queue!(stdout, LeaveAlternateScreen)?;
+                stdout.flush()?;
+                self.alt = None;
+            }
+            (ModalScreen::Borrowed, Some(AlternateScreen::SessionModal)) => {
+                self.disable_approval_focus(stdout)?;
+                execute!(stdout, EndSynchronizedUpdate, Clear(ClearType::All))?;
+                self.enable_mouse(stdout)?;
+                self.alt = Some(AlternateScreen::Session);
+            }
+            _ => return Err(io::Error::other("approval screen ownership changed")),
+        }
+        Ok(RestoredApprovalScreen(()))
+    }
+
     fn close_modal(&mut self, stdout: &mut impl Write, kind: ModalScreen) {
+        let _ = self.disable_approval_focus(stdout);
         match (kind, self.alt) {
             (ModalScreen::Owned, Some(AlternateScreen::Picker)) => {
                 self.leave_alt(stdout);
@@ -440,6 +618,7 @@ impl ScreenModes {
     }
 
     fn restore(&mut self, stdout: &mut impl Write) {
+        let _ = self.disable_approval_focus(stdout);
         let _ = self.disable_mouse(stdout);
         let on_main = self.leave_alt(stdout);
         let _ = execute!(stdout, EndSynchronizedUpdate, DisableBracketedPaste);
@@ -585,6 +764,51 @@ fn restore_stderr() {}
 // commands through WinAPI and writes nothing to the writer.
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn swarm_approval_viewport_is_bounded_before_allocation_and_fixed_on_resize() {
+        use ratatui::backend::TestBackend;
+        let too_large = ApprovalViewport::dimensions((u16::MAX, u16::MAX)).unwrap_err();
+        assert!(too_large.to_string().contains("Shrink"));
+        let too_small = ApprovalViewport::dimensions((12, 8)).unwrap_err();
+        assert!(too_small.to_string().contains("Enlarge"));
+        let allowed = ApprovalViewport::dimensions((80, 24)).unwrap();
+        let mut term = Terminal::with_options(TestBackend::new(80, 24), allowed.options()).unwrap();
+        term.backend_mut().resize(120, 40);
+        term.autoresize().unwrap();
+        assert_eq!(term.current_buffer_mut().area, Rect::new(0, 0, 80, 24));
+    }
+
+    #[test]
+    fn swarm_approval_viewport_near_cell_limit_draws_correct_physical_coordinates() {
+        use ratatui::backend::TestBackend;
+        for invalid in [(512, 128), (256, 256), (511, 129), (512, 256)] {
+            let error = ApprovalViewport::dimensions(invalid).unwrap_err();
+            assert!(error.to_string().contains("65,535 total cells"));
+        }
+        for (width, height) in [(511, 128), (512, 127), (255, 256)] {
+            let viewport = ApprovalViewport::dimensions((width, height)).unwrap();
+            let mut terminal =
+                Terminal::with_options(TestBackend::new(width, height), viewport.options())
+                    .unwrap();
+            terminal
+                .draw(|frame| {
+                    let cells = frame.buffer_mut();
+                    cells[(0, 0)].set_symbol("A");
+                    cells[(width - 1, height - 1)].set_symbol("Z");
+                    cells[(0, height - 1)].set_symbol("B");
+                })
+                .unwrap();
+            let actual = terminal.backend().buffer();
+            assert_eq!(actual[(0, 0)].symbol(), "A");
+            assert_eq!(actual[(width - 1, height - 1)].symbol(), "Z");
+            assert_eq!(actual[(0, height - 1)].symbol(), "B");
+            assert_eq!(
+                actual.pos_of(actual.content().len() - 1),
+                (width - 1, height - 1)
+            );
+        }
+    }
+
     use super::*;
 
     // libtest's own process may share the developer's terminal and logger.
@@ -709,6 +933,113 @@ mod tests {
             );
             assert_eq!(stdout.flushes, 2);
             assert_eq!(stdout.bytes, b"\x1b[?2026h\x1b[?2026l");
+        }
+    }
+
+    #[test]
+    fn classic_board_size_requires_a_successful_nonempty_tty_measurement() {
+        assert_eq!(measured_board_size(Ok((120, 48))), Some((120, 48)));
+        for missing in [
+            Ok((0, 48)),
+            Ok((120, 0)),
+            Ok((0, 0)),
+            Err(io::ErrorKind::NotConnected.into()),
+        ] {
+            assert_eq!(measured_board_size(missing), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focus_reporting_only_in_private_approvals_and_failed_reset_denies_handoff() {
+        for fullscreen in [false, true] {
+            let mut modes = ScreenModes::default();
+            let mut out = Vec::new();
+            modes.start_session(&mut out, fullscreen).unwrap();
+            let other = modes.enter_modal(&mut out).unwrap();
+            modes.close_modal(&mut out, other);
+            assert!(!String::from_utf8_lossy(&out).contains("?1004"));
+            let kind = modes.enter_approval_modal(&mut out).unwrap();
+            assert!(String::from_utf8_lossy(&out).contains("?1004h"));
+            assert!(modes.finish_approval(&mut Refusing, kind).is_err());
+            assert!(modes.approval_focus);
+            modes.close_modal(&mut out, kind);
+            assert!(String::from_utf8_lossy(&out).contains("?1004l"));
+            assert!(!modes.approval_focus);
+        }
+    }
+
+    #[test]
+    fn swarm_consent_restoration_requires_clear_and_ownership_flush() {
+        struct HandoffWriter {
+            bytes: Vec<u8>,
+            flushes: usize,
+            fail_flush: usize,
+        }
+
+        impl Write for HandoffWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == self.fail_flush {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        for (fullscreen, expected, effect) in [
+            (false, None, "\x1b[?1049l"),
+            (true, Some(AlternateScreen::Session), "\x1b[?1006h"),
+        ] {
+            for fail_flush in [0, 1, 2] {
+                let mut modes = ScreenModes::default();
+                let mut setup = Vec::new();
+                modes.start_session(&mut setup, fullscreen).unwrap();
+                let kind = modes.enter_modal(&mut setup).unwrap();
+                let before = modes.alt;
+                let mut writer = HandoffWriter {
+                    bytes: Vec::new(),
+                    flushes: 0,
+                    fail_flush,
+                };
+                let restoration = modes.finish_approval(&mut writer, kind);
+                assert_eq!(restoration.is_ok(), fail_flush == 0);
+                let output = String::from_utf8(writer.bytes).unwrap();
+                assert!(output.contains("\x1b[2J"));
+                assert_eq!(output.contains(effect), fail_flush != 1);
+                assert!(!output.contains("\x1b[<1u"));
+                if fail_flush != 0 {
+                    assert!(modes.alt == before, "cleanup obligation lost");
+                    // A normal cleanup retry can recover the chat but never
+                    // changes the already-failed authorization result.
+                    modes.close_modal(&mut Vec::new(), kind);
+                    assert!(restoration.is_err());
+                }
+                assert!(modes.alt == expected);
+            }
+        }
+    }
+
+    #[test]
+    fn swarm_consent_restoration_refuses_missing_ownership_and_output() {
+        for fullscreen in [false, true] {
+            let mut modes = ScreenModes::default();
+            let mut setup = Vec::new();
+            modes.start_session(&mut setup, fullscreen).unwrap();
+            let kind = modes.enter_modal(&mut setup).unwrap();
+            let before = modes.alt;
+            assert!(modes.finish_approval(&mut Refusing, kind).is_err());
+            assert!(modes.alt == before);
+            modes.close_modal(&mut Vec::new(), kind);
+
+            let mut out = Vec::new();
+            assert!(modes.finish_approval(&mut out, kind).is_err());
+            assert!(out.is_empty(), "must not clear a no-longer-owned screen");
         }
     }
 

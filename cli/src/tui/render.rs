@@ -21,7 +21,7 @@ use ratatui::layout::Rect;
 
 use super::app::App;
 pub(super) use fullscreen::draw_fullscreen;
-pub(super) use screen::Screen;
+pub(super) use screen::{DeliveredCursor, Screen};
 
 /// One frame with the size injected (cached from resize events, or testable
 /// without a tty).

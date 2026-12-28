@@ -32,6 +32,12 @@ async function run() {
       viewport: buffer.viewportY,
       live: rows(buffer.baseY),
       visible: rows(buffer.viewportY),
+      // On-demand, untrimmed visible columns from the emulator itself. Never
+      // confuse its live cells at baseY with the user's scrolled viewport.
+      ...(request.exactVisible ? {exactVisible: Array.from({length: term.rows}, (_, i) => {
+        const line = buffer.getLine(buffer.viewportY + i);
+        return [line?.isWrapped ?? false, line?.translateToString(false) ?? ''];
+      })} : {}),
       history: Array.from({ length: buffer.baseY }, (_, i) => row(i)),
     }));
   }

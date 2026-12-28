@@ -166,6 +166,48 @@ impl Provider {
         .clone()
     }
 
+    /// Dedicated enrolled headless lookup. Never activate or populate the
+    /// ordinary registry, or parse its other credential values into a map.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_headless_api_key(&self) -> Result<Option<String>> {
+        ensure!(
+            crate::swarm::counted_project_profile_supported(self),
+            "blocked: unsupported native headless credential destination"
+        );
+        if let Some(key) = self.api_key_from_env() {
+            return Ok(Some(key));
+        }
+        if !persist_keys() {
+            return Ok(None);
+        }
+        let slot = self
+            .login_slot()
+            .context("blocked: selected credential slot unavailable")?;
+        crate::credentials::headless_provider_key(&slot)
+    }
+
+    /// Only the exact existing, separately approved official Anthropic
+    /// recipient may read its own key. Do not hydrate the ordinary registry.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_anthropic_worker_key(&self) -> Result<Option<(String, &'static str)>> {
+        let current = super::counted_headless_anthropic_profile()?;
+        ensure!(
+            &current == self,
+            "blocked: selected Anthropic recipient changed"
+        );
+        if let Some(key) = self.api_key_from_env() {
+            return Ok(Some((key, "ANTHROPIC_API_KEY from the current process")));
+        }
+        if !persist_keys() {
+            return Ok(None);
+        }
+        let slot = self
+            .login_slot()
+            .context("blocked: selected Anthropic credential slot unavailable")?;
+        crate::credentials::headless_provider_key(&slot)
+            .map(|key| key.map(|key| (key, "existing saved official endpoint credential slot")))
+    }
+
     /// Explicit environment configuration always takes precedence.
     pub fn api_key(&self) -> Option<String> {
         if self.disabled_custom() {
