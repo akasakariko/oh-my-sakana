@@ -285,6 +285,14 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: x86_64-pc-windows-msvc,wasm32-wasip1
+    - name: Test managed update storage primitives on native NTFS
+      shell: pwsh
+      run: |
+        $test = Join-Path $env:RUNNER_TEMP 'oms-managed-ntfs-tests.exe'
+        rustc --edition 2021 --test cli/tests/managed_windows_storage.rs -o $test
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $test --nocapture
+        exit $LASTEXITCODE
     - name: Install sccache
       uses: mozilla-actions/sccache-action@v0.0.9
     - name: Cache Rust dependencies
