@@ -13,7 +13,7 @@ use std::os::windows::{
     io::AsRawHandle,
 };
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type Handle = *mut c_void;
@@ -248,6 +248,26 @@ fn component(s: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+fn valid_guid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+impl Id {
+    pub(crate) fn key(self) -> String {
+        use std::fmt::Write;
+        let mut s = format!("{:016x}-", self.volume);
+        for v in self.object {
+            write!(&mut s, "{v:02x}").expect("String write");
+        }
+        s
+    }
+}
 /// All directories from a local NTFS volume root through the named directory
 /// are opened in order without following a reparse point. Keep every handle
 /// until completion; do not re-resolve the path after dropping the pins.
@@ -263,17 +283,29 @@ impl PinnedDir {
         else {
             return Err(invalid("expected absolute local drive path"));
         };
-        let letter = match prefix.kind() {
-            Prefix::Disk(c) | Prefix::VerbatimDisk(c) if c.is_ascii_alphabetic() => c,
-            _ => return Err(invalid("only local drive paths are supported")),
+        let initial = match prefix.kind() {
+            Prefix::Disk(c) | Prefix::VerbatimDisk(c) if c.is_ascii_alphabetic() => {
+                format!("\\\\?\\{}:\\", char::from(c))
+            }
+            Prefix::Verbatim(v)
+                if v.to_str()
+                    .and_then(|s| s.strip_prefix("Volume{"))
+                    .and_then(|s| s.strip_suffix('}'))
+                    .is_some_and(valid_guid) =>
+            {
+                format!("\\\\?\\{}\\", v.to_str().unwrap())
+            }
+            _ => {
+                return Err(invalid(
+                    "only local drive or volume GUID paths are supported",
+                ))
+            }
         };
-        let dos = format!("{}:\\", char::from(letter));
-        let wide: Vec<_> = dos.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: wide contains a terminated drive root.
+        let wide: Vec<_> = initial.encode_utf16().chain(Some(0)).collect();
         if unsafe { GetDriveTypeW(wide.as_ptr()) } != LOCAL_DISK {
             return Err(invalid("not a fixed local volume"));
         }
-        let mut path = PathBuf::from(format!("\\\\?\\{dos}"));
+        let mut path = PathBuf::from(initial);
         let pin = |p: &Path| checked(options(READ, SHARE_READ).open(p)?, true);
         let root = pin(&path)?;
         let mut fs = [0u16; 16];
@@ -311,15 +343,7 @@ impl PinnedDir {
             .strip_prefix("\\\\?\\Volume{")
             .and_then(|s| s.strip_suffix("}\\"))
             .ok_or_else(|| invalid("managed volume cannot be a directory projection"))?;
-        if guid.len() != 36
-            || !guid.bytes().enumerate().all(|(i, c)| {
-                if [8, 13, 18, 23].contains(&i) {
-                    c == b'-'
-                } else {
-                    c.is_ascii_hexdigit()
-                }
-            })
-        {
+        if !valid_guid(guid) {
             return Err(invalid("unexpected volume GUID"));
         }
         path = PathBuf::from(OsString::from_wide(&v[..n]));
@@ -344,6 +368,100 @@ impl PinnedDir {
         component(n)?;
         Ok(self.path.join(n))
     }
+    pub(crate) fn handle_id(&self, f: &File) -> io::Result<Id> {
+        object_id(f)
+    }
+    pub(crate) fn regular(&self, n: &OsStr) -> io::Result<File> {
+        checked(options(READ, SHARE_READ).open(self.child(n)?)?, false)
+    }
+    pub(crate) fn require_enrollment_parent(&self) -> io::Result<()> {
+        security::trusted_parent(self.dir())
+    }
+    pub(crate) fn require_private(&self) -> io::Result<()> {
+        security::validate(self.dir(), true)
+    }
+    pub(crate) fn overlaps(&self, other: &Self) -> io::Result<bool> {
+        let own = self.id()?;
+        let theirs = other.id()?;
+        for f in &self.pins {
+            if object_id(f)? == theirs {
+                return Ok(true);
+            }
+        }
+        for f in &other.pins {
+            if object_id(f)? == own {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    pub(crate) fn private_child(&self, name: &OsStr) -> io::Result<Self> {
+        let path = self.child(name)?;
+        let f = checked(options(READ, SHARE_READ).open(&path)?, true)?;
+        security::validate(&f, true)?;
+        let mut pins = self
+            .pins
+            .iter()
+            .map(File::try_clone)
+            .collect::<io::Result<Vec<_>>>()?;
+        pins.push(f);
+        Ok(Self { path, pins })
+    }
+    pub(crate) fn record(&self, name: &OsStr) -> io::Result<Vec<u8>> {
+        let (_, f) = self.image(name)?;
+        let mut bytes = Vec::new();
+        f.take(8193).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > 8192 {
+            return Err(invalid("invalid managed record length"));
+        }
+        Ok(bytes)
+    }
+    pub(crate) fn image(&self, name: &OsStr) -> io::Result<(Id, File)> {
+        self.require_private()?;
+        let f = checked(options(READ, SHARE_READ).open(self.child(name)?)?, false)?;
+        security::validate(&f, false)?;
+        Ok((object_id(&f)?, f))
+    }
+    pub(crate) fn record_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() || bytes.len() > 8192 {
+            return Err(invalid("invalid managed record length"));
+        }
+        let mut f = self.create_payload(name)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+    /// No deletion-by-name for failed staging: identify the file first and
+    /// mark that exact open object delete-pending. A mismatch stays untouched.
+    pub(crate) fn discard_file(&self, name: &OsStr, id: Id) -> io::Result<()> {
+        self.require_private()?;
+        let file = checked(
+            options(READ | DELETE, SHARE_READ).open(self.child(name)?)?,
+            false,
+        )?;
+        if object_id(&file)? != id {
+            return Err(invalid("staged file changed"));
+        }
+        security::validate(&file, false)?;
+        let yes: u8 = 1;
+        check(unsafe {
+            SetFileInformationByHandle(file.as_raw_handle(), 4, (&yes as *const u8).cast(), 1)
+        })
+    }
+    pub(crate) fn publish_image(&self, from: &OsStr, to: &OsStr, expected: Id) -> io::Result<()> {
+        self.require_private()?;
+        let file = checked(
+            options(READ | DELETE, SHARE_READ).open(self.child(from)?)?,
+            false,
+        )?;
+        if object_id(&file)? != expected {
+            return Err(invalid("staged image changed"));
+        }
+        security::validate(&file, false)?;
+        self.rename_handle(&file, to, false)
+    }
     pub(crate) fn create_private_dir(&self, name: &OsStr) -> io::Result<Self> {
         let path = self.child(name)?;
         let file = checked(security::create_dir(self.dir(), name)?, true)?;
@@ -358,7 +476,7 @@ impl PinnedDir {
     }
     pub(crate) fn create_payload(&self, name: &OsStr) -> io::Result<File> {
         security::validate(self.dir(), true)?;
-        security::create_file(&self.child(name)?, WRITE)
+        security::create_file(&self.child(name)?, READ | WRITE)
     }
     pub(crate) fn read_selector(&self) -> io::Result<(Id, Vec<u8>)> {
         security::validate(self.dir(), true)?;
@@ -400,6 +518,7 @@ impl PinnedDir {
         stage_id: Id,
         dest: &OsStr,
     ) -> io::Result<()> {
+        self.require_enrollment_parent()?;
         // Concurrent handles on the staged directory are intentionally refused.
         let f = checked(
             options(READ | DELETE, SHARE_READ).open(self.child(stage)?)?,
@@ -415,7 +534,7 @@ impl PinnedDir {
         component(name)?;
         let wide: Vec<_> = name.encode_wide().collect();
         let offset = offset_of!(Rename, name);
-        let needed = size_of::<Rename>().max(offset + (wide.len() + 1) * 2);
+        let needed = size_of::<Rename>() + wide.len() * 2;
         // Vec<usize> provides pointer alignment for FILE_RENAME_INFO and zero
         // initialization incl. the name terminator. Both handles stay live.
         let mut buf = vec![0usize; needed.div_ceil(size_of::<usize>())];
@@ -453,6 +572,24 @@ impl PinnedDir {
         args: &[OsString],
         verify: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<Child> {
+        self.spawn_with_stdio(
+            image,
+            args,
+            verify,
+            Stdio::inherit(),
+            Stdio::inherit(),
+            Stdio::inherit(),
+        )
+    }
+    pub(crate) fn spawn_with_stdio(
+        &self,
+        image: &OsStr,
+        args: &[OsString],
+        verify: impl FnOnce(&mut File) -> io::Result<()>,
+        stdin: Stdio,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> io::Result<Child> {
         let path = self.child(image)?;
         if path
             .extension()
@@ -464,7 +601,12 @@ impl PinnedDir {
         security::validate(self.dir(), true)?;
         security::validate(&f, false)?;
         verify(&mut f)?;
-        Command::new(path).args(args).spawn()
+        Command::new(path)
+            .args(args)
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
     }
 }
 pub(crate) struct Writer<'a> {

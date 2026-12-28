@@ -3,6 +3,9 @@
 #![cfg(windows)]
 #[path = "../src/update/managed_windows_fs.rs"]
 mod native;
+use native as managed_windows_fs;
+#[path = "../src/update/managed_windows_layout.rs"]
+mod layout;
 use native::PinnedDir;
 use std::{
     ffi::{OsStr, OsString},
@@ -253,4 +256,135 @@ fn ordinary_inherited_directory_is_not_enrolled_or_repermissioned() {
     assert!(!child.join("writer").exists());
     assert_eq!(ordinary.id().unwrap(), before);
     fs::write(child.join("ordinary-marker"), b"untouched").unwrap();
+}
+
+#[test]
+fn reopening_the_published_directory_finds_the_same_config_namespace() {
+    let dir = Fixture::new();
+    let cfg = Fixture::new();
+    let p = PinnedDir::open(&dir.0).unwrap();
+    let stage = p.create_private_dir(OsStr::new("incoming")).unwrap();
+    let expected = stage.id().unwrap();
+    let enrolled =
+        layout::Layout::initialize(stage, &cfg.0, b"{\"test\":\"synthetic bootstrap\"}").unwrap();
+    let private_state = enrolled.state.id().unwrap();
+    enrolled
+        .state
+        .writer()
+        .unwrap()
+        .commit(b"{\"generation\":1,\"channel\":\"stable\"}", true)
+        .unwrap();
+    drop(enrolled);
+    p.publish_fresh(
+        OsStr::new("incoming"),
+        expected,
+        OsStr::new(layout::PUBLIC_DIR),
+    )
+    .unwrap();
+    let root = dir.0.join(layout::PUBLIC_DIR);
+    let reopened = layout::Layout::open(&root, &cfg.0).unwrap();
+    assert_eq!(
+        PinnedDir::open(reopened.root.path()).unwrap().id().unwrap(),
+        expected
+    );
+    assert_eq!(reopened.root.id().unwrap(), expected);
+    assert_eq!(reopened.state.id().unwrap(), private_state);
+    assert_eq!(
+        reopened.bootstrap().unwrap(),
+        b"{\"test\":\"synthetic bootstrap\"}"
+    );
+    assert_eq!(
+        reopened.state.read_selector().unwrap().1,
+        b"{\"generation\":1,\"channel\":\"stable\"}"
+    );
+    drop(reopened);
+    let different = Fixture::new();
+    assert!(layout::Layout::open(&root, &different.0).is_err());
+    assert_eq!(
+        layout::Layout::open(&root, &cfg.0)
+            .unwrap()
+            .state
+            .id()
+            .unwrap(),
+        private_state
+    );
+}
+#[test]
+fn reserved_role_remains_managed_even_when_records_are_missing() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join(layout::PUBLIC_DIR);
+    let exe = root.join("oms.exe");
+    assert!(
+        matches!(layout::role_path(&exe).unwrap(),Some(layout::RolePath::Coordinator(p)) if p==root)
+    );
+    assert!(layout::Layout::open(&root, &fixture.0).is_err());
+    let hash = "ab".repeat(32);
+    let worker = root
+        .join(layout::STORE)
+        .join(format!("oms-worker-{hash}.exe"));
+    assert!(
+        matches!(layout::role_path(&worker).unwrap(),Some(layout::RolePath::Worker(p,h)) if p==root&&h==hash)
+    );
+    assert!(layout::role_path(&root.join(layout::STORE).join("bad.exe")).is_err());
+    assert!(layout::role_path(&fixture.0.join("legacy").join("oms.exe"))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn immutable_image_publication_and_cleanup_require_the_captured_object() {
+    let fixture = Fixture::new();
+    let dir = PinnedDir::open(&fixture.0).unwrap();
+    let mut tmp = dir.create_payload(OsStr::new("stage.exe")).unwrap();
+    use std::io::Write;
+    tmp.write_all(b"synthetic payload").unwrap();
+    tmp.sync_all().unwrap();
+    let id = dir.handle_id(&tmp).unwrap();
+    drop(tmp);
+    let wrong = dir.id().unwrap();
+    assert!(dir
+        .publish_image(OsStr::new("stage.exe"), OsStr::new("content.exe"), wrong)
+        .is_err());
+    dir.publish_image(OsStr::new("stage.exe"), OsStr::new("content.exe"), id)
+        .unwrap();
+    assert_eq!(dir.image(OsStr::new("content.exe")).unwrap().0, id);
+    let leftover = dir.create_payload(OsStr::new("unused.exe")).unwrap();
+    let leftover_id = dir.handle_id(&leftover).unwrap();
+    drop(leftover);
+    assert!(dir
+        .publish_image(
+            OsStr::new("unused.exe"),
+            OsStr::new("content.exe"),
+            leftover_id
+        )
+        .is_err());
+    assert!(dir.discard_file(OsStr::new("unused.exe"), id).is_err());
+    dir.discard_file(OsStr::new("unused.exe"), leftover_id)
+        .unwrap();
+    assert_eq!(
+        fs::read(fixture.0.join("content.exe")).unwrap(),
+        b"synthetic payload"
+    );
+}
+#[test]
+fn normalized_running_image_name_preserves_reserved_role_without_state() {
+    let fixture = Fixture::new();
+    let p = PinnedDir::open(&fixture.0).unwrap();
+    let root = p
+        .create_private_dir(OsStr::new(layout::PUBLIC_DIR))
+        .unwrap();
+    {
+        let mut f = root.create_payload(OsStr::new("oms.exe")).unwrap();
+        io::copy(
+            &mut File::open(std::env::current_exe().unwrap()).unwrap(),
+            &mut f,
+        )
+        .unwrap();
+    }
+    let exe = fixture.0.join(layout::PUBLIC_DIR).join("oms.exe");
+    assert!(matches!(
+        layout::physical_role(&exe).unwrap(),
+        Some(layout::RolePath::Coordinator(_))
+    ));
+    assert!(layout::Layout::open(exe.parent().unwrap(), &fixture.0).is_err());
 }
