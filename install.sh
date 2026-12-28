@@ -5,16 +5,34 @@ set -eu
 
 # Never silently install Stable for an unsupported channel request.
 if [ "$#" -ne 0 ]; then
-  echo "oms: this installer accepts no arguments; only Stable installation is supported" >&2
+  echo "oms: use OMS_CHANNEL=stable or OMS_CHANNEL=nightly (no arguments)" >&2
   exit 2
 fi
-case "${OMS_CHANNEL-stable}" in
-  stable) ;;
-  *) echo "oms: only Stable installation is supported; no files changed" >&2; exit 2 ;;
+channel="${OMS_CHANNEL-stable}"
+case "$channel" in
+  stable) default_dir="$HOME/.local/bin" ;;
+  nightly) default_dir="$HOME/.oms-nightly" ;;
+  *) echo "oms: invalid OMS_CHANNEL; use stable or nightly" >&2; exit 2 ;;
 esac
 
 repo="akasakariko/oh-my-sakana"
-install_dir="${OMS_INSTALL_DIR:-$HOME/.local/bin}"
+install_dir="${OMS_INSTALL_DIR:-$default_dir}"
+# A fresh managed installation never migrates or overwrites an incumbent.
+# The coordinator independently enforces no-replace publication.
+if [ "$channel" = nightly ] && { [ -e "$install_dir" ] || [ -L "$install_dir" ]; }; then
+  echo "oms: Nightly requires a new installation directory: $install_dir" >&2
+  exit 2
+fi
+
+reject_managed() {
+  for marker in .oms-generations-v2 .oms-updates-v1; do
+    if [ -e "$install_dir/$marker" ] || [ -L "$install_dir/$marker" ]; then
+      echo "oms: managed installation exists; use its coordinator to update it" >&2
+      exit 2
+    fi
+  done
+}
+reject_managed
 
 case "$(uname -s)" in
   Darwin) os=darwin ;;
@@ -40,6 +58,10 @@ status=$(curl -sSL -o "$tmp/$asset" -w '%{http_code}' "$base/$asset")
 case "$status" in
   200) ;;
   404)
+    if [ "$channel" = nightly ]; then
+      echo "oms: no Stable bootstrap with managed installer support" >&2
+      exit 1
+    fi
     binary=sakana
     asset="$binary-$os-$arch.tar.gz"
     echo "oms: using legacy archive $asset"
@@ -68,9 +90,38 @@ fi
   else
     shasum -a 256 -c "$asset.sha256"
   fi
-  tar -xzf "$asset" "$binary"
+  if [ "$channel" = nightly ]; then
+    # Extract bytes to an owned regular file, never archive-supplied links.
+    tar -xOzf "$asset" "$binary" > "$binary"
+    chmod 700 "$binary"
+  else
+    tar -xzf "$asset" "$binary"
+  fi
 )
+if [ "$channel" = nightly ]; then
+  # Stable coordinator verifies its own official archive, then resolves and
+  # checks the selected Nightly, and owns the binary/receipt transaction.
+  # Old published binaries reject this hidden entry point without writing.
+  if ! result=$("$tmp/oms" __managed-install-v2 --channel nightly --target "$install_dir" </dev/null); then
+    echo "oms: managed Nightly installation refused; a compatible Stable bootstrap is required" >&2
+    exit 1
+  fi
+  if [ "$result" != "OMS-MANAGED-INSTALL/2 nightly" ] ||
+     [ ! -f "$install_dir/oms" ] || [ -L "$install_dir/oms" ] ||
+     [ ! -x "$install_dir/oms" ] ||
+     [ ! -d "$install_dir/.oms-generations-v2" ] ||
+     [ -L "$install_dir/.oms-generations-v2" ] ||
+     [ ! -f "$install_dir/.oms-generations-v2/config-id" ] ||
+     [ -L "$install_dir/.oms-generations-v2/config-id" ]; then
+    echo "oms: managed installation did not confirm publication" >&2
+    exit 1
+  fi
+  echo "oms: installed Nightly to $install_dir/oms"
+  echo "oms: add $install_dir to your PATH"
+  exit 0
+fi
 mkdir -p "$install_dir"
+reject_managed
 install -m 0755 "$tmp/$binary" "$install_dir/oms"
 
 echo "oms: installed to $install_dir/oms"

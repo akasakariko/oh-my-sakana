@@ -2,8 +2,29 @@
 #   irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 
+# Do not interpret a requested Nightly as ordinary Stable. Managed Windows
+# enrollment remains unavailable until its transaction and role checks exist.
+if ($args.Count -ne 0) { throw 'oms: use OMS_CHANNEL=stable or OMS_CHANNEL=nightly (no arguments)' }
+$channel = if (Test-Path Env:OMS_CHANNEL) { $env:OMS_CHANNEL } else { 'stable' }
+if ($channel -ceq 'nightly') {
+    throw 'oms: managed Nightly installation is not yet supported on Windows; no files changed'
+}
+if ($channel -cne 'stable') {
+    throw 'oms: invalid OMS_CHANNEL; use stable or nightly'
+}
+
 $repo = 'akasakariko/oh-my-sakana'
 $installDir = if ($env:OMS_INSTALL_DIR) { $env:OMS_INSTALL_DIR } else { Join-Path $HOME '.local\bin' }
+function Assert-LegacyTarget {
+    foreach ($name in @('.oms-generations-v2', '.oms-updates-v1')) {
+        $marker = Join-Path $installDir $name
+        # Get-Item observes a dangling link itself as well as regular paths.
+        if (Get-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue) {
+            throw 'oms: managed installation exists; use its coordinator to update it'
+        }
+    }
+}
+Assert-LegacyTarget
 $asset = 'oms-windows-x86_64.zip'
 $base = "https://github.com/$repo/releases/latest/download"
 
@@ -22,6 +43,7 @@ try {
 
     Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+    Assert-LegacyTarget
     $target = Join-Path $installDir 'oms.exe'
     # Share the updater's sidecar lock so install.ps1 and `oms update`
     # cannot replace oms.exe at the same time.
@@ -32,6 +54,7 @@ try {
         throw "oms: another install or update is in progress ($lockPath is locked)"
     }
     try {
+        Assert-LegacyTarget
         try {
             Copy-Item (Join-Path $tmp 'oms.exe') $target -Force
         } catch {
