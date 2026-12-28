@@ -146,6 +146,14 @@ def exercise(root, server, packages, asset):
     # release download and the coordinator's distinct fixed GitHub API are
     # served by our disposable local TLS fixture, without a real release.
     installer = Path(__file__).resolve().parents[2] / "install.sh"
+    # The destination must remain absent even when a misconfigured profile
+    # points at the new install itself. Retrying the same path must work.
+    for profile in (target, target / "nested", root):
+        server.requests.clear()
+        run(bootstrap, "__managed-install-v2", "--channel", "stable", "--target", target,
+            extra={"SAKANA_HOME": str(profile)}, fail=True)
+        assert not target.exists(), "failed enrollment created its final directory"
+    server.requests.clear()
     run("/bin/sh", installer, extra={"OMS_CHANNEL": "stable", "OMS_INSTALL_DIR": str(target)})
     assert server.installer_requests == [INSTALL_BASE + asset, INSTALL_BASE + asset + ".sha256"]
     assert any(path.startswith(BASE + "/assets/") for path in server.requests)

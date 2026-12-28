@@ -186,6 +186,14 @@ Set-Acl -LiteralPath $Path -AclObject $acl
                   success=False)
     assert "shared writable OMS installation parent" in blocked, blocked
     assert not (third / "oms-managed-v2").exists() and not any("/assets/" in x for x in server.calls)
+    # Explicit profile overlap must not occupy the previously absent final
+    # directory; normal enrollment below retries exactly that destination.
+    for profile in (install, install / "nested", parent, install.with_name("OMS-MANAGED-V2")):
+        server.calls.clear()
+        run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer,
+            extra={"OMS_CHANNEL":"stable", "OMS_INSTALL_DIR":str(install), "SAKANA_HOME":str(profile)},
+            success=False)
+        assert not install.exists(), "failed enrollment created its final directory"
     server.calls.clear()
     run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer,
         extra={"OMS_CHANNEL":"stable", "OMS_INSTALL_DIR":str(install)})
