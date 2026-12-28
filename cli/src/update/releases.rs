@@ -132,7 +132,8 @@ async fn latest_nightly(
     // deleting a row in page one can hide a still-published row in page two.
     let url = format!("{root}?per_page=20&page=1");
     let (body, headers) = metadata(client, &url, timeout).await?;
-    let rows: Vec<Release> = serde_json::from_slice(&body).context("invalid GitHub release list")?;
+    let rows: Vec<Release> =
+        serde_json::from_slice(&body).context("invalid GitHub release list")?;
     ensure!(rows.len() <= 20, "invalid OMS nightly release page length");
     let seen = rows
         .iter()
@@ -741,11 +742,15 @@ mod query_tests {
             .contains("cannot determine newest nightly within"));
         let mut invalid = tags(&[]);
         invalid.body = b"{}".to_vec();
-        assert!(simulate("1.2.0", Channel::Nightly, vec![page(1, true, rows), invalid])
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("invalid GitHub tag refs"));
+        assert!(simulate(
+            "1.2.0",
+            Channel::Nightly,
+            vec![page(1, true, rows), invalid]
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("invalid GitHub tag refs"));
         assert!(
             simulate("1.2.0", Channel::Nightly, vec![page(1, false, json!([]))])
                 .await
@@ -785,14 +790,28 @@ mod query_tests {
             assert!(report.contains(&format!("Latest:    OMS {}", &NEXT[1..])));
         }
         for (reply, expected) in [
-            (by_tag(TOP, "200 OK", row(NEXT, true, false)), "unexpected tag"),
-            (by_tag(TOP, "200 OK", json!({})), "invalid GitHub release by tag"),
+            (
+                by_tag(TOP, "200 OK", row(NEXT, true, false)),
+                "unexpected tag",
+            ),
+            (
+                by_tag(TOP, "200 OK", json!({})),
+                "invalid GitHub release by tag",
+            ),
             (by_tag(TOP, "403 Forbidden", json!({})), "HTTP status 403"),
-            (by_tag(TOP, "429 Too Many Requests", json!({})), "HTTP status 429"),
-            (by_tag(TOP, "500 Server Error", json!({})), "HTTP status 500"),
+            (
+                by_tag(TOP, "429 Too Many Requests", json!({})),
+                "HTTP status 429",
+            ),
+            (
+                by_tag(TOP, "500 Server Error", json!({})),
+                "HTTP status 500",
+            ),
         ] {
             let replies = vec![page(1, true, json!([])), tags(&[NEXT, TOP]), reply];
-            let error = simulate("1.2.0", Channel::Nightly, replies).await.unwrap_err();
+            let error = simulate("1.2.0", Channel::Nightly, replies)
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
         }
         Ok(())
