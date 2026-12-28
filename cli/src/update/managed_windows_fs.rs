@@ -1,12 +1,14 @@
 //! Native building blocks for the separately enrolled Windows updater.
 //! These primitives alone do not authorize an installation: enrollment must
 //! establish a private, current-user-owned tree and authenticate both roles.
+#[path = "managed_windows_security.rs"]
+mod security;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::mem::{offset_of, size_of};
 use std::os::windows::{
-    ffi::OsStrExt,
+    ffi::{OsStrExt, OsStringExt},
     fs::{MetadataExt, OpenOptionsExt},
     io::AsRawHandle,
 };
@@ -15,7 +17,6 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type Handle = *mut c_void;
-const READ_ATTR: u32 = 0x80;
 const DELETE: u32 = 0x10000;
 const READ: u32 = 0x80000000;
 const WRITE: u32 = 0x40000000;
@@ -49,6 +50,7 @@ struct Rename {
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetFinalPathNameByHandleW(file: Handle, path: *mut u16, size: u32, flags: u32) -> u32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetVolumeInformationByHandleW(
         h: Handle,
@@ -180,7 +182,7 @@ impl PinnedDir {
             return Err(invalid("not a fixed local volume"));
         }
         let mut path = PathBuf::from(format!("\\\\?\\{dos}"));
-        let pin = |p: &Path| checked(options(READ_ATTR, SHARE_READ).open(p)?, true);
+        let pin = |p: &Path| checked(options(READ, SHARE_READ).open(p)?, true);
         let root = pin(&path)?;
         let mut fs = [0u16; 16];
         // SAFETY: unrequested values are null; the filesystem buffer lives for the call.
@@ -199,6 +201,36 @@ impl PinnedDir {
         if fs[..5] != [78, 84, 70, 83, 0] {
             return Err(invalid("managed install requires NTFS"));
         }
+        // Resolve the root once to an immutable local volume namespace. Reject a
+        // substituted drive or directory projection, rather than traversing a
+        // user-mutable drive mapping for our subsequent absolute opens.
+        let mut v = [0u16; 128];
+        let n = unsafe {
+            GetFinalPathNameByHandleW(root.as_raw_handle(), v.as_mut_ptr(), v.len() as u32, 1)
+        } as usize;
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let name = v
+            .get(..n)
+            .and_then(|w| String::from_utf16(w).ok())
+            .ok_or_else(|| invalid("invalid NTFS volume name"))?;
+        let guid = name
+            .strip_prefix("\\\\?\\Volume{")
+            .and_then(|s| s.strip_suffix("}\\"))
+            .ok_or_else(|| invalid("managed volume cannot be a directory projection"))?;
+        if guid.len() != 36
+            || !guid.bytes().enumerate().all(|(i, c)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            })
+        {
+            return Err(invalid("unexpected volume GUID"));
+        }
+        path = PathBuf::from(OsString::from_wide(&v[..n]));
         let mut pins = vec![root];
         for c in iter {
             let Component::Normal(n) = c else {
@@ -220,11 +252,40 @@ impl PinnedDir {
         component(n)?;
         Ok(self.path.join(n))
     }
+    pub(crate) fn create_private_dir(&self, name: &OsStr) -> io::Result<Self> {
+        let path = self.child(name)?;
+        security::create_dir(&path)?;
+        let file = checked(options(READ, SHARE_READ).open(&path)?, true)?;
+        security::validate(&file, true)?;
+        let mut pins = self
+            .pins
+            .iter()
+            .map(File::try_clone)
+            .collect::<io::Result<Vec<_>>>()?;
+        pins.push(file);
+        Ok(Self { path, pins })
+    }
+    pub(crate) fn create_payload(&self, name: &OsStr) -> io::Result<File> {
+        security::validate(self.dir(), true)?;
+        security::create_file(&self.child(name)?, WRITE)
+    }
+    pub(crate) fn read_selector(&self) -> io::Result<(Id, Vec<u8>)> {
+        security::validate(self.dir(), true)?;
+        let f = checked(
+            options(READ, SHARE_READ).open(self.child(OsStr::new("active.json"))?)?,
+            false,
+        )?;
+        security::validate(&f, false)?;
+        let id = object_id(&f)?;
+        let mut bytes = Vec::new();
+        f.take(8193).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > 8192 {
+            return Err(invalid("invalid managed selector length"));
+        }
+        Ok((id, bytes))
+    }
     pub(crate) fn create_writer(&self) -> io::Result<()> {
-        options(WRITE, 0)
-            .create_new(true)
-            .open(self.child(OsStr::new("writer"))?)?
-            .sync_all()
+        self.create_payload(OsStr::new("writer"))?.sync_all()
     }
     /// No PID file, stale-lock reclamation or unlink. Windows releases the
     /// non-inheritable handle when its owner exits, including process kill.
@@ -233,6 +294,8 @@ impl PinnedDir {
             options(READ, 0).open(self.child(OsStr::new("writer"))?)?,
             false,
         )?;
+        security::validate(self.dir(), true)?;
+        security::validate(&f, false)?;
         Ok(Writer {
             dir: self,
             _lease: f,
@@ -248,9 +311,10 @@ impl PinnedDir {
     ) -> io::Result<()> {
         // Concurrent handles on the staged directory are intentionally refused.
         let f = checked(
-            options(READ_ATTR | DELETE, SHARE_READ).open(self.child(stage)?)?,
+            options(READ | DELETE, SHARE_READ).open(self.child(stage)?)?,
             true,
         )?;
+        security::validate(&f, true)?;
         if object_id(&f)? != stage_id {
             return Err(invalid("staging directory changed"));
         }
@@ -258,7 +322,10 @@ impl PinnedDir {
     }
     fn rename_handle(&self, file: &File, name: &OsStr, replace: bool) -> io::Result<()> {
         component(name)?;
-        let wide: Vec<_> = name.encode_wide().collect();
+        // SetFileInformationByHandle translates an absolute Win32 name. A non-null
+        // RootDirectory with a relative leaf returns ERROR_INVALID_PARAMETER on
+        // native Windows. Use our already-pinned volume-GUID path.
+        let wide: Vec<_> = self.child(name)?.as_os_str().encode_wide().collect();
         let offset = offset_of!(Rename, name);
         let needed = size_of::<Rename>().max(offset + (wide.len() + 1) * 2);
         // Vec<usize> provides pointer alignment for FILE_RENAME_INFO and zero
@@ -268,7 +335,7 @@ impl PinnedDir {
         // SAFETY: all header fields and trailing name lie in aligned buf.
         unsafe {
             (*ptr).flags = u32::from(replace);
-            (*ptr).root = self.dir().as_raw_handle();
+            (*ptr).root = std::ptr::null_mut();
             (*ptr).bytes = (wide.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(
                 wide.as_ptr(),
@@ -299,6 +366,8 @@ impl PinnedDir {
             return Err(invalid("expected .exe worker"));
         }
         let mut f = checked(options(READ, SHARE_READ).open(&path)?, false)?;
+        security::validate(self.dir(), true)?;
+        security::validate(&f, false)?;
         verify(&mut f)?;
         Command::new(path).args(args).spawn()
     }
@@ -317,10 +386,11 @@ impl Writer<'_> {
         }
         let dest = OsStr::new("active.json");
         if !first {
-            checked(
+            let current = checked(
                 options(READ, SHARE_READ).open(self.dir.child(dest)?)?,
                 false,
             )?;
+            security::validate(&current, false)?;
         }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut candidate = None;
@@ -330,7 +400,7 @@ impl Writer<'_> {
                 ".oms-selector-{}-{nonce}.tmp",
                 std::process::id()
             )))?;
-            match options(WRITE | DELETE, 0).create_new(true).open(&path) {
+            match security::create_file(&path, WRITE | DELETE) {
                 Ok(f) => {
                     candidate = Some(f);
                     break;

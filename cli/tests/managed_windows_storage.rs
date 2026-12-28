@@ -24,8 +24,11 @@ impl Fixture {
                 std::process::id(),
                 INDEX.fetch_add(1, Ordering::Relaxed)
             ));
-            match fs::create_dir(&p) {
-                Ok(()) => return Self(p),
+            match PinnedDir::open(p.parent().unwrap())
+                .unwrap()
+                .create_private_dir(p.file_name().unwrap())
+            {
+                Ok(_) => return Self(p),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => panic!("native fixture: {e}"),
             }
@@ -44,7 +47,7 @@ fn fresh_publication_never_replaces_and_checks_the_staged_identity() {
     let top = PinnedDir::open(&fixture.0).unwrap();
     let stage = fixture.0.join("stage");
     let dest = fixture.0.join("install");
-    fs::create_dir(&stage).unwrap();
+    drop(top.create_private_dir(OsStr::new("stage")).unwrap());
     fs::create_dir(&dest).unwrap();
     let stage_id = PinnedDir::open(&stage).unwrap().id().unwrap();
     let dest_id = PinnedDir::open(&dest).unwrap().id().unwrap();
@@ -67,6 +70,7 @@ fn atomic_selector_keeps_old_content_and_identity_on_failure() {
     let w = top.writer().unwrap();
     let dst = fixture.0.join("active.json");
     w.commit(b"stable generation one", true).unwrap();
+    let initial = top.read_selector().unwrap();
     assert!(w.commit(b"nightly refused", true).is_err());
     // An ordinary reader that does not share delete prevents replacement;
     // failure must leave both the old handle and the pathname usable.
@@ -80,9 +84,11 @@ fn atomic_selector_keeps_old_content_and_identity_on_failure() {
     reader.read_to_end(&mut old).unwrap();
     assert_eq!(old, b"stable generation one");
     assert_eq!(fs::read(&dst).unwrap(), old);
+    assert_eq!(top.read_selector().unwrap(), initial);
     drop(reader);
     w.commit(b"nightly generation two", false).unwrap();
     assert_eq!(fs::read(&dst).unwrap(), b"nightly generation two");
+    assert_ne!(top.read_selector().unwrap().0, initial.0);
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
 }
 #[test]
@@ -146,13 +152,25 @@ fn directory_junction_is_not_an_install_or_path_ancestor() {
 }
 #[test]
 #[ignore = "run only through the verified-launch fixture"]
-fn validated_child_marker() {}
+fn validated_child_marker() {
+    let exe = std::env::current_exe().unwrap();
+    fs::write(
+        exe.parent().unwrap().join("child-ran"),
+        b"native fixture actually ran",
+    )
+    .unwrap();
+}
 #[test]
 fn only_the_verified_ordinary_image_can_start() {
     let fixture = Fixture::new();
     let path = std::env::current_exe().unwrap();
     let dst = fixture.0.join("worker.exe");
-    fs::copy(&path, &dst).unwrap();
+    let parent = PinnedDir::open(&fixture.0).unwrap();
+    io::copy(
+        &mut File::open(&path).unwrap(),
+        &mut parent.create_payload(OsStr::new("worker.exe")).unwrap(),
+    )
+    .unwrap();
     let d = PinnedDir::open(&fixture.0).unwrap();
     let args: Vec<OsString> = ["--exact", "validated_child_marker", "--ignored"]
         .into_iter()
@@ -187,6 +205,49 @@ fn only_the_verified_ordinary_image_can_start() {
         .wait()
         .unwrap();
     assert!(ok.success());
+    assert_eq!(
+        fs::read(fixture.0.join("child-ran")).unwrap(),
+        b"native fixture actually ran"
+    );
     fs::hard_link(&dst, fixture.0.join("alias.exe")).unwrap();
     assert!(d.spawn_verified(image, &args, |_| Ok(())).is_err());
+}
+
+#[test]
+fn name_pinned_until_last_directory_handle_drops() {
+    let fixture = Fixture::new();
+    let original = fixture.0.join("dirname");
+    let changed = fixture.0.join("renamed");
+    fs::create_dir(&original).unwrap();
+    let dir = PinnedDir::open(&original).unwrap();
+    let original_id = dir.id().unwrap();
+    // The directory is empty; no child handle can account for this refusal.
+    let err = fs::rename(&original, &changed).unwrap_err();
+    assert!(
+        matches!(err.raw_os_error(), Some(32 | 5)),
+        "unexpected rename error: {err}"
+    );
+    assert_eq!(
+        PinnedDir::open(&original).unwrap().id().unwrap(),
+        original_id
+    );
+    assert!(!changed.exists());
+    drop(dir);
+    fs::rename(&original, &changed).unwrap();
+    assert_eq!(
+        PinnedDir::open(&changed).unwrap().id().unwrap(),
+        original_id
+    );
+}
+#[test]
+fn ordinary_inherited_directory_is_not_enrolled_or_repermissioned() {
+    let fixture = Fixture::new();
+    let child = fixture.0.join("ordinary-child");
+    fs::create_dir(&child).unwrap();
+    let ordinary = PinnedDir::open(&child).unwrap();
+    let before = ordinary.id().unwrap();
+    assert!(ordinary.create_writer().is_err());
+    assert!(!child.join("writer").exists());
+    assert_eq!(ordinary.id().unwrap(), before);
+    fs::write(child.join("ordinary-marker"), b"untouched").unwrap();
 }
