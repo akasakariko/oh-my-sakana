@@ -423,14 +423,17 @@ impl PinnedDir {
         // SAFETY: all header fields and trailing name lie in aligned buf.
         unsafe {
             (*ptr).flags = u32::from(replace);
-            (*ptr).root = self.dir().as_raw_handle();
+            // For a same-directory rename, a simple target name and a null
+            // RootDirectory use the source's own parent. Passing that directory
+            // handle makes NT open the parent again for writes (error 32).
+            (*ptr).root = std::ptr::null_mut();
             (*ptr).bytes = (wide.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(
                 wide.as_ptr(),
                 buf.as_mut_ptr().cast::<u8>().add(offset).cast(),
                 wide.len(),
             );
-            // Native FileRenameInformation (10) accepts a true directory-relative name;
+            // Native FileRenameInformation (10) accepts a same-parent leaf;
             // Win32 SetFileInformationByHandle resolves an absolute destination a second time.
             let mut io = IoStatus { status: 0, info: 0 };
             nt(NtSetInformationFile(
