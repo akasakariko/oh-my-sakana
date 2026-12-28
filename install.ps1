@@ -153,7 +153,19 @@ try {
         throw 'oms: invalid checksum sidecar'
     }
     $expected = $match.Groups[1].Value
-    $actual = (Get-FileHash -LiteralPath (Join-Path $tmp $asset) -Algorithm SHA256).Hash
+    # Hash the exact archive stream with the built-in .NET implementation.
+    # Unlike Get-FileHash this needs no edition-specific PowerShell module.
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead((Join-Path $tmp $asset))
+        try {
+            $actual = [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '')
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $algorithm.Dispose()
+    }
     if ($actual -ine $expected) {
         throw "oms: SHA-256 mismatch for $asset"
     }

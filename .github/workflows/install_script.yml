@@ -273,12 +273,12 @@ jobs:
             if ($checked -notmatch 'Latest:\s+OMS 0\.0\.11') { throw "update --check unexpected: $checked" }
 
             $checksum = "$web/download/v0.0.11/oms-windows-x86_64.zip.sha256"
-            $good = Get-Content -Raw $checksum
+            $good = [IO.File]::ReadAllBytes($checksum)
             Set-Content -Encoding ascii $checksum ("$('0' * 64)  oms-windows-x86_64.zip")
             & $oms update
             if ($LASTEXITCODE -eq 0) { throw 'update accepted a bad checksum' }
             if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'refused update changed the binary' }
-            Set-Content -Encoding ascii $checksum $good
+            [IO.File]::WriteAllBytes($checksum, $good)
 
             & $oms update
             if ($LASTEXITCODE -ne 0) { throw 'oms update failed' }

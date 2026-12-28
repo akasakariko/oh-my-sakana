@@ -137,7 +137,7 @@ if [ -n "$explicit$eligible_default" ]; then
   # TMPDIR may be noexec. Move only the verified bytes into an owned private
   # sibling of the future installation, never create the actual target here.
   # The managed coordinator independently verifies this bootstrap's bytes.
-  managed_parent=$(CDPATH= cd -P "$(dirname "$managed_dir")" && pwd -P)
+  managed_parent=$(CDPATH='' cd -P "$(dirname "$managed_dir")" && pwd -P)
   bootstrap_stage=$(mktemp -d "$managed_parent/.oms-bootstrap.XXXXXXXX")
   install -m 0755 "$tmp/payload" "$bootstrap_stage/oms"
   require_new "$managed_dir"

@@ -158,9 +158,12 @@ Set-Acl -LiteralPath $Path -AclObject $acl
     install = parent / "oms-managed-v2"
     oms = install / "oms.exe"
     conf = home / ".sakana"
+    # Start each shell with its own edition's standard system modules.
+    # Inheriting the CI host pwsh's PSModulePath into Windows PowerShell 5.1
+    # can hide the inbox Desktop modules. Never inherit any user module path.
     env = {k:v for k,v in os.environ.items() if k.upper() in {
         "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
-        "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "PSMODULEPATH", "PROGRAMFILES",
+        "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "SYSTEMDRIVE", "PROGRAMFILES",
         "PROGRAMFILES(X86)", "PROGRAMDATA", "LOCALAPPDATA", "APPDATA", "USERDOMAIN", "USERNAME"}}
     env.update(HOME=str(home), USERPROFILE=str(home), SAKANA_HOME=str(conf), NO_PROXY="127.0.0.1",
                TMP=str(private_temp), TEMP=str(private_temp))
