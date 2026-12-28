@@ -97,7 +97,8 @@ oms update --check
 
 Use `stable` instead of `nightly` for an explicit managed Stable install.
 Set `OMS_INSTALL_DIR` before installation to choose a different **new**
-directory (on Windows its final directory name must be `oms-managed-v2`).
+directory (on Windows its final directory name must be `oms-managed-v2`, on a
+fixed local NTFS volume, with a trusted parent and no reparse-point ancestors).
 An older published Stable bootstrap may not support managed installs; an
 explicit channel choice then fails without installing the requested target.
 

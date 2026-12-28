@@ -313,7 +313,9 @@ legacy executable) can enroll at `~/.oms-managed` on Unix or
 legacy behavior. Set `OMS_CHANNEL=stable` or `OMS_CHANNEL=nightly` explicitly
 to require managed enrollment in a new dedicated installation directory.
 Use `OMS_INSTALL_DIR` to choose that new directory; Windows requires the final
-directory name `oms-managed-v2`. A rejected explicit install does not fall
+directory name `oms-managed-v2`, a fixed local NTFS volume, a trusted parent,
+and no reparse-point ancestors (no UNC, FAT, or junction-backed location).
+An explicit install rejection does not fall
 back to a legacy Stable copy. An incumbent installation is not migrated or
 overwritten by a fresh managed install. Add the directory actually reported
 by the installer to PATH before any older OMS installation.

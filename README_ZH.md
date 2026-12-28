@@ -80,7 +80,7 @@ $env:Path = "$HOME\oms-managed-v2;$env:Path"
 oms update --check
 ```
 
-将 `nightly` 改为 `stable` 即可显式安装托管 Stable。可提前设置 `OMS_INSTALL_DIR` 自定义尚不存在的目标目录（Windows 的末级目录名必须为 `oms-managed-v2`）。当前已发布的旧 Stable 引导程序可能尚未支持托管安装；此时显式选择渠道会报错，不会安装到目标目录，也不会悄悄改装 Stable。
+将 `nightly` 改为 `stable` 即可显式安装托管 Stable。可提前设置 `OMS_INSTALL_DIR` 自定义尚不存在的目标目录（Windows 的末级目录名必须为 `oms-managed-v2`，位于固定本地 NTFS 卷，父目录受信任且路径不经过重解析点）。当前已发布的旧 Stable 引导程序可能尚未支持托管安装；此时显式选择渠道会报错，不会安装到目标目录，也不会悄悄改装 Stable。
 
 托管安装完成后：
 
