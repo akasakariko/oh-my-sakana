@@ -250,6 +250,8 @@ async fn read_request(
     let mut line = String::new();
     io.read_line(&mut line).await?;
     assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+    let wants_bytes = path.starts_with("/releases/assets/");
+    let mut octet_stream = false;
     loop {
         line.clear();
         ensure!(
@@ -259,7 +261,16 @@ async fn read_request(
         if line == "\r\n" {
             break;
         }
+        if wants_bytes {
+            let (name, value) = line.split_once(':').context("malformed request header")?;
+            if name.eq_ignore_ascii_case("accept") && value.trim() == "application/octet-stream" {
+                octet_stream = true;
+            }
+            assert!(!name.eq_ignore_ascii_case("authorization"));
+            assert!(!name.eq_ignore_ascii_case("referer"));
+        }
     }
+    assert!(!wants_bytes || octet_stream, "GitHub requires binary negotiation by asset ID");
     Ok(io)
 }
 
@@ -811,6 +822,53 @@ async fn candidate_metadata_preflight_refuses_unproved_nightly_install_before_re
     assert!(format!("{err:#}").contains("missing matching OMS channel receipt"));
     assert_eq!(fs::read(&exe)?, incumbent.to_vec());
     assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_update_fetches_only_the_selected_asset_ids() -> Result<()> {
+    let old = Version::parse(STABLE)?;
+    let new = Version::parse("2.1.0")?;
+    let fixture = Fixture::new(&old, Channel::Stable)?;
+    let target = fixture.locate(&old)?;
+    let before = fixture.pair()?;
+    let bytes = archive(&new)?;
+    let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+    let checksum = digest(&name, &bytes);
+    let mut doc = official_tag_document(&new, 101, &checksum, &bytes)?;
+    doc["assets"][0]["id"] = 1001.into();
+    doc["assets"][1]["id"] = 2002.into();
+    let sidecar = "/releases/assets/2002";
+    let archive = "/releases/assets/1001";
+
+    // Missing selected bytes cannot be retrieved from any other name or
+    // release. The incumbent and receipt remain untouched.
+    let mut absent = official_selector_pages(&new, 101)?;
+    absent.push(tag_response(&new, &doc)?);
+    absent.push(Response {
+        path: sidecar.into(),
+        status: "404 Not Found",
+        headers: "",
+        body: Vec::new(),
+    });
+    let error = simulate_official(
+        &target, &old, super::super::Channel::Stable, true, absent, |_| Ok(()),
+    )
+    .await
+    .expect_err("missing selected ID must refuse");
+    assert!(format!("{error:#}").contains("404 Not Found"));
+    assert_eq!(fixture.pair()?, before);
+
+    let mut present = official_selector_pages(&new, 101)?;
+    present.push(tag_response(&new, &doc)?);
+    present.push(Response::plain(sidecar, checksum));
+    present.push(Response::plain(archive, bytes));
+    present.push(tag_response(&new, &doc)?);
+    simulate_official(
+        &target, &old, super::super::Channel::Stable, true, present, |_| Ok(()),
+    )
+    .await?;
+    fixture.assert_restart(&new, Channel::Stable).await?;
     Ok(())
 }
 
