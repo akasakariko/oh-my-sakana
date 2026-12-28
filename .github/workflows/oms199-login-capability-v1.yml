@@ -1,0 +1,40 @@
+# Synthetic capability-only gate; single creation push, one standard runner.
+name: OMS 199 synthetic login isolation capability (one run)
+'on':
+  push:
+    branches: [validation/199-login-capability-v1]
+permissions:
+  contents: read
+concurrency:
+  group: oms199-login-capability-v1-once
+  cancel-in-progress: false
+jobs:
+  capability:
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/validation/199-login-capability-v1' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify exact public ancestry and control-only paths
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git cat-file -p HEAD | grep -c '^parent ')" = 1
+        test "$(git rev-parse HEAD^)" = a1735fedfaf491209ae78af93a8a8d1a78f332eb
+        test "$(git rev-parse HEAD^^{tree})" = 63d1b858ef779f348645f2bfb8b3176ef1f18254
+        expected=$(printf '%s\n' '.github/workflows/oms199-login-capability-v1.yml' 'scripts/oms199-login-capability-v1.py' 'vercel.json' 'website/vercel.json')
+        test "$(git diff --name-only HEAD^ HEAD)" = "$expected"
+        test "$(git diff --diff-filter=A --name-only HEAD^ HEAD)" = "$expected"
+    - name: Probe actual ordinary-user Linux isolation primitives, synthetic only
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(id -u)" -ne 0
+        # Clear runner credentials/environment before starting the probe.
+        # The probe uses only its pre-existing stable Rust sysroot and system runtime.
+        env -i HOME="$HOME" PATH=/usr/bin:/bin LANG=C /usr/bin/timeout --signal=TERM --kill-after=10s 12m /usr/bin/python3 -I -B scripts/oms199-login-capability-v1.py
