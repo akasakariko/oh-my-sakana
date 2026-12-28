@@ -3,10 +3,11 @@
 //! staging and the advertised role protocol. No release or legacy mutation.
 use super::{
     managed_receipt::Receipt,
+    managed_transfer::staged,
     managed_windows_fs::{Id, PinnedDir},
     managed_windows_install::{probe_observed, Install},
     managed_windows_layout::{Unpublished, PUBLIC_DIR, STORE},
-    selected_release::{OfficialMemberProof, OfficialMetadataClient, SelectedRelease},
+    selected_release::OfficialMetadataClient,
     Channel,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -18,20 +19,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-async fn staged<T>(
-    dir: &Path,
-    api: &OfficialMetadataClient,
-    release: SelectedRelease,
-    use_member: impl FnOnce(&Path, &OfficialMemberProof<'_>) -> Result<T>,
-) -> Result<T> {
-    let asset = release.platform_asset()?;
-    let snapshot = asset.official_snapshot(api).await?;
-    asset
-        .download_official(api, &snapshot, |_, _, _| {})
-        .await?
-        .staged_official(dir, api, snapshot, use_member)
-        .await
-}
 fn private_stage(parent: &PinnedDir) -> Result<(String, PinnedDir, Id)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..32 {
@@ -76,6 +63,7 @@ fn discard_stage(parent: &PinnedDir, leaf: &str, expected: Id, worker: Option<&s
             }
             discard_file(&gens, "coordinator.json")?;
             discard_file(&gens, "config-id")?;
+            discard_file(&gens, "config-home")?;
             drop(gens);
             root.discard_empty_dir(OsStr::new(STORE), id)?;
         }
@@ -131,7 +119,7 @@ pub(super) async fn fresh(channel: Channel, dest: &Path) -> Result<()> {
             out.sync_all()?;
             drop(out);
             let obs = proof.observation();
-            probe_observed(&root, public, proof.version(), &obs)?;
+            probe_observed(&root, public, proof.version(), &obs, false)?;
             Ok((proof.version().clone(), obs))
         })
         .await?;

@@ -50,7 +50,7 @@ impl Install {
         Ok(s)
     }
     pub(super) fn open(root: &Path) -> Result<Self> {
-        let layout = Layout::open(root, &Self::global_config()?)?;
+        let layout = Layout::open(root)?;
         let s = Self {
             root: root.to_owned(),
             layout,
@@ -145,7 +145,12 @@ impl Install {
         // A source handle from the official staging callback is still verified
         // during *our* copy. Do not publish a filename from the producer.
         let src_dir = PinnedDir::open(staged.parent().context("missing stage parent")?)?;
-        let mut source = src_dir.regular(staged.file_name().context("missing stage name")?)?;
+        ensure!(
+            src_dir.beneath(&self.layout.root)?,
+            "official staging outside the protected OMS install"
+        );
+        let source_name = staged.file_name().context("missing stage name")?;
+        let mut source = src_dir.regular(source_name)?;
         let mut tmp = None;
         for _ in 0..32 {
             let n = Self::stage_name();
@@ -172,12 +177,7 @@ impl Install {
             );
             output.sync_all()?;
             drop(output);
-            probe_observed(
-                &self.layout.gens,
-                OsStr::new(&name),
-                &r.version,
-                &r.official,
-            )?;
+            probe_observed(&src_dir, source_name, &r.version, &r.official, true)?;
             let dst = r.file();
             match self
                 .layout
@@ -232,6 +232,23 @@ impl Install {
             })?;
         Ok(child.wait()?)
     }
+    pub(super) fn confirm_silently(&self, args: &[OsString]) -> Result<ExitStatus> {
+        self.revalidate()?;
+        let b = self.bootstrap()?;
+        let mut child = self.layout.root.spawn_with_stdio(
+            OsStr::new("oms.exe"),
+            args,
+            |f| {
+                b.official
+                    .verify_member(f.metadata()?.len(), f)
+                    .map_err(io::Error::other)
+            },
+            Stdio::null(),
+            Stdio::null(),
+            Stdio::null(),
+        )?;
+        Ok(child.wait()?)
+    }
     pub(super) fn is_coordinator_destination(target: &Path) -> bool {
         target
             .file_name()
@@ -243,42 +260,58 @@ pub(super) fn probe_observed(
     name: &OsStr,
     version: &Version,
     official: &OfficialSourceObservation,
+    archive: bool,
 ) -> Result<()> {
-    let mut capture = tempfile::tempfile()?;
-    let args = [
-        OsString::from("--oms-managed-probe-v2"),
-        OsString::from(version.to_string()),
-    ];
-    let mut child = dir.spawn_with_stdio(
-        name,
-        &args,
-        |f| {
+    for (args, expected) in [
+        (
+            vec![
+                OsString::from("--oms-managed-probe-v2"),
+                OsString::from(version.to_string()),
+            ],
+            format!("OMS-MANAGED/2 {version}\n"),
+        ),
+        (
+            vec![OsString::from("--version")],
+            format!("oms {version}\n"),
+        ),
+    ] {
+        let mut capture = tempfile::tempfile()?;
+        let verify = |f: &mut std::fs::File| {
             official
                 .verify_member(f.metadata()?.len(), f)
                 .map_err(io::Error::other)
-        },
-        Stdio::null(),
-        capture.try_clone()?.into(),
-        Stdio::null(),
-    )?;
-    let end = Instant::now() + super::SMOKE_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= end {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("managed candidate probe timed out");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    capture.rewind()?;
-    let mut bytes = Vec::new();
-    capture.take(512).read_to_end(&mut bytes)?;
-    ensure!(
-        status.success() && bytes == format!("OMS-MANAGED/2 {version}\n").as_bytes(),
-        "selected release has no matching managed worker protocol"
-    );
+        };
+        let mut child = if archive {
+            dir.spawn_archive_probe(name, &args, verify, capture.try_clone()?)?
+        } else {
+            dir.spawn_with_stdio(
+                name,
+                &args,
+                verify,
+                Stdio::null(),
+                capture.try_clone()?.into(),
+                Stdio::null(),
+            )?
+        };
+        let end = Instant::now() + super::SMOKE_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("managed candidate probe timed out");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        capture.rewind()?;
+        let mut bytes = Vec::new();
+        capture.take(512).read_to_end(&mut bytes)?;
+        ensure!(
+            status.success() && bytes == expected.as_bytes(),
+            "selected release failed managed or public version probe; installation unchanged"
+        );
+    }
     Ok(())
 }

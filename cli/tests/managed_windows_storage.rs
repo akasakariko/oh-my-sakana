@@ -282,7 +282,7 @@ fn reopening_the_published_directory_finds_the_same_config_namespace() {
     )
     .unwrap();
     let root = dir.0.join(layout::PUBLIC_DIR);
-    let reopened = layout::Layout::open(&root, &cfg.0).unwrap();
+    let reopened = layout::Layout::open(&root).unwrap();
     assert_eq!(
         PinnedDir::open(reopened.root.path()).unwrap().id().unwrap(),
         expected
@@ -298,14 +298,8 @@ fn reopening_the_published_directory_finds_the_same_config_namespace() {
         b"{\"generation\":1,\"channel\":\"stable\"}"
     );
     drop(reopened);
-    let different = Fixture::new();
-    assert!(layout::Layout::open(&root, &different.0).is_err());
     assert_eq!(
-        layout::Layout::open(&root, &cfg.0)
-            .unwrap()
-            .state
-            .id()
-            .unwrap(),
+        layout::Layout::open(&root).unwrap().state.id().unwrap(),
         private_state
     );
 }
@@ -317,7 +311,7 @@ fn reserved_role_remains_managed_even_when_records_are_missing() {
     assert!(
         matches!(layout::role_path(&exe).unwrap(),Some(layout::RolePath::Coordinator(p)) if p==root)
     );
-    assert!(layout::Layout::open(&root, &fixture.0).is_err());
+    assert!(layout::Layout::open(&root).is_err());
     let hash = "ab".repeat(32);
     let worker = root
         .join(layout::STORE)
@@ -386,27 +380,41 @@ fn normalized_running_image_name_preserves_reserved_role_without_state() {
         layout::physical_role(&exe).unwrap(),
         Some(layout::RolePath::Coordinator(_))
     ));
-    assert!(layout::Layout::open(exe.parent().unwrap(), &fixture.0).is_err());
+    assert!(layout::Layout::open(exe.parent().unwrap()).is_err());
 }
 
 #[test]
 #[ignore = "called by the independently spawned native restart fixture"]
 fn child_reads_its_own_saved_namespace() {
     let root = PathBuf::from(std::env::var_os("OMS_NTFS_RESTART_ROOT").unwrap());
-    let cfg = PathBuf::from(std::env::var_os("OMS_NTFS_RESTART_CONFIG").unwrap());
-    let other = PathBuf::from(std::env::var_os("OMS_NTFS_RESTART_OTHER").unwrap());
-    let marker = PathBuf::from(std::env::var_os("OMS_NTFS_RESTART_MARKER").unwrap());
-    let install = layout::Layout::open(&root, &cfg).unwrap();
-    assert_eq!(
-        install.state.read_selector().unwrap().1,
-        b"original enrolled channel"
+    let expected = std::env::var("OMS_NTFS_RESTART_EXPECT").unwrap();
+    let app_home = PathBuf::from(std::env::var_os("SAKANA_HOME").unwrap());
+    assert!(
+        app_home.join(".oms-channels-v2").is_dir(),
+        "isolated application profile was not prepopulated"
     );
-    assert!(layout::Layout::open(&root, &other).is_err());
-    fs::write(
-        marker,
-        b"independent process verified original plus mismatched populated profile",
-    )
-    .unwrap();
+    if expected == "original" {
+        assert_eq!(
+            layout::Layout::open(&root)
+                .unwrap()
+                .state
+                .read_selector()
+                .unwrap()
+                .1,
+            b"original enrolled channel"
+        );
+    } else {
+        assert_eq!(expected, "refused");
+        let err = layout::Layout::open(&root)
+            .err()
+            .expect("replacement bound storage unexpectedly opened");
+        assert!(
+            err.to_string().contains("channel-home directory changed"),
+            "{err}"
+        );
+    }
+    let marker = PathBuf::from(std::env::var_os("OMS_NTFS_RESTART_MARKER").unwrap());
+    fs::write(marker, expected.as_bytes()).unwrap();
 }
 fn new_fixture_install(parent: &Path, cfg: &Path, message: &[u8]) -> PathBuf {
     let d = PinnedDir::open(parent).unwrap();
@@ -420,47 +428,77 @@ fn new_fixture_install(parent: &Path, cfg: &Path, message: &[u8]) -> PathBuf {
     parent.join(layout::PUBLIC_DIR)
 }
 #[test]
-fn separate_process_rejects_a_different_populated_namespace_after_reopen() {
+fn application_profile_does_not_override_install_binding_but_replaced_storage_is_refused() {
     let first = Fixture::new();
     let second = Fixture::new();
-    let cfg = Fixture::new();
-    let other = Fixture::new();
-    let a = new_fixture_install(&first.0, &cfg.0, b"original enrolled channel");
-    let b = new_fixture_install(&second.0, &other.0, b"different enrolled channel");
-    let marker = first.0.join("restart-result");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "child_reads_its_own_saved_namespace",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("OMS_NTFS_RESTART_ROOT", &a)
-        .env("OMS_NTFS_RESTART_CONFIG", &cfg.0)
-        .env("OMS_NTFS_RESTART_OTHER", &other.0)
-        .env("OMS_NTFS_RESTART_MARKER", &marker)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    let end = Instant::now() + Duration::from_secs(25);
-    loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            assert!(s.success());
-            break;
+    let profiles = Fixture::new();
+    let p = PinnedDir::open(&profiles.0).unwrap();
+    let one = OsStr::new("profile-one");
+    let two = OsStr::new("profile-two");
+    let aside = OsStr::new("profile-aside");
+    let a_id = p.create_private_dir(one).unwrap().id().unwrap();
+    let b_id = p.create_private_dir(two).unwrap().id().unwrap();
+    let a = new_fixture_install(
+        &first.0,
+        &profiles.0.join(one),
+        b"original enrolled channel",
+    );
+    let b = new_fixture_install(
+        &second.0,
+        &profiles.0.join(two),
+        b"different enrolled channel",
+    );
+    let launch = |expected: &str, app: &OsStr| {
+        let marker = first.0.join(format!("restart-{expected}"));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "child_reads_its_own_saved_namespace",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("OMS_NTFS_RESTART_ROOT", &a)
+            .env("OMS_NTFS_RESTART_EXPECT", expected)
+            .env("SAKANA_HOME", profiles.0.join(app))
+            .env("OMS_NTFS_RESTART_MARKER", &marker)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(25);
+        loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                assert!(s.success());
+                break;
+            }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("native restart deadline");
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
-        if Instant::now() >= end {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("native restart deadline");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+        assert_eq!(fs::read(marker).unwrap(), expected.as_bytes());
+    };
+    // Different real application profile; the installation keeps its own selector.
+    launch("original", two);
+    // Physically replacing the originally bound directory is different from
+    // changing the application profile. All directories are disposable fixtures.
+    p.publish_fresh(one, a_id, aside).unwrap();
+    p.publish_fresh(two, b_id, one).unwrap();
+    launch("refused", one);
+    p.publish_fresh(one, b_id, two).unwrap();
+    p.publish_fresh(aside, a_id, one).unwrap();
     assert_eq!(
-        fs::read(marker).unwrap(),
-        b"independent process verified original plus mismatched populated profile"
+        layout::Layout::open(&a)
+            .unwrap()
+            .state
+            .read_selector()
+            .unwrap()
+            .1,
+        b"original enrolled channel"
     );
     assert_eq!(
-        layout::Layout::open(&b, &other.0)
+        layout::Layout::open(&b)
             .unwrap()
             .state
             .read_selector()
@@ -485,11 +523,11 @@ fn unpublished_state_cleanup_cannot_discard_existing_installation() {
         .unwrap();
     temp.into_unpublished().unwrap().discard().unwrap();
     assert!(!state.exists());
-    let active = layout::Layout::open(&b, &cfg.0).unwrap();
+    let active = layout::Layout::open(&b).unwrap();
     assert_eq!(active.state.read_selector().unwrap().1, b"keep");
     assert!(active.into_unpublished().is_err());
     assert_eq!(
-        layout::Layout::open(&b, &cfg.0)
+        layout::Layout::open(&b)
             .unwrap()
             .state
             .read_selector()
@@ -501,4 +539,42 @@ fn unpublished_state_cleanup_cannot_discard_existing_installation() {
     let id = empty.id().unwrap();
     drop(empty);
     d.discard_empty_dir(OsStr::new("empty"), id).unwrap();
+}
+
+#[test]
+fn archive_member_probe_is_pinned_checked_and_launches_only_the_canned_child() {
+    let fixture = Fixture::new();
+    let protected = PinnedDir::open(&fixture.0).unwrap();
+    let nested = fixture.0.join("staging");
+    fs::create_dir(&nested).unwrap();
+    let d = PinnedDir::open(&nested).unwrap();
+    assert!(d.beneath(&protected).unwrap());
+    assert!(!protected.beneath(&d).unwrap());
+    let exe = std::env::current_exe().unwrap();
+    fs::copy(&exe, nested.join("oms.exe")).unwrap();
+    let args: Vec<OsString> = ["--exact", "validated_child_marker", "--ignored"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let check = |file: &mut File| {
+        let original = fs::read(&exe)?;
+        let mut got = Vec::new();
+        file.read_to_end(&mut got)?;
+        if got == original {
+            Ok(())
+        } else {
+            Err(io::Error::other("test worker mismatch"))
+        }
+    };
+    let output = File::create(fixture.0.join("captured")).unwrap();
+    assert!(d
+        .spawn_archive_probe(OsStr::new("oms.exe"), &args, check, output)
+        .unwrap()
+        .wait()
+        .unwrap()
+        .success());
+    assert_eq!(
+        fs::read(nested.join("child-ran")).unwrap(),
+        b"native fixture actually ran"
+    );
 }
