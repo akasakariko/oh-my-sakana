@@ -156,13 +156,32 @@ def exercise(work, server):
     assert record.read_bytes() == before and sha(oms) == original
     assert run(oms, "--version").strip() == "oms " + STABLE
     server.fail_asset = None
-    run(oms, "update", "--channel", "nightly")
+    activated = run(oms, "update", "--channel", "nightly")
+    assert "Downloading " + ASSET in activated, activated
     assert run(oms, "--version").strip() == "oms " + N1
     changed = home / "other-app-profile"
     different = {"SAKANA_HOME":str(changed)}
     assert run(oms, "--version", extra=different).strip() == "oms " + N1
     assert "Installed channel: nightly" in run(oms, "update", "--check", extra=different)
     assert not changed.exists()
+    # Hold the actual immutable Nightly image mapped, blocked on stdin in its
+    # public, offline validation command. Switch away/back while it is still
+    # running. Reactivating the identical member must not try to replace it.
+    old = json.loads(record.read_bytes())
+    held_exe = install / ".oms-generations-v2" / ("oms-worker-" + old["member"] + ".exe")
+    held = subprocess.Popen([held_exe, "telemetry", "validate"], cwd=home, env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert held.poll() is None
+        run(oms, "update", "--channel", "stable")
+        run(oms, "update", "--channel", "nightly")
+        assert held.poll() is None and run(oms, "--version").strip() == "oms " + N1
+        after = record.read_bytes()
+        assert json.loads(after)["generation"] > old["generation"]
+        run(oms, "__managed-confirm-v2", str(old["generation"]), "nightly", N1, success=False)
+        assert after == record.read_bytes()
+    finally:
+        held.communicate(input=b"{}", timeout=20)
     server.latest = N2
     before = record.read_bytes()
     server.calls.clear()
@@ -176,6 +195,32 @@ def exercise(work, server):
     run(oms, "update", "--channel", "stable")
     assert run(oms, "--version").strip() == "oms " + STABLE
     assert "Installed channel: stable" in run(oms, "update", "--check") and sha(oms) == original
+    def isolated_profile(name):
+        p = work / name
+        p.mkdir()
+        extra = {"HOME":str(p), "USERPROFILE":str(p), "SAKANA_HOME":str(p / ".sakana")}
+        observed = run("pwsh", "-NoProfile", "-NonInteractive", "-Command", "$HOME", extra=extra).strip()
+        assert Path(observed).resolve() == p.resolve(), "PowerShell HOME not isolated; refusing default install"
+        return p, extra
+    auto, auto_env = isolated_profile("default-stable")
+    run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer, extra=auto_env)
+    canonical = auto / "oms-managed-v2" / "oms.exe"
+    assert canonical.is_file() and not (auto / ".local/bin/oms.exe").exists()
+    path_env = dict(auto_env, PATH=str(canonical.parent) + os.pathsep + env["PATH"])
+    assert "Installed channel: stable" in run("pwsh", "-NoProfile", "-NonInteractive", "-Command",
+                                              "& oms.exe update --check; exit $LASTEXITCODE", extra=path_env)
+    other, other_env = isolated_profile("explicit-nightly")
+    run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer, extra=dict(other_env, OMS_CHANNEL="nightly"))
+    assert run(other / "oms-managed-v2/oms.exe", "--version", extra=other_env).strip() == "oms " + N2
+    # Rerunning an unselected install alongside an existing real legacy
+    # executable must remain legacy: no new managed entry/receipt or PATH move.
+    old, old_env = isolated_profile("existing-legacy")
+    legacy = old / ".local/bin/oms.exe"
+    legacy.parent.mkdir(parents=True)
+    shutil.copy2(canonical, legacy)
+    run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer, extra=old_env)
+    assert run(legacy, "--version", extra=old_env).strip() == "oms " + STABLE
+    assert not (old / "oms-managed-v2").exists()
     print("Windows PowerShell enrollment, persisted Nightly update, refusal and two-way switch passed", flush=True)
 
 

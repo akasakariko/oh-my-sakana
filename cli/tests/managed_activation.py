@@ -18,6 +18,8 @@ from urllib.parse import urlsplit
 from provider_presets import QuietHandler, ephemeral_tls
 
 HOST = "api.github.com"
+INSTALL_HOST = "github.com"
+INSTALL_BASE = "/akasakariko/oh-my-sakana/releases/latest/download/"
 BASE = "/repos/akasakariko/oh-my-sakana/releases"
 STABLE = "0.0.11"
 N1 = STABLE + "-nightly.20261226.1"
@@ -31,7 +33,7 @@ def digest(path):
 
 class Proxy(QuietHandler):
     def do_CONNECT(self):
-        if self.path != HOST + ":443":
+        if self.path not in (HOST + ":443", INSTALL_HOST + ":443"):
             return self.send_error(403)
         self.send_response_only(200, "Connection Established")
         self.end_headers()
@@ -41,10 +43,23 @@ class Proxy(QuietHandler):
 
 class API(QuietHandler):
     def do_GET(self):
-        if self.headers.get("Host", "").removesuffix(":443") != HOST:
-            return self.send_error(403)
         server = self.server
+        host = self.headers.get("Host", "").removesuffix(":443")
         path = urlsplit(self.path).path
+        if host == INSTALL_HOST:
+            server.installer_requests.append(path)
+            if not path.startswith(INSTALL_BASE):
+                return self.send_error(404)
+            asset_name = path[len(INSTALL_BASE):]
+            override = getattr(server, "bootstrap_override", None)
+            if override is not None and asset_name in (server.asset, server.asset + ".sha256"):
+                return self.blob(override / asset_name)
+            matches = [item for item in server.rows[STABLE]["assets"] if item["name"] == asset_name]
+            if len(matches) != 1:
+                return self.send_error(404)
+            return self.blob(server.files[str(matches[0]["id"])])
+        if host != HOST:
+            return self.send_error(403)
         server.requests.append(self.path)
         if path == BASE + "/latest":
             response = server.rows[STABLE]
@@ -66,13 +81,7 @@ class API(QuietHandler):
                 server.arrived.set()
                 if not server.release_gate.wait(25):
                     return self.send_error(503)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(item.stat().st_size))
-            self.end_headers()
-            with item.open("rb") as src:
-                shutil.copyfileobj(src, self.wfile)
-            return
+            return self.blob(item)
         else:
             return self.send_error(404)
         body = json.dumps(response).encode()
@@ -82,9 +91,17 @@ class API(QuietHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def blob(self, item):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(item.stat().st_size))
+        self.end_headers()
+        with item.open("rb") as src:
+            shutil.copyfileobj(src, self.wfile)
+
 
 def exercise(root, server, packages, asset):
-    server.rows, server.files, server.requests = {}, {}, []
+    server.rows, server.files, server.requests, server.installer_requests = {}, {}, [], []
     server.nightly, server.refuse, server.hold = N1, None, None
     server.arrived, server.release_gate = threading.Event(), threading.Event()
 
@@ -101,10 +118,11 @@ def exercise(root, server, packages, asset):
 
     for idx, (v, folder) in enumerate(zip([STABLE, N1, N2], packages), 1):
         add(v, folder, idx)
+    server.asset = asset
     home, target = root / "home", root / "managed"
     home.mkdir(mode=0o700)
     env = {"PATH": os.defpath, "HOME": str(home), "SAKANA_HOME": str(home / ".sakana"),
-           "SSL_CERT_FILE": str(root / "ca.pem"), "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}"}
+           "SSL_CERT_FILE": str(root / "ca.pem"), "CURL_CA_BUNDLE": str(root / "ca.pem"), "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}"}
     bootstrap = root / "bootstrap"
     with tarfile.open(packages[0] / asset, "r:gz") as tar, bootstrap.open("wb") as out:
         with tar.extractfile("oms") as src:
@@ -124,8 +142,14 @@ def exercise(root, server, packages, asset):
         server.requests.clear()
         assert "--channel requires --check" in run(bootstrap, "update", "--channel", channel, fail=True)
         assert not server.requests and digest(bootstrap) == original_bootstrap
-    result = run(bootstrap, "__managed-install-v2", "--channel", "stable", "--target", target)
-    assert "OMS-MANAGED-INSTALL/2 stable" in result, result
+    # Invoke the repository's actual unmodified installer. Both the historic
+    # release download and the coordinator's distinct fixed GitHub API are
+    # served by our disposable local TLS fixture, without a real release.
+    installer = Path(__file__).resolve().parents[2] / "install.sh"
+    run("/bin/sh", installer, extra={"OMS_CHANNEL": "stable", "OMS_INSTALL_DIR": str(target)})
+    assert server.installer_requests == [INSTALL_BASE + asset, INSTALL_BASE + asset + ".sha256"]
+    assert any(path.startswith(BASE + "/assets/") for path in server.requests)
+
     oms = target / "oms"
     original = (oms.stat().st_ino, digest(oms))
     record, = (home / ".sakana" / ".oms-channels-v2").glob("*/active.json")
@@ -156,6 +180,13 @@ def exercise(root, server, packages, asset):
         assert not server.requests and not record.exists()
     finally:
         aside.rename(record)
+    # An ordinary Stable installer rerun must not overwrite either half of a
+    # managed installation; a user can still update through the coordinator.
+    server.requests.clear()
+    server.installer_requests.clear()
+    run("/bin/sh", installer, extra={"OMS_INSTALL_DIR": str(target)}, fail=True)
+    assert not server.requests and not server.installer_requests
+    assert (oms.stat().st_ino, digest(oms)) == original and record.read_bytes() == prior
     # Occupied enrollment has no authority to overwrite the target.
     server.requests.clear()
     assert "new directory" in run(bootstrap, "__managed-install-v2", "--channel", "nightly",
@@ -240,7 +271,8 @@ def exercise(root, server, packages, asset):
     assert record.read_bytes() == prior and sorted(p.name for p in gens.iterdir()) == before_files
     assert run(oms, "--version").strip() == "oms " + STABLE
     add(N1, packages[1], 2)
-    assert "Activated OMS " + N1 in run(oms, "update", "--channel", "nightly")
+    activated = run(oms, "update", "--channel", "nightly")
+    assert "Activated OMS " + N1 in activated and "Downloading " + asset in activated, activated
     assert run(oms, "--version").strip() == "oms " + N1
     # Application profiles are independent of the installed release channel.
     moved = home / "different-profile"
@@ -286,6 +318,50 @@ def exercise(root, server, packages, asset):
     assert run(oms, "--version").strip() == "oms " + STABLE
     assert json.loads(record.read_bytes())["generation"] == 6
     assert (oms.stat().st_ino, digest(oms)) == original
+    # A new shell using the published PATH entry keeps the selected channel,
+    # without sharing the application's profile or an existing install.
+    def profile(label):
+        directory = root / label
+        directory.mkdir(mode=0o700)
+        return directory, {"HOME": str(directory), "SAKANA_HOME": str(directory / ".sakana")}
+    clean, clean_env = profile("default-profile")
+    run("/bin/sh", installer, extra=clean_env)
+    public = clean / ".oms-managed" / "oms"
+    query = dict(clean_env, PATH=str(public.parent) + os.pathsep + os.defpath)
+    assert "Installed channel: stable" in run("/bin/sh", "-c", "exec oms update --check", extra=query)
+    other, other_env = profile("explicit-nightly-profile")
+    run("/bin/sh", installer, extra=dict(other_env, OMS_CHANNEL="nightly"))
+    user_entry = other / ".oms-managed" / "oms"
+    assert run(user_entry, "--version", extra=other_env).strip() == "oms " + N2
+    assert run(oms, "--version").strip() == "oms " + STABLE
+
+    # Simulate the historical bootstrap's real public contract (it can start,
+    # but Clap returns 2 for unknown options). Explicit enrollment is never
+    # downgraded to legacy; implicit legacy remains usable and never overwrites
+    # an existing managed installation.
+    script = b"#!/bin/sh\n" + b'if [ "$1" = --version ]; then echo "oms 0.0.11"; exit 0; fi\nexit 2\n'
+    legacy_boot = root / "old-stable-bootstrap"
+    legacy_boot.mkdir()
+    with tarfile.open(legacy_boot / asset, "w:gz") as tar:
+        member = tarfile.TarInfo("oms")
+        member.size, member.mode = len(script), 0o755
+        tar.addfile(member, io.BytesIO(script))
+    (legacy_boot / (asset + ".sha256")).write_text(digest(legacy_boot / asset) + "  " + asset + "\n")
+    server.bootstrap_override = legacy_boot
+    try:
+        old, old_env = profile("legacy-bootstrap-profile")
+        run("/bin/sh", installer, extra=dict(old_env, OMS_CHANNEL="nightly"), fail=True)
+        assert not (old / ".oms-managed").exists() and not (old / ".local/bin/oms").exists()
+        run("/bin/sh", installer, extra=old_env)
+        assert run(old / ".local/bin/oms", "--version", extra=old_env).strip() == "oms " + STABLE
+        assert not (old / ".oms-managed").exists()
+    finally:
+        server.bootstrap_override = None
+    # Once a newer bootstrap exists, an occupied legacy default remains
+    # standalone instead of silently moving PATH or changing saved state.
+    run("/bin/sh", installer, extra=old_env)
+    assert run(old / ".local/bin/oms", "--version", extra=old_env).strip() == "oms " + STABLE
+    assert not (old / ".oms-managed").exists()
     print("Fresh managed enrollment, two-way switch, persisted Nightly update and refusal passed", flush=True)
 
 
@@ -297,7 +373,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="oms-v2-e2e-") as temp:
         root = Path(temp).resolve()
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
-            server.tls = ephemeral_tls(root, (HOST,))
+            server.tls = ephemeral_tls(root, (HOST, INSTALL_HOST))
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
             try:

@@ -3,7 +3,7 @@
 //! already checksum-checked archive; never derive the expected hash from the
 //! later staged path or from command-line input.
 
-use super::{MAX_BINARY, Result, Sha256};
+use super::{Result, Sha256, MAX_BINARY};
 use anyhow::ensure;
 use sha2::Digest;
 use std::io::{self, Read, Write};

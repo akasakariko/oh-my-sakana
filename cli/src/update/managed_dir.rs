@@ -1,5 +1,5 @@
 //! Pinned, no-follow Unix ownership checks for a user-managed installation.
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use cap_fs_ext::DirExt;
 use cap_std::{
     ambient_authority,

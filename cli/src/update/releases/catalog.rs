@@ -2,9 +2,9 @@
 //! by itself is not a release. All requests are generated from the fixed
 //! repository API root; ref and pagination URLs supplied in JSON are ignored.
 use super::{
-    MAX_REQUESTS, Release, has_next_page, is_canonical_nightly, metadata, metadata_if_public,
+    has_next_page, is_canonical_nightly, metadata, metadata_if_public, Release, MAX_REQUESTS,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
 use std::{collections::HashSet, time::Duration};
 

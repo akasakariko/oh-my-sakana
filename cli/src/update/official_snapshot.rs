@@ -44,7 +44,7 @@ fn allowed_asset_redirect(url: &reqwest::Url, previous: usize) -> bool {
 // No credentials are required for this public repository. Disable Referer so
 // a signed CDN URL cannot escape through a subsequent redirect.
 fn binary_client(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
+    use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));

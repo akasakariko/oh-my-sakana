@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use sakanacode_core::client::{DEFAULT_MODEL, LlmError};
+use sakanacode_core::client::{LlmError, DEFAULT_MODEL};
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{chatgpt, model_catalog, providers};
@@ -62,7 +62,7 @@ fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
     sakanacode_core::sandbox::enter()?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if update::managed_entrypoint()? {
         return Ok(());
     }
@@ -731,7 +731,7 @@ fn resolve_effort(model: &str, requested: Option<&str>) -> (Option<String>, Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_MODEL, chatgpt_model_sources, resolve_model, unnamed_model};
+    use super::{chatgpt_model_sources, resolve_model, unnamed_model, DEFAULT_MODEL};
 
     #[test]
     fn chatgpt_falls_back_from_unlisted_configured_models() {

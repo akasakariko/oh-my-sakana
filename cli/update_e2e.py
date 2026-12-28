@@ -312,16 +312,20 @@ def exercise(work, web, port, stem, asset, requests):
     # home and rejecting loopback endpoint, without making a provider request.
     nightly = build(ROOT / "cli/Cargo.toml", NEW + "-nightly.20261226.1")
     print("Exercise Nightly update, startup and doctor guidance", flush=True)
-    subprocess.run([
+    nightly_status = subprocess.run([
         sys.executable, "-u", ROOT / "cli/tests/startup_update.py",
         nightly, "--nightly-only",
-    ], cwd=ROOT, check=True, timeout=180)
+    ], cwd=ROOT, check=False, timeout=180)
     managed_n1 = work / "managed-nightly-1"
     package(nightly, managed_n1)
     managed_n2 = work / "managed-nightly-2"
     package(build(ROOT / "cli/Cargo.toml", NEW + "-nightly.20261226.2"), managed_n2)
-    subprocess.run([sys.executable, "-u", ROOT / "cli/tests/managed_activation.py", asset,
-                    newer, managed_n1, managed_n2], cwd=ROOT, check=True, timeout=480)
+    managed_status = subprocess.run([sys.executable, "-u", ROOT / "cli/tests/managed_activation.py", asset,
+                    newer, managed_n1, managed_n2], cwd=ROOT, check=False, timeout=480)
+    # Independent assertions: a standalone help regression must not hide
+    # the managed installer/switch evidence, nor let either case turn green.
+    nightly_status.check_returncode()
+    managed_status.check_returncode()
     print("Root installer and release-marked updater passed")
 
 

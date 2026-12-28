@@ -2,10 +2,10 @@
 //! The receipt itself cannot attest bytes: each admission rechecks the official
 //! archive/member observation and the local immutable worker.
 use super::{
-    Channel,
     selected_release::{OfficialMemberProof, OfficialSourceObservation},
+    Channel,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{bail, ensure, Result};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 pub(super) const WORKER_PREFIX: &str = "oms-worker-";

@@ -2,15 +2,15 @@
 //! selects a new dedicated pathname, but cannot supply trusted binary bytes,
 //! a tag, an asset/digest, a release server, or a persisted channel receipt.
 use super::{
+    managed_entry,
+    managed_transfer::staged,
+    managed_v2::{Install, COORDINATOR},
+    selected_release::OfficialMetadataClient,
     Channel,
-    managed_entry::{self, Role},
-    managed_v2::{COORDINATOR, Install, Receipt},
-    selected_release::{OfficialMemberProof, OfficialMetadataClient, SelectedRelease},
 };
-use anyhow::{Context, Result, bail, ensure};
-use semver::Version;
+use anyhow::{bail, ensure, Context, Result};
 use std::{
-    ffi::{CString, OsString},
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::{
@@ -23,19 +23,6 @@ use std::{
     path::Path,
 };
 
-async fn staged<T>(
-    dir: &Path,
-    api: &OfficialMetadataClient,
-    release: SelectedRelease,
-    f: impl FnOnce(&Path, &OfficialMemberProof<'_>) -> Result<T>,
-) -> Result<T> {
-    let asset = release.platform_asset()?;
-    let snapshot = asset.official_snapshot(api).await?;
-    let downloaded = asset
-        .download_official(api, &snapshot, |_, _, _| {})
-        .await?;
-    downloaded.staged_official(dir, api, snapshot, f).await
-}
 pub(super) fn no_replace(dir: &File, src: &Path, dest: &Path) -> Result<()> {
     let src = CString::new(src.file_name().context("missing stage name")?.as_bytes())?;
     let dest = CString::new(
@@ -145,73 +132,4 @@ pub(super) async fn fresh(requested: Channel, destination: &Path) -> Result<()> 
     }
     let _ = writeln!(io::stdout().lock(), "OMS-MANAGED-INSTALL/2 {requested}");
     Ok(())
-}
-pub(super) async fn update(
-    install: &Install,
-    prior: &Receipt,
-    check: bool,
-    requested: Option<Channel>,
-    confirmed: Option<&Version>,
-) -> Result<()> {
-    install.validate_active(prior)?;
-    let active = prior.channel()?;
-    let desired = requested.unwrap_or(active);
-    let api = OfficialMetadataClient::production()?;
-    let selected = api.resolve_for(desired).await?;
-    let next = selected.version().clone();
-    if let Some(shown) = confirmed {
-        ensure!(shown == &next, "available OMS release changed; check again");
-    }
-    println!(
-        "Installed channel: {active}\nInstalled: OMS {}\nRequested channel: {desired}\nLatest:    OMS {next}",
-        prior.version
-    );
-    if check {
-        return Ok(());
-    }
-    // Cross-channel moves may deliberately select a lower SemVer. Within a
-    // channel, never replace with an older release or churn an equal version.
-    if desired == active && !next.cmp_precedence(&prior.version).is_gt() {
-        println!("OMS is up to date.");
-        return Ok(());
-    }
-    let plan = staged(&install.root, &api, selected, |src, proof| {
-        install.activate(Some(prior), src, proof)
-    })
-    .await?;
-    let _ = writeln!(
-        io::stdout().lock(),
-        "Activated OMS {} ({desired}). Restart OMS to use it.",
-        plan.version
-    );
-    Ok(())
-}
-pub(super) async fn check_installed() -> Result<Option<Version>> {
-    let prior = tokio::task::spawn_blocking(|| -> Result<_> {
-        let exe = std::env::current_exe()?;
-        Ok(match managed_entry::role(&exe)? {
-            Some(Role::Worker(_, prior)) => Some(prior),
-            _ => None,
-        })
-    })
-    .await??;
-    let Some(prior) = prior else { return Ok(None) };
-    let api = OfficialMetadataClient::production()?;
-    let selected = api.resolve_for(prior.channel()?).await?;
-    Ok(Some(selected.version().clone()))
-}
-pub(super) fn confirm_args(argv: &[OsString]) -> Result<Option<(u64, Channel, Version)>> {
-    if !argv.first().is_some_and(|s| s == "__managed-confirm-v2") {
-        return Ok(None);
-    }
-    let [_, generation, channel, version] = argv else {
-        bail!("invalid OMS update confirmation");
-    };
-    let generation = generation.to_str().context("invalid generation")?.parse()?;
-    let channel = managed_entry::parse_channel(channel)?;
-    let version = version
-        .to_str()
-        .context("invalid release version")?
-        .parse()?;
-    Ok(Some((generation, channel, version)))
 }

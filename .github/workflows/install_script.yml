@@ -24,6 +24,9 @@ on:
       - cli/src/main.rs
       - cli/tests/managed_activation.py
       - cli/tests/managed_windows_e2e.py
+      - cli/tests/managed_windows_storage.rs
+      - cli/tests/managed_installer_frontend.py
+      - cli/tests/managed_installer_frontend.ps1
       - cli/tests/startup_update.py
       - cli/tests/provider_presets.py
       - cli/src/update/**
@@ -54,6 +57,8 @@ jobs:
         run: |
           # shellcheck disable=SC2086 # SHELLS is a space-separated shell list
           cli/install_test.sh $SHELLS
+      - name: Verify channel installer dispatch and rejection on disposable fixtures
+        run: python3 cli/tests/managed_installer_frontend.py ./install.sh sh bash
       - name: Check release tag validation
         run: sh cli/release_metadata_test.sh
       - name: Check release notes generation
@@ -290,6 +295,20 @@ jobs:
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Verify PowerShell frontend rejection before network access
+        shell: pwsh
+        run: ./cli/tests/managed_installer_frontend.ps1 -Installer (Resolve-Path install.ps1)
+      - name: Verify the installer frontend on Windows PowerShell 5.1
+        shell: powershell
+        run: ./cli/tests/managed_installer_frontend.ps1 -Installer (Resolve-Path install.ps1)
+      - name: Test managed storage and recovery on native NTFS
+        shell: pwsh
+        run: |
+          $test = Join-Path $env:RUNNER_TEMP 'oms-managed-storage.exe'
+          rustc --edition=2021 --test cli/tests/managed_windows_storage.rs -o $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise verified Stable and Nightly managed channels on Windows
         shell: pwsh
         run: python cli/tests/managed_windows_e2e.py

@@ -1,6 +1,6 @@
 //! Explicit metadata-only channel queries. No install path or config writes.
-use super::{CHECK_TIMEOUT, LATEST, RELEASE_VERSION, latest_version, release_client};
-use anyhow::{Context, Result, bail, ensure};
+use super::{latest_version, release_client, CHECK_TIMEOUT, LATEST, RELEASE_VERSION};
+use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
 use std::{fmt, time::Duration};
 
@@ -141,7 +141,7 @@ async fn latest_nightly(
         .map(|r| r.0)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) async fn strict_nightly_identity(
     client: &reqwest::Client,
     root: &str,
@@ -430,6 +430,7 @@ mod tests {
             }
             assert_eq!(
                 nightly_version(&Release {
+                    id: None,
                     tag_name: format!("v{stamp}"),
                     draft: false,
                     prerelease: true,
@@ -567,6 +568,7 @@ mod tests {
         ] {
             assert!(
                 nightly_version(&Release {
+                    id: None,
                     tag_name: tag.into(),
                     draft: false,
                     prerelease: true
@@ -779,10 +781,8 @@ mod query_tests {
             ],
         )
         .await?;
-        assert!(
-            report
-                .contains("Requested channel:  nightly\nLatest:    OMS 2.0.0-nightly.20261222.11")
-        );
+        assert!(report
+            .contains("Requested channel:  nightly\nLatest:    OMS 2.0.0-nightly.20261222.11"));
         assert!(report.contains("Installed channel: not verified."));
         assert!(!report.contains("Run `oms update`"));
         Ok(())
@@ -802,26 +802,22 @@ mod query_tests {
                 .take(MAX_REQUESTS - 2)
                 .map(|tag| by_tag(tag, "404 Not Found", json!({}))),
         );
-        assert!(
-            simulate("1.2.0", Channel::Nightly, replies)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("cannot determine newest nightly within")
-        );
-        let mut invalid = tags(&[]);
-        invalid.body = b"{}".to_vec();
-        assert!(
-            simulate(
-                "1.2.0",
-                Channel::Nightly,
-                vec![page(1, true, rows), invalid]
-            )
+        assert!(simulate("1.2.0", Channel::Nightly, replies)
             .await
             .unwrap_err()
             .to_string()
-            .contains("invalid GitHub tag refs")
-        );
+            .contains("cannot determine newest nightly within"));
+        let mut invalid = tags(&[]);
+        invalid.body = b"{}".to_vec();
+        assert!(simulate(
+            "1.2.0",
+            Channel::Nightly,
+            vec![page(1, true, rows), invalid]
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("invalid GitHub tag refs"));
         assert!(
             simulate("1.2.0", Channel::Nightly, vec![page(1, false, json!([]))])
                 .await
@@ -836,11 +832,9 @@ mod query_tests {
             stable("v1.3.0+build.1", false, false),
             stable("1.3.0", false, false),
         ] {
-            assert!(
-                simulate("1.2.0", Channel::Stable, vec![reply])
-                    .await
-                    .is_err()
-            );
+            assert!(simulate("1.2.0", Channel::Stable, vec![reply])
+                .await
+                .is_err());
         }
     }
 
@@ -936,13 +930,11 @@ mod query_tests {
                 headers: "Location: /must-not-follow\r\n",
                 body: Vec::new(),
             };
-            assert!(
-                simulate("1.2.0", channel, vec![reply])
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("HTTP status 302")
-            );
+            assert!(simulate("1.2.0", channel, vec![reply])
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("HTTP status 302"));
         }
     }
 

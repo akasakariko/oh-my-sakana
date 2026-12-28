@@ -13,14 +13,13 @@ pub(crate) fn check_at_launch(enabled: bool) -> Option<oneshot::Receiver<Version
     let (mut tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let check = async {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
-                let executable = std::env::current_exe().ok()?;
-                if managed_v2::Install::worker_root(&executable).is_some() {
+                if managed_entry::is_launched_worker() {
                     // All errors, stale workers and absent selections fail closed;
                     // never fall back to the Stable lookup for a managed worker.
                     let available =
-                        tokio::time::timeout(TIMEOUT, managed_control::check_installed())
+                        tokio::time::timeout(TIMEOUT, managed_action::check_installed())
                             .await
                             .ok()?
                             .ok()??;

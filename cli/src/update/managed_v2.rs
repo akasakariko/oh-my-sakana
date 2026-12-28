@@ -7,7 +7,7 @@ use super::{
     member_identity::MemberIdentity,
     selected_release::{OfficialMemberProof, OfficialSourceObservation},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
 use std::{
     ffi::OsStr,
@@ -115,20 +115,52 @@ impl Install {
         let rm = private_dir(root)?;
         let gens = root.join(STORE);
         let gm = private_dir(&gens)?;
-        let home = sakanacode_core::project_config::global_config_dir()
-            .context("no OMS config directory")?;
-        if create_home && !home.try_exists()? {
-            let parent = home.parent().context("no parent of OMS configuration")?;
-            super::managed_dir::checked_install_dir(parent)?;
-            match create_private_dir(&home) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(e) => return Err(e.into()),
+        use std::os::unix::ffi::OsStrExt;
+        // The application profile can change between runs. Only enrollment
+        // consults SAKANA_HOME; later commands use the fixed location and the
+        // independently recorded dev/inode (config-id) under the install lease.
+        let anchor = gens.join("config-home");
+        let home = if create_home {
+            let supplied = sakanacode_core::project_config::global_config_dir()
+                .context("no OMS config directory")?;
+            if !supplied.try_exists()? {
+                let parent = supplied
+                    .parent()
+                    .context("no parent of OMS configuration")?;
+                super::managed_dir::checked_install_dir(parent)?;
+                match create_private_dir(&supplied) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(e.into()),
+                }
+                File::open(parent)?.sync_all()?;
             }
-            File::open(parent)?.sync_all()?;
-        }
-        let home = fs::canonicalize(&home)?;
-        super::managed_dir::checked_install_dir(&home)?;
+            let home = fs::canonicalize(supplied)?;
+            super::managed_dir::checked_install_dir(&home)?;
+            let bytes = home.as_os_str().as_bytes();
+            ensure!(
+                bytes.len() <= 65_536,
+                "OMS config directory path is too long"
+            );
+            let mut marker = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(&anchor)?;
+            marker.write_all(bytes)?;
+            marker.sync_all()?;
+            home
+        } else {
+            let mut bytes = Vec::new();
+            file(&anchor)?.take(65_537).read_to_end(&mut bytes)?;
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= 65_536 && !bytes.contains(&0),
+                "invalid OMS config location"
+            );
+            let home = PathBuf::from(OsStr::from_bytes(&bytes));
+            super::managed_dir::checked_install_dir(&home)?;
+            home
+        };
         let state = home.join(CONFIG).join(format!(
             "{:x}-{:x}-{:x}-{:x}",
             rm.dev(),
