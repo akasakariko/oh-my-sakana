@@ -90,6 +90,7 @@ pub(super) struct Layout {
     pub(super) root: PinnedDir,
     pub(super) gens: PinnedDir,
     pub(super) state: PinnedDir,
+    fresh: bool,
 }
 impl Layout {
     fn home(path: &Path, create: bool) -> io::Result<PinnedDir> {
@@ -136,12 +137,26 @@ impl Layout {
         let base = Self::common(&home, true)?;
         let ns = Self::key(root.id()?, gens.id()?);
         // Never reuse an extant enrollment or choose a stale namespace.
-        let state = base.create_private_dir(OsStr::new(&ns))?;
-        let binding = format!("{}\n", state.id()?.key());
-        gens.record_new(OsStr::new(BIND), binding.as_bytes())?;
-        gens.record_new(OsStr::new("coordinator.json"), bootstrap)?;
-        state.create_writer()?;
-        Ok(Self { root, gens, state })
+        let state = base.create_private_state(OsStr::new(&ns))?;
+        let result = (|| -> io::Result<()> {
+            let binding = format!("{}\n", state.id()?.key());
+            gens.record_new(OsStr::new(BIND), binding.as_bytes())?;
+            gens.record_new(OsStr::new("coordinator.json"), bootstrap)?;
+            state.create_writer()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if let Err(clean) = state.discard_unpublished_state() {
+                eprintln!("oms: unpublished namespace cleanup: {clean}");
+            }
+            return Err(e);
+        }
+        Ok(Self {
+            root,
+            gens,
+            state,
+            fresh: true,
+        })
     }
     pub(super) fn open(root: &Path, config: &Path) -> io::Result<Self> {
         if !is(root.file_name(), PUBLIC_DIR) {
@@ -156,9 +171,20 @@ impl Layout {
         }
         let base = Self::common(&home, false)?;
         let state = base.private_child(OsStr::new(&Self::key(root.id()?, gens.id()?)))?;
-        let s = Self { root, gens, state };
+        let s = Self {
+            root,
+            gens,
+            state,
+            fresh: false,
+        };
         s.check_config()?;
         Ok(s)
+    }
+    pub(super) fn into_unpublished(self) -> io::Result<Unpublished> {
+        if !self.fresh {
+            return Err(bad("active OMS installation is not disposable"));
+        }
+        Ok(Unpublished(self.state))
     }
     pub(super) fn check_config(&self) -> io::Result<()> {
         self.root.require_private()?;
@@ -172,5 +198,12 @@ impl Layout {
     }
     pub(super) fn bootstrap(&self) -> io::Result<Vec<u8>> {
         self.gens.record(OsStr::new("coordinator.json"))
+    }
+}
+
+pub(super) struct Unpublished(PinnedDir);
+impl Unpublished {
+    pub(super) fn discard(self) -> io::Result<()> {
+        self.0.discard_unpublished_state()
     }
 }

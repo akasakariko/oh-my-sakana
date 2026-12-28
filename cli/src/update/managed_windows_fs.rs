@@ -70,6 +70,7 @@ pub(super) struct Object {
 }
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtDeleteFile(object: *const Object) -> i32;
     fn NtSetInformationFile(
         file: Handle,
         io: *mut IoStatus,
@@ -101,7 +102,12 @@ fn nt(status: i32) -> io::Result<()> {
         ))
     }
 }
-fn create_private_directory(parent: &File, name: &OsStr, sd: *mut c_void) -> io::Result<File> {
+fn create_private_directory(
+    parent: &File,
+    name: &OsStr,
+    sd: *mut c_void,
+    disposable: bool,
+) -> io::Result<File> {
     use std::os::windows::io::FromRawHandle;
     component(name)?;
     let w: Vec<u16> = name.encode_wide().collect();
@@ -126,7 +132,7 @@ fn create_private_directory(parent: &File, name: &OsStr, sd: *mut c_void) -> io:
     nt(unsafe {
         NtCreateFile(
             &mut raw,
-            READ | 0x00100000,
+            READ | 0x00100000 | if disposable { DELETE } else { 0 },
             &object,
             &mut io,
             std::ptr::null(),
@@ -274,6 +280,7 @@ impl Id {
 pub(crate) struct PinnedDir {
     path: PathBuf,
     pins: Vec<File>,
+    disposable_state: bool,
 }
 impl PinnedDir {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
@@ -356,7 +363,11 @@ impl PinnedDir {
             path.push(n);
             pins.push(pin(&path)?);
         }
-        Ok(Self { path, pins })
+        Ok(Self {
+            path,
+            pins,
+            disposable_state: false,
+        })
     }
     fn dir(&self) -> &File {
         self.pins.last().expect("at least the volume root")
@@ -405,7 +416,11 @@ impl PinnedDir {
             .map(File::try_clone)
             .collect::<io::Result<Vec<_>>>()?;
         pins.push(f);
-        Ok(Self { path, pins })
+        Ok(Self {
+            path,
+            pins,
+            disposable_state: false,
+        })
     }
     pub(crate) fn record(&self, name: &OsStr) -> io::Result<Vec<u8>> {
         let (_, f) = self.image(name)?;
@@ -450,6 +465,52 @@ impl PinnedDir {
             SetFileInformationByHandle(file.as_raw_handle(), 4, (&yes as *const u8).cast(), 1)
         })
     }
+    /// Called only on the separately created, still-unpublished namespace.
+    /// No extra process handle slots are needed after an initialization error.
+    pub(crate) fn discard_unpublished_state(&self) -> io::Result<()> {
+        if !self.disposable_state {
+            return Err(invalid("existing state cannot be discarded"));
+        }
+        for leaf in ["active.json", "writer"] {
+            let w: Vec<_> = leaf.encode_utf16().collect();
+            let n = NtString {
+                length: (w.len() * 2) as u16,
+                capacity: (w.len() * 2) as u16,
+                data: w.as_ptr(),
+            };
+            let o = Object {
+                length: size_of::<Object>() as u32,
+                root: self.dir().as_raw_handle(),
+                name: &n,
+                flags: 0x40 | 0x1000,
+                security: std::ptr::null_mut(),
+                qos: std::ptr::null_mut(),
+            };
+            match nt(unsafe { NtDeleteFile(&o) }) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        let yes: u8 = 1;
+        check(unsafe {
+            SetFileInformationByHandle(self.dir().as_raw_handle(), 4, (&yes as *const u8).cast(), 1)
+        })
+    }
+    pub(crate) fn discard_empty_dir(&self, name: &OsStr, id: Id) -> io::Result<()> {
+        let d = checked(
+            options(READ | DELETE, SHARE_READ).open(self.child(name)?)?,
+            true,
+        )?;
+        security::validate(&d, true)?;
+        if object_id(&d)? != id {
+            return Err(invalid("unpublished directory changed"));
+        }
+        let yes: u8 = 1;
+        check(unsafe {
+            SetFileInformationByHandle(d.as_raw_handle(), 4, (&yes as *const u8).cast(), 1)
+        })
+    }
     pub(crate) fn publish_image(&self, from: &OsStr, to: &OsStr, expected: Id) -> io::Result<()> {
         self.require_private()?;
         let file = checked(
@@ -463,8 +524,14 @@ impl PinnedDir {
         self.rename_handle(&file, to, false)
     }
     pub(crate) fn create_private_dir(&self, name: &OsStr) -> io::Result<Self> {
+        self.create_private_impl(name, false)
+    }
+    pub(crate) fn create_private_state(&self, name: &OsStr) -> io::Result<Self> {
+        self.create_private_impl(name, true)
+    }
+    fn create_private_impl(&self, name: &OsStr, disposable: bool) -> io::Result<Self> {
         let path = self.child(name)?;
-        let file = checked(security::create_dir(self.dir(), name)?, true)?;
+        let file = checked(security::create_dir(self.dir(), name, disposable)?, true)?;
         security::validate(&file, true)?;
         let mut pins = self
             .pins
@@ -472,7 +539,11 @@ impl PinnedDir {
             .map(File::try_clone)
             .collect::<io::Result<Vec<_>>>()?;
         pins.push(file);
-        Ok(Self { path, pins })
+        Ok(Self {
+            path,
+            pins,
+            disposable_state: disposable,
+        })
     }
     pub(crate) fn create_payload(&self, name: &OsStr) -> io::Result<File> {
         security::validate(self.dir(), true)?;

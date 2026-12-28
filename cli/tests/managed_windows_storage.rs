@@ -388,3 +388,117 @@ fn normalized_running_image_name_preserves_reserved_role_without_state() {
     ));
     assert!(layout::Layout::open(exe.parent().unwrap(), &fixture.0).is_err());
 }
+
+#[test]
+#[ignore = "called by the independently spawned native restart fixture"]
+fn child_reads_its_own_saved_namespace() {
+    let root = PathBuf::from(std::env::var_os("OMS_NTFS_RESTART_ROOT").unwrap());
+    let cfg = PathBuf::from(std::env::var_os("OMS_NTFS_RESTART_CONFIG").unwrap());
+    let other = PathBuf::from(std::env::var_os("OMS_NTFS_RESTART_OTHER").unwrap());
+    let marker = PathBuf::from(std::env::var_os("OMS_NTFS_RESTART_MARKER").unwrap());
+    let install = layout::Layout::open(&root, &cfg).unwrap();
+    assert_eq!(
+        install.state.read_selector().unwrap().1,
+        b"original enrolled channel"
+    );
+    assert!(layout::Layout::open(&root, &other).is_err());
+    fs::write(
+        marker,
+        b"independent process verified original plus mismatched populated profile",
+    )
+    .unwrap();
+}
+fn new_fixture_install(parent: &Path, cfg: &Path, message: &[u8]) -> PathBuf {
+    let d = PinnedDir::open(parent).unwrap();
+    let stage = d.create_private_dir(OsStr::new("incoming")).unwrap();
+    let id = stage.id().unwrap();
+    let x = layout::Layout::initialize(stage, cfg, b"test bootstrap; not a live release").unwrap();
+    x.state.writer().unwrap().commit(message, true).unwrap();
+    drop(x);
+    d.publish_fresh(OsStr::new("incoming"), id, OsStr::new(layout::PUBLIC_DIR))
+        .unwrap();
+    parent.join(layout::PUBLIC_DIR)
+}
+#[test]
+fn separate_process_rejects_a_different_populated_namespace_after_reopen() {
+    let first = Fixture::new();
+    let second = Fixture::new();
+    let cfg = Fixture::new();
+    let other = Fixture::new();
+    let a = new_fixture_install(&first.0, &cfg.0, b"original enrolled channel");
+    let b = new_fixture_install(&second.0, &other.0, b"different enrolled channel");
+    let marker = first.0.join("restart-result");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_reads_its_own_saved_namespace",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("OMS_NTFS_RESTART_ROOT", &a)
+        .env("OMS_NTFS_RESTART_CONFIG", &cfg.0)
+        .env("OMS_NTFS_RESTART_OTHER", &other.0)
+        .env("OMS_NTFS_RESTART_MARKER", &marker)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            assert!(s.success());
+            break;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("native restart deadline");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        fs::read(marker).unwrap(),
+        b"independent process verified original plus mismatched populated profile"
+    );
+    assert_eq!(
+        layout::Layout::open(&b, &other.0)
+            .unwrap()
+            .state
+            .read_selector()
+            .unwrap()
+            .1,
+        b"different enrolled channel"
+    );
+}
+#[test]
+fn unpublished_state_cleanup_cannot_discard_existing_installation() {
+    let first = Fixture::new();
+    let cfg = Fixture::new();
+    let b = new_fixture_install(&first.0, &cfg.0, b"keep");
+    let d = PinnedDir::open(&first.0).unwrap();
+    let staging = d.create_private_dir(OsStr::new("not-published")).unwrap();
+    let temp = layout::Layout::initialize(staging, &cfg.0, b"separate bootstrap").unwrap();
+    let state = temp.state.path().to_owned();
+    temp.state
+        .writer()
+        .unwrap()
+        .commit(b"discard", true)
+        .unwrap();
+    temp.into_unpublished().unwrap().discard().unwrap();
+    assert!(!state.exists());
+    let active = layout::Layout::open(&b, &cfg.0).unwrap();
+    assert_eq!(active.state.read_selector().unwrap().1, b"keep");
+    assert!(active.into_unpublished().is_err());
+    assert_eq!(
+        layout::Layout::open(&b, &cfg.0)
+            .unwrap()
+            .state
+            .read_selector()
+            .unwrap()
+            .1,
+        b"keep"
+    );
+    let empty = d.create_private_dir(OsStr::new("empty")).unwrap();
+    let id = empty.id().unwrap();
+    drop(empty);
+    d.discard_empty_dir(OsStr::new("empty"), id).unwrap();
+}

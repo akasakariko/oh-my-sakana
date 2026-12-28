@@ -191,9 +191,13 @@ fn with_attributes<T>(
     };
     create(&attr)
 }
-pub(super) fn create_dir(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+pub(super) fn create_dir(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    disposable: bool,
+) -> io::Result<File> {
     with_attributes(true, |attr| {
-        super::create_private_directory(parent, name, attr.sd)
+        super::create_private_directory(parent, name, attr.sd, disposable)
     })
 }
 pub(super) fn create_file(path: &Path, access: u32) -> io::Result<File> {
