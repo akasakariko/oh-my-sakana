@@ -1,4 +1,4 @@
-//! Explicit metadata-only channel queries. No install path or config writes.
+//! Metadata-only channel queries. No install path or config writes.
 use super::{latest_version, release_client, CHECK_TIMEOUT, LATEST, RELEASE_VERSION};
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
@@ -25,7 +25,7 @@ impl fmt::Display for Channel {
 
 // This is not an installation or channel identity check. Report the build
 // stamp separately and refuse to infer persistence from it.
-pub(super) async fn explicit(requested: Channel) -> Result<()> {
+pub(super) async fn check_channel(requested: Channel) -> Result<()> {
     let stamp = RELEASE_VERSION.context("source builds cannot query OMS release channels")?;
     let installed = Version::parse(stamp).context("invalid OMS release version")?;
     let client = release_client()

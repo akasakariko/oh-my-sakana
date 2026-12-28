@@ -212,7 +212,7 @@ pub enum Command {
     Doctor,
     /// Update prebuilt Stable OMS or inspect release metadata.
     Update {
-        /// Show update status without installing; Nightly-stamped builds require --channel to query metadata.
+        /// Show update status without installing; Nightly-stamped builds query Nightly metadata by default.
         #[arg(long)]
         check: bool,
         /// Inspect latest metadata for this channel without switching, downloading, or installing.

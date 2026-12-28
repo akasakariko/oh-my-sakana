@@ -86,7 +86,7 @@ pub(crate) fn install_notice(version: &Version, result: Result<()>) -> String {
 pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
     if let Some(channel) = channel {
         ensure!(check, "--channel requires --check");
-        return releases::explicit(channel).await;
+        return releases::check_channel(channel).await;
     }
     run(if check {
         Action::Check
@@ -109,8 +109,8 @@ async fn run(action: Action<'_>) -> Result<()> {
     let installed = Version::parse(version).context("invalid OMS release version")?;
     if releases::is_nightly_release_stamp(&installed) {
         if matches!(action, Action::Check) {
-            println!("Installed build: OMS {installed}\n{NIGHTLY_UPDATE_UNAVAILABLE}");
-            return Ok(());
+            // The stamp selects only a metadata query, not a persisted channel.
+            return releases::check_channel(Channel::Nightly).await;
         }
         bail!("{NIGHTLY_UPDATE_UNAVAILABLE}");
     }

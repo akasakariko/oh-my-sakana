@@ -317,9 +317,10 @@ to compare versions without downloading the archive. Run `oms update` to
 install a newer stable release. OMS verifies the archive checksum and
 replaces only the running `oms` binary. Restart open sessions to use the new version.
 
-On a Nightly-stamped build, plain `oms update --check` reports the installed build
-without a remote lookup. Plain `oms update` refuses to install an update rather
-than switching to Stable.
+On a Nightly-stamped build, plain `oms update --check` compares the installed build
+with the newest Nightly in GitHub release metadata. This read-only check uses the
+build stamp, not a saved channel preference. Plain `oms update` still refuses to
+install an update rather than switching to Stable.
 
 To inspect either channel from a release-stamped build:
 
