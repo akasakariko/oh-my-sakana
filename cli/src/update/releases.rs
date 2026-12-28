@@ -108,13 +108,141 @@ pub(super) async fn strict_nightly_identity(
     timeout: Duration,
 ) -> Result<(Version, u64)> {
     let (version, id) =
-        tokio::time::timeout(timeout, nightly_selection(client, root, timeout, true))
+        tokio::time::timeout(timeout, authoritative_nightly_selection(client, root, timeout))
             .await
             .context("timed out checking all OMS nightly release pages")??;
     Ok((
         version,
         id.context("missing selected official OMS release identity")?,
     ))
+}
+
+// One bounded matching-ref response avoids offset shifts between release pages.
+// Require the exact published release ID before any selected package authority.
+#[cfg(unix)]
+async fn authoritative_nightly_selection(
+    client: &reqwest::Client,
+    root: &str,
+    timeout: Duration,
+) -> Result<(Version, Option<u64>)> {
+    const LIMIT: usize = 1024 * 1024;
+    let repository = root
+        .strip_suffix("/releases")
+        .context("invalid OMS releases endpoint")?;
+    let url = format!("{root}?per_page=20&page=1");
+    let (body, headers) =
+        super::fetch_response_impl(client, &url, timeout, LIMIT, |_, _, _| {}, true)
+            .await
+            .context("could not check OMS nightly releases")?;
+    let releases: Vec<Release> =
+        serde_json::from_slice(&body).context("invalid GitHub release list")?;
+    ensure!(releases.len() <= 20, "invalid OMS nightly release page length");
+    let mut selected = std::collections::HashMap::new();
+    let mut ids = HashSet::new();
+    for release in &releases {
+        if let Some(version) = nightly_version(release) {
+            let id = release
+                .id
+                .filter(|id| *id != 0)
+                .context("missing selected official OMS release identity")?;
+            ensure!(
+                selected.insert(version, id).is_none() && ids.insert(id),
+                "ambiguous selected OMS nightly release identity"
+            );
+        }
+    }
+    let observed = selected.keys().max_by(|a, b| a.cmp_precedence(b));
+    if !has_next_page(&headers)? {
+        let latest = observed.context("no published OMS nightly release found")?;
+        return Ok((latest.clone(), selected.get(latest).copied()));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct TagRef {
+        #[serde(rename = "ref")]
+        name: String,
+    }
+    let url = format!("{repository}/git/matching-refs/tags/v");
+    let (body, headers) =
+        super::fetch_response_impl(client, &url, timeout, LIMIT, |_, _, _| {}, true)
+            .await
+            .context("could not check OMS nightly releases")?;
+    ensure!(!has_next_page(&headers)?, "incomplete GitHub tag refs");
+    let refs: Vec<TagRef> = serde_json::from_slice(&body).context("invalid GitHub tag refs")?;
+    let mut seen = HashSet::new();
+    let mut versions = Vec::new();
+    for item in &refs {
+        let raw = item
+            .name
+            .strip_prefix("refs/tags/v")
+            .context("unexpected GitHub ref namespace")?;
+        ensure!(seen.insert(raw), "ambiguous selected OMS nightly release identity");
+        if let Some(version) = Version::parse(raw).ok().filter(is_canonical_nightly) {
+            versions.push(version);
+        }
+    }
+    versions.sort_unstable_by(|a, b| b.cmp_precedence(a));
+    for (index, version) in versions.into_iter().enumerate() {
+        ensure!(
+            observed.is_none_or(|prior| &version >= prior),
+            "GitHub release catalog changed; retry the query"
+        );
+        ensure!(
+            index < MAX_PAGES as usize - 2,
+            "cannot determine newest nightly within {MAX_PAGES} metadata requests"
+        );
+        let tag = format!("v{version}");
+        let url = format!("{root}/tags/{tag}");
+        // 404 alone means a Git tag may not have a corresponding release.
+        // All error diagnostics intentionally avoid redirected URL/query text.
+        let mut response = client
+            .get(&url)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|error| super::http_error(error, true))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            "managed OMS HTTP status {}",
+            response.status()
+        );
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| super::http_error(error, true))?
+        {
+            ensure!(chunk.len() <= LIMIT - body.len(), "OMS release metadata page too large");
+            body.extend_from_slice(&chunk);
+        }
+        let release: Release =
+            serde_json::from_slice(&body).context("invalid GitHub release by tag")?;
+        ensure!(
+            release.tag_name == tag,
+            "unexpected tag in GitHub release response"
+        );
+        if release.draft || !release.prerelease {
+            continue;
+        }
+        let id = release
+            .id
+            .filter(|id| *id != 0)
+            .context("missing selected official OMS release identity")?;
+        ensure!(
+            selected.get(&version).is_none_or(|prior| *prior == id)
+                && (!ids.contains(&id) || selected.get(&version) == Some(&id)),
+            "ambiguous selected OMS nightly release identity"
+        );
+        return Ok((version, Some(id)));
+    }
+    ensure!(
+        observed.is_none(),
+        "GitHub release catalog changed; retry the query"
+    );
+    bail!("no published OMS nightly release found")
 }
 
 async fn nightly_selection(

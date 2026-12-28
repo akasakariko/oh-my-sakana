@@ -11,6 +11,8 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
+from startup_update import update_pty
 from urllib.parse import urlsplit
 
 from provider_presets import QuietHandler, ephemeral_tls
@@ -117,6 +119,20 @@ def exercise(root, server, packages, asset):
     record, = (home / ".sakana" / ".oms-channels-v2").glob("*/active.json")
     assert run(oms, "--version").strip() == "oms " + STABLE
     prior = record.read_bytes()
+    assert oms.is_symlink() and os.readlink(oms) == ".oms-coordinator-v2"
+    # Damage never silently reclassifies the fixed coordinator as a legacy
+    # Stable OMS, nor permits advancing the receipt past a missing worker.
+    gens = target / ".oms-generations-v2"
+    for damaged in (gens, gens / ("oms-worker-" + json.loads(prior)["member"])):
+        hidden = damaged.with_name(damaged.name + "-fixture-aside")
+        damaged.rename(hidden)
+        try:
+            server.requests.clear()
+            run(oms, "update", fail=True)
+            assert not server.requests and record.read_bytes() == prior
+            assert (oms.stat().st_ino, digest(oms)) == original
+        finally:
+            hidden.rename(damaged)
     # Occupied enrollment has no authority to overwrite the target.
     server.requests.clear()
     assert "new directory" in run(bootstrap, "__managed-install-v2", "--channel", "nightly",
@@ -150,6 +166,22 @@ def exercise(root, server, packages, asset):
     # A new process follows the saved channel, even though SemVer of Stable
     # was higher than the selected Nightly. A newer nightly is installed.
     server.nightly = N2
+    # Hold the actual N1 worker open with its N2 offer painted, then let
+    # separate fresh invocations switch away and back to the SAME N1 inode.
+    # Accepting the old prompt must not activate N2 in the newer generation.
+    env["TERM"] = "xterm-256color"
+    with update_pty(str(oms), [], env, home, "managed ABA offer", 150, time.monotonic() + 100) as tui:
+        tui.see("Update now", timeout=20)
+        run(oms, "update", "--channel", "stable")
+        server.nightly = N1
+        run(oms, "update", "--channel", "nightly")
+        server.nightly = N2
+        held = record.read_bytes()
+        tui.send(b"\x1b[A")
+        time.sleep(.1)
+        tui.send(b"\r")
+        tui.see("Update failed:", timeout=15)
+        assert record.read_bytes() == held and run(oms, "--version").strip() == "oms " + N1
     report = run(oms, "update", "--check")
     assert "Installed channel: nightly" in report and "Latest:    OMS " + N2 in report, report
     assert "Activated OMS " + N2 in run(oms, "update")
@@ -160,7 +192,7 @@ def exercise(root, server, packages, asset):
     assert "Activated OMS " + STABLE in run(oms, "update", "--channel", "stable")
     assert "Installed channel: stable" in run(oms, "update", "--check")
     assert run(oms, "--version").strip() == "oms " + STABLE
-    assert json.loads(record.read_bytes())["generation"] == 4
+    assert json.loads(record.read_bytes())["generation"] == 6
     assert (oms.stat().st_ino, digest(oms)) == original
     print("Fresh managed enrollment, two-way switch, persisted Nightly update and refusal passed", flush=True)
 

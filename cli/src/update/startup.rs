@@ -19,12 +19,16 @@ pub(crate) fn check_at_launch(enabled: bool) -> Option<oneshot::Receiver<Version
                 if managed_v2::Install::worker_root(&executable).is_some() {
                     // All errors, stale workers and absent selections fail closed;
                     // never fall back to the Stable lookup for a managed worker.
-                    let available = tokio::time::timeout(TIMEOUT, managed_control::check_installed())
-                        .await.ok()?.ok()??;
+                    let available =
+                        tokio::time::timeout(TIMEOUT, managed_control::check_installed())
+                            .await
+                            .ok()?
+                            .ok()??;
                     let skipped = sakanacode_core::project_config::global_config_dir()
                         .and_then(|dir| read_skip(&dir.join(SKIPPED)));
                     return (available.cmp_precedence(&installed).is_gt()
-                        && skipped.as_ref() != Some(&available)).then_some(available);
+                        && skipped.as_ref() != Some(&available))
+                    .then_some(available);
                 }
                 // The TUI offers only the Stable installer hint. Do not
                 // show it for managed Nightly or unreadable/ambiguous state.

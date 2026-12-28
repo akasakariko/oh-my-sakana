@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -48,31 +48,48 @@ pub fn describe() -> &'static str {
 }
 
 #[cfg(unix)]
-mod member_identity;
-#[cfg(unix)]
-mod managed_v2;
+mod managed_control;
 #[cfg(unix)]
 mod managed_entry;
 #[cfg(unix)]
-mod managed_control;
+mod managed_v2;
+#[cfg(unix)]
+mod member_identity;
 #[cfg(unix)]
 pub(crate) fn managed_entrypoint() -> Result<bool> {
     use managed_entry::Role;
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some((channel, destination)) = managed_entry::enrollment(&argv)? {
-        ensure!(RELEASE_VERSION.is_some(), "managed enrollment requires an official Stable release");
-        tokio::runtime::Builder::new_current_thread().enable_all().build()?
+        ensure!(
+            RELEASE_VERSION.is_some(),
+            "managed enrollment requires an official Stable release"
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
             .block_on(managed_control::fresh(channel, &destination))?;
         return Ok(true);
     }
     if let Some((generation, channel, shown)) = managed_control::confirm_args(&argv)? {
         let Some(Role::Coordinator(install)) = managed_entry::role(&std::env::current_exe()?)?
-            else { bail!("only the active OMS coordinator can confirm an update"); };
+        else {
+            bail!("only the active OMS coordinator can confirm an update");
+        };
         let prior = install.read()?;
-        ensure!(prior.generation == generation && prior.channel()? == channel,
-            "active OMS channel or generation changed; check again");
-        tokio::runtime::Builder::new_current_thread().enable_all().build()?
-            .block_on(managed_control::update(&install, &prior, false, None, Some(&shown)))?;
+        ensure!(
+            prior.generation == generation && prior.channel()? == channel,
+            "active OMS channel or generation changed; check again"
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(managed_control::update(
+                &install,
+                &prior,
+                false,
+                None,
+                Some(&shown),
+            ))?;
         return Ok(true);
     }
     managed_entry::dispatch(&argv)
@@ -104,12 +121,23 @@ fn release_client() -> reqwest::ClientBuilder {
 
 pub(crate) async fn install_confirmed(version: &Version) -> Result<()> {
     #[cfg(unix)]
-    if let Some(managed_entry::Role::Worker(install, receipt)) = managed_entry::role(&std::env::current_exe()?)? {
-        let status = tokio::process::Command::new(install.coordinator()).arg("__managed-confirm-v2")
-            .arg(receipt.generation.to_string()).arg(receipt.channel()?.to_string()).arg(version.to_string())
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()).status().await?;
-        ensure!(status.success(), "active release or channel changed, or update failed; run oms update");
+    if let Some(managed_entry::Role::Worker(install, receipt)) =
+        managed_entry::role(&std::env::current_exe()?)?
+    {
+        let status = tokio::process::Command::new(install.coordinator())
+            .arg("__managed-confirm-v2")
+            .arg(receipt.generation.to_string())
+            .arg(receipt.channel()?.to_string())
+            .arg(version.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await?;
+        ensure!(
+            status.success(),
+            "active release or channel changed, or update failed; run oms update"
+        );
         return Ok(());
     }
     run(Action::Confirmed(version)).await
@@ -140,7 +168,9 @@ pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
                 let prior = install.read()?;
                 managed_control::update(&install, &prior, check, channel, None).await
             }
-            managed_entry::Role::Worker(install, _) => managed_entry::return_to_coordinator(&install, check, channel),
+            managed_entry::Role::Worker(install, _) => {
+                managed_entry::return_to_coordinator(&install, check, channel)
+            }
         };
     }
     run(Action::from_cli(check, channel)?).await
@@ -190,8 +220,10 @@ async fn run(action: Action<'_>) -> Result<()> {
             !matches!(action, Action::Confirmed(_)),
             "source builds cannot self-update"
         );
-        println!("OMS {VERSION} is a Cargo/source build. Rebuild your checkout or rerun:\n  \
-                  cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode");
+        println!(
+            "OMS {VERSION} is a Cargo/source build. Rebuild your checkout or rerun:\n  \
+                  cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode"
+        );
         return Ok(());
     };
     let installed = Version::parse(version).context("invalid OMS release version")?;
@@ -1232,7 +1264,7 @@ async fn smoke_test(bin: &Path, version: &Version) -> Result<()> {
 #[cfg(test)]
 mod channel_cli_tests {
     use super::*;
-    use clap::{error::ErrorKind, Parser as _};
+    use clap::{Parser as _, error::ErrorKind};
 
     #[test]
     fn unknown_or_mutating_channel_requests_are_rejected_by_clap() {
@@ -1428,9 +1460,11 @@ mod tests {
                 assert_eq!(result?, b"abcdef");
                 assert_eq!(events.pop(), Some((6, total, true)));
             }
-            assert!(events
-                .iter()
-                .all(|&(bytes, _, done)| !done && bytes <= limit));
+            assert!(
+                events
+                    .iter()
+                    .all(|&(bytes, _, done)| !done && bytes <= limit)
+            );
         }
         Ok(())
     }
@@ -1721,8 +1755,8 @@ mod tests {
     #[tokio::test]
     async fn build_only_preview_is_not_reported_as_default_stable() -> Result<()> {
         use clap::Parser as _;
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let cli = crate::cli::Cli::try_parse_from(["oms", "update", "--check"])?;
         assert!(matches!(
@@ -2086,12 +2120,14 @@ mod tests {
         )?;
         assert_eq!(fs::read(&staged)?, b"fake exe");
         let bad = dir.path().join("bad.exe");
-        assert!(extract(
-            "oms-windows-x86_64.zip",
-            &stored_zip("evil.exe", b"fake exe"),
-            &bad
-        )
-        .is_err());
+        assert!(
+            extract(
+                "oms-windows-x86_64.zip",
+                &stored_zip("evil.exe", b"fake exe"),
+                &bad
+            )
+            .is_err()
+        );
         assert!(extract("oms-windows-x86_64.zip", b"not a zip", &bad).is_err());
         Ok(())
     }

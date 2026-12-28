@@ -589,8 +589,15 @@ fn official_selector_pages(selected: &Version, release_id: u64) -> Result<Vec<Re
             ])?,
         },
         Response::plain(
-            PAGE_TWO,
-            serde_json::to_vec(&[official_row(selected, release_id, true)])?,
+            "/git/matching-refs/tags/v",
+            serde_json::to_vec(&[
+                serde_json::json!({"ref": format!("refs/tags/v{selected}")}),
+                serde_json::json!({"ref": format!("refs/tags/v{older}")}),
+            ])?,
+        ),
+        Response::plain(
+            format!("/releases/tags/v{selected}"),
+            serde_json::to_vec(&official_row(selected, release_id, true))?,
         ),
     ])
 }
@@ -805,6 +812,7 @@ async fn candidate_metadata_preflight_refuses_nightly_without_strict_identity_or
     assert!(format!("{err:#}").contains("missing selected official OMS release identity"));
     let mut responses = official_selector_pages(&nightly, 202)?;
     responses[1].status = "503 Service Unavailable";
+    responses.truncate(2);
     let err = inspect_candidate_fixture(&exe, &installed, Requested::Nightly, responses)
         .await
         .expect_err("partial Nightly scan must refuse");
@@ -1508,23 +1516,25 @@ async fn official_nightly_requires_complete_unambiguous_selected_release_identit
     let target = fixture.locate(&stable)?;
     let before = fixture.pair()?;
     let mut missing = official_selector_pages(&nightly, 101)?;
-    missing[1].body = serde_json::to_vec(&[metadata(&nightly, true)])?;
+    missing[2].body = serde_json::to_vec(&metadata(&nightly, true))?;
     let mut duplicate = official_selector_pages(&nightly, 101)?;
     duplicate[1].body = serde_json::to_vec(&[
-        official_row(&nightly, 101, true),
-        official_row(&nightly, 102, true),
+        json!({"ref": format!("refs/tags/v{nightly}")}),
+        json!({"ref": format!("refs/tags/v{nightly}")}),
     ])?;
+    duplicate.truncate(2);
     let mut duplicate_id = official_selector_pages(&nightly, 101)?;
-    duplicate_id[1].body = serde_json::to_vec(&[official_row(&nightly, 12, true)])?;
+    duplicate_id[2].body = serde_json::to_vec(&official_row(&nightly, 12, true))?;
     let mut partial = official_selector_pages(&nightly, 101)?;
     partial[1].body = b"{".to_vec();
+    partial.truncate(2);
     let mut invalid = official_selector_pages(&nightly, 101)?;
-    invalid[1].body = serde_json::to_vec(&[json!({
+    invalid[2].body = serde_json::to_vec(&json!({
         "id": 0,
         "tag_name": format!("v{nightly}"),
         "draft": false,
         "prerelease": true,
-    })])?;
+    }))?;
     for (responses, expected) in [
         (missing, "missing selected official OMS release identity"),
         (duplicate, "ambiguous selected OMS nightly release identity"),
@@ -1532,7 +1542,7 @@ async fn official_nightly_requires_complete_unambiguous_selected_release_identit
             duplicate_id,
             "ambiguous selected OMS nightly release identity",
         ),
-        (partial, "invalid GitHub release list"),
+        (partial, "invalid GitHub tag refs"),
         (invalid, "missing selected official OMS release identity"),
     ] {
         let err = simulate_official(
