@@ -30,8 +30,58 @@ function Get-Leaf([string]$path) {
 function Has-Entry([string]$path) {
     $null -ne (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)
 }
+# Inspect the physical long path as well as the spelling passed by the
+# caller. A Windows short-name or junction alias must never bypass a damaged
+# managed directory's reserved component merely because its marker is absent.
+function Test-ReservedComponent([string]$path) {
+    $components = @($path -split '[\\/]+')
+    foreach ($component in $components) {
+        if ($component.TrimEnd([char[]]@(' ','.')) -ieq $managedLeaf) { return $true }
+    }
+    return $false
+}
+function Get-PhysicalDirectory([string]$path) {
+    if (-not ('OmsInstallerPathV2' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class OmsInstallerPathV2 {
+    [DllImport("kernel32.dll", EntryPoint="CreateFileW", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle Open(string path, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", EntryPoint="GetFinalPathNameByHandleW",
+        CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint Final(SafeFileHandle handle, StringBuilder path,
+        uint capacity, uint flags);
+
+    public static string PhysicalDirectory(string path) {
+        // FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING,
+        // FILE_FLAG_BACKUP_SEMANTICS. Resolve the actual directory, including
+        // any short-name or junction aliases in preceding path components.
+        using (var h = Open(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (h.IsInvalid)
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            var result = new StringBuilder(32768);
+            uint n = Final(h, result, (uint)result.Capacity, 0);
+            if (n == 0)
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (n >= result.Capacity)
+                throw new InvalidOperationException("Unbounded final installation path");
+            return result.ToString();
+        }
+    }
+}
+'@
+    }
+    [OmsInstallerPathV2]::PhysicalDirectory($path)
+}
 function Assert-LegacyTarget {
-    if ((Get-Leaf $installDir) -ieq $managedLeaf) {
+    if (Test-ReservedComponent $installDir) {
         throw 'oms: managed destination cannot be modified by the legacy installer'
     }
     foreach ($marker in @('.oms-generations-v2', '.oms-coordinator-v2', '.oms-updates-v1')) {
@@ -40,8 +90,23 @@ function Assert-LegacyTarget {
         }
     }
     $item = Get-Item -LiteralPath $installDir -Force -ErrorAction SilentlyContinue
-    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'oms: refusing a linked installation directory'
+    if ($item -and (-not $item.PSIsContainer -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw 'oms: refusing an ambiguous or linked installation directory'
+    }
+    # With a not-yet-created legacy path, validate its nearest existing
+    # ancestor before mkdir. Validate again after mkdir and while locked.
+    $ancestor = $installDir
+    while (-not (Has-Entry $ancestor)) {
+        $parent = [IO.Path]::GetDirectoryName($ancestor)
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $ancestor) {
+            throw 'oms: cannot securely resolve the legacy installation path'
+        }
+        $ancestor = $parent
+    }
+    $physical = Get-PhysicalDirectory $ancestor
+    if (Test-ReservedComponent $physical) {
+        throw 'oms: managed destination cannot be modified by the legacy installer'
     }
 }
 function Assert-ManagedTarget([string]$path) {
@@ -129,11 +194,20 @@ try {
         # Older binaries reject the hidden role probe. Only an implicit fresh
         # default install may retain the previous legacy behavior on exit 2.
         $oldNativePref = $PSNativeCommandUseErrorActionPreference
+        $oldErrorPref = $ErrorActionPreference
         $PSNativeCommandUseErrorActionPreference = $false
+        # Windows PowerShell 5.1 may report stderr from the old Clap parser
+        # as NativeCommandError. Suppress that single probe's stderr without
+        # treating a failed process launch as an old unsupported bootstrap.
+        $ErrorActionPreference = 'Continue'
         try {
+            $LASTEXITCODE = -1
             $probe = & $bootstrap --oms-managed-probe-v2 $bootstrapVersion 2>$null
             $probeStatus = $LASTEXITCODE
-        } finally { $PSNativeCommandUseErrorActionPreference = $oldNativePref }
+        } finally {
+            $ErrorActionPreference = $oldErrorPref
+            $PSNativeCommandUseErrorActionPreference = $oldNativePref
+        }
         if ($probeStatus -eq 0 -and @($probe).Count -eq 1 -and [string]$probe -ceq "OMS-MANAGED/2 $bootstrapVersion") {
             $managedDir = if ($explicit) { $installDir } else { $defaultManaged }
             Assert-ManagedTarget $managedDir

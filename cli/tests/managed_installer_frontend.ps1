@@ -45,6 +45,30 @@ try {
     Assert-Refused 'stable' $reserved 'requires a new directory'
     if ((Get-Content -LiteralPath $target) -ne 'original incumbent') { throw 'incumbent changed' }
 
+    Assert-Refused $null (Join-Path $reserved 'child') 'cannot be modified by the legacy installer'
+    if (Test-Path -LiteralPath (Join-Path $reserved 'child')) { throw 'created reserved child' }
+
+    # Exercise a genuine short-path alias when 8.3 names are enabled.
+    Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class OmsInstallerTestShortPath {
+    [DllImport("kernel32.dll", EntryPoint="GetShortPathNameW", CharSet=CharSet.Unicode)]
+    public static extern uint Short(string path, StringBuilder result, uint capacity);
+}
+'@
+    $shortBuffer = New-Object Text.StringBuilder 32768
+    $n = [OmsInstallerTestShortPath]::Short($reserved, $shortBuffer, 32768)
+    $shortPath = $shortBuffer.ToString()
+    if ($n -gt 0 -and $n -lt 32768 -and
+        ([IO.Path]::GetFileName($shortPath)) -ine 'oms-managed-v2') {
+        Assert-Refused $null $shortPath 'cannot be modified by the legacy installer'
+        Assert-Refused $null (Join-Path $shortPath 'child') 'cannot be modified by the legacy installer'
+        if (Test-Path -LiteralPath (Join-Path $reserved 'child')) { throw 'created short alias child' }
+    } else {
+        Write-Output '8.3 aliases unavailable on this volume (guard fixture skipped)'
+    }
+
     New-Item -ItemType Directory -Path $wrong | Out-Null
     Set-Content -LiteralPath (Join-Path $wrong '.oms-generations-v2') -Value 'damaged marker'
     Assert-Refused $null $wrong 'managed installation exists'
