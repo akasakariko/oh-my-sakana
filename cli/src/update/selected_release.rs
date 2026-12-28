@@ -117,10 +117,10 @@ impl SelectedAsset {
         progress: impl FnMut(usize, Option<u64>, bool),
     ) -> Result<DownloadedRelease> {
         snapshot.matches_asset(&self)?;
-        snapshot.matches_client(client)?;
+        let (archive_url, sidecar_url) = snapshot.asset_urls(client)?;
         let checksum = fetch_official(
             client.asset_client(),
-            &self.checksum_url,
+            &sidecar_url,
             CHECK_TIMEOUT,
             1024,
             |_, _, _| {},
@@ -128,7 +128,7 @@ impl SelectedAsset {
         .await?;
         let bytes = fetch_official(
             client.asset_client(),
-            &self.url,
+            &archive_url,
             DOWNLOAD_TIMEOUT,
             MAX_ARCHIVE,
             progress,

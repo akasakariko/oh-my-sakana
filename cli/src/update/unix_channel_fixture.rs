@@ -602,6 +602,13 @@ fn tag_response(selected: &Version, metadata: &serde_json::Value) -> Result<Resp
     ))
 }
 
+fn official_asset_responses(checksum: Vec<u8>, bytes: Vec<u8>) -> Vec<Response> {
+    vec![
+        Response::plain("/releases/assets/92", checksum),
+        Response::plain("/releases/assets/91", bytes),
+    ]
+}
+
 fn official_package_responses(selected: &Version, release_id: u64) -> Result<Vec<Response>> {
     let bytes = archive(selected)?;
     let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
@@ -609,7 +616,7 @@ fn official_package_responses(selected: &Version, release_id: u64) -> Result<Vec
     let metadata = official_tag_document(selected, release_id, &checksum, &bytes)?;
     let mut responses = official_selector_pages(selected, release_id)?;
     responses.push(tag_response(selected, &metadata)?);
-    responses.extend(asset_responses(selected, checksum, bytes)?);
+    responses.extend(official_asset_responses(checksum, bytes));
     responses.push(tag_response(selected, &metadata)?);
     Ok(responses)
 }
@@ -939,8 +946,8 @@ async fn official_source_receipt_binds_actual_member_and_legacy_record() -> Resu
     let target = fixture.locate(&old)?;
     let responses = official_package_responses(&new, 101)?;
     let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
-    let archive_path = format!("/v{new}/{name}");
-    let sidecar_path = format!("{archive_path}.sha256");
+    let archive_path = "/releases/assets/91";
+    let sidecar_path = "/releases/assets/92";
     let entry = |path: &str| -> Result<(u64, String)> {
         let bytes = &responses
             .iter()
@@ -949,8 +956,8 @@ async fn official_source_receipt_binds_actual_member_and_legacy_record() -> Resu
             .body;
         Ok((bytes.len() as u64, format!("{:x}", Sha256::digest(bytes))))
     };
-    let (archive_size, archive_hash) = entry(&archive_path)?;
-    let (sidecar_size, sidecar_hash) = entry(&sidecar_path)?;
+    let (archive_size, archive_hash) = entry(archive_path)?;
+    let (sidecar_size, sidecar_hash) = entry(sidecar_path)?;
     simulate_official(
         &target,
         &old,
@@ -1583,7 +1590,7 @@ async fn official_download_requires_api_sizes_digests_and_named_sidecar() -> Res
         *bad.pointer_mut(pointer).context("wrong fixture pointer")? = value;
         let mut responses = official_selector_pages(&new, 101)?;
         responses.push(tag_response(&new, &bad)?);
-        responses.extend(asset_responses(&new, checksum.clone(), bytes.clone())?);
+        responses.extend(official_asset_responses(checksum.clone(), bytes.clone()));
         let err = simulate_official(
             &target,
             &old,
@@ -1621,7 +1628,7 @@ async fn official_download_requires_api_sizes_digests_and_named_sidecar() -> Res
         let document = official_tag_document(&new, 101, &checksum, &bytes)?;
         let mut responses = official_selector_pages(&new, 101)?;
         responses.push(tag_response(&new, &document)?);
-        responses.extend(asset_responses(&new, checksum, bytes)?);
+        responses.extend(official_asset_responses(checksum, bytes));
         let err = simulate_official(
             &target,
             &old,
@@ -1680,7 +1687,7 @@ async fn official_recheck_refuses_changed_metadata_before_local_commit() -> Resu
             .context("wrong fixture pointer")? = value;
         let mut responses = official_selector_pages(&new, 101)?;
         responses.push(tag_response(&new, &original)?);
-        responses.extend(asset_responses(&new, checksum.clone(), bytes.clone())?);
+        responses.extend(official_asset_responses(checksum.clone(), bytes.clone()));
         responses.push(tag_response(&new, &changed)?);
         let mut tags = 0;
         let tag_path = format!("/releases/tags/v{new}");

@@ -40,12 +40,23 @@ fn allowed_asset_redirect(url: &reqwest::Url, previous: usize) -> bool {
         )
 }
 
+// The asset-ID endpoint returns metadata unless binary content is negotiated.
+// No credentials are required for this public repository. Disable Referer so
+// a signed CDN URL cannot escape through a subsequent redirect.
+fn binary_client(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
+
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));
+    builder.default_headers(headers).referer(false)
+}
+
 impl OfficialMetadataClient {
     pub(in crate::update) fn production() -> Result<Self> {
         let metadata = release_client()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let assets = release_client()
+        let assets = binary_client(release_client())
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if allowed_asset_redirect(attempt.url(), attempt.previous().len()) {
                     attempt.follow()
@@ -78,13 +89,14 @@ impl OfficialMetadataClient {
                 && !root.ends_with('/'),
             "invalid official snapshot fixture origin"
         );
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = || {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+        };
         Ok(Self {
-            metadata: client.clone(),
-            assets: client,
+            metadata: client().build()?,
+            assets: binary_client(client()).build()?,
             releases_root: format!("{root}/releases"),
             download_root: root.to_owned(),
         })
@@ -506,6 +518,15 @@ impl OfficialSnapshot {
             archive: archive.context("selected OMS API archive missing")?,
             sidecar: sidecar.context("selected OMS API sidecar missing")?,
         })
+    }
+
+    pub(super) fn asset_urls(&self, client: &OfficialMetadataClient) -> Result<(String, String)> {
+        self.matches_client(client)?;
+        let root = &client.releases_root;
+        Ok((
+            format!("{root}/assets/{}", self.archive.id),
+            format!("{root}/assets/{}", self.sidecar.id),
+        ))
     }
 
     pub(super) fn matches_client(&self, client: &OfficialMetadataClient) -> Result<()> {
