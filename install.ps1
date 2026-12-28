@@ -142,8 +142,8 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 $stage = $null
 try {
     Write-Host "oms: downloading $asset"
-    Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset)
-    Invoke-WebRequest -Uri "$base/$asset.sha256" -OutFile (Join-Path $tmp "$asset.sha256")
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset)
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset.sha256" -OutFile (Join-Path $tmp "$asset.sha256")
 
     $sidecar = Join-Path $tmp "$asset.sha256"
     if ((Get-Item -LiteralPath $sidecar).Length -gt 1024) { throw 'oms: oversized checksum sidecar' }

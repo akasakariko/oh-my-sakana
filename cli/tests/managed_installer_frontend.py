@@ -16,6 +16,15 @@ arch = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64"}[platform.m
 asset = f"oms-{os_name}-{arch}.tar.gz"
 coordinator = r"""#!/bin/sh
 set -eu
+# Model a noexec download filesystem even on platforms whose test runner has
+# no mounted noexec scratch space. The kernel case below also runs when available.
+case "$0" in
+  "$FIXTURE_DOWNLOAD_TMP"/*)
+    echo "fixture: execution from download filesystem forbidden" >&2
+    exit 126
+    ;;
+esac
+printf '%s\n' "$0" >> "$FIXTURE_BOOTSTRAP_RECORD"
 if [ "$1" = --version ]; then printf 'oms 2.0.0\n'; exit 0; fi
 if [ "$1" = --oms-managed-probe-v2 ]; then
   [ "$2" = 2.0.0 ]
@@ -61,6 +70,9 @@ if [ -n "$status" ]; then printf 200; fi
 """)
     curl.chmod(0o700)
     requests = root / "requests"
+    downloads = root / "download-area"
+    downloads.mkdir()
+    bootstrap_record = root / "bootstrap-record"
     def package(program):
         body = program.encode()
         with tarfile.open(files / asset, "w:gz") as tf:
@@ -76,13 +88,23 @@ if [ -n "$status" ]; then printf 200; fi
         requests.write_text("")
         env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", HOME=str(home),
                    OMS_INSTALL_DIR=str(target), OMS_CHANNEL="nightly",
-                   FIXTURE_REQUESTS=str(requests), FIXTURE_FILES=str(files))
+                   FIXTURE_REQUESTS=str(requests), FIXTURE_FILES=str(files),
+                   TMPDIR=str(downloads), FIXTURE_DOWNLOAD_TMP=str(downloads),
+                   FIXTURE_BOOTSTRAP_RECORD=str(bootstrap_record))
         def run(**extra):
             return subprocess.run([shell, str(script)], env=dict(env, **extra),
                                   text=True, capture_output=True)
         package(coordinator)
+        bootstrap_record.write_text("")
         result = run()
         assert result.returncode == 0, (shell, result.stderr)
+        bootstrap_paths = {Path(p) for p in bootstrap_record.read_text().splitlines()}
+        assert len(bootstrap_paths) == 1, bootstrap_paths
+        bootstrap = next(iter(bootstrap_paths))
+        assert bootstrap.name == "oms"
+        assert bootstrap.parent.parent == target.parent.resolve(), bootstrap
+        assert not bootstrap.parent.exists(), "private bootstrap directory leaked"
+        assert not list(downloads.iterdir()), "download directory leaked"
         assert "installed nightly" in result.stdout
         assert (target / "oms").is_symlink()
         assert (target / "oms").readlink() == Path(".oms-coordinator-v2")
@@ -97,8 +119,10 @@ if [ -n "$status" ]; then printf 200; fi
             assert (target / "oms").read_bytes() == original
         # Both explicit channels exercise the same coordinator protocol.
         stable_target = home / f"{shell}-stable"
+        bootstrap_record.write_text("")
         result = run(OMS_CHANNEL="stable", OMS_INSTALL_DIR=str(stable_target))
         assert result.returncode == 0, result
+        assert not any(Path(p).parent.exists() for p in bootstrap_record.read_text().splitlines())
         assert (stable_target / ".oms-generations-v2/channel").read_text().strip() == "stable"
         damaged = home / f"{shell}-damaged"
         damaged.mkdir()
@@ -117,8 +141,10 @@ if [ -n "$status" ]; then printf 200; fi
         assert len(requests.read_text().splitlines()) == 2, failed
         unsupported = home / f"{shell}-false-success"
         package(coordinator.replace('mkdir "$5"\nmkdir', 'printf "OMS-MANAGED-INSTALL/2 nightly\\n"; exit 0\nmkdir "$5"\nmkdir'))
+        bootstrap_record.write_text("")
         result = run(OMS_INSTALL_DIR=str(unsupported))
         assert result.returncode != 0 and not unsupported.exists()
+        assert not any(Path(p).parent.exists() for p in bootstrap_record.read_text().splitlines())
         default_home = home / f"{shell}-fresh-home"
         default_home.mkdir()
         default_env = dict(env, HOME=str(default_home))
@@ -129,4 +155,31 @@ if [ -n "$status" ]; then printf 200; fi
         assert default.returncode == 0, default
         assert (default_home / ".oms-managed/.oms-generations-v2/channel").read_text().strip() == "stable"
         assert not (default_home / ".local/bin/oms").exists()
-        print(f"{shell}: managed installer dispatch/refusal passed")
+        assert not list(default_home.glob(".oms-bootstrap.*"))
+        print(f"{shell}: managed installer dispatch/refusal and non-executable download-area placement passed")
+
+    # Native noexec check on a disposable mount only if available; never
+    # remount or change machine permissions. Most macOS runners lack this mount.
+    if platform.system() == "Linux" and os.access("/dev/shm", os.W_OK):
+        with tempfile.TemporaryDirectory(prefix="oms-noexec-", dir="/dev/shm") as mount:
+            native = Path(mount)
+            probe = native / "exec-probe"
+            probe.write_text("#!/bin/sh\nexit 0\n")
+            probe.chmod(0o700)
+            try:
+                subprocess.run([probe], check=True, capture_output=True)
+            except PermissionError:
+                target = home / "native-noexec-target"
+                package(coordinator)
+                bootstrap_record.write_text("")
+                result = run(TMPDIR=str(native), FIXTURE_DOWNLOAD_TMP=str(native),
+                             OMS_INSTALL_DIR=str(target))
+                assert result.returncode == 0, result
+                assert (target / ".oms-generations-v2/channel").read_text().strip() == "nightly"
+                assert not any(Path(p).parent.exists() for p in bootstrap_record.read_text().splitlines())
+                assert set(native.iterdir()) == {probe}
+                print("native Linux noexec mount installer passed")
+            else:
+                print("native noexec mount unavailable; placement fixture passed without remounting")
+    else:
+        print("native noexec mount unavailable; placement fixture passed without remounting")

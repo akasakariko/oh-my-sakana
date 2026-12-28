@@ -78,8 +78,10 @@ base="https://github.com/$repo/releases/latest/download"
 
 tmp="$(mktemp -d)"
 stage=
+bootstrap_stage=
 cleanup() {
   if [ -n "$stage" ]; then rm -rf "$stage"; fi
+  if [ -n "$bootstrap_stage" ]; then rm -rf "$bootstrap_stage"; fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -123,22 +125,34 @@ fi
     shasum -a 256 -c "$asset.sha256"
   fi
   # Copy only the named bytes; no archive-supplied symlink is created.
-  tar -xOzf "$asset" "$binary" > "$binary"
-  chmod 700 "$binary"
+  tar -xOzf "$asset" "$binary" > payload
 )
 if [ -n "$explicit$eligible_default" ]; then
-  version_output=$("$tmp/oms" --version </dev/null)
+  if [ -n "$explicit" ]; then managed_dir="$install_dir"; else managed_dir="$default_managed"; fi
+  case "$managed_dir" in
+    /*) ;;
+    *) managed_dir="$(pwd -P)/$managed_dir" ;;
+  esac
+  require_new "$managed_dir"
+  # TMPDIR may be noexec. Move only the verified bytes into an owned private
+  # sibling of the future installation, never create the actual target here.
+  # The managed coordinator independently verifies this bootstrap's bytes.
+  managed_parent=$(CDPATH= cd -P "$(dirname "$managed_dir")" && pwd -P)
+  bootstrap_stage=$(mktemp -d "$managed_parent/.oms-bootstrap.XXXXXXXX")
+  install -m 0755 "$tmp/payload" "$bootstrap_stage/oms"
+  require_new "$managed_dir"
+  bootstrap="$bootstrap_stage/oms"
+  version_output=$("$bootstrap" --version </dev/null)
   if ! printf '%s\n' "$version_output" | LC_ALL=C grep -Eq '^oms (0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' ||
      [ "$(printf '%s' "$version_output" | tr -cd '\n' | wc -c)" -ne 0 ]; then
     echo "oms: invalid Stable bootstrap identity" >&2
     exit 1
   fi
   version="${version_output#oms }"
-  if probe=$("$tmp/oms" --oms-managed-probe-v2 "$version" </dev/null 2>/dev/null); then
+  if probe=$("$bootstrap" --oms-managed-probe-v2 "$version" </dev/null 2>/dev/null); then
     [ "$probe" = "OMS-MANAGED/2 $version" ] || { echo "oms: invalid managed bootstrap reply" >&2; exit 1; }
-    if [ -n "$explicit" ]; then managed_dir="$install_dir"; else managed_dir="$default_managed"; fi
     require_new "$managed_dir"
-    if ! result=$("$tmp/oms" __managed-install-v2 --channel "$channel" --target "$managed_dir" </dev/null); then
+    if ! result=$("$bootstrap" __managed-install-v2 --channel "$channel" --target "$managed_dir" </dev/null); then
       echo "oms: managed installation refused" >&2
       exit 1
     fi
@@ -177,7 +191,7 @@ fi
 # Stage on the installation filesystem (TMPDIR may be mounted noexec).
 # Probe under the final executable name, including for the legacy archive.
 stage=$(mktemp -d "$install_dir/.oms-install.XXXXXXXX")
-install -m 0755 "$tmp/$binary" "$stage/oms"
+install -m 0755 "$tmp/payload" "$stage/oms"
 if ! candidate_version=$("$stage/oms" --version </dev/null); then
   echo "oms: candidate failed its --version check; nothing was installed" >&2
   exit 1
