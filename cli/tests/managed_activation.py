@@ -112,6 +112,13 @@ def exercise(root, server, packages, asset):
         assert (p.returncode != 0) == fail, (args, p.returncode, p.stdout, p.stderr)
         return p.stdout + p.stderr
 
+    # Both real channel names parse, but an ordinary unmanaged binary
+    # refuses the mutating request without consulting any release server.
+    original_bootstrap = digest(bootstrap)
+    for channel in ("stable", "nightly"):
+        server.requests.clear()
+        assert "--channel requires --check" in run(bootstrap, "update", "--channel", channel, fail=True)
+        assert not server.requests and digest(bootstrap) == original_bootstrap
     result = run(bootstrap, "__managed-install-v2", "--channel", "stable", "--target", target)
     assert "OMS-MANAGED-INSTALL/2 stable" in result, result
     oms = target / "oms"

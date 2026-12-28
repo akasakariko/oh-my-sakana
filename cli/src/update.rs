@@ -1267,16 +1267,15 @@ mod channel_cli_tests {
     use clap::{Parser as _, error::ErrorKind};
 
     #[test]
-    fn unknown_or_mutating_channel_requests_are_rejected_by_clap() {
+    fn reject_unknown_channels_but_leave_valid_switch_admission_to_the_install() {
+        for (name, expected) in [("stable", Channel::Stable), ("nightly", Channel::Nightly)] {
+            let cli =
+                crate::cli::Cli::try_parse_from(["oms", "update", "--channel", name]).unwrap();
+            assert!(matches!(cli.command, Some(crate::cli::Command::Update {
+                check: false, channel: Some(actual), verify_metadata: false,
+            }) if actual == expected));
+        }
         for (args, kind) in [
-            (
-                vec!["--channel", "stable"],
-                ErrorKind::MissingRequiredArgument,
-            ),
-            (
-                vec!["--channel", "nightly"],
-                ErrorKind::MissingRequiredArgument,
-            ),
             (
                 vec!["--check", "--channel", "Nightly"],
                 ErrorKind::InvalidValue,
