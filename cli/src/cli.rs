@@ -215,7 +215,7 @@ pub enum Command {
         /// Show update status without installing; Nightly-stamped builds query Nightly metadata by default.
         #[arg(long)]
         check: bool,
-        /// Select a channel (managed installs only), or use --check to query without changes.
+        /// With --check: Inspect latest metadata for this channel without switching, downloading, or installing. Otherwise switch channels (managed installs only).
         #[arg(long, value_enum)]
         channel: Option<crate::update::Channel>,
         /// Inspect official artifact identities without downloading bytes or switching.
@@ -459,10 +459,14 @@ mod tests {
             Some(Path::new("/config/mcp.toml"))
         );
         assert!(parse(&["exec", "hello"]).mcp_profile.is_none());
-        assert!(
-            Cli::try_parse_from(["oms", "exec", "--bare", "--mcp-profile", "/config/mcp.toml"])
-                .is_err()
-        );
+        assert!(Cli::try_parse_from([
+            "oms",
+            "exec",
+            "--bare",
+            "--mcp-profile",
+            "/config/mcp.toml"
+        ])
+        .is_err());
         assert!(Cli::try_parse_from(["oms", "exec", "--mcp-profile-sha256", "bad"]).is_err());
     }
 
@@ -716,33 +720,29 @@ mod tests {
             }) => assert_eq!(rust_sdk_path, Some(PathBuf::from("sdk/rust"))),
             other => panic!("expected Module New with Rust SDK path, got {other:?}"),
         }
-        assert!(
-            try_parse(&[
-                "module",
-                "new",
-                "@me/guard",
-                "--kind",
-                "middleware",
-                "--language",
-                "rust",
-                "--hooks",
-                "model.before_call",
-                "--register"
-            ])
-            .is_err()
-        );
-        assert!(
-            try_parse(&[
-                "module",
-                "new",
-                "@me/guard",
-                "--kind",
-                "middleware",
-                "--hooks",
-                "model.before_call"
-            ])
-            .is_err()
-        );
+        assert!(try_parse(&[
+            "module",
+            "new",
+            "@me/guard",
+            "--kind",
+            "middleware",
+            "--language",
+            "rust",
+            "--hooks",
+            "model.before_call",
+            "--register"
+        ])
+        .is_err());
+        assert!(try_parse(&[
+            "module",
+            "new",
+            "@me/guard",
+            "--kind",
+            "middleware",
+            "--hooks",
+            "model.before_call"
+        ])
+        .is_err());
         assert!(matches!(
             parse(&[
                 "module",
