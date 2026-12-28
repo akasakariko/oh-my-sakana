@@ -161,11 +161,9 @@ impl OfficialMetadataClient {
         .context("timed out inspecting official OMS candidate metadata")?
     }
 
-    #[cfg(test)]
-    pub(in crate::update) async fn resolve_channel_fixture(
-        &self,
-        channel: Channel,
-    ) -> Result<SelectedRelease> {
+    /// Production fixed-origin resolver used by the managed installer and
+    /// updater; the returned descriptor grants no file publication rights.
+    pub(in crate::update) async fn resolve_for(&self, channel: Channel) -> Result<SelectedRelease> {
         if channel == Channel::Stable {
             return self.resolve_stable().await;
         }
@@ -178,6 +176,14 @@ impl OfficialMetadataClient {
             download_root: self.download_root.clone(),
             official_release_id: Some(id),
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::update) async fn resolve_channel_fixture(
+        &self,
+        channel: Channel,
+    ) -> Result<SelectedRelease> {
+        self.resolve_for(channel).await
     }
 
     pub(in crate::update) fn asset_client(&self) -> &reqwest::Client {

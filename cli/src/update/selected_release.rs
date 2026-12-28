@@ -242,6 +242,40 @@ impl DownloadedRelease {
             .await
     }
 
+    /// Verify and stage a selected official member outside any installed target.
+    /// Neither the target directory nor its receipt is created here. The caller
+    /// must not invoke publication until it has checked the role contract and
+    /// acquired the appropriate namespace and process locks.
+    #[cfg(unix)]
+    pub(super) async fn staged_official<T>(
+        self,
+        dir: &Path,
+        metadata_client: &OfficialMetadataClient,
+        snapshot: OfficialSnapshot,
+        admit: impl FnOnce(&Path, &OfficialMemberProof<'_>) -> Result<T>,
+    ) -> Result<T> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let verified = snapshot.verify_download(&self)?;
+        let package = ReleaseArchive {
+            name: &self.asset.name,
+            checksum: &self.checksum,
+            bytes: &self.bytes,
+        };
+        let checked = package.check()?;
+        let stage = tempfile::Builder::new()
+            .prefix(".oms-update-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir)?;
+        let path = stage.path().join(EXE_NAME);
+        let member = checked.extract_managed(&path)?;
+        // The caller probes a role; no untrusted, arbitrary member may run until
+        // the API identity, checksums, extraction and final recheck pass.
+        let rechecked = verified.recheck(metadata_client).await?;
+        let proof = rechecked.member_proof(&self.asset.release, &member)?;
+        admit(&path, &proof)
+    }
+
     #[cfg(unix)]
     async fn install_official_bound(
         self,
