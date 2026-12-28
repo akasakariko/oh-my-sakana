@@ -141,7 +141,7 @@ async fn latest_nightly(
         .map(|r| r.0)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) async fn strict_nightly_identity(
     client: &reqwest::Client,
     root: &str,

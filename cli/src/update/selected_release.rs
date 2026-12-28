@@ -103,6 +103,7 @@ impl DownloadedRelease {
         snapshot: OfficialSnapshot,
         admit: impl FnOnce(&Path, &OfficialMemberProof<'_>) -> Result<T>,
     ) -> Result<T> {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         let verified = snapshot.verify_download(&self)?;
@@ -112,10 +113,13 @@ impl DownloadedRelease {
             bytes: &self.bytes,
         };
         let checked = package.check()?;
-        let stage = tempfile::Builder::new()
-            .prefix(".oms-update-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(dir)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".oms-update-");
+        #[cfg(unix)]
+        builder.permissions(fs::Permissions::from_mode(0o700));
+        // Windows callers must supply their pinned, current-user/SYSTEM-only
+        // NTFS directory; tempdir inherits its protected DACL.
+        let stage = builder.tempdir_in(dir)?;
         let path = stage.path().join(EXE_NAME);
         let member = checked.extract_managed(&path)?;
         // The caller probes a role; no untrusted, arbitrary member may run until

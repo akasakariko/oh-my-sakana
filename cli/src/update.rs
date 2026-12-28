@@ -61,11 +61,11 @@ fn describe_release(release: Option<&str>) -> &'static str {
 mod managed_control;
 #[cfg(unix)]
 mod managed_entry;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod managed_receipt;
 #[cfg(unix)]
 mod managed_v2;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod member_identity;
 #[cfg(unix)]
 pub(crate) fn managed_entrypoint() -> Result<bool> {
@@ -108,9 +108,9 @@ pub(crate) fn managed_entrypoint() -> Result<bool> {
 }
 #[cfg(unix)]
 mod managed_dir;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod selected_release;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const RELEASES: &str = "https://api.github.com/repos/akasakariko/oh-my-sakana/releases";
 mod releases;
 pub use releases::Channel;
@@ -381,7 +381,7 @@ async fn fetch_response(
 
 // Strict managed transport diagnostics suppress reqwest's redirected URL
 // and source chain (CDN query parameters may be short-lived credentials).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn fetch_official(
     client: &reqwest::Client,
     url: &str,
@@ -784,20 +784,20 @@ fn replace_binary(staged: &Path, exe: &Path) -> Result<()> {
 
 /// Copy a single regular file to a path we choose. Never unpack archive
 /// paths, links or permission bits into the user's installation directory.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct ReleaseArchive<'a> {
     name: &'a str,
     checksum: &'a [u8],
     bytes: &'a [u8],
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct CheckedArchive<'a> {
     name: &'a str,
     bytes: &'a [u8],
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl<'a> ReleaseArchive<'a> {
     fn check(self) -> Result<CheckedArchive<'a>> {
         let ReleaseArchive {
@@ -805,12 +805,21 @@ impl<'a> ReleaseArchive<'a> {
             checksum,
             bytes: archive,
         } = self;
-        let mut fields = std::str::from_utf8(checksum)?.split_ascii_whitespace();
-        let expected = fields.next().context("missing SHA-256 checksum")?;
+        let record = checksum
+            .strip_suffix(b"\r\n")
+            .or_else(|| checksum.strip_suffix(b"\n"))
+            .unwrap_or(checksum);
+        let digest = record.get(..64).context("missing SHA-256 checksum")?;
+        let rest = record.get(64..).context("missing SHA-256 checksum")?;
         ensure!(
-            fields.next() == Some(name) && fields.next().is_none(),
+            digest.iter().all(u8::is_ascii_hexdigit)
+                && rest
+                    .strip_prefix(b"  ")
+                    .or_else(|| rest.strip_prefix(b" *"))
+                    == Some(name.as_bytes()),
             "expected a SHA-256 checksum for {name}"
         );
+        let expected = std::str::from_utf8(digest)?;
         ensure!(
             expected.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(archive))),
             "SHA-256 mismatch for {name}"
@@ -823,19 +832,27 @@ impl<'a> ReleaseArchive<'a> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl CheckedArchive<'_> {
     fn extract_managed(&self, staged: &Path) -> Result<member_identity::MemberIdentity> {
-        ensure!(
-            self.name.ends_with(".tar.gz"),
-            "expected Unix OMS tar release"
-        );
-        extract_tar_gz_with(
-            self.bytes,
-            staged,
-            member_identity::MemberIdentity::copy_member,
-        )
-        .context("invalid OMS release archive")
+        let extract = if self.name.ends_with(".zip") {
+            extract_zip_with(
+                self.bytes,
+                staged,
+                member_identity::MemberIdentity::copy_member,
+            )
+        } else {
+            ensure!(
+                self.name.ends_with(".tar.gz"),
+                "expected an OMS platform release"
+            );
+            extract_tar_gz_with(
+                self.bytes,
+                staged,
+                member_identity::MemberIdentity::copy_member,
+            )
+        };
+        extract.context("invalid OMS release archive")
     }
 }
 
@@ -889,6 +906,19 @@ fn extract_tar_gz_with<T>(
 /// file named `oms.exe` is accepted; sizes and CRC come from the central
 /// directory, archive paths are never used as filesystem paths.
 fn extract_zip(archive: &[u8], staged: &Path) -> Result<()> {
+    extract_zip_with(archive, staged, |member, output, _| {
+        Ok((io::copy(member, output)?, ()))
+    })
+}
+
+// Feed the authenticated member writer directly from the sole bounded ZIP
+// entry. CRC and member SHA are calculated in this same read, never from a
+// reopened path which might no longer name the selected member.
+fn extract_zip_with<T>(
+    archive: &[u8],
+    staged: &Path,
+    copy: impl FnOnce(&mut dyn Read, &mut dyn Write, u64) -> Result<(u64, T)>,
+) -> Result<T> {
     fn u16_at(bytes: &[u8], offset: usize) -> Result<u16> {
         Ok(u16::from_le_bytes(
             bytes
@@ -925,6 +955,8 @@ fn extract_zip(archive: &[u8], staged: &Path) -> Result<()> {
         archive.get(cd..cd + 4) == Some(b"PK\x01\x02"),
         "invalid zip central directory"
     );
+    let flags = u16_at(archive, cd + 8)?;
+    ensure!(flags & 1 == 0, "encrypted OMS zip entry");
     let method = u16_at(archive, cd + 10)?;
     let crc = u32_at(archive, cd + 16)?;
     let compressed = u32_at(archive, cd + 20)? as usize;
@@ -941,32 +973,55 @@ fn extract_zip(archive: &[u8], staged: &Path) -> Result<()> {
         archive.get(local..local + 4) == Some(b"PK\x03\x04"),
         "invalid zip local header"
     );
-    let data_start =
-        local + 30 + u16_at(archive, local + 26)? as usize + u16_at(archive, local + 28)? as usize;
+    let local_name = u16_at(archive, local + 26)? as usize;
+    ensure!(
+        u16_at(archive, local + 6)? == flags
+            && u16_at(archive, local + 8)? == method
+            && archive.get(local + 30..local + 30 + local_name) == Some(b"oms.exe"),
+        "zip local member does not match selected entry"
+    );
+    let data_start = local + 30 + local_name + u16_at(archive, local + 28)? as usize;
+    ensure!(
+        data_start.checked_add(compressed).is_some_and(|end| end <= cd),
+        "zip member overlaps central directory"
+    );
     let data = archive
         .get(data_start..data_start + compressed)
         .context("truncated zip entry data")?;
 
-    let mut file = fs::File::create_new(staged)?;
-    let written = match method {
-        0 => io::copy(&mut io::Cursor::new(data), &mut file)?,
-        8 => io::copy(
-            &mut flate2::read::DeflateDecoder::new(data).take(MAX_BINARY + 1),
-            &mut file,
-        )?,
+    let source: Box<dyn Read + '_> = match method {
+        0 => Box::new(io::Cursor::new(data)),
+        8 => Box::new(flate2::read::DeflateDecoder::new(data)),
         _ => bail!("unsupported zip compression method {method}"),
     };
+    let mut reader = ZipCrcReader {
+        source: source.take(MAX_BINARY + 1),
+        state: !0,
+        table: crc32_table(),
+    };
+    let mut file = fs::File::create_new(staged)?;
+    let (written, evidence) = copy(&mut reader, &mut file, size)?;
     ensure!(written == size, "incomplete OMS binary");
+    ensure!(!reader.state == crc, "zip CRC mismatch for oms.exe");
     file.sync_all()?;
-    drop(file);
-    ensure!(
-        crc32(&fs::read(staged)?) == crc,
-        "zip CRC mismatch for oms.exe"
-    );
-    Ok(())
+    Ok(evidence)
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+struct ZipCrcReader<R> {
+    source: R,
+    state: u32,
+    table: [u32; 256],
+}
+
+impl<R: Read> Read for ZipCrcReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.source.read(buf)?;
+        self.state = crc32_update(self.state, &buf[..n], &self.table);
+        Ok(n)
+    }
+}
+
+fn crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     for (i, entry) in table.iter_mut().enumerate() {
         let mut value = i as u32;
@@ -979,11 +1034,19 @@ fn crc32(bytes: &[u8]) -> u32 {
         }
         *entry = value;
     }
-    let mut crc = !0u32;
+    table
+}
+
+fn crc32_update(mut crc: u32, bytes: &[u8], table: &[u32; 256]) -> u32 {
     for &byte in bytes {
         crc = table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+#[cfg(test)]
+fn crc32(bytes: &[u8]) -> u32 {
+    !crc32_update(!0, bytes, &crc32_table())
 }
 
 /// Check that the candidate starts and reports the version from the tag.
@@ -1478,6 +1541,88 @@ mod tests {
         zip.extend_from_slice(&(cd as u32).to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
         zip
+    }
+
+    #[test]
+    fn managed_zip_proof_binds_selected_member_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("oms.exe");
+        let incumbent = root.path().join("existing.exe");
+        fs::write(&incumbent, b"incumbent")?;
+        let name = "oms-windows-x86_64.zip";
+        let body = b"portable authenticated member";
+        let bytes = stored_zip("oms.exe", body);
+        let checksum = digest(name, &bytes);
+        let package = ReleaseArchive {
+            name,
+            bytes: &bytes,
+            checksum: &checksum,
+        };
+        let identity = package.check()?.extract_managed(&path)?;
+        let expected: [u8; 32] = Sha256::digest(body).into();
+        assert_eq!(identity.parts(), (body.len() as u64, expected));
+        assert_eq!(fs::read(&path)?, body);
+        identity.verify(&mut fs::File::open(&path)?)?;
+        fs::write(&path, b"changed member")?;
+        assert!(identity.verify(&mut fs::File::open(&path)?).is_err());
+        assert_eq!(fs::read(&incumbent)?, b"incumbent");
+
+        // API/package could truthfully describe malformed ZIP bytes; CRC,
+        // exact local header and bounded member extraction still must reject.
+        let mut corrupt = bytes;
+        let at = 30 + "oms.exe".len();
+        corrupt[at] ^= 1;
+        let checksum = digest(name, &corrupt);
+        let bad = ReleaseArchive {
+            name,
+            bytes: &corrupt,
+            checksum: &checksum,
+        };
+        assert!(
+            bad.check()?
+                .extract_managed(&root.path().join("invalid.exe"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&incumbent)?, b"incumbent");
+        Ok(())
+    }
+
+    #[test]
+    fn managed_sidecars_accept_only_one_exact_named_record() -> Result<()> {
+        let name = "oms-windows-x86_64.zip";
+        let bytes = stored_zip("oms.exe", b"fixture");
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        for suffix in ["", "\n", "\r\n"] {
+            for marker in ["  ", " *"] {
+                let checksum = format!("{hash}{marker}{name}{suffix}");
+                ReleaseArchive {
+                    name,
+                    bytes: &bytes,
+                    checksum: checksum.as_bytes(),
+                }
+                .check()?;
+            }
+        }
+        for checksum in [
+            format!("{hash}\n{name}\n"),
+            format!("{hash}\t{name}"),
+            format!("{hash} {name}"),
+            format!("{hash}   {name}"),
+            format!("{hash}  {name}\n\n"),
+            format!("{hash}  {name} suffix"),
+            format!("{}  {name}", "z".repeat(64)),
+        ] {
+            assert!(
+                ReleaseArchive {
+                    name,
+                    bytes: &bytes,
+                    checksum: checksum.as_bytes(),
+                }
+                .check()
+                .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]
