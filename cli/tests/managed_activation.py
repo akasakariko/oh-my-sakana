@@ -62,6 +62,10 @@ class API(QuietHandler):
                 return self.send_error(404)
             if server.refuse == item.name:
                 return self.send_error(503)
+            if server.hold == item.name:
+                server.arrived.set()
+                if not server.release_gate.wait(25):
+                    return self.send_error(503)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(item.stat().st_size))
@@ -81,7 +85,8 @@ class API(QuietHandler):
 
 def exercise(root, server, packages, asset):
     server.rows, server.files, server.requests = {}, {}, []
-    server.nightly, server.refuse = N1, None
+    server.nightly, server.refuse, server.hold = N1, None, None
+    server.arrived, server.release_gate = threading.Event(), threading.Event()
 
     def add(version, folder, rid):
         row = dict(id=rid, tag_name="v" + version, draft=False, prerelease=version != STABLE, assets=[])
@@ -149,6 +154,29 @@ def exercise(root, server, packages, asset):
     run(oms, "update", "--channel", "nightly", fail=True)
     assert record.read_bytes() == prior and run(oms, "--version").strip() == "oms " + STABLE
     server.refuse = None
+    # Change only the recorded config namespace identity while a genuine
+    # update has already captured its prior generation and is awaiting bytes.
+    config_id = gens / "config-id"
+    good_id = config_id.read_bytes()
+    server.hold = asset
+    proc = subprocess.Popen([str(oms), "update", "--channel", "nightly"],
+                            cwd=home, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert server.arrived.wait(30), "candidate never reached the held download"
+        config_id.write_bytes(b"damaged binding\n")
+        server.hold = None
+        server.release_gate.set()
+        out, err = proc.communicate(timeout=90)
+        assert proc.returncode and "configuration namespace changed" in out + err, (out, err)
+        assert record.read_bytes() == prior
+    finally:
+        server.hold = None
+        server.release_gate.set()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        config_id.write_bytes(good_id)
+    assert run(oms, "--version").strip() == "oms " + STABLE
     # Valid official-shaped metadata and checksums, but no managed protocol.
     # The old standalone process can answer --version; no installer should
     # publish this incompatible worker or advance the current receipt.

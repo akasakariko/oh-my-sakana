@@ -122,6 +122,7 @@ impl Install {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(e) => return Err(e.into()),
             }
+            File::open(parent)?.sync_all()?;
         }
         let home = fs::canonicalize(&home)?;
         super::unix_runtime::checked_install_dir(&home)?;
@@ -150,16 +151,8 @@ impl Install {
     pub(super) fn open(root: &Path) -> Result<Self> {
         let mut s = Self::paths(root, false)?;
         private_dir(s.state.parent().context("missing state parent")?)?;
-        let identified = private_dir(&s.state)?;
+        private_dir(&s.state)?;
         s.state_guard = Some(File::open(&s.state)?);
-        let mut id = String::new();
-        file(&s.gens.join("config-id"))?
-            .take(129)
-            .read_to_string(&mut id)?;
-        ensure!(
-            id == format!("{}:{}\n", identified.dev(), identified.ino()),
-            "OMS configuration namespace changed"
-        );
         s.revalidate()?;
         Ok(s)
     }
@@ -235,6 +228,15 @@ impl Install {
             fs::read_link(self.root.join("oms"))? == Path::new(COORDINATOR),
             "invalid OMS public coordinator link"
         );
+        let identified = private_dir(&self.state)?;
+        let mut id = String::new();
+        file(&self.gens.join("config-id"))?
+            .take(129)
+            .read_to_string(&mut id)?;
+        ensure!(
+            id == format!("{}:{}\n", identified.dev(), identified.ino()),
+            "OMS configuration namespace changed"
+        );
         let mut bytes = Vec::new();
         file(&self.gens.join("coordinator.json"))?
             .take(MAX_RECORD + 1)
@@ -303,9 +305,20 @@ impl Install {
     }
     pub(super) fn remove_own_unpublished_config(&self) {
         // Called only for a freshly created, still-unpublished namespace.
-        let _ = fs::remove_file(self.state.join("active.json"));
-        let _ = fs::remove_file(self.state.join("writer"));
-        let _ = fs::remove_dir(&self.state);
+        let Some(guard) = self.state_guard.as_ref() else {
+            return;
+        };
+        let Ok(pinned) = guard.try_clone() else {
+            return;
+        };
+        let original = cap_std::fs::Dir::from_std_file(pinned);
+        let _ = original.remove_file("active.json");
+        let _ = original.remove_file("writer");
+        if let (Ok(held), Ok(now)) = (guard.metadata(), fs::symlink_metadata(&self.state)) {
+            if (held.dev(), held.ino()) == (now.dev(), now.ino()) {
+                let _ = fs::remove_dir(&self.state);
+            }
+        }
     }
     pub(super) fn worker_root(exe: &Path) -> Option<&Path> {
         let store = exe.parent()?;
