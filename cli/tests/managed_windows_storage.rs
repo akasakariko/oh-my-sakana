@@ -209,7 +209,10 @@ fn only_the_verified_ordinary_image_can_start() {
         fs::read(fixture.0.join("child-ran")).unwrap(),
         b"native fixture actually ran"
     );
+    drop(d);
+    drop(parent);
     fs::hard_link(&dst, fixture.0.join("alias.exe")).unwrap();
+    let d = PinnedDir::open(&fixture.0).unwrap();
     assert!(d.spawn_verified(image, &args, |_| Ok(())).is_err());
 }
 

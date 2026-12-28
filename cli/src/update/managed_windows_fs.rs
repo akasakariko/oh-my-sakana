@@ -48,6 +48,98 @@ struct Rename {
     bytes: u32,
     name: [u16; 1],
 }
+#[repr(C)]
+pub(super) struct IoStatus {
+    status: usize,
+    info: usize,
+}
+#[repr(C)]
+pub(super) struct NtString {
+    length: u16,
+    capacity: u16,
+    data: *const u16,
+}
+#[repr(C)]
+pub(super) struct Object {
+    length: u32,
+    root: Handle,
+    name: *const NtString,
+    flags: u32,
+    security: *mut c_void,
+    qos: *mut c_void,
+}
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSetInformationFile(
+        file: Handle,
+        io: *mut IoStatus,
+        info: *const c_void,
+        len: u32,
+        cls: i32,
+    ) -> i32;
+    fn NtCreateFile(
+        file: *mut Handle,
+        access: u32,
+        object: *const Object,
+        io: *mut IoStatus,
+        allocation: *const i64,
+        attrs: u32,
+        share: u32,
+        disp: u32,
+        options: u32,
+        ea: *const c_void,
+        easize: u32,
+    ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+}
+fn nt(status: i32) -> io::Result<()> {
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ))
+    }
+}
+fn create_private_directory(parent: &File, name: &OsStr, sd: *mut c_void) -> io::Result<File> {
+    use std::os::windows::io::FromRawHandle;
+    component(name)?;
+    let w: Vec<u16> = name.encode_wide().collect();
+    let bytes = u16::try_from(w.len() * 2).map_err(|_| invalid("oversize NT filename"))?;
+    let n = NtString {
+        length: bytes,
+        capacity: bytes,
+        data: w.as_ptr(),
+    };
+    let object = Object {
+        length: size_of::<Object>() as u32,
+        root: parent.as_raw_handle(),
+        name: &n,
+        flags: 0x40,
+        security: sd,
+        qos: std::ptr::null_mut(),
+    };
+    let mut io = IoStatus { status: 0, info: 0 };
+    let mut raw = std::ptr::null_mut();
+    // FILE_CREATE returns the newly created object itself; there is no
+    // create/reopen interval. OPEN_REPARSE_POINT applies to the single leaf.
+    nt(unsafe {
+        NtCreateFile(
+            &mut raw,
+            READ | 0x00100000,
+            &object,
+            &mut io,
+            std::ptr::null(),
+            0,
+            SHARE_READ,
+            2,
+            1 | 0x20 | NO_FOLLOW,
+            std::ptr::null(),
+            0,
+        )
+    })?;
+    Ok(unsafe { File::from_raw_handle(raw) })
+}
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetFinalPathNameByHandleW(file: Handle, path: *mut u16, size: u32, flags: u32) -> u32;
@@ -254,8 +346,7 @@ impl PinnedDir {
     }
     pub(crate) fn create_private_dir(&self, name: &OsStr) -> io::Result<Self> {
         let path = self.child(name)?;
-        security::create_dir(&path)?;
-        let file = checked(options(READ, SHARE_READ).open(&path)?, true)?;
+        let file = checked(security::create_dir(self.dir(), name)?, true)?;
         security::validate(&file, true)?;
         let mut pins = self
             .pins
@@ -322,10 +413,7 @@ impl PinnedDir {
     }
     fn rename_handle(&self, file: &File, name: &OsStr, replace: bool) -> io::Result<()> {
         component(name)?;
-        // SetFileInformationByHandle translates an absolute Win32 name. A non-null
-        // RootDirectory with a relative leaf returns ERROR_INVALID_PARAMETER on
-        // native Windows. Use our already-pinned volume-GUID path.
-        let wide: Vec<_> = self.child(name)?.as_os_str().encode_wide().collect();
+        let wide: Vec<_> = name.encode_wide().collect();
         let offset = offset_of!(Rename, name);
         let needed = size_of::<Rename>().max(offset + (wide.len() + 1) * 2);
         // Vec<usize> provides pointer alignment for FILE_RENAME_INFO and zero
@@ -335,18 +423,22 @@ impl PinnedDir {
         // SAFETY: all header fields and trailing name lie in aligned buf.
         unsafe {
             (*ptr).flags = u32::from(replace);
-            (*ptr).root = std::ptr::null_mut();
+            (*ptr).root = self.dir().as_raw_handle();
             (*ptr).bytes = (wide.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(
                 wide.as_ptr(),
                 buf.as_mut_ptr().cast::<u8>().add(offset).cast(),
                 wide.len(),
             );
-            check(SetFileInformationByHandle(
+            // Native FileRenameInformation (10) accepts a true directory-relative name;
+            // Win32 SetFileInformationByHandle resolves an absolute destination a second time.
+            let mut io = IoStatus { status: 0, info: 0 };
+            nt(NtSetInformationFile(
                 file.as_raw_handle(),
-                3,
+                &mut io,
                 ptr.cast(),
                 needed as u32,
+                10,
             ))
         }
     }

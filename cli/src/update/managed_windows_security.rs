@@ -36,7 +36,6 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentThread() -> Handle;
     fn LocalFree(p: *mut c_void) -> *mut c_void;
-    fn CreateDirectoryW(name: *const u16, attr: *const Attributes) -> i32;
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -168,9 +167,8 @@ impl TokenSid {
     }
 }
 fn with_attributes<T>(
-    path: &Path,
     directory: bool,
-    create: impl FnOnce(*const u16, &Attributes) -> io::Result<T>,
+    create: impl FnOnce(&Attributes) -> io::Result<T>,
 ) -> io::Result<T> {
     let owner = TokenSid::current()?.string()?;
     let flags = if directory { "OICI" } else { "" };
@@ -191,18 +189,19 @@ fn with_attributes<T>(
         sd,
         inherit: 0,
     };
-    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    create(name.as_ptr(), &attr)
+    create(&attr)
 }
-pub(super) fn create_dir(path: &Path) -> io::Result<()> {
-    with_attributes(path, true, |name, attr| {
-        check(unsafe { CreateDirectoryW(name, attr) })
+pub(super) fn create_dir(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+    with_attributes(true, |attr| {
+        super::create_private_directory(parent, name, attr.sd)
     })
 }
 pub(super) fn create_file(path: &Path, access: u32) -> io::Result<File> {
     // CREATE_NEW only. Explicit owner also on an elevated process whose
     // default owner may otherwise be the Administrators group.
-    with_attributes(path, false, |name, attr| {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    with_attributes(false, |attr| {
+        let name = wide.as_ptr();
         let h = unsafe {
             CreateFileW(
                 name,
