@@ -374,6 +374,9 @@ impl PinnedDir {
     pub(crate) fn regular(&self, n: &OsStr) -> io::Result<File> {
         checked(options(READ, SHARE_READ).open(self.child(n)?)?, false)
     }
+    pub(crate) fn require_enrollment_parent(&self) -> io::Result<()> {
+        security::trusted_parent(self.dir())
+    }
     pub(crate) fn require_private(&self) -> io::Result<()> {
         security::validate(self.dir(), true)
     }
@@ -515,6 +518,7 @@ impl PinnedDir {
         stage_id: Id,
         dest: &OsStr,
     ) -> io::Result<()> {
+        self.require_enrollment_parent()?;
         // Concurrent handles on the staged directory are intentionally refused.
         let f = checked(
             options(READ | DELETE, SHARE_READ).open(self.child(stage)?)?,
@@ -530,7 +534,7 @@ impl PinnedDir {
         component(name)?;
         let wide: Vec<_> = name.encode_wide().collect();
         let offset = offset_of!(Rename, name);
-        let needed = size_of::<Rename>().max(offset + (wide.len() + 1) * 2);
+        let needed = size_of::<Rename>() + wide.len() * 2;
         // Vec<usize> provides pointer alignment for FILE_RENAME_INFO and zero
         // initialization incl. the name terminator. Both handles stay live.
         let mut buf = vec![0usize; needed.div_ceil(size_of::<usize>())];

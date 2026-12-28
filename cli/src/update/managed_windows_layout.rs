@@ -54,6 +54,38 @@ pub(super) fn role_path(exe: &Path) -> io::Result<Option<RolePath>> {
         .ok_or_else(|| bad("invalid managed worker filename"))?;
     Ok(Some(RolePath::Worker(root.to_owned(), hash.to_owned())))
 }
+/// Win32 may report the original (including 8.3) spelling of an image. Always
+/// classify the normalized physical filename; never fall back to unmanaged
+/// because an existing managed directory had a different on-disk spelling.
+pub(super) fn physical_role(image: &Path) -> io::Result<Option<RolePath>> {
+    let raw = role_path(image);
+    let physical = std::fs::canonicalize(image)?;
+    let role = role_path(&physical)?;
+    if role.is_none() {
+        if raw?.is_some() {
+            return Err(bad(
+                "reserved OMS entry points outside the managed installation",
+            ));
+        }
+        return Ok(None);
+    }
+    let a = PinnedDir::open(image.parent().ok_or_else(|| bad("image has no parent"))?)?;
+    let b = PinnedDir::open(
+        physical
+            .parent()
+            .ok_or_else(|| bad("resolved image has no parent"))?,
+    )?;
+    let af = a.regular(image.file_name().ok_or_else(|| bad("image has no name"))?)?;
+    let bf = b.regular(
+        physical
+            .file_name()
+            .ok_or_else(|| bad("resolved image has no name"))?,
+    )?;
+    if a.id()? != b.id()? || a.handle_id(&af)? != b.handle_id(&bf)? {
+        return Err(bad("managed executable physical identity changed"));
+    }
+    Ok(role)
+}
 pub(super) struct Layout {
     pub(super) root: PinnedDir,
     pub(super) gens: PinnedDir,

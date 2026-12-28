@@ -283,6 +283,10 @@ fn reopening_the_published_directory_finds_the_same_config_namespace() {
     .unwrap();
     let root = dir.0.join(layout::PUBLIC_DIR);
     let reopened = layout::Layout::open(&root, &cfg.0).unwrap();
+    assert_eq!(
+        PinnedDir::open(reopened.root.path()).unwrap().id().unwrap(),
+        expected
+    );
     assert_eq!(reopened.root.id().unwrap(), expected);
     assert_eq!(reopened.state.id().unwrap(), private_state);
     assert_eq!(
@@ -325,4 +329,62 @@ fn reserved_role_remains_managed_even_when_records_are_missing() {
     assert!(layout::role_path(&fixture.0.join("legacy").join("oms.exe"))
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn immutable_image_publication_and_cleanup_require_the_captured_object() {
+    let fixture = Fixture::new();
+    let dir = PinnedDir::open(&fixture.0).unwrap();
+    let mut tmp = dir.create_payload(OsStr::new("stage.exe")).unwrap();
+    use std::io::Write;
+    tmp.write_all(b"synthetic payload").unwrap();
+    tmp.sync_all().unwrap();
+    let id = dir.handle_id(&tmp).unwrap();
+    drop(tmp);
+    let wrong = dir.id().unwrap();
+    assert!(dir
+        .publish_image(OsStr::new("stage.exe"), OsStr::new("content.exe"), wrong)
+        .is_err());
+    dir.publish_image(OsStr::new("stage.exe"), OsStr::new("content.exe"), id)
+        .unwrap();
+    assert_eq!(dir.image(OsStr::new("content.exe")).unwrap().0, id);
+    let leftover = dir.create_payload(OsStr::new("unused.exe")).unwrap();
+    let leftover_id = dir.handle_id(&leftover).unwrap();
+    drop(leftover);
+    assert!(dir
+        .publish_image(
+            OsStr::new("unused.exe"),
+            OsStr::new("content.exe"),
+            leftover_id
+        )
+        .is_err());
+    assert!(dir.discard_file(OsStr::new("unused.exe"), id).is_err());
+    dir.discard_file(OsStr::new("unused.exe"), leftover_id)
+        .unwrap();
+    assert_eq!(
+        fs::read(fixture.0.join("content.exe")).unwrap(),
+        b"synthetic payload"
+    );
+}
+#[test]
+fn normalized_running_image_name_preserves_reserved_role_without_state() {
+    let fixture = Fixture::new();
+    let p = PinnedDir::open(&fixture.0).unwrap();
+    let root = p
+        .create_private_dir(OsStr::new(layout::PUBLIC_DIR))
+        .unwrap();
+    {
+        let mut f = root.create_payload(OsStr::new("oms.exe")).unwrap();
+        io::copy(
+            &mut File::open(std::env::current_exe().unwrap()).unwrap(),
+            &mut f,
+        )
+        .unwrap();
+    }
+    let exe = fixture.0.join(layout::PUBLIC_DIR).join("oms.exe");
+    assert!(matches!(
+        layout::physical_role(&exe).unwrap(),
+        Some(layout::RolePath::Coordinator(_))
+    ));
+    assert!(layout::Layout::open(exe.parent().unwrap(), &fixture.0).is_err());
 }

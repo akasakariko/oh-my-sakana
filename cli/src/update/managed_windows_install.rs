@@ -3,7 +3,7 @@
 use super::{
     managed_receipt::{BootstrapReceipt, Receipt},
     managed_windows_fs::PinnedDir,
-    managed_windows_layout::{role_path, Layout, RolePath, PUBLIC_DIR},
+    managed_windows_layout::{physical_role, Layout, RolePath, PUBLIC_DIR},
     selected_release::{OfficialMemberProof, OfficialSourceObservation},
     Channel,
 };
@@ -85,7 +85,7 @@ impl Install {
     }
     pub(super) fn confirm_current(&self, exe: &Path) -> Result<Receipt> {
         let r = self.read()?;
-        let Some(RolePath::Worker(root, digest)) = role_path(exe)? else {
+        let Some(RolePath::Worker(root, digest)) = physical_role(exe)? else {
             bail!("not a managed worker");
         };
         ensure!(digest == r.member, "inactive managed worker; restart OMS");

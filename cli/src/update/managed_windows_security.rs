@@ -220,6 +220,12 @@ pub(super) fn create_file(path: &Path, access: u32) -> io::Result<File> {
     })
 }
 pub(super) fn validate(file: &File, directory: bool) -> io::Result<()> {
+    admission(file, directory, false)
+}
+pub(super) fn trusted_parent(file: &File) -> io::Result<()> {
+    admission(file, true, true)
+}
+fn admission(file: &File, directory: bool, parent: bool) -> io::Result<()> {
     let caller = TokenSid::current()?;
     let (mut owner, mut acl, mut sd) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
     let rc = unsafe {
@@ -240,14 +246,17 @@ pub(super) fn validate(file: &File, directory: bool) -> io::Result<()> {
     let _owned = Local(sd);
     if owner.is_null()
         || acl.is_null()
-        || unsafe { EqualSid(owner, caller.sid()) } == 0
+        || (unsafe { EqualSid(owner, caller.sid()) } == 0
+            && !(parent
+                && (unsafe { IsWellKnownSid(owner, 22) } != 0
+                    || unsafe { IsWellKnownSid(owner, 26) } != 0)))
         || unsafe { IsValidAcl(acl) } == 0
     {
         return Err(invalid("managed object has an unexpected owner or DACL"));
     }
     let (mut control, mut revision) = (0, 0);
     check(unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) })?;
-    if directory && control & 0x1000 == 0 {
+    if directory && !parent && control & 0x1000 == 0 {
         return Err(invalid("managed directory inherits its DACL"));
     }
     let mut info = AclSize {
@@ -274,6 +283,9 @@ pub(super) fn validate(file: &File, directory: bool) -> io::Result<()> {
         // ACCESS_ALLOWED_ACE header (4 bytes), mask (4), SID (8+4*N).
         // IsValidAcl checked the ACE extents. Reject unfamiliar ACEs.
         let length = unsafe { ptr::read_unaligned(p.add(2).cast::<u16>()) } as usize;
+        if parent && unsafe { *p } == 1 {
+            continue;
+        } // a deny ACE never grants mutation
         if length < 16 || unsafe { *p } != 0 {
             return Err(invalid("unexpected managed ACE type"));
         }
@@ -288,6 +300,20 @@ pub(super) fn validate(file: &File, directory: bool) -> io::Result<()> {
             return Err(invalid("invalid managed ACE SID"));
         }
         let ours = unsafe { EqualSid(caller.sid(), sid) } != 0;
+        if parent {
+            // Only effective allow ACEs matter for modifying this directory.
+            // Fresh children use a separately supplied protected DACL.
+            const MUTATE: u32 = 0x500d0156; // GENERIC_ALL/WRITE, WRITE_OWNER/DAC, DELETE, WRITE_ATTRIBUTES, DELETE_CHILD, WRITE_EA, ADD_SUBDIR/FILE
+            if flags & 8 == 0
+                && mask & MUTATE != 0
+                && !ours
+                && unsafe { IsWellKnownSid(sid, 22) } == 0
+                && unsafe { IsWellKnownSid(sid, 26) } == 0
+            {
+                return Err(invalid("shared writable OMS installation parent"));
+            }
+            continue;
+        }
         if !ours && unsafe { IsWellKnownSid(sid, 22) } == 0 {
             return Err(invalid("unexpected principal on managed object"));
         }
@@ -299,7 +325,7 @@ pub(super) fn validate(file: &File, directory: bool) -> io::Result<()> {
             owner_rights = true;
         }
     }
-    if !owner_rights {
+    if !parent && !owner_rights {
         return Err(invalid("managed owner has no full inheritable access"));
     }
     Ok(())
