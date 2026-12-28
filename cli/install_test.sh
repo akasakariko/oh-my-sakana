@@ -79,6 +79,7 @@ test_oms_install() {
   # A valid archive and checksum do not prove the candidate can run here.
   # Exercise an actual failed version probe with an existing healthy install.
   cp "$bin/oms" "$home/incumbent"
+  # shellcheck disable=SC2016 # $1 belongs to the generated candidate.
   printf '#!/bin/sh\n[ "$1" = --version ] || exit 42\necho "fixture: candidate version probe failed" >&2\nexit 23\n' > "$home/oms"
   COPYFILE_DISABLE=1 tar -czf "$site/$asset" -C "$home" oms
   echo "$(sha256 "$site/$asset")  $asset" > "$site/$asset.sha256"
