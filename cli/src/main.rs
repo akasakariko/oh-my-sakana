@@ -63,6 +63,8 @@ fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
     sakanacode_core::sandbox::enter()?;
     #[cfg(unix)]
+    if update::managed_entrypoint()? { return Ok(()); }
+    #[cfg(unix)]
     {
         use std::ffi::OsStr;
         let argv: Vec<_> = std::env::args_os().skip(1).collect();

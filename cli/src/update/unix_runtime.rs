@@ -49,6 +49,12 @@ pub(super) fn validate_prepared_parent(path: &Path, pinned: &Dir) -> Result<()> 
     Ok(())
 }
 
+// Validate ownership, no-follow traversal and writable ancestors before a
+// v2 coordinator opens its per-install state or promotes a fresh directory.
+pub(super) fn checked_install_dir(path: &Path) -> Result<()> {
+    walk(path).map(|_| ())
+}
+
 fn walk_checked(
     path: &Path,
     mut inspect: impl FnMut(&Dir, &OsStr, &Dir) -> Result<()>,
