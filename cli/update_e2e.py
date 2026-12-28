@@ -262,7 +262,7 @@ def exercise(work, web, port, stem, asset, requests):
     # The same fixture also checks Nightly doctor guidance using an isolated
     # home and rejecting loopback endpoint, without making a provider request.
     nightly = build(ROOT / "cli/Cargo.toml", NEW + "-nightly.20261226.1")
-    print("Exercise Nightly update, startup and doctor guidance", flush=True)
+    print("Exercise default Nightly metadata check, update refusal, startup and doctor guidance", flush=True)
     subprocess.run([
         sys.executable, "-u", ROOT / "cli/tests/startup_update.py",
         nightly, "--nightly-only",
