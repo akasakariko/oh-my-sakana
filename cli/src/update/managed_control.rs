@@ -17,10 +17,10 @@ use std::{
         fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
-            fs::{OpenOptionsExt, PermissionsExt},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(super) fn no_replace(dir: &File, src: &Path, dest: &Path) -> Result<()> {
@@ -63,6 +63,50 @@ fn current_image() -> Result<File> {
         Ok(File::open(std::env::current_exe()?)?)
     }
 }
+// Check the future published pathname, not the random staging basename.
+// Resolve existing directories by identity, including aliases of ancestors.
+// For a missing config directory, its parent must already exist. An ambiguous
+// Unicode sibling name cannot safely be classified on every Unix filesystem.
+fn checked_config(parent: &Path, leaf: &std::ffi::OsStr) -> Result<PathBuf> {
+    let supplied =
+        sakanacode_core::project_config::global_config_dir().context("no OMS config directory")?;
+    let supplied = std::path::absolute(supplied)?;
+    match fs::symlink_metadata(&supplied) {
+        Ok(_) => {
+            let home = fs::canonicalize(supplied)?;
+            super::managed_dir::checked_install_dir(&home)?;
+            let hm = fs::metadata(&home)?;
+            for a in parent.ancestors() {
+                let m = fs::metadata(a)?;
+                ensure!(
+                    (m.dev(), m.ino()) != (hm.dev(), hm.ino()),
+                    "overlapping install and configuration"
+                );
+            }
+            Ok(home)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let config_leaf = supplied.file_name().context("missing OMS config name")?;
+            let config_parent =
+                fs::canonicalize(supplied.parent().context("missing OMS config parent")?)?;
+            super::managed_dir::checked_install_dir(&config_parent)?;
+            let a = fs::metadata(parent)?;
+            let b = fs::metadata(&config_parent)?;
+            if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+                ensure!(
+                    config_leaf.as_bytes().is_ascii() && leaf.as_bytes().is_ascii(),
+                    "cannot compare Unicode install and config sibling names; choose disjoint parents"
+                );
+                ensure!(
+                    !config_leaf.eq_ignore_ascii_case(leaf),
+                    "overlapping install and configuration"
+                );
+            }
+            Ok(config_parent.join(config_leaf))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 pub(super) async fn fresh(requested: Channel, destination: &Path) -> Result<()> {
     let absolute = std::path::absolute(destination)?;
     let leaf = absolute
@@ -78,6 +122,7 @@ pub(super) async fn fresh(requested: Channel, destination: &Path) -> Result<()> 
             bail!("managed enrollment requires a new directory; existing installs are unchanged")
         }
     }
+    let config = checked_config(&parent, leaf)?;
     let pinned_parent = File::open(&parent)?;
     let tmp = tempfile::Builder::new()
         .prefix(".oms-enroll-")
@@ -109,7 +154,7 @@ pub(super) async fn fresh(requested: Channel, destination: &Path) -> Result<()> 
         Ok((proof.version().clone(), proof.observation()))
     })
     .await?;
-    let install = Install::initialize(tmp.path(), coordinator.0, coordinator.1)?;
+    let install = Install::initialize(tmp.path(), &config, coordinator.0, coordinator.1)?;
     let result = async {
         let selected = api.resolve_for(requested).await?;
         staged(tmp.path(), &api, selected, |src, proof| {

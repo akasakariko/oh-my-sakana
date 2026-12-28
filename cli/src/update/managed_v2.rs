@@ -111,7 +111,7 @@ pub(super) struct Install {
     state_guard: Option<File>,
 }
 impl Install {
-    fn paths(root: &Path, create_home: bool) -> Result<Self> {
+    fn paths(root: &Path, create_home: Option<&Path>) -> Result<Self> {
         let rm = private_dir(root)?;
         let gens = root.join(STORE);
         let gm = private_dir(&gens)?;
@@ -120,15 +120,13 @@ impl Install {
         // consults SAKANA_HOME; later commands use the fixed location and the
         // independently recorded dev/inode (config-id) under the install lease.
         let anchor = gens.join("config-home");
-        let home = if create_home {
-            let supplied = sakanacode_core::project_config::global_config_dir()
-                .context("no OMS config directory")?;
+        let home = if let Some(supplied) = create_home {
             if !supplied.try_exists()? {
                 let parent = supplied
                     .parent()
                     .context("no parent of OMS configuration")?;
                 super::managed_dir::checked_install_dir(parent)?;
-                match create_private_dir(&supplied) {
+                match create_private_dir(supplied) {
                     Ok(()) => (),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                     Err(e) => return Err(e.into()),
@@ -184,7 +182,7 @@ impl Install {
         })
     }
     pub(super) fn open(root: &Path) -> Result<Self> {
-        let mut s = Self::paths(root, false)?;
+        let mut s = Self::paths(root, None)?;
         private_dir(s.state.parent().context("missing state parent")?)?;
         private_dir(&s.state)?;
         s.state_guard = Some(File::open(&s.state)?);
@@ -195,11 +193,12 @@ impl Install {
     // collision with an old config namespace is refused, never reclaimed.
     pub(super) fn initialize(
         root: &Path,
+        config: &Path,
         version: Version,
         official: OfficialSourceObservation,
     ) -> Result<Self> {
         create_private_dir(&root.join(STORE))?;
-        let mut s = Self::paths(root, true)?;
+        let mut s = Self::paths(root, Some(config))?;
         let base = s.state.parent().context("missing state parent")?;
         match create_private_dir(base) {
             Ok(()) => (),
@@ -243,7 +242,7 @@ impl Install {
         Ok(s)
     }
     fn revalidate(&self) -> Result<()> {
-        let now = Self::paths(&self.root, false)?;
+        let now = Self::paths(&self.root, None)?;
         ensure!(
             self.state == now.state && self.gens == now.gens,
             "managed OMS path mapping changed"

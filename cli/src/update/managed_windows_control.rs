@@ -15,7 +15,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -79,6 +79,36 @@ fn discard_stage(parent: &PinnedDir, leaf: &str, expected: Id, worker: Option<&s
     parent.discard_empty_dir(n, expected)?;
     Ok(())
 }
+// The reserved public directory is not the temporary enrollment directory.
+// Resolve its actual configuration independently before creating either one.
+fn checked_config(parent: &PinnedDir) -> Result<PathBuf> {
+    let raw = sakanacode_core::project_config::global_config_dir()
+        .context("no OMS user config directory")?;
+    let supplied = std::path::absolute(raw)?;
+    match PinnedDir::open(&supplied) {
+        Ok(home) => {
+            ensure!(
+                parent.id()? != home.id()? && !parent.beneath(&home)?,
+                "overlapping install and user config"
+            );
+            Ok(home.path().to_owned())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let leaf = supplied.file_name().context("missing config name")?;
+            let home_parent =
+                PinnedDir::open(supplied.parent().context("missing config parent")?)?;
+            if parent.id()? == home_parent.id()? {
+                ensure!(
+                    leaf.to_str().is_some_and(str::is_ascii)
+                        && !leaf.eq_ignore_ascii_case(PUBLIC_DIR),
+                    "overlapping or ambiguous install and user config"
+                );
+            }
+            Ok(home_parent.path().join(leaf))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 pub(super) async fn fresh(channel: Channel, dest: &Path) -> Result<()> {
     let target = std::path::absolute(dest)?;
     ensure!(
@@ -95,6 +125,7 @@ pub(super) async fn fresh(channel: Channel, dest: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
         Ok(_) => bail!("refusing to replace an existing OMS install directory"),
     }
+    let config = checked_config(&parent)?;
     let (name, root, id) = private_stage(&parent)?;
     let stagepath = root.path().to_owned();
     let mut namespace: Option<Unpublished> = None;
@@ -133,7 +164,7 @@ pub(super) async fn fresh(channel: Channel, dest: &Path) -> Result<()> {
         staged(&stagepath, &api, selected, |src, proof| {
             let candidate = Receipt::from_proof(1, channel, proof)?;
             possible_worker = Some(candidate.file());
-            let install = Install::initialize(root, version, obs)?;
+            let install = Install::initialize(root, &config, version, obs)?;
             let activated = install.activate(None, src, channel, proof);
             // Drop the staging root/generation handles before exclusive NTFS
             // publication, retaining only the new, disjoint config namespace.

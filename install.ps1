@@ -41,7 +41,7 @@ function Test-ReservedComponent([string]$path) {
     return $false
 }
 function Get-PhysicalDirectory([string]$path) {
-    if (-not ('OmsInstallerPathV2' -as [type])) {
+    if (-not ('OmsInstallerPathV3' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -49,7 +49,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
-public static class OmsInstallerPathV2 {
+public static class OmsInstallerPathV3 {
     [DllImport("kernel32.dll", EntryPoint="CreateFileW", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern SafeFileHandle Open(string path, uint access, uint share,
         IntPtr security, uint disposition, uint flags, IntPtr template);
@@ -58,6 +58,15 @@ public static class OmsInstallerPathV2 {
         CharSet=CharSet.Unicode, SetLastError=true)]
     static extern uint Final(SafeFileHandle handle, StringBuilder path,
         uint capacity, uint flags);
+
+    [DllImport("kernel32.dll", EntryPoint="MoveFileExW", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool MoveFile(string source, string destination, uint flags);
+
+    public static int Move(string source, string destination, bool replace) {
+        // No MOVEFILE_COPY_ALLOWED: publication is a same-volume rename.
+        uint flags = 8 | (replace ? 1u : 0u); // WRITE_THROUGH, optionally REPLACE_EXISTING
+        return MoveFile(source, destination, flags) ? 0 : Marshal.GetLastWin32Error();
+    }
 
     public static string PhysicalDirectory(string path) {
         // FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING,
@@ -78,7 +87,7 @@ public static class OmsInstallerPathV2 {
 }
 '@
     }
-    [OmsInstallerPathV2]::PhysicalDirectory($path)
+    [OmsInstallerPathV3]::PhysicalDirectory($path)
 }
 function Assert-LegacyTarget {
     if (Test-ReservedComponent $installDir) {
@@ -268,22 +277,33 @@ try {
         if (Test-Path -LiteralPath $target -PathType Container) {
             throw "oms: target is a directory: $target"
         }
-        try {
-            Copy-Item -LiteralPath $candidate -Destination $target -Force
-        } catch {
-            # A running oms.exe cannot be overwritten; rename it aside first.
-            $old = "$target.old"
-            if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
-            [IO.File]::Move($target, $old)
-            try {
-                Copy-Item -LiteralPath $candidate -Destination $target -Force
-            } catch {
-                # Never leave the install directory without an oms.exe.
-                Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
-                [IO.File]::Move($old, $target)
-                throw
+        # The candidate has already passed --version on this exact volume.
+        # Do not stream/copy it over the incumbent, even if a read handle
+        # permits in-place writes. Publish a separate file object instead.
+        $hasTarget = Has-Entry $target
+        $errorCode = [OmsInstallerPathV3]::Move($candidate, $target, $hasTarget)
+        if ($errorCode -ne 0) {
+            if (-not $hasTarget -or $errorCode -notin @(5, 32)) {
+                throw [ComponentModel.Win32Exception]::new($errorCode)
+            }
+            # Windows may prohibit replacing a mapped/running image while
+            # allowing its original name to be renamed. Retain that exact
+            # file outside the disposable staging directory.
+            $old = "$target.old-$([Guid]::NewGuid().ToString('N'))"
+            $backupError = [OmsInstallerPathV3]::Move($target, $old, $false)
+            if ($backupError -ne 0) {
+                throw [ComponentModel.Win32Exception]::new($backupError)
+            }
+            $publishError = [OmsInstallerPathV3]::Move($candidate, $target, $false)
+            if ($publishError -ne 0) {
+                $restoreError = [OmsInstallerPathV3]::Move($old, $target, $false)
+                if ($restoreError -ne 0) {
+                    throw "oms: could not publish or restore OMS; original executable retained at $old (Windows errors $publishError/$restoreError)"
+                }
+                throw [ComponentModel.Win32Exception]::new($publishError)
             }
             Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            if (Has-Entry $old) { Write-Host "oms: prior running executable retained at $old" }
         }
     } finally {
         $lock.Dispose()

@@ -23,18 +23,16 @@ pub(super) struct Install {
     layout: Layout,
 }
 impl Install {
-    fn global_config() -> Result<PathBuf> {
-        sakanacode_core::project_config::global_config_dir().context("no OMS user config directory")
-    }
     pub(super) fn initialize(
         root: PinnedDir,
+        config: &Path,
         version: Version,
         official: OfficialSourceObservation,
     ) -> Result<Self> {
         official.validate(&version, "stable")?;
         let bootstrap = serde_json::to_vec(&BootstrapReceipt { version, official })?;
         let root_path = root.path().to_owned();
-        let layout = Layout::initialize(root, &Self::global_config()?, &bootstrap)?;
+        let layout = Layout::initialize(root, config, &bootstrap)?;
         let s = Self {
             root: root_path,
             layout,
