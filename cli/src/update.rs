@@ -52,6 +52,8 @@ mod managed_control;
 #[cfg(unix)]
 mod managed_entry;
 #[cfg(unix)]
+mod managed_receipt;
+#[cfg(unix)]
 mod managed_v2;
 #[cfg(unix)]
 mod member_identity;

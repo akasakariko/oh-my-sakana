@@ -1,14 +1,15 @@
 //! Per-install, coordinator-owned state. Each generation is immutable. The
 //! sole commit point for a switch is replacement of the active receipt; a
 //! staged generation can never change the effective channel by itself.
+pub(super) use super::managed_receipt::Receipt;
 use super::{
     Channel,
+    managed_receipt::{BootstrapReceipt, WORKER_PREFIX},
     member_identity::MemberIdentity,
     selected_release::{OfficialMemberProof, OfficialSourceObservation},
 };
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
-use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
@@ -21,44 +22,6 @@ pub(super) const COORDINATOR: &str = ".oms-coordinator-v2";
 pub(super) const STORE: &str = ".oms-generations-v2";
 const CONFIG: &str = ".oms-channels-v2";
 const MAX_RECORD: u64 = 8192;
-const W: &str = "oms-worker-";
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Receipt {
-    schema: u8,
-    pub(super) generation: u64,
-    pub(super) version: Version,
-    channel: String,
-    member: String,
-    official: OfficialSourceObservation,
-}
-impl Receipt {
-    pub(super) fn channel(&self) -> Result<Channel> {
-        match self.channel.as_str() {
-            "stable" => Ok(Channel::Stable),
-            "nightly" => Ok(Channel::Nightly),
-            _ => bail!("invalid managed OMS channel"),
-        }
-    }
-    fn check(&self) -> Result<()> {
-        ensure!(
-            self.schema == 2
-                && self.generation != 0
-                && self.member.len() == 64
-                && self
-                    .member
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "invalid managed OMS generation"
-        );
-        self.channel()?;
-        self.official.validate(&self.version, &self.channel)
-    }
-    fn file(&self) -> String {
-        format!("{W}{}", self.member)
-    }
-}
 
 fn euid() -> u32 {
     // SAFETY: geteuid does not access Rust memory and takes no arguments.
@@ -142,13 +105,6 @@ impl Drop for NewNamespace {
             remove_unpublished_namespace(&self.directory, &self.path);
         }
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BootstrapReceipt {
-    version: Version,
-    official: OfficialSourceObservation,
 }
 
 pub(super) struct Install {
@@ -364,9 +320,10 @@ impl Install {
     }
     pub(super) fn worker_root(exe: &Path) -> Option<&Path> {
         let store = exe.parent()?;
-        (store.file_name() == Some(OsStr::new(STORE)) && exe.file_name()?.to_str()?.starts_with(W))
-            .then(|| store.parent())
-            .flatten()
+        (store.file_name() == Some(OsStr::new(STORE))
+            && exe.file_name()?.to_str()?.starts_with(WORKER_PREFIX))
+        .then(|| store.parent())
+        .flatten()
     }
 
     pub(super) fn activate(
@@ -387,28 +344,16 @@ impl Install {
                 _ => bail!("refusing to initialize occupied OMS channel state"),
             },
         }
-        let (len, digest) = proof.member().parts();
-        let member = digest
-            .iter()
-            .map(|x| format!("{x:02x}"))
-            .collect::<String>();
+        let (len, _) = proof.member().parts();
         let generation = prior
             .map_or(0, |r| r.generation)
             .checked_add(1)
             .context("OMS generation counter exhausted")?;
-        let candidate = Receipt {
-            schema: 2,
-            generation,
-            version: proof.version().clone(),
-            channel: match proof.channel() {
-                super::unix_transaction::Channel::Stable => "stable",
-                super::unix_transaction::Channel::Nightly => "nightly",
-            }
-            .to_owned(),
-            member,
-            official: proof.observation(),
+        let channel = match proof.channel() {
+            super::unix_transaction::Channel::Stable => Channel::Stable,
+            super::unix_transaction::Channel::Nightly => Channel::Nightly,
         };
-        candidate.check()?;
+        let candidate = Receipt::from_proof(generation, channel, proof)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.gens)?;
         let mut input = file(staged)?;
         let (copied, bytes) = MemberIdentity::copy_member(&mut input, tmp.as_file_mut(), len)?;
