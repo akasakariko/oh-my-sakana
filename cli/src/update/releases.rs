@@ -1,11 +1,11 @@
 //! Explicit metadata-only channel queries. No install path or config writes.
-use super::{latest_version, release_client, CHECK_TIMEOUT, LATEST, RELEASE_VERSION};
-use anyhow::{bail, ensure, Context, Result};
+use super::{CHECK_TIMEOUT, LATEST, RELEASE_VERSION, latest_version, release_client};
+use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use std::{fmt, time::Duration};
 
 const RELEASES: &str = "https://api.github.com/repos/akasakariko/oh-my-sakana/releases";
-const MAX_PAGES: u32 = 32;
+const MAX_REQUESTS: usize = 32;
 const MAX_METADATA: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
@@ -77,12 +77,27 @@ async fn metadata(
     url: &str,
     timeout: Duration,
 ) -> Result<(Vec<u8>, reqwest::header::HeaderMap)> {
+    metadata_if_public(client, url, timeout, false)
+        .await?
+        .context("missing OMS release metadata")
+}
+
+// Only a 404 for an exact tag can mean there is no public release.
+async fn metadata_if_public(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    allow_missing: bool,
+) -> Result<Option<(Vec<u8>, reqwest::header::HeaderMap)>> {
     let mut response = client
         .get(url)
         .timeout(timeout)
         .send()
         .await
         .context("could not request OMS release metadata")?;
+    if allow_missing && response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     ensure!(
         response.status() == reqwest::StatusCode::OK,
         "OMS release metadata HTTP status {}",
@@ -97,11 +112,12 @@ async fn metadata(
         );
         body.extend_from_slice(&chunk);
     }
-    Ok((body, headers))
+    Ok(Some((body, headers)))
 }
 
 #[derive(serde::Deserialize)]
 struct Release {
+    id: Option<u64>,
     tag_name: String,
     draft: bool,
     prerelease: bool,
@@ -112,32 +128,84 @@ async fn latest_nightly(
     root: &str,
     timeout: Duration,
 ) -> Result<Version> {
-    let mut best: Option<Version> = None;
-    for page in 1..=MAX_PAGES {
-        let url = format!("{root}?per_page=20&page={page}");
-        let (body, headers) = metadata(client, &url, timeout).await?;
+    // If GitHub returned the complete catalog in one response, its rows are
+    // sufficient. Never combine offset pages into a write-selection proof:
+    // deleting a row in page one can hide a still-published row in page two.
+    let url = format!("{root}?per_page=20&page=1");
+    let (body, headers) = metadata(client, &url, timeout).await?;
+    let rows: Vec<Release> =
+        serde_json::from_slice(&body).context("invalid GitHub release list")?;
+    ensure!(rows.len() <= 20, "invalid OMS nightly release page length");
+    select_nightly(client, root, timeout, rows, headers, false)
+        .await
+        .map(|r| r.0)
+}
+
+#[cfg(unix)]
+pub(super) async fn strict_nightly_identity(
+    client: &reqwest::Client,
+    root: &str,
+    timeout: Duration,
+) -> Result<(Version, u64)> {
+    let (v, id) = tokio::time::timeout(timeout, async {
+        let (body, headers) =
+            metadata(client, &format!("{root}?per_page=20&page=1"), timeout).await?;
         let rows: Vec<Release> =
             serde_json::from_slice(&body).context("invalid GitHub release list")?;
-        // Numbered pages of twenty only. A larger response is malformed and
-        // must not certify a complete scan.
         ensure!(rows.len() <= 20, "invalid OMS nightly release page length");
-        for release in &rows {
-            let Some(version) = nightly_version(release) else {
-                continue;
-            };
-            if best
-                .as_ref()
-                .is_none_or(|old| version.cmp_precedence(old).is_gt())
-            {
-                best = Some(version);
+        select_nightly(client, root, timeout, rows, headers, true).await
+    })
+    .await
+    .context("timed out checking OMS nightly release")??;
+    Ok((
+        v,
+        id.context("missing selected official OMS release identity")?,
+    ))
+}
+
+async fn select_nightly(
+    client: &reqwest::Client,
+    root: &str,
+    timeout: Duration,
+    rows: Vec<Release>,
+    headers: reqwest::header::HeaderMap,
+    strict: bool,
+) -> Result<(Version, Option<u64>)> {
+    let mut observed = std::collections::HashMap::new();
+    let mut ids = std::collections::HashSet::new();
+    for r in &rows {
+        if let Some(v) = nightly_version(r) {
+            let id = r.id.filter(|i| *i != 0);
+            if strict {
+                let id = id.context("missing selected official OMS release identity")?;
+                ensure!(
+                    !observed.contains_key(&v) && ids.insert(id),
+                    "ambiguous selected OMS nightly release identity"
+                );
             }
-        }
-        if !has_next_page(&headers)? {
-            return best.context("no published OMS nightly release found");
+            observed.insert(v, id);
         }
     }
-    bail!("cannot determine newest nightly within {MAX_PAGES} release pages")
+    let seen = observed.keys().max_by(|a, b| a.cmp_precedence(b));
+    if !has_next_page(&headers)? {
+        let highest = seen.context("no published OMS nightly release found")?;
+        return Ok((highest.clone(), observed[highest]));
+    }
+    let (v, id) = catalog::from_refs(client, root, timeout, seen).await?;
+    if strict {
+        let required = id
+            .filter(|id| *id != 0)
+            .context("missing selected official OMS release identity")?;
+        ensure!(
+            observed.get(&v).is_none_or(|same| *same == Some(required))
+                && (!ids.contains(&required) || observed.get(&v) == Some(&Some(required))),
+            "ambiguous selected OMS nightly release identity"
+        );
+    }
+    Ok((v, id))
 }
+
+mod catalog;
 
 fn has_next_page(headers: &reqwest::header::HeaderMap) -> Result<bool> {
     let mut has_next = false;
@@ -291,7 +359,7 @@ pub(super) fn is_nightly_release_stamp(version: &Version) -> bool {
     nightly_release_stamp_date(version).is_some()
 }
 
-fn is_canonical_nightly(version: &Version) -> bool {
+pub(super) fn is_canonical_nightly(version: &Version) -> bool {
     // Keep remote Nightly selection restricted to actual calendar dates.
     nightly_release_stamp_date(version).is_some_and(is_gregorian_date)
 }
@@ -473,6 +541,7 @@ mod tests {
             ("20261231", true),
         ] {
             let release = Release {
+                id: None,
                 tag_name: format!("v1.2.3-nightly.{date}.1"),
                 draft: false,
                 prerelease: true,
@@ -551,6 +620,28 @@ mod query_tests {
         json!({"tag_name":tag,"draft":draft,"prerelease":prerelease})
     }
 
+    fn tags(names: &[&str]) -> Reply {
+        let refs: Vec<_> = names
+            .iter()
+            .map(|name| json!({"ref":format!("refs/tags/{name}")}))
+            .collect();
+        Reply {
+            request: "/git/matching-refs/tags/v".into(),
+            status: "200 OK",
+            headers: "",
+            body: serde_json::to_vec(&refs).unwrap(),
+        }
+    }
+
+    fn by_tag(tag: &str, status: &'static str, body: serde_json::Value) -> Reply {
+        Reply {
+            request: format!("/releases/tags/{tag}"),
+            status,
+            headers: "",
+            body: serde_json::to_vec(&body).unwrap(),
+        }
+    }
+
     // Only this fixture supplies loopback URLs; the ordinary command uses
     // private fixed origin constants. The listener accepts exactly the
     // expected GET sequence; there is no asset endpoint or remote request.
@@ -609,14 +700,16 @@ mod query_tests {
     }
 
     #[test]
-    fn explicit_channel_is_check_only() -> Result<()> {
+    fn parse_queries_and_managed_switches() -> Result<()> {
         use crate::cli::{Cli, Command};
         for (name, expected) in [("stable", Channel::Stable), ("nightly", Channel::Nightly)] {
             let cli = Cli::try_parse_from(["oms", "update", "--check", "--channel", name])?;
             assert!(
-                matches!(cli.command, Some(Command::Update {check:true,channel:Some(actual)}) if actual==expected)
+                matches!(cli.command, Some(Command::Update {check:true,channel:Some(actual), verify_metadata:false}) if actual==expected)
             );
-            assert!(Cli::try_parse_from(["oms", "update", "--channel", name]).is_err());
+            assert!(
+                matches!(Cli::try_parse_from(["oms", "update", "--channel", name])?.command, Some(Command::Update { check:false, channel:Some(actual), verify_metadata:false }) if actual==expected)
+            );
         }
         assert!(Cli::try_parse_from(["oms", "update", "--check", "--channel", "beta"]).is_err());
         let plain = Cli::try_parse_from(["oms", "update", "--check"])?;
@@ -624,7 +717,8 @@ mod query_tests {
             plain.command,
             Some(Command::Update {
                 check: true,
-                channel: None
+                channel: None,
+                verify_metadata: false
             })
         ));
         let install = Cli::try_parse_from(["oms", "update"])?;
@@ -632,7 +726,8 @@ mod query_tests {
             install.command,
             Some(Command::Update {
                 check: false,
-                channel: None
+                channel: None,
+                verify_metadata: false
             })
         ));
         Ok(())
@@ -654,7 +749,7 @@ mod query_tests {
     }
 
     #[tokio::test]
-    async fn nightly_query_finishes_pages_checks_canonical_tags_and_orders_semver() -> Result<()> {
+    async fn multi_page_query_verifies_highest_canonical_ref_by_semver() -> Result<()> {
         let a = json!([
             row("v99.0.0", false, false),
             row("v99.0.0-nightly.20261225.1", true, true),
@@ -671,11 +766,23 @@ mod query_tests {
         let report = simulate(
             "1.2.0",
             Channel::Nightly,
-            vec![page(1, true, a), page(2, false, b)],
+            vec![
+                page(1, true, a),
+                tags(&[
+                    "v2.0.0-nightly.20261222.9",
+                    "v99.0.0-nightly.20260230.1",
+                    "v2.0.0-nightly.20261222.11",
+                    "v1.99.0-nightly.20261230.70",
+                    "v2.0.0-nightly.20261222.10",
+                ]),
+                by_tag("v2.0.0-nightly.20261222.11", "200 OK", b[0].clone()),
+            ],
         )
         .await?;
-        assert!(report
-            .contains("Requested channel:  nightly\nLatest:    OMS 2.0.0-nightly.20261222.11"));
+        assert!(
+            report
+                .contains("Requested channel:  nightly\nLatest:    OMS 2.0.0-nightly.20261222.11")
+        );
         assert!(report.contains("Installed channel: not verified."));
         assert!(!report.contains("Run `oms update`"));
         Ok(())
@@ -684,26 +791,37 @@ mod query_tests {
     #[tokio::test]
     async fn malformed_or_incomplete_feed_never_falls_back() {
         let rows = json!([row("v2.0.0-nightly.20261222.1", false, true)]);
-        let pages = (1..=MAX_PAGES)
-            .map(|n| page(n, true, rows.clone()))
+        let names: Vec<_> = (1..=MAX_REQUESTS)
+            .map(|n| format!("v2.0.0-nightly.20261222.{n}"))
             .collect();
-        assert!(simulate("1.2.0", Channel::Nightly, pages)
+        let keys: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut replies = vec![page(1, true, rows.clone()), tags(&keys)];
+        replies.extend(
+            keys.iter()
+                .rev()
+                .take(MAX_REQUESTS - 2)
+                .map(|tag| by_tag(tag, "404 Not Found", json!({}))),
+        );
+        assert!(
+            simulate("1.2.0", Channel::Nightly, replies)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cannot determine newest nightly within")
+        );
+        let mut invalid = tags(&[]);
+        invalid.body = b"{}".to_vec();
+        assert!(
+            simulate(
+                "1.2.0",
+                Channel::Nightly,
+                vec![page(1, true, rows), invalid]
+            )
             .await
             .unwrap_err()
             .to_string()
-            .contains("cannot determine newest nightly within"));
-        assert!(simulate(
-            "1.2.0",
-            Channel::Nightly,
-            vec![
-                page(1, true, rows),
-                page(2, false, json!({"error":"malformed page"}))
-            ]
-        )
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("invalid GitHub release list"));
+            .contains("invalid GitHub tag refs")
+        );
         assert!(
             simulate("1.2.0", Channel::Nightly, vec![page(1, false, json!([]))])
                 .await
@@ -718,10 +836,92 @@ mod query_tests {
             stable("v1.3.0+build.1", false, false),
             stable("1.3.0", false, false),
         ] {
-            assert!(simulate("1.2.0", Channel::Stable, vec![reply])
-                .await
-                .is_err());
+            assert!(
+                simulate("1.2.0", Channel::Stable, vec![reply])
+                    .await
+                    .is_err()
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn by_tag_only_skips_missing_or_unpublished_releases() -> Result<()> {
+        const TOP: &str = "v2.0.0-nightly.20261222.11";
+        const NEXT: &str = "v2.0.0-nightly.20261222.10";
+        for reply in [
+            by_tag(TOP, "404 Not Found", json!({})),
+            by_tag(TOP, "200 OK", row(TOP, true, true)),
+            by_tag(TOP, "200 OK", row(TOP, false, false)),
+        ] {
+            let replies = vec![
+                page(1, true, json!([])),
+                tags(&[NEXT, TOP]),
+                reply,
+                by_tag(NEXT, "200 OK", row(NEXT, false, true)),
+            ];
+            let report = simulate("1.2.0", Channel::Nightly, replies).await?;
+            assert!(report.contains(&format!("Latest:    OMS {}", &NEXT[1..])));
+        }
+        for (reply, expected) in [
+            (
+                by_tag(TOP, "200 OK", row(NEXT, true, false)),
+                "unexpected tag",
+            ),
+            (
+                by_tag(TOP, "200 OK", json!({})),
+                "invalid GitHub release by tag",
+            ),
+            (by_tag(TOP, "403 Forbidden", json!({})), "HTTP status 403"),
+            (
+                by_tag(TOP, "429 Too Many Requests", json!({})),
+                "HTTP status 429",
+            ),
+            (
+                by_tag(TOP, "500 Server Error", json!({})),
+                "HTTP status 500",
+            ),
+        ] {
+            let replies = vec![page(1, true, json!([])), tags(&[NEXT, TOP]), reply];
+            let error = simulate("1.2.0", Channel::Nightly, replies)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_changed_tag_catalog_cannot_downgrade_a_seen_release() {
+        const TOP: &str = "v2.0.0-nightly.20261222.11";
+        const NEXT: &str = "v2.0.0-nightly.20261222.10";
+        let observed = || page(1, true, json!([row(TOP, false, true)]));
+        let mut partial = tags(&[TOP]);
+        partial.headers = "Link: <https://never-follow.invalid/partial>; rel=next\r\n";
+        let mut invalid = tags(&[]);
+        invalid.body = serde_json::to_vec(&json!([{"ref":"refs/heads/main"}])).unwrap();
+        for (reply, expected) in [
+            (partial, "incomplete GitHub tag refs"),
+            (invalid, "unexpected GitHub ref namespace"),
+            (tags(&[TOP, TOP]), "duplicate GitHub tag ref"),
+            (tags(&[NEXT]), "GitHub release catalog changed"),
+        ] {
+            let error = simulate("1.2.0", Channel::Nightly, vec![observed(), reply])
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+        let error = simulate(
+            "1.2.0",
+            Channel::Nightly,
+            vec![
+                observed(),
+                tags(&[TOP, NEXT]),
+                by_tag(TOP, "404 Not Found", json!({})),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("GitHub release catalog changed"));
     }
 
     #[tokio::test]
@@ -736,11 +936,13 @@ mod query_tests {
                 headers: "Location: /must-not-follow\r\n",
                 body: Vec::new(),
             };
-            assert!(simulate("1.2.0", channel, vec![reply])
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("HTTP status 302"));
+            assert!(
+                simulate("1.2.0", channel, vec![reply])
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("HTTP status 302")
+            );
         }
     }
 

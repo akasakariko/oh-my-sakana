@@ -22,7 +22,12 @@ asset="$binary-$os-$arch.tar.gz"
 base="https://github.com/$repo/releases/latest/download"
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+stage=
+cleanup() {
+  if [ -n "$stage" ]; then rm -rf "$stage"; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
 
 echo "oms: downloading $asset"
 # Only a missing OMS archive can select the previous release layout.
@@ -49,11 +54,25 @@ curl -fsSL "$base/$asset.sha256" -o "$tmp/$asset.sha256"
   tar -xzf "$asset" "$binary"
 )
 mkdir -p "$install_dir"
-install -m 0755 "$tmp/$binary" "$install_dir/oms"
+if [ -d "$install_dir/oms" ]; then
+  echo "oms: target is a directory: $install_dir/oms" >&2
+  exit 1
+fi
+# Stage on the installation filesystem (TMPDIR may be mounted noexec).
+# Probe under the final executable name, including for the legacy archive.
+stage=$(mktemp -d "$install_dir/.oms-install.XXXXXXXX")
+install -m 0755 "$tmp/$binary" "$stage/oms"
+if ! candidate_version=$("$stage/oms" --version </dev/null); then
+  echo "oms: candidate failed its --version check; nothing was installed" >&2
+  exit 1
+fi
+# Publish the same file we just checked. No second copy can truncate the
+# incumbent if the destination volume runs out of free space.
+mv -f "$stage/oms" "$install_dir/oms"
 
 echo "oms: installed to $install_dir/oms"
 case ":$PATH:" in
   *":$install_dir:"*) ;;
   *) echo "oms: add $install_dir to your PATH" ;;
 esac
-"$install_dir/oms" --version || true
+printf '%s\n' "$candidate_version"

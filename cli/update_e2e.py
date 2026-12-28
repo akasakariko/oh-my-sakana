@@ -38,6 +38,42 @@ def main():
     class Handler(SimpleHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path)
+            if (Path(self.directory) / ".moving-catalog").is_file():
+                # The highest published Nightly is initially row 21. After
+                # the first page, removal of a preceding Stable row moves it
+                # to row 20; it exists throughout both GETs.
+                low = "v0.0.12-nightly.20261226.2"
+                high = "v0.0.12-nightly.20261226.10"
+                future = "v0.0.12-nightly.20261226.11"
+                def release(tag):
+                    return dict(tag_name=tag, draft=False, prerelease=True)
+                headers = {}
+                if self.path == "/releases?per_page=20&page=1":
+                    payload = [release(low)] + [
+                        dict(tag_name=f"v0.0.{n}", draft=False, prerelease=False)
+                        for n in range(19)
+                    ]
+                    headers["Link"] = '<https://api.github.com/releases?page=2>; rel="next"'
+                elif self.path == "/releases?per_page=20&page=2":
+                    payload = []
+                elif self.path == "/git/matching-refs/tags/v":
+                    payload = [{"ref": f"refs/tags/{tag}"} for tag in (low, future, high)]
+                elif self.path == f"/releases/tags/{future}":
+                    self.send_error(404)  # An ordinary Git tag, not a release.
+                    return
+                elif self.path == f"/releases/tags/{high}":
+                    payload = release(high)
+                else:
+                    self.send_error(400)
+                    return
+                data = json.dumps(payload).encode()
+                self.send_response(200)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if (self.path == "/releases?per_page=20&page=1"
                     and (Path(self.directory) / ".redirect-channel-query").is_file()):
                 # Only a synthetic local metadata response; the destination
@@ -197,6 +233,19 @@ def exercise(work, web, port, stem, asset, requests):
     assert requests == ["/releases?per_page=20&page=1"], requests
     assert_query_did_not_write()
 
+    # Identical invocation and scripted catalog on old and fixed code.
+    moving_catalog = web / ".moving-catalog"
+    moving_catalog.touch()
+    try:
+        requests.clear()
+        moving = invoke("update", "--check", "--channel", "nightly")
+        assert "Latest:    OMS 0.0.12-nightly.20261226.10" in moving, (
+            "a continuously published higher Nightly disappeared across list pages",
+            moving, list(requests))
+        assert_query_did_not_write()
+    finally:
+        moving_catalog.unlink()
+
     requests.clear()
     queried = invoke("update", "--check", "--channel", "stable")
     assert "Requested channel:  stable" in queried and f"Latest:    OMS {NEW}" in queried, queried
@@ -267,6 +316,12 @@ def exercise(work, web, port, stem, asset, requests):
         sys.executable, "-u", ROOT / "cli/tests/startup_update.py",
         nightly, "--nightly-only",
     ], cwd=ROOT, check=True, timeout=180)
+    managed_n1 = work / "managed-nightly-1"
+    package(nightly, managed_n1)
+    managed_n2 = work / "managed-nightly-2"
+    package(build(ROOT / "cli/Cargo.toml", NEW + "-nightly.20261226.2"), managed_n2)
+    subprocess.run([sys.executable, "-u", ROOT / "cli/tests/managed_activation.py", asset,
+                    newer, managed_n1, managed_n2], cwd=ROOT, check=True, timeout=480)
     print("Root installer and release-marked updater passed")
 
 

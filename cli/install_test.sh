@@ -75,6 +75,21 @@ test_oms_install() {
   fi
   cmp -s "$home/oms" "$bin/oms" || fail "replaced oms after a bad checksum"
   cmp -s "$home/original" "$bin/sakana" || fail "changed sakana after a bad checksum"
+
+  # A valid archive and checksum do not prove the candidate can run here.
+  # Exercise an actual failed version probe with an existing healthy install.
+  cp "$bin/oms" "$home/incumbent"
+  # shellcheck disable=SC2016 # $1 belongs to the generated candidate.
+  printf '#!/bin/sh\n[ "$1" = --version ] || exit 42\necho "fixture: candidate version probe failed" >&2\nexit 23\n' > "$home/oms"
+  COPYFILE_DISABLE=1 tar -czf "$site/$asset" -C "$home" oms
+  echo "$(sha256 "$site/$asset")  $asset" > "$site/$asset.sha256"
+  status=0
+  HOME="$home" OMS_INSTALL_DIR="$bin" "$shell_path" -s < "$home/install.sh" > "$work/output" 2>&1 || status=$?
+  expect_output "fixture: candidate version probe failed"
+  cmp -s "$home/incumbent" "$bin/oms" || fail "failed version probe replaced working OMS"
+  [ "$status" -ne 0 ] || fail "failed version probe reported a successful install"
+  [ "$("$bin/oms" --version)" = oms ] || fail "incumbent no longer runs"
+  cmp -s "$home/original" "$bin/sakana" || fail "changed unrelated sakana"
 }
 
 prepare_fixtures() {

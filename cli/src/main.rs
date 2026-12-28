@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use sakanacode_core::client::{LlmError, DEFAULT_MODEL};
+use sakanacode_core::client::{DEFAULT_MODEL, LlmError};
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{chatgpt, model_catalog, providers};
@@ -62,6 +62,10 @@ fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
     sakanacode_core::sandbox::enter()?;
+    #[cfg(unix)]
+    if update::managed_entrypoint()? {
+        return Ok(());
+    }
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
     // License notices must be readable offline, even if configuration is broken.
@@ -113,8 +117,15 @@ fn main() -> Result<()> {
                 args.json,
             ));
         }
-        Some(Command::Update { check, channel }) => {
-            return runtime.block_on(update::update(check, channel))
+        Some(Command::Update {
+            check,
+            channel,
+            verify_metadata,
+        }) => {
+            if verify_metadata {
+                return runtime.block_on(update::verify_candidate_metadata(check, channel));
+            }
+            return runtime.block_on(update::update(check, channel));
         }
         Some(Command::Install) => {
             println!("Install OMS with:\n  {}", update::INSTALL_HINT);
@@ -720,7 +731,7 @@ fn resolve_effort(model: &str, requested: Option<&str>) -> (Option<String>, Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{chatgpt_model_sources, resolve_model, unnamed_model, DEFAULT_MODEL};
+    use super::{DEFAULT_MODEL, chatgpt_model_sources, resolve_model, unnamed_model};
 
     #[test]
     fn chatgpt_falls_back_from_unlisted_configured_models() {

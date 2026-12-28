@@ -22,6 +22,8 @@ on:
       - cli/Cargo.lock
       - cli/src/cli.rs
       - cli/src/main.rs
+      - cli/tests/managed_activation.py
+      - cli/src/update/**
       - cli/src/update.rs
       - .github/workflows/install_script.yml
   pull_request:
@@ -193,6 +195,71 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'install.ps1 failed' }
             $oms = Join-Path $binDir 'oms.exe'
             if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'installed version is not 0.0.10' }
+
+            # Literal custom install directories remain supported. A directory
+            # occupying oms.exe is never interpreted as a destination folder.
+            $literalDir = Join-Path $work 'custom [bin]'
+            $env:OMS_INSTALL_DIR = $literalDir
+            & pwsh -NoProfile -File $installer
+            if ($LASTEXITCODE -ne 0) { throw 'literal bracket-path install failed' }
+            $literalExe = Join-Path $literalDir 'oms.exe'
+            if ((& $literalExe --version).Trim() -ne 'oms 0.0.10') { throw 'wrong bracket-path binary' }
+            Remove-Item -LiteralPath $literalExe
+            [IO.Directory]::CreateDirectory($literalExe) | Out-Null
+            $sentinel = Join-Path $literalExe 'keep'
+            [IO.File]::WriteAllText($sentinel, 'untouched')
+            $dirLog = & pwsh -NoProfile -File $installer 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $dirLog -notmatch 'target is a directory') { throw "installer accepted directory target: $dirLog" }
+            if ([IO.File]::ReadAllText($sentinel) -ne 'untouched' -or [IO.Directory]::GetFileSystemEntries($literalExe).Length -ne 1) { throw 'directory target contents changed' }
+            $env:OMS_INSTALL_DIR = $binDir
+
+            # Exercise the rename fallback in a runspace whose Set-Location
+            # differs from the process CWD. The identically named native-CWD
+            # file is a decoy; it and its lock namespace must be untouched.
+            $psRoot = Join-Path $work 'runspace'
+            $nativeRoot = Join-Path $work 'native'
+            $relDir = 'relative [bin]'
+            $liveDir = Join-Path $psRoot $relDir
+            $decoyDir = Join-Path $nativeRoot $relDir
+            [IO.Directory]::CreateDirectory($liveDir) | Out-Null
+            [IO.Directory]::CreateDirectory($decoyDir) | Out-Null
+            $liveTarget = Join-Path $liveDir 'oms.exe'
+            $decoy = Join-Path $decoyDir 'oms.exe'
+            [IO.File]::WriteAllText($liveTarget, 'prior runspace executable')
+            [IO.File]::WriteAllText($decoy, 'unrelated native-CWD file')
+            $scriptPath = Join-Path $work 'relative-dir-reinstall.ps1'
+            @'
+          param($Installer, $PsRoot, $NativeRoot, $RelDir, $LiveTarget)
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $PsRoot
+          [Environment]::CurrentDirectory = $NativeRoot
+          if ((Get-Location).Path -eq [Environment]::CurrentDirectory) { throw 'fixture needs different directories' }
+          $env:OMS_INSTALL_DIR = $RelDir
+          # Deny in-place writes, but permit renaming the old handle aside.
+          $handle = [IO.File]::Open($LiveTarget, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+          try { & $Installer } finally { $handle.Dispose() }
+          '@ | Set-Content -Encoding utf8 -LiteralPath $scriptPath
+            & pwsh -NoProfile -File $scriptPath $installer $psRoot $nativeRoot $relDir $liveTarget
+            if ($LASTEXITCODE -ne 0) { throw 'relative-path fallback failed' }
+            if ((& $liveTarget --version).Trim() -ne 'oms 0.0.10') { throw 'wrong relative installation target' }
+            if ([IO.File]::ReadAllText($decoy) -ne 'unrelated native-CWD file' -or [IO.Directory]::GetFileSystemEntries($decoyDir).Length -ne 1) { throw 'installer wrote into the process-CWD namespace' }
+
+            # This harmless native candidate has a valid archive checksum but
+            # fails its --version probe. A failed reinstall must leave working
+            # OMS byte-for-byte unchanged, not only return a failure status.
+            $originalHash = (Get-FileHash $oms -Algorithm SHA256).Hash
+            $badSource = Join-Path $work 'unusable.rs'
+            $badExe = Join-Path $work 'unusable.exe'
+            Set-Content -Encoding ascii $badSource 'fn main() { assert_eq!(std::env::args().nth(1).as_deref(), Some("--version")); eprintln!("fixture: candidate version probe failed"); std::process::exit(23) }'
+            rustc --crate-name unusable $badSource -o $badExe
+            if ($LASTEXITCODE -ne 0) { throw 'cannot build the synthetic candidate' }
+            Package-Oms $badExe "$web/install"
+            $probeLog = & pwsh -NoProfile -File $installer 2>&1 | Out-String
+            $probeExit = $LASTEXITCODE
+            if ($probeLog -notmatch 'fixture: candidate version probe failed') { throw "did not exercise failed probe: $probeLog" }
+            if ((Get-FileHash $oms -Algorithm SHA256).Hash -ne $originalHash) { throw 'failed version probe replaced working OMS' }
+            if ($probeExit -eq 0) { throw 'failed version probe reported a successful install' }
+            if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'incumbent no longer runs' }
 
             $checked = (& $oms update --check | Out-String)
             if ($checked -notmatch 'Latest:\s+OMS 0\.0\.11') { throw "update --check unexpected: $checked" }

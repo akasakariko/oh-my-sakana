@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -37,10 +37,13 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ARCHIVE: usize = 128 * 1024 * 1024;
 const MAX_BINARY: u64 = 256 * 1024 * 1024;
-const NIGHTLY_UPDATE_UNAVAILABLE: &str =
-    "Nightly-stamped OMS cannot self-update until channel tracking is supported. Run `oms update --check --channel nightly` to query release metadata without changing channels.";
+const NIGHTLY_UPDATE_UNAVAILABLE: &str = "Nightly-stamped OMS cannot self-update until channel tracking is supported. Run `oms update --check --channel nightly` to query release metadata without changing channels.";
 
 pub fn describe() -> &'static str {
+    #[cfg(unix)]
+    if managed_entry::is_launched_worker() {
+        return "OMS GitHub Release (managed install; oms update follows the saved channel)";
+    }
     describe_release(RELEASE_VERSION)
 }
 
@@ -54,6 +57,61 @@ fn describe_release(release: Option<&str>) -> &'static str {
     }
 }
 
+#[cfg(unix)]
+mod managed_control;
+#[cfg(unix)]
+mod managed_entry;
+#[cfg(unix)]
+mod managed_receipt;
+#[cfg(unix)]
+mod managed_v2;
+#[cfg(unix)]
+mod member_identity;
+#[cfg(unix)]
+pub(crate) fn managed_entrypoint() -> Result<bool> {
+    use managed_entry::Role;
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some((channel, destination)) = managed_entry::enrollment(&argv)? {
+        ensure!(
+            RELEASE_VERSION.is_some(),
+            "managed enrollment requires an official Stable release"
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(managed_control::fresh(channel, &destination))?;
+        return Ok(true);
+    }
+    if let Some((generation, channel, shown)) = managed_control::confirm_args(&argv)? {
+        let Some(Role::Coordinator(install)) = managed_entry::role(&std::env::current_exe()?)?
+        else {
+            bail!("only the active OMS coordinator can confirm an update");
+        };
+        let prior = install.read()?;
+        ensure!(
+            prior.generation == generation && prior.channel()? == channel,
+            "active OMS channel or generation changed; check again"
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(managed_control::update(
+                &install,
+                &prior,
+                false,
+                None,
+                Some(&shown),
+            ))?;
+        return Ok(true);
+    }
+    managed_entry::dispatch(&argv)
+}
+#[cfg(unix)]
+mod managed_dir;
+#[cfg(unix)]
+mod selected_release;
+#[cfg(unix)]
+const RELEASES: &str = "https://api.github.com/repos/akasakariko/oh-my-sakana/releases";
 mod releases;
 pub use releases::Channel;
 mod startup;
@@ -73,6 +131,26 @@ fn release_client() -> reqwest::ClientBuilder {
 }
 
 pub(crate) async fn install_confirmed(version: &Version) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(managed_entry::Role::Worker(install, receipt)) =
+        managed_entry::role(&std::env::current_exe()?)?
+    {
+        let status = tokio::process::Command::new(install.coordinator())
+            .arg("__managed-confirm-v2")
+            .arg(receipt.generation.to_string())
+            .arg(receipt.channel()?.to_string())
+            .arg(version.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await?;
+        ensure!(
+            status.success(),
+            "active release or channel changed, or update failed; run oms update"
+        );
+        return Ok(());
+    }
     run(Action::Confirmed(version)).await
 }
 
@@ -84,6 +162,18 @@ pub(crate) fn install_notice(version: &Version, result: Result<()>) -> String {
 }
 
 pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(role) = managed_entry::role(&std::env::current_exe()?)? {
+        return match role {
+            managed_entry::Role::Coordinator(install) => {
+                let prior = install.read()?;
+                managed_control::update(&install, &prior, check, channel, None).await
+            }
+            managed_entry::Role::Worker(install, _) => {
+                managed_entry::return_to_coordinator(&install, check, channel)
+            }
+        };
+    }
     if let Some(channel) = channel {
         ensure!(check, "--channel requires --check");
         return releases::explicit(channel).await;
@@ -96,21 +186,64 @@ pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
     .await
 }
 
+/// Explicit metadata-only preflight, separate from every install action.
+pub async fn verify_candidate_metadata(check: bool, channel: Option<Channel>) -> Result<()> {
+    ensure!(check, "--verify-metadata requires --check");
+    let channel = channel.context("--verify-metadata requires --channel")?;
+    #[cfg(not(unix))]
+    {
+        let _ = channel;
+        bail!("official candidate metadata preflight is not supported on this platform");
+    }
+    #[cfg(unix)]
+    {
+        let exe = std::env::current_exe()?;
+        if let Some(role) = managed_entry::role(&exe)? {
+            let (install, prior) = match role {
+                managed_entry::Role::Coordinator(install) => {
+                    let prior = install.read()?;
+                    (install, prior)
+                }
+                managed_entry::Role::Worker(install, prior) => (install, prior),
+            };
+            install.validate_active(&prior)?;
+            let api = selected_release::OfficialMetadataClient::production()?;
+            let candidate = api.inspect_candidate_metadata(channel).await?;
+            println!(
+                "Installed channel: {}\nInstalled: OMS {}\n{candidate}",
+                prior.channel()?,
+                prior.version
+            );
+            return Ok(());
+        }
+        let installed = Version::parse(
+            RELEASE_VERSION.context("source builds cannot verify release candidate metadata")?,
+        )
+        .context("invalid OMS release version")?;
+        let client = selected_release::OfficialMetadataClient::production()?;
+        let observation = client.inspect_candidate_metadata(channel).await?;
+        println!("Installed: OMS {installed}\n{observation}");
+        Ok(())
+    }
+}
+
 async fn run(action: Action<'_>) -> Result<()> {
     let Some(version) = RELEASE_VERSION else {
         ensure!(
             !matches!(action, Action::Confirmed(_)),
             "source builds cannot self-update"
         );
-        println!("OMS {VERSION} is a Cargo/source build. Rebuild your checkout or rerun:\n  \
-                  cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode");
+        println!(
+            "OMS {VERSION} is a Cargo/source build. Rebuild your checkout or rerun:\n  \
+                  cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode"
+        );
         return Ok(());
     };
     let installed = Version::parse(version).context("invalid OMS release version")?;
     if releases::is_nightly_release_stamp(&installed) {
         if matches!(action, Action::Check) {
-            println!("Installed build: OMS {installed}\n{NIGHTLY_UPDATE_UNAVAILABLE}");
-            return Ok(());
+            // The stamp selects only a metadata query, not a persisted channel.
+            return releases::explicit(Channel::Nightly).await;
         }
         bail!("{NIGHTLY_UPDATE_UNAVAILABLE}");
     }
@@ -227,14 +360,73 @@ async fn fetch_with_progress(
     url: &str,
     timeout: Duration,
     limit: usize,
-    mut progress: impl FnMut(usize, Option<u64>, bool),
+    progress: impl FnMut(usize, Option<u64>, bool),
 ) -> Result<Vec<u8>> {
+    Ok(fetch_response(client, url, timeout, limit, progress)
+        .await?
+        .0)
+}
+
+// Preserve pagination headers for list requests, while applying the same
+// HTTP-status, timeout and streaming size checks to every metadata page.
+async fn fetch_response(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    progress: impl FnMut(usize, Option<u64>, bool),
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap)> {
+    fetch_response_impl(client, url, timeout, limit, progress, false).await
+}
+
+// Strict managed transport diagnostics suppress reqwest's redirected URL
+// and source chain (CDN query parameters may be short-lived credentials).
+#[cfg(unix)]
+async fn fetch_official(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    progress: impl FnMut(usize, Option<u64>, bool),
+) -> Result<Vec<u8>> {
+    Ok(
+        fetch_response_impl(client, url, timeout, limit, progress, true)
+            .await?
+            .0,
+    )
+}
+
+fn http_error(error: reqwest::Error, redact: bool) -> anyhow::Error {
+    if !redact {
+        return error.into();
+    }
+    if let Some(status) = error.status() {
+        return anyhow::anyhow!("managed OMS HTTP status {status}");
+    }
+    if error.is_timeout() {
+        anyhow::anyhow!("managed OMS HTTP request timed out")
+    } else if error.is_redirect() {
+        anyhow::anyhow!("managed OMS HTTP redirect refused")
+    } else {
+        anyhow::anyhow!("managed OMS HTTP request failed")
+    }
+}
+
+async fn fetch_response_impl(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    mut progress: impl FnMut(usize, Option<u64>, bool),
+    redact: bool,
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap)> {
     let mut response = client
         .get(url)
         .timeout(timeout)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| http_error(error, redact))
         .with_context(|| format!("GET {url}"))?;
     ensure!(
         response.status() == reqwest::StatusCode::OK,
@@ -244,7 +436,11 @@ async fn fetch_with_progress(
     let total = response.content_length().filter(|&n| n != 0);
     let mut bytes = Vec::new();
     progress(0, total, false);
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| http_error(error, redact))?
+    {
         ensure!(
             chunk.len() <= limit - bytes.len(),
             "response too large: {url}"
@@ -253,7 +449,7 @@ async fn fetch_with_progress(
         progress(bytes.len(), total, false);
     }
     progress(bytes.len(), total, true);
-    Ok(bytes)
+    Ok((bytes, std::mem::take(response.headers_mut())))
 }
 
 #[cfg(unix)]
@@ -427,14 +623,30 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn latest_version(bytes: &[u8]) -> Result<Version> {
-    #[derive(Deserialize)]
-    struct Release {
-        tag_name: String,
-        draft: bool,
-        prerelease: bool,
-    }
+#[derive(Deserialize)]
+struct Release {
+    // Old metadata-only and legacy fixtures need no ID. The strict managed
+    // selector requires a positive official identity from the selection.
+    id: Option<u64>,
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
 
+// Use the same release policy for local check stamps and remote Stable
+// metadata: plain SemVer, or the two exact historical distribution suffixes.
+fn stable_version(version: &Version) -> bool {
+    version.build.is_empty()
+        && (version.pre.is_empty()
+            || ((version.major, version.minor, version.patch) == (0, 2, 1)
+                && matches!(version.pre.as_str(), "oms.1" | "oms.2")))
+}
+
+fn latest_version(bytes: &[u8]) -> Result<Version> {
+    stable_selection(bytes).map(|(version, _)| version)
+}
+
+fn stable_selection(bytes: &[u8]) -> Result<(Version, Option<u64>)> {
     // GitHub's latest endpoint excludes drafts and marked prereleases.
     let release: Release =
         serde_json::from_slice(bytes).context("invalid GitHub release metadata")?;
@@ -450,11 +662,10 @@ fn latest_version(bytes: &[u8]) -> Result<Version> {
     // Only these two historical releases used a distribution suffix.
     // Future stable tags must advance the plain major.minor.patch version.
     ensure!(
-        (version.pre.is_empty() && version.build.is_empty())
-            || matches!(release.tag_name.as_str(), "v0.2.1-oms.1" | "v0.2.1-oms.2"),
+        stable_version(&version),
         "release tag is not a stable OMS version: {version}"
     );
-    Ok(version)
+    Ok((version, release.id))
 }
 
 fn asset(os: &str, arch: &str) -> Result<String> {
@@ -573,6 +784,61 @@ fn replace_binary(staged: &Path, exe: &Path) -> Result<()> {
 
 /// Copy a single regular file to a path we choose. Never unpack archive
 /// paths, links or permission bits into the user's installation directory.
+#[cfg(unix)]
+struct ReleaseArchive<'a> {
+    name: &'a str,
+    checksum: &'a [u8],
+    bytes: &'a [u8],
+}
+
+#[cfg(unix)]
+struct CheckedArchive<'a> {
+    name: &'a str,
+    bytes: &'a [u8],
+}
+
+#[cfg(unix)]
+impl<'a> ReleaseArchive<'a> {
+    fn check(self) -> Result<CheckedArchive<'a>> {
+        let ReleaseArchive {
+            name,
+            checksum,
+            bytes: archive,
+        } = self;
+        let mut fields = std::str::from_utf8(checksum)?.split_ascii_whitespace();
+        let expected = fields.next().context("missing SHA-256 checksum")?;
+        ensure!(
+            fields.next() == Some(name) && fields.next().is_none(),
+            "expected a SHA-256 checksum for {name}"
+        );
+        ensure!(
+            expected.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(archive))),
+            "SHA-256 mismatch for {name}"
+        );
+
+        Ok(CheckedArchive {
+            name,
+            bytes: archive,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl CheckedArchive<'_> {
+    fn extract_managed(&self, staged: &Path) -> Result<member_identity::MemberIdentity> {
+        ensure!(
+            self.name.ends_with(".tar.gz"),
+            "expected Unix OMS tar release"
+        );
+        extract_tar_gz_with(
+            self.bytes,
+            staged,
+            member_identity::MemberIdentity::copy_member,
+        )
+        .context("invalid OMS release archive")
+    }
+}
+
 fn extract(name: &str, archive: &[u8], staged: &Path) -> Result<()> {
     if name.ends_with(".zip") {
         return extract_zip(archive, staged);
@@ -581,6 +847,16 @@ fn extract(name: &str, archive: &[u8], staged: &Path) -> Result<()> {
 }
 
 fn extract_tar_gz(archive: &[u8], staged: &Path) -> Result<()> {
+    extract_tar_gz_with(archive, staged, |entry, file, _| {
+        Ok((io::copy(entry, file)?, ()))
+    })
+}
+
+fn extract_tar_gz_with<T>(
+    archive: &[u8],
+    staged: &Path,
+    copy: impl FnOnce(&mut dyn Read, &mut dyn Write, u64) -> Result<(u64, T)>,
+) -> Result<T> {
     let decoder = flate2::read::GzDecoder::new(archive);
     let mut tar = tar::Archive::new(decoder.take(MAX_BINARY + 1024 * 1024));
     let mut files = tar.entries()?.raw(true);
@@ -592,10 +868,8 @@ fn extract_tar_gz(archive: &[u8], staged: &Path) -> Result<()> {
     let size = entry.size();
     ensure!((1..=MAX_BINARY).contains(&size), "invalid OMS binary size");
     let mut file = fs::File::create_new(staged)?;
-    ensure!(
-        io::copy(&mut entry, &mut file)? == size,
-        "incomplete OMS binary"
-    );
+    let (written, evidence) = copy(&mut entry, &mut file, size)?;
+    ensure!(written == size, "incomplete OMS binary");
     ensure!(files.next().is_none(), "unexpected extra archive entry");
     // Finish the gzip stream so a broken footer also fails before replacement.
     let mut stream = tar.into_inner();
@@ -607,7 +881,7 @@ fn extract_tar_gz(archive: &[u8], staged: &Path) -> Result<()> {
         file.set_permissions(fs::Permissions::from_mode(0o755))?;
     }
     file.sync_all()?;
-    Ok(())
+    Ok(evidence)
 }
 
 /// Minimal single-entry ZIP reader for the Windows release archive, so the
@@ -893,9 +1167,11 @@ mod tests {
                 assert_eq!(result?, b"abcdef");
                 assert_eq!(events.pop(), Some((6, total, true)));
             }
-            assert!(events
-                .iter()
-                .all(|&(bytes, _, done)| !done && bytes <= limit));
+            assert!(
+                events
+                    .iter()
+                    .all(|&(bytes, _, done)| !done && bytes <= limit)
+            );
         }
         Ok(())
     }
@@ -1215,12 +1491,14 @@ mod tests {
         )?;
         assert_eq!(fs::read(&staged)?, b"fake exe");
         let bad = dir.path().join("bad.exe");
-        assert!(extract(
-            "oms-windows-x86_64.zip",
-            &stored_zip("evil.exe", b"fake exe"),
-            &bad
-        )
-        .is_err());
+        assert!(
+            extract(
+                "oms-windows-x86_64.zip",
+                &stored_zip("evil.exe", b"fake exe"),
+                &bad
+            )
+            .is_err()
+        );
         assert!(extract("oms-windows-x86_64.zip", b"not a zip", &bad).is_err());
         Ok(())
     }
