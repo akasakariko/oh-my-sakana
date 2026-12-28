@@ -1,0 +1,183 @@
+"""Real release-stamped CLI enrollment, switching and rollback on loopback only."""
+import argparse
+import io
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+from urllib.parse import urlsplit
+
+from provider_presets import QuietHandler, ephemeral_tls
+
+HOST = "api.github.com"
+BASE = "/repos/akasakariko/oh-my-sakana/releases"
+STABLE = "0.0.11"
+N1 = STABLE + "-nightly.20261226.1"
+N2 = STABLE + "-nightly.20261226.2"
+
+
+def digest(path):
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
+
+
+class Proxy(QuietHandler):
+    def do_CONNECT(self):
+        if self.path != HOST + ":443":
+            return self.send_error(403)
+        self.send_response_only(200, "Connection Established")
+        self.end_headers()
+        with self.server.tls.wrap_socket(self.connection, server_side=True) as sock:
+            API(sock, self.client_address, self.server)
+
+
+class API(QuietHandler):
+    def do_GET(self):
+        if self.headers.get("Host", "").removesuffix(":443") != HOST:
+            return self.send_error(403)
+        server = self.server
+        path = urlsplit(self.path).path
+        server.requests.append(self.path)
+        if path == BASE + "/latest":
+            response = server.rows[STABLE]
+        elif path == BASE:
+            response = [server.rows[x] for x in (STABLE, server.nightly)]
+        elif path == BASE.replace("/releases", "/git/matching-refs/tags/v"):
+            response = [{"ref": "refs/tags/v" + x} for x in (STABLE, server.nightly)]
+        elif path.startswith(BASE + "/tags/v"):
+            response = server.rows.get(path[len(BASE + "/tags/v"):])
+            if response is None:
+                return self.send_error(404)
+        elif path.startswith(BASE + "/assets/"):
+            item = server.files.get(path.rsplit("/", 1)[-1])
+            if item is None or self.headers.get("Accept") != "application/octet-stream":
+                return self.send_error(404)
+            if server.refuse == item.name:
+                return self.send_error(503)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(item.stat().st_size))
+            self.end_headers()
+            with item.open("rb") as src:
+                shutil.copyfileobj(src, self.wfile)
+            return
+        else:
+            return self.send_error(404)
+        body = json.dumps(response).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def exercise(root, server, packages, asset):
+    server.rows, server.files, server.requests = {}, {}, []
+    server.nightly, server.refuse = N1, None
+
+    def add(version, folder, rid):
+        row = dict(id=rid, tag_name="v" + version, draft=False, prerelease=version != STABLE, assets=[])
+        for i, name in enumerate([asset, asset + ".sha256"]):
+            path = folder / name
+            aid = rid * 10 + i
+            row["assets"].append(dict(name=name, size=path.stat().st_size, state="uploaded",
+                                      id=aid, content_type="application/octet-stream",
+                                      digest="sha256:" + digest(path)))
+            server.files[str(aid)] = path
+        server.rows[version] = row
+
+    for idx, (v, folder) in enumerate(zip([STABLE, N1, N2], packages), 1):
+        add(v, folder, idx)
+    home, target = root / "home", root / "managed"
+    home.mkdir(mode=0o700)
+    env = {"PATH": os.defpath, "HOME": str(home), "SAKANA_HOME": str(home / ".sakana"),
+           "SSL_CERT_FILE": str(root / "ca.pem"), "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}"}
+    bootstrap = root / "bootstrap"
+    with tarfile.open(packages[0] / asset, "r:gz") as tar, bootstrap.open("wb") as out:
+        with tar.extractfile("oms") as src:
+            shutil.copyfileobj(src, out)
+    bootstrap.chmod(0o500)
+
+    def run(binary, *args, fail=False, timeout=150):
+        p = subprocess.run([str(binary), *map(str, args)], env=env, cwd=home,
+                           capture_output=True, text=True, timeout=timeout)
+        assert (p.returncode != 0) == fail, (args, p.returncode, p.stdout, p.stderr)
+        return p.stdout + p.stderr
+
+    result = run(bootstrap, "__managed-install-v2", "--channel", "stable", "--target", target)
+    assert "OMS-MANAGED-INSTALL/2 stable" in result, result
+    oms = target / "oms"
+    original = (oms.stat().st_ino, digest(oms))
+    record, = (home / ".sakana" / ".oms-channels-v2").glob("*/active.json")
+    assert run(oms, "--version").strip() == "oms " + STABLE
+    prior = record.read_bytes()
+    # Occupied enrollment has no authority to overwrite the target.
+    server.requests.clear()
+    assert "new directory" in run(bootstrap, "__managed-install-v2", "--channel", "nightly",
+                                  "--target", target, fail=True)
+    assert not server.requests and record.read_bytes() == prior
+    server.refuse = asset
+    run(oms, "update", "--channel", "nightly", fail=True)
+    assert record.read_bytes() == prior and run(oms, "--version").strip() == "oms " + STABLE
+    server.refuse = None
+    # Valid official-shaped metadata and checksums, but no managed protocol.
+    # The old standalone process can answer --version; no installer should
+    # publish this incompatible worker or advance the current receipt.
+    legacy = root / "legacy-archive"
+    legacy.mkdir()
+    payload = ("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'oms " + N1
+               + "'; exit 0; fi\nexit 2\n").encode()
+    with tarfile.open(legacy / asset, "w:gz") as tar:
+        member = tarfile.TarInfo("oms")
+        member.size, member.mode = len(payload), 0o755
+        tar.addfile(member, io.BytesIO(payload))
+    (legacy / (asset + ".sha256")).write_text(digest(legacy / asset) + "  " + asset + "\n")
+    add(N1, legacy, 20)
+    before_files = sorted(p.name for p in (target / ".oms-generations-v2").iterdir())
+    refusal = run(oms, "update", "--channel", "nightly", fail=True)
+    assert "does not support managed OMS updates" in refusal, refusal
+    assert record.read_bytes() == prior and run(oms, "--version").strip() == "oms " + STABLE
+    assert sorted(p.name for p in (target / ".oms-generations-v2").iterdir()) == before_files
+    add(N1, packages[1], 2)
+    assert "Activated OMS " + N1 in run(oms, "update", "--channel", "nightly")
+    assert run(oms, "--version").strip() == "oms " + N1
+    # A new process follows the saved channel, even though SemVer of Stable
+    # was higher than the selected Nightly. A newer nightly is installed.
+    server.nightly = N2
+    report = run(oms, "update", "--check")
+    assert "Installed channel: nightly" in report and "Latest:    OMS " + N2 in report, report
+    assert "Activated OMS " + N2 in run(oms, "update")
+    assert run(oms, "--version").strip() == "oms " + N2
+    before = record.read_bytes()
+    run(oms, "__managed-confirm-v2", "1", "stable", STABLE, fail=True)
+    assert record.read_bytes() == before
+    assert "Activated OMS " + STABLE in run(oms, "update", "--channel", "stable")
+    assert "Installed channel: stable" in run(oms, "update", "--check")
+    assert run(oms, "--version").strip() == "oms " + STABLE
+    assert json.loads(record.read_bytes())["generation"] == 4
+    assert (oms.stat().st_ino, digest(oms)) == original
+    print("Fresh managed enrollment, two-way switch, persisted Nightly update and refusal passed", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("asset")
+    parser.add_argument("packages", type=Path, nargs=3)
+    a = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="oms-v2-e2e-") as temp:
+        root = Path(temp).resolve()
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+            server.tls = ephemeral_tls(root, (HOST,))
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                exercise(root, server, a.packages, a.asset)
+            finally:
+                server.shutdown()
+                t.join()

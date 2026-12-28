@@ -171,6 +171,14 @@ def exercise(work, web, port, stem, asset, requests):
     assert sakana.read_bytes() == b"unrelated existing sakana\n"
     assert {p.name for p in bin_dir.iterdir()} == {"oms", "sakana"}
     assert not (home / ".sakana").exists()
+    managed_packages = [newer]
+    for counter in (1, 2):
+        night = NEW + f"-nightly.20261226.{counter}"
+        dest = work / f"managed-nightly-{counter}"
+        package(build(ROOT / "cli/Cargo.toml", night), dest)
+        managed_packages.append(dest)
+    subprocess.run([sys.executable, "-u", ROOT / "cli/tests/managed_activation.py", asset,
+                    *managed_packages], cwd=ROOT, check=True, timeout=480)
     print("Root installer and release-marked updater passed")
 
 
