@@ -44,7 +44,11 @@ OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+if [ -x "$HOME/.oms-managed/oms" ]; then
+  export PATH="$HOME/.oms-managed:$PATH"
+else
+  export PATH="$HOME/.local/bin:$PATH"
+fi
 oms --version
 ```
 
@@ -52,22 +56,19 @@ Windows 上在 PowerShell 中运行：
 
 ```powershell
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
+if (Test-Path -LiteralPath "$HOME\oms-managed-v2\oms.exe") {
+    $env:Path = "$HOME\oms-managed-v2;$env:Path"
+} else {
+    $env:Path = "$HOME\.local\bin;$env:Path"
+}
+Get-Command oms
 ```
 
 支持 MXC 的构建可以在兼容的 Windows 环境中通过 [Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc) 执行受限的 PowerShell 命令。运行 `oms doctor` 检查当前设备。只读模式禁止写入工作区；工作区写入模式允许写入项目目录，但不能写入受保护的路径。`--deny-network` 在容器内同样生效。MXC 不可用时会拒绝执行，不会回退到 Full Access 重试。本地 `.ps1` 脚本遵循宿主机的执行策略，不会使用比 RemoteSigned 更宽松的设置。
 
-[安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
+新安装默认使用 Stable。发布支持托管安装的 Stable 版本后，首次默认安装可使用 `~/.oms-managed`（macOS/Linux）或 `$HOME\oms-managed-v2`（Windows）；旧安装器或已有的独立安装仍使用旧路径。请以安装器打印的目录为准，用 `command -v oms` 或 `Get-Command oms` 检查实际运行的版本路径。
 
-如果安装的是预编译的**稳定版**：
-
-```sh
-oms update --check  # 仅查看已安装版本和最新稳定版
-oms update          # 有新版本时才更新
-```
-
-如果使用 Nightly，请参阅[渠道查询与更新限制](cli/README.md#updates)。不要用 `oms update` 切换渠道。
-
-更新时会先校验压缩包的 SHA-256，再原子替换你运行的那个 `oms`，自定义目录也适用。如果安装的是 v0.2.2 或更早版本，请重新运行一次安装脚本以获取更新功能。
+`oms update --check` 只检查、不安装。托管安装中的 `oms update` 会跟随已保存的渠道。[Stable/Nightly 安装与切换指南](docs/RELEASE_CHANNELS_ZH.md)列出了显式选择渠道、自定义路径以及旧版本的限制。
 
 上面的 `export` 只对当前终端生效。要让新终端也能找到 `oms`，请将安装目录加入 shell 启动文件中的 `PATH`。
 

@@ -312,3 +312,6 @@ jobs:
       - name: Exercise verified Stable and Nightly managed channels on Windows
         shell: pwsh
         run: python cli/tests/managed_windows_e2e.py
+      - name: Run portable archive admission tests natively on Windows
+        shell: pwsh
+        run: cargo test --release --locked --manifest-path cli/Cargo.toml --bin oms portable_zip_tests -- --nocapture

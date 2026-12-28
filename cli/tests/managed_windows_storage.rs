@@ -7,6 +7,8 @@
 #[path = "../src/update/managed_windows_fs.rs"]
 mod native;
 use native as managed_windows_fs;
+#[path = "../src/update/launch_generation.rs"]
+mod launch_generation;
 #[allow(dead_code)]
 #[path = "../src/update/managed_windows_layout.rs"]
 mod layout;
@@ -580,5 +582,61 @@ fn archive_member_probe_is_pinned_checked_and_launches_only_the_canned_child() {
     assert_eq!(
         fs::read(nested.join("child-ran")).unwrap(),
         b"native fixture actually ran"
+    );
+}
+
+#[test]
+fn displaced_intact_windows_install_never_becomes_legacy() {
+    let fixture = Fixture::new();
+    let cfg = Fixture::new();
+    let root = new_fixture_install(&fixture.0, &cfg.0, b"enrolled selector");
+    let exe = root.join("oms.exe");
+    let install = layout::Layout::open(&root).unwrap();
+    let root_id = install.root.id().unwrap();
+    let state = install.state.path().join("active.json");
+    let selected = fs::read(&state).unwrap();
+    let mut out = install.root.create_payload(OsStr::new("oms.exe")).unwrap();
+    io::copy(
+        &mut File::open(std::env::current_exe().unwrap()).unwrap(),
+        &mut out,
+    )
+    .unwrap();
+    out.sync_all().unwrap();
+    drop(out);
+    drop(install);
+    let bytes = fs::read(&exe).unwrap();
+    assert!(matches!(
+        layout::physical_role(&exe).unwrap(),
+        Some(layout::RolePath::Coordinator(_))
+    ));
+    let ordinary = fixture.0.join("standalone");
+    fs::create_dir(&ordinary).unwrap();
+    fs::copy(&exe, ordinary.join("oms.exe")).unwrap();
+    assert!(layout::physical_role(&ordinary.join("oms.exe"))
+        .unwrap()
+        .is_none());
+    let moved = fixture.0.join("other-install-name");
+    fs::rename(&root, &moved).unwrap();
+    let moved_exe = moved.join("oms.exe");
+    let err = layout::physical_role(&moved_exe)
+        .err()
+        .expect("displaced managed installation accepted as legacy");
+    assert!(err.to_string().contains("moved or renamed"), "{err}");
+    assert_eq!(PinnedDir::open(&moved).unwrap().id().unwrap(), root_id);
+    assert_eq!(fs::read(&moved_exe).unwrap(), bytes);
+    assert_eq!(fs::read(&state).unwrap(), selected);
+    fs::rename(&moved, &root).unwrap();
+    assert!(matches!(
+        layout::physical_role(&root.join("oms.exe")).unwrap(),
+        Some(layout::RolePath::Coordinator(_))
+    ));
+    assert_eq!(
+        layout::Layout::open(&root)
+            .unwrap()
+            .state
+            .read_selector()
+            .unwrap()
+            .1,
+        selected
     );
 }

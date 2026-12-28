@@ -21,15 +21,18 @@ use std::{fs, io, process::Command};
 
 // A TUI carrying an old prompt cannot endorse a later generation, even if an
 // explicit switch away and back reactivates the exact same immutable bytes.
-static LAUNCH_GENERATION: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+#[path = "launch_generation.rs"]
+mod launch_generation;
+static LAUNCH_GENERATION: launch_generation::LaunchGeneration =
+    launch_generation::LaunchGeneration::new();
 
 pub(super) fn is_launched_worker() -> bool {
-    LAUNCH_GENERATION.get().is_some()
+    LAUNCH_GENERATION.is_worker()
 }
 
 pub(super) enum Role {
     Coordinator(Install),
-    Worker(Install, Receipt),
+    Worker(Install, Box<Receipt>),
 }
 #[cfg(windows)]
 pub(super) fn role(exe: &Path) -> Result<Option<Role>> {
@@ -41,17 +44,15 @@ pub(super) fn role(exe: &Path) -> Result<Option<Role>> {
             let install = Install::open(&root)?;
             let receipt = install.confirm_current(exe)?;
             validate_launched(&receipt)?;
-            Ok(Some(Role::Worker(install, receipt)))
+            Ok(Some(Role::Worker(install, Box::new(receipt))))
         }
     }
 }
 fn validate_launched(receipt: &Receipt) -> Result<()> {
-    if let Some(generation) = LAUNCH_GENERATION.get() {
-        ensure!(
-            *generation == receipt.generation,
-            "managed OMS generation changed; restart OMS"
-        );
-    }
+    ensure!(
+        LAUNCH_GENERATION.permits(receipt.generation),
+        "managed OMS generation changed; restart OMS"
+    );
     let stamp = RELEASE_VERSION.context("non-release managed worker")?;
     ensure!(
         receipt.version == Version::parse(stamp)?,
@@ -65,7 +66,7 @@ pub(super) fn role(exe: &Path) -> Result<Option<Role>> {
         let install = Install::open(root)?;
         let receipt = install.confirm_current(exe)?;
         validate_launched(&receipt)?;
-        return Ok(Some(Role::Worker(install, receipt)));
+        return Ok(Some(Role::Worker(install, Box::new(receipt))));
     }
     let root = exe.parent().context("OMS executable has no parent")?;
     if exe.file_name() == Some(OsStr::new(COORDINATOR)) {
@@ -198,7 +199,10 @@ pub(super) fn dispatch(argv: &[OsString]) -> Result<bool> {
             }
         }
         Role::Worker(_, receipt) => {
-            let _ = LAUNCH_GENERATION.set(receipt.generation);
+            ensure!(
+                LAUNCH_GENERATION.capture(receipt.generation),
+                "managed OMS generation changed; restart OMS"
+            );
             Ok(false)
         }
     }

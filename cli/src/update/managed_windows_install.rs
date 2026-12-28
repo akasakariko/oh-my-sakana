@@ -301,7 +301,8 @@ pub(super) fn probe_observed(
                 .map_err(io::Error::other)
         };
         let mut child = if archive {
-            dir.spawn_archive_probe(name, &args, verify, capture.try_clone()?)?
+            dir.spawn_archive_probe(name, &args, verify, capture.try_clone()?)
+                .context("checking and launching private extracted Windows member")?
         } else {
             dir.spawn_with_stdio(
                 name,

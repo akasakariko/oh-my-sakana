@@ -86,7 +86,9 @@ pub(super) async fn fresh(channel: Channel, dest: &Path) -> Result<()> {
         "Windows managed install requires a new {PUBLIC_DIR} directory"
     );
     let parent = PinnedDir::open(target.parent().context("missing Windows install parent")?)?;
-    parent.require_enrollment_parent()?;
+    parent
+        .require_enrollment_parent()
+        .context("checking Windows managed destination parent")?;
     let destination = parent.path().join(PUBLIC_DIR); // exact native leaf, not caller-supplied path text
     match fs::symlink_metadata(&destination) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),

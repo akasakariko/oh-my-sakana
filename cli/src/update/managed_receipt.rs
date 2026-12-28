@@ -27,6 +27,10 @@ impl Receipt {
         channel: Channel,
         proof: &OfficialMemberProof<'_>,
     ) -> Result<Self> {
+        ensure!(
+            channel == proof.channel(),
+            "selected channel differs from verified release"
+        );
         let (_, digest) = proof.member().parts();
         let member = digest.iter().map(|x| format!("{x:02x}")).collect();
         let candidate = Self {

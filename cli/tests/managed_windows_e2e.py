@@ -81,6 +81,31 @@ def replace_once(source, old, new):
 
 
 def exercise(work, server):
+    # GitHub's hosted TEMP can inherit effective write rights for additional
+    # principals. Never change those existing ACLs, the user's home, or product
+    # admission. Model a normal private, caller-owned install/profile parent.
+    acl_script = work / "set-disposable-fixture-acl.ps1"
+    acl_script.write_text("""param([string]$Path, [string]$SyntheticSid, [switch]$NormalParent)
+$ErrorActionPreference = 'Stop'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$descriptor = "D:P(A;OICI;FA;;;$sid)(A;OICI;FA;;;SY)"
+if ($NormalParent) { $descriptor += "(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" }
+if ($SyntheticSid) { $descriptor += "(A;;0x00000002;;;$SyntheticSid)" }
+$acl = Get-Acl -LiteralPath $Path
+$acl.SetSecurityDescriptorSddlForm($descriptor, [Security.AccessControl.AccessControlSections]::Access)
+Set-Acl -LiteralPath $Path -AclObject $acl
+""", encoding="ascii")
+    def fixture_acl(path, synthetic=None, normal=False):
+        assert path.resolve().is_relative_to(work.resolve())
+        args = ["pwsh", "-NoProfile", "-NonInteractive", "-File", acl_script, path]
+        if synthetic is not None:
+            args.extend(["-SyntheticSid", synthetic])
+        if normal:
+            args.append("-NormalParent")
+        subprocess.run(list(map(str, args)), check=True, timeout=30)
+    fixture_acl(work)
+    private_temp = work / "process-temp"
+    private_temp.mkdir()
     origin = f"http://127.0.0.1:{server.server_port}"
     updater = ROOT / "cli/src/update.rs"
     saved = updater.read_bytes()
@@ -129,6 +154,7 @@ def exercise(work, server):
     home, parent = work / "home", work / "chosen [path]"
     home.mkdir()
     parent.mkdir()
+    fixture_acl(parent, normal=True)  # user/system/admin write; ordinary Users read only
     install = parent / "oms-managed-v2"
     oms = install / "oms.exe"
     conf = home / ".sakana"
@@ -136,12 +162,27 @@ def exercise(work, server):
         "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
         "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "PSMODULEPATH", "PROGRAMFILES",
         "PROGRAMFILES(X86)", "PROGRAMDATA", "LOCALAPPDATA", "APPDATA", "USERDOMAIN", "USERNAME"}}
-    env.update(HOME=str(home), USERPROFILE=str(home), SAKANA_HOME=str(conf), NO_PROXY="127.0.0.1")
+    env.update(HOME=str(home), USERPROFILE=str(home), SAKANA_HOME=str(conf), NO_PROXY="127.0.0.1",
+               TMP=str(private_temp), TEMP=str(private_temp))
     def run(*cmd, extra=None, success=True):
         r = subprocess.run(list(map(str, cmd)), cwd=home, env=dict(env, **(extra or {})),
                            text=True, capture_output=True, timeout=150)
         assert (r.returncode == 0) == success, (cmd, r.returncode, r.stdout, r.stderr)
         return r.stdout + r.stderr
+    # Positive admission above never weakens its negative counterpart. A
+    # synthetic unassigned SID with add-file access on this empty child
+    # causes refusal; no real account gains access outside the private fixture.
+    import secrets
+    third = work / "synthetic-shared-parent"
+    third.mkdir()
+    unused = "S-1-5-21-" + "-".join(str(secrets.randbits(32)) for _ in range(3)) + "-424242"
+    fixture_acl(third, unused)
+    server.calls.clear()
+    blocked = run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer,
+                  extra={"OMS_CHANNEL":"stable", "OMS_INSTALL_DIR":str(third / "oms-managed-v2")},
+                  success=False)
+    assert "shared writable OMS installation parent" in blocked, blocked
+    assert not (third / "oms-managed-v2").exists() and not any("/assets/" in x for x in server.calls)
     server.calls.clear()
     run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer,
         extra={"OMS_CHANNEL":"stable", "OMS_INSTALL_DIR":str(install)})
@@ -195,11 +236,12 @@ def exercise(work, server):
     run(oms, "update", "--channel", "stable")
     assert run(oms, "--version").strip() == "oms " + STABLE
     assert "Installed channel: stable" in run(oms, "update", "--check") and sha(oms) == original
-    def isolated_profile(name):
+    def isolated_profile(name, shell="pwsh"):
         p = work / name
         p.mkdir()
+        fixture_acl(p, normal=True)
         extra = {"HOME":str(p), "USERPROFILE":str(p), "SAKANA_HOME":str(p / ".sakana")}
-        observed = run("pwsh", "-NoProfile", "-NonInteractive", "-Command", "$HOME", extra=extra).strip()
+        observed = run(shell, "-NoProfile", "-NonInteractive", "-Command", "$HOME", extra=extra).strip()
         assert Path(observed).resolve() == p.resolve(), "PowerShell HOME not isolated; refusing default install"
         return p, extra
     auto, auto_env = isolated_profile("default-stable")
@@ -221,6 +263,70 @@ def exercise(work, server):
     run("pwsh", "-NoProfile", "-NonInteractive", "-File", installer, extra=old_env)
     assert run(legacy, "--version", extra=old_env).strip() == "oms " + STABLE
     assert not (old / "oms-managed-v2").exists()
+    # Windows PowerShell 5.1 uses a different web engine and native stderr
+    # policy than pwsh. Exercise real loopback downloads and successful verified
+    # enrollment rather than a mocked call or syntactic preflight.
+    desktop = "powershell.exe"
+    ps5, ps5_env = isolated_profile("desktop-managed", desktop)
+    run(desktop, "-NoProfile", "-NonInteractive", "-File", installer,
+        extra=dict(ps5_env, OMS_CHANNEL="nightly"))
+    assert run(ps5 / "oms-managed-v2/oms.exe", "--version", extra=ps5_env).strip() == "oms " + N2
+
+    # Model the historical process contract with an actual, harmless .NET PE.
+    # It prints its stable version; other arguments write a diagnostic and
+    # exit 2, as Clap did before the managed protocol was introduced.
+    pre = work / "old-bootstrap"
+    pre.mkdir()
+    build_fixture = pre / "build.ps1"
+    build_fixture.write_text("""param([string]$Out)
+$ErrorActionPreference = 'Stop'
+Add-Type -Language CSharp -OutputType ConsoleApplication -OutputAssembly $Out -TypeDefinition @'
+using System;
+public class Fixture {
+    public static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "--version") {
+            Console.WriteLine("oms 0.0.11");
+            return 0;
+        }
+        Console.Error.WriteLine("unknown argument");
+        return 2;
+    }
+}
+'@
+""", encoding="ascii")
+    pre_exe = pre / "oms.exe"
+    run(desktop, "-NoProfile", "-NonInteractive", "-File", build_fixture, pre_exe)
+    with zipfile.ZipFile(pre / ASSET, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(pre_exe, "oms.exe")
+    (pre / (ASSET + ".sha256")).write_text(sha(pre / ASSET) + "  " + ASSET + "\n", encoding="ascii")
+    canonical_source = server.stable_files
+    server.stable_files = pre
+    try:
+        legacy5, l5 = isolated_profile("desktop-legacy", desktop)
+        run(desktop, "-NoProfile", "-NonInteractive", "-File", installer,
+            extra=dict(l5, OMS_CHANNEL="nightly"), success=False)
+        assert not (legacy5 / "oms-managed-v2").exists() and not (legacy5 / ".local/bin/oms.exe").exists()
+        run(desktop, "-NoProfile", "-NonInteractive", "-File", installer, extra=l5)
+        oldexe = legacy5 / ".local/bin/oms.exe"
+        assert sha(oldexe) == sha(pre_exe)
+        assert run(oldexe, "--version", extra=l5).strip() == "oms " + STABLE
+        assert not (legacy5 / "oms-managed-v2").exists()
+    finally:
+        server.stable_files = canonical_source
+
+    # A stopped managed installation renamed away from its reserved leaf
+    # is damaged rather than standalone; coordinator bytes/receipt must not change.
+    moved = parent / "renamed-managed"
+    old = record.read_bytes()
+    install.rename(moved)
+    try:
+        server.calls.clear()
+        run(moved / "oms.exe", "--version", success=False)
+        run(moved / "oms.exe", "update", success=False)
+        assert not server.calls and sha(moved / "oms.exe") == original and record.read_bytes() == old
+    finally:
+        moved.rename(install)
+    assert run(oms, "--version").strip() == "oms " + STABLE
     print("Windows PowerShell enrollment, persisted Nightly update, refusal and two-way switch passed", flush=True)
 
 

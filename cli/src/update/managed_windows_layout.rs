@@ -67,6 +67,21 @@ pub(super) fn physical_role(image: &Path) -> io::Result<Option<RolePath>> {
                 "reserved OMS entry points outside the managed installation",
             ));
         }
+        // A complete managed directory may have been moved or renamed while
+        // stopped. A surviving reserved namespace is still managed state:
+        // refuse the displaced coordinator rather than enabling legacy update.
+        for candidate in [image, physical.as_path()] {
+            if !is(candidate.file_name(), "oms.exe") {
+                continue;
+            }
+            if let Some(parent) = candidate.parent() {
+                match std::fs::symlink_metadata(parent.join(STORE)) {
+                    Ok(_) => return Err(bad("managed OMS directory was moved or renamed")),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         return Ok(None);
     }
     let a = PinnedDir::open(image.parent().ok_or_else(|| bad("image has no parent"))?)?;
@@ -148,8 +163,10 @@ impl Layout {
             return Err(bad("invalid managed UTF-16 config-home locator"));
         }
         let words: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|w| u16::from_le_bytes([w[0], w[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|w| u16::from_le_bytes(*w))
             .collect();
         if words.contains(&0) {
             return Err(bad("NUL in managed config-home locator"));

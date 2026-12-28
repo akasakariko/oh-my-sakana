@@ -46,7 +46,11 @@ Install the [latest release](https://github.com/akasakariko/oh-my-sakana/release
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+if [ -x "$HOME/.oms-managed/oms" ]; then
+  export PATH="$HOME/.oms-managed:$PATH"
+else
+  export PATH="$HOME/.local/bin:$PATH"
+fi
 oms --version
 ```
 
@@ -54,6 +58,12 @@ On Windows, run in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
+if (Test-Path -LiteralPath "$HOME\oms-managed-v2\oms.exe") {
+    $env:Path = "$HOME\oms-managed-v2;$env:Path"
+} else {
+    $env:Path = "$HOME\.local\bin;$env:Path"
+}
+Get-Command oms
 ```
 
 In builds with MXC support, restricted PowerShell commands use
@@ -64,22 +74,9 @@ writes; Workspace Write permits writes in the project, not to protected paths.
 commands are refused, never retried with Full Access. Local `.ps1` scripts are
 subject to the host's execution policy, capped at RemoteSigned.
 
-The [installer](install.sh) downloads the archive for your platform, verifies
-its SHA-256 checksum and installs `oms` in `~/.local/bin`. To choose another
-directory, export `OMS_INSTALL_DIR` before running the installer.
+A fresh installation follows Stable. Once a compatible Stable bootstrap has been published, the installer can create a managed installation in `~/.oms-managed` (macOS/Linux) or `$HOME\oms-managed-v2` (Windows). Older bootstraps and existing standalone installations keep the legacy path. Use the directory printed by the installer; verify it with `command -v oms` or `Get-Command oms`.
 
-For a prebuilt **Stable** installation:
-
-```sh
-oms update --check  # show the installed and latest stable versions
-oms update          # install the latest stable release if newer
-```
-
-For Nightly builds, see [channel queries and update limits](cli/README.md#updates). Do not use plain `oms update` to switch channels.
-
-Updates verify the archive's SHA-256 checksum and atomically replace the
-`oms` you ran, even in a custom directory. If you installed v0.2.2 or earlier,
-rerun the installer once to get the updater.
+Run `oms update --check` to check without installing. On a managed installation, `oms update` follows the saved channel. See [Stable and Nightly installation, switching and rollback safety](docs/RELEASE_CHANNELS.md) for explicit channel selection, custom paths and limitations of older releases.
 
 The `export` above applies to the current shell. To make `oms` available
 in new terminals, add the installation directory to `PATH` in your shell

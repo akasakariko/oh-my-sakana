@@ -231,7 +231,7 @@ pub async fn verify_candidate_metadata(check: bool, channel: Option<Channel>) ->
                     let prior = install.read()?;
                     (install, prior)
                 }
-                managed_entry::Role::Worker(install, prior) => (install, prior),
+                managed_entry::Role::Worker(install, prior) => (install, *prior),
             };
             install.validate_active(&prior)?;
             let api = selected_release::OfficialMetadataClient::production()?;
@@ -1527,6 +1527,41 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn competing_installs_cannot_clobber_a_newer_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join(BIN);
+        fs::write(&exe, "original")?;
+        let (_, held) = lock_binary(&exe)?;
+        assert!(lock_binary(&exe).is_err());
+        let newer = dir.path().join("newer");
+        fs::write(&newer, "newer")?;
+        fs::rename(newer, &exe)?;
+        let archive = tarball(BIN, "2.0.0");
+        let name = "oms-linux-x86_64.tar.gz";
+        let err = install(
+            &exe,
+            &held,
+            &Version::new(2, 0, 0),
+            name,
+            &digest(name, &archive),
+            &archive,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("changed during"));
+        assert_eq!(fs::read_to_string(&exe)?, "newer");
+        Ok(())
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod portable_zip_tests {
+    use super::*;
+    fn digest(name: &str, archive: &[u8]) -> Vec<u8> {
+        format!("{:x}  {name}\n", Sha256::digest(archive)).into_bytes()
+    }
+
     fn stored_zip(name: &str, body: &[u8]) -> Vec<u8> {
         let crc = crc32(body);
         let mut zip = Vec::new();
@@ -1671,33 +1706,6 @@ mod tests {
         )
         .is_err());
         assert!(extract("oms-windows-x86_64.zip", b"not a zip", &bad).is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn competing_installs_cannot_clobber_a_newer_file() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let exe = dir.path().join(BIN);
-        fs::write(&exe, "original")?;
-        let (_, held) = lock_binary(&exe)?;
-        assert!(lock_binary(&exe).is_err());
-        let newer = dir.path().join("newer");
-        fs::write(&newer, "newer")?;
-        fs::rename(newer, &exe)?;
-        let archive = tarball(BIN, "2.0.0");
-        let name = "oms-linux-x86_64.tar.gz";
-        let err = install(
-            &exe,
-            &held,
-            &Version::new(2, 0, 0),
-            name,
-            &digest(name, &archive),
-            &archive,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("changed during"));
-        assert_eq!(fs::read_to_string(&exe)?, "newer");
         Ok(())
     }
 }

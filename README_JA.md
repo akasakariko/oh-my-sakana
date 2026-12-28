@@ -45,7 +45,11 @@ Apple シリコン搭載 Mac、Intel 搭載 Mac、ARM64 または x86_64 の Lin
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+if [ -x "$HOME/.oms-managed/oms" ]; then
+  export PATH="$HOME/.oms-managed:$PATH"
+else
+  export PATH="$HOME/.local/bin:$PATH"
+fi
 oms --version
 ```
 
@@ -53,22 +57,19 @@ Windows では PowerShell で次のコマンドを実行します。
 
 ```powershell
 irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 | iex
+if (Test-Path -LiteralPath "$HOME\oms-managed-v2\oms.exe") {
+    $env:Path = "$HOME\oms-managed-v2;$env:Path"
+} else {
+    $env:Path = "$HOME\.local\bin;$env:Path"
+}
+Get-Command oms
 ```
 
 MXC 対応ビルドでは、対応する Windows 環境で [Microsoft MXC ProcessContainer](https://github.com/microsoft/mxc) を使って PowerShell コマンドを制限付きで実行できます。`oms doctor` で確認してください。Read Only ではワークスペースへの書き込みが禁止され、Workspace Write ではプロジェクト内への書き込みが可能ですが、保護対象のパスには書き込めません。`--deny-network` はコンテナー内でも有効です。MXC を利用できない場合は実行を拒否し、Full Access に切り替えて再試行することはありません。ローカルの `.ps1` はホストの実行ポリシーに従い、RemoteSigned より緩い設定では実行されません。
 
-[インストールスクリプト](install.sh)は、OS と CPU に合ったアーカイブをダウンロードし、SHA-256 チェックサムを検証してから `oms` を `~/.local/bin` にインストールします。インストール先を変更する場合は、事前に環境変数 `OMS_INSTALL_DIR` を設定してください。
+新規インストールの既定は Stable です。管理型インストールに対応した Stable が公開されると、初回の既定インストール先は macOS/Linux で `~/.oms-managed`、Windows で `$HOME\oms-managed-v2` になります。旧ブートストラップや既存のスタンドアロン版では従来のパスを使います。インストーラーが表示したディレクトリを使い、`command -v oms` または `Get-Command oms` で確認してください。
 
-ビルド済みの**安定版**を更新する場合：
-
-```sh
-oms update --check  # インストール済みのバージョンと最新の安定版を確認
-oms update          # 新しい安定版がある場合のみ更新
-```
-
-Nightly をお使いの場合は[チャネルの確認方法と更新の制限](cli/README.md#updates)を参照してください。チャネルの切り替えに `oms update` は使わないでください。
-
-更新時はアーカイブの SHA-256 チェックサムを検証してから、実行中の `oms` をアトミックに置き換えます。インストール先を変更していても同様です。v0.2.2 以前をお使いの場合は、更新機能を利用するために一度だけインストールスクリプトを再実行してください。
+`oms update --check` は確認のみ行います。管理型の `oms update` は保存されたチャネルに従います。チャネルの指定、独自のパス、旧版の制約は[Stable/Nightly ガイド](docs/RELEASE_CHANNELS_JA.md)を参照してください。
 
 上記の `export` は現在のシェルでのみ有効です。新しいターミナルでも `oms` を使えるようにするには、シェルの起動ファイルでインストール先を `PATH` に追加してください。
 
