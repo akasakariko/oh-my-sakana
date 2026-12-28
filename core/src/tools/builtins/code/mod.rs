@@ -4,6 +4,22 @@ mod edit;
 mod reads;
 mod vm;
 
+/// Prepare and run a fixed inert VM self-test; never receives user data.
+pub fn prepare_pure_js_checker(cancels: Vec<tokio_util::sync::CancellationToken>) -> Result<()> {
+    vm::prepare_pure_js_checker(cancels)
+}
+
+/// Pure function checker only; deliberately separate from code/code_edit.
+pub fn evaluate_pure_js_case(
+    source: &str,
+    input: &str,
+    max_output: usize,
+    cancels: Vec<tokio_util::sync::CancellationToken>,
+    deadline: std::time::Instant,
+) -> Result<Option<String>> {
+    vm::evaluate_pure_js_case(source, input, max_output, cancels, deadline)
+}
+
 use std::sync::Arc;
 use std::time::Duration;
 

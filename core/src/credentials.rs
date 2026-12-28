@@ -16,6 +16,8 @@
 mod file_store;
 #[cfg(any(windows, feature = "keychain"))]
 mod keychain;
+#[cfg(all(target_os = "linux", not(feature = "keychain")))]
+mod selected_file;
 
 use std::path::PathBuf;
 
@@ -103,6 +105,17 @@ pub(crate) fn provider_key(slot: &str) -> Result<Option<String>> {
     {
         Ok(provider_store::get(slot))
     }
+}
+
+/// Read just the selected slot for the Linux native headless issuer.
+/// The default plaintext vault is a shared container, not a per-key file.
+#[cfg(target_os = "linux")]
+pub(crate) fn headless_provider_key(slot: &str) -> Result<Option<String>> {
+    validate("provider slot", slot, false)?;
+    #[cfg(feature = "keychain")]
+    anyhow::bail!("blocked: the headless stored keychain route is not enrolled; use the selected OpenAI environment key");
+    #[cfg(not(feature = "keychain"))]
+    selected_file::get(slot)
 }
 
 #[cfg(windows)]

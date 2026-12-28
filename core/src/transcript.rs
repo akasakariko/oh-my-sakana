@@ -326,6 +326,19 @@ impl std::fmt::Display for MissingTranscript {
 }
 
 impl Transcript {
+    /// A deliberately non-persistent native host binding, not failed disk
+    /// recovery. No path has been opened or will be read/written.
+    pub(crate) fn native_host_memory_only() -> Self {
+        Self {
+            writer: Mutex::new(Writer {
+                file: None,
+                complete_len: None,
+            }),
+            path: PathBuf::new(),
+            in_use: false,
+        }
+    }
+
     /// Open (creating) a writer, degrading a fresh session to memory on failure.
     pub fn open(cwd: &Path, session_id: &str) -> Self {
         match Self::try_open(cwd, session_id) {

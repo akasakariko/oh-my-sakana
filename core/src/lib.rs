@@ -71,6 +71,7 @@ pub mod saved_notes;
 pub mod session;
 pub mod session_archive;
 mod sliceutils;
+pub mod swarm;
 pub mod tools;
 pub mod transcript;
 pub(crate) mod wasm_runtime;
