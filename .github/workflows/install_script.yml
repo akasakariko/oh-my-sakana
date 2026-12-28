@@ -211,6 +211,37 @@ jobs:
             if ([IO.File]::ReadAllText($sentinel) -ne 'untouched' -or [IO.Directory]::GetFileSystemEntries($literalExe).Length -ne 1) { throw 'directory target contents changed' }
             $env:OMS_INSTALL_DIR = $binDir
 
+            # Exercise the rename fallback in a runspace whose Set-Location
+            # differs from the process CWD. The identically named native-CWD
+            # file is a decoy; it and its lock namespace must be untouched.
+            $psRoot = Join-Path $work 'runspace'
+            $nativeRoot = Join-Path $work 'native'
+            $relDir = 'relative [bin]'
+            $liveDir = Join-Path $psRoot $relDir
+            $decoyDir = Join-Path $nativeRoot $relDir
+            [IO.Directory]::CreateDirectory($liveDir) | Out-Null
+            [IO.Directory]::CreateDirectory($decoyDir) | Out-Null
+            $liveTarget = Join-Path $liveDir 'oms.exe'
+            $decoy = Join-Path $decoyDir 'oms.exe'
+            [IO.File]::WriteAllText($liveTarget, 'prior runspace executable')
+            [IO.File]::WriteAllText($decoy, 'unrelated native-CWD file')
+            $scriptPath = Join-Path $work 'relative-dir-reinstall.ps1'
+            @'
+          param($Installer, $PsRoot, $NativeRoot, $RelDir, $LiveTarget)
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $PsRoot
+          [Environment]::CurrentDirectory = $NativeRoot
+          if ((Get-Location).Path -eq [Environment]::CurrentDirectory) { throw 'fixture needs different directories' }
+          $env:OMS_INSTALL_DIR = $RelDir
+          # Deny in-place writes, but permit renaming the old handle aside.
+          $handle = [IO.File]::Open($LiveTarget, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+          try { & $Installer } finally { $handle.Dispose() }
+          '@ | Set-Content -Encoding utf8 -LiteralPath $scriptPath
+            & pwsh -NoProfile -File $scriptPath $installer $psRoot $nativeRoot $relDir $liveTarget
+            if ($LASTEXITCODE -ne 0) { throw 'relative-path fallback failed' }
+            if ((& $liveTarget --version).Trim() -ne 'oms 0.0.10') { throw 'wrong relative installation target' }
+            if ([IO.File]::ReadAllText($decoy) -ne 'unrelated native-CWD file' -or [IO.Directory]::GetFileSystemEntries($decoyDir).Length -ne 1) { throw 'installer wrote into the process-CWD namespace' }
+
             # This harmless native candidate has a valid archive checksum but
             # fails its --version probe. A failed reinstall must leave working
             # OMS byte-for-byte unchanged, not only return a failure status.

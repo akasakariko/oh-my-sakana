@@ -4,6 +4,16 @@ $ErrorActionPreference = 'Stop'
 
 $repo = 'akasakariko/oh-my-sakana'
 $installDir = if ($env:OMS_INSTALL_DIR) { $env:OMS_INSTALL_DIR } else { Join-Path $HOME '.local\bin' }
+# Cmdlets resolve relative paths against the runspace location; .NET file
+# operations resolve against the process current directory. Pin one absolute
+# FileSystem path for staging, the lock, the incumbent and the rollback copy.
+$installProvider = $null
+$installDrive = $null
+$installDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+    $installDir, [ref]$installProvider, [ref]$installDrive)
+if ($installProvider.Name -ne 'FileSystem') {
+    throw 'oms: OMS_INSTALL_DIR must name a filesystem directory'
+}
 $asset = 'oms-windows-x86_64.zip'
 $base = "https://github.com/$repo/releases/latest/download"
 
