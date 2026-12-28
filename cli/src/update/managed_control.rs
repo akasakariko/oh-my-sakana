@@ -36,7 +36,7 @@ async fn staged<T>(
         .await?;
     downloaded.staged_official(dir, api, snapshot, f).await
 }
-fn no_replace(dir: &File, src: &Path, dest: &Path) -> Result<()> {
+pub(super) fn no_replace(dir: &File, src: &Path, dest: &Path) -> Result<()> {
     let src = CString::new(src.file_name().context("missing stage name")?.as_bytes())?;
     let dest = CString::new(
         dest.file_name()

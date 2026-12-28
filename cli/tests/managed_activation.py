@@ -185,17 +185,27 @@ def exercise(root, server, packages, asset):
     legacy.mkdir()
     payload = ("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'oms " + N1
                + "'; exit 0; fi\nexit 2\n").encode()
-    with tarfile.open(legacy / asset, "w:gz") as tar:
-        member = tarfile.TarInfo("oms")
-        member.size, member.mode = len(payload), 0o755
-        tar.addfile(member, io.BytesIO(payload))
-    (legacy / (asset + ".sha256")).write_text(digest(legacy / asset) + "  " + asset + "\n")
-    add(N1, legacy, 20)
+    def add_script_candidate(payload, release_id):
+        with tarfile.open(legacy / asset, "w:gz") as tar:
+            member = tarfile.TarInfo("oms")
+            member.size, member.mode = len(payload), 0o755
+            tar.addfile(member, io.BytesIO(payload))
+        (legacy / (asset + ".sha256")).write_text(digest(legacy / asset) + "  " + asset + "\n")
+        add(N1, legacy, release_id)
+    add_script_candidate(payload, 20)
     before_files = sorted(p.name for p in (target / ".oms-generations-v2").iterdir())
     refusal = run(oms, "update", "--channel", "nightly", fail=True)
     assert "does not support managed OMS updates" in refusal, refusal
     assert record.read_bytes() == prior and run(oms, "--version").strip() == "oms " + STABLE
     assert sorted(p.name for p in (target / ".oms-generations-v2").iterdir()) == before_files
+    # A valid role reply is not the public startup smoke test. A broken
+    # --version command must not switch the active file or channel either.
+    invalid = ('#!/bin/sh\nif [ "$1" = --oms-managed-probe-v2 ]; then echo "OMS-MANAGED/2 $2"; exit 0; fi\nexit 9\n').encode()
+    add_script_candidate(invalid, 21)
+    failure = run(oms, "update", "--channel", "nightly", fail=True)
+    assert "failed its public --version check" in failure, failure
+    assert record.read_bytes() == prior and sorted(p.name for p in gens.iterdir()) == before_files
+    assert run(oms, "--version").strip() == "oms " + STABLE
     add(N1, packages[1], 2)
     assert "Activated OMS " + N1 in run(oms, "update", "--channel", "nightly")
     assert run(oms, "--version").strip() == "oms " + N1

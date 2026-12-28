@@ -92,6 +92,58 @@ fn create_private_dir(p: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(p)
 }
 
+/// Until control has accepted responsibility for this fresh enrollment, any
+/// fallible initialization step must retire only the namespace it created.
+struct NewNamespace {
+    path: PathBuf,
+    directory: File,
+    live: bool,
+}
+
+fn remove_unpublished_namespace(directory: &File, path: &Path) {
+    let Ok(pinned) = directory.try_clone() else {
+        return;
+    };
+    let owned = cap_std::fs::Dir::from_std_file(pinned);
+    let _ = owned.remove_file("active.json");
+    let _ = owned.remove_file("writer");
+    if let (Ok(held), Ok(now)) = (directory.metadata(), fs::symlink_metadata(path)) {
+        if (held.dev(), held.ino()) == (now.dev(), now.ino()) {
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+impl NewNamespace {
+    fn create(path: &Path) -> Result<Self> {
+        let parent = path.parent().context("missing namespace parent")?;
+        // Obtain the cleanup lease BEFORE assigning the final pathname:
+        // even a failed open/permission check leaves only an owned TempDir.
+        let stage = tempfile::Builder::new()
+            .prefix(".oms-new-state-")
+            .tempdir_in(parent)?;
+        fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
+        let candidate = Self {
+            path: path.to_owned(),
+            directory: File::open(stage.path())?,
+            live: true,
+        };
+        super::managed_control::no_replace(&File::open(parent)?, stage.path(), path)?;
+        let _ = stage.keep();
+        Ok(candidate)
+    }
+    fn commit(mut self) {
+        self.live = false;
+    }
+}
+impl Drop for NewNamespace {
+    fn drop(&mut self) {
+        if self.live {
+            remove_unpublished_namespace(&self.directory, &self.path);
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BootstrapReceipt {
@@ -172,9 +224,9 @@ impl Install {
             Err(e) => return Err(e.into()),
         }
         private_dir(base)?;
-        create_private_dir(&s.state)?;
-        let identified = private_dir(&s.state)?;
-        s.state_guard = Some(File::open(&s.state)?);
+        let namespace = NewNamespace::create(&s.state)?;
+        let identified = namespace.directory.metadata()?;
+        s.state_guard = Some(namespace.directory.try_clone()?);
         let mut rec = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -200,6 +252,7 @@ impl Install {
         File::open(base.parent().context("no config parent")?)?.sync_all()?;
         File::open(&s.gens)?.sync_all()?;
         s.revalidate()?;
+        namespace.commit();
         Ok(s)
     }
     fn revalidate(&self) -> Result<()> {
@@ -305,19 +358,8 @@ impl Install {
     }
     pub(super) fn remove_own_unpublished_config(&self) {
         // Called only for a freshly created, still-unpublished namespace.
-        let Some(guard) = self.state_guard.as_ref() else {
-            return;
-        };
-        let Ok(pinned) = guard.try_clone() else {
-            return;
-        };
-        let original = cap_std::fs::Dir::from_std_file(pinned);
-        let _ = original.remove_file("active.json");
-        let _ = original.remove_file("writer");
-        if let (Ok(held), Ok(now)) = (guard.metadata(), fs::symlink_metadata(&self.state)) {
-            if (held.dev(), held.ino()) == (now.dev(), now.ino()) {
-                let _ = fs::remove_dir(&self.state);
-            }
+        if let Some(directory) = self.state_guard.as_ref() {
+            remove_unpublished_namespace(directory, &self.state);
         }
     }
     pub(super) fn worker_root(exe: &Path) -> Option<&Path> {
@@ -404,5 +446,33 @@ impl Install {
             eprintln!("oms: channel activated, but config sync failed: {e}");
         }
         Ok(candidate)
+    }
+}
+
+#[cfg(test)]
+mod enrollment_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn failed_fresh_initialization_releases_only_its_own_state_and_permits_retry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let namespace = root.path().join("namespace");
+        let fail_after_create = || -> Result<()> {
+            let _lease = NewNamespace::create(&namespace)?;
+            fs::write(namespace.join("writer"), [])?;
+            bail!("injected initialization failure")
+        };
+        assert_eq!(
+            fail_after_create().unwrap_err().to_string(),
+            "injected initialization failure"
+        );
+        assert!(!namespace.exists());
+        let retried = NewNamespace::create(&namespace)?;
+        fs::write(namespace.join("writer"), b"keep")?;
+        assert!(NewNamespace::create(&namespace).is_err());
+        assert_eq!(fs::read(namespace.join("writer"))?, b"keep");
+        retried.commit();
+        assert!(namespace.is_dir());
+        Ok(())
     }
 }

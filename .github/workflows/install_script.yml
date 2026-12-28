@@ -22,6 +22,8 @@ on:
       - cli/Cargo.lock
       - cli/src/cli.rs
       - cli/src/main.rs
+      - cli/tests/managed_activation.py
+      - cli/src/update/**
       - cli/src/update.rs
       - .github/workflows/install_script.yml
   pull_request:

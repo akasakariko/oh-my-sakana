@@ -96,33 +96,46 @@ pub(super) fn probe(file: &Path, version: &Version) -> Result<()> {
         process::Stdio,
         time::{Duration, Instant},
     };
-    let mut capture = tempfile::tempfile()?;
-    let mut child = Command::new(file)
-        .arg("--oms-managed-probe-v2")
-        .arg(version.to_string())
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(capture.try_clone()?)
-        .spawn()?;
-    let end = Instant::now() + super::SMOKE_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= end {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("managed candidate probe timed out");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    capture.rewind()?;
-    let mut reply = Vec::new();
-    capture.take(512).read_to_end(&mut reply)?;
-    ensure!(
-        status.success() && reply == format!("OMS-MANAGED/2 {version}\n").as_bytes(),
-        "release does not support managed OMS updates; installation unchanged"
-    );
+    let tag = version.to_string();
+    for (args, expected, message) in [
+        (
+            vec!["--oms-managed-probe-v2", tag.as_str()],
+            format!("OMS-MANAGED/2 {version}\n"),
+            "release does not support managed OMS updates; installation unchanged",
+        ),
+        (
+            vec!["--version"],
+            format!("oms {version}\n"),
+            "managed release failed its public --version check; installation unchanged",
+        ),
+    ] {
+        let mut capture = tempfile::tempfile()?;
+        let mut child = Command::new(file)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(capture.try_clone()?)
+            .spawn()?;
+        let end = Instant::now() + super::SMOKE_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("managed candidate probe timed out");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        capture.rewind()?;
+        let mut reply = Vec::new();
+        capture.take(512).read_to_end(&mut reply)?;
+        ensure!(
+            status.success() && reply == expected.as_bytes(),
+            "{message}"
+        );
+    }
     Ok(())
 }
 pub(super) fn dispatch(argv: &[OsString]) -> Result<bool> {
