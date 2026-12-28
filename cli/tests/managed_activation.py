@@ -157,7 +157,34 @@ def exercise(root, server, packages, asset):
         assert not target.exists(), "failed enrollment created its final directory"
         assert not server.requests, "overlap was not rejected before release transfer"
     alias.unlink()
+    # Both Unicode sibling arrangements must work through the real installer.
+    for suffix, config_name in (("unicode-control", "配置"), ("工具", "plain-config")):
+        chosen = root / suffix
+        profile = root / config_name
+        custom = {"OMS_CHANNEL": "stable", "OMS_INSTALL_DIR": str(chosen),
+                  "SAKANA_HOME": str(profile)}
+        run("/bin/sh", installer, extra=custom)
+        assert run(chosen / "oms", "--version", extra=custom).strip() == "oms " + STABLE
+        assert len(list((profile / ".oms-channels-v2").glob("*/active.json"))) == 1
+
+    # Observe normalization on the actual parent filesystem before running
+    # the alias case; case-sensitive Linux need not pretend to be APFS.
+    normalized, alias_name = root / "café", root / "cafe\u0301"
+    normalized.mkdir()
+    aliases = alias_name.exists() and normalized.samefile(alias_name)
+    normalized.rmdir()
+    if aliases:
+        run(bootstrap, "__managed-install-v2", "--channel", "stable", "--target", normalized,
+            extra={"SAKANA_HOME": str(alias_name)}, fail=True)
+        assert not normalized.exists() and not alias_name.exists()
+        other = {"OMS_CHANNEL": "stable", "OMS_INSTALL_DIR": str(normalized),
+                 "SAKANA_HOME": str(root / "config-after-alias")}
+        run("/bin/sh", installer, extra=other)
+        assert run(normalized / "oms", "--version", extra=other).strip() == "oms " + STABLE
+    else:
+        print("Unicode alias test not applicable on this native filesystem", flush=True)
     server.requests.clear()
+    server.installer_requests.clear()
     run("/bin/sh", installer, extra={"OMS_CHANNEL": "stable", "OMS_INSTALL_DIR": str(target)})
     assert server.installer_requests == [INSTALL_BASE + asset, INSTALL_BASE + asset + ".sha256"]
     assert any(path.startswith(BASE + "/assets/") for path in server.requests)
