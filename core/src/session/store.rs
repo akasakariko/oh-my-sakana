@@ -475,7 +475,7 @@ impl SessionStore {
 fn summarize_one_for_backfill(
     path: &Path,
 ) -> Option<(transcript::TranscriptSummary, Option<String>)> {
-    let summary = transcript::summarize(path)?;
+    let summary = transcript::summarize_for_index(path)?;
     let name = std::fs::read_to_string(path.with_extension(NAME_SIDECAR))
         .ok()
         .map(|name| name.trim().to_owned())
