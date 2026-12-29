@@ -757,6 +757,7 @@ impl App {
     /// refused or superseded while the terminal and core events drained.
     pub(in crate::tui) fn admit_explicit_shell(&mut self, command: &str, available: bool) -> bool {
         if !available
+            || self.pending_explicit_shell.is_some()
             || self.fullscreen.is_none()
             || self.is_busy()
             || self.planning.is_some()
@@ -772,12 +773,28 @@ impl App {
             self.note("· Local command not started; draft retained. Retry when the ordinary chat is idle.".into());
             return false;
         }
-        self.composer.clear_submitted();
+        self.pending_explicit_shell = Some(command.to_owned());
         true
+    }
+
+    // A result may replace only the draft that was explicitly admitted.
+    fn take_matching_explicit_shell(&mut self) -> bool {
+        self.pending_explicit_shell.take().is_some_and(|command| {
+            self.composer.intentional_shell_prefix()
+                && self.composer.expanded().strip_prefix('!') == Some(command.as_str())
+        })
+    }
+
+    pub(in crate::tui) fn shell_cancelled(&mut self) {
+        if self.take_matching_explicit_shell() {
+            self.composer.clear_submitted();
+        }
+        self.note("· Local command cancelled; no result shared.".into());
     }
 
     /// Output stays local until the user reviews the ordinary draft and presses Enter.
     pub(in crate::tui) fn shell_result(&mut self, result: anyhow::Result<(String, Option<i32>)>) {
+        let same_draft = self.take_matching_explicit_shell();
         let display = |s: &str| -> String {
             s.chars()
                 .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -789,13 +806,18 @@ impl App {
                 let status = code.map_or_else(|| "unknown".into(), |v| v.to_string());
                 let text = format!("User command result (exit {status}):\n{}", display(&output));
                 self.note(text.clone());
-                self.composer.set(text);
-                self.note(
-                    "· Enter to share this result, or clear the draft to keep it local.".into(),
-                );
+                if same_draft {
+                    self.composer.clear_submitted();
+                    self.composer.set(text);
+                    self.note(
+                        "· Enter to share this result, or clear the draft to keep it local.".into(),
+                    );
+                } else {
+                    self.note("· Result kept local; current draft was not replaced.".into());
+                }
             }
             Err(err) => self.note(format!(
-                "· Shell not completed: {}",
+                "· Shell not completed: {}. Draft retained; nothing will retry automatically.",
                 display(&err.to_string())
             )),
         }
@@ -1127,7 +1149,19 @@ mod tests {
         };
         assert_eq!(retry, command);
         assert!(app.admit_explicit_shell(&retry, true));
-        assert!(app.composer.is_empty());
+        // The core gate may still reject after frontend admission.
+        assert_eq!(app.composer.text, original);
+        app.shell_result(Err(anyhow::anyhow!("synthetic denial")));
+        assert_eq!(app.composer.text, original);
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(retry)) = app.take_request() else {
+            panic!("expected explicit retry after denial");
+        };
+        assert!(app.admit_explicit_shell(&retry, true));
+        app.set_composer("new draft".into());
+        app.shell_result(Ok(("synthetic output".into(), Some(0))));
+        assert_eq!(app.composer.text, "new draft");
     }
 
     #[tokio::test]

@@ -94,7 +94,7 @@ class ResponsesPeer(BaseHTTPRequestHandler):
 
 
 def check_default_request(binary, root):
-    """Disabled, absent, and enabled-minus-hashline must have identical prompts."""
+    """Default and enabled requests match. Disabling removes only the two hashline tools."""
     home, work = root / "home", root / "work"
     payloads = []
     class Peer(ResponsesPeer):
@@ -120,14 +120,12 @@ def check_default_request(binary, root):
     require(len(payloads) == 3, "expected one wire request per configuration")
     default, disabled, enabled = payloads
     extra = {"read_hashlines", "edit_hashlines"}
-    require(all(t.get("name") not in extra for t in default["tools"])
-            and {t.get("name") for t in enabled["tools"]} >= extra,
-            "wrong default or opted-in tool list")
-    enabled_count = len(enabled["tools"])
-    enabled["tools"] = [t for t in enabled["tools"] if t.get("name") not in extra]
-    require(default == disabled == enabled, "unused hashline changed the wire prompt")
-    print(f"default/disabled: identical instructions, tool list and input "
-          f"({len(default['tools'])} tools); opt-in: {enabled_count} tools", flush=True)
+    require(default == enabled, "default request differs from explicitly enabled hashline")
+    tools = [t for t in default["tools"] if t.get("name") not in extra]
+    require({t.get("name") for t in default["tools"]} >= extra and len(default["tools"]) == len(tools) + 2,
+            "expected both hashline tools exactly once by default")
+    require(disabled == {**default, "tools": tools}, "disabling hashline changed other prompt content")
+    print(f"default/enabled: {len(default['tools'])} tools, disabled: {len(tools)} tools", flush=True)
 
 
 def run(binary, root, task, mode):

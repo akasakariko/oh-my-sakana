@@ -218,6 +218,7 @@ pub struct App {
     transcript: transcript::Transcript,
     fullscreen: Option<scrollback::Scrollback>,
     shell_confirmation: Option<String>,
+    pending_explicit_shell: Option<String>,
     selection: selection::Selection,
     auto_copy: Option<clipboard::AutoCopy>,
     prompt_mouse: prompt_mouse::PromptMouse,
@@ -428,6 +429,7 @@ impl App {
             transcript: transcript::Transcript::new(),
             fullscreen: None,
             shell_confirmation: None,
+            pending_explicit_shell: None,
             selection: selection::Selection::default(),
             auto_copy: None,
             prompt_mouse: prompt_mouse::PromptMouse::default(),
@@ -837,6 +839,7 @@ impl App {
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
         self.shell_confirmation = None;
+        self.pending_explicit_shell = None;
         if self.session_id != id {
             self.reset_swarm_for_session_switch();
         }

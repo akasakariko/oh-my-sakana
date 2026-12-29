@@ -552,19 +552,22 @@ enabled = true
 "@std/output-limit" = false
 ```
 
-### Hashline editing (opt-in)
+### Hashline editing
 
-To let the model edit a range without repeating the old text, enable this
-module in the global `$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`)
-and start a new session.
+New sessions include `read_hashlines` and `edit_hashlines` by default. These
+tools let the model edit a range without repeating the old text. They leave
+`read_file`, `edit_file` and `apply_patch` unchanged.
+
+To disable both hashline tools, add the following setting to the global
+`$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`) and start a new
+session.
 
 ```toml
 [runtime.tool_activation.modules]
-"@std/hashline" = true
+"@std/hashline" = false
 ```
 
-The module adds two tools. It leaves `read_file`, `edit_file` and `apply_patch`
-unchanged. When disabled, neither new tool is sent to the model.
+#### Using hashline tools
 
 1. Call `read_hashlines` with `{"path":"example.txt"}`. The header identifies
    the snapshot of the entire file. Each row starts with a 1-based line

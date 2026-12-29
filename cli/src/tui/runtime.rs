@@ -868,7 +868,7 @@ impl Runtime {
                             && (k.code == KeyCode::Esc || (k.code == KeyCode::Char('c')
                                 && k.modifiers.contains(KeyModifiers::CONTROL)))) {
                             self.explicit_shell = None;
-                            self.app.note("· Local command cancelled; no result shared.".into());
+                            self.app.shell_cancelled();
                         }
                         return Flow::Continue;
                     }

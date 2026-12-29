@@ -1,4 +1,4 @@
-//! Opt-in, single-file editing by snapshot and line anchors.
+//! Single-file editing by snapshot and line anchors.
 mod lines;
 #[cfg(test)]
 mod tests;
@@ -31,7 +31,7 @@ impl BuiltinModule for HashlineModule {
             "@std/hashline",
             "Hashline editing",
             "Read numbered lines and edit them against a checked file snapshot.",
-            false,
+            true,
         )
     }
 
