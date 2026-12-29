@@ -59,7 +59,8 @@ with fixture() as (server, work, env):
         ui.wait(caret_has('Ask OMS'), 'disabled native runner')
         typed(ui, 'printf no > composer-witness')
         review(ui, server, work)
-        ui.wait(lambda s: has(s, 'native shell not available'), 'disabled registration denied')
+        state = ui.wait(lambda s: has(s, 'native shell not available'), 'disabled registration denied')
+        assert caret_has('!printf no > composer-witness')(state), ('denied shell discarded the draft', state)
         assert not (work / 'composer-witness').exists() and server.requests.empty()
 
 with fixture() as (server, work, env), terminal(sys.argv[1], work, env, 108, 28, (), None) as ui:
