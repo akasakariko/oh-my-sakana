@@ -1249,7 +1249,7 @@ impl Runtime {
             }
             Request::Restart => {
                 self.quota_rx = None;
-                self.respawn_with(self.client()?).await;
+                self.respawn_with(self.client()?).await?;
                 if let Some(denial) = self.mcp_policy_denial() {
                     self.app.note(format!("· MCP disabled: {denial}"));
                 }
@@ -2192,13 +2192,14 @@ impl Runtime {
     /// and forgets the painted state, so the next draw flushes that banner as
     /// the fresh header from the top row.
     fn clear(&mut self) -> Result<()> {
+        let next = self.spawn(self.client()?)?;
         if self.fullscreen.is_some() {
             // Reset only the alternate viewport, never purge the user's shell.
             self.invalidate_chat();
         } else {
             self.screen.hard_clear(&mut std::io::stdout().lock())?;
         }
-        self.convo = self.spawn(self.client()?);
+        self.convo = next;
         self.app.set_session_id(self.convo.session_id().to_string());
         self.app.rebind(self.convo.submitter());
         Ok(())
@@ -2434,8 +2435,11 @@ impl Runtime {
     }
 
     /// A fresh conversation under the app's current mode.
-    fn spawn(&self, client: LlmClient) -> Conversation {
-        Conversation::spawn_unchecked(self.agent_state_for(client))
+    fn spawn(&self, client: LlmClient) -> Result<Conversation, OpenSessionError> {
+        let agent = self
+            .convo
+            .retain_workspace_instructions(self.agent_state_for(client))?;
+        Ok(Conversation::spawn_unchecked(agent))
     }
 
     /// Reopen `session_id` under the app's current mode.
@@ -2444,21 +2448,27 @@ impl Runtime {
         client: LlmClient,
         session_id: String,
     ) -> Result<Conversation, OpenSessionError> {
-        Conversation::resume_unchecked(&session_id, self.agent_state_for(client))
+        let agent = self
+            .convo
+            .retain_workspace_instructions(self.agent_state_for(client))?;
+        Conversation::resume_unchecked(&session_id, agent)
     }
 
     /// Rebuild the conversation (same session id, current mode) and rebind
     /// the submitter. Shut down the old conversation first to release its session.
-    async fn respawn_with(&mut self, client: LlmClient) {
+    async fn respawn_with(&mut self, client: LlmClient) -> Result<()> {
+        let agent = self
+            .convo
+            .retain_workspace_instructions(self.agent_state_for(client.clone()))?;
         self.convo.shutdown().await;
-        match self.respawn(client.clone(), self.convo.session_id().to_string()) {
+        match Conversation::resume_unchecked(self.convo.session_id(), agent) {
             Ok(convo) => self.convo = convo,
             // Another process took the session in between: carry on in a new one.
             Err(in_use) => {
                 if self.alt.is_some() {
                     let _ = self.close_alt();
                 }
-                self.convo = self.spawn(client);
+                self.convo = self.spawn(client)?;
                 self.app.set_session_id(self.convo.session_id().to_string());
                 self.app.reset_transcript();
                 self.app.note(format!(
@@ -2467,6 +2477,7 @@ impl Runtime {
             }
         }
         self.app.rebind(self.convo.submitter());
+        Ok(())
     }
 
     /// Keep the terminal's resume command on the running session and its

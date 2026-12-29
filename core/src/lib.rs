@@ -63,6 +63,7 @@ pub(crate) mod pathutils;
 pub mod policy;
 pub(crate) mod process_tree;
 pub mod project_config;
+mod project_instructions;
 pub mod protocol;
 pub mod providers;
 pub(crate) mod retry;

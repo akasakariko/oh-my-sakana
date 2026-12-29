@@ -60,6 +60,9 @@ pub fn verify_startup(cwd: &Path) -> Result<()> {
         cwd.is_dir(),
         "--bare requires an accessible workspace directory"
     );
+    for ancestor in crate::project_instructions::ancestor_paths(cwd)? {
+        absent(&ancestor, "inherited AGENTS.md")?;
+    }
     for pattern in GLOBS_REPO_SPECIFIC_PROMPTS {
         // Reject whole skill roots. Proving each descendant is harmless would
         // require reading unclassified instructions and following links.

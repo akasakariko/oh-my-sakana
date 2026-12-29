@@ -31,6 +31,7 @@ use crate::constants::wasm_runtime::MAX_OUTPUT_BYTES as DEFAULT_MAX_OUTPUT_BYTES
 use crate::constants::wasm_runtime::MEMORY_MB as DEFAULT_MEMORY_MB;
 use crate::constants::wasm_runtime::TIMEOUT_MS as DEFAULT_TIMEOUT_MS;
 use crate::middleware::runtime::MiddlewareTurnContext;
+use crate::project_instructions::{RuleSnapshot, Workspace};
 use crate::wasm_runtime::{
     build_default_linker, default_wasi_view_impls, load_embedded_wasm_component,
     load_wasm_component, run_wasm_with_deadline_async, shared_engine, store_limits,
@@ -213,6 +214,7 @@ fn embedded_skips_preopens(source: &str) -> bool {
     matches!(
         source,
         "embedded:base_system_prompt.wasm"
+            | "embedded:agents_md_loader.wasm"
             | "embedded:output_limit.wasm"
             | "embedded:session_title.wasm"
     )
@@ -246,6 +248,7 @@ pub struct Impl {
     parameter_overrides: BTreeMap<String, toml::Value>,
     parameters_json: Arc<str>,
     compiled: Arc<CompiledMiddleware>,
+    instruction_scope: Option<(Arc<Workspace>, Arc<RuleSnapshot>)>,
 }
 
 impl Impl {
@@ -260,12 +263,30 @@ impl Impl {
             manifest: Arc::new(manifest),
             parameter_overrides: overrides,
             parameters_json,
+            instruction_scope: None,
             compiled: Arc::new(CompiledMiddleware::EmbeddedLazy {
                 wasm: bytes,
                 links,
                 pre: OnceLock::new(),
             }),
         })
+    }
+
+    fn is_project_instruction_loader(&self) -> bool {
+        matches!(
+            self.compiled.as_ref(),
+            CompiledMiddleware::EmbeddedLazy { .. }
+        ) && self.manifest.source() == "embedded:agents_md_loader.wasm"
+    }
+
+    pub(super) fn bind_project_instructions(
+        &mut self,
+        directory: Option<&Arc<Workspace>>,
+        parents: &Arc<RuleSnapshot>,
+    ) {
+        if self.is_project_instruction_loader() {
+            self.instruction_scope = directory.map(|dir| (Arc::clone(dir), Arc::clone(parents)));
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -323,6 +344,7 @@ impl Impl {
             manifest: Arc::new(manifest),
             parameter_overrides: overrides,
             parameters_json,
+            instruction_scope: None,
             compiled: Arc::new(CompiledMiddleware::Eager(pre)),
         })
     }
@@ -434,7 +456,7 @@ impl Impl {
     ) -> Vec<MiddlewareAction> {
         let manifest = self.manifest();
         let module_id = manifest.name();
-        let envelope = self.make_envelope(
+        let mut envelope = self.make_envelope(
             module_id,
             point,
             turn_context,
@@ -442,6 +464,15 @@ impl Impl {
             manifest.to_limits(),
             state,
         );
+
+        if self.is_project_instruction_loader() {
+            // Ignore saved/plugin state even if no instruction directory could
+            // be bound. Only a host-provenanced snapshot can supply parents.
+            envelope.state = self
+                .instruction_scope
+                .as_ref()
+                .map_or(Value::Null, |(cwd, snapshot)| snapshot.input(cwd));
+        }
 
         let event_json = serde_json::to_string(&envelope)
             .expect("MiddlewareEventEnvelope must always be serializable");
@@ -770,6 +801,23 @@ impl Embedded {
 mod tests {
     use super::*;
     use crate::wasm_runtime::ManifestLoadError;
+
+    #[test]
+    fn only_the_bundled_instruction_module_receives_the_host_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Arc::new(Workspace::open(tmp.path()).unwrap());
+        let rules = Arc::new(RuleSnapshot::Empty);
+        for embedded in crate::std_modules::MIDDLEWARE {
+            let mut module = Impl::embedded(embedded.manifest().unwrap(), embedded.wasm()).unwrap();
+            module.bind_project_instructions(Some(&dir), &rules);
+            assert_eq!(
+                module.instruction_scope.is_some(),
+                embedded.locator() == "embedded:agents_md_loader.wasm"
+            );
+        }
+        assert!(embedded_skips_preopens("embedded:agents_md_loader.wasm"));
+        assert!(!embedded_skips_preopens("embedded:skills_loader.wasm"));
+    }
 
     #[tokio::test]
     async fn base_prompt_identifies_the_agent_separately_from_the_current_model() {

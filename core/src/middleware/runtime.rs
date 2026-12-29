@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use super::apply::SessionContinuation;
 use super::apply::{
@@ -164,6 +164,8 @@ pub struct MiddlewareHost {
     enabled: bool,
     activation: BTreeMap<String, bool>,
     roots: Vec<PathBuf>,
+    pub(crate) agent_rules: Arc<crate::project_instructions::RuleSnapshot>,
+    instruction_dir: Option<Arc<crate::project_instructions::Workspace>>,
     state: Mutex<MiddlewareState>,
     pinned: OnceLock<SessionSidecars>,
     /// Scoped like `state`: sub-agents share both.
@@ -198,6 +200,14 @@ impl MiddlewareHost {
             enabled: config.enabled,
             activation: config.module_activation_flags.clone(),
             roots,
+            agent_rules: Arc::default(),
+            instruction_dir: if config.enabled {
+                crate::project_instructions::Workspace::open(cwd)
+                    .ok()
+                    .map(Arc::new)
+            } else {
+                None
+            },
             state: Mutex::new(BTreeMap::new()),
             pinned: OnceLock::new(),
             compactions: AtomicU64::new(0),
@@ -213,6 +223,8 @@ impl MiddlewareHost {
             enabled: self.enabled,
             activation: self.activation.clone(),
             roots: self.roots.clone(),
+            agent_rules: Arc::clone(&self.agent_rules),
+            instruction_dir: self.instruction_dir.clone(),
             state: Mutex::new(BTreeMap::new()),
             pinned: OnceLock::new(),
             compactions: AtomicU64::new(0),
@@ -733,6 +745,15 @@ impl MiddlewareHost {
             .iter()
             .filter(|imp| self.activation.get(imp.id()).copied().unwrap_or(true))
             .cloned()
+            .map(|mut imp| {
+                if let MiddlewareImpl::Wasm(module) = &mut imp {
+                    module.bind_project_instructions(
+                        self.instruction_dir.as_ref(),
+                        &self.agent_rules,
+                    );
+                }
+                imp
+            })
             .collect()
     }
 
@@ -755,6 +776,8 @@ impl Clone for MiddlewareHost {
             enabled: self.enabled,
             activation: self.activation.clone(),
             roots: self.roots.clone(),
+            agent_rules: Arc::clone(&self.agent_rules),
+            instruction_dir: self.instruction_dir.clone(),
             state: Mutex::new(self.state_snapshot()),
             pinned: self.pinned.clone(),
             compactions: AtomicU64::new(self.compaction_count()),
@@ -1002,6 +1025,82 @@ pub fn middleware_configuration_schema(module_id: &str) -> Option<MiddlewareConf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the bundled component through the same before-call reduction as
+    // the CLI. Only this module runs: no user modules, home mounts or model call.
+    async fn agents_prompt(cwd: &Path) -> String {
+        let module = crate::std_modules::MIDDLEWARE
+            .iter()
+            .find(|module| module.locator() == "embedded:agents_md_loader.wasm")
+            .unwrap();
+        let mut component = WasmImpl::embedded(module.manifest().unwrap(), module.wasm()).unwrap();
+        let parents = crate::project_instructions::inherited(cwd)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        let workspace = Arc::new(crate::project_instructions::Workspace::open(cwd).unwrap());
+        let rules = Arc::new(crate::project_instructions::RuleSnapshot::Approved {
+            origin: Arc::clone(&workspace),
+            parents,
+            local: crate::project_instructions::contents(
+                &cwd.join(crate::project_instructions::NAME),
+            ),
+        });
+        component.bind_project_instructions(Some(&workspace), &rules);
+        let handlers = [MiddlewareImpl::Wasm(component)];
+        let turn = MiddlewareTurnContext {
+            client: Cow::Owned(LlmClient::new_null()),
+            roots: Cow::Owned(vec![cwd.to_owned()]),
+            session_id: "hierarchy-test",
+            turn_id: "turn",
+            cwd,
+            is_subagent: true,
+            ui_kind: &UiKind::Cli,
+            compaction_count: 0,
+            session_title: String::new(),
+        };
+        let (messages, _, _) = MiddlewareHost::shape_request(
+            &handlers,
+            &turn,
+            vec![Message::system("FIXTURE_BASE")],
+            &mut Vec::new(),
+            &mut MiddlewareState::new(),
+        )
+        .await;
+        messages[0].content.clone().unwrap()
+    }
+
+    #[tokio::test]
+    async fn bundled_agents_loader_inherits_checkout_rules_once_in_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap().join("repo");
+        let leaf = repo.join("packages/without-file/app");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("AGENTS.md"), "FIXTURE_ROOT").unwrap();
+        fs::write(repo.join("packages/AGENTS.md"), "FIXTURE_PACKAGES").unwrap();
+        fs::write(leaf.join("AGENTS.md"), "FIXTURE_LEAF").unwrap();
+        fs::write(temp.path().join("AGENTS.md"), "FIXTURE_OUTSIDE").unwrap();
+
+        let prompt = agents_prompt(&leaf).await;
+        assert!(
+            prompt.contains("FIXTURE_LEAF"),
+            "local instruction control missing"
+        );
+        let mut previous = None;
+        for mark in [
+            "FIXTURE_BASE",
+            "FIXTURE_ROOT",
+            "FIXTURE_PACKAGES",
+            "FIXTURE_LEAF",
+        ] {
+            assert_eq!(prompt.matches(mark).count(), 1, "expected {mark} once");
+            let pos = prompt.find(mark).unwrap();
+            assert!(previous.is_none_or(|earlier| earlier < pos));
+            previous = Some(pos);
+        }
+        assert!(!prompt.contains("FIXTURE_OUTSIDE"));
+    }
 
     #[test]
     fn state_lease_saves_changed_snapshots_and_removes_cleared_state() {
