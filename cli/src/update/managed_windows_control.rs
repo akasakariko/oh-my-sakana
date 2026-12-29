@@ -95,13 +95,11 @@ fn checked_config(parent: &PinnedDir) -> Result<PathBuf> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let leaf = supplied.file_name().context("missing config name")?;
-            let home_parent =
-                PinnedDir::open(supplied.parent().context("missing config parent")?)?;
+            let home_parent = PinnedDir::open(supplied.parent().context("missing config parent")?)?;
             if parent.id()? == home_parent.id()? {
                 ensure!(
-                    leaf.to_str().is_some_and(str::is_ascii)
-                        && !leaf.eq_ignore_ascii_case(PUBLIC_DIR),
-                    "overlapping or ambiguous install and user config"
+                    !leaf.eq_ignore_ascii_case(PUBLIC_DIR),
+                    "overlapping install and user config"
                 );
             }
             Ok(home_parent.path().join(leaf))
@@ -164,7 +162,7 @@ pub(super) async fn fresh(channel: Channel, dest: &Path) -> Result<()> {
         staged(&stagepath, &api, selected, |src, proof| {
             let candidate = Receipt::from_proof(1, channel, proof)?;
             possible_worker = Some(candidate.file());
-            let install = Install::initialize(root, &config, version, obs)?;
+            let install = Install::initialize(root, &destination, &config, version, obs)?;
             let activated = install.activate(None, src, channel, proof);
             // Drop the staging root/generation handles before exclusive NTFS
             // publication, retaining only the new, disjoint config namespace.

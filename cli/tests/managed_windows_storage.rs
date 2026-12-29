@@ -271,8 +271,13 @@ fn reopening_the_published_directory_finds_the_same_config_namespace() {
     let p = PinnedDir::open(&dir.0).unwrap();
     let stage = p.create_private_dir(OsStr::new("incoming")).unwrap();
     let expected = stage.id().unwrap();
-    let enrolled =
-        layout::Layout::initialize(stage, &cfg.0, b"{\"test\":\"synthetic bootstrap\"}").unwrap();
+    let enrolled = layout::Layout::initialize(
+        stage,
+        &cfg.0,
+        b"{\"test\":\"synthetic bootstrap\"}",
+        &dir.0.join(layout::PUBLIC_DIR),
+    )
+    .unwrap();
     let private_state = enrolled.state.id().unwrap();
     enrolled
         .state
@@ -426,7 +431,13 @@ fn new_fixture_install(parent: &Path, cfg: &Path, message: &[u8]) -> PathBuf {
     let d = PinnedDir::open(parent).unwrap();
     let stage = d.create_private_dir(OsStr::new("incoming")).unwrap();
     let id = stage.id().unwrap();
-    let x = layout::Layout::initialize(stage, cfg, b"test bootstrap; not a live release").unwrap();
+    let x = layout::Layout::initialize(
+        stage,
+        cfg,
+        b"test bootstrap; not a live release",
+        &parent.join(layout::PUBLIC_DIR),
+    )
+    .unwrap();
     x.state.writer().unwrap().commit(message, true).unwrap();
     drop(x);
     d.publish_fresh(OsStr::new("incoming"), id, OsStr::new(layout::PUBLIC_DIR))
@@ -520,7 +531,13 @@ fn unpublished_state_cleanup_cannot_discard_existing_installation() {
     let b = new_fixture_install(&first.0, &cfg.0, b"keep");
     let d = PinnedDir::open(&first.0).unwrap();
     let staging = d.create_private_dir(OsStr::new("not-published")).unwrap();
-    let temp = layout::Layout::initialize(staging, &cfg.0, b"separate bootstrap").unwrap();
+    let temp = layout::Layout::initialize(
+        staging,
+        &cfg.0,
+        b"separate bootstrap",
+        &first.0.join("new-public"),
+    )
+    .unwrap();
     let state = temp.state.path().to_owned();
     temp.state
         .writer()

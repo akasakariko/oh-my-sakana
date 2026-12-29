@@ -109,16 +109,18 @@ pub(super) struct Layout {
     home_record: Vec<u8>,
 }
 impl Layout {
-    fn home(path: &Path, create: bool) -> io::Result<PinnedDir> {
+    fn home(path: &Path) -> io::Result<(PinnedDir, bool)> {
         match PinnedDir::open(path) {
-            Ok(d) => Ok(d),
-            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            Ok(d) => Ok((d, false)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let d =
                     PinnedDir::open(path.parent().ok_or_else(|| bad("missing config parent"))?)?;
                 let leaf = path.file_name().ok_or_else(|| bad("missing config name"))?;
                 match d.create_private_dir(leaf) {
-                    Ok(x) => Ok(x),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => PinnedDir::open(path),
+                    Ok(x) => Ok((x, true)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        PinnedDir::open(path).map(|x| (x, false))
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -202,9 +204,36 @@ impl Layout {
     fn key(root: Id, gens: Id) -> String {
         format!("{}-{}", root.key(), gens.key())
     }
-    pub(super) fn initialize(root: PinnedDir, config: &Path, bootstrap: &[u8]) -> io::Result<Self> {
+    pub(super) fn initialize(
+        root: PinnedDir,
+        config: &Path,
+        bootstrap: &[u8],
+        destination: &Path,
+    ) -> io::Result<Self> {
         root.require_private()?;
-        let home = Self::home(config, true)?;
+        let (home, created) = Self::home(config)?;
+        // Test the actual final directory, not a synthetic sibling that may
+        // have different NTFS case-sensitivity or short-name semantics.
+        match PinnedDir::open(destination) {
+            Ok(dir) if dir.id()? == home.id()? => {
+                if created {
+                    let id = home.id()?;
+                    drop(dir);
+                    drop(home);
+                    let parent = PinnedDir::open(
+                        config.parent().ok_or_else(|| bad("missing config parent"))?,
+                    )?;
+                    let leaf = config.file_name().ok_or_else(|| bad("missing config name"))?;
+                    // Native identity-preserving empty-directory removal;
+                    // never remove an existing or externally populated tree.
+                    parent.discard_empty_dir(leaf, id)?;
+                }
+                return Err(bad("overlapping install and user config"));
+            }
+            Ok(_) => return Err(bad("managed destination appeared during enrollment")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
         if root.overlaps(&home)? {
             return Err(bad("overlapping install and user config"));
         }

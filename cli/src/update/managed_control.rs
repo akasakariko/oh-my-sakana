@@ -65,8 +65,8 @@ fn current_image() -> Result<File> {
 }
 // Check the future published pathname, not the random staging basename.
 // Resolve existing directories by identity, including aliases of ancestors.
-// For a missing config directory, its parent must already exist. An ambiguous
-// Unicode sibling name cannot safely be classified on every Unix filesystem.
+// For a missing config directory, its parent must already exist. Check
+// actual filesystem aliasing once the empty configuration directory is created.
 fn checked_config(parent: &Path, leaf: &std::ffi::OsStr) -> Result<PathBuf> {
     let supplied =
         sakanacode_core::project_config::global_config_dir().context("no OMS config directory")?;
@@ -93,10 +93,6 @@ fn checked_config(parent: &Path, leaf: &std::ffi::OsStr) -> Result<PathBuf> {
             let a = fs::metadata(parent)?;
             let b = fs::metadata(&config_parent)?;
             if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
-                ensure!(
-                    config_leaf.as_bytes().is_ascii() && leaf.as_bytes().is_ascii(),
-                    "cannot compare Unicode install and config sibling names; choose disjoint parents"
-                );
                 ensure!(
                     !config_leaf.eq_ignore_ascii_case(leaf),
                     "overlapping install and configuration"
@@ -154,7 +150,13 @@ pub(super) async fn fresh(requested: Channel, destination: &Path) -> Result<()> 
         Ok((proof.version().clone(), proof.observation()))
     })
     .await?;
-    let install = Install::initialize(tmp.path(), &config, coordinator.0, coordinator.1)?;
+    let install = Install::initialize(
+        tmp.path(),
+        &destination,
+        &config,
+        coordinator.0,
+        coordinator.1,
+    )?;
     let result = async {
         let selected = api.resolve_for(requested).await?;
         staged(tmp.path(), &api, selected, |src, proof| {

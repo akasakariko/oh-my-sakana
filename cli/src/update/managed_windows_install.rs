@@ -25,6 +25,7 @@ pub(super) struct Install {
 impl Install {
     pub(super) fn initialize(
         root: PinnedDir,
+        destination: &Path,
         config: &Path,
         version: Version,
         official: OfficialSourceObservation,
@@ -32,7 +33,7 @@ impl Install {
         official.validate(&version, "stable")?;
         let bootstrap = serde_json::to_vec(&BootstrapReceipt { version, official })?;
         let root_path = root.path().to_owned();
-        let layout = Layout::initialize(root, config, &bootstrap)?;
+        let layout = Layout::initialize(root, config, &bootstrap, destination)?;
         let s = Self {
             root: root_path,
             layout,

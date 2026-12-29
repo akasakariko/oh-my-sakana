@@ -111,7 +111,7 @@ pub(super) struct Install {
     state_guard: Option<File>,
 }
 impl Install {
-    fn paths(root: &Path, create_home: Option<&Path>) -> Result<Self> {
+    fn paths(root: &Path, create_home: Option<(&Path, &Path)>) -> Result<Self> {
         let rm = private_dir(root)?;
         let gens = root.join(STORE);
         let gm = private_dir(&gens)?;
@@ -120,21 +120,50 @@ impl Install {
         // consults SAKANA_HOME; later commands use the fixed location and the
         // independently recorded dev/inode (config-id) under the install lease.
         let anchor = gens.join("config-home");
-        let home = if let Some(supplied) = create_home {
+        let home = if let Some((supplied, destination)) = create_home {
+            let mut created = None;
             if !supplied.try_exists()? {
                 let parent = supplied
                     .parent()
                     .context("no parent of OMS configuration")?;
                 super::managed_dir::checked_install_dir(parent)?;
                 match create_private_dir(supplied) {
-                    Ok(()) => (),
+                    Ok(()) => created = Some(File::open(supplied)?),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                     Err(e) => return Err(e.into()),
                 }
-                File::open(parent)?.sync_all()?;
             }
             let home = fs::canonicalize(supplied)?;
             super::managed_dir::checked_install_dir(&home)?;
+            // The destination was absent before staging. Filesystem aliases
+            // (case, Unicode normalization) may make the newly created home
+            // occupy that same path. No state may be written before checking.
+            let hm = fs::symlink_metadata(&home)?;
+            match fs::symlink_metadata(destination) {
+                Ok(dm) if (dm.dev(), dm.ino()) == (hm.dev(), hm.ino()) => {
+                    if let Some(created) = &created {
+                        let own = created.metadata()?;
+                        let current = fs::symlink_metadata(supplied)?;
+                        ensure!(
+                            (own.dev(), own.ino()) == (hm.dev(), hm.ino())
+                                && (current.dev(), current.ino()) == (hm.dev(), hm.ino()),
+                            "new overlapping OMS config identity changed"
+                        );
+                        // Never remove pre-existing or populated directories.
+                        fs::remove_dir(supplied)
+                            .context("could not remove newly created overlapping empty config")?;
+                        File::open(supplied.parent().context("missing config parent")?)?
+                            .sync_all()?;
+                    }
+                    bail!("overlapping install and configuration");
+                }
+                Ok(_) => bail!("managed install destination appeared during enrollment"),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+            if created.is_some() {
+                File::open(home.parent().context("missing config parent")?)?.sync_all()?;
+            }
             let bytes = home.as_os_str().as_bytes();
             ensure!(
                 bytes.len() <= 65_536,
@@ -193,12 +222,13 @@ impl Install {
     // collision with an old config namespace is refused, never reclaimed.
     pub(super) fn initialize(
         root: &Path,
+        destination: &Path,
         config: &Path,
         version: Version,
         official: OfficialSourceObservation,
     ) -> Result<Self> {
         create_private_dir(&root.join(STORE))?;
-        let mut s = Self::paths(root, Some(config))?;
+        let mut s = Self::paths(root, Some((config, destination)))?;
         let base = s.state.parent().context("missing state parent")?;
         match create_private_dir(base) {
             Ok(()) => (),
