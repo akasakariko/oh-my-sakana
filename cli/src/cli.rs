@@ -157,6 +157,13 @@ pub struct ExecResume {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Developer-only ACP transport probe, not an editor agent.
+    #[command(hide = true)]
+    Acp {
+        /// Explicitly enable the transport-only preview.
+        #[arg(long)]
+        experimental: bool,
+    },
     /// Run one prompt without the UI and exit — the scripting surface.
     /// Omit PROMPT (or pass `-`) to read it from stdin.
     Exec {
