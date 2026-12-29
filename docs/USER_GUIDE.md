@@ -291,6 +291,21 @@ edit invalidates the approval. Read-only sessions and protected skill directorie
 shown change manually if appropriate. This never changes permissions or marks the
 project trusted. Reopen the CLI to refresh skill commands.
 
+### Run and share a local command
+
+In an idle fullscreen chat, type the first `!` yourself, add a short, single-line
+command, then press Enter to review it and **F8** to run. Enter or a paste
+alone never starts a process. Use `\!` to guarantee a literal leading exclamation
+mark. Detected pastes and recalled prefixes are ordinary text. A very short
+unbracketed paste can appear as typing and open the review, but F8 is still
+required to run. Multiline commands and
+attachments are refused. OMS uses this session’s native Bash or PowerShell
+runner, workspace and permissions; it does not raise permissions.
+
+Esc or Ctrl+C cancels a running command. The exit status and bounded output
+appear locally as an editable result. Press F5 to share that result with the
+conversation, or Ctrl+C to keep it local. Enter never shares a local result.
+
 ### CLI Keyboard Shortcuts
 
 | Key | Action |

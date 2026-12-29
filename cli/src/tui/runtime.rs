@@ -38,6 +38,9 @@ use crate::spawn::{self, ClientSettings};
 
 mod fixed_login;
 
+type ExplicitShell =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, Option<i32>)>> + Send>>;
+
 /// Owns the terminal and the current conversation for the session loop.
 struct Runtime {
     app: App,
@@ -66,6 +69,7 @@ struct Runtime {
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     // Owned/polled here, not spawned: dropping it closes only this transport.
+    explicit_shell: Option<ExplicitShell>,
     side_request: Option<sakanacode_core::session::side_question::SideRequest>,
     advisor_request: Option<sakanacode_core::session::advisor::ReviewRequest>,
     /// Live background `/swarm` handle (structured event stream + stop + corrections).
@@ -244,6 +248,7 @@ fn retires_swarm(request: &Request) -> bool {
         | Request::ShellJobs(_)
         | Request::ShellJobStatus(_)
         | Request::Advisor(_)
+        | Request::ExplicitShell(_)
         | Request::SideQuestion(..)
         | Request::McpStatus
         // This check is read-only. A subsequent binding change retires the swarm.
@@ -728,6 +733,19 @@ async fn hand_off_approved(
     app.implement_plan(plan, fresh);
 }
 
+fn explicit_shell_cancel_key(event: &CtEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    let CtEvent::Key(key) = event else {
+        return false;
+    };
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+    let key = super::app::control_key(*key);
+    key.code == KeyCode::Esc
+        || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
@@ -865,6 +883,39 @@ impl Runtime {
         }
     }
 
+    /// Input accumulated while the command owned the terminal cannot
+    /// authorize sharing or become an ordinary draft on settlement.
+    fn discard_explicit_shell_input(&mut self) -> bool {
+        self.input.pause();
+        let mut cancel = false;
+        while let Ok(event) = self.term_rx.try_recv() {
+            cancel |= explicit_shell_cancel_key(&event);
+        }
+        // The parked input producer can still have an already-buffered
+        // terminal event below its channel boundary. Consume that backlog
+        // while we exclusively own the reader, with a fail-closed bound.
+        const MAX_BACKEND_EVENTS: usize = 128;
+        let mut drained = false;
+        for _ in 0..MAX_BACKEND_EVENTS {
+            match crossterm::event::poll(Duration::ZERO) {
+                Ok(false) => {
+                    drained = true;
+                    break;
+                }
+                Ok(true) => match crossterm::event::read() {
+                    Ok(event) => cancel |= explicit_shell_cancel_key(&event),
+                    Err(_) => break,
+                },
+                Err(_) => break,
+            }
+        }
+        // On overflow or read error, do not install a shareable result.
+        cancel |= !drained;
+        self.input.resume();
+        self.refresh_size();
+        cancel
+    }
+
     /// Wait for the next event and fold it; then drain whatever the core has
     /// already queued, so a token burst costs ONE repaint instead of one per
     /// token (the flood shows as tearing mid-stream).
@@ -891,6 +942,14 @@ impl Runtime {
             () = self.app.finish_auto_copy(), if copy_active => {},
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
+                    if self.explicit_shell.is_some() && !matches!(ev, CtEvent::Resize(..)) {
+                        if explicit_shell_cancel_key(&ev) {
+                            self.explicit_shell = None;
+                            self.discard_explicit_shell_input();
+                            self.app.shell_cancelled();
+                        }
+                        return Flow::Continue;
+                    }
                     if self.fixed_login_probe.is_some() && fixed_login::retires_on_input(&ev) {
                         self.retire_fixed_login_probe();
                     }
@@ -934,7 +993,7 @@ impl Runtime {
                 None => return Flow::Quit, // session gone
             },
             changed = async { self.models_rx.as_mut().expect("guarded").recv().await },
-                if self.models_rx.is_some() =>
+                if self.models_rx.is_some() && self.explicit_shell.is_none() =>
             {
                 if let Some(changed) = changed {
                     self.app.catalog_arrived(&changed);
@@ -953,6 +1012,16 @@ impl Runtime {
                 if self.advisor_request.is_some() => {
                 self.advisor_request = None;
                 self.app.advisor_finished(Some(answer));
+            },
+            result = async { self.explicit_shell.as_mut().expect("guarded").await },
+                if self.explicit_shell.is_some() => {
+                self.explicit_shell = None;
+                if self.discard_explicit_shell_input() {
+                    self.app.shell_cancelled();
+                    self.app.note("· The runner settled at cancellation; no result was shared.".into());
+                } else {
+                    self.app.shell_result(result);
+                }
             },
             answer = async { self.side_request.as_mut().expect("guarded").await },
                 if self.side_request.is_some() => {
@@ -1175,6 +1244,19 @@ impl Runtime {
     async fn handle(&mut self, request: Request) -> Result<()> {
         // Requests may transfer the terminal or change session ownership.
         self.app.cancel_auto_copy().await?;
+        // This local action does not retire an unrelated background run.
+        // Confirm the live runtime can accept it before consuming the draft.
+        if let Request::ExplicitShell(command) = request {
+            let available = self.fullscreen.is_some()
+                && self.explicit_shell.is_none()
+                && self.swarm_handle.is_none();
+            if self.app.admit_explicit_shell(&command, available) {
+                self.explicit_shell = Some(Box::pin(self.convo.explicit_shell(command)));
+                self.app
+                    .note("· Running local command. Esc or Ctrl+C stops it.".into());
+            }
+            return Ok(());
+        }
         if let Request::SwarmCorrection(key) = &request {
             // Settle rejected corrections before the generic retirement
             // guard can discard the Request without restoring the draft.
@@ -1260,6 +1342,7 @@ impl Runtime {
                     }
                 }
             }
+            Request::ExplicitShell(_) => unreachable!("handled above"),
             Request::SideQuestion(question, activity) => {
                 // A main event (e.g. a plan decision) can supersede the panel
                 // while we drain events. Never start an invisible request.
@@ -2985,6 +3068,7 @@ pub(crate) async fn run(
         painted_update: None,
         mcp_status_watch: McpStatusWatch::default(),
         quota_rx: None,
+        explicit_shell: None,
         side_request: None,
         advisor_request: None,
         swarm_handle: None,
@@ -3024,6 +3108,39 @@ pub(crate) async fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_shell_cancel_recognizes_the_ordinary_ctrl_bracket_alias() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        let event = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        assert!(super::explicit_shell_cancel_key(&event(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        )));
+        assert!(super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('['),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('['),
+            KeyModifiers::NONE
+        )));
+        assert!(!super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('['),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )));
+        assert!(!super::explicit_shell_cancel_key(&Event::Key(
+            KeyEvent::new_with_kind(
+                KeyCode::Char('['),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Release
+            )
+        )));
+    }
+
     use super::*;
 
     fn revocation_fixture_pair(cwd: &std::path::Path) -> (App, Conversation) {

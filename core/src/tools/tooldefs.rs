@@ -24,6 +24,8 @@ pub struct ToolArgs {
     pub(crate) agent_state: Arc<AgentState>,
     pub(crate) session_id: String,
     pub(crate) turn: Option<crate::session::ToolTurn>,
+    /// Host-only result presentation, never a model-supplied tool argument.
+    pub(crate) explicit_shell_result: bool,
 }
 
 impl ToolArgs {
@@ -45,6 +47,7 @@ impl ToolArgs {
             agent_state,
             session_id: session_id.to_owned(),
             turn: None,
+            explicit_shell_result: false,
         })
     }
 
