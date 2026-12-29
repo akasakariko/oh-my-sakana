@@ -1274,7 +1274,9 @@ mod tests {
         assert_eq!(native["input"][5]["call_id"], "call-123");
         assert_eq!(native["input"].as_array().unwrap().len(), 6);
         let native_history = native["input"].to_string();
-        assert!(!native_history.contains("not-assistant") && !native_history.contains("not-output"));
+        assert!(
+            !native_history.contains("not-assistant") && !native_history.contains("not-output")
+        );
         assert_eq!(native_history.matches("checking").count(), 1);
         for other in [b, other_key, a.with_model("different")] {
             let history = payload(&other);
