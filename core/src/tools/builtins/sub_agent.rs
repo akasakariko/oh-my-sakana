@@ -567,6 +567,64 @@ mod tests {
         );
     }
 
+    async fn structured_result(async_child: bool, schema: serde_json::Value, reply: &str) -> serde_json::Value {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response(reply))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let workspace = tempfile::tempdir().unwrap();
+        let (parent, _events) = AgentState::test_with_cwd_and_event_rx(
+            LlmClient::new_http(server.uri(), "test-key", "test-model"),
+            workspace.path(),
+        );
+        parent.open_mailbox();
+        let input = serde_json::json!({
+            "name": "child", "system_prompt": "inspect the fixture", "instruction": "summarize",
+            "output_schema": schema,
+        }).to_string();
+        let args = tool_args(&input, workspace.path(), &nopolicy(), &nocancel(), Arc::clone(&parent));
+        let result = if async_child {
+            spawn_sub_agent(args).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    for (kind, msg) in parent.peek_mail() {
+                        assert!(!matches!(kind, MailType::SubAgent { .. }), "unvalidated sub-agent mail");
+                        if matches!(kind, MailType::SubTaskCompleted { .. } | MailType::SubTaskAborted { .. }) {
+                            return msg.content.unwrap();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("structured terminal mail")
+        } else {
+            run_sub_agent(args).await.unwrap().output
+        };
+        serde_json::from_str(&result).expect("JSON result envelope")
+    }
+
+    #[tokio::test]
+    async fn structured_results_have_sync_and_async_parity() {
+        use serde_json::json;
+        let schema = json!({"type":"object","properties":{
+            "findings":{"type":"array","items":{"type":"object","properties":{
+                "ok":{"type":"boolean"}},"required":["ok"]}}
+        },"required":["findings"]});
+        for background in [false, true] {
+            for value in [json!({"findings":[{"ok":true}]}), json!({"findings":[]})] {
+                let actual = structured_result(background, schema.clone(), &value.to_string()).await;
+                assert_eq!(actual, json!({"status":"ok","value":value}));
+            }
+            for output in ["{}".to_owned(), r#"{"findings":[{"ok":1}]}"#.to_owned(), "not JSON".to_owned(), " ".repeat(65537)] {
+                let actual = structured_result(background, schema.clone(), &output).await;
+                assert_eq!(actual["status"], "invalid_output");
+                assert!(actual.get("value").is_none());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn run_sub_agent_returns_its_last_message() {
         let server = MockServer::start().await;
