@@ -28,6 +28,9 @@ pub(super) enum Panel {
     Diff(super::diff::Viewer),
     Mcp(Vec<String>),
     McpLive(Vec<String>),
+    SwarmRunStatus(Vec<String>),
+    SwarmStatus(Vec<String>),
+    SwarmGuide(Box<super::swarm_guide::Guide>),
     Side(super::btw::SidePanel),
     Rewind(super::rewind::Picker),
     /// `/status`, with the facts captured when the command ran.
@@ -119,6 +122,8 @@ impl Modal {
             Panel::Status(_) => "Status".to_string(),
             Panel::Mcp(_) => "MCP inventory (offline)".into(),
             Panel::McpLive(_) => "MCP session".into(),
+            Panel::SwarmRunStatus(_) | Panel::SwarmStatus(_) => "Swarm status".into(),
+            Panel::SwarmGuide(_) => "Swarm project setup".into(),
             Panel::Help(_) => "Help".to_string(),
             Panel::Model(picker) => picker.title(),
             Panel::Plan(..) => "Implement this plan?".into(),
@@ -145,6 +150,12 @@ impl Modal {
                     ])
                 })
                 .collect(),
+            Panel::SwarmGuide(guide) => guide
+                .rows()
+                .iter()
+                .flat_map(|row| markdown::wrap_plain(row, width.max(1)))
+                .map(Line::from)
+                .collect(),
             Panel::Side(panel) => panel.lines(width),
             Panel::Usage(None) => quiet("Checking usage…"),
             // Core reports a provider without a quota API and a failed query
@@ -159,7 +170,10 @@ impl Modal {
                 width,
             ),
             Panel::Status(info) => status_lines(info, width),
-            Panel::Mcp(rows) | Panel::McpLive(rows) => rows
+            Panel::Mcp(rows)
+            | Panel::McpLive(rows)
+            | Panel::SwarmRunStatus(rows)
+            | Panel::SwarmStatus(rows) => rows
                 .iter()
                 .flat_map(|row| markdown::wrap_plain(row, width.max(1)))
                 .map(Line::from)
@@ -296,6 +310,10 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ),
     ("ctrl+r", "Search prompt history; repeat for older matches"),
     ("F6", "Ask a side question without replacing the draft"),
+    (
+        "F7",
+        "Open the live /swarm board without replacing the draft",
+    ),
     ("shift+enter / ctrl+j", "New line without sending"),
     (
         "shift+tab",

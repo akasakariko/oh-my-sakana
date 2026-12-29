@@ -2,6 +2,7 @@
 //! data or network. All filenames and objects are read through directory handles.
 mod fs;
 mod preview;
+pub mod private_snapshot;
 mod store;
 pub use preview::Change;
 

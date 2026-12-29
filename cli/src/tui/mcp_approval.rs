@@ -166,6 +166,8 @@ mod tests {
             Some(true)
         );
         assert_eq!(response(&key(KeyCode::F(8), KeyModifiers::ALT)), None);
+        // F9 opens Swarm review outside this modal; it is never an MCP grant.
+        assert_eq!(response(&key(KeyCode::F(9), KeyModifiers::NONE)), None);
         assert_eq!(response(&key(KeyCode::Char('y'), KeyModifiers::NONE)), None);
         assert_eq!(response(&Event::Paste("F8".into())), Some(false));
         assert_eq!(response(&Event::Resize(80, 24)), Some(false));

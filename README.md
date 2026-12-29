@@ -26,6 +26,8 @@ so commands and configuration may change.
 - **Keep project instructions close.** Generate `AGENTS.md` with `/init` and review proposed rules and skills with `/learn` before saving them.
 - **Choose how to run.** Switch providers with `/model`, automate tasks with JSONL output, or extend OMS with WebAssembly modules.
 
+Using [magpie](https://usemagpie.ai)? OMS can run as a magpie agent: `magpie plugin add github:akasakariko/magpie-agent-oms` — https://github.com/akasakariko/magpie-agent-oms
+
 ## Quick start
 
 After [installation](#install), run `oms` in your project. To use ChatGPT, enter `/login` and finish sign-in in your browser. For an API key, see [providers](#providers). Try this in the interactive prompt:

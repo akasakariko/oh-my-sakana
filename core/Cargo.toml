@@ -25,6 +25,9 @@ default = []
 # rebuild. The current OMS release workflow builds with default features.
 keychain = ["dep:keyring"]
 
+# Native host proof only; does not enable a source issuer, worker or backend.
+private-committed-source = ["dep:gix-object"]
+
 [profile.release]
 debug = true
 
@@ -52,10 +55,13 @@ serde_urlencoded = "0.7"
 uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
 toml = "0.8"
+toml_edit = { version = "=0.22.27", default-features = false, features = ["parse", "display"] }
 path-clean = "1"
 glob = "0.3"
 cap-std = "4"
 cap-fs-ext = "4"
+# Stock Git object verification, same pinned library as the CLI reader.
+gix-object = { version = "=0.67.0", default-features = false, features = ["sha1"], optional = true }
 wasmtime = "48.0.12"
 wasmtime-wasi = "48.0.12"
 wasmtime-wasi-http = "48.0.12"
@@ -98,6 +104,7 @@ mxc-sdk = { version = "1.2", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_SystemInformation"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "1", features = ["signal"] }
 landlock = "0.4.7"
 seccompiler = "0.5.0"
 
