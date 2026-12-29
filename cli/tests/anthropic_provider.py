@@ -359,7 +359,7 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
     def logs():
         return [p for p in sessions.glob("*.jsonl") if not p.name.endswith(".events.jsonl")]
 
-    def do_turn(submit, see, i, capture_settled=False):
+    def do_turn(submit, see, i, expected_log=None, release=None):
         _, prompt, output, _ = server.switch_steps[i]
         submit(prompt)
         deadline = time.monotonic() + 45
@@ -368,15 +368,23 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
         except AssertionError as err:
             raise AssertionError(f"{err}; mock routes={server.routes}, errors={server.errors}") from None
         assert not server.errors and server.switch_step == i + 1
-        if capture_settled:
-            while time.monotonic() < deadline:
-                snapshots = [(p, data) for p in logs()
-                             if settled_turn_tail(data := p.read_bytes(), output)]
-                if snapshots:
-                    [snapshot] = snapshots
-                    return snapshot
-                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-            raise AssertionError("final assistant and committed usage missing before turn deadline")
+        if release is not None:
+            # The original display-only acceptance would return here. The
+            # gate makes the incomplete transcript at that boundary observable.
+            assert not settled_turn_tail(expected_log.read_bytes(), output)
+            print("portable resume: displayed reply before committed assistant and usage", flush=True)
+            release.set()
+        # Keep the existing per-turn deadline; the display is not durability.
+        while time.monotonic() < deadline:
+            snapshots = [(p, data) for p in logs()
+                         if settled_turn_tail(data := p.read_bytes(), output)]
+            if snapshots:
+                [snapshot] = snapshots
+                assert expected_log is None or snapshot[0] == expected_log, (
+                    "portable reply committed to a different transcript")
+                return snapshot
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        raise AssertionError("final assistant and committed usage missing before turn deadline")
 
     with terminal(binary, env, work, "--permission-mode", "workspace-write") as (send, see, paste, submit, screen):
         see("composer", matches=lambda o: visible(o, "Use /login") or visible(o, "Ask OMS"))
@@ -424,7 +432,7 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
             select_native(NATIVE_ALT)
             select_native(MODEL)
         assert not server.posts
-        original_log, original_bytes = do_turn(submit, see, 0, capture_settled=True)
+        original_log, original_bytes = do_turn(submit, see, 0)
         source.write_text("independent source change")
 
         if volatile:
@@ -456,14 +464,14 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
             return
 
         select_native(NATIVE_ALT)
-        do_turn(submit, see, 1)
+        do_turn(submit, see, 1, expected_log=original_log)
         assert destination.read_text() == "created"
         destination.write_text("independent output change")
 
         select_native(MODEL)
-        do_turn(submit, see, 2)
+        do_turn(submit, see, 2, expected_log=original_log)
         select_native(NATIVE_ALT)
-        do_turn(submit, see, 3)
+        do_turn(submit, see, 3, expected_log=original_log)
         assert OFFICIAL_KEY.encode() not in screen
     assert server.routes == [(DIRECT, model) for model in (MODEL, MODEL, NATIVE_ALT, NATIVE_ALT, MODEL, NATIVE_ALT)]
     # A conflicting default for NEW chats cannot change this saved session.
@@ -476,11 +484,7 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
     try:
         with terminal(binary, env, work, "resume", original_log.stem) as (_, see, _, submit, _):
             see(SWITCH[3][2], timeout=30)
-            do_turn(submit, see, 4)
-            # The original display-only acceptance already returned, even
-            # though the server has not delivered terminal usage/completion.
-            assert not settled_turn_tail(original_log.read_bytes(), SWITCH[4][2])
-            print("portable resume: displayed reply before committed assistant and usage", flush=True)
+            do_turn(submit, see, 4, expected_log=original_log, release=release)
     finally:
         terminal_closed.set()
         release.set()
