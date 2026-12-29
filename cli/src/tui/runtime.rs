@@ -886,7 +886,7 @@ impl Runtime {
                         self.resize_hold.is_some(),
                         read_size,
                     ) {
-                        self.app.on_term_event_with_size(ev, read_size);
+                        self.app.on_received_input(ev, read_size, &self.input, &self.term_rx);
                     }
                 }
                 None => return Flow::Quit, // input thread ended

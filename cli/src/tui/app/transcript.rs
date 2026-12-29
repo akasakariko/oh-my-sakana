@@ -1051,6 +1051,8 @@ impl App {
             hint_line(feedback.trim_end())
         } else if self.op.is_active() && self.draft_stash.is_some() {
             hint_line(DRAFT_SAVED_HINT)
+        } else if self.composer.can_repeat_paste() {
+            hint_line("paste again to expand")
         } else {
             Line::raw("")
         };

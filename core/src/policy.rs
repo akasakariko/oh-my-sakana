@@ -366,7 +366,8 @@ impl Policy {
         let (root, rel) = self.locate_write(path, true)?;
         anyhow::ensure!(root.join(&rel) == target, "write target changed");
         let (dir, leaf) = open_parent_nofollow(&root, &rel, false)?;
-        let held = cap_std::fs::File::from_std(original.try_clone()?).metadata()?;
+        let pinned = cap_std::fs::File::from_std(original.try_clone()?);
+        let held = pinned.metadata()?;
         anyhow::ensure!(!held.permissions().readonly(), "target is read-only");
         #[cfg(unix)]
         {
@@ -377,11 +378,9 @@ impl Policy {
             );
         }
         let check_entry = || -> anyhow::Result<()> {
-            let entry = dir.symlink_metadata(leaf)?;
+            let entry = crate::pathutils::checked_identity::file_entry(&dir, leaf, &pinned)?;
             anyhow::ensure!(
-                entry.is_file()
-                    && (entry.dev(), entry.ino()) == (held.dev(), held.ino())
-                    && entry.permissions() == held.permissions()
+                entry.permissions() == held.permissions()
                     && entry.len() == held.len()
                     && entry.modified().ok() == held.modified().ok(),
                 "file or permissions changed during edit"
@@ -405,10 +404,8 @@ impl Policy {
                     "write target changed"
                 );
                 let (current, _) = open_parent_nofollow(&current_root, &current_rel, false)?;
-                let before = dir.dir_metadata()?;
-                let now = current.dir_metadata()?;
                 anyhow::ensure!(
-                    (before.dev(), before.ino()) == (now.dev(), now.ino()),
+                    crate::pathutils::checked_identity::same_directory(&dir, &current)?,
                     "parent changed"
                 );
                 check_entry()
