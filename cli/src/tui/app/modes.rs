@@ -1,14 +1,14 @@
 //! Permission-mode cycling and its status-line presentation.
 
 use super::super::theme;
-use super::{App, Block, ConfinedMode, Request};
+use super::{App, Block, ConfinedMode, Request, SwarmBindingChange};
 use crate::cli::PermissionMode;
 
 impl App {
     /// The shortcut never enters full access. Plan is a distinct read-only
     /// session profile, so use its checked command, not a permission relabel.
     pub(super) fn cycle_mode(&mut self) {
-        if self.request.is_some() {
+        if self.request.is_some() || self.reject_while_swarm_retires() {
             return;
         }
         if self.planning.is_some() {
@@ -26,8 +26,8 @@ impl App {
             )));
             return;
         }
-        self.request = match self.mode {
-            PermissionMode::WorkspaceWrite => Some(Request::CycleConfined(ConfinedMode::ReadOnly)),
+        let target = match self.mode {
+            PermissionMode::WorkspaceWrite => ConfinedMode::ReadOnly,
             PermissionMode::ReadOnly
                 if !self.skip_plan_once
                     && !self.plan_bind_refused
@@ -37,10 +37,13 @@ impl App {
                 self.run_slash("plan", "");
                 return;
             }
-            PermissionMode::ReadOnly | PermissionMode::FullAccess => {
-                Some(Request::CycleConfined(ConfinedMode::WorkspaceWrite))
-            }
+            PermissionMode::ReadOnly | PermissionMode::FullAccess => ConfinedMode::WorkspaceWrite,
         };
+        if self.swarm_attached.is_some() {
+            self.stage_swarm_binding(SwarmBindingChange::Permission(target));
+        } else {
+            self.request = Some(Request::CycleConfined(target));
+        }
     }
 
     pub(in crate::tui) fn can_bind_confined(&self) -> bool {

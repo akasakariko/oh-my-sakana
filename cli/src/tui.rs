@@ -19,6 +19,10 @@ mod row;
 mod runtime;
 mod session_picker;
 mod status;
+pub mod swarm_consent;
+// This private adapter has no shipping issuer; its host fixtures are Unix-only.
+#[cfg(unix)]
+mod swarm_source_import;
 mod terminal;
 mod theme;
 mod toolcard;

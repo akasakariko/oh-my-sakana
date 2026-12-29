@@ -332,12 +332,35 @@ impl AgentState {
     /// Create an agent with the default tool activation; see
     /// [`Self::with_tool_activation`] to choose another.
     pub fn new(client: LlmClient, cwd: &Path) -> Self {
-        let (tx_event, _rx) = tokio::sync::mpsc::unbounded_channel();
         let middleware_config = middleware_config_from_cwd(cwd);
+        Self::new_with_middleware(client, cwd, &middleware_config)
+    }
+
+    /// Native host-only binding. The original cwd is a policy binding, not
+    /// authorization to read repository config or activate middleware.
+    pub(crate) fn native_swarm_host(client: LlmClient, cwd: &Path, policy: Policy) -> Self {
+        Self::new_with_middleware(
+            client,
+            cwd,
+            &MiddlewareActivation {
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .with_ui_kind(&UiKind::Cli)
+        .with_policy(policy)
+    }
+
+    fn new_with_middleware(
+        client: LlmClient,
+        cwd: &Path,
+        middleware_config: &MiddlewareActivation,
+    ) -> Self {
+        let (tx_event, _rx) = tokio::sync::mpsc::unbounded_channel();
         let middleware_host = Arc::new(MiddlewareHost::from_config(
             client.clone(),
             cwd,
-            &middleware_config,
+            middleware_config,
         ));
         Self {
             agent_id: generate_random_agent_id("root"),
@@ -467,8 +490,14 @@ impl AgentState {
     /// inspection tools. In particular, extensions cannot intercept a call,
     /// run a command at turn end, or continue a goal during deliberation.
     pub fn planner(client: LlmClient, cwd: &Path) -> Self {
+        Self::planner_with_policy(client, cwd, Policy::planning(cwd))
+    }
+
+    /// Read-only planning profile bound to an explicit policy (never widening
+    /// an inherited strict policy).
+    pub(crate) fn planner_with_policy(client: LlmClient, cwd: &Path, policy: Policy) -> Self {
         let mut agent = Self::new(client.with_web_search(false), cwd)
-            .with_policy(Policy::planning(cwd))
+            .with_policy(policy)
             .with_tool_activation(&ToolActivation::load_global())
             .with_middleware_activation_config(MiddlewareActivation {
                 enabled: false,

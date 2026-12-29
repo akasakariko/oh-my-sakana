@@ -123,6 +123,19 @@ impl Retryable {
         self.inner.agent_handoff_native_binding()
     }
 
+    pub(super) fn counted_swarm_session(
+        &self,
+    ) -> Option<super::restricted_budget::SelectedOpenAiSession> {
+        self.inner.counted_swarm_session()
+    }
+
+    pub(super) fn counted_swarm_credential(
+        &self,
+        account: &super::restricted_budget::SelectedOpenAiSession,
+    ) -> Option<super::restricted_budget::SelectedApiCredential> {
+        self.inner.counted_swarm_credential(account)
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         self.inner.model_id()
     }

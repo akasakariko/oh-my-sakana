@@ -4,7 +4,7 @@ use sakanacode_core::{model_catalog, providers};
 
 use super::super::modal::{Modal, Panel};
 use super::super::picker::{self, ModelPicker};
-use super::super::{ProviderBlock, Request};
+use super::super::{ProviderBlock, Request, SwarmBindingChange};
 use super::{App, Block};
 
 /// Open the two-step picker (model, then effort).
@@ -148,6 +148,10 @@ impl App {
         self.effort = effort;
         self.model_due = None;
         self.request = Some(Request::Restart);
+        self.note_model_binding();
+    }
+
+    pub(in crate::tui::app) fn note_model_binding(&mut self) {
         self.commit(Block::Raw(format!(
             "· Model → {} · effort {}",
             self.model,
@@ -185,6 +189,9 @@ impl App {
 
     /// Apply an explicitly chosen level or the result of a model-only pick.
     pub(in crate::tui::app) fn apply_model_pick(&mut self, model: String, effort: Option<String>) {
+        if self.reject_while_swarm_retires() {
+            return;
+        }
         if self.submitter.native_model().is_some()
             || providers::selection(&self.model).is_ok_and(|(current, _)| current.is_anthropic())
         {
@@ -239,6 +246,12 @@ impl App {
             return;
         }
         let blocked = self.provider_blocked.is_some() || self.signed_out();
+        if self.swarm_attached.is_some()
+            && (model != self.model || effort != self.effort || blocked)
+        {
+            self.stage_swarm_binding(SwarmBindingChange::Model { model, effort });
+            return;
+        }
         self.provider_blocked = None;
         self.pending_login = None;
         self.model_named = true;
@@ -253,6 +266,10 @@ impl App {
         // e.g. when it was initially selected by a one-run flag.
         // Also the default for future runs; a save failure degrades to
         // this-run-only.
+        self.save_model_default();
+    }
+
+    pub(in crate::tui::app) fn save_model_default(&mut self) {
         if let Err(e) = crate::prefs::save(&self.model, self.effort.as_deref()) {
             self.commit(Block::Raw(format!(
                 "· The pick applies to this run only — saving the default failed: {e:#}"

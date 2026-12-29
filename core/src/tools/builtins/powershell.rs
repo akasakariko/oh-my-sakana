@@ -67,8 +67,13 @@ define_tool!(
 
         // -EncodedCommand is UTF-16LE Base64, so quotes and multiline/non-ASCII
         // scripts survive the Windows process command-line quoting intact.
+        let swarm_prefix = if crate::swarm::is_inside_swarm() {
+            format!("$env:{}='1'; ", crate::swarm::SWARM_ENV_GUARD)
+        } else {
+            String::new()
+        };
         let script = format!(
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {}",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {swarm_prefix}{}",
             args.command
         );
         let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
