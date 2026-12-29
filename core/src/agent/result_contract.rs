@@ -57,10 +57,83 @@ impl Schema {
             return Outcome::InvalidOutput;
         }
         match serde_json::from_str::<Value>(text) {
-            Ok(value) if accepts(&self.0, &value) => Outcome::Ok { value },
+            Ok(value) if preserves_numbers(text) && accepts(&self.0, &value) => {
+                Outcome::Ok { value }
+            }
             _ => Outcome::InvalidOutput,
         }
     }
+}
+
+/// Compare exact decimal *wire* values, not binary floating-point values.
+/// Example: 1.2500e2 and the serialized 125.0 are equal, but a rounded
+/// 1.0000000000000001 and the serialized 1.0 are not.
+fn decimal_key(text: &str) -> Option<(bool, String, i32)> {
+    let negative = text.starts_with('-');
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let mut digits: String = mantissa
+        .chars()
+        .filter(|&c| c != '.')
+        .skip_while(|&c| c == '0')
+        .collect();
+    if digits.is_empty() {
+        return Some((false, digits, 0));
+    }
+    let kept = digits.trim_end_matches('0').len();
+    let trailing = i32::try_from(digits.len() - kept).ok()?;
+    digits.truncate(kept);
+    let fraction = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
+    let scale = exponent
+        .parse::<i32>()
+        .ok()?
+        .checked_sub(i32::try_from(fraction).ok()?)?
+        .checked_add(trailing)?;
+    Some((negative, digits, scale))
+}
+
+/// Called only after parsing valid, size-limited JSON. Skip quoted strings,
+/// then verify each numeric token retains its mathematical value on the wire.
+/// This avoids enabling arbitrary_precision across unrelated JSON consumers.
+fn preserves_numbers(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while let Some(&byte) = bytes.get(pos) {
+        pos += 1;
+        match byte {
+            b'"' => {
+                while let Some(&c) = bytes.get(pos) {
+                    pos += 1;
+                    match c {
+                        b'\\' => pos += 1,
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = pos - 1;
+                while bytes
+                    .get(pos)
+                    .is_some_and(|&c| matches!(c, b'0'..=b'9' | b'.' | b'+' | b'-' | b'E' | b'e'))
+                {
+                    pos += 1;
+                }
+                let token = &text[start..pos];
+                let Ok(parsed) = serde_json::from_str::<serde_json::Number>(token) else {
+                    return false;
+                };
+                let canonical = parsed.to_string();
+                if token != canonical
+                    && !decimal_key(token).is_some_and(|k| Some(k) == decimal_key(&canonical))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn check_schema(schema: &Value, depth: usize) -> anyhow::Result<()> {

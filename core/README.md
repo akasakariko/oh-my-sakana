@@ -161,7 +161,9 @@ Objects accept `properties`, `required`, and boolean `additionalProperties`;
 arrays accept `items`. Unknown keywords and all references are rejected before
 launch. The compact schema is limited to 4 KiB and 12 levels below its root.
 A final answer must be a single JSON value, within 16 KiB including surrounding
-whitespace, whose envelope fits the model's tool-result budget. Invalid
+whitespace, whose envelope fits the model's tool-result budget. Numeric
+literals must survive a decimal round trip: `1.2500e2` may become `125.0`,
+but a decimal that would silently change value is rejected. Invalid
 answers do not trigger another child run. Use `timeout_seconds` for an optional
 structured child deadline; timing out a wait alone does not stop the child.
 
