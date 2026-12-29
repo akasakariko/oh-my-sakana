@@ -4,6 +4,9 @@ use crate::client::message::Message;
 
 use super::side_question::{read_only_once, SideAnswer};
 
+pub type ReviewResult = Result<SideAnswer, SideAnswer>;
+pub type ReviewRequest = std::pin::Pin<Box<dyn std::future::Future<Output = ReviewResult> + Send>>;
+
 pub const TASK_BYTES: usize = 2048;
 pub const DIFF_BYTES: usize = 8192;
 pub const EVIDENCE_BYTES: usize = 2048;
@@ -25,7 +28,7 @@ impl Packet {
     }
 }
 
-pub(super) async fn review(client: crate::client::HttpClient, packet: Packet) -> SideAnswer {
+pub(super) async fn review(client: crate::client::HttpClient, packet: Packet) -> ReviewResult {
     let context = serde_json::json!({
         "task": packet.task, "selected_diff": packet.diff, "evidence": packet.evidence,
     });

@@ -11,14 +11,14 @@ To select another model without switching the main chat, type
 3. Run `/advisor review`. A different provider/account binding requires a separate, one-use `/advisor share provider/model` after the disclosure. `/advisor deny` sends nothing. Changing the staged content or reviewer invalidates consent.
 4. Read the suggested next checks and provider-reported usage. Run those checks yourself: feedback does not change tests or checklist state.
 
-For an optional automatic review, stage the packet first, then explicitly run
-`/advisor watch cargo test` (replace the command with the exact shell command).
-After two consecutive nonzero observed process statuses for that command, OMS
-sends the staged packet **once** to the selected same-provider reviewer. An observed
-zero resets the failure count. This observes the monitored process, which can be
-a sandbox launcher; it is not independent proof of which test failed. No log,
-command text, or unrelated output is added to the packet. Changes to the packet
-or binding disarm it. Use `/advisor unwatch` to disarm it manually.
+For an optional **local reminder**, run `/advisor watch cargo test` (replace the
+command with the exact verification command). After two matching nonzero process
+statuses, OMS suggests a review once. No call, data transfer or budget charge
+occurs until you manually run `/advisor review`. A sandbox launcher can return
+an error before the check runs, so OMS never describes those statuses as proof
+that the tests ran or failed. Zero, negative statuses, shell codes 126 and above, and missing or interrupted results
+reset the streak. Unrelated commands do not advance it. Replacing the packet or
+reviewer disarms the reminder; use `/advisor unwatch` to disarm it yourself.
 
 Requests can incur provider charges; at most three review attempts are made per
 TUI process. A failed or cancelled call still consumes one attempt. `/advisor off`

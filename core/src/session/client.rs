@@ -1252,7 +1252,7 @@ impl Conversation {
         reviewer: crate::client::LlmClient,
         packet: super::advisor::Packet,
         shared: bool,
-    ) -> Option<super::side_question::SideRequest> {
+    ) -> Option<super::advisor::ReviewRequest> {
         if self.native_host_only
             || !packet.valid()
             || (!shared && source != target)

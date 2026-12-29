@@ -781,6 +781,7 @@ impl App {
 
     /// Point the app at the submitter of a freshly respawned session.
     pub fn restore_settings(&mut self, settings: ClientSettings) {
+        self.advisor.reset_binding();
         if self.model != settings.model {
             self.context_status = None;
             self.footer_totals = None;

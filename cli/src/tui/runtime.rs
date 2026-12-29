@@ -67,7 +67,7 @@ struct Runtime {
     quota_rx: Option<oneshot::Receiver<Quota>>,
     // Owned/polled here, not spawned: dropping it closes only this transport.
     side_request: Option<sakanacode_core::session::side_question::SideRequest>,
-    advisor_request: Option<sakanacode_core::session::side_question::SideRequest>,
+    advisor_request: Option<sakanacode_core::session::advisor::ReviewRequest>,
     /// Live background `/swarm` handle (structured event stream + stop + corrections).
     swarm_handle: Option<sakanacode_core::swarm::SwarmHandle>,
     builtin_broker: Option<sakanacode_core::swarm::BuiltinProjectBrokerHost>,
@@ -158,21 +158,34 @@ fn fold_core_event(app: &mut App, convo: &Conversation, event: Event, details: E
     }
     // Only a real native job can attest the monitored process exit. Middleware
     // failures, replay, blocked or unknown invocations must not arm a review.
-    let observed = if app.advisor_watching()
-        && matches!(
-            event.msg,
-            sakanacode_core::protocol::EventMsg::ToolCallEnd { .. }
-        ) {
-        details
-            .shell_job_id
-            .and_then(|id| match convo.shell_job_status(id) {
-                Some(sakanacode_core::session::ShellJobStatus::ProcessStatus(code)) => Some(code),
-                _ => None,
-            })
-    } else {
-        None
+    let observed = match &event.msg {
+        sakanacode_core::protocol::EventMsg::ToolCallEnd { exit_code, .. }
+            if app.advisor_watching() && details.interruption.is_none() =>
+        {
+            advisor_observed_status(
+                details
+                    .shell_job_id
+                    .and_then(|id| convo.shell_job_status(id)),
+                *exit_code,
+            )
+        }
+        _ => None,
     };
     app.on_live_core_event(event, details, observed);
+}
+
+pub(super) fn advisor_observed_status(
+    status: Option<sakanacode_core::session::ShellJobStatus>,
+    reported: Option<i32>,
+) -> Option<i32> {
+    match status {
+        Some(sakanacode_core::session::ShellJobStatus::ProcessStatus(code))
+            if (0..=125).contains(&code) && Some(code) == reported =>
+        {
+            Some(code)
+        }
+        _ => None,
+    }
 }
 
 async fn drain_after_input(

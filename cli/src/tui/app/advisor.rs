@@ -2,15 +2,12 @@
 //! transcript scraping, shell output or advisor output enters a review packet.
 use sakanacode_core::{
     providers,
-    session::{
-        advisor::{Packet, CALL_LIMIT, DIFF_BYTES, EVIDENCE_BYTES, TASK_BYTES},
-        side_question::SideAnswer,
-    },
+    session::advisor::{Packet, ReviewResult, CALL_LIMIT, DIFF_BYTES, EVIDENCE_BYTES, TASK_BYTES},
 };
 
 use super::{App, Request};
 
-const HELP: &str = "Stage /advisor task TEXT, optionally /advisor diff HUNK and /advisor evidence TEXT. Then /advisor review (one provider call). /advisor model PROVIDER/MODEL selects a reviewer. /advisor watch COMMAND opts into one same-provider review after two failed matching checks. /advisor unwatch, off, on, status.";
+const HELP: &str = "Stage /advisor task TEXT, optionally /advisor diff HUNK and /advisor evidence TEXT. Then /advisor review (one provider call). /advisor model PROVIDER/MODEL selects a reviewer. /advisor watch COMMAND asks once whether to review after two matching nonzero shell reports; never auto-sends. /advisor unwatch, off, on, status.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Route {
@@ -27,7 +24,7 @@ pub(super) struct Advisor {
     packet: Packet,
     reviewer: Option<String>,
     pending: Option<Route>,
-    watch: Option<(String, u8, Route)>,
+    watch: Option<(String, Option<i32>)>,
 }
 
 impl Advisor {
@@ -50,8 +47,8 @@ impl Advisor {
 
     // Only settled live calls have a matching begin. No completed event can
     // be folded twice: the turn removes its live tool before calling this.
-    fn observe(&mut self, tool: &str, args: &str, code: i32) -> Option<Route> {
-        let (command, failures, _) = self.watch.as_mut()?;
+    fn observe(&mut self, tool: &str, args: &str, code: Option<i32>) -> Option<[i32; 2]> {
+        let (command, previous_status) = self.watch.as_mut()?;
         if !matches!(tool, "bash" | "powershell") || args.len() > 8192 {
             return None;
         }
@@ -59,15 +56,13 @@ impl Advisor {
         if value.get("command").and_then(|arg| arg.as_str()) != Some(command.as_str()) {
             return None;
         }
-        if code == 0 {
-            *failures = 0;
+        let Some(status) = code.filter(|status| *status > 0) else {
+            *previous_status = None;
             return None;
-        }
-        *failures += 1;
-        if *failures == 2 {
-            return self.watch.take().map(|(_, _, route)| route);
-        }
-        None
+        };
+        let previous = previous_status.replace(status)?;
+        self.watch = None;
+        Some([previous, status])
     }
 }
 
@@ -99,13 +94,20 @@ impl App {
         self.advisor.running
     }
 
-    pub(in crate::tui) fn advisor_finished(&mut self, answer: Option<SideAnswer>) {
+    pub(in crate::tui) fn advisor_finished(&mut self, answer: Option<ReviewResult>) {
         if !std::mem::take(&mut self.advisor.running) {
             return;
         }
         let Some(answer) = answer else {
             self.note("Advisor unavailable or binding changed. Verify /advisor model and /login; the main session is unchanged.".into());
             return;
+        };
+        let (label, answer) = match answer {
+            Ok(answer) => ("Advisor feedback (not verification)", answer),
+            Err(note) => (
+                "Advisor unavailable; check /advisor model or retry manually",
+                note,
+            ),
         };
         let printable: String = answer
             .text
@@ -114,23 +116,21 @@ impl App {
             .collect();
         let usage = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
         self.note(format!(
-            "Advisor feedback (not verification): {printable}\nAdvisor tokens: {} in / {} out",
+            "{label}: {printable}\nAdvisor tokens: {} in / {} out",
             usage(answer.usage.0),
             usage(answer.usage.1)
         ));
     }
 
-    pub(super) fn advisor_observe(&mut self, tool: &str, args: &str, code: i32) {
-        if let Some(bound) = self.advisor.observe(tool, args, code) {
-            if self.advisor_route().as_ref() == Some(&bound) {
-                self.advisor_send(None, true);
-            } else {
-                self.note("Advisor disarmed: reviewer binding changed; nothing sent.".into());
-            }
+    pub(super) fn advisor_observe(&mut self, tool: &str, args: &str, code: Option<i32>) {
+        if let Some([first, second]) = self.advisor.observe(tool, args, code) {
+            // Even a host-observed status may belong to a sandbox launcher.
+            // Never dispatch, claim verification, or spend an attempt here.
+            self.note(format!("Advisor suggestion: matching shell reports {first}, {second}. This does not prove the check ran. Inspect the errors; use /advisor review if useful. Nothing sent."));
         }
     }
 
-    fn advisor_send(&mut self, share: Option<&str>, automatic: bool) {
+    fn advisor_send(&mut self, share: Option<&str>) {
         if self.advisor.running || self.request.is_some() || self.advisor.disabled {
             self.note("Advisor busy or disabled; no additional request.".into());
             return;
@@ -150,9 +150,9 @@ impl App {
             return;
         };
         let cross = route.source != route.target;
-        if cross && (automatic || share.is_none()) {
+        if cross && share.is_none() {
             self.note(format!("Cross-provider review needs consent. One call sends ONLY your staged task, diff and evidence to {}. /advisor share {} or /advisor deny.",route.model,route.model));
-            self.advisor.pending = (!automatic).then_some(route);
+            self.advisor.pending = Some(route);
             return;
         }
         if share.is_some()
@@ -267,17 +267,11 @@ impl App {
             }
             "watch" if !value.is_empty() && value.len() <= 1024 => {
                 self.advisor.changed();
-                let Some(route) = self.advisor_route().filter(|r| {
-                    r.source == r.target && !self.advisor.spent() && self.advisor.packet.valid()
-                }) else {
-                    self.note("Cannot arm: stage a task, select a same-provider reviewer, and keep one attempt available.".into());
-                    return;
-                };
-                self.advisor.watch = Some((value.to_string(), 0, route));
-                self.note("Armed: after two failed matching checks, send staged fields once to the same provider (may incur usage). Editing the packet disarms.".into());
+                self.advisor.watch = Some((value.to_string(), None));
+                self.note("Watching locally. Two matching nonzero shell reports can suggest a review once; nothing is sent automatically.".into());
             }
-            "review" if value.is_empty() => self.advisor_send(None, false),
-            "share" if !value.is_empty() => self.advisor_send(Some(value), false),
+            "review" if value.is_empty() => self.advisor_send(None),
+            "share" if !value.is_empty() => self.advisor_send(Some(value)),
             _ => self.note(HELP.into()),
         }
     }
@@ -318,24 +312,55 @@ mod tests {
         assert_eq!(app.model, original);
     }
 
-    #[test]
-    fn watched_command_resets_on_success_and_fires_once() {
-        let route = Route {
-            source: "one".into(),
-            target: "one".into(),
-            model: "fixture/reviewer".into(),
-        };
-        let mut advisor = Advisor {
-            watch: Some(("cargo test".into(), 0, route.clone())),
-            ..Default::default()
-        };
+    #[tokio::test]
+    async fn observed_statuses_only_suggest_never_spend_or_send() {
+        use sakanacode_core::session::ShellJobStatus;
+        let mut app = mk();
+        app.advisor_command("watch cargo test");
         let args = r#"{"command":"cargo test"}"#;
-        assert_eq!(advisor.observe("bash", args, 1), None);
-        assert_eq!(advisor.observe("bash", args, 0), None);
-        assert_eq!(advisor.observe("bash", args, 1), None);
-        assert_eq!(advisor.observe("read_file", args, 1), None);
-        assert_eq!(advisor.observe("bash", r#"{"command":"other"}"#, 1), None);
-        assert_eq!(advisor.observe("bash", args, 1), Some(route));
-        assert_eq!(advisor.observe("bash", args, 1), None);
+        let completed = |app: &mut App, status, exit| {
+            app.advisor_observe(
+                "bash",
+                args,
+                super::super::super::runtime::advisor_observed_status(status, exit),
+            );
+        };
+        // No numeric process result, including a denied/blocked invocation,
+        // is interchangeable with an observed, nonzero process status.
+        for status in [
+            None,
+            Some(ShellJobStatus::InvocationFailed),
+            Some(ShellJobStatus::TimedOut),
+            Some(ShellJobStatus::Cancelled),
+            Some(ShellJobStatus::StopRequested),
+            Some(ShellJobStatus::Active),
+            Some(ShellJobStatus::NoExitCode),
+            Some(ShellJobStatus::ProcessStatus(-1)),
+            Some(ShellJobStatus::ProcessStatus(127)),
+            Some(ShellJobStatus::ProcessStatus(130)),
+            Some(ShellJobStatus::ProcessStatus(0)),
+            Some(ShellJobStatus::ProcessStatus(4)),
+        ] {
+            completed(&mut app, Some(ShellJobStatus::ProcessStatus(3)), Some(3));
+            let reported = match status {
+                Some(ShellJobStatus::ProcessStatus(4)) => Some(1), // mismatch
+                Some(ShellJobStatus::ProcessStatus(code)) => Some(code),
+                _ => None,
+            };
+            completed(&mut app, status, reported);
+            assert!(app.advisor_watching());
+        }
+        completed(&mut app, Some(ShellJobStatus::ProcessStatus(0)), Some(0));
+        completed(&mut app, Some(ShellJobStatus::ProcessStatus(1)), Some(1));
+        app.advisor_observe("read_file", args, Some(1));
+        app.advisor_observe("bash", r#"{"command":"other"}"#, Some(1));
+        assert!(app.advisor_watching());
+        completed(&mut app, Some(ShellJobStatus::ProcessStatus(2)), Some(2));
+        assert!(last(&app).contains("does not prove the check ran"));
+        let count = app.transcript.blocks().len();
+        completed(&mut app, Some(ShellJobStatus::ProcessStatus(2)), Some(2));
+        assert_eq!(app.transcript.blocks().len(), count);
+        assert_eq!(app.advisor.calls, 0);
+        assert!(!app.advisor_watching() && !app.advisor_running() && app.take_request().is_none());
     }
 }

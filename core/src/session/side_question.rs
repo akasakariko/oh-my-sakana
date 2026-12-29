@@ -116,10 +116,15 @@ pub(super) async fn ask(
         Message::system(format!("Answer this independent side question in plain text. No tools are available. You cannot see the actual chat text or file contents. If details are missing, say so. Recent visible activity (categories only): [{labels}].")),
         Message::user(question),
     ];
-    read_only_once(client, &messages).await
+    read_only_once(client, &messages)
+        .await
+        .unwrap_or_else(|note| note)
 }
 
-pub(super) async fn read_only_once(client: Client, messages: &[Message]) -> SideAnswer {
+pub(super) async fn read_only_once(
+    client: Client,
+    messages: &[Message],
+) -> Result<SideAnswer, SideAnswer> {
     let cancel = CancellationToken::new();
     let mut usage = (None, None);
     let handler = Observer {
@@ -134,10 +139,10 @@ pub(super) async fn read_only_once(client: Client, messages: &[Message]) -> Side
     .await;
     let Ok(Ok(reply)) = response else {
         // Provider errors may themselves contain request data: never display them.
-        return SideAnswer {
+        return Err(SideAnswer {
             text: "The side request did not finish. The main turn is unaffected.".into(),
             usage,
-        };
+        });
     };
     let msg = reply.message();
     let text = match msg.content.as_deref().map(str::trim) {
@@ -149,10 +154,15 @@ pub(super) async fn read_only_once(client: Client, messages: &[Message]) -> Side
         {
             text
         }
-        _ => "No text-only side answer was returned.",
+        _ => {
+            return Err(SideAnswer {
+                text: "No text-only side answer was returned.".into(),
+                usage,
+            })
+        }
     };
-    SideAnswer {
+    Ok(SideAnswer {
         text: text.into(),
         usage,
-    }
+    })
 }

@@ -1,0 +1,84 @@
+"""Actual same-provider transport, negative paths and call cap; no real model."""
+from http.server import BaseHTTPRequestHandler
+import json
+from pathlib import Path
+import sys
+
+from fullscreen import caret_has, fixture, has, terminal, user_prompts
+
+
+class Mock(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path != "/models":
+            return self.send_error(404)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"local"},{"id":"peer"}]}')
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.put((self.path, request))
+        if request.get("model") == "unavailable":
+            return self.send_error(503, "private-provider-diagnostic-do-not-print")
+        assert request.get("model") == "peer" and not request.get("tools"), request.get("model")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        packet = json.loads(next(user_prompts(request)))
+        if packet["task"] == "first":
+            item = {"type":"function_call","call_id":"made-up","name":"fixture_review_again","arguments":"{}"}
+            event = {"type":"response.output_item.done","output_index":0,"item":item}
+        else:
+            event = {"type":"response.output_text.delta","delta":"Run the isolated regression; no result is verified."}
+        usage = {"input_tokens":7,"output_tokens":3,"total_tokens":10}
+        for payload in (event, {"type":"response.completed", "response":{"usage":usage}}):
+            self.wfile.write(("data: " + json.dumps(payload) + "\n\n").encode())
+            self.wfile.flush()
+
+
+def exercise(binary):
+    with fixture(handler=Mock) as (server, work, env), terminal(
+            binary, work, env, 120, 32, (), None, shell=True) as ui:
+        ui.wait(caret_has("Ask OMS"), "fresh composer")
+
+        def cmd(line, marker):
+            ui.paste("/advisor " + line)
+            ui.wait(caret_has("/advisor " + line), "composer: " + line)
+            ui.key(b"\r")
+            return ui.wait(lambda s: has(s, marker) and caret_has("Ask OMS")(s), marker)
+
+        def received(model):
+            path, request = server.requests.get(timeout=3)
+            assert path == "/responses" and request["model"] == model and not request.get("tools")
+            [packet] = list(user_prompts(request))
+            return json.loads(packet)
+
+        cmd("off", "Advisor disabled")
+        cmd("review", "use /advisor on")
+        cmd("on", "Advisor enabled.")
+        cmd("task first", "Task staged")
+        cmd("model fixture/peer", "Reviewer: fixture/peer")
+        assert server.requests.empty()
+        cmd("review", "No text-only side answer was returned.")
+        assert received("peer")["task"] == "first"
+        assert server.requests.empty(), "tool-shaped advisor output caused recursion"
+        cmd("model fixture/unavailable", "Reviewer: fixture/unavailable")
+        cmd("review", "The side request did not finish.")
+        received("unavailable")
+        assert server.requests.empty(), "unavailable reviewer silently retried"
+        cmd("task final", "Task staged")
+        cmd("model fixture/peer", "Reviewer: fixture/peer")
+        cmd("review", "Run the isolated regression; no result is verified.")
+        assert received("peer")["task"] == "final"
+        cmd("off", "Advisor disabled")
+        cmd("on", "Advisor enabled.")
+        cmd("review", "budget exhausted")
+        assert server.requests.empty(), "budget reset by toggle"
+        ui.quit()
+
+
+if __name__ == "__main__":
+    exercise(str(Path(sys.argv[1]).resolve()))

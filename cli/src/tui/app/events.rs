@@ -247,10 +247,8 @@ impl App {
                     .turn_mut()
                     .and_then(|t| t.on_tool_end(&call_id, shell_job_id));
                 if let Some(lt) = done {
-                    if matches_active && interruption.is_none() && exit_code == observed_code {
-                        if let Some(code) = observed_code {
-                            self.advisor_observe(&lt.tool, &lt.args, code);
-                        }
+                    if matches_active && self.advisor_watching() {
+                        self.advisor_observe(&lt.tool, &lt.args, observed_code);
                     }
                     let status = CardStatus::settled(exit_code, interruption);
                     self.commit(Block::Tool {
