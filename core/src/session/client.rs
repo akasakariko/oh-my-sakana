@@ -1249,7 +1249,7 @@ impl Conversation {
         command: String,
     ) -> impl std::future::Future<Output = anyhow::Result<(String, Option<i32>)>> + Send + 'static
     {
-        let session = self.session.clone();
+        let session = Weak::clone(&self.session);
         let ordinary = !self.native_host_only && self.sub.mailbox_drained();
         async move {
             use crate::client::protocol::{FunctionCall, ToolCall};
