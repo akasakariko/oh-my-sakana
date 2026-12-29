@@ -46,6 +46,18 @@ use super::tooldefs::ToolImpl;
 use super::ToolCapability;
 use crate::client::protocol::ToolSpec;
 
+/// Stable native registration identity: a same-name extension is not a user shell.
+pub(crate) static USER_SHELL: std::sync::LazyLock<Arc<ToolImpl>> = std::sync::LazyLock::new(|| {
+    #[cfg(not(windows))]
+    {
+        shell::runner()
+    }
+    #[cfg(windows)]
+    {
+        powershell::runner()
+    }
+});
+
 /// Required declarations for native file mutations, independent of which
 /// name a registry uses for the implementation.
 pub(crate) fn native_writer_capabilities(

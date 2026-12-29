@@ -64,7 +64,7 @@ impl Edit {
 /// Ctrl+I, Ctrl+M and Ctrl+[ as the Tab, Enter and Esc they have always
 /// been. With the kitty keyboard protocol on, the terminal reports them as
 /// their own keys.
-fn control_key(key: KeyEvent) -> KeyEvent {
+pub(in crate::tui) fn control_key(key: KeyEvent) -> KeyEvent {
     if key.modifiers != KeyModifiers::CONTROL {
         return key;
     }
@@ -122,6 +122,7 @@ impl App {
             Default::default()
         };
         if origin.missed_input {
+            self.shell_confirmation = None;
             self.composer.end_paste_repeat();
         }
         self.on_input(ev, read_size, origin.bracketed);
@@ -133,6 +134,32 @@ impl App {
         read_size: impl FnOnce() -> Option<(u16, u16)>,
         bracketed: bool,
     ) {
+        // In an unbracketed terminal, a very short paste can be identical
+        // to typing. Text and Enter alone therefore never launch a process.
+        if !matches!(&ev, CtEvent::Resize(..))
+            && !matches!(&ev, CtEvent::Key(k) if k.kind != KeyEventKind::Press)
+        {
+            if let Some(command) = self.shell_confirmation.take() {
+                if matches!(&ev, CtEvent::Key(k) if k.kind == KeyEventKind::Press
+                    && k.modifiers.is_empty() && k.code == KeyCode::F(8))
+                {
+                    if self.fullscreen.is_some()
+                        && self.modal.is_none()
+                        && self.tool_view.is_none()
+                        && self.history_search.is_none()
+                        && self.swarm_board.is_none()
+                        && self.swarm_attached.is_none()
+                        && !self.is_busy()
+                        && self.planning.is_none()
+                        && self.composer.intentional_shell_prefix()
+                        && self.composer.expanded().strip_prefix('!') == Some(command.as_str())
+                    {
+                        self.request = Some(Request::ExplicitShell(command));
+                    }
+                    return;
+                }
+            }
+        }
         // Rendering, resizes and ignored key releases aren't composer gestures.
         match &ev {
             CtEvent::Resize(_, _) => {}
@@ -453,6 +480,12 @@ impl App {
         }
 
         match key.code {
+            KeyCode::F(5) if key.modifiers.is_empty() && self.composer.is_local_shell_result() => {
+                let text = self.composer.expanded().trim().to_owned();
+                if !text.is_empty() {
+                    self.submit_draft(text, false);
+                }
+            }
             KeyCode::Char('v')
                 if self.fullscreen.is_some() && key.modifiers == KeyModifiers::CONTROL =>
             {
@@ -601,7 +634,11 @@ impl App {
     /// Apply an edit to the composer. One that changes the text restarts the
     /// palette selection: the match set may have changed.
     fn edit(&mut self, edit: Edit) {
-        self.composer.apply(edit);
+        if self.fullscreen.is_some() {
+            self.composer.apply_fullscreen_key(edit);
+        } else {
+            self.composer.apply(edit);
+        }
         if !edit.is_motion() {
             self.palette_selected = 0;
         }
@@ -654,8 +691,39 @@ impl App {
 
     pub(super) fn submit(&mut self) {
         let text = self.composer.expanded().trim().to_string();
+        if self.composer.is_local_shell_result() {
+            self.note("· F5 to share this local result, or Ctrl+C to discard it.".into());
+            return;
+        }
         if text.is_empty() {
             return;
+        }
+        if self.fullscreen.is_some() {
+            if let Some(literal) = text.strip_prefix("\\!") {
+                self.submit_draft(format!("!{literal}"), false);
+                return;
+            }
+            if self.composer.intentional_shell_prefix() {
+                let expanded = self.composer.expanded();
+                let command = &expanded[1..];
+                if self.is_busy() || self.planning.is_some() || self.swarm_attached.is_some() {
+                    self.note(
+                        "· Wait for an idle ordinary conversation before running a command.".into(),
+                    );
+                } else if !self.composer.label_ranges().is_empty()
+                    || command.len() > 1000
+                    || command.trim().is_empty()
+                    || command.chars().any(char::is_control)
+                {
+                    self.note(
+                        "· Type one nonempty command on a single line, without attachments (up to 1000 bytes).".into(),
+                    );
+                } else {
+                    self.shell_confirmation = Some(command.to_owned());
+                    self.note("· F8 to run the displayed local command. Any other key cancels confirmation.".into());
+                }
+                return;
+            }
         }
         // Built-ins run locally; middleware commands go to the session marked
         // as commands so middleware can handle them instead of treating them
@@ -708,6 +776,76 @@ impl App {
             return;
         }
         self.submit_draft(text, false);
+    }
+
+    /// The runtime owns final admission. Do not discard a draft that was
+    /// refused or superseded while the terminal and core events drained.
+    pub(in crate::tui) fn admit_explicit_shell(&mut self, command: &str, available: bool) -> bool {
+        if !available
+            || self.pending_explicit_shell.is_some()
+            || self.fullscreen.is_none()
+            || self.is_busy()
+            || self.planning.is_some()
+            || self.modal.is_some()
+            || self.tool_view.is_some()
+            || self.history_search.is_some()
+            || self.swarm_board.is_some()
+            || self.swarm_attached.is_some()
+            || !self.composer.intentional_shell_prefix()
+            || self.composer.expanded().strip_prefix('!') != Some(command)
+            || !self.composer.label_ranges().is_empty()
+        {
+            self.note("· Local command not started; draft retained. Retry when the ordinary chat is idle.".into());
+            return false;
+        }
+        self.pending_explicit_shell = Some(command.to_owned());
+        true
+    }
+
+    // A result may replace only the draft that was explicitly admitted.
+    fn take_matching_explicit_shell(&mut self) -> bool {
+        self.pending_explicit_shell.take().is_some_and(|command| {
+            self.composer.intentional_shell_prefix()
+                && self.composer.expanded().strip_prefix('!') == Some(command.as_str())
+        })
+    }
+
+    pub(in crate::tui) fn shell_cancelled(&mut self) {
+        if self.take_matching_explicit_shell() {
+            self.composer.clear_submitted();
+        }
+        self.note("· Local command cancelled; no result shared.".into());
+        self.follow_model_list();
+    }
+
+    /// Output stays local until the user reviews the ordinary draft and presses F5.
+    pub(in crate::tui) fn shell_result(&mut self, result: anyhow::Result<(String, Option<i32>)>) {
+        let same_draft = self.take_matching_explicit_shell();
+        let display = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .take(8192)
+                .collect()
+        };
+        match result {
+            Ok((output, code)) => {
+                let status = code.map_or_else(|| "unknown".into(), |v| v.to_string());
+                let text = format!("User command result (exit {status}):\n{}", display(&output));
+                self.note(text.clone());
+                if same_draft {
+                    self.composer.clear_submitted();
+                    self.composer.set_local_shell_result(text);
+                    self.note("· F5 to share this result, or Ctrl+C to keep it local.".into());
+                } else {
+                    self.note("· Result kept local; current draft was not replaced.".into());
+                }
+            }
+            Err(err) => self.note(format!(
+                "· Shell not completed: {}. Draft retained; nothing will retry automatically.",
+                display(&err.to_string())
+            )),
+        }
+        self.follow_model_list();
     }
 
     fn submit_draft(&mut self, text: String, is_cmd: bool) {
@@ -821,7 +959,11 @@ impl App {
     /// Write the external editor's text back into the composer, ready to edit
     /// and send with Enter.
     pub fn set_composer(&mut self, text: String) {
-        self.composer.set(text);
+        if self.composer.is_local_shell_result() {
+            self.composer.set_local_shell_result(text);
+        } else {
+            self.composer.set(text);
+        }
         self.palette_selected = 0;
     }
 
@@ -961,8 +1103,7 @@ impl App {
         if let Some(name) =
             slash::selected_name(&self.composer.text, self.palette_selected, &self.ext_cmds)
         {
-            self.composer.set(format!("/{name}"));
-            self.palette_selected = 0;
+            self.set_composer(format!("/{name}"));
         }
     }
 
@@ -998,6 +1139,212 @@ mod tests {
     use super::super::slash;
     use super::super::test_support::*;
     use super::*;
+
+    fn stage_local_shell_result(app: &mut App) {
+        app.set_fullscreen(true);
+        typ(app, "!printf synthetic");
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(command)) = app.take_request() else {
+            panic!("expected explicit command");
+        };
+        assert!(app.admit_explicit_shell(&command, true));
+        app.shell_result(Ok(("synthetic local-only output".into(), Some(0))));
+    }
+
+    #[tokio::test]
+    async fn local_result_slash_palette_does_not_authorize_enter_or_tab() {
+        for key in [KeyCode::Enter, KeyCode::Tab] {
+            let mut app = mk();
+            app.set_ext_cmds(vec![sakanacode_core::middleware::ExtCmd {
+                module_id: "@test/commands".into(),
+                name: "deploy".into(),
+                descriptions: std::collections::HashMap::new(),
+            }]);
+            stage_local_shell_result(&mut app);
+            // Replace the whole edited result without a reset/clear. Its local
+            // provenance belongs to the draft, regardless of the text.
+            app.composer.mouse_select(0..app.composer.text.len(), false);
+            app.on_term_event(CtEvent::Paste("/dep".into()));
+            assert!(app.composer.is_local_shell_result());
+            app.on_term_event(k(key));
+            assert!(
+                app.composer.is_local_shell_result(),
+                "slash palette discarded local-only provenance"
+            );
+            assert!(
+                !app.op.is_active(),
+                "slash palette submitted a local-only draft"
+            );
+            assert!(app.take_request().is_none());
+            app.on_term_event(k(KeyCode::Enter));
+            assert!(app.composer.is_local_shell_result());
+            assert!(!app.op.is_active());
+        }
+    }
+
+    #[tokio::test]
+    async fn local_result_undo_does_not_authorize_enter_sharing() {
+        let mut app = mk();
+        stage_local_shell_result(&mut app);
+        let draft = app.composer.text.clone();
+        app.on_term_event(ctrl('c'));
+        assert!(app.composer.is_empty());
+        app.on_term_event(ctrl('z'));
+        assert_eq!(app.composer.text, draft);
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(
+            app.composer.text, draft,
+            "undo authorized local result disclosure"
+        );
+        assert!(!app.op.is_active());
+    }
+
+    #[tokio::test]
+    async fn local_result_stash_restore_does_not_authorize_enter_sharing() {
+        let mut app = mk();
+        stage_local_shell_result(&mut app);
+        let draft = app.composer.text.clone();
+        app.on_term_event(ctrl('s'));
+        assert!(app.composer.is_empty());
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(ctrl('s'));
+        assert_eq!(app.composer.text, draft);
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(
+            app.composer.text, draft,
+            "stash restore authorized local result disclosure"
+        );
+        assert!(!app.op.is_active());
+    }
+
+    #[tokio::test]
+    async fn stashed_local_result_does_not_gate_unrelated_ordinary_prompt() {
+        let mut app = mk();
+        stage_local_shell_result(&mut app);
+        app.on_term_event(ctrl('s'));
+        assert!(app.composer.is_empty());
+        typ(&mut app, "ordinary fixture prompt");
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(
+            app.composer.is_empty(),
+            "unrelated prompt incorrectly required F5"
+        );
+        assert!(app.op.is_active());
+    }
+
+    #[tokio::test]
+    async fn explicit_shell_settlement_cannot_share_on_command_owned_enter() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        typ(&mut app, "!printf synthetic");
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(command)) = app.take_request() else {
+            panic!("expected explicit command");
+        };
+        assert!(app.admit_explicit_shell(&command, true));
+        app.shell_result(Ok(("synthetic output".into(), Some(0))));
+        let draft = app.composer.text.clone();
+        // Deterministically deliver an Enter already queued during execution
+        // immediately after the result, before a fresh sharing gesture.
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(app.composer.text, draft, "queued Enter shared local output");
+        assert!(!app.op.is_active());
+        app.on_term_event(k(KeyCode::F(5)));
+        assert!(app.composer.is_empty());
+        assert!(app.op.is_active());
+    }
+
+    #[tokio::test]
+    async fn explicit_shell_defers_model_discovery_rebinding() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        app.model_named = true;
+        app.effort = Some("retired-level".into());
+        typ(&mut app, "!printf synthetic");
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(command)) = app.take_request() else {
+            panic!("expected explicit command");
+        };
+        assert!(app.admit_explicit_shell(&command, true));
+        app.set_known_models(vec![app.model.clone()], None);
+        assert!(
+            app.take_request().is_none(),
+            "model discovery requested restart while local shell retained session"
+        );
+        assert_eq!(app.effort.as_deref(), Some("retired-level"));
+        app.shell_cancelled();
+        assert_eq!(app.take_request(), Some(Request::Restart));
+    }
+
+    #[tokio::test]
+    async fn explicit_shell_request_keeps_the_exact_draft_until_runtime_admission() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        let command = "printf synthetic";
+        typ(&mut app, &format!("!{command}"));
+        app.on_term_event(k(KeyCode::Left));
+        let original = app.composer.text.clone();
+        let cursor = app.composer.cursor;
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        assert_eq!(
+            app.take_request(),
+            Some(Request::ExplicitShell(command.to_owned()))
+        );
+        // The runtime may refuse to start. Until admission, neither the
+        // pending request nor that refusal may consume the user's draft.
+        assert_eq!(
+            app.composer.text, original,
+            "request consumed draft before runtime admission"
+        );
+        assert_eq!(app.composer.cursor, cursor);
+        assert!(app.composer.intentional_shell_prefix());
+    }
+
+    #[tokio::test]
+    async fn explicit_shell_admission_preserves_refused_or_changed_drafts() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        typ(&mut app, "!printf synthetic");
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(command)) = app.take_request() else {
+            panic!("expected explicit shell request");
+        };
+        let original = app.composer.text.clone();
+        let cursor = app.composer.cursor;
+        assert!(!app.admit_explicit_shell(&command, false));
+        assert_eq!(app.composer.text, original);
+        assert_eq!(app.composer.cursor, cursor);
+        assert!(app.composer.intentional_shell_prefix());
+        app.on_term_event(k(KeyCode::Char('x')));
+        assert!(!app.admit_explicit_shell(&command, true));
+        assert_eq!(app.composer.text, format!("{original}x"));
+        app.on_term_event(k(KeyCode::Backspace));
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(retry)) = app.take_request() else {
+            panic!("expected explicit retry");
+        };
+        assert_eq!(retry, command);
+        assert!(app.admit_explicit_shell(&retry, true));
+        // The core gate may still reject after frontend admission.
+        assert_eq!(app.composer.text, original);
+        app.shell_result(Err(anyhow::anyhow!("synthetic denial")));
+        assert_eq!(app.composer.text, original);
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(retry)) = app.take_request() else {
+            panic!("expected explicit retry after denial");
+        };
+        assert!(app.admit_explicit_shell(&retry, true));
+        app.set_composer("new draft".into());
+        app.shell_result(Ok(("synthetic output".into(), Some(0))));
+        assert_eq!(app.composer.text, "new draft");
+    }
 
     #[tokio::test]
     async fn external_screen_consuming_a_key_breaks_the_fullscreen_paste_gesture() {
