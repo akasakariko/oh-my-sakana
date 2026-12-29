@@ -15,7 +15,7 @@ use super::composer::Edit;
 use super::modal::Panel;
 use super::op::{Operation, TurnState};
 use super::slash;
-use super::{App, Block};
+use super::{App, Block, Request};
 
 impl Edit {
     /// The editing keymap: every chord that edits the composer, and nothing
@@ -95,12 +95,25 @@ impl App {
             _ => None,
         }
     }
+    #[cfg(test)]
     pub fn on_term_event(&mut self, ev: CtEvent) {
-        self.route_term_event(ev);
+        self.on_term_event_with_size(ev, || None);
+    }
+
+    pub(in crate::tui) fn on_term_event_with_size(
+        &mut self,
+        ev: CtEvent,
+        read_size: impl FnOnce() -> Option<(u16, u16)>,
+    ) {
+        if !matches!(ev, CtEvent::Mouse(_)) {
+            self.selection.cancel();
+            self.prompt_mouse.invalidate();
+        }
+        self.route_term_event(ev, read_size);
         self.sync_mentions();
     }
 
-    fn route_term_event(&mut self, ev: CtEvent) {
+    fn route_term_event(&mut self, ev: CtEvent, read_size: impl FnOnce() -> Option<(u16, u16)>) {
         // The startup offer may arrive just as typing starts. Navigation keys
         // choose a row; typing, pasting or using a shortcut continues normally.
         if matches!(
@@ -109,7 +122,9 @@ impl App {
         ) {
             let pass = match &ev {
                 CtEvent::Key(k) if k.kind == KeyEventKind::Press => {
-                    Self::update_navigation(&ev).is_none()
+                    let scroll_keys = self.fullscreen.is_some()
+                        && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::End);
+                    Self::update_navigation(&ev).is_none() && !scroll_keys
                 }
                 CtEvent::Paste(_) => true,
                 _ => false,
@@ -121,12 +136,18 @@ impl App {
         match ev {
             // Only act on key PRESS: Kitty-protocol terminals also deliver
             // Release/Repeat, which would double-fire every keystroke.
-            CtEvent::Key(k) if k.kind == KeyEventKind::Press => self.on_key(control_key(k)),
+            CtEvent::Key(k) if k.kind == KeyEventKind::Press => {
+                self.on_key(control_key(k), read_size)
+            }
             CtEvent::Key(_) => {}
             // The modal, swarm board, and the tool view own the input while open.
             CtEvent::Paste(s) if self.swarm_board.is_some() => self.paste_swarm_board(&s),
             CtEvent::Paste(s) if self.tool_view.is_some() => self.paste_tool_query(&s),
             CtEvent::Paste(text) if self.modal.is_some() => {
+                if let Some(Panel::SwarmGuide(guide)) = self.modal.as_mut().map(|m| &mut m.panel) {
+                    guide.insert(&text);
+                    return;
+                }
                 if let Some(Panel::Side(side)) = self.modal.as_mut().map(|m| &mut m.panel) {
                     side.insert(&text);
                     return;
@@ -139,9 +160,89 @@ impl App {
             }
             CtEvent::Paste(s) if self.history_search.is_some() => self.paste_history_query(&s),
             CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
-            CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
+            CtEvent::Resize(_, _) => {
+                if let Some(board) = self.swarm_board.as_mut() {
+                    board.on_resize();
+                }
+                // Re-render falls out of the next draw.
+            }
+            // Queued mouse events from fullscreen must not scroll or select
+            // the chat/draft behind the board (including auto-copy on release).
+            CtEvent::Mouse(mouse) if self.fullscreen.is_some() && self.swarm_board.is_none() => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        self.selection.cancel();
+                        self.prompt_mouse.invalidate();
+                        self.on_scroll_wheel(mouse.kind == MouseEventKind::ScrollUp);
+                    }
+                    _ if self.tool_view.is_none() && self.modal.is_none() => {
+                        if let Some(text) = self.mouse_selection(mouse) {
+                            if self.auto_copy.is_some() {
+                                self.selection.report("Clipboard busy ");
+                            } else {
+                                match clipboard::AutoCopy::start(text) {
+                                    Ok(job) => self.auto_copy = Some(job),
+                                    Err(feedback) => self.selection.report(feedback),
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        self.selection.cancel();
+                        self.prompt_mouse.invalidate();
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    fn on_scroll_wheel(&mut self, up: bool) {
+        let plan_review = self.plan_review_open();
+        if self.tool_view.is_some() {
+            let key = if up {
+                KeyCode::PageUp
+            } else {
+                KeyCode::PageDown
+            };
+            self.on_tool_view_key(KeyEvent::new(key, KeyModifiers::NONE));
+        } else if self.modal.is_some() && !plan_review {
+            let key = if up { KeyCode::Up } else { KeyCode::Down };
+            self.on_modal_key(KeyEvent::new(key, KeyModifiers::NONE));
+        } else if plan_review
+            || (self.history_search.is_none()
+                && self.mentions.height() == 0
+                && !self.palette_is_open())
+        {
+            self.scroll_fullscreen(if up { -3 } else { 3 });
+        }
+    }
+
+    fn fullscreen_navigation(&mut self, key: KeyEvent, plan_review: bool) -> bool {
+        if !plan_review && (self.mentions.height() != 0 || self.palette_is_open()) {
+            return false;
+        }
+        let Some(view) = &mut self.fullscreen else {
+            return false;
+        };
+        match key.code {
+            KeyCode::PageUp if key.modifiers.is_empty() => self.page_fullscreen(true),
+            KeyCode::PageDown if key.modifiers.is_empty() => self.page_fullscreen(false),
+            // Plain End still edits nonempty drafts. Use the explicit
+            // Ctrl+End chord to return to latest without editing a draft.
+            KeyCode::End if key.modifiers == KeyModifiers::CONTROL && view.detached() => {
+                view.follow();
+            }
+            KeyCode::End
+                if key.modifiers.is_empty()
+                    && (plan_review || self.composer.is_empty())
+                    && view.detached() =>
+            {
+                view.follow()
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn paste(&mut self, text: &str, read_png: impl FnOnce() -> Option<Vec<u8>>) {
@@ -162,9 +263,16 @@ impl App {
         self.palette_selected = 0;
     }
 
-    fn on_key(&mut self, key: KeyEvent) {
+    fn on_key(&mut self, key: KeyEvent, read_size: impl FnOnce() -> Option<(u16, u16)>) {
         // A side panel owns its keystrokes, including Esc/Ctrl+C. Never let
         // those touch the main turn, its pending controls, or draft history.
+        if matches!(
+            self.modal.as_ref().map(|m| &m.panel),
+            Some(Panel::SwarmGuide(_))
+        ) {
+            self.on_swarm_guide_key(key);
+            return;
+        }
         if matches!(self.modal.as_ref().map(|m| &m.panel), Some(Panel::Side(_))) {
             self.on_modal_key(key);
             return;
@@ -183,7 +291,7 @@ impl App {
         // The interactive /swarm board owns the keyboard while open (including
         // Esc); handle before rewind_shortcut so Esc always closes the board.
         if self.swarm_board.is_some() {
-            self.on_swarm_board_key(key);
+            self.on_swarm_board_key(key, read_size);
             self.exit_armed = false;
             return;
         }
@@ -223,15 +331,32 @@ impl App {
             return;
         }
 
+        // F9 is an explicit approval action, never an automatic focus
+        // change. Keep the draft, cursor and history walk untouched.
+        if key.code == KeyCode::F(9)
+            && key.modifiers.is_empty()
+            && self.modal.is_none()
+            && self.swarm.approval_pending
+        {
+            self.request = Some(Request::ApproveSwarm);
+            self.exit_armed = false;
+            return;
+        }
+
         // Anything that is not a walk step ends the history walk — before the
         // early returns below, so Ctrl+C and the picker end it too.
         if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
             self.history.end_walk();
         }
 
-        // While the modal is open it owns the keyboard.
+        // While the modal is open it owns the keyboard. Plan review is
+        // exceptional: the reviewed text is in the transcript above its
+        // choices. Scroll it with PageUp/PageDown while arrows and Enter
+        // remain owned by the selector.
         if self.modal.is_some() {
-            self.on_modal_key(key);
+            if !self.plan_review_open() || !self.fullscreen_navigation(key, true) {
+                self.on_modal_key(key);
+            }
             self.exit_armed = false;
             return;
         }
@@ -239,6 +364,11 @@ impl App {
         // Core/editor events can replace the draft between terminal events.
         self.sync_mentions();
         if self.mentions.key(key, &mut self.composer) {
+            self.exit_armed = false;
+            return;
+        }
+
+        if self.fullscreen_navigation(key, false) {
             self.exit_armed = false;
             return;
         }
@@ -353,11 +483,11 @@ impl App {
                     self.history_next();
                 }
             }
-            KeyCode::Tab if self.palette_is_open() => self.palette_complete(),
             // Shift+Tab cycles the permission mode. crossterm reports it as
             // BackTab (some terminals send Tab with SHIFT).
             KeyCode::BackTab => self.cycle_mode(),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.cycle_mode(),
+            KeyCode::Tab if self.palette_is_open() => self.palette_complete(),
             KeyCode::Esc => {
                 // A pending continuation counts as work in flight: the press
                 // must reach the core, which drops it and answers with
@@ -475,12 +605,36 @@ impl App {
                 self.note("· Remove the image before running a local command.".into());
                 return;
             }
+            if self.guard_swarm_slash(&name, &args) {
+                return;
+            }
             // Never persist learning inputs or single-use approval IDs. When
             // signed out, the composer is the only copy of a rejected /learn.
             let learning = name == "learn";
+            // Unlike an ordinary task, a native registration carries a
+            // private argv and oracle. Even an invalid or misplaced manifest
+            // must not be copied into the on-disk recall history.
+            let private_native = name == "swarm"
+                && args
+                    .split_whitespace()
+                    .any(|word| word == "--check-native" || word.starts_with("--check-native="));
             // Even a mistaken /login <key> must not reach prompt history.
-            if !learning && !matches!(name.as_str(), "login" | "diff" | "jobs" | "btw" | "mcp") {
+            if !learning
+                && !private_native
+                && !matches!(name.as_str(), "login" | "diff" | "jobs" | "btw" | "mcp")
+            {
                 self.remember(&text);
+            }
+            if name == "swarm" {
+                self.run_slash(&name, &args);
+                if let Some(Panel::SwarmGuide(guide)) = self.modal.as_mut().map(|m| &mut m.panel) {
+                    // Keep the exact draft (including paste chips/cursor) underneath
+                    // the local setup. Esc is a true return, not a resubmission.
+                    guide.composer_command = Some(text);
+                } else {
+                    self.composer.clear_submitted();
+                }
+                return;
             }
             if !learning || !self.signed_out() {
                 self.composer.clear_submitted();
@@ -492,6 +646,9 @@ impl App {
     }
 
     fn submit_draft(&mut self, text: String, is_cmd: bool) {
+        if self.defer_for_swarm() {
+            return;
+        }
         if let Some(message) = &self.provider_blocked {
             self.note(format!("· {message}"));
             return;
@@ -541,6 +698,9 @@ impl App {
         options: UserInputOptions,
         draft: Option<super::composer::Draft>,
     ) {
+        if self.defer_for_swarm() {
+            return;
+        }
         self.learning = Default::default();
         if self.is_busy() {
             // A running turn reads it before its next model call; otherwise
@@ -563,6 +723,11 @@ impl App {
         }
         if let Some(planning) = self.planning.as_mut() {
             *planning = Default::default();
+        }
+        // An explicit submission returns to the new prompt. Incoming core
+        // events alone must not pull a reader off an older viewport.
+        if let Some(view) = &mut self.fullscreen {
+            view.follow();
         }
         // The core does not echo user input back, so commit it immediately,
         // then submit and remember the id its events will carry.

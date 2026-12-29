@@ -2,7 +2,7 @@
 //! edit preservation, and serialized per-file write coordination.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +18,8 @@ use crate::policy::Policy;
 const MAX_INLINE_FILE_BYTES: u64 = 512 * 1024;
 /// Maximum files walked in a workspace snapshot.
 const MAX_SNAPSHOT_FILES: usize = 10_000;
+/// Check cooperative revocation between at most this many bytes of reading.
+const FILE_READ_CHUNK_BYTES: usize = 16 * 1024;
 /// Maximum unified diff bytes handed to a fresh reviewer.
 const MAX_DIFF_BYTES: usize = 128 * 1024;
 /// Context lines printed around changed hunks.
@@ -59,23 +61,99 @@ impl WorkspaceSnapshot {
     /// Capture current policy-readable files under `root`, skipping symlinks
     /// and build/VCS noise.
     pub fn capture(root: &Path, policy: &Policy) -> Self {
+        Self::capture_while(root, policy, || true).expect("uninterrupted snapshot")
+    }
+
+    /// Return no evidence if the owner stops the walk. A kernel operation
+    /// already in progress is not interrupted by a cooperative checkpoint.
+    pub(super) fn capture_while(
+        root: &Path,
+        policy: &Policy,
+        mut keep_reading: impl FnMut() -> bool,
+    ) -> Option<Self> {
         let mut files = BTreeMap::new();
         let mut truncated = false;
-        walk_workspace(root, root, policy, &mut files, &mut truncated);
-        Self {
+        walk_workspace(
+            root,
+            root,
+            policy,
+            &mut files,
+            &mut truncated,
+            &mut keep_reading,
+        )?;
+        keep_reading().then(|| Self {
             root: root.to_path_buf(),
             files,
             truncated_walk: truncated,
+        })
+    }
+
+    /// Compute a best-effort unified diff of changes observed since the snapshot.
+    ///
+    /// If either file walk stopped at its limit, paths may be missing from both
+    /// the change list and the hash. Use [`Self::try_unified_diff_since_baseline`]
+    /// when a partial walk is not acceptable. In both APIs the hash covers the
+    /// observed changes before any byte truncation of the rendered diff.
+    #[must_use]
+    pub fn unified_diff_since_baseline(&self, policy: &Policy) -> WorkspaceDiff {
+        self.diff_while(policy, || true)
+            .expect("uninterrupted diff")
+    }
+
+    /// Reject an already limited baseline before starting work that would
+    /// later need to be reviewed against it.
+    pub fn check_baseline_file_limit(&self) -> Result<(), WorkspaceFileLimit> {
+        if self.truncated_walk {
+            Err(WorkspaceFileLimit::Baseline)
+        } else {
+            Ok(())
         }
     }
 
-    /// Compute a unified diff of all changes introduced since the snapshot.
-    ///
-    /// `diff_hash` hashes ALL changed `(path, digest)` pairs before any diff
-    /// text truncation so truncation never causes false no-progress stops.
-    #[must_use]
-    pub fn unified_diff_since_baseline(&self, policy: &Policy) -> WorkspaceDiff {
-        let current = Self::capture(&self.root, policy);
+    /// As [`Self::unified_diff_since_baseline`], but never returns a diff if
+    /// either policy-scoped file walk stopped at the snapshot file limit.
+    /// The existing size limits for inline contents and rendered text still apply.
+    pub fn try_unified_diff_since_baseline(
+        &self,
+        policy: &Policy,
+    ) -> Result<WorkspaceDiff, WorkspaceFileLimit> {
+        self.checked_diff_while(policy, || true)
+            .map(|diff| diff.expect("uninterrupted diff"))
+    }
+
+    // Ok(None) means the owner stopped the operation, never a partial walk.
+    pub(super) fn checked_diff_while(
+        &self,
+        policy: &Policy,
+        mut keep_reading: impl FnMut() -> bool,
+    ) -> Result<Option<WorkspaceDiff>, WorkspaceFileLimit> {
+        if !keep_reading() {
+            return Ok(None);
+        }
+        self.check_baseline_file_limit()?;
+        let Some(current) = Self::capture_while(&self.root, policy, &mut keep_reading) else {
+            return Ok(None);
+        };
+        if current.truncated_walk {
+            return Err(WorkspaceFileLimit::Current);
+        }
+        Ok(self.compare_while(&current, keep_reading))
+    }
+
+    pub(super) fn diff_while(
+        &self,
+        policy: &Policy,
+        mut keep_reading: impl FnMut() -> bool,
+    ) -> Option<WorkspaceDiff> {
+        let current = Self::capture_while(&self.root, policy, &mut keep_reading)?;
+        self.compare_while(&current, keep_reading)
+    }
+
+    fn compare_while(
+        &self,
+        current: &Self,
+        mut keep_reading: impl FnMut() -> bool,
+    ) -> Option<WorkspaceDiff> {
         let mut all_paths = BTreeSet::new();
         all_paths.extend(self.files.keys().cloned());
         all_paths.extend(current.files.keys().cloned());
@@ -86,6 +164,9 @@ impl WorkspaceSnapshot {
         let mut full_hasher = Sha256::new();
 
         for rel in all_paths {
+            if !keep_reading() {
+                return None;
+            }
             let before = self.files.get(&rel);
             let after = current.files.get(&rel);
             if before == after {
@@ -127,11 +208,11 @@ impl WorkspaceSnapshot {
         }
 
         let hash = format!("{:x}", full_hasher.finalize());
-        WorkspaceDiff {
+        keep_reading().then_some(WorkspaceDiff {
             changed_files,
             unified_diff: diff,
             diff_hash: hash,
-        }
+        })
     }
 
     /// Read a bounded, policy-confined context excerpt for the files a worker
@@ -143,10 +224,24 @@ impl WorkspaceSnapshot {
         max_bytes: usize,
         policy: &Policy,
     ) -> String {
+        self.scoped_context_while(rel_paths, max_bytes, policy, || true)
+            .expect("uninterrupted scoped context")
+    }
+
+    pub(super) fn scoped_context_while(
+        &self,
+        rel_paths: &[String],
+        max_bytes: usize,
+        policy: &Policy,
+        mut keep_reading: impl FnMut() -> bool,
+    ) -> Option<String> {
         use std::fmt::Write as _;
 
         let mut out = String::new();
         for raw in rel_paths {
+            if !keep_reading() {
+                return None;
+            }
             let Some(rel) = normalize_rel_path(&self.root, raw) else {
                 continue;
             };
@@ -157,20 +252,20 @@ impl WorkspaceSnapshot {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
+            if !keep_reading() {
+                return None;
+            }
             let Ok(mut file) = policy.open_confined_read(&full) else {
                 continue;
             };
-            let mut bytes = Vec::new();
             let limit = u64::try_from(max_bytes.min(MAX_INLINE_FILE_BYTES as usize))
                 .unwrap_or(MAX_INLINE_FILE_BYTES);
-            if file
-                .by_ref()
-                .take(limit + 1)
-                .read_to_end(&mut bytes)
-                .is_err()
-            {
-                continue;
-            }
+            let bytes =
+                match read_bytes_while(&mut file.by_ref().take(limit + 1), &mut keep_reading) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => return None,
+                    Err(_) => continue,
+                };
             let text = match std::str::from_utf8(&bytes) {
                 Ok(text) => text,
                 Err(err) => {
@@ -205,7 +300,7 @@ impl WorkspaceSnapshot {
                 break;
             }
         }
-        out
+        keep_reading().then_some(out)
     }
 }
 
@@ -216,6 +311,28 @@ pub struct WorkspaceDiff {
     pub unified_diff: String,
     pub diff_hash: String,
 }
+
+/// The file-count bound stopped a snapshot used for comparison. This is
+/// distinct from cancellation and from the byte limit on rendered diff text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceFileLimit {
+    /// The pre-work baseline was limited.
+    Baseline,
+    /// The later snapshot was limited.
+    Current,
+}
+
+impl std::fmt::Display for WorkspaceFileLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let phase = match self {
+            Self::Baseline => "baseline",
+            Self::Current => "current",
+        };
+        write!(f, "incomplete {phase} workspace snapshot: file walk stopped at the {MAX_SNAPSHOT_FILES}-file limit")
+    }
+}
+
+impl std::error::Error for WorkspaceFileLimit {}
 
 /// Coordinates per-file write locks across concurrent swarm workers.
 ///
@@ -575,17 +692,34 @@ fn walk_workspace(
     policy: &Policy,
     out: &mut BTreeMap<String, FileRecord>,
     truncated: &mut bool,
-) {
+    keep_reading: &mut impl FnMut() -> bool,
+) -> Option<()> {
+    if !keep_reading() {
+        return None;
+    }
     if out.len() >= MAX_SNAPSHOT_FILES {
         *truncated = true;
-        return;
+        return Some(());
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        return Some(());
     };
-    let mut children: Vec<_> = entries.filter_map(Result::ok).collect();
+    let mut children = Vec::new();
+    loop {
+        if !keep_reading() {
+            return None;
+        }
+        match entries.next() {
+            Some(Ok(child)) => children.push(child),
+            Some(Err(_)) => {}
+            None => break,
+        }
+    }
     children.sort_by_key(std::fs::DirEntry::file_name);
     for entry in children {
+        if !keep_reading() {
+            return None;
+        }
         if out.len() >= MAX_SNAPSHOT_FILES {
             *truncated = true;
             break;
@@ -603,44 +737,82 @@ fn walk_workspace(
             continue;
         }
         if meta.is_dir() {
-            walk_workspace(root, &path, policy, out, truncated);
+            walk_workspace(root, &path, policy, out, truncated, keep_reading)?;
         } else if meta.is_file() {
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
+            if !keep_reading() {
+                return None;
+            }
             let Ok(mut file) = policy.open_confined_read(&path) else {
                 continue;
             };
             let key = rel.to_string_lossy().replace('\\', "/");
-            if meta.len() <= MAX_INLINE_FILE_BYTES {
-                let mut bytes = Vec::new();
-                if file.read_to_end(&mut bytes).is_ok() {
-                    out.insert(key, FileRecord::Inline(bytes));
-                }
-            } else if let Ok(sha256) = hash_reader(&mut file) {
-                out.insert(
-                    key,
-                    FileRecord::Hashed {
+            let record = if meta.len() <= MAX_INLINE_FILE_BYTES {
+                read_bytes_while(&mut file, keep_reading)
+                    .map(|result| result.map(FileRecord::Inline))
+            } else {
+                hash_reader_while(&mut file, keep_reading).map(|result| {
+                    result.map(|sha256| FileRecord::Hashed {
                         len: meta.len(),
                         sha256,
-                    },
-                );
+                    })
+                })
+            };
+            match record {
+                Ok(Some(record)) => {
+                    out.insert(key, record);
+                }
+                Ok(None) => return None,
+                Err(_) => {}
             }
+        }
+    }
+    Some(())
+}
+
+/// No partly read bytes or digest state escape on cancellation. One Read
+/// already in progress may still finish; the next one will not be started.
+fn fold_file_chunks<T>(
+    reader: &mut impl Read,
+    keep_reading: &mut impl FnMut() -> bool,
+    mut value: T,
+    mut update: impl FnMut(&mut T, &[u8]),
+) -> io::Result<Option<T>> {
+    let mut buf = [0u8; FILE_READ_CHUNK_BYTES];
+    loop {
+        if !keep_reading() {
+            return Ok(None);
+        }
+        let result = reader.read(&mut buf);
+        if !keep_reading() {
+            return Ok(None);
+        }
+        match result {
+            Ok(0) => return Ok(Some(value)),
+            Ok(n) => update(&mut value, &buf[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
 }
 
-fn hash_reader(reader: &mut impl std::io::Read) -> std::io::Result<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().into())
+fn read_bytes_while(
+    reader: &mut impl Read,
+    keep_reading: &mut impl FnMut() -> bool,
+) -> io::Result<Option<Vec<u8>>> {
+    fold_file_chunks(reader, keep_reading, Vec::new(), Vec::extend_from_slice)
+}
+
+fn hash_reader_while(
+    reader: &mut impl Read,
+    keep_reading: &mut impl FnMut() -> bool,
+) -> io::Result<Option<[u8; 32]>> {
+    fold_file_chunks(reader, keep_reading, Sha256::new(), |hasher, chunk| {
+        hasher.update(chunk);
+    })
+    .map(|result| result.map(|hasher| hasher.finalize().into()))
 }
 
 fn should_skip_entry(name: &str) -> bool {
@@ -857,4 +1029,145 @@ fn compute_line_ops(old: &[&str], new: &[&str]) -> Vec<DiffOp> {
         ops.push(DiffOp::Equal(old_mid_end + k, new_mid_end + k));
     }
     ops
+}
+
+#[cfg(test)]
+mod revocation_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn checked_diff_preserves_complete_evidence_and_reports_revocation_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::read_only([dir.path().to_owned()]);
+        let baseline = WorkspaceSnapshot::capture(dir.path(), &policy);
+        std::fs::write(dir.path().join("one"), "visible edit\n").unwrap();
+        let expected = baseline.unified_diff_since_baseline(&policy);
+        assert_eq!(expected.changed_files, ["one"]);
+        assert_eq!(
+            baseline.try_unified_diff_since_baseline(&policy),
+            Ok(expected)
+        );
+
+        let mut checkpoints = 0;
+        assert!(baseline
+            .checked_diff_while(&policy, || {
+                checkpoints += 1;
+                true
+            })
+            .unwrap()
+            .is_some());
+        let mut seen = 0;
+        assert_eq!(
+            baseline.checked_diff_while(&policy, || {
+                seen += 1;
+                seen < checkpoints
+            }),
+            Ok(None)
+        );
+    }
+
+    struct TinyReader<'a> {
+        rest: &'static [u8],
+        allowed: &'a Cell<bool>,
+        revoke_after_first: bool,
+        calls: usize,
+    }
+
+    impl<'a> TinyReader<'a> {
+        fn new(rest: &'static [u8], allowed: &'a Cell<bool>, revoke_after_first: bool) -> Self {
+            Self {
+                rest,
+                allowed,
+                revoke_after_first,
+                calls: 0,
+            }
+        }
+    }
+
+    impl Read for TinyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(self.allowed.get(), "read called after revocation");
+            self.calls += 1;
+            let chunk = buf.len().min(3);
+            let n = self.rest.read(&mut buf[..chunk])?;
+            if self.revoke_after_first && self.calls == 1 && n != 0 {
+                self.allowed.set(false);
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn revocation_during_first_chunk_does_not_issue_a_second_read_or_return_partial_data() {
+        let allowed = Cell::new(true);
+        let data = b"synthetic text yet to be read";
+
+        let mut inline = TinyReader::new(data, &allowed, true);
+        assert_eq!(
+            read_bytes_while(&mut inline, &mut || allowed.get()).unwrap(),
+            None
+        );
+        assert_eq!(inline.calls, 1);
+
+        allowed.set(true);
+        let mut context = TinyReader::new(data, &allowed, true);
+        let mut prefix = context.by_ref().take(9);
+        assert_eq!(
+            read_bytes_while(&mut prefix, &mut || allowed.get()).unwrap(),
+            None
+        );
+        assert_eq!(context.calls, 1);
+
+        allowed.set(true);
+        let mut large = TinyReader::new(data, &allowed, true);
+        assert_eq!(
+            hash_reader_while(&mut large, &mut || allowed.get()).unwrap(),
+            None
+        );
+        assert_eq!(large.calls, 1);
+
+        let mut already_revoked = TinyReader::new(data, &allowed, false);
+        assert_eq!(
+            read_bytes_while(&mut already_revoked, &mut || allowed.get()).unwrap(),
+            None
+        );
+        assert_eq!(already_revoked.calls, 0);
+    }
+
+    #[test]
+    fn revocation_checkpoints_preserve_unrevoked_bytes_context_limit_and_digest() {
+        let allowed = Cell::new(true);
+        let data = b"fixture\r\nsecond line\x00tail";
+
+        let mut inline = TinyReader::new(data, &allowed, false);
+        assert_eq!(
+            read_bytes_while(&mut inline, &mut || allowed.get())
+                .unwrap()
+                .as_deref(),
+            Some(data.as_slice())
+        );
+        assert!(
+            inline.calls > 2,
+            "exercise multiple read boundaries and EOF"
+        );
+
+        let mut context = TinyReader::new(data, &allowed, false);
+        let mut prefix = context.by_ref().take(7);
+        assert_eq!(
+            read_bytes_while(&mut prefix, &mut || allowed.get())
+                .unwrap()
+                .as_deref(),
+            Some(&data[..7])
+        );
+        assert_eq!(context.calls, 3);
+
+        let mut large = TinyReader::new(data, &allowed, false);
+        let expected: [u8; 32] = Sha256::digest(data).into();
+        assert_eq!(
+            hash_reader_while(&mut large, &mut || allowed.get()).unwrap(),
+            Some(expected)
+        );
+        assert!(large.calls > 2);
+    }
 }

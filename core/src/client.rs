@@ -8,13 +8,16 @@ use anyhow::Context;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+mod anthropic;
 pub(crate) mod error;
+mod gemini;
 mod glm;
 pub(crate) mod http;
 pub(crate) mod message;
 #[cfg(test)]
 pub(crate) mod mock;
 pub(crate) mod protocol;
+pub(crate) mod restricted_budget;
 pub(crate) mod retryable;
 pub(crate) mod sse_handler;
 
@@ -111,6 +114,38 @@ impl LlmClient {
             Self::Null => None,
             #[cfg(test)]
             Self::Mock(_) => None,
+        }
+    }
+
+    /// The native summary validates completed empty-end exchanges against their
+    /// original tool outputs. Shorten such a request only by whole exchanges.
+    pub(crate) fn summary_needs_whole_exchanges(&self, messages: &[Message]) -> bool {
+        matches!(self, Self::Http(client) if client.native_messages())
+            && messages
+                .iter()
+                .any(|m| m.anthropic_state().empty_end.is_some())
+    }
+
+    /// Earliest possible cut for overflow recovery; never cut a native
+    /// exchange at an in-turn steering input. The retry performs full validation.
+    pub(crate) fn summary_trim_floor(&self, messages: &[Message]) -> usize {
+        match self {
+            Self::Http(client) if client.native_messages() => client
+                .first_complete_exchange(messages)
+                .unwrap_or(messages.len()),
+            Self::Null | Self::Http(_) | Self::Retryable(_) => 0,
+            #[cfg(test)]
+            Self::Mock(_) => 0,
+        }
+    }
+
+    pub(crate) fn for_compaction(self) -> Self {
+        match self {
+            Self::Http(client) => Self::Http(client.for_compaction()),
+            Self::Retryable(client) => Self::Retryable(client.with_web_search(false)),
+            Self::Null => Self::Null,
+            #[cfg(test)]
+            Self::Mock(_) => self,
         }
     }
 
@@ -226,6 +261,56 @@ impl LlmClient {
         }
     }
 
+    /// Ordinary clients have no native route. Native clients, however, must
+    /// affirm the same transport checks used before sending; an unbound or
+    /// invalidated native client is not an ordinary client.
+    pub(crate) fn agent_handoff_native_binding(&self) -> anyhow::Result<Option<&str>> {
+        match self {
+            Self::Http(client) if client.native_messages() => client
+                .confirmed_native_binding()
+                .map(Some)
+                .context(crate::providers::NATIVE_ROUTE_REFUSAL),
+            Self::Retryable(client) => client.agent_handoff_native_binding(),
+            Self::Null | Self::Http(_) => Ok(None),
+            #[cfg(test)]
+            Self::Mock(_) => Ok(None),
+        }
+    }
+
+    /// Native selection must be positively identified by the bound transport,
+    /// not guessed from a custom provider's user-configurable display label.
+    pub(crate) fn native_model_binding(&self) -> Option<&str> {
+        match self {
+            Self::Http(client) if client.native_messages() => client.provider_key(),
+            Self::Null | Self::Http(_) | Self::Retryable(_) => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
+    pub(crate) fn counted_swarm_session(&self) -> Option<restricted_budget::SelectedOpenAiSession> {
+        match self {
+            Self::Http(client) => client.counted_swarm_session(),
+            Self::Retryable(client) => client.counted_swarm_session(),
+            Self::Null => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
+    pub(crate) fn counted_swarm_credential(
+        &self,
+        account: &restricted_budget::SelectedOpenAiSession,
+    ) -> Option<restricted_budget::SelectedApiCredential> {
+        match self {
+            Self::Http(client) => client.counted_swarm_credential(account),
+            Self::Retryable(client) => client.counted_swarm_credential(account),
+            Self::Null => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
     /// Persisted provider/account identity (absent for unscoped clients).
     pub fn provider_key(&self) -> Option<&str> {
         match self {
@@ -290,6 +375,7 @@ impl LlmClient {
             .map(crate::providers::resolve_input)
             .transpose()?;
         let provider = named.map_or_else(crate::providers::active, |(p, _)| p);
+        provider.check_api_route()?;
         let default;
         let slug = if let Some((_, slug)) = named {
             slug
@@ -300,7 +386,7 @@ impl LlmClient {
                 .context("set SAKANA_MODEL to a ChatGPT model slug")?;
             &default
         } else {
-            provider.preset_default_model().unwrap_or(DEFAULT_MODEL)
+            provider.configured_default_model().unwrap_or(DEFAULT_MODEL)
         };
         let http = if provider.is_chatgpt() {
             crate::chatgpt::check()?;
@@ -331,6 +417,11 @@ impl LlmClient {
     }
 
     pub fn with_retry_schedule(self, retry_schedule: StdSchedule) -> Self {
+        // A native Messages POST is not idempotent, even if the connection
+        // breaks before OMS sees the first response event.
+        if matches!(&self, Self::Http(client) if client.native_messages()) {
+            return self;
+        }
         Self::Retryable(retryable::Retryable::from_parts(
             Box::new(self),
             retry_schedule,
@@ -338,6 +429,11 @@ impl LlmClient {
     }
 
     pub fn with_retry(self) -> Self {
+        // A native Messages POST is not idempotent, even if the connection
+        // breaks before OMS sees the first response event.
+        if matches!(&self, Self::Http(client) if client.native_messages()) {
+            return self;
+        }
         Self::Retryable(retryable::Retryable::new(self))
     }
 

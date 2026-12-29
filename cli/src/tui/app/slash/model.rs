@@ -1,10 +1,10 @@
 //! `/model` and `/effort` — pick the session's model and reasoning effort.
 
-use sakanacode_core::model_catalog;
+use sakanacode_core::{model_catalog, providers};
 
 use super::super::modal::{Modal, Panel};
 use super::super::picker::{self, ModelPicker};
-use super::super::{ProviderBlock, Request};
+use super::super::{ProviderBlock, Request, SwarmBindingChange};
 use super::{App, Block};
 
 /// Open the two-step picker (model, then effort).
@@ -13,7 +13,7 @@ use super::{App, Block};
 /// spawn, like the policy), which would kill the running turn.
 pub(super) fn run(app: &mut App, args: &str) {
     if !args.is_empty() {
-        match sakanacode_core::providers::resolve_input(args) {
+        match sakanacode_core::providers::resolve_session_input(&app.model, args) {
             Ok((provider, slug)) => {
                 app.apply_model_choice(provider.reference(slug));
             }
@@ -148,6 +148,10 @@ impl App {
         self.effort = effort;
         self.model_due = None;
         self.request = Some(Request::Restart);
+        self.note_model_binding();
+    }
+
+    pub(in crate::tui::app) fn note_model_binding(&mut self) {
         self.commit(Block::Raw(format!(
             "· Model → {} · effort {}",
             self.model,
@@ -185,15 +189,42 @@ impl App {
 
     /// Apply an explicitly chosen level or the result of a model-only pick.
     pub(in crate::tui::app) fn apply_model_pick(&mut self, model: String, effort: Option<String>) {
-        if sakanacode_core::providers::selection(&model)
-            .is_ok_and(|(p, slug)| p.excludes_model(slug))
-        {
-            self.note(format!("· Cannot select {model}: it is not in this key's tool-capable Responses catalog. Choose another model from /model."));
+        if self.reject_while_swarm_retires() {
             return;
         }
-        if sakanacode_core::providers::configured().len() > 1
-            || self.provider_blocked.is_some()
-            || self.signed_out()
+        if self.submitter.native_model().is_some()
+            || providers::selection(&self.model).is_ok_and(|(current, _)| current.is_anthropic())
+        {
+            self.request = Some(Request::CheckNativeRoute(model, effort));
+        } else {
+            self.apply_model_pick_after_route_check(model, effort);
+        }
+    }
+
+    pub(in crate::tui) fn apply_model_pick_after_route_check(
+        &mut self,
+        model: String,
+        effort: Option<String>,
+    ) {
+        let next_provider = providers::selection(&model).ok();
+        if next_provider.is_some_and(|(p, slug)| p.excludes_model(slug)) {
+            self.note(format!("· Cannot select {model}: it is not in this key's current tool-capable model catalog. Choose another model from /model."));
+            return;
+        }
+        let native_change = next_provider.is_some_and(|(next, next_slug)| {
+            next.is_anthropic()
+                && self.submitter.native_model().map_or_else(
+                    || {
+                        providers::selection(&self.model).is_ok_and(|(current, current_slug)| {
+                            current.is_anthropic()
+                                && current.id == next.id
+                                && current_slug != next_slug
+                        })
+                    },
+                    |bound| bound != next_slug,
+                )
+        });
+        if providers::configured().len() > 1 || self.provider_blocked.is_some() || self.signed_out()
         {
             let mut next = self.client_settings();
             next.model.clone_from(&model);
@@ -210,7 +241,17 @@ impl App {
             ));
             return;
         }
+        if native_change {
+            self.request = Some(Request::SwitchNativeModel(model, effort));
+            return;
+        }
         let blocked = self.provider_blocked.is_some() || self.signed_out();
+        if self.swarm_attached.is_some()
+            && (model != self.model || effort != self.effort || blocked)
+        {
+            self.stage_swarm_binding(SwarmBindingChange::Model { model, effort });
+            return;
+        }
         self.provider_blocked = None;
         self.pending_login = None;
         self.model_named = true;
@@ -225,6 +266,10 @@ impl App {
         // e.g. when it was initially selected by a one-run flag.
         // Also the default for future runs; a save failure degrades to
         // this-run-only.
+        self.save_model_default();
+    }
+
+    pub(in crate::tui::app) fn save_model_default(&mut self) {
         if let Err(e) = crate::prefs::save(&self.model, self.effort.as_deref()) {
             self.commit(Block::Raw(format!(
                 "· The pick applies to this run only — saving the default failed: {e:#}"

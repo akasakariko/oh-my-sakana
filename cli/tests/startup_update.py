@@ -10,6 +10,7 @@ to also verify its offline startup. No changes to the system CA or user HOME.
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import http.server
 import json
 import os
@@ -17,6 +18,7 @@ import pty
 import select
 from pathlib import Path
 import shutil
+import socketserver
 import ssl
 import struct
 import subprocess
@@ -25,12 +27,14 @@ import termios
 import threading
 import time
 
+from inline_grid import InlineGrid
 from login_picker import visible
 from provider_presets import ephemeral_tls, QuietHandler
 from pty_cleanup import close_pty_child
 
 HOSTS = ("api.github.com", "github.com")
 LATEST = "/repos/akasakariko/oh-my-sakana/releases/latest"
+NIGHTLY_PAGE = "/repos/akasakariko/oh-my-sakana/releases?per_page=20&page=1"
 
 
 def checkpoint(label):
@@ -47,12 +51,13 @@ def remaining(deadline, limit, stage):
 class UpdatePty:
     """Bounded local CLI PTY. All observed output belongs to this one case."""
 
-    def __init__(self, master, label, deadline):
+    def __init__(self, master, label, deadline, columns):
         self.master = master
         self.label = label
         self.deadline = deadline
         self.stream = bytearray()
         self.sent_at = 0
+        self.columns = columns
 
     def send(self, data):
         remaining(self.deadline, 1, f"{self.label}: send input")
@@ -83,9 +88,20 @@ class UpdatePty:
                 raise AssertionError(f"{self.label}: PTY closed while waiting for {label}")
             self.stream.extend(data)
 
-    def see(self, label, *, timeout=12, matches=None):
+    def see(self, label, *, timeout=12, matches=None, at_caret=False):
         def ready():
             new = self.stream[self.sent_at:]
+            if at_caret:
+                # Fullscreen redraws changed cells, so after typing "!" the
+                # wire may contain only the new cell, not the whole draft.
+                # Require the complete new draft on the actual editor row.
+                if not new:
+                    return False
+                grid = InlineGrid(36, self.columns)
+                grid.feed(self.stream)
+                return (grid.cursor_visible
+                        and grid.lines()[grid.r].rstrip() == f"› {label}"
+                        and grid.c == 2 + len(label))
             return visible(new, label) if matches is None else matches(new)
         self.wait(ready, label, timeout=timeout)
 
@@ -104,7 +120,7 @@ def update_pty(binary, args, env, cwd, label, columns, deadline):
     try:
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, columns, 0, 0))
         os.set_blocking(master, False)
-        yield UpdatePty(master, label, deadline)
+        yield UpdatePty(master, label, deadline, columns)
     finally:
         checkpoint(f"{label}: begin teardown")
         close_pty_child(pid, master)
@@ -152,15 +168,27 @@ class Metadata(QuietHandler):
     def do_GET(self):
         host = self.headers["Host"].removesuffix(":443")
         self.server.requests.append((host, self.path))
-        if host != HOSTS[0] or self.path != LATEST:
-            return self.send_error(503)  # checksum fails, never serve an archive
-        version = self.server.version
-        held = self.server.wait
-        if held is not None and not held.wait(6):
-            return self.send_error(503)
-        if not version:
-            return self.send_error(503)
-        body = json.dumps({"tag_name": "v" + version, "draft": False, "prerelease": False}).encode()
+        if host == HOSTS[0] and self.path == NIGHTLY_PAGE and getattr(
+                self.server, "nightly_version", None):
+            body = json.dumps([{
+                "tag_name": "v" + self.server.nightly_version,
+                "draft": False,
+                "prerelease": True,
+            }]).encode()
+        else:
+            if host != HOSTS[0] or self.path != LATEST:
+                return self.send_error(503)  # checksum fails, never serve an archive
+            version = self.server.version
+            held = self.server.wait
+            if held is not None and not held.wait(6):
+                return self.send_error(503)
+            if not version:
+                return self.send_error(503)
+            body = json.dumps({
+                "tag_name": "v" + version,
+                "draft": False,
+                "prerelease": False,
+            }).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -206,7 +234,8 @@ def exercise(binary, source, root, server, deadline):
 
     @contextlib.contextmanager
     def geometry(label):
-        with update_pty(str(exe), [], env, work[0], label, 132, deadline) as pty:
+        # These wire assertions describe the complete classic composer paint.
+        with update_pty(str(exe), ["--classic"], env, work[0], label, 132, deadline) as pty:
             yield pty.stream, pty.wait, pty.submit, pty.master
 
     def offer(see):
@@ -284,11 +313,11 @@ def exercise(binary, source, root, server, deadline):
         see("Use /login")
         see("loopback check started", timeout=3, matches=lambda _: len(server.requests) > count)
         paste("my unsent draft")
-        see("my unsent draft")
+        see("my unsent draft", at_caret=True)
         server.wait.set()
         quiet(see, stream)
         send(b"!")
-        see("my unsent draft!")
+        see("my unsent draft!", at_caret=True)
     server.wait = None
     count = len(server.requests)
     with launch("narrow terminal", columns=20) as (send, see, _, _, stream):
@@ -440,10 +469,225 @@ def exercise(binary, source, root, server, deadline):
     assert skip.read_text().strip() == newer
 
 
+def exercise_nightly(binary, root, server, deadline):
+    binary = os.path.abspath(binary)
+    version = subprocess.check_output(
+        [binary, "--version"], text=True,
+        timeout=remaining(deadline, 10, "Nightly --version")
+    ).strip().split()[1]
+    base, sep, suffix = version.partition("-nightly.")
+    assert sep and suffix.endswith(".1"), version
+    server.version = base  # equal core Stable is newer than its prerelease
+    server.nightly_version = version[:-1] + "2"
+    server.wait = None
+    server.requests = []
+
+    # Never update the input binary or the host HOME. The local metadata
+    # server refuses all archive/checksum requests, including baseline
+    # attempts, so this witness cannot replace even the disposable image.
+    exe = root / "oms"
+    shutil.copyfile(binary, exe)
+    exe.chmod(0o700)
+    home = root / "home"
+    home.mkdir()
+    workspace = root / "workspace"
+    workspace.mkdir()
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "SAKANA_HOME": str(home / ".sakana"),
+        "TERM": "xterm-256color",
+        "SAKANA_THEME": "dark",
+        "HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}",
+        "SSL_CERT_FILE": str(root / "ca.pem"),
+    }
+    if cache := os.environ.get("OMS_TEST_WASM_CACHE"):
+        env["XDG_CACHE_HOME"] = cache
+
+    def file_identity(info):
+        return (info.st_dev, info.st_ino, info.st_size)
+
+    def image_snapshot():
+        # Keep only identity, size and SHA-256; read at most 1 MiB at
+        # a time. No full-size binary retained or ever read at once.
+        digest = hashlib.sha256()
+        with exe.open("rb") as handle:
+            identity = file_identity(os.fstat(handle.fileno()))
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+            assert file_identity(os.fstat(handle.fileno())) == identity
+        assert file_identity(exe.stat()) == identity
+        return identity, digest.hexdigest()
+
+    old_image = image_snapshot()
+    old_home = {p.relative_to(home) for p in home.rglob("*")}
+    old_workspace = {p.relative_to(workspace) for p in workspace.rglob("*")}
+
+    def unchanged():
+        assert image_snapshot() == old_image
+
+    def unchanged_manual():
+        unchanged()
+        assert {p.relative_to(home) for p in home.rglob("*")} == old_home
+        assert {p.relative_to(workspace) for p in workspace.rglob("*")} == old_workspace
+
+    failures = []
+
+    def observe(label, args):
+        start = len(server.requests)
+        proc = subprocess.run(
+            [exe, *args], env=env, cwd=workspace,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=remaining(deadline, 15, label),
+        )
+        hits = server.requests[start:]
+        print(f"Nightly {label}: exit={proc.returncode} GETs={hits!r} "
+              f"stdout={proc.stdout!r} stderr={proc.stderr!r}", flush=True)
+        unchanged_manual()
+        return proc, hits
+
+    # Record all safe ordinary observations even if old code violates the
+    # first expectation. This captures actual baseline advice/requests,
+    # never a fabricated red from a different code path.
+    proc, hits = observe("plain check", ["update", "--check"])
+    if not (proc.returncode == 0 and not hits
+            and f"Installed build: OMS {version}" in proc.stdout
+            and "Nightly-stamped OMS cannot self-update" in proc.stdout
+            and "oms update --check --channel nightly" in proc.stdout
+            and "Latest:" not in proc.stdout
+            and "Run `oms update` to install" not in proc.stdout):
+        failures.append("plain check did not explain unsupported Nightly tracking")
+
+    proc, hits = observe("plain update", ["update"])
+    if not (proc.returncode != 0 and not hits
+            and "Nightly-stamped OMS cannot self-update" in proc.stderr
+            and "Updated " not in proc.stdout):
+        failures.append("plain update attempted an unsupported channel replacement")
+
+    proc, hits = observe("explicit stable query", ["update", "--check", "--channel", "stable"])
+    if not (proc.returncode == 0 and hits == [(HOSTS[0], LATEST)]
+            and f"Installed build: OMS {version}" in proc.stdout
+            and "Requested channel:  stable" in proc.stdout
+            and f"Latest:    OMS {base}" in proc.stdout
+            and "Installed channel: not verified." in proc.stdout
+            and "Query only; no channel or installation was changed." in proc.stdout):
+        failures.append("explicit Stable metadata query regressed")
+
+    proc, hits = observe("explicit nightly query", ["update", "--check", "--channel", "nightly"])
+    if not (proc.returncode == 0 and hits == [(HOSTS[0], NIGHTLY_PAGE)]
+            and f"Installed build: OMS {version}" in proc.stdout
+            and "Requested channel:  nightly" in proc.stdout
+            and f"Latest:    OMS {server.nightly_version}" in proc.stdout
+            and "Installed channel: not verified." in proc.stdout
+            and "Query only; no channel or installation was changed." in proc.stdout):
+        failures.append("explicit Nightly metadata query regressed")
+
+    proc, hits = observe("help", ["update", "--help"])
+    normalized_help = " ".join(proc.stdout.split())
+    # Clap's derive can remove a doc comment's trailing period; check
+    # complete semantic phrases without relying on final punctuation.
+    if not (proc.returncode == 0 and not hits
+            and "Show update status without installing;" in normalized_help
+            and "Nightly-stamped builds require --channel to query metadata" in normalized_help
+            and "Inspect latest metadata for this channel without switching, downloading, or installing" in normalized_help):
+        failures.append("update help did not qualify Nightly metadata behavior")
+
+    start = len(server.requests)
+    with update_pty(str(exe), [], env, workspace, "Nightly startup",
+                    155, deadline) as terminal:
+        terminal.see("Use /login")
+        quiet_until = time.monotonic() + 3.2
+        # Exercise the ordinary launch and paint, not a synthetic unit flag.
+        # Match the already existing normal quiet observation window.
+        terminal.see("Nightly startup settled", timeout=6.2,
+                     matches=lambda _: time.monotonic() >= quiet_until)
+        offered = (visible(terminal.stream, "Skip this version")
+                   or visible(terminal.stream, "Update now"))
+        # No input confirming or declining an update is sent.
+    hits = server.requests[start:]
+    print(f"Nightly startup: offered={offered!r} GETs={hits!r}", flush=True)
+    unchanged()
+    # Interactive login/session startup can perform its own normal writes;
+    # update must not create any skipped-version receipt or change executable.
+    assert not (home / ".sakana" / "skipped-release").exists()
+    assert not (root / ".oms-updates-v1").exists()
+    if offered or hits:
+        failures.append("Nightly startup offered or looked up a Stable update")
+
+    # doctor initializes a normal CLI log. Isolate it from the update
+    # witnesses and from all caller credentials, config, cache, and temp files.
+    lab = root / "doctor-witness"
+    dh, dw, dc, dt = [lab / n for n in ("home", "workspace", "cache", "tmp")]
+    for directory in (dh, dw, dc, dt):
+        directory.mkdir(parents=True)
+    original_home_paths = {p.relative_to(home) for p in home.rglob("*")}
+    original_workspace_paths = {p.relative_to(workspace) for p in workspace.rglob("*")}
+    contacted = threading.Event()
+
+    class Reject(socketserver.BaseRequestHandler):
+        def handle(self):
+            contacted.set()  # accept and close; no responses or forwarding
+
+    with socketserver.TCPServer(("127.0.0.1", 0), Reject) as deny:
+        rejector = threading.Thread(
+            target=deny.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        rejector.start()
+        sink = f"http://127.0.0.1:{deny.server_address[1]}"
+        doctor_env = {
+            "PATH": os.defpath,
+            "HOME": str(dh),
+            "SAKANA_HOME": str(dh / ".sakana"),
+            "XDG_CACHE_HOME": str(dc),
+            "TMPDIR": str(dt),
+            "SAKANA_BASE_URL": sink + "/v1",
+            "HTTP_PROXY": sink,
+            "HTTPS_PROXY": sink,
+            "ALL_PROXY": sink,
+        }
+        try:
+            doctor = subprocess.run(
+                [exe, "doctor", "--engine", "builtin"],
+                env=doctor_env, cwd=dw, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True,
+                timeout=remaining(deadline, 15, "Nightly doctor"),
+            )
+        finally:
+            deny.shutdown()
+            rejector.join()
+        pending_connection = bool(select.select([deny.socket], [], [], 0)[0])
+
+    assert doctor.returncode == 0, (doctor.returncode, doctor.stderr)
+    assert not contacted.is_set() and not pending_connection, "doctor unexpectedly contacted fixture"
+    rows = doctor.stdout.splitlines()
+    assert f"  version    {version}" in rows, doctor.stdout
+    assert "  engine     builtin" in rows, doctor.stdout
+    assert "  api key    unset (no Authorization header)" in rows, doctor.stdout
+    install_rows = [row for row in rows if row.startswith("  install    ")]
+    old_advice = "  install    OMS GitHub Release (manual updates: oms update)"
+    new_advice = (
+        "  install    OMS GitHub Release (Nightly-stamped build; "
+        "self-update unavailable; metadata only: oms update --check --channel nightly)"
+    )
+    assert install_rows in ([old_advice], [new_advice]), (
+        "unexpected doctor install report", install_rows
+    )
+    print(f"Nightly doctor: exit={doctor.returncode} install={install_rows!r}", flush=True)
+    unchanged()
+    assert {p.relative_to(home) for p in home.rglob("*")} == original_home_paths
+    assert {p.relative_to(workspace) for p in workspace.rglob("*")} == original_workspace_paths
+    assert not any(dw.iterdir()), "doctor unexpectedly wrote to workspace"
+    if install_rows == [old_advice]:
+        failures.append("Nightly doctor advertises refused manual update: " + old_advice)
+
+    assert not failures, failures
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--source")
+    parser.add_argument("--nightly-only", action="store_true")
     options = parser.parse_args()
     # Finish the assertions before the installer's 180s watchdog. Leave room
     # for the fixture-owned PTY child reap and server/temporary-dir teardown.
@@ -456,7 +700,10 @@ if __name__ == "__main__":
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                exercise(options.binary, options.source, root, server, deadline)
+                if options.nightly_only:
+                    exercise_nightly(options.binary, root, server, deadline)
+                else:
+                    exercise(options.binary, options.source, root, server, deadline)
             finally:
                 checkpoint("stop metadata fixture")
                 server.shutdown()

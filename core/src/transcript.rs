@@ -276,6 +276,12 @@ impl Record {
     }
 }
 
+/// The TUI may redirect stderr to the same full filesystem as the transcript.
+/// A failed diagnostic must not unwind a turn or poison the writer mutex.
+pub(crate) fn diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
 /// Append-only writer for one session's transcript.
 ///
 /// The open handle holds an exclusive lock on the file until it is dropped,
@@ -320,6 +326,19 @@ impl std::fmt::Display for MissingTranscript {
 }
 
 impl Transcript {
+    /// A deliberately non-persistent native host binding, not failed disk
+    /// recovery. No path has been opened or will be read/written.
+    pub(crate) fn native_host_memory_only() -> Self {
+        Self {
+            writer: Mutex::new(Writer {
+                file: None,
+                complete_len: None,
+            }),
+            path: PathBuf::new(),
+            in_use: false,
+        }
+    }
+
     /// Open (creating) a writer, degrading a fresh session to memory on failure.
     pub fn open(cwd: &Path, session_id: &str) -> Self {
         match Self::try_open(cwd, session_id) {
@@ -327,7 +346,10 @@ impl Transcript {
             Err(error) => {
                 let path = session_file_path(cwd, session_id);
                 if let TryLockError::Error(e) = &error {
-                    eprintln!("sakanacode: transcript open {}: {e}", path.display());
+                    diagnostic(format_args!(
+                        "sakanacode: transcript open {}: {e}",
+                        path.display()
+                    ));
                 }
                 Self {
                     writer: Mutex::new(Writer {
@@ -345,6 +367,9 @@ impl Transcript {
     /// in-memory session. Never return an unlocked disk writer.
     pub(crate) fn try_open(cwd: &Path, session_id: &str) -> Result<Self, TryLockError> {
         let path = session_file_path(cwd, session_id);
+        std::fs::create_dir_all(sessions_dir(cwd)).map_err(TryLockError::Error)?;
+        let _gate =
+            crate::session_archive::active_guard(cwd, session_id).map_err(TryLockError::Error)?;
         let file = open_writer(&path)?;
         let complete_len = file.metadata().ok().map(|meta| meta.len());
         Ok(Self {
@@ -427,6 +452,14 @@ impl Transcript {
             }
             TryLockError::Error(e) => e.into(),
         })?;
+        // Another process may have opened this inode before archiving it and
+        // released the lease just before our try_lock. Do not resume a stale
+        // descriptor into history that is no longer named by the active path.
+        let named = dir.symlink_metadata(&name).map_err(open_error)?;
+        ensure!(
+            named.is_file() && named.dev() == meta.dev() && named.ino() == meta.ino(),
+            "the session moved before it could be resumed"
+        );
         let state = read_existing_sidecars(&dir, id)?;
         file.rewind()?;
         let mut text = String::new();
@@ -480,7 +513,7 @@ impl Transcript {
         let mut line = match encoded {
             Ok(line) => line,
             Err(e) => {
-                eprintln!("sakanacode: transcript encode failed: {e}");
+                diagnostic(format_args!("sakanacode: transcript encode failed: {e}"));
                 self.writer.lock().unwrap().complete_len = None;
                 return false;
             }
@@ -491,7 +524,10 @@ impl Transcript {
         let written = writer.file.as_mut().is_some_and(|file| {
             file.write_all(line.as_bytes())
                 .inspect_err(|e| {
-                    eprintln!("sakanacode: transcript write {}: {e}", self.path.display());
+                    diagnostic(format_args!(
+                        "sakanacode: transcript write {}: {e}",
+                        self.path.display()
+                    ));
                 })
                 .is_ok()
         });
@@ -516,7 +552,10 @@ impl Transcript {
             .is_some_and(|file| {
                 file.sync_data()
                     .inspect_err(|e| {
-                        eprintln!("sakanacode: transcript sync {}: {e}", self.path.display());
+                        diagnostic(format_args!(
+                            "sakanacode: transcript sync {}: {e}",
+                            self.path.display()
+                        ));
                     })
                     .is_ok()
             })
@@ -526,6 +565,16 @@ impl Transcript {
     /// Read through the named file while holding the writer's exclusive lock,
     /// and reject a path that now resolves to a different file or stale prefix.
     pub(crate) fn verified_records(&self) -> Result<Vec<Record>> {
+        self.verified_records_inner(false)
+    }
+
+    /// For a cross-model continuation, refuse rather than ignore unknown
+    /// fields on a stored message, including nested tool and provider fields.
+    pub(crate) fn verified_model_switch_records(&self) -> Result<Vec<Record>> {
+        self.verified_records_inner(true)
+    }
+
+    fn verified_records_inner(&self, strict_messages: bool) -> Result<Vec<Record>> {
         use std::io::Read as _;
 
         let guard = self.writer.lock().unwrap();
@@ -557,8 +606,20 @@ impl Transcript {
             "the transcript length changed while reading"
         );
         drop(guard);
-        parse_records(&text)
-            .map_err(|_| anyhow::anyhow!("the transcript contains a damaged record"))
+        let records = parse_records(&text)
+            .map_err(|_| anyhow::anyhow!("the transcript contains a damaged record"))?;
+        if strict_messages {
+            for (row, record) in text.lines().filter(|s| !s.trim().is_empty()).zip(&records) {
+                if matches!(record, Record::Message { .. }) {
+                    ensure!(
+                        serde_json::from_str::<serde_json::Value>(row)?
+                            == serde_json::to_value(record)?,
+                        "the transcript contains an unsupported message format"
+                    );
+                }
+            }
+        }
+        Ok(records)
     }
 
     #[cfg(test)]
@@ -571,6 +632,15 @@ impl Transcript {
             .file
             .replace(File::open(&self.path).unwrap())
             .unwrap()
+    }
+
+    /// Simulate transient storage failure without changing the writer's
+    /// verification state when normal writes resume.
+    #[cfg(test)]
+    pub(crate) fn with_failed_write(&self, write: impl FnOnce()) {
+        let saved = self.inject_write_failure();
+        write();
+        self.writer.lock().unwrap().file = Some(saved);
     }
 
     /// Path of the on-disk transcript (whether or not it opened successfully).
@@ -636,6 +706,12 @@ pub fn session_file_path(cwd: &Path, session_id: &str) -> PathBuf {
 /// Remove the transcript and everything beside it under the session's id,
 /// the `<id>.files` directory included.
 pub fn remove_session_files(cwd: &Path, session_id: &str) -> std::io::Result<()> {
+    // Archived sidecars stay in place. A stale cleanup must not remove them.
+    let _gate = match crate::session_archive::active_guard(cwd, session_id) {
+        Ok(gate) => gate,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let Ok(entries) = std::fs::read_dir(sessions_dir(cwd)) else {
         return Ok(());
     };
@@ -783,17 +859,58 @@ pub fn summarize(path: &Path) -> Option<TranscriptSummary> {
 /// Flatten a message to one clipped line: whitespace runs collapse and the
 /// result is capped, so a pasted file never becomes a list row.
 pub fn one_line(text: &str) -> String {
-    let mut out = String::new();
-    for word in text.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
+    let mut out = String::with_capacity(text.len().min(SUMMARY_CHARS));
+    let mut chars = 0;
+    let mut gap = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            // Preserve the original word-boundary cutoff: after a whole word
+            // reaches the byte budget, do not start another (also for UTF-8).
+            if out.len() >= SUMMARY_CHARS {
+                break;
+            }
+            gap = !out.is_empty();
+            continue;
         }
-        out.push_str(word);
-        if out.len() >= SUMMARY_CHARS {
+        if gap {
+            out.push(' ');
+            chars += 1;
+            if chars == SUMMARY_CHARS {
+                break;
+            }
+            gap = false;
+        }
+        out.push(ch);
+        chars += 1;
+        if chars == SUMMARY_CHARS {
             break;
         }
     }
-    out.chars().take(SUMMARY_CHARS).collect()
+    out
+}
+
+/// Old or backfilled indices may not identify the saved destination. A
+/// native marker can only rule out migration, never authorize a new route.
+pub fn contains_native_messages(path: &Path) -> Result<bool> {
+    Ok(records_contain_native_messages(&read_records(path)?))
+}
+
+pub(crate) fn records_contain_native_messages(records: &[Record]) -> bool {
+    let native = |m: &Message| {
+        m.anthropic.is_some()
+            || m.response_origin
+                .as_deref()
+                .is_some_and(crate::providers::native_session_key)
+    };
+    records.iter().any(|record| match record {
+        Record::Message { message, .. } => native(message),
+        Record::Compaction { replacement, .. } => replacement.iter().any(native),
+        Record::Middleware { .. }
+        | Record::Queue { .. }
+        | Record::Accepted { .. }
+        | Record::TurnFailed { .. }
+        | Record::TokenUsage { .. } => false,
+    })
 }
 
 /// Read a transcript back into the raw, append-only record sequence.
@@ -1161,9 +1278,6 @@ pub fn read_messages(path: &Path) -> Result<Vec<Message>> {
 
 /// Create the append-only file and acquire sole writer ownership before exposing it.
 fn open_writer(path: &Path) -> Result<File, TryLockError> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(TryLockError::Error)?;
-    }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(windows)]
@@ -1201,6 +1315,144 @@ pub(crate) fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_failed_append_child(ready: &str, print_panic: &str, complete: &str) {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        // A broken fixture must not turn this regression into a false green.
+        let probe = std::io::stderr().write_all(b"probe");
+        #[cfg(target_os = "linux")]
+        assert_eq!(probe.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        #[cfg(not(target_os = "linux"))]
+        assert!(probe.is_err());
+
+        #[cfg(target_os = "linux")]
+        let mut file = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let mut file = File::open(temp.path()).unwrap();
+        let probe = file.write_all(b"probe");
+        #[cfg(target_os = "linux")]
+        assert_eq!(probe.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        #[cfg(not(target_os = "linux"))]
+        assert!(probe.is_err());
+
+        let tx = Transcript {
+            writer: Mutex::new(Writer {
+                file: Some(file),
+                complete_len: Some(0),
+            }),
+            path: PathBuf::from("synthetic-session.jsonl"),
+            in_use: false,
+        };
+        let record = Record::message(Message::user("fixture"));
+        // The test harness may have printed its heading without a newline.
+        let mark = |marker| {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "\n{marker}").unwrap();
+            out.flush().unwrap();
+        };
+        mark(ready);
+        let written = match catch_unwind(AssertUnwindSafe(|| tx.append(&record))) {
+            Ok(written) => written,
+            Err(payload) => {
+                // A red baseline must be a panic from the actual stderr
+                // diagnostic, not an unrelated failure during setup.
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied());
+                if message.is_some_and(|s| s.starts_with("failed printing to stderr:")) {
+                    mark(print_panic);
+                }
+                panic!("transcript append panicked");
+            }
+        };
+        assert!(!written);
+        assert_eq!(tx.writer.lock().unwrap().complete_len, None);
+        mark(complete);
+    }
+
+    /// Exercise both failures inside the real append path without filling a disk
+    /// or changing the test runner's stderr. Linux can simulate ENOSPC for both
+    /// writes; elsewhere a read-only transcript and closed pipe model I/O failure.
+    #[test]
+    fn failed_append_with_unwritable_stderr() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "OMS_TEST_FAILED_APPEND_WITH_UNWRITABLE_STDERR";
+        const READY: &str = "OMS_APPEND_FIXTURE_READY";
+        const PRINT_PANIC: &str = "OMS_APPEND_STDERR_PANIC";
+        const COMPLETE: &str = "OMS_APPEND_FIXTURE_COMPLETE";
+        if std::env::var_os(CHILD).is_some() {
+            run_failed_append_child(READY, PRINT_PANIC, COMPLETE);
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        let sink = Stdio::from(OpenOptions::new().write(true).open("/dev/full").unwrap());
+        #[cfg(not(target_os = "linux"))]
+        let sink = {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            Stdio::from(writer)
+        };
+        // A disposable file avoids blocking on a full stdout pipe while
+        // polling, and avoids needing to manipulate the parent's stderr.
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let fixture_dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        #[cfg(windows)]
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        let mut child = command
+            .args([
+                "--exact",
+                "transcript::tests::failed_append_with_unwritable_stderr",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TMPDIR", fixture_dir.path())
+            .env("TMP", fixture_dir.path())
+            .env("TEMP", fixture_dir.path())
+            .stdout(output.reopen().unwrap())
+            .stderr(sink)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    child.wait().unwrap();
+                    panic!("isolated append fixture failed to exit before deadline");
+                }
+            }
+        };
+        let stdout = std::fs::read_to_string(output.path()).unwrap();
+        let has_marker = |marker| stdout.lines().any(|line| line == marker);
+        assert!(
+            has_marker(READY),
+            "isolated append fixture did not initialize"
+        );
+        assert!(
+            !has_marker(PRINT_PANIC),
+            "reproduced append panic while printing to unwritable stderr"
+        );
+        assert!(
+            status.success() && has_marker(COMPLETE) && stdout.contains("1 passed"),
+            "isolated append fixture did not complete"
+        );
+    }
 
     /// A second handle on a held session never writes, so two processes can
     /// not interleave one log; the lock goes with the first handle.
@@ -1473,6 +1725,21 @@ mod tests {
         let blocked = cwd.path().join("blocked");
         std::fs::write(&blocked, "a file where the .sakana dir would go").unwrap();
         assert!(!Transcript::open(&blocked, "sess-sync").sync());
+    }
+
+    #[test]
+    fn one_line_preserves_word_byte_and_character_cutoffs() {
+        assert_eq!(one_line("  \t\n\u{3000}"), "");
+        assert_eq!(one_line("  hé\t\n\u{3000}世  "), "hé 世");
+        // A multibyte word can reach the byte cutoff before the scalar cap.
+        let mixed = "界".repeat(SUMMARY_CHARS.div_ceil(3));
+        assert_eq!(one_line(&format!("{mixed} next")), mixed);
+        // A single uninterrupted paste ends exactly at the scalar cap.
+        let paste = "界".repeat(SUMMARY_CHARS * 100);
+        assert_eq!(one_line(&paste), "界".repeat(SUMMARY_CHARS));
+        // The collapsed separator itself can be the last retained character.
+        let near = "a".repeat(SUMMARY_CHARS - 1);
+        assert_eq!(one_line(&format!("{near}  next")), format!("{near} "));
     }
 
     /// Flattened, clipped title; user turns only; the tail without plumbing;

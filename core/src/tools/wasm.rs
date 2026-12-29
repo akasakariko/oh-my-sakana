@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Store, StoreLimits};
 use wasmtime_wasi::{WasiCtxView, WasiView};
-use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
+use wasmtime_wasi_http::{WasiHttpCtxView, WasiHttpView};
 
 use super::registry::{ModuleSpec, ToolRegistry};
 use super::tooldefs::{ToolArgs, ToolImpl, ToolOutput};
@@ -2321,6 +2321,62 @@ tools = ["get_weather"]
         assert_eq!(call().await.unwrap().output, "1");
         assert_eq!(call().await.unwrap().output, "2");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "2");
+    }
+
+    #[test]
+    fn embedded_increment_reuses_preinstantiation_with_per_call_mounts() {
+        let temp = tempfile::tempdir().unwrap();
+        // Match the real workspace path without introducing a Windows
+        // verbatim path into a WASI guest.
+        #[cfg(unix)]
+        let root = temp.path().canonicalize().unwrap();
+        #[cfg(not(unix))]
+        let root = temp.path().to_owned();
+        let file = root.join("counter.txt");
+        std::fs::write(&file, "41").unwrap();
+        let module = WasmTool::load_embedded(&EmbeddedToolModule {
+            manifest_toml: include_str!("../../../test_modules/increment/manifest.toml"),
+            wasm: include_bytes!("../../testdata/wasm_tools/increment/increment.wasm"),
+        })
+        .unwrap();
+        let CompiledTool::EmbeddedLazy { pre, .. } = &module.compiled else {
+            panic!("expected a lazy embedded component")
+        };
+        assert!(pre.get().is_none());
+        let args = serde_json::json!({ "path": file }).to_string();
+        let invoke = |writable| {
+            module
+                .invoke_with_preopens(
+                    "increment",
+                    &args,
+                    &[Preopen {
+                        path: root.clone(),
+                        writable,
+                    }],
+                    None,
+                )
+                .unwrap()
+        };
+
+        let readonly = invoke(false);
+        assert_eq!(readonly.exit_code, Some(1));
+        // The guest could read the existing integer, but not write it back.
+        assert!(
+            readonly.output.contains("failed to write"),
+            "{}",
+            readonly.output
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "41");
+        let cached = pre.get().unwrap().as_ref().unwrap();
+        let writable = invoke(true);
+        assert_eq!(writable.exit_code, None, "{}", writable.output);
+        assert_eq!(writable.output, "42");
+        assert_eq!(invoke(false).exit_code, Some(1));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "42");
+        assert!(std::ptr::eq(
+            cached,
+            module.compiled.get_or_compile().unwrap()
+        ));
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@
 //! - **Lowercase, unpunctuated.** The house voice, from `· not logged in` to
 //!   `no sessions in this workspace yet`.
 
-use std::path::Path;
+use std::{ops::Range, path::Path};
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -163,6 +163,15 @@ const TAB_STOP: usize = 8;
 /// line, the way a progress bar redraws itself, so only what follows the
 /// last one is kept: printed raw it sends the cursor back over the rail.
 pub(super) fn printable(text: &str) -> String {
+    printable_with_tabs(text, |_, _| {})
+}
+
+/// Report each expansion in both bytes (for wrapping) and display columns
+/// (for clipping), so selection can restore a complete visible tab.
+pub(super) fn printable_with_tabs(
+    text: &str,
+    mut tab: impl FnMut(Range<usize>, Range<usize>),
+) -> String {
     // A trailing one is a CRLF line ending, not a redraw.
     let text = text.trim_end_matches('\r');
     let text = text.rsplit('\r').next().unwrap_or(text);
@@ -171,6 +180,7 @@ pub(super) fn printable(text: &str) -> String {
     for cluster in text.graphemes(true) {
         if cluster == "\t" {
             let pad = TAB_STOP - col % TAB_STOP;
+            tab(out.len()..out.len() + pad, col..col + pad);
             out.extend(std::iter::repeat_n(' ', pad));
             col += pad;
         } else {

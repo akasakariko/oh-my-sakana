@@ -5,39 +5,76 @@
 //! repair rounds, reactive message board wakeups, budget/progress/cancellation
 //! guards, and live events.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
+#[cfg(test)]
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, Semaphore};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::board::{BoardEntry, BoardEntryKind, MessageBoard, NewBoardEntry};
 use super::config::{
-    build_isolated_role_client, resolve_limits, resolve_role_assignments, PauseReason,
-    PresetLimits, ResolvedAssignments, RoleUsage, SwarmPreset, SwarmRole, SwarmRunOverrides,
-    SwarmUserConfig, UsageSummary,
+    resolve_limits, PauseReason, PresetLimits, ResolvedAssignments, RoleAssignment, RoleUsage,
+    SwarmPreset, SwarmRole, SwarmRunOverrides, SwarmUserConfig, UsageSummary,
 };
 use super::events::{
     CheckRecord, CheckStatus, FindingSeverity, PlannedCheck, PlannedTask, ReviewFinding,
     ReviewVerdict, RosterEntry, SwarmEvent, SwarmOutcome, SwarmPlan, SwarmReport, TaskRecord,
     TaskStatus, WorkerState,
 };
+use super::sqlite_authority::{
+    PrivateWorkspaceGrant, PrivateWorkspaceRun, SCRATCH_CONTENTS, SCRATCH_NAME,
+};
 use super::workspace::{WorkspaceDiff, WorkspaceSnapshot, WriteCoordinator};
-use crate::agent::{AgentState, MailType};
-use crate::client::message::Message;
-use crate::client::LlmClient;
-use crate::engine::EngineBuilder;
 use crate::policy::Policy;
-use crate::project_config::{MiddlewareActivation, ToolActivation};
-use crate::protocol::EventMsg;
-use crate::session::Session;
+use crate::session::client::{Conversation, IdleScratchBinding};
+#[cfg(test)]
+use crate::{
+    agent::{AgentState, MailType},
+    client::{message::Message, LlmClient},
+    engine::EngineBuilder,
+    project_config::{MiddlewareActivation, ToolActivation},
+    protocol::EventMsg,
+    session::Session,
+};
+
+mod project_admission;
+mod project_check_admission;
+mod provider_admission;
+pub use provider_admission::{ApprovedRoleConsent, ProviderRoleOffer, ProviderRoleRequest};
+pub(crate) use provider_admission::{CountedNativePermit, NativeRoleDispatch};
+pub(in crate::swarm) mod project_execution;
+use project_execution::ProjectExecution;
+pub use project_execution::{
+    native_checker_broker, native_worker_broker, AuthorizedProjectRoute, BuiltinProjectBrokerHost,
+    BuiltinProjectPreflight, BuiltinProjectRequest, NativeApprovalRetirement, NativeApprovalWatch,
+    NativeBuiltinCheckerDispatch, NativeBuiltinCheckerOffer, NativeCheckerBrokerHost,
+    NativeCheckerBrokerOffer, NativeCheckerBrokerRegistration, NativeCheckerBrokerRequest,
+    NativeDecisionBrokerDispatch, NativeDecisionBrokerOffer, NativeDecisionBrokerRequest,
+    NativeProjectBrokerRequest, NativeProjectDecisionConsent, NativeProjectDecisionOffer,
+    NativeProjectDecisionResult, NativeProjectDecisionSettings, NativeProjectReviewAnalysis,
+    NativeProjectWorkerConsent, NativeProjectWorkerContractor, NativeProjectWorkerOffer,
+    NativeProjectWorkerSettings, NativeReviewerRequest, NativeRoleCompletion,
+    NativeWorkerBrokerDispatch, NativeWorkerBrokerHost, NativeWorkerBrokerOffer,
+    NativeWorkerBrokerRegistration, NativeWorkerBrokerRequest,
+};
+mod worker_round;
+use worker_round::{WorkerCompletion, WorkerRound};
+
+#[cfg(feature = "private-committed-source")]
+mod source_handoff;
+#[cfg(feature = "private-committed-source")]
+pub use source_handoff::{
+    CommittedGitObjects, PrivateSourceImportOffer, PrivateSourceImportPermit,
+    PrivateSourceImportReceipt, PrivateSourceSelection,
+};
 
 /// Environment variable propagated to child shells to prevent cross-process
 /// recursive `/swarm` invocations.
@@ -63,6 +100,19 @@ pub struct CallUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
+    /// Some actual input has no complete price attribution in the configured
+    /// three-rate table. Its confirmed tokens still count toward the report.
+    pub cache_pricing_incomplete: bool,
+}
+impl From<crate::swarm::ProviderAttemptUsage> for CallUsage {
+    fn from(receipt: crate::swarm::ProviderAttemptUsage) -> Self {
+        Self {
+            input_tokens: receipt.input_tokens,
+            output_tokens: receipt.output_tokens,
+            cached_input_tokens: receipt.cached_input_tokens,
+            cache_pricing_incomplete: receipt.cache_pricing_incomplete,
+        }
+    }
 }
 
 /// Outcome error from a swarm backend step.
@@ -95,12 +145,64 @@ impl std::fmt::Display for BackendError {
 pub struct StepError {
     pub kind: BackendError,
     pub usage: CallUsage,
+    // Rare native evidence uses one allocation to keep the common error
+    // small enough for direct return throughout the scheduler.
+    native_evidence: Option<Box<NativeErrorEvidence>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct NativeErrorEvidence {
+    unconfirmed_charge: Option<crate::swarm::ProviderUnconfirmedUsage>,
+    observed_failure: bool,
 }
 
 impl StepError {
     #[must_use]
     pub const fn new(kind: BackendError, usage: CallUsage) -> Self {
-        Self { kind, usage }
+        Self {
+            kind,
+            usage,
+            native_evidence: None,
+        }
+    }
+    fn with_provider_evidence(mut self, observed: bool) -> Self {
+        if observed {
+            self.native_evidence
+                .get_or_insert_with(Box::default)
+                .observed_failure = true;
+        }
+        self
+    }
+    fn observed_provider_failure(&self) -> bool {
+        self.native_evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.observed_failure)
+    }
+    #[must_use]
+    pub fn unconfirmed_charge(&self) -> Option<crate::swarm::ProviderUnconfirmedUsage> {
+        self.native_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.unconfirmed_charge)
+    }
+    fn set_unconfirmed_charge(&mut self, charge: Option<crate::swarm::ProviderUnconfirmedUsage>) {
+        if charge.is_some() {
+            self.native_evidence
+                .get_or_insert_with(Box::default)
+                .unconfirmed_charge = charge;
+        } else if let Some(evidence) = self.native_evidence.as_mut() {
+            evidence.unconfirmed_charge = None;
+            if !evidence.observed_failure {
+                self.native_evidence = None;
+            }
+        }
+    }
+    #[must_use]
+    pub fn with_unconfirmed_charge(
+        mut self,
+        charge: Option<crate::swarm::ProviderUnconfirmedUsage>,
+    ) -> Self {
+        self.set_unconfirmed_charge(charge);
+        self
     }
 }
 
@@ -109,6 +211,7 @@ impl From<BackendError> for StepError {
         Self {
             kind,
             usage: CallUsage::default(),
+            native_evidence: None,
         }
     }
 }
@@ -170,8 +273,9 @@ pub struct VerifyOutput {
 
 /// Pluggable execution backend for coordinator, workers, reviewer, and verifier.
 ///
-/// Production uses [`AgentSwarmBackend`] backed by isolated OMS sessions; tests
-/// and benchmarks can supply deterministic scripted backends.
+/// Supplying a backend to [`start_swarm_with_backend`] trusts its code and
+/// reported outcomes. The native product route constructs its own backend
+/// after host admission; it does not accept a caller's implementation.
 pub trait SwarmBackend: Send + Sync + 'static {
     fn plan<'a>(
         &'a self,
@@ -230,7 +334,11 @@ pub struct SwarmSnapshot {
     pub assignments: Option<ResolvedAssignments>,
     pub roster: Vec<RosterEntry>,
     pub tasks: Vec<TaskRecord>,
+    /// Checks for `round`, never a previous round.
     pub checks: Vec<CheckRecord>,
+    /// The most recent accepted independent review. Its findings can be
+    /// unresolved even if a subsequent round aborted without a new review.
+    pub last_reviewed_round: Option<u32>,
     pub findings: Vec<ReviewFinding>,
     pub usage: UsageSummary,
     pub outcome: Option<SwarmOutcome>,
@@ -245,14 +353,135 @@ pub struct SwarmHandle {
     cancel: CancellationToken,
     board: MessageBoard,
     snapshot: Arc<Mutex<SwarmSnapshot>>,
-    /// Cleared when the swarm emits `Finished` so `events` closes cleanly.
+    /// The correction intake lock also orders admission against finalization.
     live_event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<SwarmEvent>>>>,
+    task: Option<OwnedRun>,
+    reap_failed: bool,
+    private_run: Option<PrivateWorkspaceRun>,
+    project_tree: Option<super::PrivateProjectWorktree>,
+    project_execution: Option<Arc<ProjectExecution>>,
+}
+
+struct OwnedRun {
+    join: tokio::task::JoinHandle<()>,
+    // If the frontend unexpectedly drops its owner, ask the run to stop.
+    // Explicit authorization transitions must still wait for it to finish.
+    cancel_on_drop: DropGuard,
+}
+
+struct CloseLiveEvents(Arc<Mutex<Option<mpsc::UnboundedSender<SwarmEvent>>>>);
+
+impl Drop for CloseLiveEvents {
+    fn drop(&mut self) {
+        // Close the correction sender on coordinator panic as well as success.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
 }
 
 impl SwarmHandle {
     /// Request immediate cooperative cancellation (`/swarm stop`).
     pub fn stop(&self) {
         self.cancel.cancel();
+        if let Some(tree) = &self.project_tree {
+            tree.revoke();
+        }
+        if let Some(execution) = &self.project_execution {
+            execution.stop();
+        }
+    }
+
+    /// Wait for the owned coordinator and its joined work. This is safe to
+    /// retry after cancelling a wait: the handle is retained until completion.
+    pub async fn reap(&mut self) -> anyhow::Result<()> {
+        if let Some(private_run) = self.private_run.as_mut() {
+            // Rebinding or ownership release must wait for the same
+            // authority that orders edit acceptance to commit revocation.
+            private_run.retire().await?;
+        }
+        anyhow::ensure!(!self.reap_failed, "swarm coordinator failed to shut down");
+        let Some(task) = self.task.as_mut() else {
+            return Ok(());
+        };
+        // Keep a failed handle's cancellation guard armed, but never poll a
+        // completed JoinHandle again. Callers must fail closed on JoinError.
+        let result = (&mut task.join).await;
+        let task = self.task.take().expect("the joined task is still owned");
+        if result.is_ok() {
+            task.cancel_on_drop.disarm();
+        } else {
+            self.reap_failed = true;
+        }
+        result.context("swarm coordinator did not shut down cleanly")
+    }
+
+    /// Revoke this run and wait for its owned work before another operation.
+    /// On timeout the revoked run is still owned: callers must not change
+    /// bindings, start a turn, or accept old artifacts as if it had stopped.
+    pub async fn revoke(&mut self, wait: Duration) -> anyhow::Result<()> {
+        self.stop();
+        tokio::time::timeout(wait, self.reap())
+            .await
+            .context("swarm is still stopping")?
+    }
+
+    /// Stop and join this owner before projecting its terminal accounting.
+    /// No live estimate, result, board entry or project artifact crosses this
+    /// boundary. An absent or mismatched final report is not evidence of zero usage.
+    pub async fn revoke_with_accounting(
+        &mut self,
+        wait: Duration,
+    ) -> anyhow::Result<Option<UsageSummary>> {
+        self.revoke(wait).await?;
+        let usage = self.snapshot.lock().ok().and_then(|snapshot| {
+            snapshot
+                .report
+                .as_ref()
+                .filter(|report| {
+                    !snapshot.active
+                        && snapshot.run_id == self.run_id
+                        && report.run_id == self.run_id
+                })
+                .map(|report| report.usage.clone())
+        });
+        Ok(usage)
+    }
+
+    /// Read the first terminal freeze of this handle's own counted provider
+    /// ledger. A UI event, task label or pending approval is not that evidence.
+    #[cfg(target_os = "linux")]
+    pub(in crate::swarm) fn first_freeze_is_provider_failure(&self) -> bool {
+        self.project_execution
+            .as_ref()
+            .and_then(|execution| execution.first_provider_freeze())
+            .is_some_and(
+                crate::client::restricted_budget::ProviderFreeze::observed_provider_failure,
+            )
+    }
+
+    pub fn has_private_project_execution(&self) -> bool {
+        self.project_execution.is_some()
+    }
+
+    /// Retrieve the accepted private artifact only after the owner has
+    /// joined every role and the full verification/review gate is Verified.
+    /// Its original-project export still requires a new native confirmation.
+    pub fn take_verified_project(
+        &mut self,
+    ) -> anyhow::Result<(super::PrivateProjectWorktree, super::ReviewedProjectPatch)> {
+        anyhow::ensure!(
+            self.task.is_none()
+                && !self.reap_failed
+                && !self.cancel.is_cancelled()
+                && self.snapshot().outcome == Some(SwarmOutcome::Verified),
+            "private project execution is not verified and reaped"
+        );
+        self.project_execution
+            .as_ref()
+            .context("no reviewed private project")?
+            .take_verified()
     }
 
     /// Clone the cooperative cancellation token so callers (e.g. signal
@@ -262,18 +491,46 @@ impl SwarmHandle {
         self.cancel.clone()
     }
 
-    /// Post a targeted (or broadcast) user correction onto the shared board
-    /// and wake waiting workers.
-    pub fn send_correction(&self, target_worker: Option<String>, message: String) -> BoardEntry {
-        let round = self.snapshot.lock().unwrap().round.max(1);
+    /// A receipt confirms this correction entered the held run's board.
+    /// It does not imply a worker has seen or applied it.
+    pub fn try_queue_correction(
+        &self,
+        expected_run: &str,
+        target_worker: Option<String>,
+        message: String,
+    ) -> Option<BoardEntry> {
+        if self.run_id != expected_run || message.trim().is_empty() {
+            return None;
+        }
+        let round = {
+            let snapshot = self.snapshot.lock().ok()?;
+            if !snapshot.active
+                || target_worker.as_deref().is_some_and(|name| {
+                    !snapshot
+                        .roster
+                        .iter()
+                        .any(|worker| worker.role == SwarmRole::Worker && worker.name == name)
+                })
+            {
+                return None;
+            }
+            snapshot.round.max(1)
+        };
+        let intake = self.live_event_tx.lock().ok()?;
+        let tx = intake.as_ref()?;
         let entry = self
             .board
-            .post_user_correction(round, target_worker, message);
-        if let Some(tx) = self.live_event_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(SwarmEvent::BoardPosted {
-                entry: entry.clone(),
+            .post_user_correction_if(round, target_worker, message, |entry| {
+                !self.cancel.is_cancelled()
+                    && tx
+                        .send(SwarmEvent::BoardPosted {
+                            entry: entry.clone(),
+                        })
+                        .is_ok()
             });
-        }
+        // The owner must stay live through the conditional board append, not
+        // merely through enqueueing the event inside the callback.
+        drop(intake);
         entry
     }
 
@@ -290,93 +547,311 @@ impl SwarmHandle {
     }
 }
 
-/// Start a swarm using OMS's live [`AgentSwarmBackend`] and per-role profiles.
-pub fn start_swarm(request: SwarmRequest) -> anyhow::Result<SwarmHandle> {
-    anyhow::ensure!(
-        !is_inside_swarm(),
-        "recursive /swarm invocations are not permitted"
-    );
-    let (preset, limits) = resolve_limits(&request.user_config, &request.overrides)?;
-    let assignments_result = resolve_role_assignments(
-        &request.session_model,
-        request.session_effort.as_deref(),
-        &request.user_config,
-        &request.overrides,
-    );
+/// Seal the correction intake and the current correction watermark together.
+fn seal_correction_intake_if_caught_up(
+    intake: &Mutex<Option<mpsc::UnboundedSender<SwarmEvent>>>,
+    board: &MessageBoard,
+    reviewed_through: u64,
+) -> bool {
+    let mut sender = intake.lock().unwrap();
+    if board.latest_user_correction_seq() > reviewed_through {
+        return false;
+    }
+    sender.take();
+    true
+}
 
-    let run_id = format!("swarm-{:08x}", rand::random::<u32>());
-    match assignments_result {
-        Err(reason) => Ok(spawn_paused_handle(
-            run_id, request, preset, limits, None, reason,
-        )),
-        Ok(assignments) => {
-            let mut clients = BTreeMap::new();
-            // Build isolated clients only for LLM-calling roles; shell-only
-            // verification uses the inherited sandbox policy unless explicitly overridden.
-            for role in [
-                SwarmRole::Coordinator,
-                SwarmRole::Worker,
-                SwarmRole::Reviewer,
-            ] {
-                let assignment = assignments.get(role);
-                match build_isolated_role_client(
-                    assignment,
-                    &request.frontend_name,
-                    &request.frontend_version,
-                    request.web_search,
-                ) {
-                    Ok(client) => {
-                        clients.insert(role, client);
-                    }
-                    Err(reason) => {
-                        return Ok(spawn_paused_handle(
-                            run_id,
-                            request,
-                            preset,
-                            limits,
-                            Some(assignments),
-                            reason,
-                        ));
-                    }
-                }
-            }
-            let verifier_assignment = assignments.get(SwarmRole::Verifier);
-            if !verifier_assignment.inherited_from_session {
-                match build_isolated_role_client(
-                    verifier_assignment,
-                    &request.frontend_name,
-                    &request.frontend_version,
-                    false,
-                ) {
-                    Ok(client) => {
-                        clients.insert(SwarmRole::Verifier, client);
-                    }
-                    Err(reason) => {
-                        return Ok(spawn_paused_handle(
-                            run_id,
-                            request,
-                            preset,
-                            limits,
-                            Some(assignments),
-                            reason,
-                        ));
-                    }
-                }
-            } else {
-                clients.insert(SwarmRole::Verifier, LlmClient::new_null());
-            }
-            let backend = Arc::new(AgentSwarmBackend::new(
-                clients,
-                request.policy.clone(),
-                assignments.clone(),
-            ));
-            start_swarm_with_backend(request, preset, limits, assignments, backend)
-        }
+/// An unconfirmed view of a single disconnected destination. Neither the
+/// host epoch nor the actual backing grant is supplied by the frontend.
+pub struct PrivateScratchOffer {
+    epoch: Arc<()>,
+    binding: IdleScratchBinding,
+    session_id: String,
+    destination: [u8; 16],
+    code: String,
+}
+
+impl PrivateScratchOffer {
+    #[must_use]
+    pub fn destination(&self) -> String {
+        format!("memory-{:032x}", u128::from_be_bytes(self.destination))
+    }
+
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    #[must_use]
+    pub const fn virtual_file(&self) -> &'static str {
+        SCRATCH_NAME
+    }
+
+    #[must_use]
+    pub const fn initial_contents(&self) -> &'static str {
+        SCRATCH_CONTENTS
+    }
+
+    #[must_use]
+    pub fn code(&self) -> &str {
+        &self.code
     }
 }
 
-/// Start a swarm with an explicit [`SwarmBackend`] (used by tests, benchmarks,
-/// and custom callers).
+/// Host authorization and one-use interactive offers.
+///
+/// Planner JSON, tool arguments and provider preferences do not authorize a run.
+/// A binding or permission transition invalidates even a same-session offer.
+#[derive(Default)]
+pub struct SwarmHostIntake {
+    #[cfg(feature = "private-committed-source")]
+    instance: Arc<()>,
+    epoch: Arc<()>,
+    scratch_serial: u64,
+    pending: Option<PrivateWorkspaceGrant>,
+    project_owner: Option<super::project_tree::ProjectOwner>,
+    pub(in crate::swarm) london_worker: Option<Arc<super::london_role::LondonWorkerGrant>>,
+    pub(in crate::swarm) anthropic_worker: Option<Arc<super::anthropic_role::AnthropicWorkerGrant>>,
+    project_retention: Option<super::project_tree::retention::RetentionLedger>,
+}
+
+/// Stable reason for the external startup denial. Local workspace consent
+/// and trusted provider billing/disclosure authority are distinct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelLaunchDenied {
+    workspace_grant_present: bool,
+}
+
+impl ModelLaunchDenied {
+    pub const fn code(self) -> &'static str {
+        "swarm_billing_disclosure_unenrolled"
+    }
+}
+
+impl std::fmt::Display for ModelLaunchDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail = if self.workspace_grant_present {
+            "private workspace approval does not authorize provider billing or disclosure"
+        } else {
+            "/swarm requires an explicit host-approved private workspace and separate verified provider billing/disclosure authorization"
+        };
+        write!(f, "{}: {detail}; no workers started", self.code())
+    }
+}
+
+impl std::error::Error for ModelLaunchDenied {}
+
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "native workspace and feature-specific source admission methods are isolated in their own modules"
+)]
+impl SwarmHostIntake {
+    /// There is no trusted account/credential enrollment issuer yet. The
+    /// model startup API cannot obtain permission here or read credentials,
+    /// even if a separate local workspace grant is present.
+    pub fn model_launch_denial(&self) -> ModelLaunchDenied {
+        ModelLaunchDenied {
+            workspace_grant_present: self.pending.is_some() || self.project_owner.is_some(),
+        }
+    }
+
+    /// Model-bound launch accepts a lazy request builder so the closed
+    /// authorization boundary never reads settings, data or credentials.
+    /// Local scratch admission remains an independent method.
+    pub fn start_model<F: FnOnce() -> anyhow::Result<SwarmRequest>>(
+        &self,
+        _build_request: F,
+    ) -> anyhow::Result<SwarmHandle> {
+        Err(self.model_launch_denial().into())
+    }
+
+    pub fn require_approval(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.pending.is_some(),
+            "/swarm requires an explicit host-approved private workspace; no workers started"
+        );
+        Ok(())
+    }
+
+    /// Ordinary session/model/provider/permission transitions do not inherit
+    /// unconsumed approvals. A held run separately requires confirmed revoke.
+    pub fn discard_pending(&mut self) {
+        self.epoch = Arc::new(());
+        self.pending = None;
+        self.project_owner = None;
+        self.london_worker = None;
+        self.anthropic_worker = None;
+    }
+
+    /// Prepare metadata only: no SQLite connection, scope read, or worker.
+    pub fn prepare_scratch(
+        &mut self,
+        conversation: &Conversation,
+    ) -> anyhow::Result<PrivateScratchOffer> {
+        self.discard_pending();
+        anyhow::ensure!(
+            !is_inside_swarm(),
+            "recursive /swarm invocations are not permitted"
+        );
+        let binding = conversation.idle_scratch_binding().context(
+            "private scratch consent requires an idle, confined workspace-write session",
+        )?;
+        let code = rand::Rng::gen_range(&mut rand::thread_rng(), 0..1_000_000u32);
+        self.scratch_serial = self
+            .scratch_serial
+            .checked_add(1)
+            .context("private scratch confirmations exhausted; reopen OMS")?;
+        Ok(PrivateScratchOffer {
+            epoch: Arc::clone(&self.epoch),
+            binding,
+            session_id: conversation.session_id().to_owned(),
+            destination: rand::random(),
+            // Never reuse the visible challenge within one host, including
+            // when two randomly generated prefixes happen to match.
+            code: format!("{code:06}{}", self.scratch_serial),
+        })
+    }
+
+    /// At the trusted UI boundary only: consume the exact painted offer,
+    /// recheck the current binding, then mint and spend one private grant.
+    /// The task text is only a local report label; no user configuration,
+    /// role, tool, credential, or model is resolved for this scratch route.
+    pub fn confirm_scratch(
+        &mut self,
+        offer: PrivateScratchOffer,
+        typed_code: &str,
+        conversation: &Conversation,
+        prompt: String,
+        overrides: SwarmRunOverrides,
+    ) -> anyhow::Result<SwarmHandle> {
+        let (private, request, preset, limits) =
+            self.admit_confirmed_scratch(offer, typed_code, conversation, prompt, overrides)?;
+        Ok(Self::blocked_private(private, request, preset, limits))
+    }
+
+    // Shared admission for the release (which still returns Blocked) and the
+    // test-only fixed native probe. The latter gets the exact privately
+    // authorized run, not a second test approval or any workspace access.
+    pub(super) fn admit_confirmed_scratch(
+        &mut self,
+        offer: PrivateScratchOffer,
+        typed_code: &str,
+        conversation: &Conversation,
+        prompt: String,
+        overrides: SwarmRunOverrides,
+    ) -> anyhow::Result<(PrivateWorkspaceRun, SwarmRequest, SwarmPreset, PresetLimits)> {
+        anyhow::ensure!(
+            !is_inside_swarm()
+                && Arc::ptr_eq(&offer.epoch, &self.epoch)
+                && conversation.session_id() == offer.session_id
+                && conversation
+                    .idle_scratch_binding()
+                    .is_some_and(|now| offer.binding.same_as(&now)),
+            "private scratch selection no longer matches the current session"
+        );
+        anyhow::ensure!(
+            offer.code == typed_code,
+            "private scratch confirmation did not match"
+        );
+        // Other offers prepared in the same binding may not reuse this decision.
+        self.discard_pending();
+        let request = SwarmRequest {
+            prompt,
+            cwd: offer.binding.cwd.clone(),
+            policy: offer.binding.policy.clone(),
+            session_model: "not used (private scratch)".to_owned(),
+            session_effort: None,
+            web_search: false,
+            user_config: SwarmUserConfig::default(),
+            overrides,
+            frontend_name: "oms-cli-swarm-scratch".to_owned(),
+            frontend_version: String::new(),
+        };
+        let (preset, limits) = resolve_limits(&request.user_config, &request.overrides)?;
+        let grant = PrivateWorkspaceGrant::for_confirmed_scratch(
+            offer.destination,
+            request.cwd.clone(),
+            request.policy.clone(),
+        )?;
+        let private = grant.admit(&request)?;
+        #[cfg(feature = "private-committed-source")]
+        let private = {
+            let mut private = private;
+            private.bind_import_origin(Arc::clone(&self.instance), offer.binding);
+            private
+        };
+        Ok((private, request, preset, limits))
+    }
+
+    /// Admit an inert private workspace only, never a model-bound run.
+    /// A local grant is consumed once, including on a mismatched request.
+    pub fn start<F: FnOnce() -> anyhow::Result<SwarmRequest>>(
+        &mut self,
+        build_request: F,
+    ) -> anyhow::Result<SwarmHandle> {
+        anyhow::ensure!(
+            !is_inside_swarm(),
+            "recursive /swarm invocations are not permitted"
+        );
+        self.require_approval()?;
+        let grant = self
+            .pending
+            .take()
+            .context("private workspace approval unavailable")?;
+        let request = build_request()?;
+        let (preset, limits) = resolve_limits(&request.user_config, &request.overrides)?;
+        Self::admit(grant, request, preset, limits)
+    }
+
+    fn admit(
+        grant: PrivateWorkspaceGrant,
+        request: SwarmRequest,
+        preset: SwarmPreset,
+        limits: PresetLimits,
+    ) -> anyhow::Result<SwarmHandle> {
+        let private_run = grant.admit(&request)?;
+        Ok(Self::blocked_private(private_run, request, preset, limits))
+    }
+
+    fn blocked_private(
+        private_run: PrivateWorkspaceRun,
+        request: SwarmRequest,
+        preset: SwarmPreset,
+        limits: PresetLimits,
+    ) -> SwarmHandle {
+        // This slice has no restricted role/verification executor. Reusing
+        // AgentSwarmBackend would admit workspace tools outside this grant.
+        // Return a truthful terminal status without running any worker.
+        let reason =
+            "private workspace admitted, but no restricted executor is installed; no files applied";
+        spawn_terminal_handle(
+            private_run.run_id(),
+            request,
+            preset,
+            limits,
+            None,
+            SwarmOutcome::Blocked {
+                reason: reason.to_owned(),
+            },
+            reason.to_owned(),
+            Some(private_run),
+        )
+    }
+}
+
+/// Model-backed startup remains denied before provider/model resolution.
+pub fn start_swarm(request: SwarmRequest) -> anyhow::Result<SwarmHandle> {
+    SwarmHostIntake::default().start_model(|| Ok(request))
+}
+
+/// Start a swarm with a trusted caller-provided [`SwarmBackend`].
+///
+/// The host must authorize the working directory and policy: this path snapshots
+/// workspace files and passes file context and diffs to the backend. It does
+/// not sandbox the callback or authorize model requests. A verified outcome
+/// reflects the backend's checks and review, not proof that a provider ran.
+/// Usage is reported after steps; the budget is not a hard provider spending cap.
+/// For the admitted native project route, use [`SwarmHostIntake::start_builtin_project`].
 pub fn start_swarm_with_backend(
     request: SwarmRequest,
     preset: SwarmPreset,
@@ -384,12 +859,26 @@ pub fn start_swarm_with_backend(
     assignments: ResolvedAssignments,
     backend: Arc<dyn SwarmBackend>,
 ) -> anyhow::Result<SwarmHandle> {
+    start_swarm_scoped(request, preset, limits, assignments, backend, None)
+}
+
+fn start_swarm_scoped(
+    request: SwarmRequest,
+    preset: SwarmPreset,
+    limits: PresetLimits,
+    assignments: ResolvedAssignments,
+    backend: Arc<dyn SwarmBackend>,
+    project_execution: Option<Arc<ProjectExecution>>,
+) -> anyhow::Result<SwarmHandle> {
     anyhow::ensure!(
         !is_inside_swarm(),
         "recursive /swarm invocations are not permitted"
     );
     limits.validate()?;
-    let run_id = format!("swarm-{:08x}", rand::random::<u32>());
+    let run_id = project_execution.as_ref().map_or_else(
+        || format!("swarm-{:08x}", rand::random::<u32>()),
+        |project| project.project_run_id().to_owned(),
+    );
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
     let board = MessageBoard::new();
@@ -413,6 +902,7 @@ pub fn start_swarm_with_backend(
         limits,
         assignments,
         backend,
+        project_scope: project_execution.as_ref().map(Arc::clone),
         board: board.clone(),
         cancel: cancel.clone(),
         event_tx,
@@ -420,17 +910,27 @@ pub fn start_swarm_with_backend(
         snapshot: Arc::clone(&snapshot),
     };
 
-    tokio::spawn(IN_SWARM.scope(true, async move {
+    let close_events = CloseLiveEvents(Arc::clone(&live_event_tx));
+    let join = tokio::spawn(IN_SWARM.scope(true, async move {
+        let _close_events = close_events;
         ctx.run().await;
     }));
 
     Ok(SwarmHandle {
         run_id,
         events: event_rx,
-        cancel,
+        cancel: cancel.clone(),
         board,
         snapshot,
         live_event_tx,
+        task: Some(OwnedRun {
+            join,
+            cancel_on_drop: cancel.drop_guard(),
+        }),
+        reap_failed: false,
+        private_run: None,
+        project_tree: None,
+        project_execution,
     })
 }
 
@@ -451,10 +951,12 @@ pub async fn run_swarm_to_completion(
             break;
         }
     }
+    handle.reap().await?;
     let report = report.context("swarm ended without a final report")?;
     Ok((report, events))
 }
 
+#[cfg(test)]
 fn spawn_paused_handle(
     run_id: String,
     request: SwarmRequest,
@@ -463,12 +965,38 @@ fn spawn_paused_handle(
     assignments: Option<ResolvedAssignments>,
     reason: PauseReason,
 ) -> SwarmHandle {
+    let summary = reason.to_string();
+    spawn_terminal_handle(
+        run_id,
+        request,
+        preset,
+        limits,
+        assignments,
+        SwarmOutcome::Paused { reason },
+        summary,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_terminal_handle(
+    run_id: String,
+    request: SwarmRequest,
+    preset: SwarmPreset,
+    limits: PresetLimits,
+    assignments: Option<ResolvedAssignments>,
+    outcome: SwarmOutcome,
+    summary: String,
+    private_run: Option<PrivateWorkspaceRun>,
+) -> SwarmHandle {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
     let board = MessageBoard::new();
     let resolved = assignments.unwrap_or_else(|| fallback_placeholder_assignments(&request));
-    let outcome = SwarmOutcome::Paused {
-        reason: reason.clone(),
+    let paused = if let SwarmOutcome::Paused { reason } = &outcome {
+        Some(reason.clone())
+    } else {
+        None
     };
     let report = SwarmReport {
         run_id: run_id.clone(),
@@ -480,11 +1008,12 @@ fn spawn_paused_handle(
         token_budget: limits.token_budget,
         assignments: resolved.clone(),
         tasks: Vec::new(),
+        last_reviewed_round: None,
         unresolved_findings: Vec::new(),
         checks: Vec::new(),
         usage: UsageSummary::default(),
         board_entries: Vec::new(),
-        summary: reason.to_string(),
+        summary,
         elapsed_ms: 0,
     };
     let snapshot = Arc::new(Mutex::new(SwarmSnapshot {
@@ -500,16 +1029,18 @@ fn spawn_paused_handle(
         report: Some(report.clone()),
         ..SwarmSnapshot::default()
     }));
-    let _ = event_tx.send(SwarmEvent::Started {
-        run_id: run_id.clone(),
-        prompt: report.prompt.clone(),
-        preset,
-        max_agents: limits.max_agents,
-        max_rounds: limits.max_rounds,
-        token_budget: limits.token_budget,
-        assignments: resolved,
-    });
-    let _ = event_tx.send(SwarmEvent::Paused { reason });
+    if let Some(reason) = paused {
+        let _ = event_tx.send(SwarmEvent::Started {
+            run_id: run_id.clone(),
+            prompt: report.prompt.clone(),
+            preset,
+            max_agents: limits.max_agents,
+            max_rounds: limits.max_rounds,
+            token_budget: limits.token_budget,
+            assignments: resolved,
+        });
+        let _ = event_tx.send(SwarmEvent::Paused { reason });
+    }
     let _ = event_tx.send(SwarmEvent::Finished {
         report: Box::new(report),
     });
@@ -520,6 +1051,11 @@ fn spawn_paused_handle(
         board,
         snapshot,
         live_event_tx: Arc::new(Mutex::new(None)),
+        task: None,
+        reap_failed: false,
+        private_run,
+        project_tree: None,
+        project_execution: None,
     }
 }
 
@@ -528,14 +1064,10 @@ fn fallback_placeholder_assignments(request: &SwarmRequest) -> ResolvedAssignmen
     for role in SwarmRole::ALL {
         roles.insert(
             role,
-            super::config::RoleAssignment {
-                role,
-                provider_id: "unconfigured".to_owned(),
-                model_slug: request.session_model.clone(),
-                reference: request.session_model.clone(),
-                effort: request.session_effort.clone(),
-                inherited_from_session: true,
-                cross_provider: false,
+            if role == SwarmRole::Verifier {
+                RoleAssignment::local_checks()
+            } else {
+                RoleAssignment::unresolved(role)
             },
         );
     }
@@ -553,6 +1085,7 @@ struct RunnerContext {
     limits: PresetLimits,
     assignments: ResolvedAssignments,
     backend: Arc<dyn SwarmBackend>,
+    project_scope: Option<Arc<ProjectExecution>>,
     board: MessageBoard,
     cancel: CancellationToken,
     event_tx: mpsc::UnboundedSender<SwarmEvent>,
@@ -566,13 +1099,14 @@ struct RunState {
     tasks: Vec<TaskRecord>,
     planned_tasks: Vec<PlannedTask>,
     planned_checks: Vec<PlannedCheck>,
+    foreign_repair_tasks: Option<HashSet<String>>,
     latest_checks: Vec<CheckRecord>,
+    last_reviewed_round: Option<u32>,
     latest_findings: Vec<ReviewFinding>,
     usage: UsageSummary,
     rounds_completed: u32,
     last_failure_sig: Option<String>,
     consecutive_same_failures: u32,
-    seen_correction_seq: u64,
 }
 
 impl RunnerContext {
@@ -582,14 +1116,18 @@ impl RunnerContext {
             roster: BTreeMap::new(),
             tasks: Vec::new(),
             planned_tasks: Vec::new(),
-            planned_checks: Vec::new(),
+            planned_checks: self
+                .project_scope
+                .as_ref()
+                .map_or_else(Vec::new, |project| project.required_checks().to_vec()),
+            foreign_repair_tasks: None,
             latest_checks: Vec::new(),
+            last_reviewed_round: None,
             latest_findings: Vec::new(),
             usage: UsageSummary::default(),
             rounds_completed: 0,
             last_failure_sig: None,
             consecutive_same_failures: 0,
-            seen_correction_seq: 0,
         };
 
         self.emit(SwarmEvent::Started {
@@ -605,12 +1143,50 @@ impl RunnerContext {
         self.register_role_roster(&mut state, "reviewer", SwarmRole::Reviewer);
         self.register_role_roster(&mut state, "verifier", SwarmRole::Verifier);
 
-        let cwd = self.request.cwd.clone();
-        let policy = self.request.policy.clone();
-        let baseline =
-            tokio::task::spawn_blocking(move || WorkspaceSnapshot::capture(&cwd, &policy))
-                .await
-                .unwrap_or_default();
+        if self.cancel.is_cancelled() {
+            self.finish(state, SwarmOutcome::Cancelled);
+            return;
+        }
+        // An admitted private worktree never discovers or reads ambient
+        // project paths. Only its typed host observations are available.
+        let baseline = if self.project_scope.is_some() {
+            WorkspaceSnapshot::default()
+        } else {
+            let cwd = self.request.cwd.clone();
+            let policy = self.request.policy.clone();
+            let cancel = self.cancel.clone();
+            match tokio::task::spawn_blocking(move || {
+                WorkspaceSnapshot::capture_while(&cwd, &policy, || !cancel.is_cancelled())
+            })
+            .await
+            {
+                Ok(Some(snapshot)) => {
+                    if let Err(limit) = snapshot.check_baseline_file_limit() {
+                        self.finish(
+                            state,
+                            SwarmOutcome::Blocked {
+                                reason: limit.to_string(),
+                            },
+                        );
+                        return;
+                    }
+                    snapshot
+                }
+                Ok(None) => {
+                    self.finish(state, SwarmOutcome::Cancelled);
+                    return;
+                }
+                Err(_) => {
+                    self.finish(
+                        state,
+                        SwarmOutcome::Blocked {
+                            reason: "workspace snapshot did not complete".into(),
+                        },
+                    );
+                    return;
+                }
+            }
+        };
         let baseline = Arc::new(baseline);
         let write_coord = WriteCoordinator::new(self.request.cwd.clone());
 
@@ -629,20 +1205,21 @@ impl RunnerContext {
         if self.cancel.is_cancelled() {
             return Some(SwarmOutcome::Cancelled);
         }
-        self.set_worker_state(state, "coordinator", WorkerState::Working, Some("planning"));
+        self.begin_coordination_phase(state, "coordinator", "planning");
         let plan_res = self
             .backend
             .plan(&self.request.prompt, &self.request.cwd, &self.cancel)
             .await;
-        let plan_out = match plan_res {
+        let plan_out = match self.accept_coordination_result(
+            state,
+            "coordinator",
+            SwarmRole::Coordinator,
+            plan_res,
+            |out| out.usage,
+        ) {
             Ok(out) => out,
-            Err(err) => {
-                self.record_usage(state, "coordinator", SwarmRole::Coordinator, err.usage);
-                self.set_worker_state(state, "coordinator", state_for_error(&err.kind), None);
-                return Some(self.outcome_from_backend_error(err.kind));
-            }
+            Err(outcome) => return Some(outcome),
         };
-        self.record_usage(state, "coordinator", SwarmRole::Coordinator, plan_out.usage);
         self.set_worker_state(state, "coordinator", WorkerState::Done, None);
 
         if let Some(exhausted) = self.check_budget(state) {
@@ -714,20 +1291,29 @@ impl RunnerContext {
                 return exhausted;
             }
 
+            if let Some(project) = &self.project_scope {
+                if let Err(error) = project.begin_round() {
+                    return SwarmOutcome::Blocked {
+                        reason: error.to_string(),
+                    };
+                }
+            }
+            // Neither an ordinary backend nor a private project may reuse
+            // a previous round's evidence if this repair aborts before checks.
+            // Preserve the prior findings as unresolved, with their original review round.
+            state.latest_checks.clear();
             state.rounds_completed = round;
-            state.seen_correction_seq = self.board.latest_user_correction_seq();
             let reason = if round == 1 {
                 "initial implementation".to_owned()
             } else {
                 "repair round after review/verification feedback".to_owned()
             };
+            self.sync_snapshot(state);
             self.emit(SwarmEvent::RoundStarted {
                 round,
                 max_rounds: self.limits.max_rounds,
                 reason,
             });
-            self.sync_snapshot(state);
-
             if let Some(early) = self
                 .execute_workers_round(
                     state,
@@ -755,13 +1341,13 @@ impl RunnerContext {
                 return exhausted;
             }
 
+            if self.cancel.is_cancelled() {
+                return SwarmOutcome::Cancelled;
+            }
             // Compute current diff off the async executor thread after checks.
-            let diff = {
-                let snap = Arc::clone(baseline);
-                let policy = self.request.policy.clone();
-                tokio::task::spawn_blocking(move || snap.unified_diff_since_baseline(&policy))
-                    .await
-                    .unwrap_or_default()
+            let diff = match self.review_round_diff(baseline).await {
+                Ok(diff) => diff,
+                Err(outcome) => return outcome,
             };
 
             let verdict = match self
@@ -778,13 +1364,43 @@ impl RunnerContext {
             match self.evaluate_round_gate(state, round, &diff, &verdict, &checks) {
                 GateDecision::Terminate(outcome) => return outcome,
                 GateDecision::ContinueRepair(feedback) => {
-                    repair_feedback = Some(feedback);
+                    repair_feedback = (!feedback.is_empty()).then_some(feedback);
                 }
             }
         }
 
         SwarmOutcome::MaxRoundsReached {
             rounds: self.limits.max_rounds,
+        }
+    }
+
+    async fn review_round_diff(
+        &self,
+        baseline: &Arc<WorkspaceSnapshot>,
+    ) -> Result<WorkspaceDiff, SwarmOutcome> {
+        if let Some(project) = &self.project_scope {
+            return project
+                .current_diff()
+                .map_err(|error| SwarmOutcome::Blocked {
+                    reason: error.to_string(),
+                });
+        }
+        let snap = Arc::clone(baseline);
+        let policy = self.request.policy.clone();
+        let cancel = self.cancel.clone();
+        match tokio::task::spawn_blocking(move || {
+            snap.checked_diff_while(&policy, || !cancel.is_cancelled())
+        })
+        .await
+        {
+            Ok(Ok(Some(diff))) => Ok(diff),
+            Ok(Ok(None)) => Err(SwarmOutcome::Cancelled),
+            Ok(Err(limit)) => Err(SwarmOutcome::Blocked {
+                reason: limit.to_string(),
+            }),
+            Err(_) => Err(SwarmOutcome::Blocked {
+                reason: "review diff did not complete".into(),
+            }),
         }
     }
 
@@ -814,117 +1430,203 @@ impl RunnerContext {
             return None;
         }
 
-        let semaphore = Arc::new(Semaphore::new(self.limits.max_agents));
         let round_cancel = self.cancel.child_token();
         let mut join_set = tokio::task::JoinSet::new();
-
+        // An unwinding worker cannot return its task index. Keep the host-issued
+        // Tokio id beside the coordinator's planned index until this exact join.
+        let mut owners = HashMap::with_capacity(active_indices.len());
+        let (starts, mut start_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerRound {
+            semaphore: Arc::new(Semaphore::new(self.limits.max_agents)),
+            writes: write_coord.clone(),
+            cancel: round_cancel.clone(),
+            backend: Arc::clone(&self.backend),
+            cwd: self.request.cwd.clone(),
+            policy: self.request.policy.clone(),
+            baseline: self.project_scope.is_none().then(|| Arc::clone(baseline)),
+            board: self.board.clone(),
+            request: self.request.prompt.clone(),
+            feedback: repair_feedback.map(str::to_owned),
+            repair_recipients: state.foreign_repair_tasks.clone(),
+            round,
+            events: self.event_tx.clone(),
+            starts,
+        });
         for idx in active_indices {
             let planned = state.planned_tasks[idx].clone();
-            self.update_task(
-                state,
-                idx,
-                TaskStatus::Running,
-                Some(format!("round {round}")),
-            );
             self.set_worker_state(
                 state,
                 &planned.worker_name,
-                WorkerState::Working,
+                WorkerState::Waiting,
                 Some(&planned.title),
             );
-
-            let scoped_paths: Vec<String> = planned
-                .context_files
-                .iter()
-                .chain(planned.owned_files.iter())
-                .cloned()
-                .collect();
-            let sem = Arc::clone(&semaphore);
-            let coord = write_coord.clone();
-            let backend = Arc::clone(&self.backend);
-            let cwd = self.request.cwd.clone();
-            let policy = self.request.policy.clone();
-            let snap = Arc::clone(baseline);
-            let board = self.board.clone();
-            let request_prompt = self.request.prompt.clone();
-            let feedback = repair_feedback.map(str::to_owned);
-            let cancel = round_cancel.clone();
-            let event_tx = self.event_tx.clone();
-
-            join_set.spawn(IN_SWARM.scope(true, async move {
-                let _permit = tokio::select! {
-                    () = cancel.cancelled() => return (idx, planned, Err(StepError::from(BackendError::Cancelled))),
-                    res = sem.acquire_owned() => match res {
-                        Ok(p) => p,
-                        Err(_) => return (idx, planned, Err(StepError::from(BackendError::Cancelled))),
-                    }
-                };
-                let Some(_lease) = coord
-                    .acquire(&planned.worker_name, &planned.owned_files, &cancel, |contention| {
-                        let _ = event_tx.send(SwarmEvent::WriteConflictSerialized {
-                            file: contention.file,
-                            waiting_worker: contention.waiting_worker,
-                            holding_worker: contention.holding_worker,
-                        });
-                    })
-                    .await
-                else {
-                    return (idx, planned, Err(StepError::from(BackendError::Cancelled)));
-                };
-
-                // Read fresh policy-confined scoped files & unread board updates
-                // AFTER acquiring the write lease so serialized workers see
-                // prior workers' committed edits and handoffs.
-                let scoped_files_context = tokio::task::spawn_blocking(move || {
-                    snap.read_scoped_context(&scoped_paths, 32 * 1024, &policy)
-                })
-                .await
-                .unwrap_or_default();
-                let board_updates = board.drain_relevant(&planned.worker_name, Some(&planned.id));
-
-                let input = WorkerInput {
-                    round,
-                    request: request_prompt,
-                    task: planned.clone(),
-                    scoped_files_context,
-                    board_updates,
-                    repair_feedback: feedback,
-                    board,
-                };
-                let res = backend.run_worker(input, &cwd, &cancel).await;
-                (idx, planned, res)
-            }));
+            let workers = Arc::clone(&workers);
+            let worker = join_set
+                .spawn(IN_SWARM.scope(true, async move { workers.execute(idx, planned).await }));
+            owners.insert(worker.id(), idx);
         }
-
+        drop(workers);
+        self.sync_snapshot(state);
         let mut first_terminal: Option<SwarmOutcome> = None;
-        while let Some(joined) = join_set.join_next().await {
-            if let Some(outcome) = self.fold_worker_result(state, round, joined, &round_cancel) {
-                first_terminal.get_or_insert(outcome);
+        while !join_set.is_empty() {
+            tokio::select! {
+                // Settle a ready completion before permitting another start.
+                biased;
+                Some(joined) = join_set.join_next_with_id() => {
+                    let (completion, _held_admission) = match joined {
+                        Ok((id, (result, held))) => {
+                            let owner = owners.remove(&id);
+                            debug_assert_eq!(owner, Some(result.0));
+                            (result, held)
+                        }
+                        Err(err) => {
+                            let idx = owners.remove(&err.id()).expect("owned join id belongs to this fixed round");
+                            let kind = if err.is_cancelled() && round_cancel.is_cancelled() {
+                                BackendError::Cancelled
+                            } else if err.is_panic() {
+                                BackendError::Blocked("worker task panicked".into())
+                            } else {
+                                BackendError::Blocked("worker task ended before returning an outcome".into())
+                            };
+                            ((idx, state.planned_tasks[idx].clone(), Err(kind.into())), None)
+                        }
+                    };
+                    if let Some(outcome) = self.fold_worker_result(state, round, completion, &round_cancel) {
+                        first_terminal.get_or_insert_with(|| self.provider_freeze_outcome(outcome));
+                    }
+                    self.sync_snapshot(state);
+                }
+                Some((idx, ack)) = start_rx.recv() => {
+                    if !round_cancel.is_cancelled() {
+                        let task = state.planned_tasks[idx].clone();
+                        self.update_task(state, idx, TaskStatus::Running, Some(format!("round {round}")));
+                        self.set_worker_state(state, &task.worker_name, WorkerState::Working, Some(&task.title));
+                        self.sync_snapshot(state);
+                        let _ = ack.send(());
+                    }
+                }
             }
         }
         self.sync_snapshot(state);
         first_terminal
     }
 
+    fn provider_freeze_outcome(&self, outcome: SwarmOutcome) -> SwarmOutcome {
+        // The native ledger is shared across typed decisions and Workers.
+        // Preserve its first actual closure independently of scheduler join
+        // order, never by relabelling an individual attempt's HTTP status.
+        if self.cancel.is_cancelled() {
+            return SwarmOutcome::Cancelled;
+        }
+        match self
+            .project_scope
+            .as_ref()
+            .and_then(|project| project.first_provider_freeze())
+        {
+            Some(freeze) => freeze.terminal_outcome(outcome),
+            None => outcome,
+        }
+    }
+
+    fn record_worker_completion_usage(
+        &self,
+        state: &mut RunState,
+        round: u32,
+        planned: &PlannedTask,
+        result: &Result<WorkerOutput, StepError>,
+    ) {
+        let reported = result
+            .as_ref()
+            .map_or_else(|err| err.usage, |out| out.usage);
+        let reported_unknown = result
+            .as_ref()
+            .err()
+            .and_then(StepError::unconfirmed_charge);
+        if let Some(settled) = self
+            .project_scope
+            .as_ref()
+            .and_then(|project| project.reconcile_worker_usage(round, planned))
+        {
+            // Native broker retains the actual settled receipt until fold.
+            // It is authoritative for that one invocation, not additional
+            // to the same usage already returned by the role.
+            self.record_usage(
+                state,
+                &settled.worker_name,
+                SwarmRole::Worker,
+                settled.usage,
+            );
+            self.record_unconfirmed_usage(
+                state,
+                &settled.worker_name,
+                SwarmRole::Worker,
+                settled.unconfirmed_charge,
+            );
+        } else {
+            self.record_usage(state, &planned.worker_name, SwarmRole::Worker, reported);
+            self.record_unconfirmed_usage(
+                state,
+                &planned.worker_name,
+                SwarmRole::Worker,
+                reported_unknown,
+            );
+        }
+    }
+
     fn fold_worker_result(
         &self,
         state: &mut RunState,
         round: u32,
-        joined: Result<
-            (usize, PlannedTask, Result<WorkerOutput, StepError>),
-            tokio::task::JoinError,
-        >,
+        completed: WorkerCompletion,
         round_cancel: &CancellationToken,
     ) -> Option<SwarmOutcome> {
-        let Ok((idx, planned, result)) = joined else {
-            round_cancel.cancel();
-            return Some(SwarmOutcome::Blocked {
-                reason: "worker task panicked".to_owned(),
-            });
+        let (idx, planned, result) = completed;
+        self.record_worker_completion_usage(state, round, &planned, &result);
+        // A private edit receipt is already linearized by the host owner
+        // at commit (even if a stop arrived before the scheduler folded it).
+        // Preserve only that actually accepted evidence; a generic backend's
+        // late result still cannot turn into a completion.
+        let project_receipt = if let (Some(project), Ok(_)) = (&self.project_scope, &result) {
+            match project.take_receipt(round, &planned.id) {
+                Ok(receipt) => Some(receipt),
+                Err(error) => {
+                    self.set_worker_state(state, &planned.worker_name, WorkerState::Blocked, None);
+                    self.update_task(state, idx, TaskStatus::Blocked, Some(error.to_string()));
+                    round_cancel.cancel();
+                    return Some(SwarmOutcome::Blocked {
+                        reason: error.to_string(),
+                    });
+                }
+            }
+        } else {
+            None
         };
+        // Own actual wire/receipt evidence survives sibling round stop.
+        // Neither a cancelled/gate-closed invocation nor a true user stop
+        // is reclassified as an observed provider failure.
+        let own_provider_failure = self.project_scope.is_some()
+            && !self.cancel.is_cancelled()
+            && matches!(
+                &result, Err(error) if error.observed_provider_failure()
+                    || matches!(error.kind, BackendError::Paused(PauseReason::ProviderRefused { .. }))
+            );
+        if round_cancel.is_cancelled() && project_receipt.is_none() && !own_provider_failure {
+            self.set_worker_state(state, &planned.worker_name, WorkerState::Cancelled, None);
+            self.update_task(state, idx, TaskStatus::Cancelled, None);
+            return Some(SwarmOutcome::Cancelled);
+        }
         match result {
             Ok(output) => {
-                self.record_usage(state, &planned.worker_name, SwarmRole::Worker, output.usage);
+                if let Some(receipt) = project_receipt {
+                    if !receipt.changed_files.is_empty() {
+                        self.post_board(NewBoardEntry {
+                            round, author: planned.worker_name.clone(), role: SwarmRole::Worker,
+                            target: None, task_id: Some(planned.id.clone()), kind: BoardEntryKind::PatchApplied,
+                            summary: format!("Accepted into private revision {} ({} file(s)); original untouched",receipt.revision,receipt.changed_files.len()),
+                            detail: Some(format!("{}; tree {}",receipt.changed_files.join(", "),receipt.tree_sha256)),
+                        });
+                    }
+                }
                 self.set_worker_state(state, &planned.worker_name, WorkerState::Done, None);
                 self.update_task(
                     state,
@@ -938,21 +1640,26 @@ impl RunnerContext {
                     role: SwarmRole::Worker,
                     target: None,
                     task_id: Some(planned.id.clone()),
-                    kind: BoardEntryKind::PatchApplied,
+                    // Worker success is not evidence a host accepted a write.
+                    kind: BoardEntryKind::TaskCompleted,
                     summary: output.summary,
                     detail: output.handoff_note.clone(),
                 });
                 if let Some(handoff) = output.handoff_note {
-                    self.post_board(NewBoardEntry {
-                        round,
-                        author: planned.worker_name,
-                        role: SwarmRole::Worker,
-                        target: None,
-                        task_id: Some(planned.id),
-                        kind: BoardEntryKind::Handoff,
-                        summary: handoff,
-                        detail: None,
-                    });
+                    let entry = self.board.post_worker_handoff(
+                        NewBoardEntry {
+                            round,
+                            author: planned.worker_name,
+                            role: SwarmRole::Worker,
+                            target: None,
+                            task_id: Some(planned.id),
+                            kind: BoardEntryKind::Handoff,
+                            summary: handoff,
+                            detail: None,
+                        },
+                        &planned.owned_files,
+                    );
+                    self.emit(SwarmEvent::BoardPosted { entry });
                 }
                 if let Some(exhausted) = self.check_budget(state) {
                     round_cancel.cancel();
@@ -961,7 +1668,6 @@ impl RunnerContext {
                 None
             }
             Err(err) => {
-                self.record_usage(state, &planned.worker_name, SwarmRole::Worker, err.usage);
                 let worker_state = state_for_error(&err.kind);
                 let task_status = match &err.kind {
                     BackendError::Cancelled => TaskStatus::Cancelled,
@@ -987,12 +1693,7 @@ impl RunnerContext {
         if self.cancel.is_cancelled() {
             return Err(SwarmOutcome::Cancelled);
         }
-        self.set_worker_state(
-            state,
-            "reviewer",
-            WorkerState::Working,
-            Some(&format!("fresh review round {round}")),
-        );
+        self.begin_coordination_phase(state, "reviewer", &format!("fresh review round {round}"));
         let user_corrections: Vec<BoardEntry> = self
             .board
             .snapshot()
@@ -1006,21 +1707,20 @@ impl RunnerContext {
             checks: checks.to_vec(),
             user_corrections,
         };
-        let review_out = match self
+        let result = self
             .backend
             .review(review_input, &self.request.cwd, &self.cancel)
-            .await
-        {
-            Ok(out) => out,
-            Err(err) => {
-                self.record_usage(state, "reviewer", SwarmRole::Reviewer, err.usage);
-                self.set_worker_state(state, "reviewer", state_for_error(&err.kind), None);
-                return Err(self.outcome_from_backend_error(err.kind));
-            }
-        };
-        self.record_usage(state, "reviewer", SwarmRole::Reviewer, review_out.usage);
+            .await;
+        let review_out = self.accept_coordination_result(
+            state,
+            "reviewer",
+            SwarmRole::Reviewer,
+            result,
+            |out| out.usage,
+        )?;
         self.set_worker_state(state, "reviewer", WorkerState::Done, None);
 
+        state.last_reviewed_round = Some(round);
         state.latest_findings = review_out.verdict.findings.clone();
         if review_out.verdict.has_blocking_findings() {
             for finding in &review_out.verdict.findings {
@@ -1059,11 +1759,11 @@ impl RunnerContext {
                 detail: None,
             });
         }
+        self.sync_snapshot(state);
         self.emit(SwarmEvent::ReviewCompleted {
             round,
             verdict: review_out.verdict.clone(),
         });
-        self.sync_snapshot(state);
         Ok(review_out.verdict)
     }
 
@@ -1075,12 +1775,7 @@ impl RunnerContext {
         if self.cancel.is_cancelled() {
             return Err(SwarmOutcome::Cancelled);
         }
-        self.set_worker_state(
-            state,
-            "verifier",
-            WorkerState::Working,
-            Some(&format!("verifying round {round}")),
-        );
+        self.begin_coordination_phase(state, "verifier", &format!("verifying round {round}"));
         let planned = state.planned_checks.clone();
         let mut records = Vec::with_capacity(planned.len());
         let mut abort_outcome: Option<SwarmOutcome> = None;
@@ -1096,39 +1791,29 @@ impl RunnerContext {
                 );
                 break;
             }
-            match self
+            let result = self
                 .backend
                 .verify_check(check, &self.request.cwd, &self.cancel)
-                .await
-            {
+                .await;
+            if self.cancel.is_cancelled() {
+                let usage = match &result {
+                    Ok(out) => out.usage,
+                    Err(err) => err.usage,
+                };
+                self.record_usage(state, "verifier", SwarmRole::Verifier, usage);
+                abort_outcome = Some(SwarmOutcome::Cancelled);
+                self.record_skipped_checks(
+                    round,
+                    &planned[idx..],
+                    "cancelled before the result was accepted",
+                    &mut records,
+                );
+                break;
+            }
+            match result {
                 Ok(out) => {
                     self.record_usage(state, "verifier", SwarmRole::Verifier, out.usage);
-                    let kind = match out.check.status {
-                        CheckStatus::Passed => BoardEntryKind::VerificationPassed,
-                        CheckStatus::Failed => BoardEntryKind::VerificationFailed,
-                        CheckStatus::Skipped | CheckStatus::Blocked => {
-                            BoardEntryKind::VerificationBlocked
-                        }
-                    };
-                    self.post_board(NewBoardEntry {
-                        round,
-                        author: "verifier".to_owned(),
-                        role: SwarmRole::Verifier,
-                        target: None,
-                        task_id: None,
-                        kind,
-                        summary: format!(
-                            "{} ({}): {}",
-                            out.check.name,
-                            out.check.status.as_str(),
-                            out.check.command
-                        ),
-                        detail: (!out.check.output.is_empty()).then(|| out.check.output.clone()),
-                    });
-                    self.emit(SwarmEvent::CheckCompleted {
-                        round,
-                        check: out.check.clone(),
-                    });
+                    self.publish_check(round, &out.check);
                     records.push(out.check);
                     if let Some(exhausted) = self.check_budget(state) {
                         abort_outcome = Some(exhausted);
@@ -1158,12 +1843,43 @@ impl RunnerContext {
 
         state.latest_checks = records.clone();
         self.sync_snapshot(state);
-        if let Some(outcome) = abort_outcome {
+        // A reviewer cannot establish a missing required check. Keep the
+        // actual blocker visible both in the outcome and in the final roster.
+        let outcome = abort_outcome.or_else(|| missing_required_check(&records));
+        if let Some(outcome) = outcome {
             self.set_worker_state(state, "verifier", worker_state_for_outcome(&outcome), None);
+            self.sync_snapshot(state);
             return Err(outcome);
         }
         self.set_worker_state(state, "verifier", WorkerState::Done, None);
         Ok(records)
+    }
+
+    fn publish_check(&self, round: u32, check: &CheckRecord) {
+        let kind = match check.status {
+            CheckStatus::Passed => BoardEntryKind::VerificationPassed,
+            CheckStatus::Failed => BoardEntryKind::VerificationFailed,
+            CheckStatus::Skipped | CheckStatus::Blocked => BoardEntryKind::VerificationBlocked,
+        };
+        self.post_board(NewBoardEntry {
+            round,
+            author: "verifier".to_owned(),
+            role: SwarmRole::Verifier,
+            target: None,
+            task_id: None,
+            kind,
+            summary: format!(
+                "{} ({}): {}",
+                check.name,
+                check.status.as_str(),
+                check.command
+            ),
+            detail: (!check.output.is_empty()).then(|| check.output.clone()),
+        });
+        self.emit(SwarmEvent::CheckCompleted {
+            round,
+            check: check.clone(),
+        });
     }
 
     fn record_skipped_checks(
@@ -1198,21 +1914,6 @@ impl RunnerContext {
         verdict: &ReviewVerdict,
         checks: &[CheckRecord],
     ) -> GateDecision {
-        // Explicit verification block: never report success on an agent vote alone.
-        if checks.is_empty() {
-            return GateDecision::Terminate(SwarmOutcome::Blocked {
-                reason: "verification blocked: no concrete checks were defined or executed"
-                    .to_owned(),
-            });
-        }
-        if let Some(blocked) = checks.iter().find(|c| c.status == CheckStatus::Blocked) {
-            return GateDecision::Terminate(SwarmOutcome::Blocked {
-                reason: format!(
-                    "verification check '{}' blocked: {}",
-                    blocked.name, blocked.output
-                ),
-            });
-        }
         let any_passed = checks.iter().any(|c| c.status == CheckStatus::Passed);
         let failed_checks: Vec<&CheckRecord> = checks
             .iter()
@@ -1223,15 +1924,14 @@ impl RunnerContext {
             .filter(|c| c.status == CheckStatus::Skipped)
             .collect();
 
-        // If a user correction arrived mid-round, do not declare Verified before
-        // addressing it in a repair pass.
-        let latest_corr = self.board.latest_user_correction_seq();
-        let has_unaddressed_correction = latest_corr > state.seen_correction_seq;
+        let independent_failure = !failed_checks.is_empty() || verdict.has_blocking_findings();
+        let correction_gate = || {
+            self.board
+                .correction_gate(state.tasks.iter().map(|task| task.assigned_to.as_str()))
+        };
+        let mut corrections = correction_gate();
 
-        if failed_checks.is_empty()
-            && !verdict.has_blocking_findings()
-            && !has_unaddressed_correction
-        {
+        if !independent_failure && corrections.workers.is_empty() {
             if !any_passed || !skipped_checks.is_empty() {
                 let names: Vec<&str> = skipped_checks.iter().map(|c| c.name.as_str()).collect();
                 return GateDecision::Terminate(SwarmOutcome::Blocked {
@@ -1241,27 +1941,61 @@ impl RunnerContext {
                     ),
                 });
             }
-            for idx in 0..state.tasks.len() {
-                self.update_task(
-                    state,
-                    idx,
-                    TaskStatus::Verified,
-                    Some(format!("verified in round {round}")),
-                );
+            if let Some(project) = &self.project_scope {
+                if let Err(error) = project.ready() {
+                    return GateDecision::Terminate(SwarmOutcome::Blocked {
+                        reason: error.to_string(),
+                    });
+                }
             }
-            return GateDecision::Terminate(SwarmOutcome::Verified);
+            if seal_correction_intake_if_caught_up(
+                &self.live_event_tx,
+                &self.board,
+                corrections.through,
+            ) {
+                for idx in 0..state.tasks.len() {
+                    self.update_task(
+                        state,
+                        idx,
+                        TaskStatus::Verified,
+                        Some(format!("verified in round {round}")),
+                    );
+                }
+                return GateDecision::Terminate(SwarmOutcome::Verified);
+            }
+            // Correction intake advanced between sampling the recipients and
+            // sealing. Re-read *who* is outstanding too, not just the sequence.
+            corrections = correction_gate();
         }
 
-        // Reopen completed tasks when review, verification, or user correction requires repair.
-        let mut failure_reason = build_repair_feedback(verdict, &failed_checks);
-        if has_unaddressed_correction {
-            if !failure_reason.is_empty() {
-                failure_reason.push('\n');
+        let has_unaddressed_correction = !corrections.workers.is_empty();
+        // Only independent check/review failures are shared repair feedback.
+        // An addressed instruction is already in that worker's board input.
+        self.board
+            .record_round_scope(round, verdict, &failed_checks);
+        state.foreign_repair_tasks = match self
+            .project_scope
+            .as_ref()
+            .map(|project| {
+                project.foreign_repair_tasks(&state.planned_tasks, verdict, &failed_checks)
+            })
+            .transpose()
+        {
+            Ok(recipients) => recipients.flatten(),
+            Err(error) => {
+                return GateDecision::Terminate(SwarmOutcome::Blocked {
+                    reason: error.to_string(),
+                })
             }
-            failure_reason
-                .push_str("New user correction posted on the board; apply and re-verify.");
-        }
-        self.reopen_completed_tasks(state, round, has_unaddressed_correction, &failure_reason);
+        };
+        let failure_reason = build_repair_feedback(verdict, &failed_checks);
+        self.reopen_completed_tasks(
+            state,
+            round,
+            independent_failure,
+            &corrections.workers,
+            &failure_reason,
+        );
 
         // Stop early on repeated identical failures without progress (unless a
         // fresh user correction just arrived).
@@ -1296,16 +2030,24 @@ impl RunnerContext {
         &self,
         state: &mut RunState,
         round: u32,
-        from_user_correction: bool,
+        independent_failure: bool,
+        outstanding: &HashSet<String>,
         failure_reason: &str,
     ) {
-        let reason_label = if from_user_correction {
-            "user correction posted"
-        } else {
-            "verification or review failed"
-        };
         for idx in 0..state.tasks.len() {
-            if state.tasks[idx].status == TaskStatus::Completed {
+            let task = &state.tasks[idx];
+            let addressed = outstanding.contains(&task.assigned_to);
+            let relevant_failure = independent_failure
+                && state
+                    .foreign_repair_tasks
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&task.id));
+            if task.status == TaskStatus::Completed && (addressed || relevant_failure) {
+                let reason_label = match (addressed, relevant_failure) {
+                    (true, true) => "user correction posted and verification or review failed",
+                    (true, false) => "user correction posted",
+                    _ => "verification or review failed",
+                };
                 self.update_task(
                     state,
                     idx,
@@ -1321,13 +2063,81 @@ impl RunnerContext {
                     task_id: Some(task.id),
                     kind: BoardEntryKind::TaskReopened,
                     summary: format!("Reopened '{}' for repair", task.title),
-                    detail: Some(failure_reason.to_owned()),
+                    detail: (!failure_reason.is_empty()).then(|| failure_reason.to_owned()),
                 });
             }
         }
     }
 
+    fn begin_coordination_phase(&self, state: &mut RunState, name: &str, activity: &str) {
+        self.set_worker_state(state, name, WorkerState::Working, Some(activity));
+        self.sync_snapshot(state);
+    }
+
+    /// Returned usage still counts, but neither a success nor a failure from a
+    /// revoked call is evidence the coordinator may use to advance the run.
+    fn accept_coordination_result<T>(
+        &self,
+        state: &mut RunState,
+        name: &str,
+        role: SwarmRole,
+        result: Result<T, StepError>,
+        usage_of: impl FnOnce(&T) -> CallUsage,
+    ) -> Result<T, SwarmOutcome> {
+        let usage = result.as_ref().map_or_else(|err| err.usage, usage_of);
+        self.record_usage(state, name, role, usage);
+        self.record_unconfirmed_usage(
+            state,
+            name,
+            role,
+            result
+                .as_ref()
+                .err()
+                .and_then(StepError::unconfirmed_charge),
+        );
+        if self.cancel.is_cancelled() {
+            return Err(SwarmOutcome::Cancelled);
+        }
+        result.map_err(|err| {
+            self.set_worker_state(state, name, state_for_error(&err.kind), None);
+            self.provider_freeze_outcome(self.outcome_from_backend_error(err.kind))
+        })
+    }
+
+    /// Settle only in-flight or queued work; a run cancellation cannot undo an
+    /// already accepted task result, check, or failure and its recorded reason.
+    fn settle_cancelled_run(&self, state: &mut RunState) {
+        for entry in state.roster.values_mut() {
+            if matches!(entry.state, WorkerState::Working | WorkerState::Waiting) {
+                entry.state = WorkerState::Cancelled;
+                entry.current_task = None;
+                self.emit(SwarmEvent::WorkerUpdated {
+                    worker: entry.clone(),
+                });
+            }
+        }
+        for idx in 0..state.tasks.len() {
+            if matches!(
+                state.tasks[idx].status,
+                TaskStatus::Pending | TaskStatus::Running | TaskStatus::Reopened
+            ) {
+                self.update_task(
+                    state,
+                    idx,
+                    TaskStatus::Cancelled,
+                    Some("run cancelled".into()),
+                );
+            }
+        }
+    }
+
     fn finish(self, mut state: RunState, mut outcome: SwarmOutcome) {
+        // Freeze intake before taking a report snapshot on every terminal
+        // path. The Verified path already closed it with its final check.
+        self.live_event_tx.lock().unwrap().take();
+        if self.cancel.is_cancelled() {
+            outcome = SwarmOutcome::Cancelled;
+        }
         if let SwarmOutcome::BudgetExhausted {
             ref mut used_tokens,
             ..
@@ -1342,9 +2152,23 @@ impl RunnerContext {
             });
         }
         if matches!(outcome, SwarmOutcome::Cancelled) {
-            for idx in 0..state.tasks.len() {
-                if !matches!(state.tasks[idx].status, TaskStatus::Verified) {
-                    self.update_task(&mut state, idx, TaskStatus::Cancelled, None);
+            self.settle_cancelled_run(&mut state);
+        }
+        if let Some(project) = &self.project_scope {
+            if !outcome.is_verified() {
+                for required in project.required_checks() {
+                    if !state.latest_checks.iter().any(|record| {
+                        record.name == required.name && record.command == required.command
+                    }) {
+                        state.latest_checks.push(CheckRecord {
+                            name: required.name.clone(),
+                            command: required.command.clone(),
+                            status: CheckStatus::Skipped,
+                            exit_code: None,
+                            output: "required check not executed on the final private round".into(),
+                            duration_ms: 0,
+                        });
+                    }
                 }
             }
         }
@@ -1364,6 +2188,7 @@ impl RunnerContext {
             token_budget: self.limits.token_budget,
             assignments: self.assignments.clone(),
             tasks: state.tasks.clone(),
+            last_reviewed_round: state.last_reviewed_round,
             unresolved_findings,
             checks: state.latest_checks.clone(),
             usage: state.usage.clone(),
@@ -1378,14 +2203,12 @@ impl RunnerContext {
             snap.roster = state.roster.values().cloned().collect();
             snap.tasks = state.tasks;
             snap.checks = state.latest_checks;
+            snap.last_reviewed_round = report.last_reviewed_round;
             snap.findings = report.unresolved_findings.clone();
             snap.usage = state.usage;
             snap.outcome = Some(outcome);
             snap.report = Some(report.clone());
         }
-        // Clear the shared correction sender BEFORE emitting Finished so a
-        // concurrent send_correction can never enqueue BoardPosted after Finished.
-        self.live_event_tx.lock().unwrap().take();
         self.emit(SwarmEvent::Finished {
             report: Box::new(report),
         });
@@ -1399,6 +2222,7 @@ impl RunnerContext {
             .or_insert_with(|| RosterEntry {
                 name: name.to_owned(),
                 role,
+                execution_kind: assignment.execution_kind,
                 provider_id: assignment.provider_id.clone(),
                 model: assignment.model_slug.clone(),
                 state: WorkerState::Idle,
@@ -1429,26 +2253,39 @@ impl RunnerContext {
             return;
         }
         let assignment = self.assignments.get(role);
+        if !assignment.execution_kind.is_model() {
+            return;
+        }
         let pricing = self
             .request
             .user_config
             .pricing_for(&assignment.provider_id, &assignment.model_slug);
-        state.usage.record(
-            role,
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cached_input_tokens,
-            pricing,
-        );
+        state.usage.record_call(role, usage, pricing);
         if let Some(entry) = state.roster.get_mut(name) {
-            entry.usage.add_sample(
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cached_input_tokens,
-                pricing,
-            );
+            entry.usage.add_call(usage, pricing);
             let cloned = entry.clone();
             self.emit(SwarmEvent::WorkerUpdated { worker: cloned });
+        }
+        self.emit(SwarmEvent::UsageUpdated {
+            usage: state.usage.clone(),
+            budget_tokens: self.limits.token_budget,
+        });
+    }
+
+    fn record_unconfirmed_usage(
+        &self,
+        state: &mut RunState,
+        name: &str,
+        role: SwarmRole,
+        charge: Option<crate::swarm::ProviderUnconfirmedUsage>,
+    ) {
+        let Some(charge) = charge else { return };
+        state.usage.record_unconfirmed(role, charge);
+        if let Some(entry) = state.roster.get_mut(name) {
+            entry.usage.add_unconfirmed(charge);
+            self.emit(SwarmEvent::WorkerUpdated {
+                worker: entry.clone(),
+            });
         }
         self.emit(SwarmEvent::UsageUpdated {
             usage: state.usage.clone(),
@@ -1504,6 +2341,7 @@ impl RunnerContext {
         snap.roster = state.roster.values().cloned().collect();
         snap.tasks = state.tasks.clone();
         snap.checks = state.latest_checks.clone();
+        snap.last_reviewed_round = state.last_reviewed_round;
         snap.findings = state.latest_findings.clone();
         snap.usage = state.usage.clone();
     }
@@ -1522,7 +2360,8 @@ const fn state_for_error(err: &BackendError) -> WorkerState {
     match err {
         BackendError::Paused(_) => WorkerState::Paused,
         BackendError::Cancelled => WorkerState::Cancelled,
-        BackendError::Blocked(_) | BackendError::Failed(_) => WorkerState::Failed,
+        BackendError::Blocked(_) => WorkerState::Blocked,
+        BackendError::Failed(_) => WorkerState::Failed,
     }
 }
 
@@ -1570,13 +2409,32 @@ fn make_unique(base: String, seen: &mut HashSet<String>, sep: char) -> String {
     }
 }
 
+fn missing_required_check(records: &[CheckRecord]) -> Option<SwarmOutcome> {
+    if records.is_empty() {
+        return Some(SwarmOutcome::Blocked {
+            reason: "verification blocked: no concrete checks were defined or executed".into(),
+        });
+    }
+    let missing = records
+        .iter()
+        .find(|check| matches!(check.status, CheckStatus::Blocked | CheckStatus::Skipped))?;
+    Some(SwarmOutcome::Blocked {
+        reason: format!(
+            "verification check '{}' {}: {}",
+            missing.name,
+            missing.status.as_str(),
+            missing.output
+        ),
+    })
+}
+
 fn worker_state_for_outcome(outcome: &SwarmOutcome) -> WorkerState {
     match outcome {
         SwarmOutcome::Cancelled => WorkerState::Cancelled,
         SwarmOutcome::Paused { .. } => WorkerState::Paused,
-        SwarmOutcome::Verified
-        | SwarmOutcome::Blocked { .. }
-        | SwarmOutcome::BudgetExhausted { .. }
+        SwarmOutcome::Verified => WorkerState::Done,
+        SwarmOutcome::Blocked { .. } => WorkerState::Blocked,
+        SwarmOutcome::BudgetExhausted { .. }
         | SwarmOutcome::MaxRoundsReached { .. }
         | SwarmOutcome::NoProgress { .. } => WorkerState::Failed,
     }
@@ -1690,16 +2548,19 @@ fn build_final_summary(outcome: &SwarmOutcome, state: &RunState) -> String {
     }
 }
 
-/// Live OMS backend backed by isolated per-role `AgentState`s and `Session`s.
-pub struct AgentSwarmBackend {
+/// Ordinary-session adapter for in-crate fixtures only; it lacks native
+/// project admission and pre-request accounting.
+#[cfg(test)]
+pub(super) struct AgentSwarmBackend {
     clients: BTreeMap<SwarmRole, LlmClient>,
     policy: Policy,
     assignments: ResolvedAssignments,
 }
 
+#[cfg(test)]
 impl AgentSwarmBackend {
     #[must_use]
-    pub fn new(
+    pub(super) fn new(
         clients: BTreeMap<SwarmRole, LlmClient>,
         policy: Policy,
         assignments: ResolvedAssignments,
@@ -1802,6 +2663,7 @@ impl AgentSwarmBackend {
             input_tokens: summary.input_tokens,
             output_tokens: summary.output_tokens,
             cached_input_tokens: summary.cached_input_tokens,
+            ..Default::default()
         };
 
         if cancel.is_cancelled() {
@@ -1840,6 +2702,7 @@ impl AgentSwarmBackend {
     }
 }
 
+#[cfg(test)]
 struct TurnSpec<'a> {
     role: SwarmRole,
     name: &'a str,
@@ -1853,6 +2716,7 @@ struct TurnSpec<'a> {
 /// mailbox without polling the model or replaying the full feed. Opens the
 /// mailbox before spawning and advances the board watermark only after
 /// `try_push_mail` succeeds so entries arriving as a turn closes are never lost.
+#[cfg(test)]
 fn spawn_board_listener(
     agent: Arc<AgentState>,
     board: MessageBoard,
@@ -1900,6 +2764,7 @@ fn spawn_board_listener(
     })
 }
 
+#[cfg(test)]
 impl SwarmBackend for AgentSwarmBackend {
     fn plan<'a>(
         &'a self,
@@ -2019,10 +2884,10 @@ impl SwarmBackend for AgentSwarmBackend {
             }
             let record = match result {
                 Ok(out) => {
-                    let status = if out.exit_code == Some(0) {
-                        CheckStatus::Passed
-                    } else {
-                        CheckStatus::Failed
+                    let status = match out.exit_code {
+                        Some(0) => CheckStatus::Passed,
+                        Some(_) => CheckStatus::Failed,
+                        None => CheckStatus::Blocked,
                     };
                     CheckRecord {
                         name: check.name.clone(),
@@ -2060,6 +2925,7 @@ impl SwarmBackend for AgentSwarmBackend {
     }
 }
 
+#[cfg(test)]
 fn classify_error_event(
     role: SwarmRole,
     provider_id: &str,
@@ -2067,19 +2933,31 @@ fn classify_error_event(
     message: &str,
     params: &serde_json::Value,
 ) -> BackendError {
-    let lower = message.to_ascii_lowercase();
-    let api_code = params
-        .get("original_code")
-        .and_then(serde_json::Value::as_str);
+    let api_code = (error_code == "llm.api")
+        .then(|| {
+            params
+                .get("original_code")
+                .and_then(serde_json::Value::as_str)
+        })
+        .flatten();
+    // The engine supplies typed error codes. Raw HTTP responses have
+    // status/body, not original_code. Accept the provider's structured code
+    // when it appears in a HTTP 429 JSON error body; prose mentioning quota
+    // could instead mean a short-term RPM/TPM throttle.
+    let http_quota = error_code == "llm.http.429"
+        && params
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+            .is_some_and(|body| {
+                body.pointer("/error/code")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("insufficient_quota")
+            });
     if error_code == "llm.usage_limit_reached"
         || error_code == "llm.http.402"
         || api_code == Some("insufficient_quota")
-        || lower.contains("insufficient_quota")
-        || lower.contains("exceeded your current quota")
-        || lower.contains("credit balance")
-        || lower.contains("usage limit")
-        || lower.contains("quota exceeded")
-        || (error_code == "llm.http.429" && lower.contains("quota"))
+        || http_quota
     {
         let resets_at = params
             .get("resets_at")
@@ -2095,8 +2973,6 @@ fn classify_error_event(
     if error_code == "llm.http.401"
         || error_code == "llm.http.403"
         || api_code == Some("invalid_api_key")
-        || lower.contains("invalid api key")
-        || lower.contains("unauthorized")
     {
         return BackendError::Paused(PauseReason::MissingCredentials {
             role,
@@ -2107,6 +2983,7 @@ fn classify_error_event(
     BackendError::Failed(message.to_owned())
 }
 
+#[cfg(test)]
 fn format_worker_prompt(input: &WorkerInput) -> String {
     use std::fmt::Write as _;
 
@@ -2147,6 +3024,7 @@ fn format_worker_prompt(input: &WorkerInput) -> String {
     out
 }
 
+#[cfg(test)]
 fn format_reviewer_prompt(input: &ReviewInput) -> String {
     use std::fmt::Write as _;
 
@@ -2195,6 +3073,7 @@ fn format_reviewer_prompt(input: &ReviewInput) -> String {
     out
 }
 
+#[cfg(test)]
 fn parse_review_verdict(raw: &str) -> ReviewVerdict {
     if let Some(verdict) = parse_json_payload::<ReviewVerdict>(raw) {
         return verdict;
@@ -2214,6 +3093,7 @@ fn parse_review_verdict(raw: &str) -> ReviewVerdict {
     }
 }
 
+#[cfg(test)]
 fn parse_json_payload<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
     let trimmed = raw.trim();
     if let Ok(parsed) = serde_json::from_str::<T>(trimmed) {
@@ -2230,6 +3110,7 @@ fn parse_json_payload<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
     None
 }
 
+#[cfg(test)]
 fn first_line_or(text: &str, fallback: &str) -> String {
     text.lines()
         .map(str::trim)
@@ -2238,4 +3119,580 @@ fn first_line_or(text: &str, fallback: &str) -> String {
         .chars()
         .take(200)
         .collect()
+}
+
+#[cfg(test)]
+mod provider_error_tests {
+    use super::*;
+
+    use crate::client::error::LlmError;
+    use crate::error::CodedError;
+    use crate::retry::MaybeRetryable;
+
+    fn classify(error: &LlmError) -> BackendError {
+        classify_error_event(
+            SwarmRole::Reviewer,
+            "fixture-reviewer",
+            &error.code(),
+            &error.to_string(),
+            &serde_json::Value::Object(error.params().into_owned()),
+        )
+    }
+
+    #[test]
+    fn provider_errors_keep_failure_or_pause_on_the_assigned_route() {
+        for status in [401, 403] {
+            let error = LlmError::from_http_status(status, "fixture".to_owned(), None);
+            assert!(!error.is_retryable());
+            assert!(matches!(
+                classify(&error),
+                BackendError::Paused(PauseReason::MissingCredentials {
+                    role: SwarmRole::Reviewer, provider_id, ..
+                }) if provider_id == "fixture-reviewer"
+            ));
+        }
+        let raw_http_quota = LlmError::from_http_status(
+            429,
+            r#"{"error":{"code":"insufficient_quota"}}"#.to_owned(),
+            None,
+        );
+        // The inner transport still treats raw HTTP 429 as retryable on
+        // the same provider. This test checks the outer result only.
+        assert!(raw_http_quota.is_retryable());
+        for error in [
+            LlmError::from_http_status(402, "fixture".to_owned(), None),
+            LlmError::from_api_error(Some("insufficient_quota".to_owned()), "fixture".to_owned()),
+            LlmError::from_http_status(
+                429,
+                r#"{"error":{"type":"usage_limit_reached","message":"fixture","resets_at":1700000000}}"#.to_owned(),
+                None,
+            ),
+            raw_http_quota,
+        ] {
+            assert!(matches!(
+                classify(&error),
+                BackendError::Paused(PauseReason::QuotaExhausted {
+                    role: SwarmRole::Reviewer, provider_id, ..
+                }) if provider_id == "fixture-reviewer"
+            ));
+        }
+        let transient = LlmError::from_http_status(
+            429,
+            r#"{"error":{"code":"rate_limit_exceeded","message":"per-minute quota exceeded"}}"#
+                .to_owned(),
+            None,
+        );
+        assert!(transient.is_retryable());
+        assert!(matches!(classify(&transient), BackendError::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn verifier_override_pause_serializes_local_checks_and_unresolved_models() {
+        let path = tempfile::tempdir().unwrap();
+        let fixture: crate::providers::Provider = serde_json::from_value(serde_json::json!({
+            "id": "fixture", "base_url": "http://127.0.0.1:1", "reasoning_efforts": [],
+        }))
+        .unwrap();
+        let mut config = SwarmUserConfig::default();
+        config
+            .roles
+            .set(SwarmRole::Verifier, Some("other/provider".to_owned()));
+        let request = SwarmRequest {
+            prompt: "synthetic pause fixture".to_owned(),
+            cwd: path.path().to_owned(),
+            policy: Policy::workspace_write([path.path().to_owned()]),
+            session_model: "main".to_owned(),
+            session_effort: Some("medium".to_owned()),
+            web_search: false,
+            user_config: config,
+            overrides: SwarmRunOverrides::default(),
+            frontend_name: "fixture".to_owned(),
+            frontend_version: "0".to_owned(),
+        };
+        let reason = super::super::resolve_role_assignments_with_providers(
+            std::slice::from_ref(&fixture),
+            &fixture,
+            &request.session_model,
+            request.session_effort.as_deref(),
+            &request.user_config,
+            &request.overrides,
+        )
+        .expect_err("configured upper-level verifier must not start");
+        assert_eq!(reason, PauseReason::VerifierModelUnavailable);
+        let preset = SwarmPreset::Eco;
+        let handle = spawn_paused_handle(
+            "synthetic".to_owned(),
+            request,
+            preset,
+            preset.default_limits(),
+            None,
+            reason,
+        );
+        let (report, events) = run_swarm_to_completion(handle).await.unwrap();
+        assert!(report.usage.by_role.is_empty());
+        assert_eq!(events.len(), 3);
+        for event in events {
+            let json = serde_json::to_value(&event).unwrap();
+            let assignments = match event {
+                SwarmEvent::Started { .. } => &json["assignments"],
+                SwarmEvent::Finished { .. } => &json["report"]["assignments"],
+                SwarmEvent::Paused { reason } => {
+                    assert_eq!(reason, PauseReason::VerifierModelUnavailable);
+                    continue;
+                }
+                SwarmEvent::Planned { .. }
+                | SwarmEvent::RoundStarted { .. }
+                | SwarmEvent::WorkerUpdated { .. }
+                | SwarmEvent::TaskUpdated { .. }
+                | SwarmEvent::WriteConflictSerialized { .. }
+                | SwarmEvent::BoardPosted { .. }
+                | SwarmEvent::ReviewCompleted { .. }
+                | SwarmEvent::CheckCompleted { .. }
+                | SwarmEvent::UsageUpdated { .. } => {
+                    panic!("paused before roster or any work: {event:?}")
+                }
+            };
+            assert_eq!(assignments["session_model"], "main");
+            for (name, kind) in [
+                ("verifier", "local_checks"),
+                ("worker", "unresolved"),
+                ("reviewer", "unresolved"),
+                ("coordinator", "unresolved"),
+            ] {
+                let role = &assignments["roles"][name];
+                assert_eq!(role["execution_kind"], kind);
+                for field in ["provider_id", "model_slug", "effort", "reference"] {
+                    assert!(role.get(field).is_none(), "unexpected {field} for {name}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod correction_intake_tests {
+    use super::*;
+    use crate::swarm::RoleExecutionKind;
+
+    fn inert_handle() -> SwarmHandle {
+        let (tx, events) = mpsc::unbounded_channel();
+        SwarmHandle {
+            run_id: "inert-run".into(),
+            events,
+            cancel: CancellationToken::new(),
+            board: MessageBoard::new(),
+            snapshot: Arc::new(Mutex::new(SwarmSnapshot {
+                active: true,
+                round: 1,
+                roster: vec![RosterEntry {
+                    name: "fixture-worker".into(),
+                    role: SwarmRole::Worker,
+                    execution_kind: RoleExecutionKind::Model,
+                    provider_id: "fixture".into(),
+                    model: "inert".into(),
+                    state: WorkerState::Idle,
+                    current_task: None,
+                    usage: RoleUsage::default(),
+                }],
+                ..SwarmSnapshot::default()
+            })),
+            live_event_tx: Arc::new(Mutex::new(Some(tx))),
+            task: None,
+            reap_failed: false,
+            private_run: None,
+            project_tree: None,
+            project_execution: None,
+        }
+    }
+
+    #[test]
+    fn accepted_late_correction_invalidates_gate_then_seal_rejects_future_input() {
+        let mut handle = inert_handle();
+        let reviewed = handle.board.latest_user_correction_seq();
+        let receipt = handle
+            .try_queue_correction(
+                "inert-run",
+                Some("fixture-worker".into()),
+                "inert correction".into(),
+            )
+            .unwrap();
+        assert_eq!(
+            handle.events.try_recv().unwrap(),
+            SwarmEvent::BoardPosted {
+                entry: receipt.clone()
+            }
+        );
+        assert!(!seal_correction_intake_if_caught_up(
+            &handle.live_event_tx,
+            &handle.board,
+            reviewed
+        ));
+        assert!(seal_correction_intake_if_caught_up(
+            &handle.live_event_tx,
+            &handle.board,
+            receipt.seq
+        ));
+        assert!(handle
+            .try_queue_correction("inert-run", None, "late".into())
+            .is_none());
+        assert_eq!(handle.board_entries(), vec![receipt]);
+        assert!(handle.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn closed_or_revoked_intake_preserves_empty_board_and_no_false_receipt() {
+        for case in [
+            "sealed",
+            "no receiver",
+            "revoked",
+            "wrong run",
+            "wrong target",
+        ] {
+            let mut handle = inert_handle();
+            if case == "sealed" {
+                assert!(seal_correction_intake_if_caught_up(
+                    &handle.live_event_tx,
+                    &handle.board,
+                    0
+                ));
+            } else if case == "no receiver" {
+                handle.events.close();
+            } else if case == "revoked" {
+                handle.stop();
+            }
+            let run = if case == "wrong run" {
+                "new-run"
+            } else {
+                "inert-run"
+            };
+            let target = (case == "wrong target").then(|| "nobody".into());
+            assert!(
+                handle
+                    .try_queue_correction(run, target, "inert".into())
+                    .is_none(),
+                "{case}"
+            );
+            assert!(handle.board_entries().is_empty(), "{case}");
+            assert_eq!(handle.board.latest_user_correction_seq(), 0, "{case}");
+            assert!(handle.events.try_recv().is_err(), "{case}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_intake_tests {
+    use super::super::sqlite_authority::FixtureApproval;
+    use super::*;
+
+    fn request(workspace: PathBuf, policy: Policy) -> SwarmRequest {
+        SwarmRequest {
+            prompt: "ordinary synthetic source edit".into(),
+            cwd: workspace,
+            policy,
+            session_model: "unset-fixture".into(),
+            session_effort: None,
+            web_search: false,
+            user_config: SwarmUserConfig::default(),
+            overrides: SwarmRunOverrides::default(),
+            frontend_name: "synthetic-test".into(),
+            frontend_version: "0".into(),
+        }
+    }
+
+    fn scratch_agent(path: &Path, policy: Policy) -> AgentState {
+        AgentState::new(LlmClient::new_null(), path)
+            .with_policy(policy)
+            .with_ui_kind(&crate::agent::UiKind::Cli)
+            .with_middleware_activation_config(MiddlewareActivation {
+                enabled: false,
+                ..Default::default()
+            })
+            .with_session_store(Arc::new(crate::session::store::SessionStore::in_memory()))
+    }
+
+    fn confirm(
+        host: &mut SwarmHostIntake,
+        offer: PrivateScratchOffer,
+        code: &str,
+        conversation: &Conversation,
+    ) -> anyhow::Result<SwarmHandle> {
+        host.confirm_scratch(
+            offer,
+            code,
+            conversation,
+            "synthetic task label".into(),
+            SwarmRunOverrides::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn scratch_consent_uses_exact_displayed_destination_and_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().to_owned();
+        let actual_source = workspace.join(SCRATCH_NAME);
+        std::fs::write(&actual_source, b"fn untouched() {}").unwrap();
+        let mut conversation = Conversation::spawn_unchecked(scratch_agent(
+            &workspace,
+            Policy::workspace_write([workspace.clone()]),
+        ));
+        let mut host = SwarmHostIntake::default();
+        let offer = host.prepare_scratch(&conversation).unwrap();
+        let id = offer.destination();
+        let code = offer.code().to_owned();
+        assert_eq!(offer.virtual_file(), SCRATCH_NAME);
+        assert_eq!(offer.initial_contents(), SCRATCH_CONTENTS);
+        let mut run = confirm(&mut host, offer, &code, &conversation).unwrap();
+        assert_eq!(
+            run.run_id,
+            format!("private-{}-1", id.trim_start_matches("memory-"))
+        );
+        assert_eq!(
+            run.private_run.as_ref().unwrap().initial_fixture().unwrap(),
+            (0, 1, SCRATCH_CONTENTS.as_bytes().to_vec())
+        );
+        assert!(matches!(
+            run.snapshot().outcome,
+            Some(SwarmOutcome::Blocked { .. })
+        ));
+        assert!(matches!(
+            run.events.recv().await,
+            Some(SwarmEvent::Finished { .. })
+        ));
+        assert!(run.events.recv().await.is_none());
+        assert_eq!(std::fs::read(&actual_source).unwrap(), b"fn untouched() {}");
+        assert!(
+            host.require_approval().is_err(),
+            "no reusable pending grant"
+        );
+        run.reap().await.unwrap();
+        conversation.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scratch_consent_does_not_follow_old_offer_code_or_retired_epoch() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().to_owned();
+        let mut conversation = Conversation::spawn_unchecked(scratch_agent(
+            &workspace,
+            Policy::workspace_write([workspace.clone()]),
+        ));
+        let mut host = SwarmHostIntake::default();
+        let old = host.prepare_scratch(&conversation).unwrap();
+        let old_code = old.code().to_owned();
+        let current = host.prepare_scratch(&conversation).unwrap();
+        assert_ne!(old_code, current.code());
+        assert_ne!(old.destination(), current.destination());
+        assert!(confirm(&mut host, old, &old_code, &conversation).is_err());
+        assert!(confirm(&mut host, current, &old_code, &conversation).is_err());
+        let next = host.prepare_scratch(&conversation).unwrap();
+        let next_code = next.code().to_owned();
+        host.discard_pending();
+        assert!(confirm(&mut host, next, &next_code, &conversation).is_err());
+        assert!(host.require_approval().is_err());
+        conversation.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scratch_consent_rejects_changed_submission_revision_and_live_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().to_owned();
+        let writable = Policy::workspace_write([workspace.clone()]);
+        let mut conversation =
+            Conversation::spawn_unchecked(scratch_agent(&workspace, writable.clone()));
+        let mut host = SwarmHostIntake::default();
+        let offer = host.prepare_scratch(&conversation).unwrap();
+        let code = offer.code().to_owned();
+        conversation.submitter().interrupt(); // local event submission only, no provider
+        assert!(confirm(&mut host, offer, &code, &conversation).is_err());
+        // Tokio has not yielded. A new snapshot must also refuse the
+        // already-minted FIFO item although its identifier no longer changes.
+        assert!(host.prepare_scratch(&conversation).is_err());
+        conversation.shutdown().await;
+
+        let mut conversation =
+            Conversation::spawn_unchecked(scratch_agent(&workspace, writable.clone()));
+        let offer = host.prepare_scratch(&conversation).unwrap();
+        let code = offer.code().to_owned();
+        let original_session = conversation.session_id().to_owned();
+        conversation
+            .rebind_agent(scratch_agent(&workspace, writable))
+            .await
+            .unwrap();
+        assert_eq!(conversation.session_id(), original_session);
+        assert!(confirm(&mut host, offer, &code, &conversation).is_err());
+
+        let offer = host.prepare_scratch(&conversation).unwrap();
+        let code = offer.code().to_owned();
+        conversation
+            .rebind_agent(scratch_agent(
+                &workspace,
+                Policy::read_only([workspace.clone()]),
+            ))
+            .await
+            .unwrap();
+        assert!(confirm(&mut host, offer, &code, &conversation).is_err());
+        assert!(host.prepare_scratch(&conversation).is_err());
+        conversation.shutdown().await;
+    }
+
+    #[test]
+    fn host_intake_no_grant_never_loads_settings_or_launches() {
+        let err = SwarmHostIntake::default()
+            .start(|| panic!("unapproved entry reached request builder"))
+            .err()
+            .expect("missing private grant must block");
+        assert!(err.to_string().contains("host-approved private workspace"));
+
+        let synthetic_path = tempfile::tempdir().unwrap();
+        let denied = start_swarm(request(synthetic_path.path().to_owned(), Policy::strict()));
+        assert!(denied
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("no workers started"));
+    }
+
+    #[test]
+    fn model_startup_denial_does_not_turn_local_approval_into_billing_authority() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().to_owned();
+        let policy = Policy::workspace_write([path.clone()]);
+        let without_workspace = SwarmHostIntake::default().model_launch_denial();
+        assert_eq!(
+            without_workspace.code(),
+            "swarm_billing_disclosure_unenrolled"
+        );
+        assert!(without_workspace
+            .to_string()
+            .contains("host-approved private workspace"));
+
+        let (draft, decision) = FixtureApproval::inspect(path, policy).unwrap();
+        let granted_locally = SwarmHostIntake {
+            pending: Some(draft.confirm(decision).unwrap()),
+            ..SwarmHostIntake::default()
+        };
+        assert!(granted_locally.require_approval().is_ok());
+        let still_denied = granted_locally.model_launch_denial();
+        assert_eq!(still_denied.code(), without_workspace.code());
+        assert!(still_denied
+            .to_string()
+            .contains("does not authorize provider billing or disclosure"));
+        let error = granted_locally
+            .start_model(|| panic!("billing denial must not call the request builder"))
+            .err()
+            .expect("model launch must deny");
+        assert_eq!(
+            error.downcast_ref::<ModelLaunchDenied>(),
+            Some(&still_denied)
+        );
+        assert!(granted_locally.require_approval().is_ok());
+        assert_eq!(workspace.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn host_intake_needs_exact_explicit_consent_and_current_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().to_owned();
+        let policy = Policy::workspace_write([workspace.clone()]);
+        assert!(FixtureApproval::inspect(
+            workspace.clone(),
+            Policy::read_only([workspace.clone()])
+        )
+        .is_err());
+        let (draft, mut decision) =
+            FixtureApproval::inspect(workspace.clone(), policy.clone()).unwrap();
+        decision[0] ^= 1;
+        assert!(draft.confirm(decision).is_err());
+
+        let (draft, decision) =
+            FixtureApproval::inspect(workspace.clone(), policy.clone()).unwrap();
+        let mut intake = SwarmHostIntake {
+            pending: Some(draft.confirm(decision).unwrap()),
+            ..SwarmHostIntake::default()
+        };
+        let changed = intake.start(|| {
+            Ok(request(
+                workspace.clone(),
+                Policy::read_only([workspace.clone()]),
+            ))
+        });
+        assert!(changed
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("current binding"));
+        assert!(intake.require_approval().is_err());
+
+        let (draft, decision) =
+            FixtureApproval::inspect(workspace.clone(), policy.clone()).unwrap();
+        let mut intake = SwarmHostIntake {
+            pending: Some(draft.confirm(decision).unwrap()),
+            ..SwarmHostIntake::default()
+        };
+        let other = tempfile::tempdir().unwrap();
+        let wrong_root = intake.start(|| Ok(request(other.path().to_owned(), policy.clone())));
+        assert!(wrong_root
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("current binding"));
+
+        let (draft, decision) = FixtureApproval::inspect(workspace, policy).unwrap();
+        let mut intake = SwarmHostIntake {
+            pending: Some(draft.confirm(decision).unwrap()),
+            ..SwarmHostIntake::default()
+        };
+        intake.discard_pending();
+        assert!(intake
+            .start(|| panic!("a previous binding's pending consent leaked"))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn host_intake_private_edits_revoke_before_runtime_rebind() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().to_owned();
+        let policy = Policy::workspace_write([workspace.clone()]);
+        let (draft, decision) =
+            FixtureApproval::inspect(workspace.clone(), policy.clone()).unwrap();
+        let mut intake = SwarmHostIntake {
+            pending: Some(draft.confirm(decision).unwrap()),
+            ..SwarmHostIntake::default()
+        };
+        let mut handle = intake.start(|| Ok(request(workspace, policy))).unwrap();
+        assert!(intake.require_approval().is_err(), "grant is single-use");
+        assert!(!handle.snapshot().active);
+        assert!(matches!(
+            handle.snapshot().outcome,
+            Some(SwarmOutcome::Blocked { .. })
+        ));
+
+        let private = handle.private_run.as_ref().unwrap();
+        assert!(private.stage_fixture(1, b"fn unrelated() {}").is_err());
+        assert_eq!(
+            private
+                .stage_fixture(0, b"fn approved_update() {}")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path()).unwrap().count(),
+            0,
+            "no working tree edits"
+        );
+
+        let event = handle.events.recv().await.expect("terminal outcome");
+        assert!(
+            matches!(event, SwarmEvent::Finished { .. }),
+            "inert admission did not start workers"
+        );
+        assert!(handle.events.recv().await.is_none());
+        // This is the same confirmed barrier the TUI runtime waits on before
+        // installing another model, permission, provider or session binding.
+        handle.revoke(Duration::from_secs(2)).await.unwrap();
+        assert!(handle.cancel_token().is_cancelled());
+        let private = handle.private_run.as_ref().unwrap();
+        assert!(private.stage_fixture(0, b"fn late_update() {}").is_err());
+        handle.reap().await.unwrap();
+    }
 }

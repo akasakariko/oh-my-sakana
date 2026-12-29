@@ -3,6 +3,7 @@
 
 use ratatui::text::{Line, Span};
 use sakanacode_core::protocol::EventMsg;
+use sakanacode_core::session::client::CustomEngineModeSwitch;
 
 use super::super::ui;
 use super::modal::{Modal, Panel};
@@ -146,10 +147,37 @@ impl App {
     /// Called only after the planner has replaced the normal agent.
     pub(in crate::tui) fn start_planning(&mut self, task: String) {
         self.planning = Some(Planning::default());
+        // Both the shortcut and /plan arrive here after a successful bind.
+        // Once back in this session's read-only mode, visit workspace-write next.
+        self.skip_plan_once = self.mode == crate::cli::PermissionMode::ReadOnly;
+        self.plan_bind_refused = false;
         self.note("· Plan mode: read-only. Discuss the task or use /plan cancel to leave.".into());
         if !task.is_empty() {
             self.send_prompt(task, Default::default());
         }
+    }
+
+    pub(in crate::tui) fn plan_start_blocked(&mut self, task: String, error: &anyhow::Error) {
+        // A hotkey never consumes the composer. For a submitted inline task,
+        // give back the command when it would not replace a newer draft.
+        if !task.is_empty() && self.composer.is_empty() {
+            self.composer.set(format!("/plan {task}"));
+        }
+        let read_only =
+            self.mode == crate::cli::PermissionMode::ReadOnly && self.planning.is_none();
+        if read_only {
+            self.plan_bind_refused = true;
+        }
+        let hint = if error.is::<CustomEngineModeSwitch>() {
+            " To use Plan, start a new session with the built-in engine."
+        } else if read_only {
+            " Shift+Tab requests workspace-write; /plan retries."
+        } else {
+            ""
+        };
+        self.note(format!(
+            "· Could not enter Plan mode: {error:#}. No task sent; current mode unchanged.{hint}"
+        ));
     }
 
     /// A new turn/attempt/segment invalidates an earlier candidate. A stream
@@ -215,6 +243,10 @@ impl App {
         }
     }
 
+    pub(super) fn plan_review_open(&self) -> bool {
+        matches!(self.modal.as_ref().map(|m| &m.panel), Some(Panel::Plan(..)))
+    }
+
     fn review_plan(&mut self) {
         let Some(candidate) = self.planning.as_ref() else {
             return;
@@ -228,6 +260,11 @@ impl App {
             return;
         };
         if matches!(candidate, Planning::Manual(_)) {
+            // Only an explicit /plan request produces this literal preview.
+            // Reveal it even if the reader had been browsing older chat.
+            if let Some(view) = &mut self.fullscreen {
+                view.follow();
+            }
             self.commit(super::Block::PlanPreview(plan.clone()));
         }
         // Bind the picker to what the user reviewed, never a later response.

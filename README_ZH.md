@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="#快速上手">快速上手</a> · <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
+  <a href="https://oh-my-sakana-website.vercel.app">官网</a> · <a href="#快速上手">快速上手</a> · <a href="#安装">安装</a> · <a href="#文档">文档</a> · <a href="core/README.md">核心库</a> · <a href="cli/README.md">命令行</a>
 </p>
 
 Oh My Sakana 是一款可扩展的终端编程助手。你可以在项目目录里启动 `oms` 与它对话，也可以在脚本里调用它来执行任务。
@@ -58,10 +58,14 @@ irm https://raw.githubusercontent.com/akasakariko/oh-my-sakana/main/install.ps1 
 
 [安装脚本](install.sh)会根据系统和处理器架构下载对应的压缩包，校验 SHA-256 后将 `oms` 安装到 `~/.local/bin`。要更改安装目录，请在运行脚本前设置 `OMS_INSTALL_DIR`。
 
+如果安装的是预编译的**稳定版**：
+
 ```sh
 oms update --check  # 仅查看已安装版本和最新稳定版
 oms update          # 有新版本时才更新
 ```
+
+如果使用 Nightly，请参阅[渠道查询与更新限制](cli/README.md#updates)。不要用 `oms update` 切换渠道。
 
 更新时会先校验压缩包的 SHA-256，再原子替换你运行的那个 `oms`，自定义目录也适用。如果安装的是 v0.2.2 或更早版本，请重新运行一次安装脚本以获取更新功能。
 
@@ -134,8 +138,7 @@ oms resume --last              # 恢复最近一次会话
 oms exec "介绍一下这个项目"    # 执行一次任务后退出
 ```
 
-交互会话直接运行在终端主屏幕的原生滚动缓冲区中（不启用全屏交替屏幕或鼠标捕获），因此滚动、搜索和划词复制均由终端原生处理；`/copy` 可复制整条最新回复。
-在交互式会话中输入 `/help`，即可查看命令和快捷键。
+交互聊天默认全屏，输入框和状态栏固定在底部。用滚轮或 Page Up / Page Down 浏览对话，按 Ctrl+End 回到最新输出；退出后回到原来的终端。需要终端原生滚动、选区和搜索时，用 `oms --classic` 启动。两种模式都可用 `/copy` 复制上一条回复。
 
 ## 交互命令
 
@@ -163,7 +166,7 @@ oms exec "介绍一下这个项目"    # 执行一次任务后退出
 
 | 按键 | 用途 |
 | --- | --- |
-| `Shift+Tab` | 切换权限模式 |
+| `Shift+Tab` | 仅内置引擎支持会话内切换。空闲时从 `workspace-write` 切到 `read-only`，再按可进入 Plan（不可用时直接返回）。用 `/plan cancel` 退出后恢复之前的权限模式：从只读退出再按会请求 `workspace-write`；若从 `workspace-write` 手动进入 Plan，退出后再按则请求 `read-only`。快捷键不能进入 `full-access`。 |
 | `Ctrl+J` | 插入换行 |
 | `Ctrl+G` | 用外部编辑器修改草稿 |
 | `Ctrl+O` | 查看工具调用和输出 |

@@ -23,12 +23,16 @@ mod op;
 mod pending;
 mod picker;
 mod plan;
+mod prompt_mouse;
 mod replay;
 mod rewind;
 mod rewind_files;
+mod scrollback;
+mod selection;
 mod slash;
 mod stream;
 mod swarm;
+mod swarm_guide;
 mod tool;
 mod tool_view;
 mod transcript;
@@ -72,12 +76,37 @@ struct LiveTool {
     started: Instant,
 }
 
+/// Targets the in-session keyboard shortcut may request. The startup-only
+/// unrestricted mode has no representation here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfinedMode {
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+impl ConfinedMode {
+    pub(super) fn permission(self) -> PermissionMode {
+        match self {
+            Self::ReadOnly => PermissionMode::ReadOnly,
+            Self::WorkspaceWrite => PermissionMode::WorkspaceWrite,
+        }
+    }
+}
+
 /// Work the app hands to `tui::run`, which owns the terminal and the
 /// conversation.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     /// Respawn the session on the same id, under the current mode and model.
     Restart,
+    /// Rebind only after the owned swarm stops; the old settings are still live.
+    SwarmRebind(SwarmBindingChange),
+    /// Bind a confined mode without giving up the current session writer.
+    CycleConfined(ConfinedMode),
+    /// Checked same-session native API switch; no prefs or UI changes until bound.
+    SwitchNativeModel(String, Option<String>),
+    /// A nonempty native session may never move to a different API configuration.
+    CheckNativeRoute(String, Option<String>),
     /// Bind the read-only planner before submitting any inline task.
     StartPlan(String),
     /// Restore normal tool permissions and run the explicitly selected plan.
@@ -94,6 +123,8 @@ pub enum Request {
     Clear,
     /// Run the session selector, which takes the whole screen.
     Resume,
+    Archive,
+    Restore,
     /// Copy the conversation into a new session and continue there (`/fork`).
     Fork,
     /// Copy the history before a recorded prompt into a separate session.
@@ -126,13 +157,34 @@ pub enum Request {
     StartSwarm {
         prompt: String,
         overrides: sakanacode_core::swarm::SwarmRunOverrides,
+        project_selection: Option<Box<sakanacode_core::swarm::ProjectSelection>>,
+        /// Keep the user's original guided task on cancellation/preflight refusal.
+        guide_command: Option<String>,
     },
     /// Cooperatively stop the running `/swarm`.
     StopSwarm,
-    /// Post a targeted (or broadcast) user correction to the shared swarm board.
-    SwarmCorrection {
-        target: Option<String>,
-        message: String,
+    /// Present the exact, verified private patch for separate native export.
+    ExportSwarmProject,
+    /// Explicitly open an independently queued native swarm approval.
+    ApproveSwarm,
+    /// Submit the exact pending correction; App owns the original draft.
+    SwarmCorrection(SwarmCorrectionKey),
+}
+
+/// Correlate a board correction with its exact draft, run and conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwarmCorrectionKey {
+    pub(super) request_id: u64,
+    pub(super) session_id: String,
+    pub(super) run_id: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SwarmBindingChange {
+    Permission(ConfinedMode),
+    Model {
+        model: String,
+        effort: Option<String>,
     },
 }
 
@@ -162,6 +214,10 @@ pub struct App {
 
     // ── committed transcript ──
     transcript: transcript::Transcript,
+    fullscreen: Option<scrollback::Scrollback>,
+    selection: selection::Selection,
+    auto_copy: Option<clipboard::AutoCopy>,
+    prompt_mouse: prompt_mouse::PromptMouse,
 
     // ── live (current operation) ──
     /// What the session is doing right now (see [`op::Operation`]).
@@ -245,6 +301,12 @@ pub struct App {
     file_checkpoints: rewind_files::FileCheckpoints,
     /// Present only while bound to the read-only planner.
     planning: Option<plan::Planning>,
+    /// Navigation cursor, not a permission. Explicit Plan cancellation returns
+    /// to read-only; the next shortcut then visits workspace-write.
+    skip_plan_once: bool,
+    /// A failed bind does not move the success cursor or change permissions.
+    /// Offer the other confined mode on the next intentional shortcut.
+    plan_bind_refused: bool,
     checklist: checklist::Checklist,
 
     // ── lifecycle ──
@@ -278,6 +340,9 @@ pub struct App {
     tool_view: Option<tool_view::ToolView>,
     /// Live `/swarm` progress and shared board state.
     swarm: swarm::SwarmUiState,
+    // Runtime ownership, not the asynchronously rendered board's active flag.
+    swarm_attached: Option<swarm::AttachedSwarm>,
+    swarm_corrections: swarm::SwarmCorrections,
     /// Interactive `/swarm board` view (borrowed alternate screen while open).
     swarm_board: Option<swarm::SwarmBoardView>,
     /// Models the endpoint offers, fetched once at startup. `None` until
@@ -291,6 +356,30 @@ pub struct App {
 }
 
 impl App {
+    pub(super) fn auto_copy_active(&self) -> bool {
+        self.auto_copy.is_some()
+    }
+
+    pub(super) async fn finish_auto_copy(&mut self) {
+        if let Some(job) = &mut self.auto_copy {
+            let result = job.finish().await;
+            self.auto_copy = None;
+            self.selection.report(result);
+        }
+    }
+
+    /// Clear both gesture surfaces and reap the owned helper before any
+    /// frontend takes the terminal. Do not replay payloads after returning.
+    pub(super) async fn cancel_auto_copy(&mut self) -> anyhow::Result<()> {
+        self.selection.cancel();
+        self.prompt_mouse.invalidate();
+        if let Some(job) = &mut self.auto_copy {
+            job.cancel_and_reap().await?;
+            self.auto_copy = None;
+        }
+        Ok(())
+    }
+
     pub fn new(
         submitter: Submitter,
         cwd: PathBuf,
@@ -334,6 +423,10 @@ impl App {
             history_search: None,
             cwd,
             transcript: transcript::Transcript::new(),
+            fullscreen: None,
+            selection: selection::Selection::default(),
+            auto_copy: None,
+            prompt_mouse: prompt_mouse::PromptMouse::default(),
             op: op::Operation::Idle(None),
             anim_frame: 0,
             swim: fish::Swim::default(),
@@ -345,6 +438,8 @@ impl App {
             learning: Default::default(),
             file_checkpoints: Default::default(),
             planning: None,
+            skip_plan_once: false,
+            plan_bind_refused: false,
             checklist: Default::default(),
             should_quit: false,
             exit_armed: false,
@@ -358,6 +453,8 @@ impl App {
             modal: None,
             tool_view: None,
             swarm: Default::default(),
+            swarm_attached: None,
+            swarm_corrections: Default::default(),
             swarm_board: None,
             known_models: None,
             model_due: None,
@@ -489,6 +586,7 @@ impl App {
             || self.is_busy()
             || self.planning.is_some()
             || self.request.is_some()
+            || self.swarm_attached.is_some()
         {
             return;
         }
@@ -569,6 +667,10 @@ impl App {
         self.request.take()
     }
 
+    pub(super) fn pending_request(&self) -> Option<&Request> {
+        self.request.as_ref()
+    }
+
     pub(super) fn open_mcp_status(&mut self, rows: Vec<String>) {
         self.modal = Some(Modal::new(if rows.is_empty() {
             modal::Panel::Mcp(crate::mcp::offline_rows(
@@ -599,7 +701,7 @@ impl App {
         true
     }
 
-    pub(super) fn can_show_mcp_approval(&self) -> bool {
+    pub(super) fn can_show_trusted_approval(&self) -> bool {
         self.modal.is_none()
             && self.tool_view.is_none()
             && self.swarm_board.is_none()
@@ -634,6 +736,9 @@ impl App {
     /// Drop the transcript back to just the banner (`/clear`).
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
+        if let Some(view) = &mut self.fullscreen {
+            *view = Default::default();
+        }
         self.tool_view = None;
         self.swarm_board = None;
         self.checklist = Default::default();
@@ -678,8 +783,26 @@ impl App {
         self.pending_login = settings.pending_login;
     }
 
+    pub(super) fn stage_swarm_binding(&mut self, change: SwarmBindingChange) {
+        self.request = Some(Request::SwarmRebind(change));
+        self.note("· Binding change pending until the current /swarm stops.".into());
+    }
+
+    /// Called by Runtime only after the same-session model binding has succeeded.
+    pub(super) fn commit_swarm_model_binding(&mut self, settings: ClientSettings) {
+        self.restore_settings(settings);
+        self.note_model_binding();
+        self.save_model_default();
+    }
+
     pub fn rebind(&mut self, submitter: Submitter) {
         self.dismiss_side_question();
+        if matches!(
+            self.modal.as_ref().map(|m| &m.panel),
+            Some(modal::Panel::SwarmGuide(_))
+        ) {
+            self.modal = None;
+        }
         self.footer_totals = None;
         self.learning = Default::default();
         self.file_checkpoints = Default::default();
@@ -709,6 +832,11 @@ impl App {
 
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
+        if self.session_id != id {
+            self.reset_swarm_for_session_switch();
+        }
+        self.skip_plan_once = false;
+        self.plan_bind_refused = false;
         self.dismiss_side_question();
         self.learning = Default::default();
         self.file_checkpoints = Default::default();
@@ -724,6 +852,9 @@ impl App {
         self.ext_cmds.clear();
         self.has_turns = false;
         self.recent_sessions = session_picker::recent(&self.store, &self.cwd, &self.session_id);
+        if let Some(view) = &mut self.fullscreen {
+            *view = Default::default();
+        }
     }
 
     /// The session `resume` can reopen, once it has a turn to come back to.
@@ -764,12 +895,19 @@ impl App {
     /// The next visible hint to clear. Keep a past deadline armed until it
     /// has been processed, in case it elapsed between painting and waiting.
     pub(super) fn feedback_deadline(&self) -> Option<Instant> {
-        self.tool_view
-            .as_ref()
-            .and_then(|view| view.notice.deadline())
+        [
+            self.selection.feedback.deadline(),
+            self.tool_view
+                .as_ref()
+                .and_then(|view| view.notice.deadline()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub(super) fn expire_feedback(&mut self, now: Instant) {
+        self.selection.feedback.expire(now);
         if let Some(view) = &mut self.tool_view {
             view.notice.expire(now);
         }
@@ -998,8 +1136,12 @@ pub(crate) mod test_support {
             .with_cwd(&cwd)
             .with_policy(Policy::full_access());
         let convo = Conversation::spawn_unchecked(agent_state);
+        mk_with_submitter(cwd, convo.submitter())
+    }
+
+    pub(crate) fn mk_with_submitter(cwd: PathBuf, submitter: Submitter) -> App {
         App::new(
-            convo.submitter(),
+            submitter,
             cwd,
             PermissionMode::WorkspaceWrite,
             "test-session-id".to_string(),

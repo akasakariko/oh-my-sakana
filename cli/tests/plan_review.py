@@ -60,7 +60,9 @@ def run(binary, root, fixture, fresh, baseline):
     unframed = BODY if fresh else "Here is the proposal:\n" + TAGGED + "\nPlease review."
     fixture.answers = ["<proposed_plan>Original proposal for review.</proposed_plan>", unframed, "implementation response"]
     fixture.requests = []
-    with terminal(binary, env, work, "--model", "opencode-go/" + MODEL) as (send, see, paste, submit, stream):
+    # Historical baseline probes predate the explicit classic switch.
+    mode = () if baseline or "--before-checklist" in sys.argv else ("--classic",)
+    with terminal(binary, env, work, *mode, "--model", "opencode-go/" + MODEL) as (send, see, paste, submit, stream):
         see("enter send")
         submit("/plan Discuss sentinel-79")
         see(PICKER)
@@ -204,7 +206,7 @@ def exercise_reopen(binary, root, fixture):
     fixture.answers = [calls[0], *zip(gates, [*calls[1:], "Reopen fixture finished."])]
     fixture.requests = []
     try:
-        with terminal(binary, env, work, "--model", "opencode-go/" + MODEL, columns=62) as (
+        with terminal(binary, env, work, "--classic", "--model", "opencode-go/" + MODEL, columns=62) as (
                 _send, see, _paste, submit, stream):
             see("enter send")
             submit("Show the fixture checklist and revisit the implementation during review.")

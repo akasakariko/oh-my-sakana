@@ -21,10 +21,12 @@ include = [
 [features]
 default = []
 
-# Off by default: without a stable Apple code signature, the keychain prompts
-# for the login password after every rebuild. Explicitly enabled when building
-# official Sakana releases.
+# Optional: an unstable Apple code signature can trigger a prompt after every
+# rebuild. The current OMS release workflow builds with default features.
 keychain = ["dep:keyring"]
+
+# Native host proof only; does not enable a source issuer, worker or backend.
+private-committed-source = ["dep:gix-object"]
 
 [profile.release]
 debug = true
@@ -47,20 +49,22 @@ mcp-http = { package = "reqwest", version = "0.13", default-features = false, fe
 rmcp = { version = "3.16", default-features = false, features = ["transport-async-rw", "transport-streamable-http-client-reqwest"] }
 anyhow = "1"
 ts-rs = { version = "11", features = ["serde-json-impl"] }
-keyring = { version = "3", optional = true, features = ["apple-native", "windows-native", "sync-secret-service"] }
 rand = "0.8"
 jsonwebtoken = { version = "9.3", default-features = false }
 serde_urlencoded = "0.7"
 uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
 toml = "0.8"
+toml_edit = { version = "=0.22.27", default-features = false, features = ["parse", "display"] }
 path-clean = "1"
 glob = "0.3"
-cap-std = "3"
-cap-fs-ext = "3"
-wasmtime = "46"
-wasmtime-wasi = "46"
-wasmtime-wasi-http = "46"
+cap-std = "4"
+cap-fs-ext = "4"
+# Stock Git object verification, same pinned library as the CLI reader.
+gix-object = { version = "=0.67.0", default-features = false, features = ["sha1"], optional = true }
+wasmtime = "48.0.12"
+wasmtime-wasi = "48.0.12"
+wasmtime-wasi-http = "48.0.12"
 log = "0.4.33"
 indexmap = "2.14.0"
 dirs = "6.0.0"
@@ -87,13 +91,20 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(not(windows))'.dependencies]
+keyring = { version = "3", optional = true, features = ["apple-native", "sync-secret-service"] }
+
 [target.'cfg(windows)'.dependencies]
+# Only interactive provider API keys use this by default; keep existing
+# browser registrations and plugin credentials in their original backend.
+keyring = { version = "3", features = ["windows-native"] }
 # Microsoft eXecution Containers: the Windows kernel sandbox (`sandbox::windows`).
 winreg = "0.55"
 mxc-sdk = { version = "1.2", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_SystemInformation"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "1", features = ["signal"] }
 landlock = "0.4.7"
 seccompiler = "0.5.0"
 

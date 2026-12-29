@@ -7,7 +7,7 @@ English · [简体中文](README_ZH.md) · [日本語](README_JA.md)
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#install">install</a> · <a href="#documentation">docs</a> · <a href="core/README.md">core/</a> · <a href="cli/README.md">cli/</a>
+  <a href="https://oh-my-sakana-website.vercel.app">website</a> · <a href="#quick-start">Quick start</a> · <a href="#install">install</a> · <a href="#documentation">docs</a> · <a href="core/README.md">core/</a> · <a href="cli/README.md">cli/</a>
 </p>
 
 Oh My Sakana is an extensible coding agent for the terminal. Use the
@@ -68,10 +68,14 @@ The [installer](install.sh) downloads the archive for your platform, verifies
 its SHA-256 checksum and installs `oms` in `~/.local/bin`. To choose another
 directory, export `OMS_INSTALL_DIR` before running the installer.
 
+For a prebuilt **Stable** installation:
+
 ```sh
 oms update --check  # show the installed and latest stable versions
 oms update          # install the latest stable release if newer
 ```
+
+For Nightly builds, see [channel queries and update limits](cli/README.md#updates). Do not use plain `oms update` to switch channels.
 
 Updates verify the archive's SHA-256 checksum and atomically replace the
 `oms` you ran, even in a custom directory. If you installed v0.2.2 or earlier,
@@ -161,8 +165,7 @@ oms resume --last                # Resume the latest session
 oms exec "Explain this project"  # Run one task and exit
 ```
 
-Interactive sessions run inline in the terminal's native scrollback (no alternate screen or mouse capture), so scrolling, searching, and text selection work natively in your terminal; `/copy` copies the whole last reply.
-Enter `/help` in an interactive session to see commands and shortcuts.
+Interactive chat opens fullscreen. Scroll through the conversation with the mouse wheel or Page Up / Page Down; Ctrl+End returns to live output. The composer and status stay at the bottom. Exiting restores the shell. Use `oms --classic` for native terminal scrollback, selection and search, or `/copy` to copy the last reply in either mode.
 
 ## Interactive commands
 
@@ -185,7 +188,7 @@ Enter `/help` in an interactive session to see commands and shortcuts.
 
 | Key | Action |
 | --- | --- |
-| `Shift+Tab` | Switch permission mode |
+| `Shift+Tab` | Live mode switching requires the built-in engine. Visit `read-only`, then Plan if available. Cancel explicitly with `/plan cancel` to restore the previous mode. The next shortcut requests `workspace-write` from `read-only`, or `read-only` from `workspace-write`. Never enters `full-access`. |
 | `Ctrl+J` | Insert a newline |
 | `Ctrl+G` | Edit the draft in an external editor |
 | `F3` | Expand/collapse the current group of successful file calls during a turn |

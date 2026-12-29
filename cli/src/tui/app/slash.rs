@@ -231,6 +231,20 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: clear,
     },
     SlashCmd {
+        name: "archive",
+        aliases: &[],
+        desc: "Archive an idle session in this workspace",
+        needs_idle: true,
+        run: |app, _| app.request = Some(Request::Archive),
+    },
+    SlashCmd {
+        name: "restore",
+        aliases: &[],
+        desc: "Bring an archived session back to /resume",
+        needs_idle: true,
+        run: |app, _| app.request = Some(Request::Restore),
+    },
+    SlashCmd {
         name: "resume",
         aliases: &[],
         desc: "Reopen a past session in this workspace",
@@ -308,6 +322,9 @@ impl App {
             self.note(BUSY.to_string());
             return;
         }
+        if self.guard_swarm_slash(cmd.name, args) {
+            return;
+        }
         if self.planning.is_some()
             && !matches!(
                 cmd.name,
@@ -367,11 +384,7 @@ fn status(app: &mut App, _args: &str) {
         session: transcript::short_id(&app.session_id),
         name: crate::sessions::read_name(&app.store, &app.session_id),
         workspace: app.cwd_label.clone(),
-        mode: if app.planning.is_some() {
-            crate::cli::PermissionMode::ReadOnly
-        } else {
-            app.mode
-        },
+        mode: app.display_mode(),
         allow_network: app.allow_network && app.planning.is_none(),
         web_search: app.web_search && app.planning.is_none(),
         running: app.is_busy(),
@@ -617,7 +630,7 @@ mod tests {
             gated,
             [
                 "login", "model", "effort", "plan", "init", "learn", "compact", "copy", "edit",
-                "clear", "resume", "rewind", "fork"
+                "clear", "archive", "restore", "resume", "rewind", "fork"
             ]
         );
 

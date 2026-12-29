@@ -32,6 +32,10 @@ mod tasks;
 #[cfg(test)]
 mod testing;
 
+pub(crate) use code::{evaluate_pure_js_case, prepare_pure_js_checker};
+pub(crate) use fs::is_native_file_writer;
+#[cfg(test)]
+pub(crate) use fs::NativeWriteCommit;
 pub(crate) use process_output::{CommandTimeout, NativeShellOutput};
 
 use std::sync::Arc;

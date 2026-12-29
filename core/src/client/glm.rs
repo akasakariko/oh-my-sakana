@@ -1,5 +1,4 @@
-//! GLM Standard API Chat Completions. No subscription or general-purpose
-//! Chat Completions transport; the GLM request/finish rules are provider-specific.
+//! Indexed Chat Completions tool streams. GLM-only fields are opt-in.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
@@ -8,14 +7,53 @@ use super::message::{Message, Reply};
 use super::protocol::{FunctionCall, ToolCall, ToolSpec};
 use super::{LlmError, LlmStreamHandler};
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Dialect {
+    Glm,
+    Azure,
+    Nim,
+    Standard,
+}
+impl Dialect {
+    pub(super) fn for_preset(p: Option<crate::providers::Preset>) -> Option<Self> {
+        use crate::providers::{direct::Direct, Preset};
+        let p = p?;
+        if let Preset::Direct(d) = p {
+            Some(match d {
+                Direct::Azure => Self::Azure,
+                Direct::Nvidia => Self::Nim,
+                Direct::Xai | Direct::Groq | Direct::Mistral => Self::Standard,
+            })
+        } else {
+            p.is_glm().then_some(Self::Glm)
+        }
+    }
+    fn retain_thinking(self) -> bool {
+        self == Self::Glm
+    }
+}
+
 pub(super) fn request(
     model: &str,
     messages: &[Message],
     tools: &[ToolSpec],
     origin: Option<&str>,
     effort: Option<&str>,
+    dialect: Dialect,
 ) -> Value {
-    let messages: Vec<_> = messages.iter().filter_map(|m| message(m, origin)).collect();
+    let messages: Vec<_> = messages
+        .iter()
+        .filter_map(|m| {
+            message(
+                m,
+                if dialect.retain_thinking() {
+                    origin
+                } else {
+                    None
+                },
+            )
+        })
+        .collect();
     let mut body = json!({"model":model, "messages":messages, "stream":true});
     if let Some(effort) = effort {
         body["reasoning_effort"] = effort.into();
@@ -26,7 +64,9 @@ pub(super) fn request(
             .map(|ToolSpec::Function(function)| json!({"type":"function","function":function}))
             .collect();
         body["tools"] = functions.into();
-        body["tool_stream"] = true.into();
+        if dialect == Dialect::Glm {
+            body["tool_stream"] = true.into();
+        }
     }
     body
 }
@@ -41,8 +81,8 @@ fn message(m: &Message, origin: Option<&str>) -> Option<Value> {
                 msg["tool_calls"] = json!(calls);
             }
             if origin.is_some() && origin == m.response_origin.as_deref() {
-                if let Some(retained) = &m.glm_reasoning_content {
-                    msg["reasoning_content"] = retained.as_str().into();
+                if let Some(retained) = m.glm_reasoning_content.as_deref() {
+                    msg["reasoning_content"] = retained.into();
                 }
             }
         }
@@ -80,11 +120,88 @@ struct Call {
 }
 
 fn invalid(why: &str) -> LlmError {
-    LlmError::Stream(format!("Invalid GLM chat stream: {why}"))
+    LlmError::Stream(format!("Invalid chat-completion stream: {why}"))
+}
+
+// This is only admission to optional compaction retention, not the wire
+// parser. Extensions and unknown content still follow their existing decoding
+// behavior, but cannot earn a positive replay receipt.
+fn portable_chat_event(event: &Value) -> bool {
+    fn known(v: &Value, valid: impl Fn(&str, &Value) -> bool) -> bool {
+        v.as_object()
+            .is_some_and(|m| m.iter().all(|(k, v)| valid(k, v)))
+    }
+    fn string_or_null(v: &Value) -> bool {
+        v.is_string() || v.is_null()
+    }
+    fn call(v: &Value) -> bool {
+        known(v, |k, v| match k {
+            "index" => v.is_u64(),
+            "id" => string_or_null(v),
+            "type" => v.is_null() || v.as_str() == Some("function"),
+            "function" => {
+                v.is_null()
+                    || known(v, |k, v| {
+                        matches!(k, "name" | "arguments") && string_or_null(v)
+                    })
+            }
+            _ => false,
+        })
+    }
+    fn delta(v: &Value) -> bool {
+        known(v, |k, v| match k {
+            "role" => v.is_null() || v.as_str() == Some("assistant"),
+            "content" => string_or_null(v),
+            "tool_calls" => v.is_null() || v.as_array().is_some_and(|cs| cs.iter().all(call)),
+            "reasoning_content" => v.is_null() || v.as_str() == Some(""),
+            _ => false,
+        })
+    }
+    fn choice(v: &Value) -> bool {
+        v.get("delta").is_some_and(delta)
+            && v.get("finish_reason").is_some()
+            && known(v, |k, v| match k {
+                "index" => v.as_u64() == Some(0),
+                "delta" => delta(v),
+                "finish_reason" => v.is_null() || matches!(v.as_str(), Some("stop" | "tool_calls")),
+                "logprobs" => v.is_null(),
+                _ => false,
+            })
+    }
+    fn usage(v: &Value) -> bool {
+        v.is_null()
+            || known(v, |k, v| match k {
+                "prompt_tokens" | "completion_tokens" | "total_tokens" => v.is_u64(),
+                "prompt_tokens_details" | "completion_tokens_details" => {
+                    v.is_null()
+                        || known(v, |k, v| {
+                            matches!(
+                                k,
+                                "cached_tokens"
+                                    | "audio_tokens"
+                                    | "reasoning_tokens"
+                                    | "accepted_prediction_tokens"
+                                    | "rejected_prediction_tokens"
+                            ) && v.is_u64()
+                        })
+                }
+                _ => false,
+            })
+    }
+    known(event, |k, v| match k {
+        "id" | "object" | "model" | "system_fingerprint" | "service_tier" => string_or_null(v),
+        "created" => v.is_u64(),
+        "choices" => v
+            .as_array()
+            .is_some_and(|choices| choices.iter().all(choice)),
+        "usage" => usage(v),
+        _ => false,
+    })
 }
 
 pub(super) struct Accumulator<H> {
     handler: H,
+    dialect: Dialect,
     calls: BTreeMap<u64, Call>,
     text: String,
     retained: String,
@@ -92,20 +209,27 @@ pub(super) struct Accumulator<H> {
     // Responses. The public headless usage schema remains unchanged.
     usage: Value,
     thinking: bool,
+    portable_schema: bool,
     finish_reason: Option<String>,
     active: bool,
     done: bool,
 }
 
 impl<H: LlmStreamHandler> Accumulator<H> {
+    #[cfg(test)]
     pub(super) fn new(handler: H) -> Self {
+        Self::with_mode(handler, Dialect::Glm)
+    }
+    pub(super) fn with_mode(handler: H, dialect: Dialect) -> Self {
         Self {
             handler,
+            dialect,
             calls: BTreeMap::new(),
             text: String::new(),
             retained: String::new(),
             usage: Value::Null,
             thinking: false,
+            portable_schema: true,
             finish_reason: None,
             active: false,
             done: false,
@@ -121,7 +245,13 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             return Ok(true);
         }
         let event: Value = serde_json::from_str(data).map_err(|_| invalid("malformed JSON"))?;
+        if self.dialect == Dialect::Standard {
+            self.portable_schema &= portable_chat_event(&event);
+        }
         if let Some(error) = event.get("error").filter(|e| !e.is_null()) {
+            if self.dialect != Dialect::Glm {
+                return Err(LlmError::Other("Provider rejected the chat stream; check model tool support and authentication".into()));
+            }
             return Err(LlmError::from_api_error(
                 error["code"]
                     .as_str()
@@ -139,15 +269,37 @@ impl<H: LlmStreamHandler> Accumulator<H> {
         let choices = event["choices"]
             .as_array()
             .ok_or_else(|| invalid("missing choices"))?;
-        if choices.is_empty() && !event["usage"].is_null() {
+        // Azure can precede the first token with prompt filter annotations.
+        if choices.is_empty()
+            && (!event["usage"].is_null()
+                || self.dialect == Dialect::Azure
+                    && (event["prompt_annotations"].is_array()
+                        || event["prompt_filter_results"].is_array()))
+        {
             return Ok(false);
         }
         let [choice] = &choices[..] else {
             return Err(invalid("expected a single choice"));
         };
+        if self.dialect == Dialect::Azure
+            && choice["index"].as_u64() == Some(0)
+            && choice["content_filter_results"].is_object()
+            && choice["finish_reason"].is_null()
+            && (choice["delta"].is_null()
+                || choice["delta"]
+                    .as_object()
+                    .is_some_and(serde_json::Map::is_empty))
+        {
+            return Ok(false);
+        }
         if choice["index"].as_u64() != Some(0) || self.finish_reason.is_some() {
             return Err(invalid("unexpected choice"));
         }
+        self.ingest_choice(choice)?;
+        Ok(false)
+    }
+
+    fn ingest_choice(&mut self, choice: &Value) -> Result<(), LlmError> {
         if !self.active {
             self.handler.on_response_active();
             self.active = true;
@@ -157,11 +309,16 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             .as_str()
             .filter(|s| !s.is_empty())
         {
+            if self.dialect == Dialect::Nim {
+                return Err(LlmError::Other("NVIDIA NIM returned private reasoning; choose a tool-capable non-thinking model. Private thinking replay is not supported".into()));
+            }
             if !self.thinking {
                 self.thinking = true;
                 self.handler.on_reasoning_state(true);
             }
-            self.retained.push_str(text);
+            if self.dialect.retain_thinking() {
+                self.retained.push_str(text);
+            }
         }
         if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
             self.end_thinking();
@@ -187,13 +344,14 @@ impl<H: LlmStreamHandler> Accumulator<H> {
                 "stop"
                 | "tool_calls"
                 | "length"
+                | "content_filter"
                 | "sensitive"
                 | "model_context_window_exceeded"
                 | "network_error" => self.finish_reason = Some(reason.to_owned()),
                 _ => return Err(invalid("unrecognized finish reason")),
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     fn report_usage(&mut self, usage: &Value) {
@@ -259,7 +417,7 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             return Err(invalid("missing finish reason or [DONE]"));
         }
         match self.finish_reason.as_deref() {
-            Some("length" | "sensitive") => {
+            Some("length" | "sensitive" | "content_filter") => {
                 let code = if self.finish_reason.as_deref() == Some("length") {
                     "max_output_tokens"
                 } else {
@@ -270,7 +428,7 @@ impl<H: LlmStreamHandler> Accumulator<H> {
                 }));
                 return Err(LlmError::from_api_error(
                     Some(code.into()),
-                    format!("GLM response incomplete: {code}"),
+                    format!("Chat response incomplete: {code}"),
                 ));
             }
             Some("model_context_window_exceeded") => {
@@ -288,6 +446,11 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             return Err(invalid("stop without assistant content"));
         }
         let mut msg = Message::assistant(self.text);
+        // Standard Chat completion has an explicit successful finish reason
+        // and [DONE], verified above. No admission for other codecs or any
+        // response that emitted private reasoning.
+        msg.portable_chat_complete = self.dialect == Dialect::Standard && self.portable_schema;
+
         let mut ids = BTreeSet::new();
         let mut calls = Vec::new();
         for c in self.calls.into_values() {
@@ -311,7 +474,7 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             msg.tool_calls = Some(calls);
         }
         if !self.retained.is_empty() {
-            msg.glm_reasoning_content = Some(self.retained);
+            msg.glm_reasoning_content = Some(self.retained.into_boxed_str());
         }
         Ok(Reply::from_parts(
             msg,
@@ -330,6 +493,85 @@ mod tests {
             "data: {}",
             json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]})
         )
+    }
+
+    #[test]
+    fn only_standard_chat_with_success_terminal_and_no_reasoning_earns_tail_receipt() {
+        for (dialect, opaque, expected) in [
+            (Dialect::Standard, false, true),
+            (Dialect::Standard, true, false),
+            (Dialect::Glm, false, false),
+            (Dialect::Azure, false, false),
+        ] {
+            let mut acc = Accumulator::with_mode(NullHandler, dialect);
+            if opaque {
+                acc.ingest(&chunk(
+                    json!({"reasoning_content":"synthetic opaque"}),
+                    Value::Null,
+                ))
+                .unwrap();
+            }
+            acc.ingest(&chunk(json!({"content":"visible"}), json!("stop")))
+                .unwrap();
+            acc.ingest("data: [DONE]").unwrap();
+            let reply = acc.finish().unwrap();
+            assert_eq!(reply.message().portable_chat_complete, expected);
+        }
+        let mut acc = Accumulator::with_mode(NullHandler, Dialect::Standard);
+        acc.ingest(&chunk(json!({"content":"partial"}), Value::Null))
+            .unwrap();
+        assert!(acc.finish().is_err());
+    }
+
+    #[test]
+    fn unknown_standard_chat_fields_never_earn_portable_receipt() {
+        for delta in [
+            json!({"content":"visible", "reasoning":"synthetic"}),
+            json!({"content":"visible", "signature":"synthetic"}),
+            json!({"content":"visible", "reasoning_content":{"opaque":"synthetic"}}),
+            json!({"content":[{"type":"text","text":"synthetic"}]}),
+            json!({"content":"visible","tool_calls":[{"index":0,"signature":"synthetic"}]}),
+        ] {
+            assert!(!portable_chat_event(
+                &json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]})
+            ));
+        }
+        for delta in [
+            json!({"content":"visible","reasoning":"synthetic"}),
+            json!({"content":"visible","reasoning_content":{"opaque":"synthetic"}}),
+        ] {
+            let mut acc = Accumulator::with_mode(NullHandler, Dialect::Standard);
+            acc.ingest(&chunk(delta, json!("stop"))).unwrap();
+            acc.ingest("data: [DONE]").unwrap();
+            let reply = acc.finish().unwrap();
+            assert_eq!(reply.message().content.as_deref(), Some("visible"));
+            assert!(!reply.message().portable_chat_complete);
+        }
+        assert!(!portable_chat_event(
+            &json!({"choices":[],"usage":{"prompt_tokens":2},"private":"opaque"})
+        ));
+        assert!(portable_chat_event(
+            &json!({"id":"normal","object":"chat.completion.chunk","model":"m","created":1,"choices":[{"index":0,"delta":{"role":"assistant","content":"visible"},"finish_reason":null,"logprobs":null}]})
+        ));
+    }
+
+    #[test]
+    fn azure_prompt_annotations_only_ignore_metadata_not_choices_or_errors() {
+        let mut acc = Accumulator::with_mode(NullHandler, Dialect::Azure);
+        let mut event = json!({"id":"","object":"","created":0,"model":"","prompt_annotations":[{"prompt_index":0,"content_filter_results":{"hate":{"filtered":false,"severity":"safe"}}}],"choices":[],"usage":null});
+        assert!(!acc.ingest(&format!("data: {event}")).unwrap());
+        event["choices"] = json!([{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]);
+        assert!(!acc.ingest(&format!("data: {event}")).unwrap());
+        assert!(acc.ingest("data: [DONE]").unwrap());
+        assert_eq!(
+            acc.finish().unwrap().message().content.as_deref(),
+            Some("answer")
+        );
+        event["choices"] = json!([]);
+        event["error"] = json!({"code":"rejected"});
+        assert!(Accumulator::with_mode(NullHandler, Dialect::Azure)
+            .ingest(&format!("data: {event}"))
+            .is_err());
     }
 
     #[test]

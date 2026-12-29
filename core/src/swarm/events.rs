@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::board::BoardEntry;
 use super::config::{
-    PauseReason, ResolvedAssignments, RoleUsage, SwarmPreset, SwarmRole, UsageSummary,
+    PauseReason, ResolvedAssignments, RoleExecutionKind, RoleUsage, SwarmPreset, SwarmRole,
+    UsageSummary,
 };
 
 /// A single unit of work planned by the coordinator and owned by a named worker.
@@ -77,6 +78,7 @@ pub enum WorkerState {
     Done,
     Paused,
     Failed,
+    Blocked,
     Cancelled,
 }
 
@@ -89,6 +91,7 @@ impl WorkerState {
             Self::Done => "done",
             Self::Paused => "paused",
             Self::Failed => "failed",
+            Self::Blocked => "blocked",
             Self::Cancelled => "cancelled",
         }
     }
@@ -99,7 +102,11 @@ impl WorkerState {
 pub struct RosterEntry {
     pub name: String,
     pub role: SwarmRole,
+    #[serde(default, skip_serializing_if = "RoleExecutionKind::is_model")]
+    pub execution_kind: RoleExecutionKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     pub state: WorkerState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,7 +277,13 @@ pub struct SwarmReport {
     pub token_budget: u64,
     pub assignments: ResolvedAssignments,
     pub tasks: Vec<TaskRecord>,
+    /// Last accepted independent review, which may predate the final round.
+    /// Old serialized reports and unreviewed runs have no recorded round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_round: Option<u32>,
+    /// Findings from the last accepted review, not necessarily the final revision.
     pub unresolved_findings: Vec<ReviewFinding>,
+    /// Evidence for the final started round only; no checks from earlier rounds.
     pub checks: Vec<CheckRecord>,
     pub usage: UsageSummary,
     pub board_entries: Vec<BoardEntry>,
@@ -279,6 +292,38 @@ pub struct SwarmReport {
 }
 
 impl SwarmReport {
+    /// Display only recorded review provenance. Never infer a fresh review
+    /// from the outcome, a nonempty findings list, or historical board entries.
+    #[must_use]
+    pub fn review_round_status(&self) -> String {
+        match self.last_reviewed_round {
+            Some(round) if round == self.rounds_completed => {
+                format!("Round {round} review: completed")
+            }
+            Some(round) => format!(
+                "Round {} review: no completed review recorded (last review: round {round})",
+                self.rounds_completed
+            ),
+            None if self.rounds_completed == 0 => "No completed review recorded".into(),
+            None => format!(
+                "Round {} review: no completed review recorded",
+                self.rounds_completed
+            ),
+        }
+    }
+
+    #[must_use]
+    pub fn unresolved_findings_heading(&self) -> String {
+        let source = self.last_reviewed_round.map_or_else(
+            || "review round unknown".into(),
+            |round| format!("last review: round {round}"),
+        );
+        format!(
+            "Unresolved findings ({}, {source}):",
+            self.unresolved_findings.len()
+        )
+    }
+
     /// Render a concise plain-text summary suitable for CLI/TUI display or `-o`.
     #[must_use]
     pub fn render_text(&self) -> String {
@@ -298,12 +343,9 @@ impl SwarmReport {
         if !self.summary.is_empty() {
             let _ = writeln!(out, "Summary: {}", self.summary);
         }
+        let _ = writeln!(out, "{}", self.review_round_status());
         if !self.unresolved_findings.is_empty() {
-            let _ = writeln!(
-                out,
-                "Unresolved findings ({}):",
-                self.unresolved_findings.len()
-            );
+            let _ = writeln!(out, "{}", self.unresolved_findings_heading());
             for finding in &self.unresolved_findings {
                 let loc = finding
                     .file
@@ -318,7 +360,12 @@ impl SwarmReport {
             }
         }
         if !self.checks.is_empty() {
-            let _ = writeln!(out, "Verification checks ({}):", self.checks.len());
+            let _ = writeln!(
+                out,
+                "Round {} verification checks ({}):",
+                self.rounds_completed,
+                self.checks.len()
+            );
             for check in &self.checks {
                 let code = check
                     .exit_code
@@ -332,7 +379,11 @@ impl SwarmReport {
                 );
             }
         } else {
-            let _ = writeln!(out, "Verification checks: none executed");
+            let _ = writeln!(
+                out,
+                "Round {} verification checks: none executed",
+                self.rounds_completed
+            );
         }
         let cost = self
             .usage
@@ -347,6 +398,9 @@ impl SwarmReport {
             self.usage.total_cached_input_tokens,
             self.usage.total_output_tokens
         );
+        if self.usage.incomplete_cache_pricing_calls > 0 {
+            let _=writeln!(out,"Cache pricing breakdown incomplete on {} counted calls; confirmed tokens are retained, total price is unknown.", self.usage.incomplete_cache_pricing_calls);
+        }
         out
     }
 }

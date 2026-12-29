@@ -16,6 +16,10 @@ use ts_rs::TS;
 pub struct Submission {
     pub(crate) id: String,
     pub(crate) op: Op,
+    /// Local FIFO receipt; never part of a frontend or plugin's wire format.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) mailbox_receipt: Option<std::sync::Arc<()>>,
 }
 
 impl Submission {
@@ -27,6 +31,7 @@ impl Submission {
         Self {
             id: id.into(),
             op: op.into(),
+            mailbox_receipt: None,
         }
     }
 }

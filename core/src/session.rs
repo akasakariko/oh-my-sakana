@@ -7,6 +7,8 @@
 pub mod client;
 mod error;
 mod headless;
+#[cfg(test)]
+mod native_write_observation_tests;
 mod progress;
 pub(crate) mod shell_jobs;
 pub mod side_question;
@@ -32,7 +34,9 @@ use tokio_util::sync::CancellationToken;
 
 use self::client::EventDetails;
 use crate::agent::{AgentState, MailType};
-use crate::client::message::{Message, Reply, ToolExchange};
+use crate::client::message::{
+    HistoricalShellReturn, Message, Reply, ShellProcessObservation, ToolExchange,
+};
 use crate::client::protocol::{ToolCall, ToolSpec, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
 use crate::constants::agent::{
@@ -176,6 +180,11 @@ pub(crate) struct ToolTurn {
     pub(crate) is_subagent: bool,
     shell_jobs: Arc<shell_jobs::ShellJobs>,
     shell_job_id: Option<u64>,
+    shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
+    read_receipt: Option<Arc<AtomicBool>>,
+    pub(crate) native_write_gate: Option<crate::agent::NativeWriteGate>,
+    #[cfg(test)]
+    pub(crate) write_commit_capture: Option<NativeWriteCapture>,
     transcript: Arc<Transcript>,
 }
 
@@ -187,8 +196,19 @@ impl ToolTurn {
             is_subagent: session.is_subagent,
             shell_jobs: Arc::clone(&session.shell_jobs),
             shell_job_id,
+            shell_return: None,
+            read_receipt: None,
+            native_write_gate: None,
+            #[cfg(test)]
+            write_commit_capture: None,
             transcript: Arc::clone(&session.transcript),
         }
+    }
+
+    /// Called only by the registered builtin implementation after its
+    /// ordinary, policy-checked file read succeeds.
+    pub(crate) fn native_read_receipt(&self) -> Option<Arc<AtomicBool>> {
+        self.read_receipt.clone()
     }
 
     pub(crate) fn audit(&self, call_id: &str, audit: MiddlewarePointAudit) {
@@ -258,7 +278,11 @@ pub struct Session {
     token_count: TokenCounter,
     live_progress: Mutex<progress::Meter>,
     /// The user's cap on the auto-compaction threshold, if any.
-    compact_override: Option<u64>,
+    pub(crate) compact_config: crate::project_config::ContextConfig,
+    // Only a completed builtin turn in this live Session gives permission to
+    // copy its observed outputs into a compaction replacement.
+    tail_generation: AtomicU64,
+    completed_tail: Mutex<Option<std::ops::Range<usize>>>,
     /// Append-only on-disk log of the message history.
     transcript: Arc<Transcript>,
     /// In-flight native shell calls controlled only by this session.
@@ -292,6 +316,26 @@ impl Session {
     }
 
     fn start_fresh(id: String, transcript: Arc<Transcript>, agent_state: Arc<AgentState>) -> Self {
+        Self::start_fresh_with_config(id, transcript, agent_state, compact_config())
+    }
+
+    /// The separate native host actor never executes an ordinary engine turn,
+    /// creates a transcript/index, or loads repository configuration.
+    pub(crate) fn new_native_swarm_host(id: String, agent_state: Arc<AgentState>) -> Self {
+        Self::start_fresh_with_config(
+            id,
+            Arc::new(Transcript::native_host_memory_only()),
+            agent_state,
+            crate::project_config::ContextConfig::default(),
+        )
+    }
+
+    fn start_fresh_with_config(
+        id: String,
+        transcript: Arc<Transcript>,
+        agent_state: Arc<AgentState>,
+        context: crate::project_config::ContextConfig,
+    ) -> Self {
         let system_prompts = agent_state.system_prompts().to_vec();
         let context_tokens = approx_history_tokens(&system_prompts);
         let session = Self {
@@ -301,7 +345,9 @@ impl Session {
             history: Mutex::new(Vec::new()),
             token_count: TokenCounter::default_with_context_tokens(context_tokens),
             live_progress: Mutex::default(),
-            compact_override: auto_compact_override(),
+            compact_config: context,
+            tail_generation: AtomicU64::new(0),
+            completed_tail: Mutex::default(),
             transcript,
             shell_jobs: Arc::default(),
             task_cancellation_token: Mutex::new(None),
@@ -339,6 +385,48 @@ impl Session {
                 })?,
             );
         let path = transcript.path();
+        // The CLI checks first to avoid touching the wrong endpoint; recheck
+        // the recorded selection under the transcript's writer lease. A
+        // different process may have selected another model in the meantime.
+        let unavailable = || OpenSessionError::TranscriptUnavailable {
+            session_id: id.clone(),
+            reason: crate::providers::NATIVE_ROUTE_REFUSAL.to_owned(),
+        };
+        let row = agent_state
+            .session_store()
+            .and_then(|store| store.get(&id).ok().flatten());
+        match row.as_ref().and_then(|r| r.provider.as_deref()) {
+            Some(key) if crate::providers::native_session_key(key) => {
+                let client = agent_state.client();
+                if client.native_model_binding() != Some(key)
+                    || row.as_ref().map(|r| r.model.as_str()) != client.model_id()
+                {
+                    let records = transcript
+                        .verified_model_switch_records()
+                        .map_err(|_| unavailable())?;
+                    if !records.iter().all(|record| match record {
+                        Record::Message { message, .. } => message.role == "system",
+                        Record::Middleware { .. } => true,
+                        Record::Compaction { .. }
+                        | Record::Queue { .. }
+                        | Record::Accepted { .. }
+                        | Record::TurnFailed { .. }
+                        | Record::TokenUsage { .. } => false,
+                    }) {
+                        return Err(unavailable());
+                    }
+                }
+            }
+            None => {
+                // Absence, failed reads and backfilled rows with no provider
+                // are not authority to publish a new binding for a native log.
+                let records = transcript.verified_records().map_err(|_| unavailable())?;
+                if transcript::records_contain_native_messages(&records) {
+                    return Err(unavailable());
+                }
+            }
+            Some(_) => {}
+        }
         let mut observation = None;
         let (history, queued, accepted) =
             match transcript::read_for_resume(path, agent_state.client().catalog_ref()) {
@@ -350,10 +438,10 @@ impl Session {
                 Err(_) if !path.exists() => (Vec::new(), Vec::new(), VecDeque::new()),
                 // Exists but unreadable (corrupt/partial write): log, don't silently drop.
                 Err(e) => {
-                    eprintln!(
+                    transcript::diagnostic(format_args!(
                         "sakanacode: unreadable transcript {}: {e:#}; starting fresh",
                         path.display()
-                    );
+                    ));
                     (Vec::new(), Vec::new(), VecDeque::new())
                 }
             };
@@ -380,6 +468,7 @@ impl Session {
         state: Option<(SessionSidecars, crate::middleware::MiddlewareState)>,
     ) -> Self {
         let session = Self::from_parts(id, transcript, history, agent_state);
+        session.index_opened();
         *session.token_count.observed_context.lock().unwrap() = observation;
         let middleware = session.agent_state.middleware_host();
         if let Some((files, state)) = state {
@@ -406,14 +495,16 @@ impl Session {
         agent_state: Arc<AgentState>,
     ) -> Self {
         let context_tokens = approx_history_tokens(&history);
-        let session = Self {
+        Self {
             trace_session: crate::local_trace::next_id(),
             id,
             is_subagent: false,
             history: Mutex::new(history),
             token_count: TokenCounter::default_with_context_tokens(context_tokens),
             live_progress: Mutex::default(),
-            compact_override: auto_compact_override(),
+            compact_config: compact_config(),
+            tail_generation: AtomicU64::new(0),
+            completed_tail: Mutex::default(),
             transcript,
             shell_jobs: Arc::default(),
             task_cancellation_token: Mutex::new(None),
@@ -423,9 +514,7 @@ impl Session {
             accepted: Mutex::new(VecDeque::new()),
             autonomy: Autonomy::new(),
             agent_state,
-        };
-        session.index_opened();
-        session
+        }
     }
 
     /// Before handing an approved plan to an implementation agent, prove
@@ -436,33 +525,46 @@ impl Session {
             records.iter().any(|record| matches!(record, Record::Message { message, .. } if message.is_user_input())),
             "the planning transcript has no saved user turn"
         );
+        self.recoverable_mode_history(records).map(drop)
+    }
+
+    /// Restore only what a reopened conversation could supply to a new mode. The
+    /// caller must obtain these records from the checked, still-held writer.
+    /// Comparing persisted fields accepts intentionally transient tool media;
+    /// returning the restored messages (not the live ones) omits their bytes.
+    fn recoverable_mode_history(&self, records: Vec<Record>) -> anyhow::Result<Vec<Message>> {
         let (saved, queued, _) = restore(records);
         anyhow::ensure!(
             queued.is_empty() && self.queue.lock().unwrap().is_empty(),
-            "the planning session still has queued work"
+            "the conversation still has queued work"
         );
         let live = self.history.lock().unwrap();
         anyhow::ensure!(
             live.len() == saved.len(),
-            "the saved transcript does not match the live planning discussion"
+            "the saved transcript does not match the live conversation"
         );
-        for (live, saved) in live.iter().zip(saved) {
+        for (live, saved) in live.iter().zip(&saved) {
             anyhow::ensure!(
-                serde_json::to_vec(live)? == serde_json::to_vec(&saved)?,
-                "the saved transcript does not match the live planning discussion"
+                serde_json::to_vec(live)? == serde_json::to_vec(saved)?,
+                "the saved transcript does not match the live conversation"
             );
         }
         drop(live);
-        Ok(())
+        Ok(saved)
     }
 
     /// Keep the writer (and its exclusive lock) and carry the live history
     /// across an agent change. A new session must use `Session::new` instead.
-    fn rebind_agent(&self, agent_state: Arc<AgentState>) -> Self {
+    fn rebind_after_publication(&self, agent_state: Arc<AgentState>) -> Self {
+        let history = self.history.lock().unwrap().clone();
+        self.rebind_with_history(agent_state, history)
+    }
+
+    fn rebind_with_history(&self, agent_state: Arc<AgentState>, history: Vec<Message>) -> Self {
         let mut session = Self::from_parts(
             self.id.clone(),
             Arc::clone(&self.transcript),
-            self.history.lock().unwrap().clone(),
+            history,
             agent_state,
         );
         session.trace_session = self.trace_session;
@@ -603,6 +705,34 @@ impl Session {
     /// too; the lock is released before any `.await`.
     pub(crate) fn messages(&self) -> Vec<Message> {
         self.history.lock().unwrap().clone()
+    }
+
+    pub(crate) fn begin_tail_observation(&self) -> Option<(u64, usize)> {
+        (self.compact_config.compact_keep_recent_tokens.unwrap_or(0) > 0).then(|| {
+            let history = self.history.lock().unwrap();
+            (self.tail_generation.load(Ordering::Relaxed), history.len())
+        })
+    }
+
+    pub(crate) fn complete_tail_observation(
+        &self,
+        start: Option<(u64, usize)>,
+        cancel: &CancellationToken,
+    ) {
+        let history = self.history.lock().unwrap();
+        let mut completed = self.completed_tail.lock().unwrap();
+        *completed = start
+            .filter(|(generation, start)| {
+                !cancel.is_cancelled()
+                    && *generation == self.tail_generation.load(Ordering::Relaxed)
+                    && *start < history.len()
+            })
+            .map(|(_, start)| start..history.len());
+    }
+
+    pub(crate) fn compaction_snapshot(&self) -> (Vec<Message>, Option<std::ops::Range<usize>>) {
+        let history = self.history.lock().unwrap();
+        (history.clone(), self.completed_tail.lock().unwrap().clone())
     }
 
     fn message_count(&self) -> usize {
@@ -953,12 +1083,13 @@ impl Session {
     /// untouched) on a write failure, so on-disk and in-memory can't diverge.
     pub(crate) fn apply_compaction(
         &self,
-        replacement: Vec<Message>,
+        mut replacement: Vec<Message>,
         summary: String,
         reason: CompactionReason,
         tokens_before: u64,
         tokens_after: u64,
     ) -> bool {
+        mark_compaction_recap(&mut replacement, &summary);
         if !self.append(Record::compaction(
             summary,
             replacement.clone(),
@@ -968,7 +1099,15 @@ impl Session {
         )) {
             return false;
         }
-        *self.history.lock().unwrap() = replacement;
+        {
+            let mut history = self.history.lock().unwrap();
+            *history = replacement;
+            self.tail_generation.fetch_add(1, Ordering::Relaxed);
+            *self.completed_tail.lock().unwrap() = None;
+            // The snapshot must never pair replacement history with the old
+            // completion range. Release only after both are updated.
+            drop(history);
+        }
         self.middleware_host().increment_compaction_count();
         true
     }
@@ -1014,6 +1153,7 @@ impl Session {
     }
 
     /// Cumulative token usage recorded for this session.
+    #[cfg(test)]
     pub(crate) fn token_usage_summary(&self) -> TokenUsageSummary {
         self.token_count.summary()
     }
@@ -1166,7 +1306,7 @@ impl Session {
     pub(crate) fn compact_limit(&self) -> u64 {
         crate::model_catalog::auto_compact_limit(
             self.agent_state.client().catalog_ref(),
-            self.compact_override,
+            self.compact_config.auto_compact_tokens,
         )
     }
 
@@ -1572,6 +1712,7 @@ impl Session {
             .middleware_host()
             .reduce_model_request(self.middleware_turn_context(id), history, &mut tool_specs)
             .await;
+        let request_changed = request_audit.is_some();
         if let Some(audit) = request_audit {
             self.record_middleware(id, None, audit);
         }
@@ -1613,7 +1754,14 @@ impl Session {
                 .reduce_model_response(&self.middleware_turn_context(id), &mut reply_msg)
                 .await;
             if let Some(audit) = response_audit {
+                reply_msg.portable_chat_complete = false;
                 self.record_middleware(id, None, audit);
+            }
+            if request_changed
+                || cancel.is_cancelled()
+                || recovery.as_ref().is_some_and(|state| state.retries > 0)
+            {
+                reply_msg.portable_chat_complete = false;
             }
             reply_msg
         };
@@ -1732,6 +1880,11 @@ impl Session {
             .for_summary(prior.prefix, &live, &tools, batch)
     }
 
+    pub(crate) fn trim_summary_exchange(&self, input: &mut Vec<Message>, keep_last: bool) -> bool {
+        let floor = self.client().summary_trim_floor(input);
+        trim_oldest_exchange(input, keep_last, floor)
+    }
+
     /// Retry only the prepared model step. Never replay middleware or a tool batch.
     /// A summary shares the turn's budget but streams no text to the user.
     /// Its overflow can also drop an older exchange.
@@ -1743,18 +1896,23 @@ impl Session {
         cancel: &CancellationToken,
         mut recovery: Option<&mut TurnRecovery>,
     ) -> Result<Reply, LlmError> {
-        if let Some(state) = recovery.as_deref() {
-            state.clip_tools(messages);
-        }
         let summary = !matches!(step, Step::Model(_));
         let (client, tools, mut preferred) = match step {
             Step::Model(tools) => (self.client(), tools, None),
             Step::Summary(prepared) => (
-                self.client().with_web_search(false),
+                self.client().for_compaction(),
                 &[][..],
                 prepared.filter(|_| recovery.as_deref().is_none_or(|r| r.clips.is_empty())),
             ),
         };
+        let can_clip =
+            |messages: &[Message]| !summary || !client.summary_needs_whole_exchanges(messages);
+        if let Some(state) = recovery
+            .as_deref()
+            .filter(|r| !r.clips.is_empty() && can_clip(messages))
+        {
+            state.clip_tools(messages);
+        }
         loop {
             self.live_progress.lock().unwrap().begin(id, summary);
             let mut handler = EventEmitter {
@@ -1810,7 +1968,8 @@ impl Session {
             {
                 return Err(err);
             }
-            let Some(reason) = state.recover_step(&handler, &err, messages) else {
+            let clip_allowed = can_clip(messages);
+            let Some(reason) = state.recover_step(&handler, &err, messages, clip_allowed) else {
                 return Err(err);
             };
             crate::local_trace::Span::start(crate::local_trace::Kind::RetryRecovery)
@@ -1873,7 +2032,7 @@ impl Session {
         let result = self.run_tool(id, call, cancel).await;
         span.finish(match &result {
             Err(_) => Outcome::Error,
-            Ok((_, _, Some(ToolInterruption::Cancelled))) => Outcome::Cancelled,
+            Ok((_, _, ToolRunDisposition::DispatchCancelled)) => Outcome::Cancelled,
             Ok((_, Some(code), _)) if *code != 0 => Outcome::Error,
             Ok(_) if cancel.is_cancelled() => Outcome::Cancelled,
             Ok(_) => Outcome::Ok,
@@ -1881,37 +2040,76 @@ impl Session {
         result.map(|(output, exit_code, _)| (output, exit_code))
     }
 
+    async fn gate_tool(&self, id: &str, call: &mut ToolCall) -> ToolGateResult {
+        let requested_read = (self.compact_config.compact_keep_recent_tokens.unwrap_or(0) > 0
+            && call.function.name == "read_file")
+            .then(|| call.function.arguments.clone());
+        #[cfg(test)]
+        let mut write_observation = NativeWriteObservation::new(call);
+        let (declared, native_write_gate) = if call.function.name == "write_file" {
+            let (declared, binding) = self.agent_state.native_write_gate();
+            (declared, Some(binding))
+        } else {
+            (self.declared_capabilities(call), None)
+        };
+        let (blocked_output, gate_audit) = self
+            .middleware_host()
+            .reduce_tool_before(&self.middleware_turn_context(id), call, &declared)
+            .await;
+        #[cfg(test)]
+        write_observation.check_gate(call, &declared, gate_audit.as_ref());
+        let read_receipt = requested_read
+            .filter(|args| {
+                call.function.name == "read_file"
+                    && *args == call.function.arguments
+                    && gate_audit.is_none()
+                    && blocked_output.is_none()
+            })
+            .map(|_| Arc::new(AtomicBool::new(false)));
+        if let Some(audit) = gate_audit {
+            self.record_middleware(id, Some(call.id.clone()), audit);
+        }
+
+        ToolGateResult {
+            blocked_output,
+            read_receipt,
+            native_write_gate,
+            #[cfg(test)]
+            write_observation,
+        }
+    }
+
     async fn run_tool(
         &self,
         id: &str,
         mut call: ToolCall,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<(String, Option<i32>, Option<ToolInterruption>)> {
-        let declared = self.declared_capabilities(&call);
-        let (blocked_output, gate_audit) = self
-            .middleware_host()
-            .reduce_tool_before(&self.middleware_turn_context(id), &mut call, &declared)
-            .await;
-        if let Some(audit) = gate_audit {
-            self.record_middleware(id, Some(call.id.clone()), audit);
-        }
+    ) -> anyhow::Result<(String, Option<i32>, ToolRunDisposition)> {
+        let client = self.agent_state.client();
+        let native_model = client.native_model_binding().zip(client.model_id());
+        let requested_shell = native_shell_request(&call, native_model.is_some());
+        let mut gate = self.gate_tool(id, &mut call).await;
 
-        log::info!(
-            "Tool Call: id={}, tool={}, args=[redacted]",
-            call.id,
-            call.function.name
-        );
         let mut details = self.emit_tool_begin(id, &call);
+        // The model must see the outcome paired with the call it actually made,
+        // not a different command substituted by a gate.
+        let shell_return = unchanged_shell_capture(requested_shell, &call);
+        let mut historical_shell_return = None;
+        let mut observed_native_read = false;
 
         // Every result meets the hard limit once before it reaches events, the
         // transcript, or model history; one oversized result must never
         // overflow the next model request.
         let max_bytes = self.tool_output_max_bytes();
+        let mut disposition = ToolRunDisposition::MiddlewareIntercepted;
+        let blocked_output = gate.blocked_output.take();
         let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
             cap_tool_output(&mut output, max_bytes);
             (output, exit_code, Vec::new())
         } else {
             let mut prior_edits = Vec::new();
+            let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
+            gate.bind_turn(&mut turn, shell_return.as_ref());
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
                 .dispatch_in_turn(
@@ -1919,48 +2117,23 @@ impl Session {
                     &call.function.arguments,
                     cancel,
                     &self.id,
-                    Some(ToolTurn::new(self, id, &call.id, details.shell_job_id)),
+                    Some(turn),
                 )
                 .await
             {
                 Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
                 Err(e) => {
-                    // A concurrent interrupt does not change what caused an
-                    // independent error. Record the reason before middleware
-                    // can rewrite the tool's textual result.
-                    let cancelled = e.is::<ToolCancelled>();
-                    details.interruption = cancelled.then_some(ToolInterruption::Cancelled);
-                    let output = e
-                        .downcast_ref::<crate::tools::builtins::CommandTimeout>()
-                        .map_or_else(
-                            || format!("error: {e:#}"),
-                            |timeout| {
-                                let (output, clipped) = timeout.render("error: ", max_bytes);
-                                if clipped {
-                                    prior_edits.push(ToolResultEdit::TRUNCATED);
-                                }
-                                output
-                            },
-                        );
-                    (
-                        output,
-                        (!cancelled).then_some(FAILURE_EXIT_CODE),
-                        Vec::new(),
-                        Vec::new(),
-                        false,
-                    )
+                    let (output, exit_code, interruption) =
+                        tool_dispatch_failure(&e, max_bytes, &mut prior_edits);
+                    details.interruption = interruption;
+                    (output, exit_code, Vec::new(), Vec::new(), false)
                 }
             };
+            disposition = ToolRunDisposition::from_dispatch(dispatch_ok, details.interruption);
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
             // dropped and the model is told in-band.
-            let (mut media, image_notice) = crate::tools::media::validate_all(images);
-            // The attachment is gone before any handler runs, so the log starts
-            // with it. Its note is appended after the handlers that may change
-            // the result, where none can erase it.
-            if image_notice.is_some() {
-                prior_edits.push(ToolResultEdit::ATTACHMENT_DROPPED);
-            }
+            let (mut media, image_notice) = validate_tool_media(images, &mut prior_edits);
             let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
             // The host's own edits run inside the pass: after the handlers
             // that may change the result and before those that cannot, so the
@@ -1986,19 +2159,49 @@ impl Session {
                     },
                 )
                 .await;
+            observed_native_read = native_read_is_observed(
+                gate.read_receipt.as_deref(),
+                &after,
+                success && image_notice.is_none() && media.is_empty() && !cancel.is_cancelled(),
+            );
+            #[cfg(test)]
+            if gate.write_observation.settled(
+                &after,
+                success && image_notice.is_none() && media.is_empty(),
+                cancel,
+            ) {
+                disposition = ToolRunDisposition::NativeWriteCommitObserved;
+            }
             if let Some(audit) = after.audit {
                 self.record_middleware(id, Some(call.id.clone()), audit);
             }
+            historical_shell_return = historical_shell_observation(
+                shell_return.as_deref(),
+                native_model,
+                exit_code,
+                dispatch_ok && media.is_empty(),
+                cancel,
+            );
             (output, exit_code, media)
         };
 
-        self.emit_and_record_tool_result(id, call.id, &output, exit_code, details, media);
-        Ok((output, exit_code, details.interruption))
+        let mut result = Message::tool_result(call.id, &output);
+        result.exit_code = exit_code;
+        result.tool_interruption = details.interruption;
+        result.historical_shell_return = historical_shell_return;
+        result.observed_native_read = observed_native_read;
+        self.emit_and_record_tool_result(id, result, details, media);
+        Ok((output, exit_code, disposition))
     }
 
     /// Carry the same local shell identity on both sides of the event and
     /// into native dispatch. The model's reusable call ID is left alone.
     fn emit_tool_begin(&self, id: &str, call: &ToolCall) -> EventDetails {
+        log::info!(
+            "Tool Call: id={}, tool={}, args=[redacted]",
+            call.id,
+            call.function.name
+        );
         let shell_job_id =
             if !self.is_subagent && matches!(call.function.name.as_str(), "bash" | "powershell") {
                 shell_jobs::next_id()
@@ -2026,17 +2229,19 @@ impl Session {
     fn emit_and_record_tool_result(
         &self,
         id: &str,
-        call_id: String,
-        output: &str,
-        exit_code: Option<i32>,
+        result: Message,
         details: EventDetails,
         media: Vec<ToolOutputImage>,
     ) {
+        let call_id = result
+            .tool_call_id
+            .as_deref()
+            .expect("recorded tool result");
         // Typed attachments carry origin (this call id), audit metadata, and
         // the live bytes together.
         let attachments: Vec<_> = media
             .into_iter()
-            .map(|image| ToolOutputAttachment::from_validated(&call_id, image))
+            .map(|image| ToolOutputAttachment::from_validated(call_id, image))
             .collect();
         let image_urls: Vec<String> = attachments
             .iter()
@@ -2046,16 +2251,13 @@ impl Session {
         self.agent_state.emit_with_details(
             id,
             EventMsg::ToolCallEnd {
-                call_id: call_id.clone(),
-                output: output.to_owned(),
-                exit_code,
+                call_id: call_id.to_owned(),
+                output: result.content.clone().unwrap_or_default(),
+                exit_code: result.exit_code,
                 images: image_urls,
             },
             details,
         );
-        let mut result = Message::tool_result(call_id, output);
-        result.exit_code = exit_code;
-        result.tool_interruption = details.interruption;
         self.record(result);
         // The wire tool result is text-only (see `Message::to_response_items`),
         // so any images the tool produced ride in as a follow-up user message
@@ -2074,6 +2276,97 @@ impl Session {
             // Bound live memory across a long session by total attachment bytes.
             self.retain_tool_images_within_budget(LIVE_TOOL_IMAGE_BUDGET);
         }
+    }
+}
+
+/// Describes which host path settled a tool call. A returned dispatch is not
+/// evidence of a file mutation, tool identity, or permission to run another
+/// tool: implementations can report errors, perform no writes or apply their
+/// own gates. Middleware short-circuits, including those with a zero or absent
+/// status, never count as a dispatch. This metadata stays in the live host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolRunDisposition {
+    MiddlewareIntercepted,
+    DispatchReturned,
+    DispatchFailed,
+    DispatchCancelled,
+    #[cfg(test)]
+    NativeWriteCommitObserved,
+}
+
+impl ToolRunDisposition {
+    /// Only call after the existing dispatch branch has settled. `returned`
+    /// describes its Rust Result, not success of an edit or command.
+    const fn from_dispatch(returned: bool, interruption: Option<ToolInterruption>) -> Self {
+        if returned {
+            Self::DispatchReturned
+        } else if matches!(interruption, Some(ToolInterruption::Cancelled)) {
+            Self::DispatchCancelled
+        } else {
+            Self::DispatchFailed
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) type NativeWriteCapture =
+    Arc<std::sync::OnceLock<crate::tools::builtins::NativeWriteCommit>>;
+
+/// Test-only metadata tied to the ordinary host's actual dispatch. This
+/// proof is intentionally withheld on any gate/after action (including
+/// an unchanged rewrite), truncation, cancellation or non-success. No
+/// follow-up execution, approval, persistence or history entry is attached.
+#[cfg(test)]
+struct NativeWriteObservation {
+    pending: Option<(ToolCall, NativeWriteCapture)>,
+}
+
+#[cfg(test)]
+impl NativeWriteObservation {
+    fn new(call: &ToolCall) -> Self {
+        Self {
+            pending: (call.function.name == "write_file")
+                .then(|| (call.clone(), Arc::new(std::sync::OnceLock::new()))),
+        }
+    }
+
+    fn check_gate(
+        &mut self,
+        call: &ToolCall,
+        declared: &[crate::tools::ToolCapability],
+        audit: Option<&MiddlewarePointAudit>,
+    ) {
+        if declared != [crate::tools::ToolCapability::FsWrite]
+            || audit.is_some()
+            || self.pending.as_ref().is_some_and(|(original, _)| {
+                call.id != original.id
+                    || call.kind != original.kind
+                    || call.function.name != original.function.name
+                    || call.function.arguments != original.function.arguments
+            })
+        {
+            self.pending = None;
+        }
+    }
+
+    fn capture(&self) -> Option<NativeWriteCapture> {
+        self.pending.as_ref().map(|(_, cell)| Arc::clone(cell))
+    }
+
+    fn settled(
+        &self,
+        after: &crate::middleware::runtime::ToolAfterResult,
+        succeeded_without_media: bool,
+        cancel: &CancellationToken,
+    ) -> bool {
+        succeeded_without_media
+            && !cancel.is_cancelled()
+            && !after.truncated
+            && after.audit.is_none()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|(_, cell)| cell.get().is_some())
     }
 }
 
@@ -2124,6 +2417,7 @@ impl TurnRecovery {
         handler: &EventEmitter<'_>,
         err: &LlmError,
         messages: &mut Vec<Message>,
+        clip_allowed: bool,
     ) -> Option<&'static str> {
         let reason = if handler.output_limit && !self.regenerated {
             self.regenerated = true;
@@ -2135,11 +2429,14 @@ impl TurnRecovery {
                      Do not repeat work already completed."
             }));
             "Output limit reached. Requesting a shorter response."
-        } else if matches!(err, LlmError::ContextWindowExceeded(_)) && self.try_clip(messages) {
+        } else if clip_allowed
+            && matches!(err, LlmError::ContextWindowExceeded(_))
+            && self.try_clip(messages)
+        {
             "Context limit reached. Retrying with shorter tool results."
         } else if handler.summary
             && matches!(err, LlmError::ContextWindowExceeded(_))
-            && trim_oldest_exchange(messages, true)
+            && handler.session.trim_summary_exchange(messages, true)
         {
             "Context limit reached. Summarizing less history."
         } else {
@@ -2404,18 +2701,16 @@ impl Drop for TurnEndGuard {
 
 /// The user's auto-compaction override: the `SAKANA_AUTO_COMPACT_TOKEN_LIMIT`
 /// env var, then `auto_compact_tokens` in the user config's `[runtime.context]`.
-fn auto_compact_override() -> Option<u64> {
-    std::env::var(AUTO_COMPACT_TOKEN_LIMIT_ENV)
+fn compact_config() -> crate::project_config::ContextConfig {
+    let mut config = crate::project_config::global_config_path()
+        .and_then(|path| crate::project_config::ContextConfig::load(&path).ok())
+        .unwrap_or_default();
+    config.auto_compact_tokens = std::env::var(AUTO_COMPACT_TOKEN_LIMIT_ENV)
         .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&n: &u64| n > 0)
-        .or_else(|| {
-            let path = crate::project_config::global_config_path()?;
-            crate::project_config::ContextConfig::load(&path)
-                .ok()?
-                .auto_compact_tokens
-                .filter(|&n| n > 0)
-        })
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .or_else(|| config.auto_compact_tokens.filter(|&n| n > 0));
+    config
 }
 
 /// Resolve the consecutive auto-continuation ceiling from the environment,
@@ -2432,6 +2727,117 @@ fn auto_continuation_limit() -> u32 {
 /// post-compaction trigger until the next API call reports usage.
 pub(crate) const fn approx_token_count(text: &str) -> u64 {
     (text.len() as u64).div_ceil(4)
+}
+
+fn tool_dispatch_failure(
+    error: &anyhow::Error,
+    max_bytes: usize,
+    prior_edits: &mut Vec<&'static str>,
+) -> (String, Option<i32>, Option<ToolInterruption>) {
+    // A concurrent interrupt does not change what caused an independent
+    // error. Classify it before middleware can rewrite its textual result.
+    let cancelled = error.is::<ToolCancelled>();
+    let output = error
+        .downcast_ref::<crate::tools::builtins::CommandTimeout>()
+        .map_or_else(
+            || format!("error: {error:#}"),
+            |timeout| {
+                let (output, clipped) = timeout.render("error: ", max_bytes);
+                if clipped {
+                    prior_edits.push(ToolResultEdit::TRUNCATED);
+                }
+                output
+            },
+        );
+    (
+        output,
+        (!cancelled).then_some(FAILURE_EXIT_CODE),
+        cancelled.then_some(ToolInterruption::Cancelled),
+    )
+}
+
+struct ToolGateResult {
+    blocked_output: Option<(String, Option<i32>)>,
+    read_receipt: Option<Arc<AtomicBool>>,
+    native_write_gate: Option<crate::agent::NativeWriteGate>,
+    #[cfg(test)]
+    write_observation: NativeWriteObservation,
+}
+
+impl ToolGateResult {
+    /// Transfer the one-use gate binding only into a dispatched turn.
+    fn bind_turn(
+        &mut self,
+        turn: &mut ToolTurn,
+        shell_return: Option<&Arc<std::sync::OnceLock<ShellProcessObservation>>>,
+    ) {
+        turn.shell_return = shell_return.cloned();
+        turn.read_receipt.clone_from(&self.read_receipt);
+        turn.native_write_gate = self.native_write_gate.take();
+        #[cfg(test)]
+        {
+            turn.write_commit_capture = self.write_observation.capture();
+        }
+    }
+}
+
+fn native_read_is_observed(
+    receipt: Option<&AtomicBool>,
+    after: &crate::middleware::runtime::ToolAfterResult,
+    successful_uninterrupted_text: bool,
+) -> bool {
+    receipt.is_some_and(|w| w.load(Ordering::Relaxed))
+        && successful_uninterrupted_text
+        && after.audit.is_none()
+        && !after.truncated
+}
+
+fn native_shell_request(call: &ToolCall, native_model_bound: bool) -> Option<(String, String)> {
+    (native_model_bound && matches!(call.function.name.as_str(), "bash" | "powershell"))
+        .then(|| (call.function.name.clone(), call.function.arguments.clone()))
+}
+
+fn unchanged_shell_capture(
+    requested_shell: Option<(String, String)>,
+    call: &ToolCall,
+) -> Option<Arc<std::sync::OnceLock<ShellProcessObservation>>> {
+    requested_shell
+        .filter(|(name, args)| *name == call.function.name && *args == call.function.arguments)
+        .map(|_| Arc::new(std::sync::OnceLock::new()))
+}
+
+fn validate_tool_media(
+    images: Vec<String>,
+    prior_edits: &mut Vec<&'static str>,
+) -> (Vec<ToolOutputImage>, Option<String>) {
+    let (media, image_notice) = crate::tools::media::validate_all(images);
+    // The attachment is gone before any handler runs, so the log starts with
+    // it. Its note is appended after the handlers that may change the result,
+    // where none can erase it.
+    if image_notice.is_some() {
+        prior_edits.push(ToolResultEdit::ATTACHMENT_DROPPED);
+    }
+    (media, image_notice)
+}
+
+fn historical_shell_observation(
+    slot: Option<&std::sync::OnceLock<ShellProcessObservation>>,
+    native_model: Option<(&str, &str)>,
+    exit_code: Option<i32>,
+    completed_with_text: bool,
+    cancel: &CancellationToken,
+) -> Option<Box<HistoricalShellReturn>> {
+    let observed = *slot?.get()?;
+    if !completed_with_text || exit_code != Some(observed.monitored_status) || cancel.is_cancelled()
+    {
+        return None;
+    }
+    let (binding, model) = native_model?;
+    Some(Box::new(HistoricalShellReturn {
+        observed,
+        binding: binding.to_owned(),
+        model: model.to_owned(),
+    }))
 }
 
 /// Cut `output` to `max_bytes`, keeping both ends under a header that says so:
@@ -2475,6 +2881,21 @@ pub(crate) fn approx_history_tokens(history: &[Message]) -> u64 {
         .sum()
 }
 
+/// The record supplies both the replacement and its actual summary. Mark
+/// only the final matching recap, not ordinary user messages with the same text.
+fn mark_compaction_recap(replacement: &mut [Message], summary: &str) {
+    if let Some(last) = replacement.last_mut() {
+        last.is_compaction_recap = last.is_human_input()
+            && !last.is_cmd
+            && last
+                .content
+                .as_deref()
+                .and_then(|s| s.strip_prefix(crate::constants::agent::SUMMARY_PREFIX))
+                .and_then(|s| s.strip_prefix('\n'))
+                == Some(summary);
+    }
+}
+
 /// Reconstruct the live history from a transcript (what resume does).
 ///
 /// This replays records, resetting to each compaction's `replacement`, then
@@ -2503,11 +2924,17 @@ pub(crate) fn rebuild_timed(records: Vec<Record>) -> Vec<(u64, Message)> {
             // An empty replacement would wipe history; ignore it (the constructor
             // rejects empties, but a hand-edited log could carry one).
             Record::Compaction { replacement, .. } if replacement.is_empty() => {
-                eprintln!("sakanacode: compaction record has empty replacement; ignoring");
+                transcript::diagnostic(format_args!(
+                    "sakanacode: compaction record has empty replacement; ignoring"
+                ));
             }
             Record::Compaction {
-                ts, replacement, ..
+                ts,
+                mut replacement,
+                summary,
+                ..
             } => {
+                mark_compaction_recap(&mut replacement, &summary);
                 history = replacement
                     .into_iter()
                     .map(|message| (ts, message))
@@ -3137,6 +3564,417 @@ mod tests {
                 }
             ] if call_id == end_call_id
         ));
+    }
+
+    struct ReadReceiptMiddlewareFixture(String);
+    impl crate::middleware::Middleware for ReadReceiptMiddlewareFixture {
+        fn id(&self) -> &str {
+            "@test/read-receipt"
+        }
+        fn description(&self) -> &str {
+            "Synthetic read fixture"
+        }
+        fn handles(&self, point: &str) -> bool {
+            match self.0.as_str() {
+                "rewrite-input" | "short-circuit" => {
+                    point == crate::middleware::POINT_TOOL_BEFORE_EXECUTE
+                }
+                _ => point == crate::middleware::POINT_TOOL_AFTER_EXECUTE,
+            }
+        }
+        fn priority(&self) -> i64 {
+            10000
+        }
+        fn invoke_one(
+            &self,
+            _: &str,
+            _: &crate::middleware::MiddlewareTurnContext<'_>,
+            _: crate::middleware::MiddlewareEventPayload,
+            _: &mut crate::middleware::MiddlewareState,
+            _: &mut MiddlewarePointAudit,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Vec<crate::middleware::MiddlewareAction>> + Send>,
+        > {
+            let action = match self.0.as_str() {
+                "rewrite-input" => {
+                    crate::middleware::MiddlewareAction::tool_input_rewrite(r#"{"path":"b.txt"}"#)
+                }
+                "short-circuit" => {
+                    crate::middleware::MiddlewareAction::tool_short_circuit("synthetic")
+                }
+                "rewrite-same" => crate::middleware::MiddlewareAction::tool_result_rewrite("A"),
+                _ => crate::middleware::MiddlewareAction::tool_result_rewrite("changed"),
+            };
+            Box::pin(async move { vec![action] })
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_read_receipt_refuses_real_middleware_rewrites_and_short_circuit() {
+        const CASE: &str = "OMS_TEST_READ_RECEIPT_MIDDLEWARE";
+        let Some(case) = std::env::var_os(CASE) else {
+            for case in [
+                "control",
+                "rewrite-input",
+                "short-circuit",
+                "rewrite-output",
+                "rewrite-same",
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact","session::tests::compaction_read_receipt_refuses_real_middleware_rewrites_and_short_circuit"])
+                    .env(CASE,case).env("SAKANA_HOME",home.path()).output().unwrap();
+                assert!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{case}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let case = case.into_string().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "A").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "B").unwrap();
+        let (agent, _rx) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), dir.path());
+        let agent = if case == "control" {
+            agent
+        } else {
+            crate::middleware::register_builtin_middleware(ReadReceiptMiddlewareFixture(
+                case.clone(),
+            ))
+            .unwrap();
+            Arc::new(
+                Arc::into_inner(agent)
+                    .unwrap()
+                    .with_middleware_activation_config(
+                        crate::project_config::MiddlewareActivation::default(),
+                    ),
+            )
+        };
+        let mut session = Session::new("read-receipt", agent);
+        session.compact_config.compact_keep_recent_tokens = Some(2048);
+        let call = ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+        };
+        let (result, code) = session
+            .call_tool("read", call, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(code.is_none_or(|code| code == 0));
+        assert_eq!(
+            result,
+            match case.as_str() {
+                "rewrite-input" => "B",
+                "short-circuit" => "synthetic",
+                "rewrite-output" => "changed",
+                _ => "A",
+            }
+        );
+        let history = session.messages();
+        assert_eq!(
+            history.last().unwrap().observed_native_read,
+            case == "control"
+        );
+        let restored: Message =
+            serde_json::from_value(serde_json::to_value(history.last().unwrap()).unwrap()).unwrap();
+        assert!(!restored.observed_native_read);
+    }
+
+    #[tokio::test]
+    async fn compaction_plan_native_read_receipt_respects_existing_workspace_only_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("in.txt"), "inside fixture").unwrap();
+        std::fs::write(tmp.path().join("out.txt"), "outside fixture").unwrap();
+        let agent = Arc::new(
+            AgentState::planner(LlmClient::new_null(), &cwd)
+                .with_tool_activation(&crate::project_config::ToolActivation::default()),
+        );
+        let names = agent.tool_specs();
+        assert_eq!(
+            names
+                .iter()
+                .map(crate::client::protocol::ToolSpec::name)
+                .collect::<Vec<_>>(),
+            ["read_file", "search_repo"]
+        );
+        let mut session = Session::new("planning-read", agent);
+        let token = CancellationToken::new();
+        // Exercise the real planning registry, unchanged confined permission
+        // checks, native read implementation, and ordinary result recording.
+        for (enabled, name, arguments, succeeds, receipt) in [
+            (true, "read_file", r#"{"path":"in.txt"}"#, true, true),
+            (true, "read_file", r#"{"path":"../out.txt"}"#, false, false),
+            (true, "read_file", r#"{"path":"missing.txt"}"#, false, false),
+            (
+                true,
+                "write_file",
+                r#"{"path":"in.txt","content":"bad"}"#,
+                false,
+                false,
+            ),
+            (false, "read_file", r#"{"path":"in.txt"}"#, true, false),
+        ] {
+            session.compact_config.compact_keep_recent_tokens = enabled.then_some(2048);
+            let call = ToolCall {
+                id: format!("plan-{}", session.message_count()),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: arguments.into(),
+                },
+            };
+            let (output, code) = session.call_tool("plan", call, &token).await.unwrap();
+            assert_eq!(code.is_none_or(|code| code == 0), succeeds);
+            if succeeds {
+                assert_eq!(output, "inside fixture");
+            }
+            assert!(!output.contains("outside fixture"));
+            assert_eq!(
+                session.messages().last().unwrap().observed_native_read,
+                receipt
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("in.txt")).unwrap(),
+            "inside fixture"
+        );
+    }
+
+    const DISPOSITION_PROBE_TOOL: &str = "dispatch_disposition_probe";
+    const DISPOSITION_PROBE_MODULE: &str = "@test/dispatch-disposition-probe";
+
+    fn register_dispatch_disposition_middleware() {
+        use crate::middleware::{
+            Middleware, MiddlewareAction, MiddlewareEventPayload, MiddlewareState,
+            MiddlewareTurnContext, POINT_TOOL_BEFORE_EXECUTE,
+        };
+
+        struct Gate;
+        impl Middleware for Gate {
+            fn id(&self) -> &str {
+                DISPOSITION_PROBE_MODULE
+            }
+            fn handles(&self, point: &str) -> bool {
+                point == POINT_TOOL_BEFORE_EXECUTE
+            }
+            fn priority(&self) -> i64 {
+                0
+            }
+            fn description(&self) -> &str {
+                "test the actual host dispatch boundary"
+            }
+            fn invoke_one(
+                &self,
+                _point: &str,
+                _context: &MiddlewareTurnContext<'_>,
+                payload: MiddlewareEventPayload,
+                _state: &mut MiddlewareState,
+                _audit: &mut MiddlewarePointAudit,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
+                let actions = match payload {
+                    MiddlewareEventPayload::ToolBeforeExecutePayload(payload)
+                        if payload.tool_name == DISPOSITION_PROBE_TOOL =>
+                    {
+                        let input: serde_json::Value =
+                            serde_json::from_str(&payload.tool_input).unwrap();
+                        match input["case"].as_str() {
+                            Some("deny") | Some("ask") | Some("allow") => {
+                                vec![serde_json::from_value(serde_json::json!({
+                                    "type": "tool.decision",
+                                    "decision": input["case"],
+                                    "reason": "disposition probe"
+                                }))
+                                .unwrap()]
+                            }
+                            Some("short-none") => {
+                                vec![MiddlewareAction::tool_short_circuit("same output")]
+                            }
+                            Some("short-zero") => {
+                                vec![MiddlewareAction::tool_short_circuit_with_exit_code(
+                                    "same output",
+                                    0,
+                                )]
+                            }
+                            _ => Vec::new(),
+                        }
+                    }
+                    MiddlewareEventPayload::TurnStartPayload(_)
+                    | MiddlewareEventPayload::TurnEndPayload(_)
+                    | MiddlewareEventPayload::TurnCancelPayload(_)
+                    | MiddlewareEventPayload::ModelBeforeCallPayload(_)
+                    | MiddlewareEventPayload::ModelAfterResponsePayload(_)
+                    | MiddlewareEventPayload::ToolBeforeExecutePayload(_)
+                    | MiddlewareEventPayload::ToolAfterExecutePayload(_) => Vec::new(),
+                };
+                Box::pin(async move { actions })
+            }
+        }
+        crate::middleware::register_builtin_middleware(Gate).unwrap();
+    }
+
+    fn register_dispatch_disposition_probe() -> Arc<Mutex<Vec<String>>> {
+        register_dispatch_disposition_middleware();
+        let invocations = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&invocations);
+        let spec = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "name": DISPOSITION_PROBE_TOOL,
+            "description": "inert test stub",
+            "parameters": { "type": "object", "properties": {} }
+        }))
+        .unwrap();
+        root_registry().register(
+            &Arc::new(ModuleSpec::new(
+                DISPOSITION_PROBE_MODULE,
+                "Dispatch probe",
+                "test stub",
+                false,
+            )),
+            spec,
+            ToolImpl::from_async_fn(move |args| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let case = args.args()["case"].as_str().unwrap();
+                    seen.lock().unwrap().push(case.to_owned());
+                    match case {
+                        "allow" => Ok(ToolOutput::text("same output")),
+                        "nonzero" => {
+                            let mut output = ToolOutput::text("same output");
+                            output.exit_code = Some(7);
+                            Ok(output)
+                        }
+                        "error" => anyhow::bail!("synthetic failure"),
+                        "cancel" => anyhow::bail!(ToolCancelled("synthetic cancellation")),
+                        _ => panic!("intercepted call must not reach dispatch"),
+                    }
+                }
+            }),
+            Vec::new(),
+        );
+        invocations
+    }
+
+    /// Exercise the live host gate/dispatch/result boundary with a registered
+    /// inert tool. No editor, process, network, or provider request is involved.
+    #[tokio::test]
+    async fn tool_run_disposition_distinguishes_dispatch_from_middleware_results() {
+        super::native_write_observation_tests::run_isolated_child(
+            "session::tests::tool_run_disposition_isolated_child",
+            "disposition",
+            "OMS237_DISPOSITION_VERIFIED",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "only the isolated parent fixture registers the dispatch probe"]
+    async fn tool_run_disposition_isolated_child() {
+        if !super::native_write_observation_tests::is_isolated_child("disposition") {
+            return;
+        }
+        let invocations = register_dispatch_disposition_probe();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut activation = ToolActivation::default();
+        activation.set_module_enabled(DISPOSITION_PROBE_MODULE.to_owned(), true);
+        let state = Arc::new(
+            AgentState::new(LlmClient::new_null(), cwd.path()).with_tool_activation(&activation),
+        );
+        let session = Session::new("dispatch-disposition".to_owned(), state);
+        let cases = [
+            (
+                "allow",
+                "same output",
+                None,
+                ToolRunDisposition::DispatchReturned,
+            ),
+            (
+                "nonzero",
+                "same output",
+                Some(7),
+                ToolRunDisposition::DispatchReturned,
+            ),
+            (
+                "error",
+                "error: synthetic failure",
+                Some(FAILURE_EXIT_CODE),
+                ToolRunDisposition::DispatchFailed,
+            ),
+            (
+                "cancel",
+                "error: synthetic cancellation",
+                None,
+                ToolRunDisposition::DispatchCancelled,
+            ),
+            (
+                "deny",
+                "tool call denied by middleware @test/dispatch-disposition-probe: disposition probe",
+                Some(FAILURE_EXIT_CODE),
+                ToolRunDisposition::MiddlewareIntercepted,
+            ),
+            (
+                "ask",
+                "tool call requires approval by middleware @test/dispatch-disposition-probe: disposition probe",
+                None,
+                ToolRunDisposition::MiddlewareIntercepted,
+            ),
+            (
+                "short-none",
+                "same output",
+                None,
+                ToolRunDisposition::MiddlewareIntercepted,
+            ),
+            (
+                "short-zero",
+                "same output",
+                Some(0),
+                ToolRunDisposition::MiddlewareIntercepted,
+            ),
+        ];
+        for (case, expected_output, expected_status, expected_disposition) in cases {
+            let call = ToolCall {
+                id: case.to_owned(),
+                kind: "function".to_owned(),
+                function: FunctionCall {
+                    name: DISPOSITION_PROBE_TOOL.to_owned(),
+                    arguments: serde_json::json!({"case": case}).to_string(),
+                },
+            };
+            session.record(Message::assistant("").with_tool_calls([call.clone()]));
+            let (output, status, disposition) = session
+                .run_tool("turn", call, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                (output.as_str(), status, disposition),
+                (expected_output, expected_status, expected_disposition),
+                "{case}"
+            );
+            let history = session.messages();
+            let result = history.last().unwrap();
+            assert_eq!(result.tool_call_id.as_deref(), Some(case));
+            assert_eq!(result.content.as_deref(), Some(expected_output));
+            assert_eq!(result.exit_code, expected_status);
+            assert_eq!(
+                result.tool_interruption,
+                (case == "cancel").then_some(ToolInterruption::Cancelled)
+            );
+        }
+        assert_eq!(
+            invocations.lock().unwrap().as_slice(),
+            ["allow", "nonzero", "error", "cancel"]
+        );
+        eprintln!("OMS237_DISPOSITION_VERIFIED");
     }
 
     #[cfg(unix)]

@@ -112,7 +112,7 @@ def exercise(binary, root, server):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(work)
-        os.execve(binary, [binary, "--no-web-search"], env)
+        os.execve(binary, [binary, "--classic", "--no-web-search"], env)
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
         pending = bytearray()
@@ -253,7 +253,7 @@ def exercise(binary, root, server):
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(work)
-            os.execve(binary, [binary, "--model", model, "--no-web-search", "resume", logs[0].stem], env)
+            os.execve(binary, [binary, "--classic", "--model", model, "--no-web-search", "resume", logs[0].stem], env)
         try:
             pending = bytearray()
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))

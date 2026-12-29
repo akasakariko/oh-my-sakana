@@ -22,6 +22,22 @@ case "$tag" in
   *) prerelease=false ;;
 esac
 
+# Channel: nightly tags must use the exact dated format
+# vMAJOR.MINOR.PATCH-nightly.YYYYMMDD.N so a malformed nightly can never
+# be published as a generic preview. Other suffixes stay preview-only.
+case "$tag" in
+  *-nightly*)
+    if ! printf '%s\n' "$tag" | LC_ALL=C grep -Exq \
+        'v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[1-9][0-9]*'; then
+      echo "Nightly tag must look like v0.2.30-nightly.20261222.1" >&2
+      exit 1
+    fi
+    channel=nightly
+    ;;
+  *-* | *+*) channel=preview ;;
+  *) channel=stable ;;
+esac
+
 sha=$(git rev-parse --verify 'HEAD^{commit}')
 ref="refs/tags/$tag"
 exists=false
@@ -45,4 +61,5 @@ else
   fi
 fi
 
-printf 'tag=%s\nsha=%s\nprerelease=%s\nexists=%s\n' "$tag" "$sha" "$prerelease" "$exists"
+printf 'tag=%s\nsha=%s\nprerelease=%s\nchannel=%s\nexists=%s\n' \
+  "$tag" "$sha" "$prerelease" "$channel" "$exists"

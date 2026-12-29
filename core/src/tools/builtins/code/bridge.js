@@ -10,17 +10,21 @@ const bridge = (() => {
     const outputUnits = 16384;
     let output = "";
     let truncated = false;
-    function request(kind, path, prefix) {
+    function request(kind, path, prefix, offset, limit) {
         if (typeof path !== "string") throw new TypeError("Expected a project-relative path");
         if (++count > 32) throw new Error("code call limit exceeded");
         const id = count;
         return new Promise((resolve, reject) => {
             pending.set(id, {resolve, reject});
-            queue.push({kind, path, id, prefix});
+            queue.push({kind, path, id, prefix, offset, limit});
         });
     }
-    const read = async ({path}) => {
-        const {value, truncated} = await request("read", path);
+    const read = async ({path, offset, limit}) => {
+        for (const value of [offset, limit]) {
+            if (value !== undefined && (!Number.isSafeInteger(value) || value < 1))
+                throw new TypeError("Expected a positive integer range");
+        }
+        const {value, truncated} = await request("read", path, undefined, offset, limit);
         if (truncated) throw new Error("cannot read a truncated file result");
         return value;
     };

@@ -91,15 +91,15 @@ pub async fn run(
     match mode {
         PermissionMode::ReadOnly => {
             report!("  sandbox    read-only — no writes at all;");
-            report!("             reads cover the project and home, minus keys and credentials");
+            report!("             native file reads cover the project and home, except known credential paths");
         }
         PermissionMode::WorkspaceWrite => {
             report!("  sandbox    workspace-write — writes stay inside the project;");
-            report!("             reads cover the project and home, minus keys and credentials");
+            report!("             native file reads cover the project and home, except known credential paths");
         }
         PermissionMode::FullAccess => {
-            report!("  sandbox    full-access — NO confinement; everything is readable");
-            report!("             and writable, including keys and credentials");
+            report!("  sandbox    full-access — shell commands have NO OS confinement;");
+            report!("             native file tools still refuse known credential paths");
         }
     }
     // Confined modes refuse the native shell on a host that cannot confine it.

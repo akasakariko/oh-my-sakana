@@ -17,7 +17,7 @@ use sakanacode_core::providers::Quota;
 use crate::cli::PermissionMode;
 
 use super::super::{markdown, theme, ui};
-use super::modes::mode_status;
+use super::modes::DisplayMode;
 use super::picker::ModelPicker;
 use super::usage;
 
@@ -28,7 +28,9 @@ pub(super) enum Panel {
     Diff(super::diff::Viewer),
     Mcp(Vec<String>),
     McpLive(Vec<String>),
+    SwarmRunStatus(Vec<String>),
     SwarmStatus(Vec<String>),
+    SwarmGuide(Box<super::swarm_guide::Guide>),
     Side(super::btw::SidePanel),
     Rewind(super::rewind::Picker),
     /// `/status`, with the facts captured when the command ran.
@@ -120,7 +122,8 @@ impl Modal {
             Panel::Status(_) => "Status".to_string(),
             Panel::Mcp(_) => "MCP inventory (offline)".into(),
             Panel::McpLive(_) => "MCP session".into(),
-            Panel::SwarmStatus(_) => "Swarm status".into(),
+            Panel::SwarmRunStatus(_) | Panel::SwarmStatus(_) => "Swarm status".into(),
+            Panel::SwarmGuide(_) => "Swarm project setup".into(),
             Panel::Help(_) => "Help".to_string(),
             Panel::Model(picker) => picker.title(),
             Panel::Plan(..) => "Implement this plan?".into(),
@@ -147,6 +150,12 @@ impl Modal {
                     ])
                 })
                 .collect(),
+            Panel::SwarmGuide(guide) => guide
+                .rows()
+                .iter()
+                .flat_map(|row| markdown::wrap_plain(row, width.max(1)))
+                .map(Line::from)
+                .collect(),
             Panel::Side(panel) => panel.lines(width),
             Panel::Usage(None) => quiet("Checking usage…"),
             // Core reports a provider without a quota API and a failed query
@@ -161,7 +170,10 @@ impl Modal {
                 width,
             ),
             Panel::Status(info) => status_lines(info, width),
-            Panel::Mcp(rows) | Panel::McpLive(rows) | Panel::SwarmStatus(rows) => rows
+            Panel::Mcp(rows)
+            | Panel::McpLive(rows)
+            | Panel::SwarmRunStatus(rows)
+            | Panel::SwarmStatus(rows) => rows
                 .iter()
                 .flat_map(|row| markdown::wrap_plain(row, width.max(1)))
                 .map(Line::from)
@@ -280,7 +292,7 @@ pub struct StatusInfo {
     /// `dir (branch)` workspace label.
     pub workspace: String,
     /// The live permission mode.
-    pub mode: PermissionMode,
+    pub(super) mode: DisplayMode,
     /// False under `--deny-network`.
     pub allow_network: bool,
     /// Whether the provider's web-search tool rides each request.
@@ -303,7 +315,10 @@ const HELP_KEYS: &[(&str, &str)] = &[
         "Open the live /swarm board without replacing the draft",
     ),
     ("shift+enter / ctrl+j", "New line without sending"),
-    ("shift+tab", "Change the permission mode"),
+    (
+        "shift+tab",
+        "Cycle available modes, including Plan; full-access is startup-only",
+    ),
     ("ctrl+w", "Delete the word before the cursor"),
     ("ctrl+u / ctrl+k", "Delete to the start / end of the line"),
     ("ctrl+a / ctrl+e", "Jump to the start / end of the line"),
@@ -451,12 +466,13 @@ fn status_lines(info: &StatusInfo, width: usize) -> Vec<Line<'static>> {
     let label = Style::default().fg(theme::dim());
     let value = Style::default().fg(theme::ink());
     let net = match (info.mode, info.allow_network) {
-        (PermissionMode::FullAccess, _) => "On (full access)",
+        (DisplayMode::Plan, _) => "Off (Plan mode)",
+        (DisplayMode::Permission(PermissionMode::FullAccess), _) => "On (full access)",
         (_, true) => "On",
         (_, false) => "Off (--deny-network)",
     }
     .to_string();
-    let (mode_text, mode_color) = mode_status(info.mode);
+    let (mode_text, mode_color) = info.mode.status();
     let row = |name: &str, text: String, style: Style| panel_row(width, name, text, style);
 
     let mut out = Vec::new();
@@ -515,7 +531,7 @@ mod tests {
             session: "a1b2c3d4".to_string(),
             name: None,
             workspace: "sakanacode (main)".to_string(),
-            mode: PermissionMode::ReadOnly,
+            mode: DisplayMode::Permission(PermissionMode::ReadOnly),
             allow_network: true,
             web_search: true,
             running: false,
@@ -693,7 +709,7 @@ mod tests {
             session: "a1b2c3d4".to_string(),
             name: None,
             workspace: "sakanacode (main)".to_string(),
-            mode: PermissionMode::ReadOnly,
+            mode: DisplayMode::Permission(PermissionMode::ReadOnly),
             allow_network: true,
             web_search: false,
             running: false,
@@ -761,7 +777,7 @@ mod tests {
             session: "a1b2c3d4".to_string(),
             name: None,
             workspace: format!("sakanacode ({})", "z".repeat(50)),
-            mode: PermissionMode::ReadOnly,
+            mode: DisplayMode::Permission(PermissionMode::ReadOnly),
             allow_network: true,
             web_search: true,
             running: false,
@@ -797,7 +813,7 @@ mod tests {
             session: "a1b2c3d4".to_string(),
             name: None,
             workspace: "sakanacode (main)".to_string(),
-            mode: PermissionMode::ReadOnly,
+            mode: DisplayMode::Permission(PermissionMode::ReadOnly),
             allow_network: true,
             web_search: true,
             running: false,

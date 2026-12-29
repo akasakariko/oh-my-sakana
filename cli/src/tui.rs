@@ -1,6 +1,5 @@
-//! Interactive terminal UI. Chat renders inline on the main screen so
-//! finalized turns land in the terminal's native scrollback; full-screen
-//! pickers and the Ctrl+O tool view borrow the alternate screen temporarily.
+//! Interactive terminal UI. Fullscreen is the default for terminal chat;
+//! `--classic` keeps finalized turns in the native scrollback.
 
 mod app;
 mod banner;
@@ -16,9 +15,14 @@ mod notice;
 pub mod program_resume;
 mod progress;
 mod render;
+mod row;
 mod runtime;
 mod session_picker;
 mod status;
+pub mod swarm_consent;
+// This private adapter has no shipping issuer; its host fixtures are Unix-only.
+#[cfg(unix)]
+mod swarm_source_import;
 mod terminal;
 mod theme;
 mod toolcard;
@@ -110,6 +114,7 @@ pub enum Resume {
 /// Flags for this interactive launch. JSON output must not run an update check
 /// even if requested on a terminal without a subcommand.
 pub(crate) struct Launch {
+    pub classic: bool,
     pub mcp_profile: crate::mcp_admission::McpAdmission,
     pub resume: Resume,
     pub allow_network: bool,

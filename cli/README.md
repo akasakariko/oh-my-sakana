@@ -18,8 +18,8 @@ oms exec … --json          # emit machine-readable JSONL event stream
 oms exec … -o out.md       # write the final assistant message to a file
 oms login chatgpt          # authorize ChatGPT plan usage in a browser
 oms doctor                 # report effective config, auth, and sandbox state
-oms update --check         # compare versions without installing
-oms update                 # update a prebuilt binary from OMS GitHub Releases
+oms update --check         # Stable build: compare versions without installing
+oms update                 # Stable build: install a newer stable release
 oms module list            # list middleware modules + load status
 oms module check <path>    # validate one module (middleware or engine)
 oms module new @me/guard --kind middleware --language go --hooks tool.before_execute
@@ -31,14 +31,17 @@ oms module build guard/manifest.toml
 Running `oms` (or `oms resume`) opens the interactive terminal UI in the
 current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 
-Interactive sessions run inline on the main terminal screen without mouse
-capture. Finalized turns scroll into the terminal's native scrollback, while
-the prompt and status stay repainted in place at the bottom. Scroll, search,
-and select text natively with your terminal; use `/copy` to copy the entire
-last reply. Local clipboard tools confirm writes; over SSH (or without a local
-tool), OMS sends OSC 52, which your terminal must allow. Temporary views such
-as `Ctrl+O`, `/resume`, and `/login` briefly borrow the alternate screen and
-return to the main screen when closed.
+Interactive chat uses the alternate screen. The conversation scrolls above a
+fixed composer and status. Use the wheel or Page Up / Page Down to read older
+output without losing your place as replies arrive; Ctrl+End returns to live
+output. Drag with the left mouse button to select transcript text or part of
+your draft; releasing the button copies the highlighted text. Soft wraps
+and the transcript gutter are not copied. To turn off automatic copying, set
+`copy_on_select = "never"` in the `[runtime.tui]` section of the global config.
+Exiting restores the previous shell screen and scrollback.
+Use `oms --classic` to run inline instead, with native terminal search and text
+selection. In either mode, `/copy` copies the last reply. Over SSH or without a
+local clipboard tool, this uses OSC 52, which the terminal must allow.
 
 When you approve a plan containing top-level numbered steps or Markdown task
 items, OMS shows a compact checklist. Numbered steps start pending. Explicit
@@ -81,7 +84,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Enter` | Submit prompt (or insert newline if the line ends with `\`) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
-| `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
+| `Shift+Tab` | Live mode switching requires the built-in engine. From `workspace-write`, visit `read-only`, then Plan if available. Cancel explicitly with `/plan cancel` to restore the previous mode. The next shortcut requests `workspace-write` from `read-only`, or `read-only` from `workspace-write`. The shortcut can leave `full-access`, never enter it. |
 | `Ctrl+L` | Open the sign-in picker when available, preserving the draft |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+T` | Collapse or expand the current task checklist above the composer. Its count reflects explicit step states, including reopened work, not an estimate from tool activity. |
@@ -211,9 +214,32 @@ session expires. Set per-app limits or disconnect the app in
 Choose **API key** in `/login`, select a provider, check its endpoint and enter
 the key in the hidden field. OMS never asks for keys in a slash argument.
 Existing environment keys take priority and aren't copied into storage.
-Keychain builds use the OS credential store. Default Unix builds use the
-private (0600) `~/.sakana/credentials.json`; other builds and non-default
-config locations without a keychain use process memory only. To use an API key
+Keychain builds use the OS credential store. In the default OMS profile,
+ordinary Windows builds keep API keys in **Windows Credential Manager**;
+ordinary Unix builds use the private (0600) `~/.sakana/credentials.json`.
+If Windows cannot store a key (including a key over 1,280 ASCII characters), the
+picker offers to use it in this process only. Cancel leaves the current login
+alone; choosing temporary use does not replace a previously saved key.
+If Windows temporarily cannot read a saved key, restore access and retry
+`/login` for that provider with the field blank. If this process has not yet established the saved key's state, a read failure
+prevents it from overwriting that copy. If OMS exits during a rotation, Windows
+may already have saved the replacement before the success message appears.
+When unsure, restart and explicitly enter the intended key via `/login` before
+sending a prompt.
+
+To identify the local entry, open `/login`, select the exact provider and
+endpoint, and note the full **Windows Credential Manager target (if saved)**
+shown below the key field. You can press Esc without changing anything.
+In **Credential Manager → Windows Credentials → Generic Credentials**, remove
+only the entry matching that full target; hashes distinguish profiles and
+endpoints. If you cannot match it, do not guess. Removing the entry prevents
+future OMS processes from loading that saved copy. Quit all OMS processes that already loaded it;
+`/clear` starts a conversation, not a new process. To invalidate the key itself,
+revoke it at the provider. A separately configured environment key still applies.
+Older Windows builds kept typed keys in memory only: enter the key once after
+upgrading and use `/model` to choose it for new sessions. Changing conversations
+with `/clear` does not require login. Other builds and non-default config
+locations without the keychain feature use process memory only. To use an API key
 across restarts there, supply the provider's environment variable. OMS remembers
 only explicitly selected built-ins using empty files under
 `$SAKANA_HOME/enabled-providers/`. It never copies an environment key. Removing
@@ -273,20 +299,37 @@ Built-in [DeepSeek, OpenCode Go and Command Code GOAT](../docs/PROVIDER_PRESETS.
 
 ## Updates
 
-On an interactive release build, OMS checks its GitHub Releases metadata in the
+This section describes `main`; older binaries may not include channel queries or
+Nightly update protection. Check `oms update --help` for available options.
+
+On an interactive Stable release build, OMS checks its GitHub Releases metadata in the
 background. Choose **Update now** to run the manual updater, **Skip for now**
 (or Esc) to continue, or **Skip this version** to remember only the offered
 release across workspaces. Typing before the check finishes takes precedence.
 If the full offer no longer fits after a resize, OMS skips it for this launch.
 Navigation and confirmation wait for the picker to repaint after a resize;
 if the offer hasn't displayed at all, keys still go to the chat composer.
-There is no startup check for source builds, headless/JSON output, non-terminal
-input/output or `--deny-network`.
+There is no startup check for Nightly-stamped builds, source builds, headless/JSON
+output, non-terminal input/output or `--deny-network`.
 
-For a [prebuilt installation](../README.md#install), run `oms update --check`
+For a [prebuilt Stable installation](../README.md#install), run `oms update --check`
 to compare versions without downloading the archive. Run `oms update` to
 install a newer stable release. OMS verifies the archive checksum and
-replaces only the running `oms` binary. Restart open sessions to switch.
+replaces only the running `oms` binary. Restart open sessions to use the new version.
+
+On a Nightly-stamped build, plain `oms update --check` reports the installed build
+without a remote lookup. Plain `oms update` refuses to install an update rather
+than switching to Stable.
+
+To inspect either channel from a release-stamped build:
+
+```sh
+oms update --check --channel stable
+oms update --check --channel nightly
+```
+
+These commands fetch release metadata only. They do not download an archive,
+verify the installed channel, switch channels, or save a channel preference.
 
 Stable releases use plain `vMAJOR.MINOR.PATCH` tags. For a fix, increment the
 patch number (for example, `v0.2.3` to `v0.2.4`). New tags with a suffix such
@@ -300,8 +343,9 @@ For Cargo installations, rerun the original build command, for example:
 cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode
 ```
 
-On source builds, both update commands print a rebuild hint without
-contacting GitHub or replacing the binary.
+On source builds, plain `oms update` and `oms update --check` print a rebuild
+hint. Explicit `--channel` queries are unavailable. None of these commands
+contacts GitHub or replaces the binary on a source build.
 
 ## Build
 

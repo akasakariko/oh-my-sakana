@@ -85,6 +85,7 @@ pub async fn run_turn(
     cancel: &CancellationToken,
 ) {
     session.begin_turn(id, input.text()).await;
+    let tail_start = session.begin_tail_observation();
     session.record(Message::user_from_input(input));
 
     // Off once compaction can't get under the limit, so steps aren't all re-summarized.
@@ -171,6 +172,7 @@ pub async fn run_turn(
         session.finish_turn_aborted(id).await;
     } else {
         session.finish_turn_completed(id).await;
+        session.complete_tail_observation(tail_start, cancel);
     }
 }
 

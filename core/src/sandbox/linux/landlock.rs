@@ -86,7 +86,7 @@ fn grants(policy: &Policy, home: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) 
         }
     };
     let write = policy.writable_paths().unwrap_or_else(|| root.to_vec());
-    (read, write)
+    (read, excluding(&write, &secrets))
 }
 
 /// `roots` minus `excluded`. A grant covers a whole hierarchy and cannot be
@@ -97,10 +97,21 @@ fn grants(policy: &Policy, home: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) 
 /// get no grant: access through one is checked at its target. A directory
 /// that cannot be listed yields no grants, failing closed.
 fn excluding(roots: &[PathBuf], excluded: &[PathBuf]) -> Vec<PathBuf> {
-    let excluded: Vec<PathBuf> = excluded
+    // Keep a reserved name even before its file exists. Otherwise a grant
+    // to its whole parent would cover entries created later in the process.
+    // If a component cannot be resolved (e.g. an ordinary file where a
+    // provider directory was expected), deny the nearest resolvable ancestor.
+    // Unrelated project roots stay usable without granting the uncertain path.
+    let Some(excluded) = excluded
         .iter()
-        .filter_map(|path| path.canonicalize().ok())
-        .collect();
+        .map(|path| {
+            path.ancestors()
+                .find_map(crate::pathutils::resolve_symlinks)
+        })
+        .collect::<Option<Vec<PathBuf>>>()
+    else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for root in roots.iter().filter_map(|root| root.canonicalize().ok()) {
         if !excluded.iter().any(|path| root.starts_with(path)) {
@@ -163,10 +174,42 @@ mod tests {
     #[test]
     fn nothing_to_exclude_grants_the_root_whole() {
         let (_dir, root) = tree();
-        assert_eq!(
-            excluding(std::slice::from_ref(&root), &[root.join("missing")]),
-            [root]
+        assert_eq!(excluding(std::slice::from_ref(&root), &[]), [root]);
+    }
+
+    #[test]
+    fn credential_floor_keeps_both_grant_sets_clear() {
+        let (_dir, home) = tree();
+        let store = home.join(".ssh");
+        std::fs::create_dir_all(&store).unwrap();
+        let work = home.join("project");
+        std::fs::create_dir_all(&work).unwrap();
+        let (reads, writes) = grants(&Policy::workspace_write([home.clone()]), Some(&home));
+        for rules in [&reads, &writes] {
+            for reserved in [
+                &store,
+                &home.join(".codex/auth.json"),
+                &home.join(".config/Claude/claude_desktop_config.json"),
+                &home.join(".local/share/opencode/opencode.db-wal"),
+                &home.join("oauth.json"),
+            ] {
+                assert!(!rules.iter().any(|grant| reserved.starts_with(grant)));
+            }
+            assert!(rules.iter().any(|grant| work.starts_with(grant)));
+        }
+    }
+
+    #[test]
+    fn credential_floor_keeps_unrelated_regular_siblings_usable() {
+        let (_dir, home) = tree();
+        let ordinary = home.join("b");
+        let non_directory = home.join("a/keep");
+        let grants = excluding(
+            std::slice::from_ref(&home),
+            &[non_directory.join("reserved")],
         );
+        assert!(grants.contains(&ordinary));
+        assert!(!grants.iter().any(|grant| non_directory.starts_with(grant)));
     }
 
     #[test]

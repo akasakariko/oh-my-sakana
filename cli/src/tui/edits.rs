@@ -89,6 +89,13 @@ impl File {
 
 // File names, hunk labels and code are text, never terminal instructions.
 pub(super) fn literal(s: &str) -> String {
+    literal_with_tabs(s, |_, _| {})
+}
+
+pub(super) fn literal_with_tabs(
+    s: &str,
+    tab: impl FnMut(std::ops::Range<usize>, std::ops::Range<usize>),
+) -> String {
     let mut clean = String::with_capacity(s.len());
     for c in s.chars() {
         clean.push(if c.is_control() && c != '\t' {
@@ -97,7 +104,7 @@ pub(super) fn literal(s: &str) -> String {
             c
         });
     }
-    ui::printable(&clean)
+    ui::printable_with_tabs(&clean, tab)
 }
 
 /// Closed cards need only a label. Avoid aligning the same unseen edit on

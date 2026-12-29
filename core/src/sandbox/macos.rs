@@ -16,8 +16,9 @@ pub fn confine(
     _cwd: &Path,
     program: &str,
 ) -> anyhow::Result<Command> {
+    let home = super::confined_credential_home(home)?;
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    cmd.arg("-p").arg(profile(policy, home)).arg(program);
+    cmd.arg("-p").arg(profile(policy, Some(home))).arg(program);
     Ok(cmd)
 }
 
@@ -47,7 +48,7 @@ fn profile(policy: &Policy, home: Option<&Path>) -> String {
     // A trap file only protects the repository while `.git` is the directory
     // the trap names. Renaming it away is an unlink of the entry itself, which
     // `file-write*` above does not cover.
-    for path in policy.unlink_denied_paths() {
+    for path in policy.unlink_denied_paths(home) {
         let _ = writeln!(
             p,
             "(deny file-write-unlink (literal {}))",
@@ -71,7 +72,9 @@ fn profile(policy: &Policy, home: Option<&Path>) -> String {
         None => {}
     }
     for path in policy.secret_paths(home) {
-        let _ = writeln!(p, "(deny file-read* (subpath {}))", sbpl_string(&path));
+        let at = sbpl_string(&path);
+        let _ = writeln!(p, "(deny file-read* (subpath {at}))");
+        let _ = writeln!(p, "(deny file-write* (subpath {at}))");
     }
     p
 }
@@ -125,7 +128,8 @@ mod tests {
 
     #[test]
     fn confine_runs_the_program_under_sandbox_exec() {
-        let cmd = confine(&ws(), None, Path::new("/"), "bash").unwrap();
+        let fake = tempfile::tempdir().unwrap();
+        let cmd = confine(&ws(), Some(fake.path()), fake.path(), "bash").unwrap();
         let cmd = cmd.as_std();
         assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
         let args: Vec<_> = cmd.get_args().collect();
@@ -174,6 +178,27 @@ mod tests {
                 floor > exempt,
                 "floor must be emitted last ({write_mode:?})"
             );
+        }
+    }
+
+    #[test]
+    fn macos_credential_floor_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let policy = Policy::workspace_write([home.clone()]);
+        let profile = profile(&policy, Some(&home));
+        for name in [
+            ".ssh",
+            ".codex/auth.json",
+            ".dsh",
+            ".config/Claude/claude_desktop_config.json",
+            ".local/share/opencode/opencode.db-wal",
+            "oauth.json",
+            "Library/Application Support/Claude/claude_desktop_config.json",
+        ] {
+            let at = sbpl_string(&home.join(name));
+            assert!(profile.contains(&format!("(deny file-read* (subpath {at}))")));
+            assert!(profile.contains(&format!("(deny file-write* (subpath {at}))")));
         }
     }
 

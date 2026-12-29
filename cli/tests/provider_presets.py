@@ -6,12 +6,10 @@ the known provider hosts. It does not forward connections or modify the system C
 """
 from contextlib import contextmanager
 import errno
-import fcntl
 import http.server
 import json
 import os
 from pathlib import Path
-import pty
 import secrets
 import select
 import signal
@@ -20,9 +18,10 @@ import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
+
+from inline_grid import SynchronizedRows
 
 # host: config ID, key variable, catalog path, inference path, canned catalog
 SERVICES = {
@@ -162,6 +161,10 @@ def ephemeral_tls(root, hosts=SERVICES):
 
 @contextmanager
 def tui(binary, args, env, work, fixture):
+    import fcntl
+    import pty
+    import termios
+
     pid, master = pty.fork()
     if not pid:
         os.chdir(work)
@@ -245,8 +248,15 @@ def exercise(binary, root, fixture):
         pick("GO/kiMi", "kimi-k3", "max")
         enter("second fixture turn")
         wait(lambda: b"answer-kimi-k3" in screen, "OpenCode Go")
+        before_learn = len(fixture.posts)
+        submitted_at = len(screen)
         enter("/learn fixture rule")
-        wait(lambda: b"No new reusable lesson found" in screen, "OpenCode Go auxiliary request")
+        notice = "No new reusable lesson found. Nothing was saved."
+        frames = SynchronizedRows(screen, 36, 132)
+        wait(lambda: notice in frames.changed_after(submitted_at), "OpenCode Go auxiliary request")
+        learned, = fixture.posts[before_learn:]
+        assert learned[0] == "opencode-go" and learned[1]["model"] == "kimi-k3"
+        assert learned[1]["stream"] and not learned[1].get("tools")
         pick("MiMo", "mimo-v2.6-flash", None)
         enter("provider-default fixture turn")
         wait(lambda: b"answer-mimo-v2.6-flash" in screen, "no effort on Go request")

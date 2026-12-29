@@ -8,9 +8,9 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use super::benchmark::{
-    compare_single_vs_swarm, AgentSingleAgentRunner, BenchmarkCase, SingleAgentRunner,
-};
+#[cfg(target_os = "linux")]
+use super::benchmark::BenchmarkCase;
+use super::benchmark::{compare_single_vs_swarm, AgentSingleAgentRunner, SingleAgentRunner};
 use super::board::{BoardEntryKind, MessageBoard};
 use super::config::{
     parse_swarm_slash_args, resolve_limits, resolve_role_assignments_with_providers, ModelPricing,
@@ -19,16 +19,14 @@ use super::config::{
 };
 use super::events::{
     CheckRecord, CheckStatus, FindingSeverity, PlannedCheck, PlannedTask, ReviewFinding,
-    ReviewVerdict, SwarmEvent, SwarmOutcome, SwarmPlan, TaskStatus,
+    ReviewVerdict, SwarmEvent, SwarmOutcome, SwarmPlan, TaskStatus, WorkerState,
 };
 use super::orchestrator::{
     run_swarm_to_completion, start_swarm_with_backend, AgentSwarmBackend, BackendError, BoxFuture,
     CallUsage, PlanOutput, ReviewInput, ReviewOutput, StepError, SwarmBackend, SwarmRequest,
     VerifyOutput, WorkerInput, WorkerOutput,
 };
-#[cfg(unix)]
-use super::workspace::WorkspaceSnapshot;
-use super::workspace::WriteCoordinator;
+use super::workspace::{WorkspaceSnapshot, WriteCoordinator};
 use crate::client::mock::completion_response;
 use crate::client::LlmClient;
 use crate::policy::Policy;
@@ -37,10 +35,15 @@ use crate::providers::Provider;
 fn default_assignments(model: &str) -> ResolvedAssignments {
     let mut roles = BTreeMap::new();
     for role in SwarmRole::ALL {
+        if role == SwarmRole::Verifier {
+            roles.insert(role, RoleAssignment::local_checks());
+            continue;
+        }
         roles.insert(
             role,
             RoleAssignment {
                 role,
+                execution_kind: super::RoleExecutionKind::Model,
                 provider_id: "local".to_owned(),
                 model_slug: model.to_owned(),
                 reference: model.to_owned(),
@@ -77,6 +80,7 @@ struct RepairScenarioBackend {
     verify_calls: AtomicU32,
     saw_worker_conclusion_in_review: Mutex<bool>,
     saw_current_round_check_in_review: Mutex<bool>,
+    repair_abort: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
 }
 
 impl RepairScenarioBackend {
@@ -86,6 +90,7 @@ impl RepairScenarioBackend {
             verify_calls: AtomicU32::new(0),
             saw_worker_conclusion_in_review: Mutex::new(false),
             saw_current_round_check_in_review: Mutex::new(false),
+            repair_abort: None,
         }
     }
 }
@@ -118,6 +123,7 @@ impl SwarmBackend for RepairScenarioBackend {
                     input_tokens: 100,
                     output_tokens: 50,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -130,6 +136,13 @@ impl SwarmBackend for RepairScenarioBackend {
         _cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<WorkerOutput, StepError>> {
         Box::pin(async move {
+            if let Some((entered, release)) =
+                self.repair_abort.as_ref().filter(|_| input.round == 2)
+            {
+                entered.notify_one();
+                release.notified().await;
+                return Err(BackendError::Blocked("round two worker cannot finish".into()).into());
+            }
             let content = if input.round == 1 {
                 "pub fn persist() -> bool { false }\n"
             } else {
@@ -147,6 +160,7 @@ impl SwarmBackend for RepairScenarioBackend {
                     input_tokens: 200,
                     output_tokens: 100,
                     cached_input_tokens: 20,
+                    ..Default::default()
                 },
             })
         })
@@ -195,6 +209,7 @@ impl SwarmBackend for RepairScenarioBackend {
                     input_tokens: 150,
                     output_tokens: 60,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -252,8 +267,52 @@ async fn bad_first_patch_repaired_after_fresh_review_and_verified() {
     .unwrap();
     let (report, events) = run_swarm_to_completion(handle).await.unwrap();
 
+    fn assert_local_checks(value: &serde_json::Value) {
+        assert_eq!(value["execution_kind"], "local_checks");
+        for model_field in ["provider_id", "model_slug", "model", "effort", "reference"] {
+            assert!(value.get(model_field).is_none(), "unexpected {model_field}");
+        }
+    }
+    let structured_report = serde_json::to_value(&report).unwrap();
+    assert_local_checks(&structured_report["assignments"]["roles"]["verifier"]);
+    assert!(structured_report["usage"]["by_role"]
+        .get("verifier")
+        .is_none());
+    assert_eq!(
+        structured_report["assignments"]["session_model"],
+        "test-model"
+    );
+    assert_eq!(
+        structured_report["assignments"]["roles"]["worker"]["model_slug"],
+        "test-model"
+    );
+    assert!(structured_report["assignments"]["roles"]["worker"]
+        .get("execution_kind")
+        .is_none());
+    assert!(events.iter().any(|event| {
+        if !matches!(event, SwarmEvent::WorkerUpdated { worker } if worker.role == SwarmRole::Verifier) { return false; }
+        let json = serde_json::to_value(event).unwrap();
+        assert_local_checks(&json["worker"]);
+        assert_eq!(json["worker"]["usage"]["requests"], 0);
+        true
+    }));
+    for event in &events {
+        let json = serde_json::to_value(event).unwrap();
+        if matches!(event, SwarmEvent::Started { .. }) {
+            assert_local_checks(&json["assignments"]["roles"]["verifier"]);
+        } else if matches!(event, SwarmEvent::Finished { .. }) {
+            assert_local_checks(&json["report"]["assignments"]["roles"]["verifier"]);
+        } else {
+            continue;
+        }
+        assert_eq!(serde_json::from_value::<SwarmEvent>(json).unwrap(), *event);
+    }
+
     assert_eq!(report.outcome, SwarmOutcome::Verified);
     assert_eq!(report.rounds_completed, 2);
+    assert_eq!(report.last_reviewed_round, Some(2));
+    assert_eq!(report.checks.len(), 1);
+    assert_eq!(report.checks[0].status, CheckStatus::Passed);
     assert_eq!(backend.review_calls.load(Ordering::Relaxed), 2);
     assert_eq!(backend.verify_calls.load(Ordering::Relaxed), 2);
     assert!(*backend.saw_current_round_check_in_review.lock().unwrap());
@@ -266,11 +325,101 @@ async fn bad_first_patch_repaired_after_fresh_review_and_verified() {
     assert_eq!(report.usage.total_tokens, 150 + 300 + 210 + 300 + 210);
 }
 
+#[tokio::test]
+async fn aborted_generic_repair_keeps_historical_review_without_reusing_checks() {
+    for cancelled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth.rs"),
+            "pub fn persist() -> bool { false }\n",
+        )
+        .unwrap();
+        let backend = Arc::new(RepairScenarioBackend {
+            repair_abort: Some((tokio::sync::Notify::new(), tokio::sync::Notify::new())),
+            ..RepairScenarioBackend::new()
+        });
+        let mut handle = start_swarm_with_backend(
+            base_request(dir.path(), "inert aborted repair"),
+            SwarmPreset::Balanced,
+            SwarmPreset::Balanced.default_limits(),
+            default_assignments("test-model"),
+            Arc::clone(&backend) as Arc<dyn SwarmBackend>,
+        )
+        .unwrap();
+        let (entered, release) = backend.repair_abort.as_ref().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let live = handle.snapshot();
+        assert!(live.active);
+        assert_eq!(live.round, 2);
+        assert!(live.checks.is_empty());
+        assert_eq!(live.last_reviewed_round, Some(1));
+        assert_eq!(live.findings.len(), 1);
+        if cancelled {
+            handle.stop();
+        }
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), handle.reap())
+            .await
+            .unwrap()
+            .unwrap();
+        let snap = handle.snapshot();
+        let (report, events) = run_swarm_to_completion(handle).await.unwrap();
+        if cancelled {
+            assert_eq!(report.outcome, SwarmOutcome::Cancelled);
+        } else {
+            assert!(matches!(report.outcome, SwarmOutcome::Blocked { .. }));
+        }
+        assert_eq!(report.rounds_completed, 2);
+        assert_eq!(report.last_reviewed_round, Some(1));
+        assert!(report.checks.is_empty());
+        assert_eq!(report.unresolved_findings, live.findings);
+        assert_eq!(snap.checks, report.checks);
+        assert_eq!(snap.last_reviewed_round, report.last_reviewed_round);
+        assert_eq!(snap.findings, report.unresolved_findings);
+        assert_eq!(snap.report.as_ref(), Some(&report));
+        assert_eq!(backend.verify_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.review_calls.load(Ordering::Relaxed), 1);
+        assert!(events.iter().any(|e| matches!(e, SwarmEvent::CheckCompleted {round:1,check} if check.status == CheckStatus::Failed)));
+        assert!(events.iter().any(|e| matches!(e, SwarmEvent::ReviewCompleted {round:1, verdict} if verdict.has_blocking_findings())));
+        assert!(events.iter().all(|e| !matches!(
+            e,
+            SwarmEvent::CheckCompleted { round: 2, .. }
+                | SwarmEvent::ReviewCompleted { round: 2, .. }
+        )));
+        assert!(report
+            .board_entries
+            .iter()
+            .any(|entry| entry.round == 1 && entry.kind == BoardEntryKind::VerificationFailed));
+        assert!(report
+            .board_entries
+            .iter()
+            .any(|entry| entry.round == 1 && entry.kind == BoardEntryKind::ReviewFinding));
+        let shown = report.render_text();
+        assert!(
+            shown.contains("Round 2 review: no completed review recorded (last review: round 1)")
+        );
+        assert!(shown.contains("Unresolved findings (1, last review: round 1)"));
+        assert!(shown.contains("Round 2 verification checks: none executed"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["last_reviewed_round"], 1);
+        // Older consumers can still read all old fields; old reports loaded into
+        // new code cannot acquire a fresh review from absent provenance.
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("last_reviewed_round");
+        let old: super::SwarmReport = serde_json::from_value(old).unwrap();
+        assert_eq!(old.last_reviewed_round, None);
+        assert!(old.render_text().contains("review round unknown"));
+    }
+}
+
 struct VoteAloneBackend {
     always_approve: bool,
     check_status: CheckStatus,
     fail_first_check_only: bool,
     empty_checks: bool,
+    review_calls: AtomicU32,
     verify_calls: AtomicU32,
 }
 
@@ -307,6 +456,7 @@ impl SwarmBackend for VoteAloneBackend {
                     input_tokens: 10,
                     output_tokens: 10,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -327,6 +477,7 @@ impl SwarmBackend for VoteAloneBackend {
                     input_tokens: 10,
                     output_tokens: 10,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -339,6 +490,7 @@ impl SwarmBackend for VoteAloneBackend {
         _cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ReviewOutput, StepError>> {
         Box::pin(async move {
+            self.review_calls.fetch_add(1, Ordering::Relaxed);
             Ok(ReviewOutput {
                 verdict: ReviewVerdict {
                     approved: self.always_approve,
@@ -349,6 +501,7 @@ impl SwarmBackend for VoteAloneBackend {
                     input_tokens: 10,
                     output_tokens: 10,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -394,6 +547,7 @@ async fn failed_blocked_or_missing_checks_override_reviewer_approval() {
         check_status: CheckStatus::Failed,
         fail_first_check_only: true,
         empty_checks: false,
+        review_calls: AtomicU32::new(0),
         verify_calls: AtomicU32::new(0),
     });
     let handle = start_swarm_with_backend(
@@ -419,6 +573,7 @@ async fn failed_blocked_or_missing_checks_override_reviewer_approval() {
         check_status: CheckStatus::Blocked,
         fail_first_check_only: false,
         empty_checks: false,
+        review_calls: AtomicU32::new(0),
         verify_calls: AtomicU32::new(0),
     });
     let handle2 = start_swarm_with_backend(
@@ -429,8 +584,24 @@ async fn failed_blocked_or_missing_checks_override_reviewer_approval() {
         blocked_backend,
     )
     .unwrap();
-    let (report2, _) = run_swarm_to_completion(handle2).await.unwrap();
-    assert!(matches!(report2.outcome, SwarmOutcome::Blocked { .. }));
+    let (report2, events2) = run_swarm_to_completion(handle2).await.unwrap();
+    assert!(
+        matches!(&report2.outcome, SwarmOutcome::Blocked { reason } if reason.contains("cargo test"))
+    );
+    assert_eq!(report2.checks[0].status, CheckStatus::Blocked);
+    let last_verifier = events2.iter().rev().find_map(|event| {
+        let SwarmEvent::WorkerUpdated { worker } = event else {
+            return None;
+        };
+        (worker.role == SwarmRole::Verifier).then_some(worker.state)
+    });
+    assert_eq!(last_verifier, Some(WorkerState::Blocked));
+    assert!(!events2.iter().any(|event| matches!(event,
+        SwarmEvent::WorkerUpdated { worker } if worker.role == SwarmRole::Verifier && worker.state == WorkerState::Done
+    )));
+    assert!(!events2
+        .iter()
+        .any(|e| matches!(e, SwarmEvent::ReviewCompleted { .. })));
 
     // Empty checks fail fast after planning without mutating disk.
     let dir3 = tempfile::tempdir().unwrap();
@@ -439,6 +610,7 @@ async fn failed_blocked_or_missing_checks_override_reviewer_approval() {
         check_status: CheckStatus::Passed,
         fail_first_check_only: false,
         empty_checks: true,
+        review_calls: AtomicU32::new(0),
         verify_calls: AtomicU32::new(0),
     });
     let handle3 = start_swarm_with_backend(
@@ -452,6 +624,358 @@ async fn failed_blocked_or_missing_checks_override_reviewer_approval() {
     let (report3, _) = run_swarm_to_completion(handle3).await.unwrap();
     assert!(matches!(report3.outcome, SwarmOutcome::Blocked { .. }));
     assert!(!dir3.path().join("a.txt").exists());
+}
+
+#[tokio::test]
+async fn a_skipped_required_check_preserves_evidence_and_never_calls_the_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(VoteAloneBackend {
+        always_approve: true,
+        check_status: CheckStatus::Skipped,
+        fail_first_check_only: false,
+        empty_checks: false,
+        review_calls: AtomicU32::new(0),
+        verify_calls: AtomicU32::new(0),
+    });
+    let handle = start_swarm_with_backend(
+        base_request(dir.path(), "a required check was skipped"),
+        SwarmPreset::Eco,
+        SwarmPreset::Eco.default_limits(),
+        default_assignments("fixture"),
+        Arc::clone(&backend) as Arc<dyn SwarmBackend>,
+    )
+    .unwrap();
+    let (report, events) = run_swarm_to_completion(handle).await.unwrap();
+    assert!(
+        matches!(report.outcome, SwarmOutcome::Blocked { ref reason } if reason.contains("'cargo test' skipped"))
+    );
+    assert_eq!(report.checks.len(), 1);
+    assert_eq!(report.checks[0].status, CheckStatus::Skipped);
+    assert_eq!(backend.verify_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(backend.review_calls.load(Ordering::Relaxed), 0);
+    assert!(report
+        .board_entries
+        .iter()
+        .any(|e| e.kind == BoardEntryKind::VerificationBlocked && e.summary.contains("(skipped)")));
+    assert!(events.iter().any(|e| matches!(e, SwarmEvent::WorkerUpdated {worker} if worker.role == SwarmRole::Verifier && worker.state == WorkerState::Blocked)));
+    assert!(!events.iter().any(|e| matches!(e, SwarmEvent::WorkerUpdated {worker} if worker.role == SwarmRole::Verifier && worker.state == WorkerState::Done)));
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, SwarmEvent::ReviewCompleted { .. })));
+}
+
+// No model, shell, or writes. Each actual worker entry tells the test which
+// task arrived and waits for an explicit release, never a timing assumption.
+#[derive(Debug)]
+enum FixtureExit {
+    Return,
+    Panic,
+    Error(BackendError),
+    HoldCleanup {
+        armed: tokio::sync::oneshot::Sender<()>,
+        draining: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    },
+}
+
+struct HeldAnalysisBackend {
+    overlap: bool,
+    tasks: usize,
+    started:
+        tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<FixtureExit>)>,
+}
+
+impl SwarmBackend for HeldAnalysisBackend {
+    fn plan<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Path,
+        _: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<PlanOutput, StepError>> {
+        Box::pin(async {
+            let tasks = ["alpha", "beta", "gamma"]
+                .into_iter()
+                .take(self.tasks)
+                .map(|name| PlannedTask {
+                    id: name.into(),
+                    worker_name: name.into(),
+                    title: name.into(),
+                    instructions: "inspect".into(),
+                    context_files: vec![],
+                    owned_files: vec![if self.overlap { "shared" } else { name }.into()],
+                })
+                .collect();
+            Ok(PlanOutput {
+                plan: SwarmPlan {
+                    summary: "inspect".into(),
+                    tasks,
+                    checks: vec![PlannedCheck {
+                        name: "inert".into(),
+                        command: "check fixture".into(),
+                    }],
+                },
+                usage: CallUsage::default(),
+            })
+        })
+    }
+    fn run_worker<'a>(
+        &'a self,
+        input: WorkerInput,
+        _: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<WorkerOutput, StepError>> {
+        Box::pin(async move {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            self.started
+                .send((input.task.worker_name, release))
+                .unwrap();
+            tokio::select! {
+                () = cancel.cancelled() => Err(BackendError::Cancelled.into()),
+                res = wait => match res.unwrap() {
+                    FixtureExit::Return => Ok(WorkerOutput { summary: "Analysis only; no file changed".into(), ..WorkerOutput::default() }),
+                    FixtureExit::Panic => panic!("inert synthetic worker panic"),
+                    FixtureExit::Error(kind) => Err(kind.into()),
+                    FixtureExit::HoldCleanup { armed, draining, release } => {
+                        armed.send(()).unwrap();
+                        cancel.cancelled().await;
+                        draining.send(()).unwrap();
+                        release.await.unwrap();
+                        Err(BackendError::Cancelled.into())
+                    }
+                }
+            }
+        })
+    }
+    fn review<'a>(
+        &'a self,
+        _: ReviewInput,
+        _: &'a Path,
+        _: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ReviewOutput, StepError>> {
+        Box::pin(async {
+            Ok(ReviewOutput {
+                verdict: ReviewVerdict {
+                    approved: true,
+                    summary: "fixture unchanged".into(),
+                    findings: vec![],
+                },
+                usage: CallUsage::default(),
+            })
+        })
+    }
+    fn verify_check<'a>(
+        &'a self,
+        check: &'a PlannedCheck,
+        _: &'a Path,
+        _: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<VerifyOutput, StepError>> {
+        Box::pin(async move {
+            Ok(VerifyOutput {
+                check: CheckRecord {
+                    name: check.name.clone(),
+                    command: check.command.clone(),
+                    status: CheckStatus::Passed,
+                    exit_code: Some(0),
+                    output: "fixture unchanged".into(),
+                    duration_ms: 0,
+                },
+                usage: CallUsage::default(),
+            })
+        })
+    }
+}
+
+async fn observe_held_worker(agents: usize, overlap: bool, stop: bool) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let mut handle = start_swarm_with_backend(base_request(dir.path(), "inspect"), SwarmPreset::Eco,
+            PresetLimits { max_agents: agents, max_rounds: 1, token_budget: 1_000 }, default_assignments("offline"),
+            Arc::new(HeldAnalysisBackend { overlap, tasks: 2, started: tx })).unwrap();
+        let (first, release) = entered.recv().await.unwrap();
+        let other = if first == "alpha" { "beta" } else { "alpha" };
+        if overlap {
+            loop {
+                if matches!(handle.events.recv().await.unwrap(), SwarmEvent::WriteConflictSerialized { waiting_worker, .. } if waiting_worker == other) { break; }
+            }
+        }
+        let snap = handle.snapshot();
+        assert_eq!(snap.tasks.iter().find(|t| t.assigned_to == first).unwrap().status, TaskStatus::Running);
+        assert_eq!(snap.tasks.iter().find(|t| t.assigned_to == other).unwrap().status, TaskStatus::Pending);
+        assert_eq!(snap.roster.iter().find(|w| w.name == first).unwrap().state, WorkerState::Working);
+        assert_eq!(snap.roster.iter().find(|w| w.name == other).unwrap().state, WorkerState::Waiting);
+        if stop {
+            handle.stop();
+            let (report, events) = run_swarm_to_completion(handle).await.unwrap();
+            assert_eq!(report.outcome, SwarmOutcome::Cancelled);
+            assert!(!events.iter().any(|evt| matches!(evt, SwarmEvent::TaskUpdated { task } if task.assigned_to == other && task.status == TaskStatus::Running)));
+            assert!(entered.try_recv().is_err());
+            drop(release);
+        } else {
+            release.send(FixtureExit::Return).unwrap();
+            let (second, release_second) = entered.recv().await.unwrap();
+            assert_eq!(second, other);
+            let snap = handle.snapshot();
+            assert_eq!(snap.tasks.iter().find(|t| t.assigned_to == first).unwrap().status, TaskStatus::Completed);
+            assert_eq!(snap.tasks.iter().find(|t| t.assigned_to == second).unwrap().status, TaskStatus::Running);
+            release_second.send(FixtureExit::Return).unwrap();
+            let (report, _) = run_swarm_to_completion(handle).await.unwrap();
+            assert_eq!(report.outcome, SwarmOutcome::Verified);
+            assert!(report.board_entries.iter().all(|entry| entry.kind != BoardEntryKind::PatchApplied));
+            assert_eq!(report.board_entries.iter().filter(|entry| entry.kind == BoardEntryKind::TaskCompleted).count(), 2);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }).await.expect("worker gate failed to progress");
+}
+
+#[tokio::test]
+async fn panicking_worker_gets_its_own_blocked_terminal_state_and_other_worker_is_cancelled() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let mut handle = start_swarm_with_backend(base_request(dir.path(), "inert panic fixture"), SwarmPreset::Eco,
+            PresetLimits { max_agents: 1, max_rounds: 1, token_budget: 1_000 }, default_assignments("fixture"),
+            Arc::new(HeldAnalysisBackend { overlap: false, tasks: 3, started: tx })).unwrap();
+        let (finished_worker, first) = entered.recv().await.unwrap();
+        first.send(FixtureExit::Return).unwrap();
+        let (failed_worker, second) = entered.recv().await.unwrap();
+        let prior = handle.snapshot();
+        assert!(prior.active);
+        assert_eq!(prior.tasks.iter().find(|t| t.assigned_to == finished_worker).unwrap().status, TaskStatus::Completed);
+        assert_eq!(prior.tasks.iter().find(|t| t.assigned_to == failed_worker).unwrap().status, TaskStatus::Running);
+        second.send(FixtureExit::Panic).unwrap();
+        handle.reap().await.unwrap();
+        let snap = handle.snapshot();
+        assert!(!snap.active);
+        assert!(matches!(snap.outcome, Some(SwarmOutcome::Blocked {ref reason}) if reason.contains("panicked")));
+        assert_eq!(snap.tasks.len(), 3);
+        for task in &snap.tasks {
+            let worker = snap.roster.iter().find(|w| w.name == task.assigned_to).unwrap();
+            if task.assigned_to == failed_worker {
+                assert_eq!(task.status, TaskStatus::Blocked);
+                assert_eq!(worker.state, WorkerState::Blocked);
+            } else if task.assigned_to == finished_worker {
+                assert_eq!(task, prior.tasks.iter().find(|t| t.assigned_to == finished_worker).unwrap());
+                assert_eq!(worker.state, WorkerState::Done);
+            } else {
+                assert_eq!(task.status, TaskStatus::Cancelled);
+                assert_eq!(worker.state, WorkerState::Cancelled);
+            }
+        }
+        let (report, events) = run_swarm_to_completion(handle).await.unwrap();
+        assert_eq!(report.tasks, snap.tasks);
+        assert!(events.iter().any(|e| matches!(e, SwarmEvent::TaskUpdated {task} if task.assigned_to == failed_worker && task.status == TaskStatus::Blocked)));
+        assert!(!events.iter().any(|e| matches!(e, SwarmEvent::ReviewCompleted {..})));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }).await.expect("worker pool must reap a panic and its peer");
+}
+
+#[tokio::test]
+async fn cancelled_phase_preserves_accepted_parallel_failure_while_peer_drains() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for blocked in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+            let mut handle = start_swarm_with_backend(
+                base_request(dir.path(), "inert peer cleanup"),
+                SwarmPreset::Eco,
+                PresetLimits {
+                    max_agents: 2,
+                    max_rounds: 1,
+                    token_budget: 100,
+                },
+                default_assignments("fixture"),
+                Arc::new(HeldAnalysisBackend {
+                    overlap: false,
+                    tasks: 2,
+                    started: tx,
+                }),
+            )
+            .unwrap();
+            let (failed, complete) = entered.recv().await.unwrap();
+            let (peer, hold) = entered.recv().await.unwrap();
+            let (armed, wait_armed) = tokio::sync::oneshot::channel();
+            let (draining, wait_draining) = tokio::sync::oneshot::channel();
+            let (release, wait_release) = tokio::sync::oneshot::channel();
+            hold.send(FixtureExit::HoldCleanup {
+                armed,
+                draining,
+                release: wait_release,
+            })
+            .unwrap();
+            wait_armed.await.unwrap();
+            let reason = "worker failed before the user stopped the run";
+            let error = if blocked {
+                BackendError::Blocked(reason.into())
+            } else {
+                BackendError::Failed(reason.into())
+            };
+            complete.send(FixtureExit::Error(error)).unwrap();
+            // The peer can begin draining only because the coordinator has
+            // accepted the *other* worker's failure and cancelled this round.
+            wait_draining.await.unwrap();
+            assert!(!handle.cancel_token().is_cancelled());
+            let before = handle.snapshot();
+            let accepted = before
+                .tasks
+                .iter()
+                .find(|t| t.assigned_to == failed)
+                .unwrap();
+            let expected = if blocked {
+                TaskStatus::Blocked
+            } else {
+                TaskStatus::Failed
+            };
+            assert_eq!(accepted.status, expected);
+            let accepted_reason = fixture_task_error_reason(reason, blocked);
+            assert_eq!(accepted.reason.as_deref(), Some(accepted_reason.as_str()));
+            handle.stop();
+            release.send(()).unwrap();
+            handle.reap().await.unwrap();
+            let after = handle.snapshot();
+            assert_eq!(after.outcome, Some(SwarmOutcome::Cancelled));
+            assert!(!after.active);
+            assert!(after.tasks.contains(accepted));
+            let old_role = before.roster.iter().find(|w| w.name == failed).unwrap();
+            assert!(after.roster.contains(old_role));
+            assert_eq!(
+                after
+                    .tasks
+                    .iter()
+                    .find(|t| t.assigned_to == peer)
+                    .unwrap()
+                    .status,
+                TaskStatus::Cancelled
+            );
+            let (report, events) = run_swarm_to_completion(handle).await.unwrap();
+            assert_eq!(report.tasks, after.tasks);
+            let last_failed_task = events.iter().rev().find_map(|event| {
+                let SwarmEvent::TaskUpdated { task } = event else {
+                    return None;
+                };
+                (task.assigned_to == failed).then_some(task)
+            });
+            assert_eq!(last_failed_task, Some(accepted));
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    })
+    .await
+    .expect("accepted failure and held peer cleanup must terminate");
+}
+
+#[tokio::test]
+async fn single_slot_reports_only_the_admitted_worker_and_no_fabricated_patch() {
+    observe_held_worker(1, false, false).await;
+}
+
+#[tokio::test]
+async fn conflicting_file_lease_keeps_other_worker_queued() {
+    observe_held_worker(2, true, false).await;
+}
+
+#[tokio::test]
+async fn cancellation_never_promotes_a_queued_worker() {
+    observe_held_worker(1, false, true).await;
 }
 
 struct ConflictingWritesBackend {
@@ -497,6 +1021,7 @@ impl SwarmBackend for ConflictingWritesBackend {
                     input_tokens: 10,
                     output_tokens: 10,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -526,6 +1051,7 @@ impl SwarmBackend for ConflictingWritesBackend {
                     input_tokens: 10,
                     output_tokens: 10,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -548,6 +1074,7 @@ impl SwarmBackend for ConflictingWritesBackend {
                     input_tokens: 10,
                     output_tokens: 10,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -783,6 +1310,7 @@ impl SwarmBackend for ControlBackend {
                     input_tokens: 10,
                     output_tokens: 10,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -805,6 +1333,7 @@ impl SwarmBackend for ControlBackend {
                             input_tokens: 10,
                             output_tokens: 10,
                             cached_input_tokens: 0,
+                            ..Default::default()
                         },
                     })
                 }
@@ -821,6 +1350,7 @@ impl SwarmBackend for ControlBackend {
                         input_tokens: 500,
                         output_tokens: 500,
                         cached_input_tokens: 0,
+                        ..Default::default()
                     },
                 }),
                 ControlMode::QuotaExhausted => Err(StepError::new(
@@ -834,6 +1364,7 @@ impl SwarmBackend for ControlBackend {
                         input_tokens: 42,
                         output_tokens: 8,
                         cached_input_tokens: 0,
+                        ..Default::default()
                     },
                 )),
                 ControlMode::RecursiveAttempt => {
@@ -879,6 +1410,7 @@ impl SwarmBackend for ControlBackend {
                     input_tokens: 10,
                     output_tokens: 10,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             })
         })
@@ -1000,6 +1532,219 @@ async fn no_progress_cancellation_budget_quota_and_recursion_guards() {
 }
 
 #[test]
+fn every_preset_roundtrips_while_explicit_flags_win() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut config = SwarmUserConfig::default();
+    for (index, preset) in SwarmPreset::ALL.into_iter().enumerate() {
+        config
+            .set_preset_limits(
+                preset,
+                PresetLimits {
+                    max_agents: index + 1,
+                    max_rounds: 5,
+                    token_budget: 50_000 + index as u64,
+                },
+            )
+            .unwrap();
+    }
+    config.save(&path).unwrap();
+    let loaded = SwarmUserConfig::load(&path).unwrap();
+    assert_eq!(config, loaded);
+
+    for (index, preset) in SwarmPreset::ALL.into_iter().enumerate() {
+        let input = format!(
+            "--preset {} --rounds 7 --budget 20000 fixture task",
+            preset.as_str()
+        );
+        let SwarmSlashAction::Run { overrides, .. } = parse_swarm_slash_args(&input).unwrap()
+        else {
+            panic!("expected run intent");
+        };
+        let (selected, limits) = resolve_limits(&loaded, &overrides).unwrap();
+        assert_eq!(selected, preset);
+        assert_eq!(limits.max_agents, index + 1);
+        assert_eq!(limits.max_rounds, 7);
+        assert_eq!(limits.token_budget, 20_000);
+    }
+}
+
+#[test]
+fn slash_quoted_run_options_leave_the_task_verbatim() {
+    let task = "fix user's  JSON: {\"two words\": \"don't trim\"}\n  keep --rounds '9'  ";
+    let input = format!(
+        r#"--agents "2" --rounds '3' --budget "4096" --preset 'eco' --worker-model "fixture/code" {task}"#
+    );
+    let SwarmSlashAction::Run { prompt, overrides } = parse_swarm_slash_args(&input).unwrap()
+    else {
+        panic!("expected a task");
+    };
+    assert_eq!(prompt, task);
+    assert_eq!(overrides.max_agents, Some(2));
+    assert_eq!(overrides.max_rounds, Some(3));
+    assert_eq!(overrides.token_budget, Some(4096));
+    assert_eq!(overrides.preset, Some(SwarmPreset::Eco));
+    assert_eq!(
+        overrides.role_models.worker.as_deref(),
+        Some("fixture/code")
+    );
+
+    let literal = r#"--agents "not a number"  is part of the task's example"#;
+    assert_eq!(
+        parse_swarm_slash_args(&format!("-- {literal}")).unwrap(),
+        SwarmSlashAction::Run {
+            prompt: literal.to_owned(),
+            overrides: SwarmRunOverrides::default(),
+        }
+    );
+}
+
+#[test]
+fn slash_quoted_role_and_preset_controls_do_not_rewrite_prose() {
+    assert_eq!(
+        parse_swarm_slash_args(r#"roles 'worker' "fixture/code""#).unwrap(),
+        SwarmSlashAction::RoleSet {
+            role: SwarmRole::Worker,
+            model: Some("fixture/code".to_owned()),
+        }
+    );
+    assert_eq!(
+        parse_swarm_slash_args("role reviewer 'inherit'").unwrap(),
+        SwarmSlashAction::RoleSet {
+            role: SwarmRole::Reviewer,
+            model: None
+        }
+    );
+    assert_eq!(
+        parse_swarm_slash_args(r#"preset 'deep' --rounds "4" --agents '2'"#).unwrap(),
+        SwarmSlashAction::PresetEdit {
+            preset: SwarmPreset::Deep,
+            max_agents: Some(2),
+            max_rounds: Some(4),
+            token_budget: None,
+        }
+    );
+    assert_eq!(
+        parse_swarm_slash_args(r#"presets "balanced""#).unwrap(),
+        SwarmSlashAction::PresetSelect {
+            preset: SwarmPreset::Balanced
+        }
+    );
+    for task in [
+        "role based auth isn't working",
+        "role worker handles the user's request",
+        "role worker input/output formats have changed",
+        "role user's description needs updating",
+        r#"preset "display text" has  two spaces"#,
+        "preset buttons don't select a model",
+    ] {
+        assert!(matches!(parse_swarm_slash_args(task).unwrap(),
+            SwarmSlashAction::Run { prompt, .. } if prompt == task));
+    }
+}
+
+#[test]
+fn slash_rejects_malformed_control_operands_without_echoing_them() {
+    for input in [
+        r#"--agents "PRIVATE_VALUE 2"#,
+        "--worker-model 'PRIVATE_VALUE two words",
+        r#"role worker "PRIVATE_VALUE two words"#,
+        r#"role worker "PRIVATE_VALUE"suffix"#,
+        r#"role worker "PRIVATE_VALUE" extra"#,
+        r#"role worker" PRIVATE_VALUE"#,
+        r#"role worker PRIVATE_VALUE' extra"#,
+        r#"preset eco' --agents PRIVATE_VALUE"#,
+        r#"presets 'PRIVATE_VALUE"#,
+        r#"preset eco --budget 'PRIVATE_VALUE" task"#,
+        r#"--project-file "PRIVATE_VALUE task"#,
+        r#"--preset "PRIVATE_VALUE" task"#,
+    ] {
+        let err = parse_swarm_slash_args(input).unwrap_err();
+        assert!(!format!("{err:#}").contains("PRIVATE_VALUE"));
+    }
+}
+
+#[test]
+fn slash_quoted_project_operands_keep_native_manifest_out_of_the_task() {
+    // Pure intake only: no filesystem, native execution, or provider request.
+    let spec = serde_json::json!({
+        "program":{"path":"/usr/bin/mawk","sha256":"0".repeat(64)},
+        "argv":["-f","/work/rules.awk"],"cwd":"/work","inputs":["rules.awk"],
+        "runtime":[],"cases":[{"stdin":"two words","expected_stdout":"PRIVATE_CASE"}],
+        "timeout_ms":750
+    });
+    let input = format!(
+        r#"--project-file "rules.awk" --check-native 'rules.awk' {spec:#} --budget '731' fix user's  rule"#
+    );
+    let SwarmSlashAction::ProjectRun {
+        prompt,
+        overrides,
+        selection,
+    } = parse_swarm_slash_args(&input).unwrap()
+    else {
+        panic!("expected private project scope");
+    };
+    assert_eq!(prompt, "fix user's  rule");
+    assert_eq!(overrides.token_budget, Some(731));
+    assert_eq!(selection.files(), &["rules.awk"]);
+    let checks = selection.builtin_checks();
+    assert_eq!(checks.len(), 1);
+    assert!(!checks[0].planned().command.contains("PRIVATE_CASE"));
+    let err =
+        parse_swarm_slash_args(&format!("-- explain --check-native rules.awk {spec}")).unwrap_err();
+    assert!(!format!("{err:#}").contains("PRIVATE_CASE"));
+    // Operand quoting doesn't widen the project filename allowlist.
+    assert!(parse_swarm_slash_args(r#"--project-file "two words.awk" document this"#).is_err());
+}
+
+#[test]
+fn slash_private_native_control_respects_quoted_file_boundaries() {
+    let spec = r#"{"sample":"PRIVATE_CASE"}"#;
+    for input in [
+        format!(r#"document --check-native "two words.awk" {spec}"#),
+        format!("-- document --check-native='two words.awk' ' {spec}'"),
+        format!("document --check-native {spec}"),
+        r#"document --check-native "two words PRIVATE_CASE"#.to_owned(),
+    ] {
+        let err = parse_swarm_slash_args(&input).unwrap_err();
+        assert!(!format!("{err:#}").contains("PRIVATE_CASE"));
+    }
+    for task in [
+        "document --check-native",
+        "explain --check-native in the user's guide",
+        r#"document --check-native "two words.awk" in the guide"#,
+    ] {
+        assert!(matches!(parse_swarm_slash_args(task).unwrap(),
+            SwarmSlashAction::Run { prompt, .. } if prompt == task));
+    }
+}
+
+#[test]
+fn slash_malformed_private_native_controls_are_denied_without_echo() {
+    // Pure, redacted intake; malformed FILE/control text isn't a task.
+    let marker = r#"{"sample":"PRIVATE_PLACEHOLDER"}"#;
+    for input in [
+        format!(r#"document --check-native example" path" {marker}"#),
+        format!("document --check-native=example' path' {marker}"),
+        format!(r#"-- document --check-native example "path" {marker}"#),
+        format!(r#"document --check-native example{marker}"#),
+    ] {
+        let error = parse_swarm_slash_args(&input).unwrap_err();
+        assert!(!format!("{error:#}").contains("PRIVATE_PLACEHOLDER"));
+    }
+    for task in [
+        "document --check-native user's option",
+        "explain --check-native in the user's guide",
+        r#"document --check-native "example path" in the guide"#,
+        r#"explain --check-native with "example text""#,
+        r#"describe --check-native in the guide and JSON notation like {"example":1}"#,
+    ] {
+        assert!(matches!(parse_swarm_slash_args(task).unwrap(),
+            SwarmSlashAction::Run { prompt, .. } if prompt == task));
+    }
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "keeps preset, routing, guard, parser, and cost checks together"
@@ -1091,24 +1836,53 @@ fn role_routing_presets_overrides_cross_provider_guard_and_cost_accounting() {
     .unwrap_err();
     assert!(matches!(err_single, PauseReason::MissingProvider { .. }));
 
-    // With explicit consent, roles resolve cleanly while keeping session model unchanged.
-    let allowed_overrides = SwarmRunOverrides {
-        allow_cross_provider_context: true,
-        ..SwarmRunOverrides::default()
+    // Parsed run intent and legacy global consent cannot authorize a destination.
+    let SwarmSlashAction::Run {
+        overrides: legacy_overrides,
+        ..
+    } = parse_swarm_slash_args("--allow-cross-provider fixture task").unwrap()
+    else {
+        panic!("expected run intent");
     };
+    let mut legacy_cfg = loaded.clone();
+    legacy_cfg.allow_cross_provider_context = true;
+    legacy_cfg.save(&cfg_path).unwrap();
+    assert!(matches!(
+        resolve_role_assignments_with_providers(
+            &providers,
+            &providers[0],
+            "cheap/mini",
+            Some("medium"),
+            &SwarmUserConfig::load(&cfg_path).unwrap(),
+            &legacy_overrides,
+        ),
+        Err(PauseReason::CrossProviderNotConfigured { .. })
+    ));
+
+    let mut allowed = loaded.clone();
+    allowed.allowed_providers.insert("strong".to_owned());
+    allowed.save(&cfg_path).unwrap();
     let resolved = resolve_role_assignments_with_providers(
         &providers,
         &providers[0],
         "cheap/mini",
         Some("medium"),
-        &loaded,
-        &allowed_overrides,
+        &SwarmUserConfig::load(&cfg_path).unwrap(),
+        &SwarmRunOverrides::default(),
     )
     .unwrap();
     assert_eq!(resolved.session_model, "cheap/mini");
-    assert_eq!(resolved.get(SwarmRole::Worker).provider_id, "cheap");
+    assert_eq!(resolved.session_provider_id, "cheap");
+    for role in [SwarmRole::Coordinator, SwarmRole::Worker] {
+        let assignment = resolved.get(role);
+        assert_eq!(assignment.provider_id, "cheap");
+        assert_eq!(assignment.model_slug, "mini");
+        assert_eq!(assignment.effort.as_deref(), Some("medium"));
+        assert!(!assignment.cross_provider);
+    }
     assert_eq!(resolved.get(SwarmRole::Reviewer).provider_id, "strong");
     assert_eq!(resolved.get(SwarmRole::Reviewer).model_slug, "pro");
+    assert_eq!(resolved.get(SwarmRole::Reviewer).effort, None);
 
     // Cost shown only when pricing is known for every consuming role.
     let mut usage = super::config::UsageSummary::default();
@@ -1123,54 +1897,67 @@ fn role_routing_presets_overrides_cross_provider_guard_and_cost_accounting() {
     usage.record(SwarmRole::Reviewer, 1000, 1000, 0, None);
     assert!(usage.estimated_cost_usd.is_none());
 
-    // Keyless local SAKANA_BASE_URL override works, while bundled default URL
-    // without an API key pauses with MissingCredentials.
-    let bundled_id = crate::providers::bundled().id.clone();
-    let bundled_default_url = crate::providers::bundled().base_url.clone();
-    let local_bundled: Provider = serde_json::from_value(serde_json::json!({
-        "id": bundled_id,
-        "base_url": "http://127.0.0.1:11434/v1",
-        "env_keys": { "api_key": "SAKANA_SWARM_TEST_UNSET_API_KEY" },
-        "reasoning_efforts": []
-    }))
-    .unwrap();
-    let default_bundled: Provider = serde_json::from_value(serde_json::json!({
-        "id": bundled_id,
-        "base_url": bundled_default_url,
-        "env_keys": { "api_key": "SAKANA_SWARM_TEST_UNSET_API_KEY" },
-        "reasoning_efforts": []
-    }))
-    .unwrap();
-    let bundled_assignment = RoleAssignment {
-        role: SwarmRole::Worker,
-        provider_id: bundled_id,
-        model_slug: "local-model".to_owned(),
-        reference: "local-model".to_owned(),
-        effort: None,
-        inherited_from_session: true,
-        cross_provider: false,
-    };
-    assert!(
-        super::config::build_isolated_role_client_for_provider(
-            &local_bundled,
-            &bundled_assignment,
-            "oms",
-            "0.1.0",
-            false,
-        )
-        .is_ok(),
-        "overridden local SAKANA_BASE_URL should work without an API key"
-    );
+    // No profile (including a keyless local endpoint or inherited login)
+    // can create a legacy ordinary client that evades the counted host.
     assert!(matches!(
-        super::config::build_isolated_role_client_for_provider(
-            &default_bundled,
-            &bundled_assignment,
+        super::config::build_isolated_role_client(
+            resolved.get(SwarmRole::Worker),
             "oms",
             "0.1.0",
             false,
         ),
-        Err(PauseReason::MissingCredentials { .. })
+        Err(PauseReason::ProviderBudgetUnenrolled {
+            role: SwarmRole::Worker,
+            ..
+        })
     ));
+    assert!(matches!(
+        super::config::build_isolated_role_client(
+            resolved.get(SwarmRole::Verifier),
+            "oms",
+            "0.1.0",
+            false,
+        ),
+        Err(PauseReason::VerifierModelUnavailable)
+    ));
+
+    // An unconfigured custom prefix is not a model on the active provider.
+    let mut absent_override = SwarmRunOverrides::default();
+    absent_override.role_models.set(
+        SwarmRole::Reviewer,
+        Some("missing-gateway/model".to_owned()),
+    );
+    assert!(matches!(
+        resolve_role_assignments_with_providers(
+            &providers[..1],
+            &providers[0],
+            "mini",
+            None,
+            &SwarmUserConfig::default(),
+            &absent_override,
+        ),
+        Err(PauseReason::MissingProvider {
+            role: SwarmRole::Reviewer,
+            ..
+        })
+    ));
+    absent_override
+        .role_models
+        .set(SwarmRole::Reviewer, Some("cheap/vendor/model".to_owned()));
+    let qualified = resolve_role_assignments_with_providers(
+        &providers[..1],
+        &providers[0],
+        "mini",
+        None,
+        &SwarmUserConfig::default(),
+        &absent_override,
+    )
+    .unwrap();
+    assert_eq!(qualified.get(SwarmRole::Reviewer).provider_id, "cheap");
+    assert_eq!(
+        qualified.get(SwarmRole::Reviewer).model_slug,
+        "vendor/model"
+    );
 
     // Natural prompts containing "role" or "--verbose" stay prompts, not parser errors.
     assert_eq!(
@@ -1246,11 +2033,13 @@ async fn shared_board_wakes_worker_on_targeted_correction_without_replaying_feed
     assert!(board.drain_relevant("worker_1", Some("t1")).is_empty());
 }
 
+#[cfg(target_os = "linux")]
 struct MockSingleRunner {
     passes: bool,
     tokens: u64,
 }
 
+#[cfg(target_os = "linux")]
 impl SingleAgentRunner for MockSingleRunner {
     fn run_task<'a>(
         &'a self,
@@ -1267,12 +2056,14 @@ impl SingleAgentRunner for MockSingleRunner {
                     input_tokens: self.tokens,
                     output_tokens: self.tokens / 2,
                     cached_input_tokens: 0,
+                    ..Default::default()
                 },
             )
         })
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn single_agent_vs_swarm_comparison_tracks_pass_rates_tokens_and_cost() {
     let mut cfg = SwarmUserConfig::default();
@@ -1282,17 +2073,24 @@ async fn single_agent_vs_swarm_comparison_tracks_pass_rates_tokens_and_cost() {
         cached_input_usd_per_million: None,
     };
     cfg.pricing.insert("local/m".to_owned(), pricing);
-    let seeder: super::benchmark::WorkspaceSeeder = Arc::new(|dir: &Path| {
-        std::fs::write(dir.join("seed.txt"), "seeded\n")?;
-        std::fs::write(dir.join("auth.rs"), "pub fn persist() -> bool { false }\n")?;
-        Ok(())
+    let fixture = super::benchmark::BenchmarkFixture::from_files(vec![
+        ("seed.txt".into(), b"seeded\n".to_vec()),
+        (
+            "auth.rs".into(),
+            b"pub fn persist() -> bool { false }\n".to_vec(),
+        ),
+    ])
+    .unwrap();
+    let repaired: super::benchmark::AcceptanceCheck = Arc::new(|dir| {
+        Ok(std::fs::read(dir.join("auth.rs"))? == b"pub fn persist() -> bool { true }\n")
     });
 
     let cases = vec![
         BenchmarkCase {
             task_id: "buggy-first-attempt".to_owned(),
             prompt: "fix login".to_owned(),
-            setup: Some(Arc::clone(&seeder)),
+            fixture: fixture.clone(),
+            acceptance: Arc::clone(&repaired),
             single_runner: Box::new(MockSingleRunner {
                 passes: false,
                 tokens: 200,
@@ -1302,7 +2100,8 @@ async fn single_agent_vs_swarm_comparison_tracks_pass_rates_tokens_and_cost() {
         BenchmarkCase {
             task_id: "simple-edit".to_owned(),
             prompt: "simple".to_owned(),
-            setup: Some(seeder),
+            fixture,
+            acceptance: repaired,
             single_runner: Box::new(MockSingleRunner {
                 passes: true,
                 tokens: 100,
@@ -1312,11 +2111,14 @@ async fn single_agent_vs_swarm_comparison_tracks_pass_rates_tokens_and_cost() {
                 check_status: CheckStatus::Passed,
                 fail_first_check_only: false,
                 empty_checks: false,
+                review_calls: AtomicU32::new(0),
                 verify_calls: AtomicU32::new(0),
             }),
         },
     ];
+    let mut owner = super::benchmark::BenchmarkRunOwner::default();
     let report = compare_single_vs_swarm(
+        &mut owner,
         cases,
         SwarmPreset::Balanced,
         SwarmPreset::Balanced.default_limits(),
@@ -1328,12 +2130,41 @@ async fn single_agent_vs_swarm_comparison_tracks_pass_rates_tokens_and_cost() {
     .unwrap();
 
     assert_eq!(report.rows.len(), 2);
-    assert!((report.single_agent_pass_rate - 0.5).abs() < f64::EPSILON);
-    assert!((report.swarm_pass_rate - 1.0).abs() < f64::EPSILON);
+    assert_eq!(report.retained_workspaces.len(), 4);
+    assert_eq!(owner.state(), super::benchmark::BenchmarkRunState::Returned);
+    assert_eq!(owner.retained_workspaces(), report.retained_workspaces);
+    assert!(report
+        .retained_workspaces
+        .iter()
+        .all(|(path, _)| path.is_dir()));
+    assert!(serde_json::to_value(&report)
+        .unwrap()
+        .get("retained_workspaces")
+        .is_none());
+    assert_eq!(
+        report.evidence,
+        super::benchmark::ComparisonEvidence::RunnerReported
+    );
+    assert!(!report.rows[0].single_agent.passed && report.rows[0].swarm.passed);
+    assert!((report.single_agent_pass_rates.both_passed - 0.0).abs() < f64::EPSILON);
+    assert!((report.swarm_pass_rates.both_passed - 0.5).abs() < f64::EPSILON);
+    assert!((report.single_agent_pass_rates.independent_acceptance - 0.0).abs() < f64::EPSILON);
+    assert!((report.single_agent_pass_rates.strategy_reported - 0.5).abs() < f64::EPSILON);
+    assert!((report.swarm_pass_rates.independent_acceptance - 0.5).abs() < f64::EPSILON);
+    assert!((report.swarm_pass_rates.strategy_reported - 1.0).abs() < f64::EPSILON);
+    // The second baseline and swarm both report success without fixing the
+    // target. Neither should get credit under the shared independent oracle.
+    for arm in [&report.rows[1].single_agent, &report.rows[1].swarm] {
+        assert!(arm.strategy_reported_pass);
+        assert!(!arm.acceptance_passed && !arm.passed);
+    }
     assert!(report.swarm_total_tokens > report.single_agent_total_tokens);
     assert!(report.single_agent_cost_usd.is_some());
     assert!(report.swarm_cost_usd.is_some());
+}
 
+#[tokio::test]
+async fn benchmark_null_runner_without_checks_does_not_claim_success() {
     // Verify AgentSingleAgentRunner compiles and fails cleanly when checks fail.
     let single = AgentSingleAgentRunner::new(LlmClient::new_null(), Vec::new());
     let tmp = tempfile::tempdir().unwrap();
@@ -1341,6 +2172,197 @@ async fn single_agent_vs_swarm_comparison_tracks_pass_rates_tokens_and_cost() {
         .run_task("noop", tmp.path(), &CancellationToken::new())
         .await;
     assert!(!passed);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn benchmark_panicked_runner_returns_retention_not_metrics() {
+    struct PanicRunner;
+    impl SingleAgentRunner for PanicRunner {
+        fn run_task<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a Path,
+            _: &'a CancellationToken,
+        ) -> BoxFuture<'a, (bool, CallUsage)> {
+            Box::pin(async {
+                panic!("synthetic panic payload should not become result");
+            })
+        }
+    }
+    let case = BenchmarkCase {
+        task_id: "inert".into(),
+        prompt: "inert fixture".into(),
+        fixture: super::benchmark::BenchmarkFixture::from_files(vec![(
+            "fixture.txt".into(),
+            b"ordinary".to_vec(),
+        )])
+        .unwrap(),
+        acceptance: Arc::new(|_| Ok(true)),
+        single_runner: Box::new(PanicRunner),
+        swarm_backend: Arc::new(VoteAloneBackend {
+            always_approve: true,
+            check_status: CheckStatus::Passed,
+            fail_first_check_only: false,
+            empty_checks: false,
+            review_calls: AtomicU32::new(0),
+            verify_calls: AtomicU32::new(0),
+        }),
+    };
+    let mut owner = super::benchmark::BenchmarkRunOwner::default();
+    let error = compare_single_vs_swarm(
+        &mut owner,
+        vec![case],
+        SwarmPreset::Balanced,
+        SwarmPreset::Balanced.default_limits(),
+        default_assignments("m"),
+        SwarmUserConfig::default(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    let retained = error
+        .downcast_ref::<super::benchmark::BenchmarkRetentionError>()
+        .unwrap();
+    assert_eq!(retained.retained_workspaces.len(), 2);
+    assert!(retained.to_string().contains("runner panicked"));
+    assert!(!retained.to_string().contains("synthetic panic payload"));
+    for (path, _) in &retained.retained_workspaces {
+        assert_eq!(
+            std::fs::read(path.join("fixture.txt")).unwrap(),
+            b"ordinary"
+        );
+    }
+}
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn benchmark_owner_retains_inventory_after_future_drop_without_claiming_join() {
+    use super::benchmark::{BenchmarkRunOwner, BenchmarkRunState};
+    struct WaitingRunner {
+        entered: Arc<tokio::sync::Notify>,
+        stopping: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    }
+    impl SingleAgentRunner for WaitingRunner {
+        fn run_task<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a Path,
+            cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, (bool, CallUsage)> {
+            Box::pin(async move {
+                *self.stopping.lock().unwrap() = Some(cancel.clone());
+                self.entered.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let stopping = Arc::new(std::sync::Mutex::new(None));
+    let case = || BenchmarkCase {
+        task_id: "inert".into(),
+        prompt: "inert fixture".into(),
+        fixture: super::benchmark::BenchmarkFixture::from_files(vec![(
+            "fixture.txt".into(),
+            b"ordinary".to_vec(),
+        )])
+        .unwrap(),
+        acceptance: Arc::new(|_| panic!("dropped comparison must not report acceptance")),
+        single_runner: Box::new(WaitingRunner {
+            entered: Arc::clone(&entered),
+            stopping: Arc::clone(&stopping),
+        }),
+        swarm_backend: Arc::new(VoteAloneBackend {
+            always_approve: true,
+            check_status: CheckStatus::Passed,
+            fail_first_check_only: false,
+            empty_checks: false,
+            review_calls: AtomicU32::new(0),
+            verify_calls: AtomicU32::new(0),
+        }),
+    };
+    let mut owner = BenchmarkRunOwner::default();
+    assert_eq!(owner.state(), BenchmarkRunState::Ready);
+    let mut future = Box::pin(compare_single_vs_swarm(
+        &mut owner,
+        vec![case()],
+        SwarmPreset::Balanced,
+        SwarmPreset::Balanced.default_limits(),
+        default_assignments("m"),
+        SwarmUserConfig::default(),
+        None,
+    ));
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut future => panic!("benchmark finished unexpectedly"),
+    }
+    drop(future);
+    assert_eq!(owner.state(), BenchmarkRunState::Interrupted);
+    assert!(stopping.lock().unwrap().as_ref().unwrap().is_cancelled());
+    let retained = owner.retained_workspaces();
+    assert_eq!(retained.len(), 2);
+    assert_eq!(owner.retained_workspaces(), retained);
+    for (path, _) in &retained {
+        assert_eq!(
+            std::fs::read(path.join("fixture.txt")).unwrap(),
+            b"ordinary"
+        );
+    }
+    let refused = compare_single_vs_swarm(
+        &mut owner,
+        vec![case()],
+        SwarmPreset::Balanced,
+        SwarmPreset::Balanced.default_limits(),
+        default_assignments("m"),
+        SwarmUserConfig::default(),
+        None,
+    )
+    .await;
+    assert!(refused
+        .unwrap_err()
+        .to_string()
+        .contains("already been used"));
+    assert_eq!(owner.state(), BenchmarkRunState::Interrupted);
+    assert_eq!(owner.retained_workspaces(), retained);
+}
+
+#[test]
+fn benchmark_fixture_rejects_ambiguous_or_nonportable_names() {
+    use super::benchmark::BenchmarkFixture;
+    for names in [
+        vec!["../outside"],
+        vec!["../"],
+        vec!["/absolute"],
+        vec!["CON.txt"],
+        vec!["x", "x/y"],
+        vec!["Y/z", "y"],
+        vec!["ok.txt", "OK.TXT"],
+        vec!["A/x", "a/y"],
+        vec!["a\\b.txt"],
+        vec![".private"],
+        vec!["a//b"],
+    ] {
+        assert!(
+            BenchmarkFixture::from_files(names.iter().map(|n| ((*n).into(), vec![])).collect())
+                .is_err(),
+            "{names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn benchmark_empty_suite_has_no_measured_rate() {
+    let mut owner = super::benchmark::BenchmarkRunOwner::default();
+    let result = compare_single_vs_swarm(
+        &mut owner,
+        vec![],
+        SwarmPreset::Balanced,
+        SwarmPreset::Balanced.default_limits(),
+        default_assignments("m"),
+        SwarmUserConfig::default(),
+        None,
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("no pass rate"));
 }
 
 fn tool_call_sse(name: &str, args: serde_json::Value) -> ResponseTemplate {
@@ -1455,6 +2477,7 @@ async fn live_agent_swarm_backend_isolates_credentials_and_runs_real_shell_check
         SwarmRole::Reviewer,
         RoleAssignment {
             role: SwarmRole::Reviewer,
+            execution_kind: super::RoleExecutionKind::Model,
             provider_id: "strong".to_owned(),
             model_slug: "reviewer-model".to_owned(),
             reference: "strong/reviewer-model".to_owned(),
@@ -1488,7 +2511,12 @@ async fn live_agent_swarm_backend_isolates_credentials_and_runs_real_shell_check
     .unwrap();
     let (report, _) = run_swarm_to_completion(handle).await.unwrap();
 
-    assert_eq!(report.outcome, SwarmOutcome::Verified);
+    assert_eq!(
+        report.outcome,
+        SwarmOutcome::Verified,
+        "synthetic check evidence: {:?}",
+        report.checks
+    );
     assert_eq!(report.checks.len(), 1);
     assert_eq!(report.checks[0].status, CheckStatus::Passed);
     assert_eq!(
@@ -1496,3 +2524,588 @@ async fn live_agent_swarm_backend_isolates_credentials_and_runs_real_shell_check
         "SWARM_OK\n"
     );
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RevokedPhase {
+    Planner,
+    Worker,
+    Verifier,
+    Reviewer,
+    CoordinatorFailure,
+}
+
+struct RevocationFixture {
+    phase: RevokedPhase,
+    held_error: Option<BackendError>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    plans: AtomicU32,
+    workers: AtomicU32,
+    verifies: AtomicU32,
+    reviews: AtomicU32,
+}
+
+impl RevocationFixture {
+    fn new(phase: RevokedPhase) -> Arc<Self> {
+        Self::with_reply(phase, None)
+    }
+
+    fn with_reply(phase: RevokedPhase, held_error: Option<BackendError>) -> Arc<Self> {
+        Arc::new(Self {
+            phase,
+            held_error,
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            plans: AtomicU32::new(0),
+            workers: AtomicU32::new(0),
+            verifies: AtomicU32::new(0),
+            reviews: AtomicU32::new(0),
+        })
+    }
+
+    fn run(self: &Arc<Self>, cwd: &Path) -> super::SwarmHandle {
+        let mut req = base_request(cwd, "Confirm an inert fixture");
+        req.policy = Policy::strict();
+        start_swarm_with_backend(
+            req,
+            SwarmPreset::Eco,
+            PresetLimits {
+                max_agents: 1,
+                max_rounds: 1,
+                token_budget: 100,
+            },
+            default_assignments("fixture"),
+            Arc::<Self>::clone(self),
+        )
+        .unwrap()
+    }
+
+    async fn pause_on(&self, phase: RevokedPhase) -> Result<(), StepError> {
+        if self.phase == phase {
+            self.entered.notify_one();
+            // Complete cleanup only when the test releases this fixture; no
+            // operation writes a file or runs a command.
+            self.release.notified().await;
+            if let Some(error) = &self.held_error {
+                return Err(StepError::new(
+                    error.clone(),
+                    CallUsage {
+                        input_tokens: 4,
+                        output_tokens: 3,
+                        cached_input_tokens: 0,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SwarmBackend for RevocationFixture {
+    fn plan<'a>(
+        &'a self,
+        _request: &'a str,
+        _cwd: &'a Path,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<PlanOutput, StepError>> {
+        Box::pin(async {
+            self.plans.fetch_add(1, Ordering::SeqCst);
+            self.pause_on(RevokedPhase::Planner).await?;
+            assert_ne!(
+                self.phase,
+                RevokedPhase::CoordinatorFailure,
+                "fixture coordinator failure"
+            );
+            Ok(PlanOutput {
+                plan: SwarmPlan {
+                    summary: "Fixture plan".into(),
+                    tasks: vec![PlannedTask {
+                        id: "fixture".into(),
+                        worker_name: "fixture-worker".into(),
+                        title: "Propose synthetic edit".into(),
+                        instructions: "Return a harmless marker".into(),
+                        context_files: Vec::new(),
+                        owned_files: vec!["fixture.txt".into()],
+                    }],
+                    checks: vec![PlannedCheck {
+                        name: "fixture check".into(),
+                        command: "not executed by fixture".into(),
+                    }],
+                },
+                usage: CallUsage::default(),
+            })
+        })
+    }
+
+    fn run_worker<'a>(
+        &'a self,
+        _input: WorkerInput,
+        _cwd: &'a Path,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<WorkerOutput, StepError>> {
+        Box::pin(async {
+            self.workers.fetch_add(1, Ordering::SeqCst);
+            self.pause_on(RevokedPhase::Worker).await?;
+            Ok(WorkerOutput {
+                summary: "fixture worker marker".into(),
+                handoff_note: Some("fixture handoff marker".into()),
+                usage: CallUsage::default(),
+            })
+        })
+    }
+
+    fn verify_check<'a>(
+        &'a self,
+        check: &'a PlannedCheck,
+        _cwd: &'a Path,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<VerifyOutput, StepError>> {
+        Box::pin(async {
+            self.verifies.fetch_add(1, Ordering::SeqCst);
+            self.pause_on(RevokedPhase::Verifier).await?;
+            Ok(VerifyOutput {
+                check: CheckRecord {
+                    name: check.name.clone(),
+                    command: check.command.clone(),
+                    status: CheckStatus::Passed,
+                    exit_code: Some(0),
+                    output: "fixture check marker".into(),
+                    duration_ms: 0,
+                },
+                usage: CallUsage::default(),
+            })
+        })
+    }
+
+    fn review<'a>(
+        &'a self,
+        _input: ReviewInput,
+        _cwd: &'a Path,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ReviewOutput, StepError>> {
+        Box::pin(async {
+            self.reviews.fetch_add(1, Ordering::SeqCst);
+            if self.phase != RevokedPhase::Reviewer {
+                return Err(
+                    BackendError::Failed("revoked fixture must not reach review".into()).into(),
+                );
+            }
+            self.pause_on(RevokedPhase::Reviewer).await?;
+            Ok(ReviewOutput {
+                verdict: ReviewVerdict {
+                    approved: true,
+                    summary: "late review result".into(),
+                    findings: Vec::new(),
+                },
+                usage: CallUsage::default(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn revocation_holds_owner_and_rejects_late_worker_or_verifier_results() {
+    for phase in [RevokedPhase::Worker, RevokedPhase::Verifier] {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = RevocationFixture::new(phase);
+        let mut handle = backend.run(tmp.path());
+        tokio::time::timeout(Duration::from_secs(5), backend.entered.notified())
+            .await
+            .expect("fixture reached the held operation");
+
+        // Exceed the UI's drain batch without reading events. The sender
+        // cannot deadlock on channel capacity during the revocation join.
+        for _ in 0..512 {
+            handle
+                .try_queue_correction(&handle.run_id, None, "inert queued fixture entry".into())
+                .expect("held synthetic run accepts board entries before revocation");
+        }
+        assert!(handle.events.len() > 256);
+        assert!(handle.revoke(Duration::from_millis(5)).await.is_err());
+        assert!(handle.cancel_token().is_cancelled());
+        assert!(
+            handle.snapshot().active,
+            "timeout must not claim the run is gone"
+        );
+        backend.release.notify_one();
+        handle.revoke(Duration::from_secs(5)).await.unwrap();
+
+        let events: Vec<_> = std::iter::from_fn(|| handle.events.try_recv().ok()).collect();
+        let final_report = handle.snapshot().report.expect("owned run completed");
+        assert!(matches!(final_report.outcome, SwarmOutcome::Cancelled));
+        assert!(matches!(events.last(), Some(SwarmEvent::Finished { .. })));
+        assert_eq!(backend.reviews.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            backend.verifies.load(Ordering::SeqCst),
+            u32::from(phase == RevokedPhase::Verifier)
+        );
+        assert!(!events.iter().any(|e| matches!(
+            e, SwarmEvent::CheckCompleted { check, .. } if check.status == CheckStatus::Passed
+        )));
+        if phase == RevokedPhase::Worker {
+            assert!(!final_report.board_entries.iter().any(|e| matches!(
+                e.kind,
+                BoardEntryKind::TaskCompleted
+                    | BoardEntryKind::PatchApplied
+                    | BoardEntryKind::Handoff
+            )));
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+}
+
+async fn cancel_held_coordination_phase(phase: RevokedPhase, role: SwarmRole) {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = RevocationFixture::new(phase);
+    let mut handle = backend.run(tmp.path());
+    tokio::time::timeout(Duration::from_secs(5), backend.entered.notified())
+        .await
+        .expect("inert backend entered the intended phase");
+    let before = handle.snapshot();
+    assert!(before.active);
+    handle.stop();
+    backend.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), handle.reap())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let final_state = handle.snapshot();
+    assert!(!final_state.active);
+    assert_eq!(final_state.outcome, Some(SwarmOutcome::Cancelled));
+    let expected = final_state.roster.iter().find(|w| w.role == role).unwrap();
+    assert_eq!(expected.state, WorkerState::Cancelled);
+    assert!(expected.current_task.is_none());
+    assert!(final_state
+        .roster
+        .iter()
+        .all(|w| !matches!(w.state, WorkerState::Working | WorkerState::Waiting)));
+    assert_eq!(
+        before.roster.iter().find(|w| w.role == role).unwrap().state,
+        WorkerState::Working
+    );
+    let (report, events) = run_swarm_to_completion(handle).await.unwrap();
+    assert_eq!(report.outcome, SwarmOutcome::Cancelled);
+    assert_eq!(report.tasks, final_state.tasks);
+    let last_role = events.iter().rev().find_map(|ev| {
+        let SwarmEvent::WorkerUpdated { worker } = ev else {
+            return None;
+        };
+        (worker.role == role).then_some(worker)
+    });
+    assert_eq!(last_role, Some(expected));
+    assert!(events
+        .iter()
+        .all(|e| !matches!(e, SwarmEvent::ReviewCompleted { .. })));
+    let reviewing = phase == RevokedPhase::Reviewer;
+    assert_eq!(backend.plans.load(Ordering::SeqCst), 1);
+    for calls in [&backend.workers, &backend.verifies, &backend.reviews] {
+        assert_eq!(calls.load(Ordering::SeqCst), u32::from(reviewing));
+    }
+    if reviewing {
+        assert_eq!(before.tasks.len(), 1);
+        assert_eq!(before.tasks[0].status, TaskStatus::Completed);
+        assert_eq!(
+            before.tasks[0].reason.as_deref(),
+            Some("fixture worker marker")
+        );
+        assert_eq!(final_state.tasks, before.tasks);
+        assert_eq!(report.checks, before.checks);
+        assert!(before
+            .roster
+            .iter()
+            .filter(|w| w.role != role)
+            .all(|w| { w.state == WorkerState::Done && final_state.roster.contains(w) }));
+    } else {
+        assert!(final_state.tasks.is_empty());
+        assert!(events
+            .iter()
+            .all(|e| !matches!(e, SwarmEvent::Planned { .. })));
+    }
+    assert!(report.board_entries.iter().all(|e| !matches!(
+        e.kind,
+        BoardEntryKind::ReviewApproved
+            | BoardEntryKind::ReviewFinding
+            | BoardEntryKind::PatchApplied
+    )));
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_phase_planner_discards_late_success_and_stops_roster() {
+    cancel_held_coordination_phase(RevokedPhase::Planner, SwarmRole::Coordinator).await;
+}
+
+#[tokio::test]
+async fn cancelled_phase_reviewer_keeps_previous_completed_task_and_reason() {
+    cancel_held_coordination_phase(RevokedPhase::Reviewer, SwarmRole::Reviewer).await;
+}
+
+// The established task-level display distinguishes a blocked check from a
+// backend failure; compare the complete accepted string, not just a substring.
+fn fixture_task_error_reason(reason: &str, blocked: bool) -> String {
+    if blocked {
+        format!("blocked: {reason}")
+    } else {
+        reason.to_owned()
+    }
+}
+
+const ERROR_PHASES: [(RevokedPhase, SwarmRole); 3] = [
+    (RevokedPhase::Planner, SwarmRole::Coordinator),
+    (RevokedPhase::Worker, SwarmRole::Worker),
+    (RevokedPhase::Reviewer, SwarmRole::Reviewer),
+];
+
+async fn observe_ordered_error(
+    phase: RevokedPhase,
+    role: SwarmRole,
+    cancel_first: bool,
+    blocked: bool,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let reason = "inert fixture backend returned an error";
+    let error = if blocked {
+        BackendError::Blocked(reason.into())
+    } else {
+        BackendError::Failed(reason.into())
+    };
+    let backend = RevocationFixture::with_reply(phase, Some(error));
+    let mut handle = backend.run(tmp.path());
+    tokio::time::timeout(Duration::from_secs(5), backend.entered.notified())
+        .await
+        .expect("held backend entered its phase");
+    if cancel_first {
+        handle.stop();
+    }
+    backend.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), handle.reap())
+        .await
+        .unwrap()
+        .unwrap();
+    if !cancel_first {
+        handle.stop();
+    }
+    let snap = handle.snapshot();
+    let member = snap.roster.iter().find(|m| m.role == role).unwrap();
+    let (report, events) = run_swarm_to_completion(handle).await.unwrap();
+    let last = events.iter().rev().find_map(|event| {
+        let SwarmEvent::WorkerUpdated { worker } = event else {
+            return None;
+        };
+        (worker.role == role).then_some(worker)
+    });
+    assert_eq!(last, Some(member));
+    assert!(!snap.active);
+    assert!(member.current_task.is_none());
+    if cancel_first {
+        assert_eq!(report.outcome, SwarmOutcome::Cancelled);
+        assert_eq!(member.state, WorkerState::Cancelled);
+        assert!(events.iter().all(|event| !matches!(event, SwarmEvent::WorkerUpdated {worker} if worker.role == role && matches!(worker.state, WorkerState::Blocked | WorkerState::Failed))));
+    } else {
+        assert_eq!(
+            report.outcome,
+            SwarmOutcome::Blocked {
+                reason: reason.into()
+            }
+        );
+        let expected = if blocked {
+            WorkerState::Blocked
+        } else {
+            WorkerState::Failed
+        };
+        assert_eq!(member.state, expected);
+    }
+    if phase == RevokedPhase::Worker {
+        assert_eq!(report.tasks.len(), 1);
+        if cancel_first {
+            assert_eq!(report.tasks[0].status, TaskStatus::Cancelled);
+            assert!(report.tasks[0].reason.is_none(), "discarded a late error");
+        } else {
+            let expected = if blocked {
+                TaskStatus::Blocked
+            } else {
+                TaskStatus::Failed
+            };
+            assert_eq!(report.tasks[0].status, expected);
+            let accepted_reason = fixture_task_error_reason(reason, blocked);
+            assert_eq!(
+                report.tasks[0].reason.as_deref(),
+                Some(accepted_reason.as_str())
+            );
+        }
+    }
+    assert_eq!(report.usage.total_tokens, 7);
+    assert_eq!(backend.plans.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend.workers.load(Ordering::SeqCst),
+        u32::from(phase != RevokedPhase::Planner)
+    );
+    assert_eq!(
+        backend.verifies.load(Ordering::SeqCst),
+        u32::from(phase == RevokedPhase::Reviewer)
+    );
+    assert_eq!(
+        backend.reviews.load(Ordering::SeqCst),
+        u32::from(phase == RevokedPhase::Reviewer)
+    );
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_phase_late_backend_errors_are_not_accepted_as_failures() {
+    for (phase, role) in ERROR_PHASES {
+        for blocked in [false, true] {
+            observe_ordered_error(phase, role, true, blocked).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_phase_does_not_erase_a_failure_accepted_before_stop() {
+    for (phase, role) in ERROR_PHASES {
+        for blocked in [false, true] {
+            observe_ordered_error(phase, role, false, blocked).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn joined_revoke_accounting_requires_exact_owner_and_successful_join() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = RevocationFixture::with_reply(
+        RevokedPhase::Worker,
+        Some(BackendError::Failed("private diagnostic".into())),
+    );
+    let mut handle = backend.run(tmp.path());
+    tokio::time::timeout(Duration::from_secs(5), backend.entered.notified())
+        .await
+        .unwrap();
+    // A timeout must not return a partial (or default) ledger.
+    assert!(handle
+        .revoke_with_accounting(Duration::from_millis(5))
+        .await
+        .is_err());
+    backend.release.notify_one();
+    let ledger = handle
+        .revoke_with_accounting(Duration::from_secs(5))
+        .await
+        .unwrap()
+        .expect("joined final report");
+    assert_eq!(ledger.total_tokens, 7); // Confirmed despite discarding the late worker result.
+    assert_eq!(ledger.by_role[&SwarmRole::Worker].requests, 1);
+    handle.run_id = "different owner".into();
+    assert!(handle
+        .revoke_with_accounting(Duration::from_secs(5))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn revocation_reports_abnormal_coordinator_and_closes_stream() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = RevocationFixture::new(RevokedPhase::CoordinatorFailure);
+    let mut handle = backend.run(tmp.path());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = handle.events.recv().await {
+            assert!(!matches!(event, SwarmEvent::Finished { .. }));
+        }
+    })
+    .await
+    .expect("coordinator panic must not leave the stream open");
+    let error = handle.reap().await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("coordinator did not shut down cleanly"));
+    assert!(
+        handle
+            .revoke_with_accounting(Duration::from_secs(1))
+            .await
+            .is_err(),
+        "failed reap cannot be retried as success"
+    );
+    assert_eq!(backend.verifies.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.reviews.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revocation_before_coordinator_start_does_not_admit_planning() {
+    let tmp = tempfile::tempdir().unwrap();
+    // This fixture only panics if the coordinator is invoked. Current-thread
+    // execution guarantees revoke is observed before the spawned task polls.
+    let backend = RevocationFixture::new(RevokedPhase::CoordinatorFailure);
+    let handle = backend.run(tmp.path());
+    handle.stop();
+    let (report, events) = run_swarm_to_completion(handle).await.unwrap();
+    assert!(matches!(report.outcome, SwarmOutcome::Cancelled));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, SwarmEvent::Planned { .. })));
+}
+
+#[test]
+fn revocation_discards_partial_workspace_and_context_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
+    std::fs::write(tmp.path().join("a.txt"), "one\n").unwrap();
+    std::fs::write(tmp.path().join("sub/b.txt"), "two\n").unwrap();
+    let policy = Policy::new(
+        crate::policy::ReadMode::Workspace,
+        crate::policy::WriteMode::Denied,
+        [tmp.path().to_owned()],
+    );
+    let mut complete_walk = 0;
+    let baseline = WorkspaceSnapshot::capture_while(tmp.path(), &policy, || {
+        complete_walk += 1;
+        true
+    })
+    .unwrap();
+    let mut until_revoke = 0;
+    assert!(WorkspaceSnapshot::capture_while(tmp.path(), &policy, || {
+        until_revoke += 1;
+        until_revoke < complete_walk
+    })
+    .is_none());
+    assert_eq!(until_revoke, complete_walk);
+
+    std::fs::write(tmp.path().join("a.txt"), "edited ordinary fixture\n").unwrap();
+    let mut complete_diff = 0;
+    let diff = baseline
+        .diff_while(&policy, || {
+            complete_diff += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(diff.changed_files, ["a.txt"]);
+    assert!(diff.unified_diff.contains("edited ordinary fixture"));
+    let mut until_revoke = 0;
+    assert!(baseline
+        .diff_while(&policy, || {
+            until_revoke += 1;
+            until_revoke < complete_diff
+        })
+        .is_none());
+
+    let names = ["a.txt".into(), "sub/b.txt".into()];
+    let mut complete_context = 0;
+    let context = baseline
+        .scoped_context_while(&names, 1024, &policy, || {
+            complete_context += 1;
+            true
+        })
+        .unwrap();
+    assert!(context.contains("edited ordinary fixture") && context.contains("two"));
+    let mut until_revoke = 0;
+    assert!(baseline
+        .scoped_context_while(&names, 1024, &policy, || {
+            until_revoke += 1;
+            until_revoke < complete_context
+        })
+        .is_none());
+}
+
+mod targeted_corrections;
+
+mod workspace_review;

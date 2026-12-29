@@ -65,6 +65,17 @@ fn main() -> Result<()> {
     sakanacode_core::sandbox::enter()?;
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
+    if let Err(error) = headless_swarm_preflight(&args) {
+        if args.json {
+            println!("{}", headless::startup_failure(&error));
+            std::process::exit(1);
+        }
+        return Err(error);
+    }
+    // License notices must be readable offline, even if configuration is broken.
+    if matches!(args.command, Some(Command::ShowLicense)) {
+        return licenses::print().map_err(Into::into);
+    }
     if let Some(Command::Telemetry { cmd }) = args.command {
         if let Err(message) = telemetry::run(cmd) {
             // Validation failures are fixed diagnostics, even with backtraces enabled.
@@ -110,14 +121,20 @@ fn main() -> Result<()> {
                 args.json,
             ));
         }
-        Some(Command::Update { check }) => return runtime.block_on(update::update(check)),
+        Some(Command::Update { check, channel }) => {
+            return runtime.block_on(update::update(check, channel))
+        }
         Some(Command::Install) => {
             println!("Install OMS with:\n  {}", update::INSTALL_HINT);
             return Ok(());
         }
         _ => {}
     }
-    logger::init();
+    // The dedicated native swarm route is deliberately memory-only. Even a
+    // global log must not create or append anything before exact approval.
+    if !matches!(args.command, Some(Command::Swarm(_))) {
+        logger::init();
+    }
     let json_exec = args.json
         && (args.prompt.is_some()
             || matches!(args.command, Some(Command::Exec { .. } | Command::Swarm(_))));
@@ -133,7 +150,15 @@ fn main() -> Result<()> {
     }
 }
 
+fn headless_swarm_preflight(args: &Cli) -> Result<()> {
+    if let Some(Command::Swarm(swarm_args)) = &args.command {
+        return swarm::preflight(args, swarm_args);
+    }
+    Ok(())
+}
+
 async fn run(args: Cli) -> Result<()> {
+    headless_swarm_preflight(&args)?;
     // `-C/--cwd`: the workspace subcommands report on (and, later, the
     // directory the agent's tools run in). Defaults to the process cwd.
     let cwd = args
@@ -143,6 +168,11 @@ async fn run(args: Cli) -> Result<()> {
     // Absolute, once: the sandbox changes root before it enters the folder,
     // where a relative `-C project` would name `/project`.
     let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+    if let Some(Command::Swarm(swarm_args)) = &args.command {
+        // No ordinary session resolution, model-catalog fetch, plugin or
+        // credential activity before the separate trusted headless route.
+        return swarm::run(cwd, &args, swarm_args.as_ref().clone()).await;
+    }
     let mode = args.sandbox_mode();
     let allow_network = !args.deny_network;
     let mcp_profile = if let Some(profile) = args.mcp_profile.as_deref() {
@@ -234,25 +264,7 @@ async fn run(args: Cli) -> Result<()> {
             )
             .await
         }
-        Some(Command::Swarm(swarm_args)) => {
-            if let Some(ref requested_engine) = engine {
-                if !requested_engine.eq_ignore_ascii_case("builtin") {
-                    anyhow::bail!(
-                        "oms swarm supports only the builtin engine (got --engine {requested_engine})"
-                    );
-                }
-            }
-            swarm::run(
-                cwd,
-                swarm_args,
-                mode,
-                allow_network,
-                client,
-                args.json,
-                args.output_last_message,
-            )
-            .await
-        }
+        Some(Command::Swarm(_)) => anyhow::bail!("headless swarm must use the native scoped entry"),
         Some(Command::Module { cmd }) => match cmd {
             ModuleCmd::List { verbose } => module::list(&cwd, verbose, args.json),
             ModuleCmd::Check { manifest } => module::check(&cwd, &manifest),
@@ -309,11 +321,11 @@ async fn run(args: Cli) -> Result<()> {
             | Command::Install
             | Command::Mcp { .. }
             | Command::Notes { .. }
-            | Command::Telemetry { .. },
+            | Command::Telemetry { .. }
+            | Command::ShowLicense,
         ) => {
             unreachable!("handled in main")
         }
-        Some(Command::ShowLicense) => licenses::print().map_err(Into::into),
         #[cfg(has_third_party_licenses)]
         Some(Command::ShowThirdPartyLicenses) => licenses::show(),
         Some(Command::Resume {
@@ -332,6 +344,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume,
                     allow_network,
@@ -349,6 +362,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 tui::Launch {
+                    classic: args.classic,
                     mcp_profile,
                     resume: tui::Resume::Fresh,
                     allow_network,
@@ -433,7 +447,7 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         .filter_map(Option::as_deref)
         .map(str::trim)
         .find(|level| !level.is_empty())
-        .filter(|_| !interactive && target.requires_live_model_catalog());
+        .filter(|_| !interactive && target.requires_exact_explicit_effort());
     if let Some(level) = strict_effort {
         spawn::require_catalog_effort(target, slug, level).await?;
     } else if (args.prompt.is_some()
@@ -450,10 +464,15 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
             }
         }
     }
-    let (mut effort, mut warning) = resolve_effort(&model, requested);
+    let (mut effort, mut warning) = strict_effort
+        .filter(|_| !target.requires_live_model_catalog())
+        .map_or_else(
+            || resolve_effort(&model, requested),
+            |level| (Some(level.to_owned()), None),
+        );
     if interactive
         && (selected.is_chatgpt()
-            || selected.requires_live_model_catalog()
+            || selected.requires_exact_explicit_effort()
                 && efforts[..2]
                     .iter()
                     .flatten()
@@ -517,7 +536,7 @@ async fn startup_catalog(provider: &providers::Provider, args: &Cli) -> Result<V
         model_catalog::model_ids_for(provider)
     };
     if let Some(model) = provider
-        .preset_default_model()
+        .configured_default_model()
         .filter(|_| models.is_empty())
     {
         models.push(model.to_owned());
@@ -731,6 +750,27 @@ fn resolve_effort(model: &str, requested: Option<&str>) -> (Option<String>, Opti
 #[cfg(test)]
 mod tests {
     use super::{chatgpt_model_sources, resolve_model, unnamed_model, DEFAULT_MODEL};
+
+    #[tokio::test]
+    async fn headless_swarm_denies_before_provider_or_profile_resolution() {
+        use clap::Parser;
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("no-profile.toml");
+        let cli = super::Cli::try_parse_from([
+            "oms",
+            "--model",
+            "unconfigured-fixture/model",
+            "--mcp-profile",
+            profile.to_str().unwrap(),
+            "swarm",
+            "synthetic",
+        ])
+        .unwrap();
+        let failure = super::run(cli).await.unwrap_err().to_string();
+        assert!(failure.starts_with("swarm_billing_disclosure_unenrolled:"));
+        assert!(failure.contains("host-approved private workspace"));
+        assert!(!profile.exists());
+    }
 
     #[test]
     fn chatgpt_falls_back_from_unlisted_configured_models() {

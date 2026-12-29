@@ -32,6 +32,8 @@ pub(super) struct Request {
     kind: Kind,
     path: String,
     prefix: Option<String>,
+    offset: Option<u64>,
+    limit: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +81,23 @@ pub(super) fn relative(path: &str) -> Result<PathBuf> {
 }
 
 impl Request {
+    fn page_range(&self) -> Result<Option<(u64, u64)>> {
+        if self.offset.is_none() && self.limit.is_none() {
+            return Ok(None);
+        }
+        ensure!(
+            matches!(self.kind, Kind::Read),
+            "ranges require a file read"
+        );
+        let offset = self.offset.unwrap_or(1);
+        let limit = self.limit.unwrap_or(32);
+        ensure!(
+            offset > 0 && (1..=48).contains(&limit),
+            "expected offset >= 1 and limit 1..48"
+        );
+        Ok(Some((offset, limit)))
+    }
+
     async fn execute(&self, args: &ToolArgs, index: usize) -> Result<(String, bool)> {
         let rel = relative(&self.path)?;
         let path = if rel.as_os_str().is_empty() {
@@ -88,9 +107,14 @@ impl Request {
         };
         let prefix = self.prefix.as_deref().unwrap_or_default();
         ensure!(prefix.len() <= 255, "listing prefix exceeds 255 bytes");
-        let (name, input) = match self.kind {
-            Kind::Read => ("read_file", json!({"path": path})),
-            Kind::Ls => (
+        let page = self.page_range()?;
+        let (name, input) = match (self.kind, page) {
+            (Kind::Read, Some((offset, limit))) => (
+                "read_file",
+                json!({"path": path, "offset": offset, "limit": limit}),
+            ),
+            (Kind::Read, None) => ("read_file", json!({"path": path})),
+            (Kind::Ls, _) => (
                 "search_repo",
                 json!({"directory": path, "query": "", "prefix": prefix}),
             ),
@@ -128,8 +152,19 @@ impl Request {
         let policy = args.policy.clone();
         let kind = self.kind;
         let prefix = prefix.to_owned();
-        let mut value =
-            tokio::task::spawn_blocking(move || read(&cwd, &rel, &policy, kind, &prefix)).await??;
+        let mut value = if let Some((offset, limit)) = page {
+            let file = tokio::task::spawn_blocking(move || {
+                let root = checked_root(&cwd, &rel, &policy)?;
+                open_nofollow(&root.join(rel)).context("open project file")
+            })
+            .await??;
+            tokio::select! {
+                () = args.cancel.cancelled() => anyhow::bail!("code cancelled"),
+                page = super::super::fs::code_read_page(file, offset, limit) => page?,
+            }
+        } else {
+            tokio::task::spawn_blocking(move || read(&cwd, &rel, &policy, kind, &prefix)).await??
+        };
         let after = host
             .reduce_tool_after(
                 &context,
@@ -170,17 +205,33 @@ fn validated_listing(value: String) -> Result<String> {
     Ok(value)
 }
 
-fn read(cwd: &Path, rel: &Path, policy: &Policy, kind: Kind, prefix: &str) -> Result<String> {
-    let root = resolve_symlinks(cwd).context("project directory unavailable")?;
-    let floor = Policy::planning(&root);
+fn allowed_path<'a>(
+    cwd: &'a Path,
+    root: &'a Path,
+    policy: &'a Policy,
+    floor: &'a Policy,
+) -> impl Fn(&Path) -> bool + 'a {
     let lexical_allowed = policy.read_checker();
     let actual_allowed = policy.resolved_read_check();
     let actual_floor = floor.resolved_read_check();
-    let allowed = |path: &Path| {
+    move |path| {
         let actual = root.join(path);
         lexical_allowed(&cwd.join(path)) && actual_allowed(&actual) && actual_floor(&actual)
-    };
-    ensure!(allowed(rel), "read denied by policy");
+    }
+}
+
+fn checked_root(cwd: &Path, rel: &Path, policy: &Policy) -> Result<PathBuf> {
+    let root = resolve_symlinks(cwd).context("project directory unavailable")?;
+    let floor = Policy::planning(&root);
+    ensure!(
+        allowed_path(cwd, &root, policy, &floor)(rel),
+        "read denied by policy"
+    );
+    Ok(root)
+}
+
+fn read(cwd: &Path, rel: &Path, policy: &Policy, kind: Kind, prefix: &str) -> Result<String> {
+    let root = checked_root(cwd, rel, policy)?;
     // Walk from the resolved project root with no-follow descriptors. No
     // component below that root, even a link to another local file, is followed.
     match kind {
@@ -193,6 +244,8 @@ fn read(cwd: &Path, rel: &Path, policy: &Policy, kind: Kind, prefix: &str) -> Re
         }
         Kind::Ls => {
             let (dir, _) = open_parent_nofollow(&root, &rel.join("entry"), false)?;
+            let floor = Policy::planning(&root);
+            let allowed = allowed_path(cwd, &root, policy, &floor);
             let mut names = Vec::new();
             for (index, entry) in dir.entries()?.enumerate() {
                 ensure!(index < 1024, "directory exceeds 1024 entries");

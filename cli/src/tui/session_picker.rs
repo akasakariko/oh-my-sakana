@@ -93,6 +93,8 @@ pub enum Context {
     Launch,
     /// `/resume`, with a session already running.
     InSession,
+    Archive,
+    Restore,
 }
 
 /// The session selector: the sessions, the query that filters them, and where
@@ -122,6 +124,8 @@ pub struct SessionPicker {
     current_id: Option<String>,
     /// Where this was opened from; decides what Esc is called.
     context: Context,
+    /// Malformed index rows omitted from an explicit selection.
+    skipped_index_rows: usize,
     /// List rows the screen currently has room for, measured each frame.
     viewport: usize,
 }
@@ -146,6 +150,7 @@ impl SessionPicker {
             now_ms,
             current_id,
             context,
+            skipped_index_rows: 0,
             viewport: DEFAULT_VIEWPORT,
         }
     }
@@ -356,10 +361,19 @@ impl SessionPicker {
     /// live per workspace and nowhere else.
     fn header_lines(&self, workspace: &str) -> Vec<Line<'static>> {
         let total = self.sessions.len();
+        let warning = match self.skipped_index_rows {
+            0 => String::new(),
+            1 => " · 1 unreadable index row omitted".to_owned(),
+            n => format!(" · {n} unreadable index rows omitted"),
+        };
         vec![
-            ui::heading("Resume a session"),
+            ui::heading(match self.context {
+                Context::Archive => "Archive a session",
+                Context::Restore => "Restore a session",
+                Context::Launch | Context::InSession => "Resume a session",
+            }),
             ui::caption(format!(
-                "Workspace {workspace}  {}  {total} session{}",
+                "Workspace {workspace}  {}  {total} session{}{warning}",
                 theme::glyph::DOT,
                 if total == 1 { "" } else { "s" }
             )),
@@ -489,7 +503,7 @@ impl SessionPicker {
                 "No sessions in this workspace yet".to_string(),
                 match self.context {
                     Context::Launch => "esc starts one",
-                    Context::InSession => "esc goes back",
+                    Context::InSession | Context::Archive | Context::Restore => "esc goes back",
                 },
             )
         } else {
@@ -665,7 +679,12 @@ impl SessionPicker {
     /// the verbs are this screen's own — and Esc is named for what it
     /// actually does from here.
     fn hint_lines(&self, width: usize, pane_available: bool) -> Vec<Line<'static>> {
-        let mut pairs = vec![("↑↓", "browse"), ("enter", "resume")];
+        let verb = match self.context {
+            Context::Archive => "archive",
+            Context::Restore => "restore",
+            Context::Launch | Context::InSession => "resume",
+        };
+        let mut pairs = vec![("↑↓", "browse"), ("enter", verb)];
         // Never offer a preview a short screen has no room for.
         if pane_available {
             pairs.push((
@@ -681,7 +700,7 @@ impl SessionPicker {
             "esc",
             match self.context {
                 Context::Launch => "start new",
-                Context::InSession => "cancel",
+                Context::InSession | Context::Archive | Context::Restore => "cancel",
             },
         ));
         pairs.push(("ctrl+c", "quit"));
@@ -822,8 +841,10 @@ pub(super) async fn run(
     current_id: Option<String>,
     context: Context,
     workspace: &str,
+    skipped_index_rows: usize,
 ) -> anyhow::Result<Picked> {
     let mut picker = SessionPicker::new(sessions, now_millis(), current_id, context);
+    picker.skipped_index_rows = skipped_index_rows;
     loop {
         guard.draw(|frame| picker.render_frame(frame, workspace))?;
         let Some(ev) = term_rx.recv().await else {
@@ -843,11 +864,14 @@ const BANNER_RECENT: usize = 4;
 /// for the banner. A store that cannot be read lists nothing.
 pub(super) fn recent(store: &SessionStore, project: &Path, current: &str) -> Vec<(String, String)> {
     let now_ms = now_millis();
+    let archived = sakanacode_core::session_archive::archived_ids(project).unwrap_or_default();
     store
         .list(Some(project))
         .unwrap_or_default()
         .into_iter()
-        .filter(|row| row.id != current && !row.label().trim().is_empty())
+        .filter(|row| {
+            row.id != current && !archived.contains(&row.id) && !row.label().trim().is_empty()
+        })
         .take(BANNER_RECENT)
         .map(|row| {
             (

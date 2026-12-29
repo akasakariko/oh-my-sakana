@@ -40,6 +40,10 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
     after_help = "EXAMPLES:\n  oms                       launch the terminal UI\n  oms resume                pick a past session to reopen\n  oms resume --last         reopen the most recent session\n  oms resume \"flaky hunt\"    reopen a session by its /rename name\n  oms resume --last --fork  continue in a copy of the last session\n  oms exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | oms -p    pipe a prompt in\n  oms exec … --json          machine-readable event stream\n  oms --engine <manifest>   run on a wasm engine module\n  oms module list            middleware modules + load status\n  oms module check <path>    validate one module (middleware or engine)\n  oms module new @me/guard --kind middleware --language rust --hooks model.before_call\n  oms module build --all     rebuild configured plugin artifacts\n  oms mcp list              inspect declared MCP servers offline\n  oms mcp tools docs --port 3659  list tool names on one trusted loopback MCP server\n  oms doctor                check provider config and sandbox\n  oms update --check        check for a newer OMS release\n  oms update                install the latest OMS release\n\nPROVIDER:\n  SAKANA_PROVIDER  Provider ID for this run (overrides the saved selection)\n  SAKANA_BASE_URL  Responses API base URL\n  SAKANA_API_KEY   Bearer token (required for the default API)\n  SAKANA_MODEL     Model ID"
 )]
 pub struct Cli {
+    /// Run interactive chat inline with native terminal scrollback instead of fullscreen.
+    #[arg(long, global = true)]
+    pub classic: bool,
+
     /// Override the model for this run: model ID or provider/model (over SAKANA_MODEL).
     #[arg(long, value_name = "NAME", global = true)]
     pub model: Option<String>,
@@ -100,8 +104,8 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "MODE", global = true)]
     pub permission_mode: Option<PermissionMode>,
 
-    /// Shorthand for `--permission-mode full-access`: no sandbox at all.
-    /// Everything is readable and writable, including keys and credentials.
+    /// Shorthand for `--permission-mode full-access`: no OS process sandbox.
+    /// Native file tools still refuse known credential paths.
     #[arg(long, global = true, conflicts_with = "permission_mode")]
     pub yolo: bool,
 
@@ -163,7 +167,7 @@ pub enum Command {
     },
     /// Run a task with multi-worker /swarm orchestration, independent review,
     /// verification checks, and bounded repair rounds.
-    Swarm(crate::swarm::SwarmArgs),
+    Swarm(Box<crate::swarm::SwarmArgs>),
     /// Reopen a past session of this workspace in the terminal UI.
     ///
     /// With no argument the session picker opens; `--last` takes the most
@@ -209,11 +213,14 @@ pub enum Command {
     },
     /// Check the model endpoint, authentication, and workspace.
     Doctor,
-    /// Update this prebuilt OMS binary from the latest stable GitHub Release.
+    /// Update prebuilt Stable OMS or inspect release metadata.
     Update {
-        /// Show installed and latest versions without downloading or installing an archive.
+        /// Show update status without installing; Nightly-stamped builds require --channel to query metadata.
         #[arg(long)]
         check: bool,
+        /// Inspect latest metadata for this channel without switching, downloading, or installing.
+        #[arg(long, requires = "check", value_enum)]
+        channel: Option<crate::update::Channel>,
     },
     /// Print the official install command instead of creating a legacy managed layout.
     #[command(hide = true)]

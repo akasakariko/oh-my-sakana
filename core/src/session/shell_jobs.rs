@@ -204,6 +204,7 @@ where
     else {
         return run(args).await.map(|output| output.tool);
     };
+    let observation = turn.shell_return.clone();
     let parent = args.cancel.clone();
     let child = parent.child_token();
     let mut lease = turn.shell_jobs.start(name, id, &child)?;
@@ -222,7 +223,17 @@ where
     {
         anyhow::bail!(ToolCancelled(STOPPED));
     }
-    result.map(|output| output.tool)
+    result.map(|output| {
+        if let (Some(slot), Some(monitored_status)) = (observation, output.code) {
+            // The wait result says what the monitored process returned. It
+            // cannot certify the outcome of a command inside the shell.
+            let _ = slot.set(crate::client::message::ShellProcessObservation {
+                tool: name,
+                monitored_status,
+            });
+        }
+        output.tool
+    })
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from inline_grid import SynchronizedRows
 from login_picker import terminal, visible
 from provider_presets import ModelAPI, QuietHandler, ephemeral_tls
 from provider_switch import Endpoint
@@ -77,7 +78,21 @@ class OpenAI(QuietHandler):
         if (host, self.path) == (API, "/v1/models") and self.authorized():
             ready = getattr(self.server, "effort_recovery_ready", None)
             if ready is not None and not ready.is_set():
-                return self.send_error(self.server.effort_recovery_status)
+                status = self.server.effort_recovery_status
+                if status in (401, 403, 503) and getattr(self.server, "compact_catalog_failure", False):
+                    # Allow the blocked-submission checks to distinguish a newly
+                    # appended warning from an old one within the same viewport.
+                    reason = self.responses[status][0]
+                    body = f"<p>{reason} (OMS fixture).</p>".encode()
+                    self.send_response(status)
+                    self.send_header("Connection", "close")
+                    self.send_header("Content-Type", self.error_content_type)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.close_connection = True
+                    return
+                return self.send_error(status)
             models = []
             for slug in self.server.slugs:
                 model = {"slug": slug, "visibility": "list", "display_name": "Fixture Subscription " + slug,
@@ -642,6 +657,24 @@ EFFORT_RECOVERY = {
 }
 
 
+def see_provider_rejection(see, stream, count, draft=None):
+    frames = SynchronizedRows(stream, 36, 155)
+
+    def rejected(out):
+        for row in frames.changed_after(len(stream) - len(out)):
+            grid = frames.grid
+            rows = grid.lines()
+            if not row.startswith("· Provider unavailable:") or rows.count(row) != count:
+                continue
+            editor = f"› {draft}"
+            if draft is None or (grid.cursor_visible and rows[grid.r] == editor and grid.c == len(editor)):
+                return True
+        return False
+
+    see(f"provider rejection {count} displayed" + (" with the exact unsent draft" if draft else ""),
+        matches=rejected)
+
+
 def resumed_effort(binary, env, work, fixture, case):
     # Give the real CLI a known recorded account, wire model, and session.
     fixture.slugs = ["fixture-model", "fixture-other"]
@@ -658,6 +691,7 @@ def resumed_effort(binary, env, work, fixture, case):
         original = fixture.session_ids[-1]
         assert original
     fixture.effort_recovery_ready.clear()
+    fixture.compact_catalog_failure = case in ("resumed-models", "resumed-withdrawn", "resumed-empty-catalog")
     if case in ("resumed-unbound", "resumed-unknown-model"):
         # Model an older/incomplete local session index, not a live account.
         with sqlite3.connect(Path(env["SAKANA_HOME"]) / "sessions.db") as db:
@@ -667,7 +701,7 @@ def resumed_effort(binary, env, work, fixture, case):
                 db.execute("UPDATE sessions SET model = '' WHERE id = ?", (original,))
     if case == "resumed-other-account":
         env = dict(env, SAKANA_CHATGPT_ACCOUNT="another-fixture-account")
-    with terminal(binary, env, work, "resume", "--last") as (send, see, _, submit, _):
+    with terminal(binary, env, work, "resume", "--last") as (send, see, _, submit, stream):
         if case == "resumed-unbound":
             see("no recorded provider")
             fixture.effort_recovery_ready.set()
@@ -686,8 +720,10 @@ def resumed_effort(binary, env, work, fixture, case):
             assert len(fixture.posts) == before + 1
             return
         see("Provider unavailable:")
-        submit("never-send-before-catalog")
-        see("Provider unavailable:")
+        blocked_draft = "never-send-before-catalog"
+        submit(blocked_draft)
+        see_provider_rejection(see, stream, 2, blocked_draft)
+        assert len(fixture.posts) == before + 1
         send(b"\x15")  # A blocked submission deliberately retains the draft.
         # An attempted refresh during the outage does not bind a real client.
         submit("/effort high")
@@ -858,6 +894,7 @@ def recover_blocked_effort(binary, root, fixture, case):
     fixture.slugs, fixture.efforts = ["fixture-model"], levels
     fixture.effort_recovery_status = status
     fixture.effort_recovery_ready = threading.Event()
+    fixture.compact_catalog_failure = case in ("sign-in-401", "sign-in-403")
     before = len(fixture.posts)
     try:
         if case.startswith("resumed-"):
@@ -866,16 +903,18 @@ def recover_blocked_effort(binary, root, fixture, case):
         if case.startswith("renewal-"):
             resume_near_renewal(binary, env, work, fixture, case)
             return
-        with terminal(binary, env, work) as (_, see, _, submit, _):
+        with terminal(binary, env, work) as (_, see, _, submit, stream):
             see("Provider unavailable:")
             if status in (401, 403):
                 # Even if the endpoint later responds, login failures must
                 # still require provider/model selection or a new sign-in.
                 fixture.effort_recovery_ready.set()
                 submit(command)
-                see("Provider unavailable:")
-                submit(f"sign-in-still-required-{status}")
-                see("Provider unavailable:")
+                see_provider_rejection(see, stream, 2)
+                assert len(fixture.posts) == before
+                blocked_draft = f"sign-in-still-required-{status}"
+                submit(blocked_draft)
+                see_provider_rejection(see, stream, 3, blocked_draft)
                 assert len(fixture.posts) == before
                 return
 
@@ -900,16 +939,24 @@ def recover_blocked_effort(binary, root, fixture, case):
             if case == "missing-levels":
                 missing_levels_after_recovery(see, submit, fixture, state, before)
                 return
+            def see_success(label, notice):
+                frames = SynchronizedRows(stream, 36, 155)
+                see(label, matches=lambda out: any(
+                    notice in row for row in frames.changed_after(len(stream) - len(out))
+                ))
+
+            # The startup warning stays in history after successful recovery.
+            # Fullscreen paints it again on modal exit and new submissions,
+            # so waiting for that old warning races the actual new reply.
             submit(command)
-            see(f"{case}: effort command completed", matches=lambda out: any(
-                visible(out, notice) for notice in (
-                    "Model →", "Reasoning effort is already high",
-                    "only available level", "no adjustable level advertised", "Provider unavailable:",
-                )
-            ))
+            outcome = {
+                "direct": "Reasoning effort is already high",
+                "singleton": "only available level",
+                "default": "no adjustable level advertised",
+            }[case]
+            see_success(f"{case}: effort command completed", outcome)
             submit(f"prompt-after-effort-recovery-{case}")
-            see(f"{case}: prompt reached the model or was blocked", matches=lambda out:
-                visible(out, "mock-answer") or visible(out, "Provider unavailable:"))
+            see_success(f"{case}: prompt reached the model", "mock-answer")
             assert len(fixture.posts) == before + 1, f"{case}: session remained blocked after /effort"
             request = fixture.posts[-1]
             assert request["model"] == "fixture-model"
@@ -923,6 +970,7 @@ def recover_blocked_effort(binary, root, fixture, case):
                 assert len(fixture.posts) == before + 1
     finally:
         fixture.effort_recovery_ready = None
+        fixture.compact_catalog_failure = False
         fixture.levels_by_slug = {}
 
 

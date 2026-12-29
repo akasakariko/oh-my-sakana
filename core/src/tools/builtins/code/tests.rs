@@ -36,6 +36,22 @@ async fn run(agent: AgentState, script: &str) -> Result<String> {
 }
 
 #[tokio::test]
+async fn quickjs_reuses_compiled_module_but_not_guest_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let before = vm::compile().unwrap();
+    for _ in 0..2 {
+        let out = run(
+            agent(tmp.path()),
+            "globalThis.count = (globalThis.count || 0) + 1; return globalThis.count",
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "1");
+    }
+    assert!(std::ptr::eq(before, vm::compile().unwrap()));
+}
+
+#[tokio::test]
 async fn default_off_and_never_a_planner_tool() {
     let tmp = tempfile::tempdir().unwrap();
     for profile in [
@@ -86,6 +102,35 @@ async fn promise_batch_returns_only_the_aggregate() {
     .await
     .unwrap();
     assert_eq!(output, "{\"count\":4}\n[\"fn f2()\"]");
+}
+
+#[tokio::test]
+async fn explicit_line_ranges_read_large_files_without_silent_truncation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lines = "synthetic filler\n".repeat(9_000);
+    fs::write(tmp.path().join("input"), format!("{lines}桜\r\nlast")).unwrap();
+    fs::write(tmp.path().join("clipped"), "a".repeat(3_000)).unwrap();
+    fs::write(tmp.path().join("far"), vec![b'x'; 4 * 1024 * 1024 + 2]).unwrap();
+    let result = run(
+        agent(tmp.path()),
+        r#"
+        const input = {path: "input"};
+        const checks = await Promise.allSettled([
+            tools.read({...input, offset: 9001, limit: 1}),
+            tools.read_file({...input, offset: 9002}),
+            tools.read({...input, offset: 9003}),
+            tools.read(input), tools.read({...input, limit: 49}),
+            tools.read({path: "clipped", limit: 1}), tools.read({path: "far", offset: 2}),
+        ]);
+        return checks.map(c => c.status === "fulfilled" ? c.value : false);
+    "#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&result).unwrap(),
+        json!(["桜\r\n", "last", "", false, false, false, false])
+    );
 }
 
 #[tokio::test]
@@ -267,7 +312,7 @@ async fn session_policy_and_activation_still_apply() {
         agent(root.path()).with_tool_activation(&off),
     ] {
         let result = run(profile, r#"
-            const results = await Promise.allSettled([tools.ls(), tools.read({path:'plain'}), tools.grep({path:'plain', pattern:'not'})]);
+            const results = await Promise.allSettled([tools.ls(), tools.read({path:'plain'}), tools.read({path:'plain', limit: 1}), tools.grep({path:'plain', pattern:'not'})]);
             return results.every(r => r.status === 'rejected');
         "#).await.unwrap();
         assert_eq!(result, "true");

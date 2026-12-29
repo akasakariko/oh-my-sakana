@@ -5,7 +5,9 @@
 //! watermarks so workers receive only relevant unread updates without polling
 //! the model or replaying the full feed.
 
-use std::collections::HashMap;
+pub(super) mod role_scope;
+
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,7 +23,10 @@ use super::config::SwarmRole;
 pub enum BoardEntryKind {
     Plan,
     TaskAssigned,
+    /// The worker returned, not proof of an accepted workspace write.
+    TaskCompleted,
     Handoff,
+    /// Reserved for an authoritative applied-write receipt (or historical events).
     PatchApplied,
     ReviewFinding,
     ReviewApproved,
@@ -38,6 +43,7 @@ impl BoardEntryKind {
         match self {
             Self::Plan => "plan",
             Self::TaskAssigned => "assigned",
+            Self::TaskCompleted => "completed",
             Self::Handoff => "handoff",
             Self::PatchApplied => "patch",
             Self::ReviewFinding => "finding",
@@ -120,9 +126,19 @@ pub struct NewBoardEntry {
 #[derive(Default)]
 struct BoardState {
     next_seq: u64,
+    scope: role_scope::ScopeIndex,
     entries: Vec<BoardEntry>,
     /// Per-worker last read `seq` so unread queries never replay the whole feed.
     watermarks: HashMap<String, u64>,
+    // Only the scheduler assembling a real WorkerInput advances this cursor.
+    // A UI queue receipt or a live-mailbox acknowledgment is not a task pass.
+    worker_input_through: HashMap<String, u64>,
+}
+
+pub(super) struct CorrectionGate {
+    /// Latest correction sequence sampled atomically with the outstanding recipients.
+    pub(super) through: u64,
+    pub(super) workers: HashSet<String>,
 }
 
 /// Thread-safe shared board with reactive wakeups.
@@ -140,11 +156,28 @@ impl MessageBoard {
 
     /// Append a new entry, assign a monotonic sequence number, and wake waiters.
     pub fn post(&self, draft: NewBoardEntry) -> BoardEntry {
+        self.post_if(draft, |_| true)
+            .expect("unconditional board append")
+    }
+
+    fn post_if(
+        &self,
+        draft: NewBoardEntry,
+        accept: impl FnOnce(&BoardEntry) -> bool,
+    ) -> Option<BoardEntry> {
+        self.post_with_scope(draft, None, accept)
+    }
+
+    fn post_with_scope(
+        &self,
+        draft: NewBoardEntry,
+        handoff_files: Option<&[String]>,
+        accept: impl FnOnce(&BoardEntry) -> bool,
+    ) -> Option<BoardEntry> {
         let entry = {
             let mut guard = self.state.lock().unwrap();
-            guard.next_seq = guard.next_seq.saturating_add(1);
             let entry = BoardEntry {
-                seq: guard.next_seq,
+                seq: guard.next_seq.saturating_add(1),
                 timestamp_ms: now_millis(),
                 round: draft.round,
                 author: draft.author,
@@ -155,11 +188,18 @@ impl MessageBoard {
                 summary: draft.summary,
                 detail: draft.detail,
             };
+            if !accept(&entry) {
+                return None;
+            }
+            if let Some(files) = handoff_files {
+                guard.scope.handoffs.insert(entry.seq, files.to_vec());
+            }
+            guard.next_seq = entry.seq;
             guard.entries.push(entry.clone());
             entry
         };
         self.notify.notify_waiters();
-        entry
+        Some(entry)
     }
 
     /// Post a targeted (or broadcast) user correction and wake listeners.
@@ -169,16 +209,31 @@ impl MessageBoard {
         target_worker: Option<String>,
         message: String,
     ) -> BoardEntry {
-        self.post(NewBoardEntry {
-            round,
-            author: "user".to_owned(),
-            role: SwarmRole::Coordinator,
-            target: target_worker,
-            task_id: None,
-            kind: BoardEntryKind::UserCorrection,
-            summary: message.clone(),
-            detail: Some(message),
-        })
+        self.post_user_correction_if(round, target_worker, message, |_| true)
+            .expect("unconditional correction append")
+    }
+
+    /// A refused submission never advances the feed or wakes its listeners.
+    pub(super) fn post_user_correction_if(
+        &self,
+        round: u32,
+        target_worker: Option<String>,
+        message: String,
+        accept: impl FnOnce(&BoardEntry) -> bool,
+    ) -> Option<BoardEntry> {
+        self.post_if(
+            NewBoardEntry {
+                round,
+                author: "user".to_owned(),
+                role: SwarmRole::Coordinator,
+                target: target_worker,
+                task_id: None,
+                kind: BoardEntryKind::UserCorrection,
+                summary: message.clone(),
+                detail: Some(message),
+            },
+            accept,
+        )
     }
 
     /// Return ONLY unread entries relevant to `worker` (and optional `task_id`),
@@ -195,6 +250,76 @@ impl MessageBoard {
             .collect();
         guard.watermarks.insert(worker.to_owned(), latest);
         relevant
+    }
+
+    /// Prepare the actual input for this worker's next admitted invocation.
+    /// Ordinary updates keep their mailbox cursor. Corrections use a separate
+    /// cursor: mail queued as a previous turn closed must not suppress the
+    /// exact addressed instruction in a later checked/reviewed repair pass.
+    pub(super) fn drain_worker_input(&self, worker: &str, task_id: &str) -> Vec<BoardEntry> {
+        let mut guard = self.state.lock().unwrap();
+        let read = guard.watermarks.get(worker).copied().unwrap_or(0);
+        let included = guard.worker_input_through.get(worker).copied().unwrap_or(0);
+        let start = guard
+            .entries
+            .partition_point(|entry| entry.seq <= read.min(included));
+        let relevant = guard.entries[start..]
+            .iter()
+            .filter(|entry| {
+                let watermark = if entry.kind == BoardEntryKind::UserCorrection {
+                    included
+                } else {
+                    read
+                };
+                entry.seq > watermark && entry.is_relevant_to(worker, Some(task_id))
+            })
+            .cloned()
+            .collect();
+        let through = guard.next_seq;
+        guard.watermarks.insert(worker.to_owned(), through);
+        guard
+            .worker_input_through
+            .insert(worker.to_owned(), through);
+        relevant
+    }
+
+    /// Inspect routing metadata only. A worker's input can cover its own
+    /// addressed entries and broadcasts, never another worker's instructions.
+    /// The caller checks this only *after* all admitted calls joined
+    /// successfully and fresh checks/review returned for the resulting work.
+    pub(super) fn correction_gate<'a, I: Iterator<Item = &'a str>>(
+        &self,
+        workers: I,
+    ) -> CorrectionGate {
+        let guard = self.state.lock().unwrap();
+        let included = |worker: &str| guard.worker_input_through.get(worker).copied().unwrap_or(0);
+        let mut pending = HashSet::new();
+        let mut broadcast = 0;
+        let mut through = 0;
+        for entry in guard
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == BoardEntryKind::UserCorrection)
+        {
+            through = entry.seq;
+            if let Some(target) = &entry.target {
+                if entry.seq > included(target) {
+                    pending.insert(target.clone());
+                }
+            } else {
+                broadcast = entry.seq;
+            }
+        }
+        pending.extend(
+            workers
+                .filter(|worker| broadcast > included(worker))
+                .map(str::to_owned),
+        );
+        drop(guard);
+        CorrectionGate {
+            through,
+            workers: pending,
+        }
     }
 
     /// Non-destructively peek unread entries relevant to `worker` along with
@@ -303,4 +428,40 @@ fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod correction_route_tests {
+    use super::MessageBoard;
+
+    #[test]
+    fn correction_between_repair_selection_and_dispatch_is_not_covered_by_the_other_worker() {
+        let board = MessageBoard::new();
+        let gate = || board.correction_gate(["a", "b"].into_iter());
+        let worker = |name| board.drain_worker_input(name, name);
+        assert!(worker("a").is_empty() && worker("b").is_empty());
+
+        let first = board.post_user_correction(1, Some("a".into()), "first".into());
+        let selected = gate();
+        assert_eq!(selected.workers, ["a".to_owned()].into());
+        assert_eq!(selected.through, first.seq);
+        let second = board.post_user_correction(1, Some("b".into()), "second".into());
+        assert!(selected.through < second.seq);
+        // The second recipient was not in the planned repair, even though its
+        // message is physically present before the first recipient starts.
+        assert_eq!(worker("a"), [first]);
+        let late = gate();
+        assert_eq!(late.workers, ["b".to_owned()].into());
+        assert_eq!(late.through, second.seq);
+        // A generic, non-destructive board read or even a mailbox ack for B
+        // is not evidence the coordinator supplied the instruction in B's turn.
+        assert_eq!(
+            board.drain_relevant("b", Some("b")).as_slice(),
+            std::slice::from_ref(&second)
+        );
+        assert_eq!(gate().workers, late.workers);
+        assert_eq!(worker("b"), [second]);
+        assert!(gate().workers.is_empty());
+        assert!(worker("a").is_empty() && worker("b").is_empty());
+    }
 }
