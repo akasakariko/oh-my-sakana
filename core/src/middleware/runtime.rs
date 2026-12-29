@@ -164,8 +164,8 @@ pub struct MiddlewareHost {
     enabled: bool,
     activation: BTreeMap<String, bool>,
     roots: Vec<PathBuf>,
-    pub(crate) agents_parents: Arc<[String]>,
-    instruction_dir: Option<Arc<Path>>,
+    pub(crate) agent_rules: Arc<crate::project_instructions::RuleSnapshot>,
+    instruction_dir: Option<Arc<crate::project_instructions::Workspace>>,
     state: Mutex<MiddlewareState>,
     pinned: OnceLock<SessionSidecars>,
     /// Scoped like `state`: sub-agents share both.
@@ -200,9 +200,11 @@ impl MiddlewareHost {
             enabled: config.enabled,
             activation: config.module_activation_flags.clone(),
             roots,
-            agents_parents: Arc::default(),
+            agent_rules: Arc::default(),
             instruction_dir: if config.enabled {
-                cwd.canonicalize().ok().map(Arc::from)
+                crate::project_instructions::Workspace::open(cwd)
+                    .ok()
+                    .map(Arc::new)
             } else {
                 None
             },
@@ -221,7 +223,7 @@ impl MiddlewareHost {
             enabled: self.enabled,
             activation: self.activation.clone(),
             roots: self.roots.clone(),
-            agents_parents: Arc::clone(&self.agents_parents),
+            agent_rules: Arc::clone(&self.agent_rules),
             instruction_dir: self.instruction_dir.clone(),
             state: Mutex::new(BTreeMap::new()),
             pinned: OnceLock::new(),
@@ -703,15 +705,6 @@ impl MiddlewareHost {
             .iter()
             .filter(|imp| self.activation.get(imp.id()).copied().unwrap_or(true))
             .cloned()
-            .map(|mut imp| {
-                if let MiddlewareImpl::Wasm(module) = &mut imp {
-                    module.bind_project_instructions(
-                        self.instruction_dir.as_ref(),
-                        &self.agents_parents,
-                    );
-                }
-                imp
-            })
             .collect();
         let context = MiddlewareContext {
             cwd: self.cwd.display().to_string(),
@@ -756,7 +749,7 @@ impl MiddlewareHost {
                 if let MiddlewareImpl::Wasm(module) = &mut imp {
                     module.bind_project_instructions(
                         self.instruction_dir.as_ref(),
-                        &self.agents_parents,
+                        &self.agent_rules,
                     );
                 }
                 imp
@@ -783,7 +776,7 @@ impl Clone for MiddlewareHost {
             enabled: self.enabled,
             activation: self.activation.clone(),
             roots: self.roots.clone(),
-            agents_parents: Arc::clone(&self.agents_parents),
+            agent_rules: Arc::clone(&self.agent_rules),
             instruction_dir: self.instruction_dir.clone(),
             state: Mutex::new(self.state_snapshot()),
             pinned: self.pinned.clone(),
@@ -1041,11 +1034,19 @@ mod tests {
             .find(|module| module.locator() == "embedded:agents_md_loader.wasm")
             .unwrap();
         let mut component = WasmImpl::embedded(module.manifest().unwrap(), module.wasm()).unwrap();
-        let parents: Arc<[_]> = crate::project_instructions::inherited(cwd)
+        let parents = crate::project_instructions::inherited(cwd)
             .into_iter()
             .map(|(_, text)| text)
             .collect();
-        component.bind_project_instructions(Some(&Arc::from(cwd)), &parents);
+        let workspace = Arc::new(crate::project_instructions::Workspace::open(cwd).unwrap());
+        let rules = Arc::new(crate::project_instructions::RuleSnapshot::Approved {
+            origin: Arc::clone(&workspace),
+            parents,
+            local: crate::project_instructions::contents(
+                &cwd.join(crate::project_instructions::NAME),
+            ),
+        });
+        component.bind_project_instructions(Some(&workspace), &rules);
         let handlers = [MiddlewareImpl::Wasm(component)];
         let turn = MiddlewareTurnContext {
             client: Cow::Owned(LlmClient::new_null()),

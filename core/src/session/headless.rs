@@ -63,7 +63,7 @@ impl SessionSidecars {
 pub struct HeadlessResume {
     id: String,
     project: PathBuf,
-    parents: Arc<[String]>,
+    parents: Arc<crate::project_instructions::RuleSnapshot>,
     files: SessionSidecars,
     transcript: Transcript,
     history: Vec<Message>,
@@ -117,7 +117,7 @@ impl HeadlessResume {
         })
     }
 
-    pub(super) fn approved_parents(&self) -> Arc<[String]> {
+    pub(super) fn approved_rules(&self) -> Arc<crate::project_instructions::RuleSnapshot> {
         Arc::clone(&self.parents)
     }
 

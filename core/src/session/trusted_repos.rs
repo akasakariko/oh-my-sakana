@@ -14,13 +14,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
-use glob::glob;
 use sha2::{Digest, Sha256};
 
 use super::OpenSessionError;
 use crate::constants::agent::GLOBS_REPO_SPECIFIC_PROMPTS;
 use crate::constants::path::TRUSTED_REPOS_FILE;
 use crate::project_config::global_config_dir;
+use crate::project_instructions::{RuleSnapshot, Workspace, NAME};
 
 static USER_TRUSTED_REPOS: LazyLock<RwLock<BTreeSet<String>>> = LazyLock::new(|| {
     RwLock::new(trust_file_path().map_or_else(BTreeSet::new, |path| load_trusted(&path)))
@@ -32,7 +32,7 @@ static USER_TRUSTED_REPOS: LazyLock<RwLock<BTreeSet<String>>> = LazyLock::new(||
 pub(super) fn ensure_trusted(
     cwd: &Path,
     session_id: &str,
-) -> Result<Arc<[String]>, OpenSessionError> {
+) -> Result<Arc<RuleSnapshot>, OpenSessionError> {
     ensure_trusted_with(cwd, session_id, is_signature_trusted)
 }
 
@@ -40,44 +40,72 @@ fn ensure_trusted_with(
     cwd: &Path,
     session_id: &str,
     is_trusted: impl Fn(&str) -> bool,
-) -> Result<Arc<[String]>, OpenSessionError> {
-    approve_parents(
-        cwd,
-        session_id,
-        crate::project_instructions::inherited(cwd),
-        is_trusted,
-    )
+) -> Result<Arc<RuleSnapshot>, OpenSessionError> {
+    let Ok(origin) = Workspace::open(cwd) else {
+        return Ok(Arc::new(RuleSnapshot::Empty));
+    };
+    let parents = crate::project_instructions::inherited(&origin.path);
+    approve_parents(origin, session_id, parents, is_trusted)
 }
 
 /// Preserve the implicit *cwd-only* contract of a fresh headless run. Capture
 /// once: the same bytes checked here are the ones bound to the new session.
-pub(super) fn headless_parents(
+pub(super) fn headless_rules(
     cwd: &Path,
     session_id: &str,
-) -> Result<Arc<[String]>, OpenSessionError> {
-    let parents = crate::project_instructions::inherited(cwd);
+) -> Result<Arc<RuleSnapshot>, OpenSessionError> {
+    let Ok(origin) = Workspace::open(cwd) else {
+        return Ok(Arc::new(RuleSnapshot::Empty));
+    };
+    let parents = crate::project_instructions::inherited(&origin.path);
     if parents.is_empty() {
         return Ok(Arc::default());
     }
-    approve_parents(cwd, session_id, parents, is_signature_trusted)
+    approve_parents(origin, session_id, parents, is_signature_trusted)
 }
 
 fn approve_parents(
-    cwd: &Path,
+    origin: Workspace,
     session_id: &str,
     parents: Vec<(PathBuf, String)>,
     is_trusted: impl Fn(&str) -> bool,
-) -> Result<Arc<[String]>, OpenSessionError> {
-    let Some(signature) = signature_with_parents(cwd, &parents) else {
-        return Ok(Arc::default());
-    };
-    if is_trusted(&signature) {
-        return Ok(parents.into_iter().map(|(_, text)| text).collect());
+) -> Result<Arc<RuleSnapshot>, OpenSessionError> {
+    // The pre-existing skill glob interface accepts Unicode paths only.
+    // Do not substitute a lossy sibling or widen that interface: a native
+    // cwd with other prompt roots must fail closed before reading them.
+    if origin.path.to_str().is_none()
+        && GLOBS_REPO_SPECIFIC_PROMPTS.iter().copied().filter(|p| *p != NAME).any(|p| {
+            let root = p.split('*').next().unwrap_or(p).trim_end_matches('/');
+            !matches!(std::fs::symlink_metadata(origin.path.join(root)), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        })
+    {
+        return Err(OpenSessionError::TranscriptUnavailable {
+            session_id: session_id.to_owned(),
+            reason: "cannot verify other prompt sources in this non-UTF-8 workspace".to_owned(),
+        });
     }
-    Err(OpenSessionError::TrustRequired {
-        session_id: session_id.to_owned(),
-        signature,
-    })
+    let (signature, local) = signature_with_parents(&origin.path, &parents);
+    if (signature.is_none() && !parents.is_empty())
+        || !Workspace::open(&origin.path).is_ok_and(|now| origin.same(&now))
+    {
+        return Err(OpenSessionError::TranscriptUnavailable {
+            session_id: session_id.to_owned(),
+            reason: "cannot verify workspace instruction scope".to_owned(),
+        });
+    }
+    if let Some(signature) = signature {
+        if !is_trusted(&signature) {
+            return Err(OpenSessionError::TrustRequired {
+                session_id: session_id.to_owned(),
+                signature,
+            });
+        }
+    }
+    Ok(Arc::new(RuleSnapshot::Approved {
+        origin: Arc::new(origin),
+        parents: parents.into_iter().map(|(_, text)| text).collect(),
+        local,
+    }))
 }
 
 /// Mark a repository prompt signature as trusted by the user.
@@ -126,18 +154,25 @@ fn is_signature_trusted(signature: &str) -> bool {
 /// in path order.
 #[cfg(test)]
 fn repo_signature(cwd: &Path) -> Option<String> {
-    signature_with_parents(cwd, &crate::project_instructions::inherited(cwd))
+    signature_with_parents(cwd, &crate::project_instructions::inherited(cwd)).0
 }
 
-fn signature_with_parents(cwd: &Path, parents: &[(PathBuf, String)]) -> Option<String> {
+fn signature_with_parents(
+    cwd: &Path,
+    parents: &[(PathBuf, String)],
+) -> (Option<String>, Option<String>) {
     // Canonicalize so `.`, `..`, and symlinks to the same project produce one
     // signature instead of asking the user again.
-    let cwd = std::fs::canonicalize(cwd).ok()?;
+    let Ok(cwd) = cwd.canonicalize() else {
+        return (None, None);
+    };
     let paths = repo_prompt_paths(&cwd);
     let mut hasher = Sha256::new();
     let mut found = false;
+    let mut approved_local = None;
+    let local_path = cwd.join(NAME);
     for path in paths {
-        let bytes = if path == cwd.join(crate::project_instructions::NAME) {
+        let bytes = if path == local_path {
             use std::io::Read as _;
             crate::project_instructions::open_rule(&path).and_then(|mut f| {
                 let mut bytes = Vec::new();
@@ -148,19 +183,27 @@ fn signature_with_parents(cwd: &Path, parents: &[(PathBuf, String)]) -> Option<S
         };
         match bytes {
             Some(bytes) => {
-                hasher.update(bytes);
+                hasher.update(&bytes);
+                if path == local_path && bytes.len() <= crate::project_instructions::LIMIT {
+                    approved_local = String::from_utf8(bytes)
+                        .ok()
+                        .filter(|t| !t.trim().is_empty());
+                }
                 found = true;
             }
             None => log::debug!("not a readable repository prompt: {}", path.display()),
         }
     }
-    if !parents.is_empty() {
+    if !parents.is_empty() || cwd.to_str().is_none() {
         // Preserve existing cwd-only approvals; inherited content has a
         // separate domain and explicit file boundaries (including location).
         let local = hasher.finalize();
         hasher = Sha256::new();
         hasher.update(b"oms/inherited-instructions/v1\0");
         hasher.update(local);
+        let location = cwd.as_os_str().as_encoded_bytes();
+        hasher.update((location.len() as u64).to_le_bytes());
+        hasher.update(location);
         for (path, body) in parents {
             let path = path.as_os_str().as_encoded_bytes();
             for field in [path, body.as_bytes()] {
@@ -168,29 +211,30 @@ fn signature_with_parents(cwd: &Path, parents: &[(PathBuf, String)]) -> Option<S
                 hasher.update(field);
             }
         }
-        found = true;
+        found |= !parents.is_empty();
     }
-    found.then(|| format!("{}\t{:x}", cwd.display(), hasher.finalize()))
+    (
+        found.then(|| format!("{}\t{:x}", cwd.display(), hasher.finalize())),
+        approved_local,
+    )
 }
 
 /// List the existing prompt files under `cwd` in path order.
 fn repo_prompt_paths(cwd: &Path) -> BTreeSet<PathBuf> {
-    let mut paths = BTreeSet::new();
-    // `glob` treats `*` as one path component by default and yields matches in
-    // alphabetical order; the set also deduplicates overlapping patterns.
-    for pattern in GLOBS_REPO_SPECIFIC_PROMPTS {
-        // A project path may itself contain glob metacharacters; escape it so
-        // only the pattern from the constants is interpreted.
-        let pattern = format!(
-            "{}/{}",
-            glob::Pattern::escape(&cwd.to_string_lossy()),
-            pattern
-        );
-        let Ok(matches) = glob(&pattern) else {
-            continue;
-        };
-        for path in matches.flatten().filter(|path| path.is_file()) {
-            paths.insert(path);
+    let mut paths = BTreeSet::from([cwd.join(NAME)]);
+    let Some(unicode) = cwd.to_str() else {
+        return paths;
+    };
+    // Preserve the other loaders' existing glob behavior. The literal local
+    // path is included exactly once, even when no Unicode glob can name it.
+    for pattern in GLOBS_REPO_SPECIFIC_PROMPTS
+        .iter()
+        .copied()
+        .filter(|p| *p != NAME)
+    {
+        let pattern = format!("{}/{}", glob::Pattern::escape(unicode), pattern);
+        if let Ok(matches) = glob::glob(&pattern) {
+            paths.extend(matches.flatten().filter(|path| path.is_file()));
         }
     }
     paths
@@ -309,12 +353,44 @@ mod tests {
         std::fs::write(root.join("AGENTS.md"), "inherited").unwrap();
         let sig = repo_signature(&leaf).unwrap();
         let accepted = ensure_trusted_with(&leaf, "s", |candidate| candidate == sig).unwrap();
-        assert_eq!(accepted.as_ref(), ["inherited"]);
+        assert!(
+            matches!(accepted.as_ref(), RuleSnapshot::Approved { parents, local: None, .. } if parents == &["inherited"])
+        );
         std::fs::rename(root.join("AGENTS.md"), root.join("pkg/AGENTS.md")).unwrap();
         assert!(ensure_trusted_with(&leaf, "s", |candidate| candidate == sig).is_err());
         // Bare mode must refuse before loading global configuration.
         let error = crate::bare::verify_startup(&leaf).unwrap_err().to_string();
         assert!(error.contains("inherited AGENTS.md"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_snapshot_uses_the_native_directory_and_approved_leaf_bytes() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"project-\xff"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join(NAME), "fixture original").unwrap();
+        let signature = repo_signature(&cwd).unwrap();
+        let snapshot = ensure_trusted_with(&cwd, "test", |s| s == signature).unwrap();
+        assert!(
+            matches!(snapshot.as_ref(), RuleSnapshot::Approved { local: Some(t), .. } if t == "fixture original")
+        );
+        std::fs::write(cwd.join(NAME), "fixture revision").unwrap();
+        assert!(ensure_trusted_with(&cwd, "test", |s| s == signature).is_err());
+        assert_eq!(
+            snapshot.input(&Workspace::open(&cwd).unwrap())["local"],
+            "fixture original"
+        );
+        // An unrelated source the old Unicode glob cannot verify does not
+        // grant permission to read another file or widen skill discovery.
+        std::fs::create_dir_all(cwd.join(".agents/skills")).unwrap();
+        assert!(matches!(
+            ensure_trusted_with(&cwd, "test", |_| true),
+            Err(OpenSessionError::TranscriptUnavailable { .. })
+        ));
     }
 
     #[test]

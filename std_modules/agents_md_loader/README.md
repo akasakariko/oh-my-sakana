@@ -45,7 +45,7 @@ enabled = true
 
 ## Capabilities / security
 
-- The embedded loader has no filesystem preopens. The host selects regular, non-symlink instruction files and passes text only to this component. Interactive approval includes ancestors; those bytes are fixed for the session. A fresh `oms exec` needs this approval to inherit ancestor instructions. Editing one requires approval again. Cwd-local instructions retain their per-turn behavior.
+- The embedded loader has no filesystem preopens. The host selects regular, non-symlink instruction files and passes text only to this component. Interactive approval fixes the selected contents for that launch; editing a file requires approval on the next launch. A fresh `oms exec` needs the same approval to inherit parent instructions. The existing unchecked cwd-only headless mode still rereads its local file each turn.
 - Only `model.system.replace` is permitted; any other action the module might
   emit is dropped by the host permission gate.
 

@@ -4,14 +4,73 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-pub(crate) const NAME: &str = "AGENTS.md";
+pub const NAME: &str = "AGENTS.md";
 // The component cannot return more than this, including the base prompt.
-const LIMIT: usize = 256 * 1024;
+pub const LIMIT: usize = 256 * 1024;
+
+/// Keep the physical cwd alive for the lifetime of an approval. A path
+/// alone cannot distinguish a new directory installed at the same name.
+#[derive(Debug)]
+pub struct Workspace {
+    pub path: PathBuf,
+    dir: cap_std::fs::Dir,
+}
+
+impl Workspace {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let path = path.canonicalize()?;
+        let (dir, _) = crate::pathutils::open_parent_nofollow(&path, Path::new(NAME), false)?;
+        Ok(Self { path, dir })
+    }
+
+    pub fn same(&self, other: &Self) -> bool {
+        use cap_fs_ext::MetadataExt as _;
+        self.path == other.path
+            && self
+                .dir
+                .dir_metadata()
+                .ok()
+                .zip(other.dir.dir_metadata().ok())
+                .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+    }
+}
+
+/// Checked sessions keep exactly the text at the approval boundary. Only the
+/// existing unchecked, cwd-only contract rereads its leaf between turns.
+#[derive(Debug, Default)]
+pub enum RuleSnapshot {
+    #[default]
+    DynamicLeaf,
+    Empty,
+    Approved {
+        origin: std::sync::Arc<Workspace>,
+        parents: Vec<String>,
+        local: Option<String>,
+    },
+}
+
+impl RuleSnapshot {
+    pub fn input(&self, cwd: &Workspace) -> serde_json::Value {
+        match self {
+            Self::DynamicLeaf => {
+                serde_json::json!({"parents": [], "local": read_content(open_in(&cwd.dir))})
+            }
+            Self::Approved {
+                origin,
+                parents,
+                local,
+            } if cwd.same(origin) => {
+                serde_json::json!({"parents": parents, "local": local})
+            }
+            Self::Empty | Self::Approved { .. } => serde_json::Value::Null,
+        }
+    }
+}
 
 /// A missing/non-Git workspace inherits nothing. A nested checkout or a
 /// worktree's .git file ends the walk at the nearest boundary. An unexpected
 /// marker is also a boundary, not permission to keep searching above it.
-pub(crate) fn ancestor_paths(cwd: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn ancestor_paths(cwd: &Path) -> io::Result<Vec<PathBuf>> {
     let cwd = cwd.canonicalize()?;
     let mut dirs = Vec::new();
     for dir in cwd.ancestors() {
@@ -31,16 +90,33 @@ pub(crate) fn ancestor_paths(cwd: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(Vec::new())
 }
 
-pub(crate) fn open_rule(path: &Path) -> Option<cap_std::fs::File> {
-    // No links in the directory chain or at the leaf, including if swapped
-    // between discovery and open. The final handle must be a regular file.
-    use cap_fs_ext::MetadataExt as _;
-    let file = cap_std::fs::File::from_std(crate::pathutils::open_nofollow(path).ok()?);
-    (file.metadata().ok()?.nlink() == 1).then_some(file)
+pub fn open_rule(path: &Path) -> Option<cap_std::fs::File> {
+    let dir = crate::pathutils::open_parent_nofollow(path.parent()?, Path::new(NAME), false)
+        .ok()?
+        .0;
+    (path.file_name()? == NAME).then(|| open_in(&dir)).flatten()
 }
 
-pub(crate) fn contents(path: &Path) -> Option<String> {
-    let file = open_rule(path)?;
+fn open_in(dir: &cap_std::fs::Dir) -> Option<cap_std::fs::File> {
+    use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt as _};
+    if !dir.symlink_metadata(NAME).ok()?.is_file() {
+        return None;
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    cap_std::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | libc::O_NOCTTY);
+    let file = dir.open_with(NAME, &options).ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.nlink() == 1).then_some(file)
+}
+
+pub fn contents(path: &Path) -> Option<String> {
+    read_content(open_rule(path))
+}
+
+fn read_content(file: Option<cap_std::fs::File>) -> Option<String> {
+    let file = file?;
     let mut text = String::new();
     file.take((LIMIT + 1) as u64)
         .read_to_string(&mut text)
@@ -48,7 +124,7 @@ pub(crate) fn contents(path: &Path) -> Option<String> {
     (text.len() <= LIMIT && !text.trim().is_empty()).then_some(text)
 }
 
-pub(crate) fn inherited(cwd: &Path) -> Vec<(PathBuf, String)> {
+pub fn inherited(cwd: &Path) -> Vec<(PathBuf, String)> {
     // Allocate at most the guest's total budget. Prefer nearer files if a
     // hierarchy is unusually large; preserve file boundaries and order.
     let mut remain = LIMIT;
@@ -66,6 +142,35 @@ pub(crate) fn inherited(cwd: &Path) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approved_input_is_bound_to_one_physical_workspace() {
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("one");
+        let other = tmp.path().join("two");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let origin = Arc::new(Workspace::open(&original).unwrap());
+        let approved = RuleSnapshot::Approved {
+            origin,
+            parents: vec!["parent fixture".to_owned()],
+            local: None,
+        };
+        assert_eq!(
+            approved.input(&Workspace::open(&original).unwrap())["parents"][0],
+            "parent fixture"
+        );
+        assert!(approved.input(&Workspace::open(&other).unwrap()).is_null());
+        #[cfg(unix)]
+        {
+            fs::rename(&original, tmp.path().join("retained")).unwrap();
+            fs::create_dir_all(&original).unwrap();
+            assert!(approved
+                .input(&Workspace::open(&original).unwrap())
+                .is_null());
+        }
+    }
 
     #[test]
     fn nearest_checkout_and_worktree_do_not_inherit_outer_rules() {

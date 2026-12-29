@@ -540,6 +540,7 @@ pub struct Conversation {
     session: Weak<Session>,
     main_loop: Option<JoinHandle<()>>,
     native_host_only: bool,
+    workspace_rules: Arc<crate::project_instructions::RuleSnapshot>,
 }
 
 impl Conversation {
@@ -555,7 +556,7 @@ impl Conversation {
         let parents = trusted_repos::ensure_trusted(agent_state.cwd(), &id)?;
         Ok(Self::spawn_with_id(
             id,
-            agent_state.with_approved_parents(parents),
+            agent_state.with_approved_rules(parents),
         ))
     }
 
@@ -566,11 +567,8 @@ impl Conversation {
     /// A new or changed inherited rule requires interactive approval.
     pub fn spawn_headless(agent: AgentState) -> Result<Self, OpenSessionError> {
         let id = transcript::new_session_id();
-        let parents = trusted_repos::headless_parents(agent.cwd(), &id)?;
-        Ok(Self::spawn_with_id(
-            id,
-            agent.with_approved_parents(parents),
-        ))
+        let parents = trusted_repos::headless_rules(agent.cwd(), &id)?;
+        Ok(Self::spawn_with_id(id, agent.with_approved_rules(parents)))
     }
 
     /// Dedicated idle native swarm host. There is no ordinary engine loop,
@@ -613,7 +611,35 @@ impl Conversation {
             session: weak,
             main_loop: Some(main_loop),
             native_host_only: true,
+            workspace_rules: Arc::new(crate::project_instructions::RuleSnapshot::Empty),
         })
+    }
+
+    /// Carry this launch's reviewed text through an in-process CLI rebuild,
+    /// without consulting changed prompt files or granting a wider scope.
+    /// The handle retains this proof even after shutdown releases its writer.
+    ///
+    /// # Errors
+    /// A different physical workspace or native-only host cannot inherit it.
+    pub fn retain_workspace_instructions(
+        &self,
+        agent: AgentState,
+    ) -> Result<AgentState, OpenSessionError> {
+        use crate::project_instructions::{RuleSnapshot, Workspace};
+        let changed = self.native_host_only
+            || match self.workspace_rules.as_ref() {
+                RuleSnapshot::Approved { origin, .. } => {
+                    !Workspace::open(agent.cwd()).is_ok_and(|target| origin.same(&target))
+                }
+                RuleSnapshot::Empty | RuleSnapshot::DynamicLeaf => false,
+            };
+        if changed {
+            return Err(OpenSessionError::TranscriptUnavailable {
+                session_id: self.id.clone(),
+                reason: "cannot transfer instructions to a different workspace".to_owned(),
+            });
+        }
+        Ok(agent.with_approved_rules(Arc::clone(&self.workspace_rules)))
     }
 
     /// Spawn without checking repository prompt trust.
@@ -651,7 +677,7 @@ impl Conversation {
     /// repository-specific prompts the user has not trusted yet.
     pub fn resume(session_id: &str, agent_state: AgentState) -> Result<Self, OpenSessionError> {
         let parents = trusted_repos::ensure_trusted(agent_state.cwd(), session_id)?;
-        Self::resume_unchecked(session_id, agent_state.with_approved_parents(parents))
+        Self::resume_unchecked(session_id, agent_state.with_approved_rules(parents))
     }
 
     /// Resume without checking repository prompt trust.
@@ -692,7 +718,7 @@ impl Conversation {
         agent_state: AgentState,
     ) -> anyhow::Result<Self> {
         let (agent, engine, rx) =
-            Self::prepare_agent(agent_state.with_approved_parents(saved.approved_parents()))?;
+            Self::prepare_agent(agent_state.with_approved_rules(saved.approved_rules()))?;
         let session = saved.into_session(agent)?;
         Ok(Self::launch(session, engine, rx))
     }
@@ -758,9 +784,8 @@ impl Conversation {
             current.agent_state.cwd() == agent_state.cwd(),
             "the project changed"
         );
-        let (agent, engine, rx) = Self::prepare_agent(agent_state.with_approved_parents(
-            Arc::clone(&current.agent_state.middleware_host().agents_parents),
-        ))?;
+        let (agent, engine, rx) =
+            Self::prepare_agent(self.retain_workspace_instructions(agent_state)?)?;
         // Publication to the session index is required, not best-effort:
         // an unqualified cold resume must target exactly the committed model.
         let store = agent
@@ -959,9 +984,8 @@ impl Conversation {
         } else {
             None
         };
-        let (agent, engine, rx_event) = Self::prepare_agent(agent_state.with_approved_parents(
-            Arc::clone(&current.agent_state.middleware_host().agents_parents),
-        ))?;
+        let (agent, engine, rx_event) =
+            Self::prepare_agent(self.retain_workspace_instructions(agent_state)?)?;
         let handoff = Self::prepare_agent_handoff(current, agent, saved)?;
         // Keep the locked writer throughout. A general SDK handoff can
         // additionally take the old engine's final history and pending input.
@@ -992,14 +1016,9 @@ impl Conversation {
             "Plan is unavailable for this session profile"
         );
         let history = self.saved_mode_history(&current)?;
-        let (agent, engine, rx_event) = Self::prepare_agent(
-            current
-                .agent_state
-                .planner_for_current_session()
-                .with_approved_parents(Arc::clone(
-                    &current.agent_state.middleware_host().agents_parents,
-                )),
-        )?;
+        let planner =
+            self.retain_workspace_instructions(current.agent_state.planner_for_current_session())?;
+        let (agent, engine, rx_event) = Self::prepare_agent(planner)?;
         let handoff = Self::prepare_agent_handoff(current, agent, Some(history))?;
         // The handoff holds an Arc to the current session and locked writer.
         // All fallible checks precede shutdown; the writer is never reopened.
@@ -1083,9 +1102,8 @@ impl Conversation {
         // transcript appends before taking the checkpoint.
         current.wait_task().await;
         current.verify_plan_transcript()?;
-        let (agent, engine, rx_event) = Self::prepare_agent(agent_state.with_approved_parents(
-            Arc::clone(&current.agent_state.middleware_host().agents_parents),
-        ))?;
+        let (agent, engine, rx_event) =
+            Self::prepare_agent(self.retain_workspace_instructions(agent_state)?)?;
         let session = if fresh {
             let new = Session::new(transcript::new_session_id(), agent);
             new.transcript
@@ -1126,6 +1144,7 @@ impl Conversation {
     ) -> Self {
         let id = session.id.clone();
         let transcript_path = session.transcript.path().to_owned();
+        let workspace_rules = Arc::clone(&session.middleware_host().agent_rules);
         let (tx_sub, rx_sub) = mpsc::unbounded_channel::<Submission>();
         let mut sub = Submitter::new(tx_sub);
         let client = session.agent_state.client();
@@ -1145,6 +1164,7 @@ impl Conversation {
             session: weak,
             main_loop: Some(main_loop),
             native_host_only: false,
+            workspace_rules,
         }
     }
 
