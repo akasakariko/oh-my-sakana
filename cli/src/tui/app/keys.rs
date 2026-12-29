@@ -1054,6 +1054,28 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn explicit_shell_request_keeps_the_exact_draft_until_runtime_admission() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        let command = "printf synthetic";
+        typ(&mut app, &format!("!{command}"));
+        app.on_term_event(k(KeyCode::Left));
+        let original = app.composer.text.clone();
+        let cursor = app.composer.cursor;
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        assert_eq!(
+            app.take_request(),
+            Some(Request::ExplicitShell(command.to_owned()))
+        );
+        // The runtime may refuse to start. Until admission, neither the
+        // pending request nor that refusal may consume the user's draft.
+        assert_eq!(app.composer.text, original, "request consumed draft before runtime admission");
+        assert_eq!(app.composer.cursor, cursor);
+        assert!(app.composer.intentional_shell_prefix());
+    }
+
+    #[tokio::test]
     async fn external_screen_consuming_a_key_breaks_the_fullscreen_paste_gesture() {
         let mut app = mk();
         app.set_fullscreen(true);
