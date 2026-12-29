@@ -10,7 +10,7 @@ from http.server import ThreadingHTTPServer
 
 sys.dont_write_bytecode = True
 from anthropic_provider import DIRECT, MODEL, NATIVE_ALT, OFFICIAL_KEY, ROW, Claude
-from login_picker import _AltGrid, terminal, visible
+from login_picker import terminal, visible
 from provider_presets import Loopback, ephemeral_tls
 
 RUNS = {"good": 0, "bad": 7}
@@ -75,8 +75,22 @@ class ShellHistory(Claude):
                        {"type": "message_delta", "delta": {"stop_reason": "tool_use" if initial_run else "end_turn"},
                         "usage": {"output_tokens": 7}},
                        {"type": "message_stop"}])
-        return self.body("".join("data: " + json.dumps(e) + "\n\n" for e in events).encode(),
-                         "text/event-stream")
+        wire = [("data: " + json.dumps(e) + "\n\n").encode() for e in events]
+        if prompt != "resume second":
+            return self.body(b"".join(wire), "text/event-stream")
+        # Diagnostic control: only the final synthetic reply is staged.
+        # Emit the same visible text, but withhold all completion signals.
+        split = next(i for i, event in enumerate(events) if event["type"] == "content_block_stop")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(sum(map(len, wire))))
+        self.end_headers()
+        self.wfile.write(b"".join(wire[:split]))
+        self.wfile.flush()
+        if not self.server.allow_finish.wait(55):
+            raise AssertionError("bounded fixture completion gate not released")
+        self.wfile.write(b"".join(wire[split:]))
+        self.wfile.flush()
 
 
 def run(binary, root, server):
@@ -147,31 +161,22 @@ def run(binary, root, server):
             if b"observed-continue-on-first" in p.read_bytes()]
     [session] = logs
     before = len(server.posts)
-    with terminal(binary, env, work, *opts, "resume", session.stem) as (_, see, _, submit, stream):
+    with terminal(binary, env, work, *opts, "resume", session.stem) as (_, see, _, submit, _):
         see("observed-continue-on-first")
-        turn(submit, see, "resume second")
-        submit("/model anthropic/" + MODEL)
-        before_enter = see._mark_grid()
         try:
-            see("the history is not a closed public text or supported tool exchange")
-        except AssertionError as exc:
-            # This exact resumed PTY uses only synthetic prompts and data.
-            # Observe the existing interaction; don't wait longer or send
-            # the command again. Distinguish busy/refused/switched and a
-            # frame matcher miss; don't dump inputs, raw wire or credentials.
-            after = _AltGrid()
-            after.feed(bytes(stream))
-            def status_rows(grid):
-                return [text[:220] for row in sorted(grid.rows)
-                        if (text := grid.row_bytes(row).decode(errors="replace").strip())
-                        and text.startswith(("· ", "Working", "Finished", "Interrupted", "› ",
-                                             "Error", "Failed", "Thinking", "Busy"))]
-            details = {"before_enter": status_rows(before_enter), "after_timeout": status_rows(after),
-                       "alternate": after.active, "saved_model": model(),
-                       "fixture_requests_before": before, "fixture_requests_now": len(server.posts),
-                       "fixture_error_count": len(server.errors)}
-            raise AssertionError(("expected closed-history refusal", str(exc), details)) from exc
+            turn(submit, see, "resume second")
+            submit("/model anthropic/" + MODEL)
+            see("A response is running", timeout=15)
+            assert model() == NATIVE_ALT and len(server.posts) == before + 1
+            print("control: visible resume text preceded completion; /model refused busy", flush=True)
+        finally:
+            server.allow_finish.set()
+        see("terminal reports original turn completed", timeout=55,
+            matches=lambda output: b"\x1b]7501;state=done:app=sakana-code\x1b\\" in output)
+        submit("/model anthropic/" + MODEL)
+        see("the history is not a closed public text or supported tool exchange")
         assert model() == NATIVE_ALT
+        print("control: after the same turn completed, /model produced the genuine history refusal", flush=True)
     assert len(server.posts) == before + 1
     assert [p[0] for p in server.posts] == [MODEL] * 4 + [NATIVE_ALT, MODEL, NATIVE_ALT]
     assert (work / "runs.txt").read_text() == "good\nbad\n"
@@ -187,8 +192,10 @@ if __name__ == "__main__":
         server.hosts, server.model_api = {DIRECT}, ShellHistory
         server.tls = ephemeral_tls(root, server.hosts)
         server.errors, server.posts, server.original = [], [], {}
+        server.allow_finish = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             run(os.path.abspath(sys.argv[1]), root, server)
         finally:
+            server.allow_finish.set()
             server.shutdown()
