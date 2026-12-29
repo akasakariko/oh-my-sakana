@@ -204,3 +204,83 @@ fn mock_client_receives_flushed_replies_before_closing_stdin() {
     reader.join().unwrap();
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn malformed_request_preserves_detectable_id_without_answering_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, stdout_file, stderr_file) = capture(
+        Command::new(env!("CARGO_BIN_EXE_oms"))
+            .args(["acp", "--experimental"])
+            .current_dir(dir.path())
+            .env("SAKANA_HOME", dir.path().join("unused-home"))
+            .env("SAKANA_PROVIDER", "deliberately-unusable-example")
+            .stdin(Stdio::piped()),
+    );
+    let frames = concat!(
+        r#"{"jsonrpc":"1.0","id":"wrong-version","method":"initialize"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":-7,"method":42}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":"mixed","method":"initialize","result":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":8}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":true,"method":"initialize"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":{},"method":"initialize"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":42}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":null,"method":42}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":"unparseable","method":"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":1}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":"unsolicited","result":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":"not-initialized","method":"session/new"}"#,
+        "\n"
+    );
+    child
+        .child()
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(frames.as_bytes())
+        .unwrap();
+    let out = child.output(stdout_file, stderr_file);
+    assert!(
+        out.status.success(),
+        "ACP transport exited: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let actual: Vec<_> = replies
+        .iter()
+        .map(|reply| (reply["id"].clone(), reply["error"]["code"].clone()))
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            (json!("wrong-version"), json!(-32600)),
+            (json!(-7), json!(-32600)),
+            (json!("mixed"), json!(-32600)),
+            (json!(8), json!(-32600)),
+            (Value::Null, json!(-32600)),
+            (Value::Null, json!(-32600)),
+            (Value::Null, json!(-32600)),
+            (Value::Null, json!(-32600)),
+            (Value::Null, json!(-32700)),
+            (json!("not-initialized"), json!(-32000)),
+        ],
+        "malformed envelopes must preserve valid ids, not reply to valid notifications or responses"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
