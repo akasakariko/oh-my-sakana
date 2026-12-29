@@ -15,6 +15,7 @@ from headless_tool_status import Fixture
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 PRIOR = "Before reading the fixture."
 FINAL = "Final fixture answer."
+PREVIEW_PATH = "資料 " + "x" * 105 + "🦀" * 3 + " after the cutoff.txt"
 ORIGINAL = b"previous output\x00\xff\n"
 
 
@@ -38,9 +39,10 @@ class Provider(Fixture):
         first = not results and self.server.scenario != "warnings"
         frames = [{"type": "response.output_text.delta", "delta": PRIOR if first else FINAL}]
         if first:
+            path = PREVIEW_PATH if self.server.scenario == "preview" else "note.txt"
             frames.append({"type": "response.output_item.done", "output_index": 1, "item": {
                 "type": "function_call", "name": "read_file", "call_id": "read_fixture",
-                "arguments": json.dumps({"path": "note.txt"})}})
+                "arguments": json.dumps({"path": path}, ensure_ascii=False)}})
         frames.append({"type": "response.completed", "response": {}})
         self.reply("text/event-stream", "".join(f"data: {json.dumps(f)}\n\n" for f in frames).encode())
 
@@ -125,6 +127,23 @@ class OutputContract(unittest.TestCase):
         self.assertIn("writing last message to new", events[-1]["message"])
         self.assertIn("writing last message to new", log)
         self.assertEqual(target.read_bytes(), FINAL.encode())
+
+    def test_long_tool_argument_preview(self):
+        (self.work / PREVIEW_PATH).write_text("fixture payload")
+        args = json.dumps({"path": PREVIEW_PATH}, ensure_ascii=False)
+        label = f"read_file({args[:119]}…)"
+        code, out, err, _ = self.invoke("preview", "exec", "read the note")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(out.splitlines(), [PRIOR, FINAL])
+        self.assertIn("  · " + label, err.splitlines())
+
+        code, out, err, _ = self.invoke("preview", "exec", "--json", "read the note")
+        self.assertEqual(code, 0, (out, err))
+        events = list(map(json.loads, out.splitlines()))
+        labels = [(e["type"], e["item"]["command"]) for e in events
+                  if e.get("item", {}).get("type") == "command_execution"]
+        self.assertEqual(labels, [("item.started", label), ("item.completed", label)])
+        self.assertEqual(events[-1]["type"], "turn.completed")
 
     def test_startup_warnings_do_not_break_merged_jsonl(self):
         for entry in (["exec", "reply"], ["-p", "reply"]):
