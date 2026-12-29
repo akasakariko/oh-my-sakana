@@ -213,14 +213,17 @@ pub enum Command {
     },
     /// Check the model endpoint, authentication, and workspace.
     Doctor,
-    /// Update prebuilt Stable OMS or inspect release metadata.
+    /// Update standalone OMS or inspect release metadata.
     Update {
-        /// Show update status without installing; Nightly-stamped builds require --channel to query metadata.
+        /// Show update status without installing; Nightly-stamped builds query Nightly metadata by default.
         #[arg(long)]
         check: bool,
-        /// Inspect latest metadata for this channel without switching, downloading, or installing.
-        #[arg(long, requires = "check", value_enum)]
+        /// With --check: Inspect latest metadata for this channel without switching, downloading, or installing. Otherwise switch channels (managed installs only).
+        #[arg(long, value_enum)]
         channel: Option<crate::update::Channel>,
+        /// Inspect official artifact identities without downloading bytes or switching.
+        #[arg(long, requires_all = ["channel", "check"])]
+        verify_metadata: bool,
     },
     /// Print the official install command instead of creating a legacy managed layout.
     #[command(hide = true)]

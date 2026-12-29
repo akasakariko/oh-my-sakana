@@ -76,6 +76,10 @@ fn report_warning(
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
     sakanacode_core::sandbox::enter()?;
+    #[cfg(any(unix, windows))]
+    if update::managed_entrypoint()? {
+        return Ok(());
+    }
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
     if let Err(error) = headless_swarm_preflight(&args) {
@@ -134,8 +138,15 @@ fn main() -> Result<()> {
                 args.json,
             ));
         }
-        Some(Command::Update { check, channel }) => {
-            return runtime.block_on(update::update(check, channel))
+        Some(Command::Update {
+            check,
+            channel,
+            verify_metadata,
+        }) => {
+            if verify_metadata {
+                return runtime.block_on(update::verify_candidate_metadata(check, channel));
+            }
+            return runtime.block_on(update::update(check, channel));
         }
         Some(Command::Install) => {
             println!("Install OMS with:\n  {}", update::INSTALL_HINT);

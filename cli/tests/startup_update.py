@@ -550,13 +550,12 @@ def exercise_nightly(binary, root, server, deadline):
     # first expectation. This captures actual baseline advice/requests,
     # never a fabricated red from a different code path.
     proc, hits = observe("plain check", ["update", "--check"])
-    if not (proc.returncode == 0 and not hits
+    if not (proc.returncode == 0 and hits == [(HOSTS[0], NIGHTLY_PAGE)]
             and f"Installed build: OMS {version}" in proc.stdout
-            and "Nightly-stamped OMS cannot self-update" in proc.stdout
-            and "oms update --check --channel nightly" in proc.stdout
-            and "Latest:" not in proc.stdout
+            and f"Latest:    OMS {server.nightly_version}" in proc.stdout
+            and "Installed channel: not verified." in proc.stdout
             and "Run `oms update` to install" not in proc.stdout):
-        failures.append("plain check did not explain unsupported Nightly tracking")
+        failures.append("plain check did not query only Nightly release metadata")
 
     proc, hits = observe("plain update", ["update"])
     if not (proc.returncode != 0 and not hits
@@ -588,7 +587,7 @@ def exercise_nightly(binary, root, server, deadline):
     # complete semantic phrases without relying on final punctuation.
     if not (proc.returncode == 0 and not hits
             and "Show update status without installing;" in normalized_help
-            and "Nightly-stamped builds require --channel to query metadata" in normalized_help
+            and "Nightly-stamped builds query Nightly metadata by default" in normalized_help
             and "Inspect latest metadata for this channel without switching, downloading, or installing" in normalized_help):
         failures.append("update help did not qualify Nightly metadata behavior")
 

@@ -37,10 +37,13 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ARCHIVE: usize = 128 * 1024 * 1024;
 const MAX_BINARY: u64 = 256 * 1024 * 1024;
-const NIGHTLY_UPDATE_UNAVAILABLE: &str =
-    "Nightly-stamped OMS cannot self-update until channel tracking is supported. Run `oms update --check --channel nightly` to query release metadata without changing channels.";
+const NIGHTLY_UPDATE_UNAVAILABLE: &str = "Nightly-stamped OMS cannot self-update until channel tracking is supported. Run `oms update --check --channel nightly` to query release metadata without changing channels.";
 
 pub fn describe() -> &'static str {
+    #[cfg(any(unix, windows))]
+    if managed_entry::is_launched_worker() {
+        return "OMS GitHub Release (managed install; oms update follows the saved channel)";
+    }
     describe_release(RELEASE_VERSION)
 }
 
@@ -54,6 +57,77 @@ fn describe_release(release: Option<&str>) -> &'static str {
     }
 }
 
+#[cfg(any(unix, windows))]
+mod managed_action;
+#[cfg(unix)]
+mod managed_control;
+#[cfg(any(unix, windows))]
+mod managed_entry;
+#[cfg(any(unix, windows))]
+mod managed_receipt;
+#[cfg(unix)]
+mod managed_v2;
+#[cfg(any(unix, windows))]
+mod member_identity;
+#[cfg(any(unix, windows))]
+pub(crate) fn managed_entrypoint() -> Result<bool> {
+    use managed_entry::Role;
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some((channel, destination)) = managed_entry::enrollment(&argv)? {
+        ensure!(
+            RELEASE_VERSION.is_some(),
+            "managed enrollment requires an official Stable release"
+        );
+        #[cfg(unix)]
+        use managed_control::fresh;
+        #[cfg(windows)]
+        use managed_windows_control::fresh;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(fresh(channel, &destination))?;
+        return Ok(true);
+    }
+    if let Some((generation, channel, shown)) = managed_action::confirm_args(&argv)? {
+        let Some(Role::Coordinator(install)) = managed_entry::role(&std::env::current_exe()?)?
+        else {
+            bail!("only the active OMS coordinator can confirm an update");
+        };
+        let prior = install.read()?;
+        ensure!(
+            prior.generation == generation && prior.channel()? == channel,
+            "active OMS channel or generation changed; check again"
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(managed_action::update(
+                &install,
+                &prior,
+                false,
+                None,
+                Some(&shown),
+            ))?;
+        return Ok(true);
+    }
+    managed_entry::dispatch(&argv)
+}
+#[cfg(unix)]
+mod managed_dir;
+#[cfg(any(unix, windows))]
+mod managed_transfer;
+#[cfg(any(unix, windows))]
+mod selected_release;
+#[cfg(any(unix, windows))]
+const RELEASES: &str = "https://api.github.com/repos/akasakariko/oh-my-sakana/releases";
+#[cfg(windows)]
+mod managed_windows_control;
+#[cfg(windows)]
+mod managed_windows_fs;
+#[cfg(windows)]
+mod managed_windows_install;
+#[cfg(windows)]
+mod managed_windows_layout;
 mod releases;
 pub use releases::Channel;
 mod startup;
@@ -73,6 +147,37 @@ fn release_client() -> reqwest::ClientBuilder {
 }
 
 pub(crate) async fn install_confirmed(version: &Version) -> Result<()> {
+    #[cfg(any(unix, windows))]
+    if let Some(managed_entry::Role::Worker(install, receipt)) =
+        managed_entry::role(&std::env::current_exe()?)?
+    {
+        #[cfg(unix)]
+        let status = tokio::process::Command::new(install.coordinator())
+            .arg("__managed-confirm-v2")
+            .arg(receipt.generation.to_string())
+            .arg(receipt.channel()?.to_string())
+            .arg(version.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await?;
+        #[cfg(windows)]
+        let status = {
+            let args: Vec<std::ffi::OsString> = vec![
+                "__managed-confirm-v2".into(),
+                receipt.generation.to_string().into(),
+                receipt.channel()?.to_string().into(),
+                version.to_string().into(),
+            ];
+            tokio::task::spawn_blocking(move || install.confirm_silently(&args)).await??
+        };
+        ensure!(
+            status.success(),
+            "active release or channel changed, or update failed; run oms update"
+        );
+        return Ok(());
+    }
     run(Action::Confirmed(version)).await
 }
 
@@ -84,6 +189,18 @@ pub(crate) fn install_notice(version: &Version, result: Result<()>) -> String {
 }
 
 pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
+    #[cfg(any(unix, windows))]
+    if let Some(role) = managed_entry::role(&std::env::current_exe()?)? {
+        return match role {
+            managed_entry::Role::Coordinator(install) => {
+                let prior = install.read()?;
+                managed_action::update(&install, &prior, check, channel, None).await
+            }
+            managed_entry::Role::Worker(install, _) => {
+                managed_entry::return_to_coordinator(&install, check, channel)
+            }
+        };
+    }
     if let Some(channel) = channel {
         ensure!(check, "--channel requires --check");
         return releases::explicit(channel).await;
@@ -96,21 +213,64 @@ pub async fn update(check: bool, channel: Option<Channel>) -> Result<()> {
     .await
 }
 
+/// Explicit metadata-only preflight, separate from every install action.
+pub async fn verify_candidate_metadata(check: bool, channel: Option<Channel>) -> Result<()> {
+    ensure!(check, "--verify-metadata requires --check");
+    let channel = channel.context("--verify-metadata requires --channel")?;
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = channel;
+        bail!("official candidate metadata preflight is not supported on this platform");
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let exe = std::env::current_exe()?;
+        if let Some(role) = managed_entry::role(&exe)? {
+            let (install, prior) = match role {
+                managed_entry::Role::Coordinator(install) => {
+                    let prior = install.read()?;
+                    (install, prior)
+                }
+                managed_entry::Role::Worker(install, prior) => (install, *prior),
+            };
+            install.validate_active(&prior)?;
+            let api = selected_release::OfficialMetadataClient::production()?;
+            let candidate = api.inspect_candidate_metadata(channel).await?;
+            println!(
+                "Installed channel: {}\nInstalled: OMS {}\n{candidate}",
+                prior.channel()?,
+                prior.version
+            );
+            return Ok(());
+        }
+        let installed = Version::parse(
+            RELEASE_VERSION.context("source builds cannot verify release candidate metadata")?,
+        )
+        .context("invalid OMS release version")?;
+        let client = selected_release::OfficialMetadataClient::production()?;
+        let observation = client.inspect_candidate_metadata(channel).await?;
+        println!("Installed: OMS {installed}\n{observation}");
+        Ok(())
+    }
+}
+
 async fn run(action: Action<'_>) -> Result<()> {
     let Some(version) = RELEASE_VERSION else {
         ensure!(
             !matches!(action, Action::Confirmed(_)),
             "source builds cannot self-update"
         );
-        println!("OMS {VERSION} is a Cargo/source build. Rebuild your checkout or rerun:\n  \
-                  cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode");
+        println!(
+            "OMS {VERSION} is a Cargo/source build. Rebuild your checkout or rerun:\n  \
+                  cargo install --git https://github.com/akasakariko/oh-my-sakana.git --branch main --locked sakanacode"
+        );
         return Ok(());
     };
     let installed = Version::parse(version).context("invalid OMS release version")?;
     if releases::is_nightly_release_stamp(&installed) {
         if matches!(action, Action::Check) {
-            println!("Installed build: OMS {installed}\n{NIGHTLY_UPDATE_UNAVAILABLE}");
-            return Ok(());
+            // The stamp selects only a metadata query, not a persisted channel.
+            return releases::explicit(Channel::Nightly).await;
         }
         bail!("{NIGHTLY_UPDATE_UNAVAILABLE}");
     }
@@ -158,25 +318,7 @@ async fn update_from(
     let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
     // Pin both downloads to the same tag, even if another release is published.
     let url = format!("{download_root}/v{latest}/{name}");
-    let stderr = io::stderr();
-    let columns = if stderr.is_terminal()
-        && std::env::var_os("CI").is_none()
-        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
-    {
-        stderr_columns()
-    } else {
-        0
-    };
-    let mut progress = if columns > "Fetch".len() {
-        let mut progress = DownloadProgress::new(stderr);
-        // The checksum request and archive headers might take a while even
-        // before there is anything to count. Clear the line on either error.
-        progress.waiting(columns);
-        Some(progress)
-    } else {
-        eprintln!("Downloading {name}…");
-        None
-    };
+    let mut progress = begin_download_progress(&name);
 
     let checksum = fetch(client, &format!("{url}.sha256"), CHECK_TIMEOUT, 1024).await?;
     let archive = fetch_with_progress(
@@ -206,6 +348,28 @@ async fn update_from(
     Ok(())
 }
 
+fn begin_download_progress(name: &str) -> Option<DownloadProgress<io::Stderr>> {
+    let stderr = io::stderr();
+    let columns = if stderr.is_terminal()
+        && std::env::var_os("CI").is_none()
+        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
+    {
+        stderr_columns()
+    } else {
+        0
+    };
+    if columns > "Fetch".len() {
+        let mut progress = DownloadProgress::new(stderr);
+        // The checksum request and archive headers might take a while even
+        // before there is anything to count. Clear the line on either error.
+        progress.waiting(columns);
+        Some(progress)
+    } else {
+        eprintln!("Downloading {name}…");
+        None
+    }
+}
+
 async fn fetch_latest(client: &reqwest::Client, url: &str, timeout: Duration) -> Result<Version> {
     let bytes = fetch(client, url, timeout, 1024 * 1024)
         .await
@@ -227,14 +391,73 @@ async fn fetch_with_progress(
     url: &str,
     timeout: Duration,
     limit: usize,
-    mut progress: impl FnMut(usize, Option<u64>, bool),
+    progress: impl FnMut(usize, Option<u64>, bool),
 ) -> Result<Vec<u8>> {
+    Ok(fetch_response(client, url, timeout, limit, progress)
+        .await?
+        .0)
+}
+
+// Preserve pagination headers for list requests, while applying the same
+// HTTP-status, timeout and streaming size checks to every metadata page.
+async fn fetch_response(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    progress: impl FnMut(usize, Option<u64>, bool),
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap)> {
+    fetch_response_impl(client, url, timeout, limit, progress, false).await
+}
+
+// Strict managed transport diagnostics suppress reqwest's redirected URL
+// and source chain (CDN query parameters may be short-lived credentials).
+#[cfg(any(unix, windows))]
+async fn fetch_official(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    progress: impl FnMut(usize, Option<u64>, bool),
+) -> Result<Vec<u8>> {
+    Ok(
+        fetch_response_impl(client, url, timeout, limit, progress, true)
+            .await?
+            .0,
+    )
+}
+
+fn http_error(error: reqwest::Error, redact: bool) -> anyhow::Error {
+    if !redact {
+        return error.into();
+    }
+    if let Some(status) = error.status() {
+        return anyhow::anyhow!("managed OMS HTTP status {status}");
+    }
+    if error.is_timeout() {
+        anyhow::anyhow!("managed OMS HTTP request timed out")
+    } else if error.is_redirect() {
+        anyhow::anyhow!("managed OMS HTTP redirect refused")
+    } else {
+        anyhow::anyhow!("managed OMS HTTP request failed")
+    }
+}
+
+async fn fetch_response_impl(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+    mut progress: impl FnMut(usize, Option<u64>, bool),
+    redact: bool,
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap)> {
     let mut response = client
         .get(url)
         .timeout(timeout)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| http_error(error, redact))
         .with_context(|| format!("GET {url}"))?;
     ensure!(
         response.status() == reqwest::StatusCode::OK,
@@ -244,7 +467,11 @@ async fn fetch_with_progress(
     let total = response.content_length().filter(|&n| n != 0);
     let mut bytes = Vec::new();
     progress(0, total, false);
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| http_error(error, redact))?
+    {
         ensure!(
             chunk.len() <= limit - bytes.len(),
             "response too large: {url}"
@@ -253,7 +480,7 @@ async fn fetch_with_progress(
         progress(bytes.len(), total, false);
     }
     progress(bytes.len(), total, true);
-    Ok(bytes)
+    Ok((bytes, std::mem::take(response.headers_mut())))
 }
 
 #[cfg(unix)]
@@ -427,14 +654,30 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn latest_version(bytes: &[u8]) -> Result<Version> {
-    #[derive(Deserialize)]
-    struct Release {
-        tag_name: String,
-        draft: bool,
-        prerelease: bool,
-    }
+#[derive(Deserialize)]
+struct Release {
+    // Old metadata-only and legacy fixtures need no ID. The strict managed
+    // selector requires a positive official identity from the selection.
+    id: Option<u64>,
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
 
+// Use the same release policy for local check stamps and remote Stable
+// metadata: plain SemVer, or the two exact historical distribution suffixes.
+fn stable_version(version: &Version) -> bool {
+    version.build.is_empty()
+        && (version.pre.is_empty()
+            || ((version.major, version.minor, version.patch) == (0, 2, 1)
+                && matches!(version.pre.as_str(), "oms.1" | "oms.2")))
+}
+
+fn latest_version(bytes: &[u8]) -> Result<Version> {
+    stable_selection(bytes).map(|(version, _)| version)
+}
+
+fn stable_selection(bytes: &[u8]) -> Result<(Version, Option<u64>)> {
     // GitHub's latest endpoint excludes drafts and marked prereleases.
     let release: Release =
         serde_json::from_slice(bytes).context("invalid GitHub release metadata")?;
@@ -450,11 +693,10 @@ fn latest_version(bytes: &[u8]) -> Result<Version> {
     // Only these two historical releases used a distribution suffix.
     // Future stable tags must advance the plain major.minor.patch version.
     ensure!(
-        (version.pre.is_empty() && version.build.is_empty())
-            || matches!(release.tag_name.as_str(), "v0.2.1-oms.1" | "v0.2.1-oms.2"),
+        stable_version(&version),
         "release tag is not a stable OMS version: {version}"
     );
-    Ok(version)
+    Ok((version, release.id))
 }
 
 fn asset(os: &str, arch: &str) -> Result<String> {
@@ -573,6 +815,78 @@ fn replace_binary(staged: &Path, exe: &Path) -> Result<()> {
 
 /// Copy a single regular file to a path we choose. Never unpack archive
 /// paths, links or permission bits into the user's installation directory.
+#[cfg(any(unix, windows))]
+struct ReleaseArchive<'a> {
+    name: &'a str,
+    checksum: &'a [u8],
+    bytes: &'a [u8],
+}
+
+#[cfg(any(unix, windows))]
+struct CheckedArchive<'a> {
+    name: &'a str,
+    bytes: &'a [u8],
+}
+
+#[cfg(any(unix, windows))]
+impl<'a> ReleaseArchive<'a> {
+    fn check(self) -> Result<CheckedArchive<'a>> {
+        let ReleaseArchive {
+            name,
+            checksum,
+            bytes: archive,
+        } = self;
+        let record = checksum
+            .strip_suffix(b"\r\n")
+            .or_else(|| checksum.strip_suffix(b"\n"))
+            .unwrap_or(checksum);
+        let digest = record.get(..64).context("missing SHA-256 checksum")?;
+        let rest = record.get(64..).context("missing SHA-256 checksum")?;
+        ensure!(
+            digest.iter().all(u8::is_ascii_hexdigit)
+                && rest
+                    .strip_prefix(b"  ")
+                    .or_else(|| rest.strip_prefix(b" *"))
+                    == Some(name.as_bytes()),
+            "expected a SHA-256 checksum for {name}"
+        );
+        let expected = std::str::from_utf8(digest)?;
+        ensure!(
+            expected.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(archive))),
+            "SHA-256 mismatch for {name}"
+        );
+
+        Ok(CheckedArchive {
+            name,
+            bytes: archive,
+        })
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl CheckedArchive<'_> {
+    fn extract_managed(&self, staged: &Path) -> Result<member_identity::MemberIdentity> {
+        let extract = if self.name.ends_with(".zip") {
+            extract_zip_with(
+                self.bytes,
+                staged,
+                member_identity::MemberIdentity::copy_member,
+            )
+        } else {
+            ensure!(
+                self.name.ends_with(".tar.gz"),
+                "expected an OMS platform release"
+            );
+            extract_tar_gz_with(
+                self.bytes,
+                staged,
+                member_identity::MemberIdentity::copy_member,
+            )
+        };
+        extract.context("invalid OMS release archive")
+    }
+}
+
 fn extract(name: &str, archive: &[u8], staged: &Path) -> Result<()> {
     if name.ends_with(".zip") {
         return extract_zip(archive, staged);
@@ -581,6 +895,16 @@ fn extract(name: &str, archive: &[u8], staged: &Path) -> Result<()> {
 }
 
 fn extract_tar_gz(archive: &[u8], staged: &Path) -> Result<()> {
+    extract_tar_gz_with(archive, staged, |entry, file, _| {
+        Ok((io::copy(entry, file)?, ()))
+    })
+}
+
+fn extract_tar_gz_with<T>(
+    archive: &[u8],
+    staged: &Path,
+    copy: impl FnOnce(&mut dyn Read, &mut dyn Write, u64) -> Result<(u64, T)>,
+) -> Result<T> {
     let decoder = flate2::read::GzDecoder::new(archive);
     let mut tar = tar::Archive::new(decoder.take(MAX_BINARY + 1024 * 1024));
     let mut files = tar.entries()?.raw(true);
@@ -592,10 +916,8 @@ fn extract_tar_gz(archive: &[u8], staged: &Path) -> Result<()> {
     let size = entry.size();
     ensure!((1..=MAX_BINARY).contains(&size), "invalid OMS binary size");
     let mut file = fs::File::create_new(staged)?;
-    ensure!(
-        io::copy(&mut entry, &mut file)? == size,
-        "incomplete OMS binary"
-    );
+    let (written, evidence) = copy(&mut entry, &mut file, size)?;
+    ensure!(written == size, "incomplete OMS binary");
     ensure!(files.next().is_none(), "unexpected extra archive entry");
     // Finish the gzip stream so a broken footer also fails before replacement.
     let mut stream = tar.into_inner();
@@ -607,7 +929,7 @@ fn extract_tar_gz(archive: &[u8], staged: &Path) -> Result<()> {
         file.set_permissions(fs::Permissions::from_mode(0o755))?;
     }
     file.sync_all()?;
-    Ok(())
+    Ok(evidence)
 }
 
 /// Minimal single-entry ZIP reader for the Windows release archive, so the
@@ -615,6 +937,19 @@ fn extract_tar_gz(archive: &[u8], staged: &Path) -> Result<()> {
 /// file named `oms.exe` is accepted; sizes and CRC come from the central
 /// directory, archive paths are never used as filesystem paths.
 fn extract_zip(archive: &[u8], staged: &Path) -> Result<()> {
+    extract_zip_with(archive, staged, |member, output, _| {
+        Ok((io::copy(member, output)?, ()))
+    })
+}
+
+// Feed the authenticated member writer directly from the sole bounded ZIP
+// entry. CRC and member SHA are calculated in this same read, never from a
+// reopened path which might no longer name the selected member.
+fn extract_zip_with<T>(
+    archive: &[u8],
+    staged: &Path,
+    copy: impl FnOnce(&mut dyn Read, &mut dyn Write, u64) -> Result<(u64, T)>,
+) -> Result<T> {
     fn u16_at(bytes: &[u8], offset: usize) -> Result<u16> {
         Ok(u16::from_le_bytes(
             bytes
@@ -651,6 +986,8 @@ fn extract_zip(archive: &[u8], staged: &Path) -> Result<()> {
         archive.get(cd..cd + 4) == Some(b"PK\x01\x02"),
         "invalid zip central directory"
     );
+    let flags = u16_at(archive, cd + 8)?;
+    ensure!(flags & 1 == 0, "encrypted OMS zip entry");
     let method = u16_at(archive, cd + 10)?;
     let crc = u32_at(archive, cd + 16)?;
     let compressed = u32_at(archive, cd + 20)? as usize;
@@ -667,32 +1004,57 @@ fn extract_zip(archive: &[u8], staged: &Path) -> Result<()> {
         archive.get(local..local + 4) == Some(b"PK\x03\x04"),
         "invalid zip local header"
     );
-    let data_start =
-        local + 30 + u16_at(archive, local + 26)? as usize + u16_at(archive, local + 28)? as usize;
+    let local_name = u16_at(archive, local + 26)? as usize;
+    ensure!(
+        u16_at(archive, local + 6)? == flags
+            && u16_at(archive, local + 8)? == method
+            && archive.get(local + 30..local + 30 + local_name) == Some(b"oms.exe"),
+        "zip local member does not match selected entry"
+    );
+    let data_start = local + 30 + local_name + u16_at(archive, local + 28)? as usize;
+    ensure!(
+        data_start
+            .checked_add(compressed)
+            .is_some_and(|end| end <= cd),
+        "zip member overlaps central directory"
+    );
     let data = archive
         .get(data_start..data_start + compressed)
         .context("truncated zip entry data")?;
 
-    let mut file = fs::File::create_new(staged)?;
-    let written = match method {
-        0 => io::copy(&mut io::Cursor::new(data), &mut file)?,
-        8 => io::copy(
-            &mut flate2::read::DeflateDecoder::new(data).take(MAX_BINARY + 1),
-            &mut file,
-        )?,
+    let source: Box<dyn Read + '_> = match method {
+        0 => Box::new(io::Cursor::new(data)),
+        8 => Box::new(flate2::read::DeflateDecoder::new(data)),
         _ => bail!("unsupported zip compression method {method}"),
     };
+    let mut reader = ZipCrcReader {
+        source: source.take(MAX_BINARY + 1),
+        state: !0,
+        table: crc32_table(),
+    };
+    let mut file = fs::File::create_new(staged)?;
+    let (written, evidence) = copy(&mut reader, &mut file, size)?;
     ensure!(written == size, "incomplete OMS binary");
+    ensure!(!reader.state == crc, "zip CRC mismatch for oms.exe");
     file.sync_all()?;
-    drop(file);
-    ensure!(
-        crc32(&fs::read(staged)?) == crc,
-        "zip CRC mismatch for oms.exe"
-    );
-    Ok(())
+    Ok(evidence)
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+struct ZipCrcReader<R> {
+    source: R,
+    state: u32,
+    table: [u32; 256],
+}
+
+impl<R: Read> Read for ZipCrcReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.source.read(buf)?;
+        self.state = crc32_update(self.state, &buf[..n], &self.table);
+        Ok(n)
+    }
+}
+
+fn crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     for (i, entry) in table.iter_mut().enumerate() {
         let mut value = i as u32;
@@ -705,11 +1067,19 @@ fn crc32(bytes: &[u8]) -> u32 {
         }
         *entry = value;
     }
-    let mut crc = !0u32;
+    table
+}
+
+fn crc32_update(mut crc: u32, bytes: &[u8], table: &[u32; 256]) -> u32 {
     for &byte in bytes {
         crc = table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+#[cfg(test)]
+fn crc32(bytes: &[u8]) -> u32 {
+    !crc32_update(!0, bytes, &crc32_table())
 }
 
 /// Check that the candidate starts and reports the version from the tag.
@@ -1157,6 +1527,41 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn competing_installs_cannot_clobber_a_newer_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join(BIN);
+        fs::write(&exe, "original")?;
+        let (_, held) = lock_binary(&exe)?;
+        assert!(lock_binary(&exe).is_err());
+        let newer = dir.path().join("newer");
+        fs::write(&newer, "newer")?;
+        fs::rename(newer, &exe)?;
+        let archive = tarball(BIN, "2.0.0");
+        let name = "oms-linux-x86_64.tar.gz";
+        let err = install(
+            &exe,
+            &held,
+            &Version::new(2, 0, 0),
+            name,
+            &digest(name, &archive),
+            &archive,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("changed during"));
+        assert_eq!(fs::read_to_string(&exe)?, "newer");
+        Ok(())
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod portable_zip_tests {
+    use super::*;
+    fn digest(name: &str, archive: &[u8]) -> Vec<u8> {
+        format!("{:x}  {name}\n", Sha256::digest(archive)).into_bytes()
+    }
+
     fn stored_zip(name: &str, body: &[u8]) -> Vec<u8> {
         let crc = crc32(body);
         let mut zip = Vec::new();
@@ -1205,6 +1610,85 @@ mod tests {
     }
 
     #[test]
+    fn managed_zip_proof_binds_selected_member_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("oms.exe");
+        let incumbent = root.path().join("existing.exe");
+        fs::write(&incumbent, b"incumbent")?;
+        let name = "oms-windows-x86_64.zip";
+        let body = b"portable authenticated member";
+        let bytes = stored_zip("oms.exe", body);
+        let checksum = digest(name, &bytes);
+        let package = ReleaseArchive {
+            name,
+            bytes: &bytes,
+            checksum: &checksum,
+        };
+        let identity = package.check()?.extract_managed(&path)?;
+        let expected: [u8; 32] = Sha256::digest(body).into();
+        assert_eq!(identity.parts(), (body.len() as u64, expected));
+        assert_eq!(fs::read(&path)?, body);
+        identity.verify(&mut fs::File::open(&path)?)?;
+        fs::write(&path, b"changed member")?;
+        assert!(identity.verify(&mut fs::File::open(&path)?).is_err());
+        assert_eq!(fs::read(&incumbent)?, b"incumbent");
+
+        // API/package could truthfully describe malformed ZIP bytes; CRC,
+        // exact local header and bounded member extraction still must reject.
+        let mut corrupt = bytes;
+        let at = 30 + "oms.exe".len();
+        corrupt[at] ^= 1;
+        let checksum = digest(name, &corrupt);
+        let bad = ReleaseArchive {
+            name,
+            bytes: &corrupt,
+            checksum: &checksum,
+        };
+        assert!(bad
+            .check()?
+            .extract_managed(&root.path().join("invalid.exe"))
+            .is_err());
+        assert_eq!(fs::read(&incumbent)?, b"incumbent");
+        Ok(())
+    }
+
+    #[test]
+    fn managed_sidecars_accept_only_one_exact_named_record() -> Result<()> {
+        let name = "oms-windows-x86_64.zip";
+        let bytes = stored_zip("oms.exe", b"fixture");
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        for suffix in ["", "\n", "\r\n"] {
+            for marker in ["  ", " *"] {
+                let checksum = format!("{hash}{marker}{name}{suffix}");
+                ReleaseArchive {
+                    name,
+                    bytes: &bytes,
+                    checksum: checksum.as_bytes(),
+                }
+                .check()?;
+            }
+        }
+        for checksum in [
+            format!("{hash}\n{name}\n"),
+            format!("{hash}\t{name}"),
+            format!("{hash} {name}"),
+            format!("{hash}   {name}"),
+            format!("{hash}  {name}\n\n"),
+            format!("{hash}  {name} suffix"),
+            format!("{}  {name}", "z".repeat(64)),
+        ] {
+            assert!(ReleaseArchive {
+                name,
+                bytes: &bytes,
+                checksum: checksum.as_bytes(),
+            }
+            .check()
+            .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn extracts_single_oms_exe_from_zip() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let staged = dir.path().join("oms.exe");
@@ -1222,33 +1706,6 @@ mod tests {
         )
         .is_err());
         assert!(extract("oms-windows-x86_64.zip", b"not a zip", &bad).is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn competing_installs_cannot_clobber_a_newer_file() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let exe = dir.path().join(BIN);
-        fs::write(&exe, "original")?;
-        let (_, held) = lock_binary(&exe)?;
-        assert!(lock_binary(&exe).is_err());
-        let newer = dir.path().join("newer");
-        fs::write(&newer, "newer")?;
-        fs::rename(newer, &exe)?;
-        let archive = tarball(BIN, "2.0.0");
-        let name = "oms-linux-x86_64.tar.gz";
-        let err = install(
-            &exe,
-            &held,
-            &Version::new(2, 0, 0),
-            name,
-            &digest(name, &archive),
-            &archive,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("changed during"));
-        assert_eq!(fs::read_to_string(&exe)?, "newer");
         Ok(())
     }
 }
