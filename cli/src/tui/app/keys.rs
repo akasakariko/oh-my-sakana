@@ -100,20 +100,48 @@ impl App {
         self.on_term_event_with_size(ev, || None);
     }
 
+    #[cfg(test)]
     pub(in crate::tui) fn on_term_event_with_size(
         &mut self,
         ev: CtEvent,
         read_size: impl FnOnce() -> Option<(u16, u16)>,
     ) {
+        self.on_input(ev, read_size, true);
+    }
+
+    pub(in crate::tui) fn on_input(
+        &mut self,
+        ev: CtEvent,
+        read_size: impl FnOnce() -> Option<(u16, u16)>,
+        bracketed: bool,
+    ) {
+        // Rendering, resizes and ignored key releases aren't composer gestures.
+        match &ev {
+            CtEvent::Resize(_, _) => {}
+            CtEvent::Key(k) if k.kind != KeyEventKind::Press => {}
+            CtEvent::Paste(s)
+                if bracketed
+                    && !s.is_empty()
+                    && self.modal.is_none()
+                    && self.tool_view.is_none()
+                    && self.history_search.is_none()
+                    && self.swarm_board.is_none() => {}
+            _ => self.composer.end_paste_repeat(),
+        }
         if !matches!(ev, CtEvent::Mouse(_)) {
             self.selection.cancel();
             self.prompt_mouse.invalidate();
         }
-        self.route_term_event(ev, read_size);
+        self.route_term_event(ev, read_size, bracketed);
         self.sync_mentions();
     }
 
-    fn route_term_event(&mut self, ev: CtEvent, read_size: impl FnOnce() -> Option<(u16, u16)>) {
+    fn route_term_event(
+        &mut self,
+        ev: CtEvent,
+        read_size: impl FnOnce() -> Option<(u16, u16)>,
+        bracketed: bool,
+    ) {
         // The startup offer may arrive just as typing starts. Navigation keys
         // choose a row; typing, pasting or using a shortcut continues normally.
         if matches!(
@@ -159,7 +187,7 @@ impl App {
                 }
             }
             CtEvent::Paste(s) if self.history_search.is_some() => self.paste_history_query(&s),
-            CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
+            CtEvent::Paste(s) => self.paste(&s, bracketed, clipboard::read_png),
             CtEvent::Resize(_, _) => {
                 if let Some(board) = self.swarm_board.as_mut() {
                     board.on_resize();
@@ -245,14 +273,18 @@ impl App {
         true
     }
 
-    fn paste(&mut self, text: &str, read_png: impl FnOnce() -> Option<Vec<u8>>) {
+    fn paste(&mut self, text: &str, bracketed: bool, read_png: impl FnOnce() -> Option<Vec<u8>>) {
         if text.is_empty() {
             let Some(png) = read_png() else { return };
             self.composer.paste_image(png);
         } else {
             // Terminals may send pasted line breaks as CR or CRLF.
-            self.composer
-                .paste(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            if bracketed && self.fullscreen.is_some() {
+                self.composer.paste_fullscreen(&text);
+            } else {
+                self.composer.paste(&text);
+            }
         }
         self.history.end_walk();
         self.clear_armed = false;
@@ -1354,8 +1386,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = mk_in(dir.path().to_owned());
         let png = b"\x89PNG\r\n\x1a\n";
-        app.paste("look ", || panic!("text should not read the clipboard"));
-        app.paste("", || Some(png.to_vec()));
+        app.paste("look ", true, || {
+            panic!("text should not read the clipboard")
+        });
+        app.paste("", true, || Some(png.to_vec()));
         assert_eq!(app.composer.text, "look [Image #1]");
         app.on_term_event(k(KeyCode::Backspace));
         assert_eq!(app.composer.text, "look ");
@@ -2433,7 +2467,7 @@ mod tests {
         typ(&mut app, "first ");
         let long = format!("{}\n", ["line"; 12].join("\n"));
         app.on_term_event(CtEvent::Paste(long.clone()));
-        app.paste("", || Some(vec![9, 8, 7]));
+        app.paste("", true, || Some(vec![9, 8, 7]));
         typ(&mut app, " tail");
         app.on_term_event(k(KeyCode::Left));
         app.on_term_event(k(KeyCode::Left));

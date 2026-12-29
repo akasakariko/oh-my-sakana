@@ -21,6 +21,31 @@ use tokio::sync::mpsc;
 #[derive(Clone, Default)]
 pub(super) struct InputHandle {
     state: Arc<(Mutex<PauseState>, Condvar)>,
+    origins: Arc<Mutex<PasteOrigins>>,
+}
+
+/// The event channel is also consumed directly by pickers and approvals. Don't
+/// wrap or reinterpret their events. Only fullscreen chat consults this small
+/// trailing record; an evicted origin is *never* permission to deduplicate.
+#[derive(Default)]
+struct PasteOrigins(u128);
+
+impl PasteOrigins {
+    fn enqueue(
+        record: &Mutex<Self>,
+        tx: &mpsc::UnboundedSender<CtEvent>,
+        event: CtEvent,
+        bracketed: bool,
+    ) -> Result<(), mpsc::error::SendError<CtEvent>> {
+        let mut record = record.lock().unwrap_or_else(|e| e.into_inner());
+        tx.send(event)?;
+        record.0 = (record.0 << 1) | u128::from(bracketed);
+        Ok(())
+    }
+
+    fn bracketed(&self, later_events: usize) -> bool {
+        later_events < u128::BITS as usize && (self.0 >> later_events) & 1 != 0
+    }
 }
 
 #[derive(Default)]
@@ -42,6 +67,14 @@ impl Drop for AliveGuard {
 }
 
 impl InputHandle {
+    /// Call immediately after the sole receiver pops this event, before its
+    /// next pop. The queue length is exactly the number of more recent sends.
+    /// Holding the sender's lock covers both its enqueue and the origin bit.
+    pub(super) fn received_bracketed(&self, rx: &mpsc::UnboundedReceiver<CtEvent>) -> bool {
+        let origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        origins.bracketed(rx.len())
+    }
+
     /// Park the input thread and wait until it is no longer polling the terminal.
     ///
     /// Blocks for at most [`IDLE_POLL`] while the current poll cycle finishes.
@@ -78,6 +111,8 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
         }),
         Condvar::new(),
     ));
+    let origins = Arc::new(Mutex::new(PasteOrigins::default()));
+    let writer_origins = Arc::clone(&origins);
     let thread_state = Arc::clone(&state);
     let (ready, initialized) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -134,10 +169,14 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
             // A bracketed paste arrives whole; only one put together from
             // keys can have a tail still on its way.
             let keys_only = burst.iter().all(|ev| matches!(ev, CtEvent::Key(_)));
+            // regroup may prepend a synthetic paste to the physical non-key
+            // terminator of a burst. Only that final event retains its origin.
+            let bracketed_tail = matches!(burst.last(), Some(CtEvent::Paste(_)));
             let out = regroup(burst, continues);
             pasted_at = (keys_only && out.iter().any(|ev| matches!(ev, CtEvent::Paste(_))))
                 .then(Instant::now);
-            for ev in out {
+            let last = out.len().saturating_sub(1);
+            for (i, ev) in out.into_iter().enumerate() {
                 // Classic owns no mouse events. In fullscreen, route wheels and left-button
                 // gestures, never unbuttoned motion (including on Windows).
                 if let CtEvent::Mouse(mouse) = &ev {
@@ -154,14 +193,19 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
                         continue;
                     }
                 }
-                if tx.send(ev).is_err() {
+                let sent = if fullscreen {
+                    PasteOrigins::enqueue(&writer_origins, &tx, ev, bracketed_tail && i == last)
+                } else {
+                    tx.send(ev)
+                };
+                if sent.is_err() {
                     return;
                 }
             }
         }
     });
     let _ = initialized.recv();
-    InputHandle { state }
+    InputHandle { state, origins }
 }
 
 /// Maximum idle wait before re-checking whether the main thread asked to pause
@@ -305,6 +349,48 @@ mod tests {
             [CtEvent::Paste(line.clone()), key(KeyCode::Enter)]
         );
         assert_eq!(regroup_fresh(typed(&line)), [CtEvent::Paste(line)]);
+    }
+
+    #[test]
+    fn clipboard_origin_tracks_the_popped_event_not_the_newest_send() {
+        let handle = InputHandle::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let paste = || CtEvent::Paste("same bytes".into());
+        let send = |ev, source| PasteOrigins::enqueue(&handle.origins, &tx, ev, source).unwrap();
+        send(paste(), true);
+        rx.try_recv().unwrap(); // a modal consumes its own event, ignoring origins
+        send(paste(), false);
+        assert_eq!(rx.try_recv().unwrap(), paste());
+        // A producer races ahead *after* the sole receiver pops the inferred
+        // paste but before it checks its origin. No clocks or random sleeps.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    send(CtEvent::Resize(80, 24), false);
+                    send(key(KeyCode::Left), false);
+                    send(paste(), true);
+                })
+                .join()
+                .unwrap();
+        });
+        assert!(!handle.received_bracketed(&rx));
+        rx.try_recv().unwrap(); // resize
+        rx.try_recv().unwrap(); // key
+        assert_eq!(rx.try_recv().unwrap(), paste());
+        send(paste(), false);
+        assert!(handle.received_bracketed(&rx));
+        assert_eq!(rx.try_recv().unwrap(), paste());
+        assert!(!handle.received_bracketed(&rx));
+
+        // The oldest unrepresented event can't borrow a newer gesture's bit.
+        send(paste(), true);
+        for _ in 0..u128::BITS {
+            send(paste(), true);
+        }
+        rx.try_recv().unwrap();
+        assert!(!handle.received_bracketed(&rx));
+        rx.try_recv().unwrap();
+        assert!(handle.received_bracketed(&rx));
     }
 
     #[test]
