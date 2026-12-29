@@ -43,7 +43,7 @@ impl App {
             "default" => Verbosity::Default,
             "detailed" => Verbosity::Detailed,
             _ => {
-                self.transient_note = Some("Usage: /verbosity [compact|default|detailed]");
+                self.verbosity_hint = Some("Usage: /verbosity [compact|default|detailed]");
                 return;
             }
         };
@@ -57,7 +57,7 @@ impl App {
                 turn.edit_rows.get_mut().take();
             }
         }
-        self.transient_note = Some(level.hint());
+        self.verbosity_hint = Some(level.hint());
     }
 }
 
@@ -82,15 +82,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_and_invalid_level_do_not_change_the_view_or_request_a_turn() {
-        let mut app = super::super::test_support::mk();
+    async fn explicit_query_and_usage_are_visible_with_a_stashed_draft_mid_turn() {
+        use super::super::op::TurnState;
+        use super::super::test_support::{ctrl, k, mk};
+        use crossterm::event::KeyCode;
+
+        let mut app = mk();
         app.set_fullscreen(true);
-        app.run_slash("verbosity", "compact");
-        app.run_slash("verbosity", "");
-        assert_eq!(app.transient_note, Some(Verbosity::Compact.hint()));
-        app.run_slash("verbosity", "wrong");
-        assert!(app.transient_note.unwrap().starts_with("Usage: /verbosity"));
-        assert!(app.transcript.verbosity == Verbosity::Compact);
-        assert!(app.request.is_none());
+        app.op = Operation::Turn(TurnState::new("presentation-test".into()));
+        app.composer.set("keep this draft".into());
+        app.on_term_event(ctrl('s'));
+        let hints = |app: &App| app.activity_lines(100)[0].to_string();
+        assert!(hints(&app).contains("Draft saved"));
+        for (cmd, expected) in [
+            ("/verbosity compact", "Tool detail: compact"),
+            ("/verbosity", "Tool detail: compact"),
+            ("/verbosity typo", "Usage: /verbosity"),
+        ] {
+            app.composer.set(cmd.into());
+            app.on_term_event(k(KeyCode::Enter));
+            assert!(hints(&app).contains(expected), "{cmd}: {}", hints(&app));
+            assert!(matches!(app.op, Operation::Turn(_)) && app.request.is_none());
+            assert!(app.transcript.verbosity == Verbosity::Compact);
+        }
+        app.on_term_event(k(KeyCode::Right));
+        assert!(hints(&app).contains("Draft saved"));
+        app.on_term_event(ctrl('s'));
+        assert_eq!(app.composer.text, "keep this draft");
     }
 }

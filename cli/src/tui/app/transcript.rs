@@ -1077,17 +1077,16 @@ impl App {
         let hint_line = |text: &str| {
             Line::styled(format!("{text} "), Style::default().fg(theme::dim())).right_aligned()
         };
-        let top_hint = if self.op.is_active() && self.swap_armed {
+        let top_hint = if let Some(message) = self.verbosity_hint {
+            // The explicit answer occupies the hint row for this key only.
+            // Keep the turn/approval surface and any stashed draft intact.
+            hint_line(message)
+        } else if self.op.is_active() && self.swap_armed {
             hint_line(DRAFT_SWAP_HINT)
         } else if let Some(feedback) = self.selection.feedback() {
             hint_line(feedback.trim_end())
         } else if self.op.is_active() && self.draft_stash.is_some() {
             hint_line(DRAFT_SAVED_HINT)
-        } else if let Some(note) = self
-            .transient_note
-            .filter(|_| self.fullscreen.is_some() && self.op.is_active())
-        {
-            hint_line(note)
         } else if self.composer.can_repeat_paste() {
             hint_line("paste again to expand")
         } else {

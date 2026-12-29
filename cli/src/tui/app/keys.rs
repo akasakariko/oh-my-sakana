@@ -320,6 +320,7 @@ impl App {
         self.swap_armed = false;
         self.ctrl_d_armed = false;
         self.transient_note = None;
+        self.verbosity_hint = None;
         self.palette_selected = 0;
     }
 
@@ -347,6 +348,7 @@ impl App {
         let swap_armed = std::mem::take(&mut self.swap_armed);
         let ctrl_d_armed = std::mem::take(&mut self.ctrl_d_armed);
         self.transient_note = None;
+        self.verbosity_hint = None;
 
         // The interactive /swarm board owns the keyboard while open (including
         // Esc); handle before rewind_shortcut so Esc always closes the board.

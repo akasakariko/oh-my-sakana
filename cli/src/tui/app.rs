@@ -329,6 +329,8 @@ pub struct App {
     /// What a command just did, shown on the words line at rest (`/copy`).
     /// Any key clears it, so it never reaches the transcript.
     transient_note: Option<&'static str>,
+    /// Explicit fullscreen detail feedback until the next key or paste.
+    verbosity_hint: Option<&'static str>,
     /// Selected row in the slash palette (only meaningful while it is open).
     palette_selected: usize,
     /// Layout-local built-ins and this conversation's middleware commands.
@@ -449,6 +451,7 @@ impl App {
             swap_armed: false,
             ctrl_d_armed: false,
             transient_note: None,
+            verbosity_hint: None,
             palette_selected: 0,
             commands: Default::default(),
             modal: None,
@@ -839,6 +842,7 @@ impl App {
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
         if self.session_id != id {
+            self.verbosity_hint = None;
             self.transcript.set_tool_detail(Default::default());
             self.reset_swarm_for_session_switch();
         }
