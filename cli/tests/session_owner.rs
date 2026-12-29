@@ -68,8 +68,8 @@ fn fresh_session_leaves_only_shareable_files_in_the_git_index() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let cwd = temp.path().join("workspace");
-    std::fs::create_dir(&home).unwrap();
-    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
     let git = |args: &[&str]| {
         let mut cmd = Command::new("git");
         cmd.env_clear();

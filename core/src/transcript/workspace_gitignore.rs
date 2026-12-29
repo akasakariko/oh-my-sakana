@@ -11,7 +11,8 @@ use crate::constants::path::SAKANA_DIR;
 const RULES: &[u8] =
     b"/.gitignore\n/sessions/\n/history.jsonl\n/relocation/\n/.oms-gitignore-*.tmp\n";
 
-pub(crate) fn protect_workspace_records(cwd: &Path) {
+/// Install the default Git staging rules without replacing project rules.
+pub fn protect_workspace_records(cwd: &Path) {
     if let Err(error) = install(cwd) {
         super::diagnostic(format_args!(
             "oms: could not install .sakana/.gitignore: {error}; check git status before committing"
@@ -85,7 +86,7 @@ mod tests {
     fn existing_local_rules_are_never_rewritten() {
         let temp = tempfile::tempdir().unwrap();
         let records = temp.path().join(SAKANA_DIR);
-        std::fs::create_dir(&records).unwrap();
+        std::fs::create_dir_all(&records).unwrap();
         let path = records.join(".gitignore");
         std::fs::write(&path, b"# project-owned\r\n/local-data/").unwrap();
         install(temp.path()).unwrap();
@@ -99,7 +100,7 @@ mod tests {
     fn a_project_file_created_during_staging_wins() {
         let temp = tempfile::tempdir().unwrap();
         let records = temp.path().join(SAKANA_DIR);
-        std::fs::create_dir(&records).unwrap();
+        std::fs::create_dir_all(&records).unwrap();
         let final_path = records.join(".gitignore");
         install_with(temp.path(), |file| {
             file.write_all(RULES)?;
@@ -117,7 +118,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path().join("project");
         let home = temp.path().join("home");
-        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
         let records = work.join(SAKANA_DIR);
         std::fs::create_dir_all(&records).unwrap();
         let git = |args: &[&str]| {
