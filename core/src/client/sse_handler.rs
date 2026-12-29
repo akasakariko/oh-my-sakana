@@ -664,6 +664,28 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_done_only_message_keeps_valid_text_without_a_tool_group() {
+        let mut acc = StreamAccumulator::new(NullHandler);
+        for line in [
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"done-message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done-only"}]}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"not-completed"}]}}"#,
+        ] {
+            acc.ingest(line);
+        }
+        let reply = acc.into_reply();
+        let message = reply.message();
+        assert_eq!(message.content.as_deref(), Some("done-only"));
+        assert!(message.tool_calls.is_none());
+        let native = message.to_response_items();
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0]["id"], "done-message");
+        assert_eq!(
+            message.portable_items(),
+            [serde_json::json!({"role":"assistant","content":"done-only"})]
+        );
+    }
+
+    #[test]
     fn interrupted_hosted_action_is_a_boundary_even_without_a_done_item() {
         let mut acc = StreamAccumulator::new(NullHandler);
         for line in [

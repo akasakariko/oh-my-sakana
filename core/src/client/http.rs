@@ -1245,11 +1245,14 @@ mod tests {
         let b = Client::new("https://b.invalid", "", "same").with_provider(&provider("b"));
         let mut stream = StreamAccumulator::new(NullHandler);
         for line in [
-            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"only-source"}}"#,
-            r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","namespace":"sakana","id":"opaque-tool-id","call_id":"call-123","name":"read","arguments":"{}"}}"#,
-            r#"data: {"type":"response.output_text.delta","output_index":2,"delta":"checking"}"#,
-            r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"checking","annotations":[]}]}}"#,
-            r#"data: {"type":"response.output_text.delta","output_index":3,"delta":" one more"}"#,
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","status":"completed","id":"opaque-message-id","content":[{"type":"output_text","text":"done-only"},{"type":"refusal","refusal":" refusal"}]}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","encrypted_content":"only-source"}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","namespace":"sakana","id":"opaque-tool-id","call_id":"call-123","name":"read","arguments":"{}"}}"#,
+            r#"data: {"type":"response.output_text.delta","output_index":3,"delta":" checking"}"#,
+            r#"data: {"type":"response.output_item.done","output_index":3,"item":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":" checking","annotations":[]}]}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":4,"item":{"type":"message","role":"system","status":"completed","content":[{"type":"output_text","text":"not-assistant"}]}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":5,"item":{"type":"message","role":"assistant","status":"completed","content":[{"type":"input_text","text":"not-output"}]}}"#,
+            r#"data: {"type":"response.output_text.delta","output_index":6,"delta":" one more"}"#,
         ] {
             stream.ingest(line);
         }
@@ -1259,17 +1262,28 @@ mod tests {
         let payload =
             |client: &Client| client.build_request_payload(&messages, &[])["input"].to_string();
         let native = a.build_request_payload(&messages, &[]);
-        assert_eq!(native["input"][0]["encrypted_content"], "only-source");
-        assert_eq!(native["input"][1]["namespace"], "sakana");
-        assert_eq!(native["input"][1]["id"], "opaque-tool-id");
-        assert_eq!(native["input"][2]["phase"], "commentary");
-        assert_eq!(native["input"][3]["content"], " one more");
-        assert_eq!(native["input"][4]["call_id"], "call-123");
+        assert_eq!(native["input"][0]["id"], "opaque-message-id");
+        assert_eq!(native["input"][0]["role"], "assistant");
+        assert_eq!(native["input"][0]["content"][0]["text"], "done-only");
+        assert_eq!(native["input"][0]["content"][1]["refusal"], " refusal");
+        assert_eq!(native["input"][1]["encrypted_content"], "only-source");
+        assert_eq!(native["input"][2]["namespace"], "sakana");
+        assert_eq!(native["input"][2]["id"], "opaque-tool-id");
+        assert_eq!(native["input"][3]["phase"], "commentary");
+        assert_eq!(native["input"][4]["content"], " one more");
+        assert_eq!(native["input"][5]["call_id"], "call-123");
+        assert_eq!(native["input"].as_array().unwrap().len(), 6);
+        let native_history = native["input"].to_string();
+        assert!(!native_history.contains("not-assistant") && !native_history.contains("not-output"));
+        assert_eq!(native_history.matches("checking").count(), 1);
         for other in [b, other_key, a.with_model("different")] {
             let history = payload(&other);
             assert!(!history.contains("only-source") && !history.contains("opaque-tool-id"));
             assert!(history.contains("checking") && history.contains("done"));
-            assert!(!history.contains("namespace") && history.contains("checking one more"));
+            assert!(!history.contains("namespace") && !history.contains("opaque-message-id"));
+            assert!(!history.contains("not-assistant") && !history.contains("not-output"));
+            assert!(history.contains("done-only refusal checking one more"));
+            assert_eq!(history.matches("checking").count(), 1);
             assert_eq!(history.matches("call-123").count(), 2);
         }
     }
