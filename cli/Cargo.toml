@@ -35,6 +35,7 @@ oms-worktree = { path = "worktree" }
 sakanacode-core = { path = "../core", version = "0.2.1", features = ["private-committed-source"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "signal", "process"] }
 anyhow = "1"
+dunce = "1"
 log = "0.4"
 fern = "0.7"
 clap = { version = "4", features = ["derive"] }

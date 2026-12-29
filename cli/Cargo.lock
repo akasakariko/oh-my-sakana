@@ -3430,6 +3430,7 @@ dependencies = [
  "cap-std",
  "clap",
  "crossterm",
+ "dunce",
  "fern",
  "flate2",
  "ignore",
