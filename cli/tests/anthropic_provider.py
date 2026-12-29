@@ -232,8 +232,24 @@ class Claude(ModelAPI):
             block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": output}])
         events += [{"type": "message_delta", "delta": {"stop_reason": "tool_use" if fresh else "end_turn"},
                     "usage": {"output_tokens": 3}}, {"type": "message_stop"}]
-        return self.body("".join("data: " + json.dumps(e) + "\n\n" for e in events).encode(),
-                         "text/event-stream")
+        payload = "".join("data: " + json.dumps(e) + "\n\n" for e in events).encode()
+        tail_gate = getattr(state, "switch_tail_gate", None)
+        if phase == "portable" and not fresh and tail_gate is not None:
+            # Delay only the terminal message_delta/message_stop events.
+            # The native TUI must render the actual preceding SSE text.
+            release, terminal_closed = tail_gate
+            prefix = "".join("data: " + json.dumps(e) + "\n\n" for e in events[:-2]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(prefix)
+            self.wfile.flush()
+            assert release.wait(45), "portable terminal event gate timed out"
+            if not terminal_closed.is_set():
+                self.wfile.write(payload[len(prefix):])
+            return
+        return self.body(payload, "text/event-stream")
 
     def responses_host(self, method, host):
         state = self.server
@@ -455,16 +471,33 @@ def run_case(binary, root, server, switch_only=False, volatile=False):
     defaults = json.loads(state_path.read_text())
     assert defaults["model"] == NATIVE_ALT
     state_path.write_text(json.dumps(dict(defaults, model=MODEL)))
-    with terminal(binary, env, work, "resume", original_log.stem) as (_, see, _, submit, _):
-        see(SWITCH[3][2], timeout=30)
-        do_turn(submit, see, 4)
+    release, terminal_closed = threading.Event(), threading.Event()
+    server.switch_tail_gate = release, terminal_closed
+    try:
+        with terminal(binary, env, work, "resume", original_log.stem) as (_, see, _, submit, _):
+            see(SWITCH[3][2], timeout=30)
+            do_turn(submit, see, 4)
+            # The original display-only acceptance already returned, even
+            # though the server has not delivered terminal usage/completion.
+            assert not settled_turn_tail(original_log.read_bytes(), SWITCH[4][2])
+            print("portable resume: displayed reply before committed assistant and usage", flush=True)
+    finally:
+        terminal_closed.set()
+        release.set()
+        server.switch_tail_gate = None
 
     assert server.routes[-1] == (DIRECT, NATIVE_ALT) and len(server.routes) == 7
     assert all(host == DIRECT for _, host, _ in server.traffic)
     assert source.read_text() == "independent source change"
     assert destination.read_text() == "independent output change"
     assert original_log.read_bytes().startswith(original_bytes)
-    assert all([p for p in logs() if turn[2].encode() in p.read_bytes()] == [original_log] for turn in SWITCH)
+    # Preserve the original uniqueness gate and identify missing vs duplicate
+    # synthetic reply markers without printing transcript contents.
+    occurrences = [[p for p in logs() if turn[2].encode() in p.read_bytes()] for turn in SWITCH]
+    assert all(paths == [original_log] for paths in occurrences), (
+        "portable reply transcript match counts", [len(paths) for paths in occurrences])
+    assert settled_turn_tail(original_log.read_bytes(), SWITCH[4][2]), (
+        "resumed reply not committed before terminal teardown")
     records = [json.loads(line) for line in original_log.read_bytes().splitlines()]
     assert [row["tool_call_id"] for row in records if row.get("role") == "tool"] == ["read-sample", "write-sample"]
     # With no turns yet, verify the durable local index, not just global
