@@ -210,7 +210,7 @@ impl std::fmt::Display for UiKind {
     }
 }
 
-/// One-use binding of the ordinary write_file gate's actual registration.
+/// One-use binding of the native file mutation gate's actual registration.
 /// This prevents a stale gate from dispatching a changed native writer or
 /// shadow, but is not an approval, permission lease or mutation receipt.
 pub(crate) struct NativeWriteGate {
@@ -219,10 +219,8 @@ pub(crate) struct NativeWriteGate {
 }
 
 impl NativeWriteGate {
-    fn is_native(entry: Option<&Arc<Registered>>) -> bool {
-        entry.is_some_and(|entry| {
-            crate::tools::builtins::is_native_file_writer(entry.implementation())
-        })
+    pub(crate) fn required(name: &str) -> bool {
+        matches!(name, "write_file" | "edit_hashlines")
     }
 
     fn admits(self, owner: &Arc<AgentState>, current: Option<&Arc<Registered>>) -> bool {
@@ -232,7 +230,8 @@ impl NativeWriteGate {
         match (self.selected.as_ref(), current) {
             (Some(before), Some(now)) => {
                 Arc::ptr_eq(before, now)
-                    && (!Self::is_native(Some(now)) || now.declared() == [ToolCapability::FsWrite])
+                    && crate::tools::builtins::native_writer_capabilities(now.implementation())
+                        .is_none_or(|required| now.declared() == required)
             }
             // Keep the ordinary unknown-tool error if both lookups are absent.
             // The caller still cannot dispatch without a selected registration.
@@ -811,8 +810,11 @@ impl AgentState {
             )
     }
 
-    pub(crate) fn native_write_gate(self: &Arc<Self>) -> (Vec<ToolCapability>, NativeWriteGate) {
-        let selected = self.resolve_tool_entry("write_file");
+    pub(crate) fn native_write_gate(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> (Vec<ToolCapability>, NativeWriteGate) {
+        let selected = self.resolve_tool_entry(name);
         let declared = selected
             .as_ref()
             .map_or_else(Vec::new, |entry| entry.declared().to_vec());
@@ -883,10 +885,10 @@ impl AgentState {
         if let Some(turn) = turn.as_mut() {
             if let Some(binding) = turn.native_write_gate.take() {
                 if !binding.admits(&self, selection.as_ref()) {
-                    anyhow::bail!("write_file registration changed after its gate");
+                    anyhow::bail!("{name} registration changed after its gate");
                 }
-            } else if name == "write_file" {
-                anyhow::bail!("write_file gate binding is missing");
+            } else if NativeWriteGate::required(name) {
+                anyhow::bail!("{name} gate binding is missing");
             }
         }
         let Some(entry) = selection else {
@@ -1456,8 +1458,12 @@ mod native_write_gate_tests {
         let module = Arc::new(ModuleSpec::new("@test/gate", "Test", "inert", true));
         let first = register(&mut first_registry, &module);
         let second = register(&mut second_registry, &module);
-        assert!(!NativeWriteGate::is_native(Some(&first)));
-        assert!(!NativeWriteGate::is_native(Some(&second)));
+        for entry in [&first, &second] {
+            assert!(
+                crate::tools::builtins::native_writer_capabilities(entry.implementation())
+                    .is_none()
+            );
+        }
         let binding = || NativeWriteGate {
             owner: Arc::downgrade(&owner),
             selected: Some(Arc::clone(&first)),
@@ -1473,6 +1479,38 @@ mod native_write_gate_tests {
         };
         drop(other);
         assert!(!expired.admits(&owner, Some(&first)));
+    }
+
+    #[test]
+    fn hashline_gate_requires_the_native_writers_full_declaration() {
+        use ToolCapability::{FsRead, FsWrite};
+        let owner = owner();
+        let mut registry = ToolRegistry::default();
+        crate::tools::builtins::register_builtin_tools(&mut registry);
+        let mut activation = ToolActivation::default();
+        activation.set_module_enabled("@std/hashline".into(), true);
+        let services = ToolServiceActivation::default();
+        let name = "edit_hashlines";
+        assert!(NativeWriteGate::required(name));
+        let spec = registry
+            .specs(&activation, &services)
+            .find(|s| s.name() == name)
+            .unwrap()
+            .clone();
+        let writer = registry.get_impl(name, &activation, &services).unwrap();
+        let module = Arc::new(ModuleSpec::new("@test/gate", "Test", "fixture", true));
+        for declared in [vec![], vec![FsRead], vec![FsWrite], vec![FsRead, FsWrite]] {
+            registry.register(&module, spec.clone(), Arc::clone(&writer), declared.clone());
+            let selected = registry.resolve(name, &activation, &services).unwrap();
+            let gate = NativeWriteGate {
+                owner: Arc::downgrade(&owner),
+                selected: Some(Arc::clone(&selected)),
+            };
+            assert_eq!(
+                gate.admits(&owner, Some(&selected)),
+                declared == [FsRead, FsWrite]
+            );
+        }
     }
 
     #[test]

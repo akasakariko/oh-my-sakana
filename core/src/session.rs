@@ -2046,12 +2046,13 @@ impl Session {
             .then(|| call.function.arguments.clone());
         #[cfg(test)]
         let mut write_observation = NativeWriteObservation::new(call);
-        let (declared, native_write_gate) = if call.function.name == "write_file" {
-            let (declared, binding) = self.agent_state.native_write_gate();
-            (declared, Some(binding))
-        } else {
-            (self.declared_capabilities(call), None)
-        };
+        let (declared, native_write_gate) =
+            if crate::agent::NativeWriteGate::required(&call.function.name) {
+                let (declared, binding) = self.agent_state.native_write_gate(&call.function.name);
+                (declared, Some(binding))
+            } else {
+                (self.declared_capabilities(call), None)
+            };
         let (blocked_output, gate_audit) = self
             .middleware_host()
             .reduce_tool_before(&self.middleware_turn_context(id), call, &declared)
