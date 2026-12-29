@@ -758,7 +758,10 @@ impl App {
             if !learning
                 && !view_only
                 && !private_native
-                && !matches!(name.as_str(), "login" | "diff" | "jobs" | "btw" | "mcp")
+                && !matches!(
+                    name.as_str(),
+                    "login" | "diff" | "jobs" | "btw" | "mcp" | "advisor"
+                )
             {
                 self.remember(&text);
             }

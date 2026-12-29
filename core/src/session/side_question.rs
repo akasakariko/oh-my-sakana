@@ -55,6 +55,7 @@ impl SideAnswer {
 struct Observer<'a> {
     usage: &'a mut (Option<u64>, Option<u64>),
     received: usize,
+    unexpected_output: &'a mut bool,
     cancel: CancellationToken,
 }
 
@@ -74,6 +75,12 @@ impl LlmStreamHandler for Observer<'_> {
             self.cancel.cancel();
         }
         Ok(())
+    }
+
+    fn on_response_output_kind(&mut self, kind: Option<&str>) {
+        if !matches!(kind, Some("message" | "reasoning")) {
+            *self.unexpected_output = true;
+        }
     }
 
     fn on_arguments_delta(&mut self, _: &str) {
@@ -116,39 +123,64 @@ pub(super) async fn ask(
         Message::system(format!("Answer this independent side question in plain text. No tools are available. You cannot see the actual chat text or file contents. If details are missing, say so. Recent visible activity (categories only): [{labels}].")),
         Message::user(question),
     ];
+    read_only_once(client, &messages, false)
+        .await
+        .unwrap_or_else(|note| note)
+}
+
+pub(super) async fn read_only_once(
+    client: Client,
+    messages: &[Message],
+    reject_raw_tools: bool,
+) -> Result<SideAnswer, SideAnswer> {
     let cancel = CancellationToken::new();
     let mut usage = (None, None);
+    let mut unexpected_output = false;
     let handler = Observer {
         usage: &mut usage,
         received: 0,
+        unexpected_output: &mut unexpected_output,
         cancel: cancel.clone(),
     };
     let response = tokio::time::timeout(
         Duration::from_secs(90),
-        client.stream(&messages, &[], handler, &cancel),
+        client.stream(messages, &[], handler, &cancel),
     )
     .await;
     let Ok(Ok(reply)) = response else {
         // Provider errors may themselves contain request data: never display them.
-        return SideAnswer {
+        return Err(SideAnswer {
             text: "The side request did not finish. The main turn is unaffected.".into(),
             usage,
-        };
+        });
     };
     let msg = reply.message();
     let text = match msg.content.as_deref().map(str::trim) {
         Some(text)
             if !cancel.is_cancelled()
+                && (!reject_raw_tools || !unexpected_output)
                 && !text.is_empty()
                 && text.len() <= MAX_ANSWER_BYTES
-                && msg.tool_calls.as_ref().is_none_or(Vec::is_empty) =>
+                && msg.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                && (!reject_raw_tools
+                    || msg.response_items.iter().all(|item| {
+                        matches!(
+                            item.get("type").and_then(serde_json::Value::as_str),
+                            Some("message" | "reasoning")
+                        )
+                    })) =>
         {
             text
         }
-        _ => "No text-only side answer was returned.",
+        _ => {
+            return Err(SideAnswer {
+                text: "No text-only side answer was returned.".into(),
+                usage,
+            })
+        }
     };
-    SideAnswer {
+    Ok(SideAnswer {
         text: text.into(),
         usage,
-    }
+    })
 }
