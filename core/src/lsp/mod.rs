@@ -24,13 +24,14 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::AgentState;
 use crate::policy::Policy;
 use crate::project_instructions::Workspace;
-use crate::session::{bounded_diagnostic_probe, Verification};
+use crate::session::{bounded_diagnostic_probe, verify_workspace, Verification};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const SHUTDOWN: Duration = Duration::from_millis(250);
 const MAX_NEW: usize = 8;
 type Launcher = dyn Fn() -> Result<Wire> + Send + Sync;
 type Availability = dyn Fn() -> bool + Send + Sync;
+type TrustCheck = dyn Fn() -> Verification + Send + Sync;
 
 struct Settings {
     enabled: bool,
@@ -151,7 +152,7 @@ fn eligible_program(_program: &Path, _identity: &Path, _automatic: bool) -> bool
 pub struct Diagnostics {
     root: Arc<Path>,
     origin: Option<Arc<Workspace>>,
-    verification: Option<Arc<OnceLock<Verification>>>,
+    trust: Option<Arc<TrustCheck>>,
     available: Option<Arc<Availability>>,
     launch: Arc<Launcher>,
     launch_slot: Arc<Semaphore>,
@@ -257,8 +258,17 @@ impl Diagnostics {
             Wire::open(&installed, &working)
         };
         let mut diagnostics = Self::new(root, Arc::new(launch), DEADLINE);
+        if deferred {
+            let retained = origin.as_ref().map(Arc::clone);
+            diagnostics.trust = Some(Arc::new(move || {
+                retained
+                    .as_ref()
+                    .map_or(Verification::Unavailable, |origin| {
+                        verify_workspace(Arc::clone(origin))
+                    })
+            }));
+        }
         diagnostics.origin = origin;
-        diagnostics.verification = deferred.then(|| Arc::new(OnceLock::new()));
         diagnostics.available = Some(Arc::new(move || probe().is_some()));
         Some(diagnostics)
     }
@@ -267,7 +277,7 @@ impl Diagnostics {
         Self {
             root: Arc::from(root),
             origin: None,
-            verification: None,
+            trust: None,
             available: None,
             launch,
             launch_slot: Arc::new(Semaphore::new(1)),
@@ -288,7 +298,7 @@ impl Diagnostics {
             Observer::new(
                 Arc::clone(&self.root),
                 self.origin.as_ref().map(Arc::clone),
-                self.verification.as_ref().map(Arc::clone),
+                self.trust.as_ref().map(Arc::clone),
                 self.available.as_ref().map(Arc::clone),
             )
         })
@@ -319,7 +329,7 @@ impl Diagnostics {
         let root = reqwest::Url::from_directory_path(&virtual_root)
             .map_err(|()| anyhow::anyhow!("invalid workspace URI"))?;
         let mut client = Client::initialize(wire, root.as_str()).await?;
-        client.load_view(&virtual_root, view).await?;
+        client.load_view(&virtual_root, view, self).await?;
         Ok(client)
     }
 
@@ -329,6 +339,7 @@ impl Diagnostics {
         end: Instant,
         view: &Arc<projection::View>,
     ) -> Result<Client> {
+        self.require_current_trust().await?;
         let idle = self.idle.lock().unwrap().take().filter(|c| c.view == *view);
         match idle {
             Some(c) => Ok(c),
@@ -336,10 +347,37 @@ impl Diagnostics {
         }
     }
 
-    fn unavailable_reason(&self) -> Option<&'static str> {
-        if self.verification.as_ref().and_then(|state| state.get())
-            == Some(&Verification::Unavailable)
-        {
+    fn discard_idle(&self) {
+        let idle = self.idle.lock().unwrap().take();
+        drop(idle);
+    }
+
+    // A headless cwd-only rule snapshot is intentionally dynamic. The
+    // ordinary interactive snapshot remains pinned; only this optional
+    // diagnostic capability needs separate, fresh admission for every
+    // writer and before transmitting another editor view to the peer.
+    async fn require_current_trust(&self) -> Result<()> {
+        let Some(check) = self.trust.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        let result = tokio::task::spawn_blocking(move || check())
+            .await
+            .unwrap_or(Verification::Unavailable);
+        match result {
+            Verification::Approved => Ok(()),
+            Verification::Refused => {
+                self.discard_idle();
+                Err(Unavailable::TrustRefused.into())
+            }
+            Verification::Unavailable => {
+                self.discard_idle();
+                Err(Unavailable::TrustUnknown.into())
+            }
+        }
+    }
+
+    fn unavailable_reason(&self, receipt: &Observer) -> Option<&'static str> {
+        if receipt.verification() == Some(Verification::Unavailable) {
             Some("workspace trust could not be verified")
         } else if self
             .available
@@ -352,6 +390,31 @@ impl Diagnostics {
         }
     }
 
+    async fn capture_batch(&self, policy: &Policy, changes: Changes) -> Result<projection::Batch> {
+        // A patch can change both source files and the dynamic prompt itself.
+        // Recheck after the writer commits, before reading any dependencies.
+        self.require_current_trust().await?;
+        let root = Arc::clone(&self.root);
+        let policy = policy.clone();
+        let origin = self.origin.as_ref().map(Arc::clone);
+        let capture_slot = Arc::clone(&self.launch_slot).try_acquire_owned()?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = capture_slot;
+            ensure!(
+                origin.as_ref().is_none_or(|o| same_workspace(o, &root)),
+                Unavailable::Changed
+            );
+            let batch = projection::Batch::capture(&root, &policy, changes, origin.as_deref())
+                .context(Unavailable::HeaderView)?;
+            ensure!(
+                origin.as_ref().is_none_or(|o| same_workspace(o, &root)),
+                Unavailable::Changed
+            );
+            Ok(batch)
+        })
+        .await?
+    }
+
     pub(crate) async fn report(
         &self,
         receipt: &Observer,
@@ -359,10 +422,23 @@ impl Diagnostics {
         cancel: &CancellationToken,
     ) -> String {
         let changes = receipt.take();
+        let verification = receipt.verification();
+        if matches!(
+            verification,
+            Some(Verification::Refused | Verification::Unavailable)
+        ) {
+            self.discard_idle();
+        }
+        // An earlier file in a compound writer may already have a snapshot.
+        // A refused later admission invalidates the entire receipt, even if
+        // trust is restored before the writer returns.
+        if verification == Some(Verification::Refused) {
+            return String::new();
+        }
         if changes.targets().next().is_none() {
             return String::new();
         }
-        if let Some(reason) = self.unavailable_reason() {
+        if let Some(reason) = self.unavailable_reason(receipt) {
             return unavailable(reason);
         }
         let end = Instant::now() + self.timeout;
@@ -371,26 +447,7 @@ impl Diagnostics {
         let work = async {
             let _lane = self.lane.lock().await;
 
-            let root = Arc::clone(&self.root);
-            let policy_for_read = policy.clone();
-            let origin = self.origin.as_ref().map(Arc::clone);
-            let capture_slot = Arc::clone(&self.launch_slot).try_acquire_owned()?;
-            let batch = tokio::task::spawn_blocking(move || {
-                let _slot = capture_slot;
-                ensure!(
-                    origin.as_ref().is_none_or(|o| same_workspace(o, &root)),
-                    Unavailable::Changed
-                );
-                let batch =
-                    projection::Batch::capture(&root, &policy_for_read, changes, origin.as_deref())
-                        .context(Unavailable::HeaderView)?;
-                ensure!(
-                    origin.as_ref().is_none_or(|o| same_workspace(o, &root)),
-                    Unavailable::Changed
-                );
-                Ok::<_, anyhow::Error>(batch)
-            })
-            .await??;
+            let batch = self.capture_batch(policy, changes).await?;
             let mut baselines = std::collections::BTreeMap::new();
             let has_baseline = batch.changes.targets().any(|(_, (old, new))| {
                 matches!((old, new), (Snapshot::Text(_), Snapshot::Text(_)))
@@ -399,6 +456,7 @@ impl Diagnostics {
                 let mut old = self.activate(cancel, end, &batch.before).await?;
                 for (path, (before, after)) in batch.changes.targets() {
                     if let (Snapshot::Text(text), Snapshot::Text(_)) = (before, after) {
+                        self.require_current_trust().await?;
                         baselines.insert(
                             path.clone(),
                             old.check(
@@ -420,21 +478,26 @@ impl Diagnostics {
                 Some(client) => client,
                 None => self.activate(cancel, end, &batch.after).await?,
             };
-            let report = summarize(&mut client, &self.root, &batch.changes, &baselines).await?;
+            let report = summarize(&mut client, self, &batch.changes, &baselines).await?;
+            // The last compiler response is another asynchronous boundary.
+            // Dynamic admission may have expired during that wait: recheck
+            // before reopening any of the final source or header snapshots.
+            self.require_current_trust().await?;
             let root = Arc::clone(&self.root);
             let policy = policy.clone();
             let origin = self.origin.as_ref().map(Arc::clone);
             let guard = Arc::clone(&self.launch_slot).try_acquire_owned()?;
-            ensure!(
-                tokio::task::spawn_blocking(move || {
-                    let _guard = guard;
-                    origin.as_ref().is_none_or(|o| same_workspace(o, &root))
-                        && batch.unchanged(&root, &policy, origin.as_deref())
-                        && origin.as_ref().is_none_or(|o| same_workspace(o, &root))
-                })
-                .await?,
-                Unavailable::Changed
-            );
+            let unchanged = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                origin.as_ref().is_none_or(|o| same_workspace(o, &root))
+                    && batch.unchanged(&root, &policy, origin.as_deref())
+                    && origin.as_ref().is_none_or(|o| same_workspace(o, &root))
+            })
+            .await?;
+            // Revocation during final verification must also take precedence
+            // over a concurrent file change or any computed diagnostics.
+            self.require_current_trust().await?;
+            ensure!(unchanged, Unavailable::Changed);
             let mut idle = self.idle.lock().unwrap();
             ensure!(
                 !cancel.is_cancelled() && !self.closed.is_cancelled(),
@@ -449,10 +512,11 @@ impl Diagnostics {
             ()=cancel.cancelled()=> unavailable("cancelled"),
             result=tokio::time::timeout_at(end,work)=>match result {
                 Ok(Ok(report))=>report,
-                Ok(Err(error))=>error.downcast_ref::<Unavailable>().map_or_else(
-                    || unavailable("server, sandbox or file snapshot unavailable"),
-                    |reason| unavailable(&reason.to_string()),
-                ),
+                Ok(Err(error))=>match error.downcast_ref::<Unavailable>() {
+                    Some(Unavailable::TrustRefused) => String::new(),
+                    Some(reason) => unavailable(&reason.to_string()),
+                    None => unavailable("server, sandbox or file snapshot unavailable"),
+                },
                 Err(_)=>unavailable("language server timed out"),
             }
         }
@@ -479,6 +543,8 @@ impl Diagnostics {
 enum Unavailable {
     HeaderView,
     Changed,
+    TrustRefused,
+    TrustUnknown,
 }
 
 impl std::fmt::Display for Unavailable {
@@ -486,6 +552,8 @@ impl std::fmt::Display for Unavailable {
         f.write_str(match self {
             Self::HeaderView => "local or installed header outside the bounded compiler view",
             Self::Changed => "source or header changed during diagnostics",
+            Self::TrustRefused => "workspace trust no longer approved",
+            Self::TrustUnknown => "workspace trust could not be verified",
         })
     }
 }
@@ -566,13 +634,15 @@ fn source_uri(root: &Path, path: &Path) -> Result<reqwest::Url> {
 
 async fn summarize(
     client: &mut Client,
-    root: &Path,
+    diagnostics: &Diagnostics,
     changes: &Changes,
     baselines: &std::collections::BTreeMap<PathBuf, Arc<wire::Findings>>,
 ) -> Result<String> {
     let mut out = String::new();
     let mut left = MAX_NEW;
+    let root = diagnostics.root.as_ref();
     for (path, (before, after)) in changes.targets() {
+        diagnostics.require_current_trust().await?;
         let uri = source_uri(root, path)?;
         let uri = uri.as_str();
         let header = path.extension().is_some_and(|ext| ext == "h");

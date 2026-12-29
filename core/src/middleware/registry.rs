@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 #[derive(Clone, Debug)]
 pub(super) struct MiddlewareRegistry {
     entries: Vec<MiddlewareImpl>,
+    pub(super) binding: Arc<()>,
     // Publicly registered native middlewares may change handles/priority between hooks.
     has_native_extension: bool,
     /// Pre-sorted handler lists for registries with immutable dispatch metadata.
@@ -28,6 +29,7 @@ impl MiddlewareRegistry {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
+            binding: Arc::default(),
             has_native_extension: false,
             hook_handlers: HashMap::new(),
             user_reports: Vec::new(),
@@ -35,6 +37,7 @@ impl MiddlewareRegistry {
     }
 
     fn rebuild_hook_index(&mut self) {
+        self.binding = Arc::default();
         self.hook_handlers.clear();
         if !self.has_native_extension {
             for &point in STANDARD_MIDDLEWARE_HOOKS {

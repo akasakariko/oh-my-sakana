@@ -18,6 +18,8 @@ use crate::sandbox;
 
 #[cfg(target_os = "macos")]
 mod darwin_diagnostic;
+#[cfg(test)]
+mod darwin_exit_reason;
 #[cfg(all(test, target_os = "macos"))]
 mod darwin_fixture_logs;
 

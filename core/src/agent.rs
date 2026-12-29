@@ -1,6 +1,9 @@
 //! Agent state: the system prompts, tool activation, and policy an agent
 //! uses while driving a turn.
 
+pub(crate) mod result_contract;
+use result_contract::{ContractTurn, Outcome};
+
 use std::collections::BTreeMap;
 use std::ops::DerefMut;
 use std::path::{Path, PathBuf};
@@ -78,6 +81,8 @@ pub(crate) enum EventSender {
     Frontend(UnboundedSender<FrontendEvent>),
     /// weak-pointer to other agent. this is used for inter-agent communication.
     AgentMailbox(Weak<AgentState>),
+    /// Structured children report one validated terminal result, never raw progress.
+    Contract(Arc<ContractTurn>),
 }
 
 impl EventSender {
@@ -92,6 +97,7 @@ impl EventSender {
             Self::Channel(tx) => !tx.is_closed(),
             Self::Frontend(tx) => !tx.is_closed(),
             Self::AgentMailbox(agent) => agent.strong_count() > 0,
+            Self::Contract(turn) => turn.is_live(),
         }
     }
 
@@ -100,6 +106,10 @@ impl EventSender {
             Self::Null => Ok(()),
             Self::Channel(tx) => tx.send(event).map_err(anyhow::Error::from),
             Self::Frontend(tx) => tx.send((event, details)).map_err(anyhow::Error::from),
+            Self::Contract(turn) => {
+                turn.observe(&event.msg);
+                Ok(())
+            }
             Self::AgentMailbox(agent) => {
                 #[allow(
                     clippy::wildcard_enum_match_arm,
@@ -1015,6 +1025,14 @@ impl AgentState {
             let moved_self = Arc::clone(self);
             tokio::spawn(async move {
                 start_rx.await.context("subagent start cancelled")?;
+                if let EventSender::Contract(turn) = &new_agent_state.tx_event {
+                    let outcome =
+                        run_contract_turn(&new_agent_state, turn, &instruction, deadline, &cancel)
+                            .await;
+                    turn.deliver(new_agent_state.agent_id(), &outcome);
+                    moved_self.unregister_sub_task(new_agent_state.agent_id());
+                    return Ok(());
+                }
                 let run = run_sub_agent(&new_agent_state, &instruction, &cancel);
                 tokio::pin!(run);
                 let agent_id = new_agent_state.agent_id();
@@ -1077,6 +1095,10 @@ impl AgentState {
 
         for (_, sub_task) in tasks.into_iter() {
             log::warn!("sub-task [{}] is aborted.", sub_task.display_name());
+            let SubTaskState::SubAgent { agent_state } = &sub_task.state;
+            if let EventSender::Contract(turn) = &agent_state.tx_event {
+                turn.deliver(agent_state.agent_id(), &Outcome::Cancelled);
+            }
             sub_task.abort_handle.abort();
         }
     }
@@ -1124,6 +1146,33 @@ impl AgentState {
         drop(subtasks);
         count
     }
+}
+
+/// One child turn only. A timeout cancels the child, not the parent token.
+pub(crate) async fn run_contract_turn(
+    state: &Arc<AgentState>,
+    turn: &ContractTurn,
+    instruction: &str,
+    deadline: Option<Duration>,
+    parent_cancel: &CancellationToken,
+) -> Outcome {
+    let cancel = parent_cancel.child_token();
+    let guard = cancel.clone().drop_guard();
+    let limit = async {
+        match deadline {
+            Some(duration) => tokio::time::sleep(duration).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let outcome = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Outcome::Cancelled,
+        () = limit => Outcome::Timeout,
+        result = run_sub_agent(state, instruction, &cancel) => turn.finish(result),
+    };
+    drop(guard);
+    state.abort_sub_tasks();
+    outcome
 }
 
 /// Run a turn with a specified sub-agent-state

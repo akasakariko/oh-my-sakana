@@ -5,6 +5,7 @@
 //! `engine.main_loop`.
 
 pub mod client;
+pub(crate) mod code_state;
 mod error;
 mod headless;
 #[cfg(test)]
@@ -23,6 +24,8 @@ pub use headless::{HeadlessResume, SessionSidecars};
 pub use progress::TurnProgress;
 pub use shell_jobs::{ShellJob, ShellJobStatus};
 pub use trusted_repos::trust_signature;
+#[cfg(test)]
+pub(crate) use trusted_repos::verify_fixture_workspace;
 pub(crate) use trusted_repos::{bounded_diagnostic_probe, verify_workspace, Verification};
 
 use std::borrow::Cow;
@@ -61,6 +64,7 @@ use crate::protocol::{
     EventMsg, Op, QueueMessageState, Submission, ToolInterruption, UserInputPayload,
 };
 use crate::tools::media::{ToolOutputAttachment, ToolOutputImage};
+use crate::tools::tooldefs::ToolOutput as DispatchedOutput;
 use crate::transcript;
 use crate::transcript::{CompactionReason, Record, Transcript};
 
@@ -182,6 +186,7 @@ pub(crate) struct ToolTurn {
     pub(crate) call_id: String,
     pub(crate) is_subagent: bool,
     shell_jobs: Arc<shell_jobs::ShellJobs>,
+    pub(crate) code_call: Option<Arc<code_state::CodeCall>>,
     shell_job_id: Option<u64>,
     shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
     read_receipt: Option<Arc<AtomicBool>>,
@@ -199,6 +204,7 @@ impl ToolTurn {
             call_id: call_id.to_owned(),
             is_subagent: session.is_subagent,
             shell_jobs: Arc::clone(&session.shell_jobs),
+            code_call: None,
             shell_job_id,
             shell_return: None,
             read_receipt: None,
@@ -216,7 +222,14 @@ impl ToolTurn {
         self.read_receipt.clone()
     }
 
-    pub(crate) fn audit(&self, call_id: &str, audit: MiddlewarePointAudit) {
+    pub(crate) fn audit(&self, call_id: &str, mut audit: MiddlewarePointAudit) {
+        // Both nested hook phases run before the outer scratch transaction
+        // settles. Their inputs/results are derived data even if the guest
+        // ultimately returns nothing. Ordinary code and code_edit retain
+        // their normal audit; neither has opted into the session slot.
+        if self.code_call.as_ref().is_some_and(|c| c.has_read_ticket()) {
+            audit.omit_content();
+        }
         self.transcript.append(&Record::middleware(
             &self.id,
             Some(call_id.to_owned()),
@@ -293,6 +306,7 @@ pub struct Session {
     transcript: Arc<Transcript>,
     /// In-flight native shell calls controlled only by this session.
     shell_jobs: Arc<shell_jobs::ShellJobs>,
+    pub(crate) code_state: Arc<code_state::CodeState>,
     /// Cancel token of the running turn, if any.
     task_cancellation_token: Mutex<Option<CancellationToken>>,
     /// The latest foreground task, so a stopping session can wait for it.
@@ -360,6 +374,7 @@ impl Session {
             completed_tail: Mutex::default(),
             transcript,
             shell_jobs: Arc::default(),
+            code_state: Arc::default(),
             task_cancellation_token: Mutex::new(None),
             task: Mutex::new(None),
             submitter: None,
@@ -518,6 +533,7 @@ impl Session {
             completed_tail: Mutex::default(),
             transcript,
             shell_jobs: Arc::default(),
+            code_state: Arc::default(),
             task_cancellation_token: Mutex::new(None),
             task: Mutex::new(None),
             submitter: None,
@@ -572,6 +588,7 @@ impl Session {
     }
 
     fn rebind_with_history(&self, agent_state: Arc<AgentState>, history: Vec<Message>) -> Self {
+        self.code_state.close();
         let mut session = Self::from_parts(
             self.id.clone(),
             Arc::clone(&self.transcript),
@@ -768,6 +785,25 @@ impl Session {
             .rev()
             .find(|message| message.role == "assistant")
             .and_then(|message| message.content.clone())
+    }
+
+    /// For a structured result, reject oversized text before cloning and never
+    /// treat an intermediate tool-calling assistant message as the final answer.
+    pub(crate) fn bounded_final_agent_message(&self, max_bytes: usize) -> Option<String> {
+        self.history.lock().unwrap().last().and_then(|last| {
+            if last.role != "assistant"
+                || last
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+            {
+                return None;
+            }
+            last.content
+                .as_ref()
+                .filter(|text| text.len() <= max_bytes)
+                .cloned()
+        })
     }
 
     /// Attach the event loop's submit side before the session is shared.
@@ -1325,7 +1361,7 @@ impl Session {
     /// quarter of its context window at 4 bytes per token, so one result still
     /// fits in half of it when dense text runs 2 bytes per token. An
     /// uncataloged model gets the fallback window.
-    fn tool_output_max_bytes(&self) -> usize {
+    pub(crate) fn tool_output_max_bytes(&self) -> usize {
         let window = match crate::model_catalog::context_window(self.client().catalog_ref()) {
             0 => crate::constants::agent::FALLBACK_CONTEXT_WINDOW,
             window => window,
@@ -2114,6 +2150,13 @@ impl Session {
         let client = self.agent_state.client();
         let native_model = client.native_model_binding().zip(client.model_id());
         let requested_shell = native_shell_request(&call, native_model.is_some());
+        // This call's trust view predates its first gate, not just its guest.
+        let code_call = (call.function.name == "code").then(|| {
+            Arc::new(code_state::CodeCall::new(
+                &self.code_state,
+                self.middleware_host(),
+            ))
+        });
         let mut gate = self.gate_tool(id, &mut call).await;
 
         let mut details = self.emit_tool_begin(id, &call);
@@ -2135,57 +2178,51 @@ impl Session {
         } else {
             let mut prior_edits = Vec::new();
             let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
+            turn.code_call.clone_from(&code_call);
             gate.bind_turn(&mut turn, shell_return.as_ref());
-            let feedback = self.bind_edit_diagnostics(&call.function.name, &mut turn);
-            let (mut output, exit_code, used, images, dispatch_ok) = match self
-                .agent_state()
-                .dispatch_in_turn(
-                    &call.function.name,
-                    &call.function.arguments,
-                    cancel,
-                    &self.id,
-                    Some(turn),
-                )
-                .await
-            {
-                Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
-                Err(e) => {
-                    let (output, exit_code, interruption) =
-                        tool_dispatch_failure(&e, max_bytes, &mut prior_edits);
-                    details.interruption = interruption;
-                    (output, exit_code, Vec::new(), Vec::new(), false)
-                }
-            };
+            let (result, dispatch_ok) = self
+                .dispatch_gated_tool(&call, turn, cancel, &mut details, &mut prior_edits)
+                .await;
+            let mut output = result.output;
+            let mut exit_code = result.exit_code;
             disposition = ToolRunDisposition::from_dispatch(dispatch_ok, details.interruption);
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
             // dropped and the model is told in-band.
-            let (mut media, image_notice) = validate_tool_media(images, &mut prior_edits);
+            let (mut media, image_notice) = validate_tool_media(result.images, &mut prior_edits);
             let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
-            if let Some((lsp, edits)) = feedback.filter(|_| success) {
-                output.push_str(&lsp.report(&edits, self.agent_state.policy(), cancel).await);
-            }
             // The host's own edits run inside the pass: after the handlers
             // that may change the result and before those that cannot, so the
             // latter see the result committed to session history.
             let after = self
                 .middleware_host()
-                .reduce_tool_after(
+                .reduce_tool_after_final(
                     &self.middleware_turn_context(id),
                     &call,
                     &mut output,
                     &mut media,
                     success,
-                    &used,
+                    &result.used,
                     crate::middleware::runtime::ToolResultTarget::Model,
                     prior_edits,
-                    |output| {
-                        let mut edits = Vec::new();
-                        output.push_str(image_notice.as_deref().unwrap_or_default());
-                        if cap_tool_output(output, max_bytes) {
-                            edits.push(ToolResultEdit::TRUNCATED);
-                        }
-                        edits
+                    |output| finish_tool_text(output, image_notice.as_deref(), max_bytes),
+                    |output, clean| {
+                        let Some(staged) = code_call.as_ref() else {
+                            return false;
+                        };
+                        let Err(error) =
+                            staged.settle(self.middleware_host(), success && clean, cancel)
+                        else {
+                            return false;
+                        };
+                        let (message, code, interruption) =
+                            tool_dispatch_failure(&error, max_bytes, &mut Vec::new());
+                        *output = message;
+                        cap_tool_output(output, max_bytes);
+                        exit_code = code;
+                        details.interruption = interruption;
+                        disposition = ToolRunDisposition::from_dispatch(false, interruption);
+                        true
                     },
                 )
                 .await;
@@ -2222,6 +2259,49 @@ impl Session {
         result.observed_native_read = observed_native_read;
         self.emit_and_record_tool_result(id, result, details, media);
         Ok((output, exit_code, disposition))
+    }
+
+    /// Dispatch with the turn carrying the exact outer gate bindings. Keep
+    /// ordinary and stateful tools on the same error classification path.
+    async fn dispatch_gated_tool(
+        &self,
+        call: &ToolCall,
+        mut turn: ToolTurn,
+        cancel: &CancellationToken,
+        details: &mut EventDetails,
+        prior_edits: &mut Vec<&'static str>,
+    ) -> (DispatchedOutput, bool) {
+        let feedback = self.bind_edit_diagnostics(&call.function.name, &mut turn);
+        match self
+            .agent_state()
+            .dispatch_in_turn(
+                &call.function.name,
+                &call.function.arguments,
+                cancel,
+                &self.id,
+                Some(turn),
+            )
+            .await
+        {
+            Ok(mut result) => {
+                if let Some((lsp, edits)) =
+                    feedback.filter(|_| result.exit_code.is_none_or(|code| code == 0))
+                {
+                    result
+                        .output
+                        .push_str(&lsp.report(&edits, self.agent_state.policy(), cancel).await);
+                }
+                (result, true)
+            }
+            Err(e) => {
+                let (output, exit_code, interruption) =
+                    tool_dispatch_failure(&e, self.tool_output_max_bytes(), prior_edits);
+                details.interruption = interruption;
+                let mut result = DispatchedOutput::text(output);
+                result.exit_code = exit_code;
+                (result, false)
+            }
+        }
     }
 
     /// Carry the same local shell identity on both sides of the event and
@@ -2767,6 +2847,14 @@ fn tool_dispatch_failure(
     // A concurrent interrupt does not change what caused an independent
     // error. Classify it before middleware can rewrite its textual result.
     let cancelled = error.is::<ToolCancelled>();
+    if let Some(structured) = error.downcast_ref::<crate::agent::result_contract::CancelledResult>()
+    {
+        return (
+            structured.to_string(),
+            None,
+            Some(ToolInterruption::Cancelled),
+        );
+    }
     let output = error
         .downcast_ref::<crate::tools::builtins::CommandTimeout>()
         .map_or_else(
@@ -2868,6 +2956,19 @@ fn historical_shell_observation(
         binding: binding.to_owned(),
         model: model.to_owned(),
     }))
+}
+
+fn finish_tool_text(
+    output: &mut String,
+    image_notice: Option<&str>,
+    max_bytes: usize,
+) -> Vec<&'static str> {
+    output.push_str(image_notice.unwrap_or_default());
+    if cap_tool_output(output, max_bytes) {
+        vec![ToolResultEdit::TRUNCATED]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Cut `output` to `max_bytes`, keeping both ends under a header that says so:

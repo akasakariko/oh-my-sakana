@@ -182,14 +182,7 @@ oms exec "テストのディレクトリ構成を説明して" --json -o summary
 
 ## 拡張機能と Code Mode
 
-`oms module list` でミドルウェアの読み込み状況を確認できます。モデルが JavaScript で複数の読み取り専用クエリをまとめて実行できるようにするには、**ユーザー設定**（`~/.sakana/config.toml` または `$SAKANA_HOME/config.toml`）で [Code Mode](docs/USER_GUIDE.md#read-only-code-mode-opt-in) を有効にし、新しいセッションを開始します。
-
-```toml
-[runtime.tool_activation.modules]
-"@std/codemode" = true
-```
-
-有効にすると、モデルは `/plan` 以外で `code` ツールを使えます。`/code` コマンドはありません。
+`oms module list` でミドルウェアの読み込み状況を確認できます。`/plan` 以外では、[読み取り専用の Code Mode](docs/USER_GUIDE.md#read-only-code-mode) を設定なしで使えます。モデルは複数のファイルをまとめて読み取り、必要に応じて少量の JSON データを同じセッション内で再利用できます。通常の呼び出しは互いに独立しており、書き込み用の `code_edit` は既定で無効です。`/code` コマンドはありません。
 
 ## ドキュメント
 

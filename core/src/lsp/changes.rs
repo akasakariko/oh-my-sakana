@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use crate::policy::Policy;
 use crate::project_instructions::Workspace;
-use crate::session::{verify_workspace, Verification};
+use crate::session::Verification;
 
 pub(super) const DOCUMENT_BYTES: usize = 256 * 1024;
 const FILES_PER_CALL: usize = 8;
@@ -100,9 +100,33 @@ pub(super) struct Changes {
 pub struct Observer {
     root: Arc<Path>,
     origin: Option<Arc<Workspace>>,
-    verification: Option<Arc<OnceLock<Verification>>>,
+    verification: Option<Arc<VerificationState>>,
     available: Option<Arc<super::Availability>>,
     changes: Arc<Mutex<Changes>>,
+}
+
+struct VerificationState {
+    check: Arc<super::TrustCheck>,
+    last: Mutex<Option<Verification>>,
+}
+
+impl VerificationState {
+    fn before_snapshot(&self, has_slot: bool) -> Verification {
+        let mut last = self.last.lock().unwrap();
+        // A compound writer may change its dynamic rules between files.
+        // Never reuse an approval for another baseline read. Once any
+        // admission fails, the receipt stays refused or indeterminate: a
+        // later restoration cannot make its incomplete snapshots reliable.
+        if let Some(failed @ (Verification::Refused | Verification::Unavailable)) = *last {
+            return failed;
+        }
+        if !has_slot {
+            return last.unwrap_or(Verification::Approved);
+        }
+        let result = (self.check)();
+        *last = Some(result);
+        result
+    }
 }
 
 pub struct Pending {
@@ -115,16 +139,29 @@ impl Observer {
     pub(super) fn new(
         root: Arc<Path>,
         origin: Option<Arc<Workspace>>,
-        verification: Option<Arc<OnceLock<Verification>>>,
+        trust: Option<Arc<super::TrustCheck>>,
         available: Option<Arc<super::Availability>>,
     ) -> Self {
         Self {
             root,
             origin,
-            verification,
+            // Both independent writers and distinct baseline reads within a
+            // compound writer require their own current dynamic admission.
+            verification: trust.map(|check| {
+                Arc::new(VerificationState {
+                    check,
+                    last: Mutex::new(None),
+                })
+            }),
             available,
             changes: Arc::default(),
         }
+    }
+
+    pub(super) fn verification(&self) -> Option<Verification> {
+        self.verification
+            .as_ref()
+            .and_then(|state| *state.last.lock().unwrap())
     }
 
     pub(super) fn take(&self) -> Changes {
@@ -189,27 +226,22 @@ impl Observer {
         {
             return None;
         }
-        let admission = self
-            .verification
-            .as_ref()
-            .map_or(Verification::Approved, |state| {
-                *state.get_or_init(|| {
-                    self.origin
-                        .as_ref()
-                        .map_or(Verification::Unavailable, |origin| {
-                            verify_workspace(Arc::clone(origin))
-                        })
-                })
-            });
-        if admission == Verification::Refused {
-            return None;
-        }
-        // Avoid even the bounded file read if this patch already filled its
-        // receipt slots. Only a successful commit marks the report truncated.
+        // Avoid even the bounded admission and file read if this patch
+        // already filled its slots. Only a successful commit marks the
+        // report truncated.
         let has_slot = {
             let changes = self.changes.lock().unwrap();
             changes.has_slot(&file)
         };
+        let admission = self
+            .verification
+            .as_ref()
+            .map_or(Verification::Approved, |state| {
+                state.before_snapshot(has_slot)
+            });
+        if admission == Verification::Refused {
+            return None;
+        }
         let (before, after) = if has_slot
             && admission == Verification::Approved
             && self.available.as_ref().is_none_or(|available| available())
@@ -273,6 +305,76 @@ impl Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compound_writer_refreshes_admission_before_each_available_baseline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = Policy::workspace_write([root.clone()]);
+        for failure in [Verification::Refused, Verification::Unavailable] {
+            let checks = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&checks);
+            let reads = AtomicUsize::new(0);
+            let observer = Observer::new(
+                Arc::from(root.clone()),
+                None,
+                Some(Arc::new(move || {
+                    match counter.fetch_add(1, Ordering::SeqCst) {
+                        0 => Verification::Approved,
+                        1 => failure,
+                        _ => panic!("a failed receipt never earns another read"),
+                    }
+                })),
+                None,
+            );
+            for name in ["first.c", "second.h", "third.c"] {
+                let path = root.join(name);
+                if let Some(pending) = observer.prepare_at(path, &policy, Some(b"int x;"), |_| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Snapshot::Missing
+                }) {
+                    observer.committed(pending);
+                }
+            }
+            assert_eq!(checks.load(Ordering::SeqCst), 2);
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert_eq!(observer.verification(), Some(failure));
+        }
+    }
+
+    #[test]
+    fn compound_writer_does_not_verify_baselines_beyond_the_receipt_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = Policy::workspace_write([root.clone()]);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&checks);
+        let reads = AtomicUsize::new(0);
+        let observer = Observer::new(
+            Arc::from(root.clone()),
+            None,
+            Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Verification::Approved
+            })),
+            None,
+        );
+        for i in 0..=FILES_PER_CALL {
+            let path = root.join(format!("{i}.c"));
+            let pending = observer
+                .prepare_at(path, &policy, Some(b"int x;"), |_| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Snapshot::Missing
+                })
+                .unwrap();
+            observer.committed(pending);
+        }
+        assert_eq!(checks.load(Ordering::SeqCst), FILES_PER_CALL);
+        assert_eq!(reads.load(Ordering::SeqCst), FILES_PER_CALL);
+        assert!(observer.take().targets_omitted());
+    }
 
     #[test]
     fn known_missing_server_does_not_read_before_or_after_snapshots() {

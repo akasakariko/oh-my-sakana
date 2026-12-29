@@ -73,9 +73,19 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
         run: cargo test --locked --manifest-path core/Cargo.toml --lib hashline
       - name: Verify native diagnostic descriptor isolation and protocol pipes on macOS
+        id: native_diagnostic_descriptor
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
         run: cargo test --locked --manifest-path core/Cargo.toml --lib mcp::stdio::tests::automatic_diagnostic_closes_ambient_fd_but_keeps_protocol_pipes -- --exact
+      # Both native checks remain required. A descriptor failure must not
+      # hide whether the independently installed clangd can actually run.
+      # Earlier setup failures still skip this test, and neither failure
+      # is allowed to turn the job green.
+      - name: Verify real C diagnostics with installed clangd on native macOS
+        if: ${{ success() || (failure() && steps.native_diagnostic_descriptor.outcome == 'failure') }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+        run: cargo test --locked --manifest-path cli/Cargo.toml --test c_lsp -- real_clangd_returns_new_and_cleared_c_diagnostics_to_the_model --exact
       - name: Run CLI tests
         run: cargo nextest run --locked --manifest-path cli/Cargo.toml
       - name: Build CLI binary for the headless exercises

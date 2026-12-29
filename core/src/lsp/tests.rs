@@ -107,6 +107,16 @@ async fn peer(mut peer: Wire, p: Arc<Probe>) -> Result<()> {
     Ok(())
 }
 
+// Exact benign syntax fixtures shared by the real dispatcher and native
+// compiler exercise. The framed peer returns no diagnostic for their fixes.
+pub const SYNTAX_STRING_GOOD: &str = "const char *s = \"fixed\";\n";
+pub const SYNTAX_STRING_BAD: &str = "const char *s = \"unterminated;\n";
+pub const SYNTAX_COMMENT_GOOD: &str = "int n;\n/* note */\n";
+pub const SYNTAX_COMMENT_BAD: &str = "int n;\n/* note\n";
+pub const SYNTAX_GUARD_GOOD: &str =
+    "#ifndef GUARD\n#define GUARD\n/* edited annotation */\n#endif\n";
+pub const SYNTAX_GUARD_BAD: &str = "#ifndef GUARD\n#define GUARD\n/* edited annotation \n#endif\n";
+
 fn fixture_problems(
     uri: &str,
     value: &str,
@@ -146,6 +156,21 @@ fn fixture_problems(
         problems.push(
             json!({"range":{"start":{"line":line,"character":0},"end":{"line":line,"character":1}},
             "severity":1,"message":"undeclared function 'answer'"}),
+        );
+    }
+    let syntax = if uri.ends_with("/syntax-string.c") && value == SYNTAX_STRING_BAD {
+        Some((0, "unterminated string literal"))
+    } else if uri.ends_with("/syntax-comment.c") && value == SYNTAX_COMMENT_BAD {
+        Some((1, "unterminated block comment"))
+    } else if uri.ends_with("/syntax-guard.h") && value == SYNTAX_GUARD_BAD {
+        Some((2, "unterminated guard annotation comment"))
+    } else {
+        None
+    };
+    if let Some((line, message)) = syntax {
+        problems.push(
+            json!({"range":{"start":{"line":line,"character":0},"end":{"line":line,"character":1}},
+            "severity":1,"message":message}),
         );
     }
     problems
@@ -264,17 +289,16 @@ async fn deferred_default_trust_waits_for_a_real_eligible_write_receipt() {
         .with_approved_rules(rules);
     assert!(missing_default(&read_only, Arc::clone(&calls)).is_none());
     let diagnostics = missing_default(&agent, Arc::clone(&calls)).unwrap();
-    let state = diagnostics.verification.as_ref().unwrap();
-    assert!(state.get().is_none());
     let observation = diagnostics.observer().unwrap();
+    assert!(observation.verification().is_none());
     assert!(observation
         .prepare(&root.join("plain.txt"), agent.policy(), b"ok")
         .is_none());
-    assert!(state.get().is_none());
+    assert!(observation.verification().is_none());
     let pending = observation
         .prepare(&root.join("main.c"), agent.policy(), b"int x;")
         .unwrap();
-    assert_eq!(state.get(), Some(&Verification::Unavailable));
+    assert_eq!(observation.verification(), Some(Verification::Unavailable));
     // A preflight alone is not a reported edit and launches no peer.
     assert_eq!(
         diagnostics
@@ -366,6 +390,40 @@ pub fn fixture(root: &Path, missing: bool, timeout: Duration) -> (Diagnostics, A
         Diagnostics::new(root.to_owned(), Arc::new(launch), timeout),
         probe,
     )
+}
+
+pub fn deferred_fixture(root: &Path) -> (Diagnostics, Arc<Probe>) {
+    let (mut diag, probe) = fixture(root, false, DEADLINE);
+    let origin = Arc::new(Workspace::open(root).unwrap());
+    diag.origin = Some(Arc::clone(&origin));
+    diag.trust = Some(Arc::new(move || {
+        crate::session::verify_fixture_workspace(Arc::clone(&origin))
+    }));
+    (diag, probe)
+}
+
+#[tokio::test]
+async fn prompt_changed_after_receipt_never_reaches_the_diagnostic_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let policy = Policy::workspace_write([root.clone()]);
+    let (diag, probe) = deferred_fixture(&root);
+    let observation = diag.observer().unwrap();
+    let path = root.join("main.c");
+    let pending = observation.prepare(&path, &policy, b"BAD").unwrap();
+    assert_eq!(observation.verification(), Some(Verification::Approved));
+    std::fs::write(&path, "BAD").unwrap();
+    // Simulate a compound patch or concurrent writer changing the dynamic
+    // rules after the source before-snapshot but before tool completion.
+    std::fs::write(root.join("AGENTS.md"), "unchecked synthetic fixture").unwrap();
+    observation.committed(pending);
+    let out = diag
+        .report(&observation, &policy, &CancellationToken::new())
+        .await;
+    assert!(out.is_empty(), "{out}");
+    assert_eq!(probe.launches.load(Ordering::SeqCst), 0);
+    assert!(probe.received.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "BAD");
 }
 
 #[tokio::test]

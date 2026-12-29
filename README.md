@@ -207,14 +207,7 @@ oms exec "Explain the test layout" --json -o summary.md > events.jsonl
 
 ## Extensions and Code Mode
 
-Run `oms module list` to inspect middleware and its load status. To let the model batch read-only project queries in JavaScript, enable [Code Mode](docs/USER_GUIDE.md#read-only-code-mode-opt-in) in your **user** configuration (`~/.sakana/config.toml` or `$SAKANA_HOME/config.toml`) and start a new session.
-
-```toml
-[runtime.tool_activation.modules]
-"@std/codemode" = true
-```
-
-This enables the `code` tool outside `/plan`. There is no `/code` command.
+Run `oms module list` to inspect middleware and its load status. [Read-only Code Mode](docs/USER_GUIDE.md#read-only-code-mode) is available outside `/plan` without setup. The model can batch project reads or keep small JSON results for later calls in the same session. Ordinary calls stay isolated; the separate `code_edit` tool stays off by default. There is no `/code` command.
 
 ## Documentation
 

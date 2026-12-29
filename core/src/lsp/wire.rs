@@ -250,8 +250,12 @@ impl Client {
         &mut self,
         root: &Path,
         view: std::sync::Arc<super::projection::View>,
+        diagnostics: &super::Diagnostics,
     ) -> Result<()> {
         for (path, text) in &view.headers {
+            // A previous header acknowledgement can take time. A dynamic
+            // prompt changed while waiting must not admit another buffer.
+            diagnostics.require_current_trust().await?;
             let uri = reqwest::Url::from_file_path(root.join(path))
                 .map_err(|()| anyhow!("invalid virtual URI"))?;
             let uri = uri.as_str();

@@ -230,8 +230,38 @@ impl Child {
             {
                 return "status unavailable".to_owned();
             }
+            // Query only this owned, terminal, unreaped child. XNU's
+            // PROC_PIDEXITREASONBASICINFO (25) is the packed 24-byte basic
+            // record; never request the extended reason/payload or paths.
+            // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info_private.h
+            let reason = if info.si_pid() == self.pid
+                && matches!(
+                    info.si_code,
+                    libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+                ) {
+                const BASIC_INFO: libc::c_int = 25;
+                const BASIC_SIZE: libc::c_int = 24;
+                let mut bytes = [0u8; 24];
+                // SAFETY: the preceding matched WNOWAIT result proves this
+                // pid is still the guard's terminal child. The destination
+                // is exactly the kernel ABI size and stays live on stack.
+                let length = libc::proc_pidinfo(
+                    self.pid,
+                    BASIC_INFO,
+                    0,
+                    bytes.as_mut_ptr().cast(),
+                    BASIC_SIZE,
+                );
+                if length == BASIC_SIZE {
+                    super::darwin_exit_reason::summary(&bytes)
+                } else {
+                    "unavailable".to_owned()
+                }
+            } else {
+                "not-yet-terminal".to_owned()
+            };
             format!(
-                "pid={}, si_code={}, si_status={}",
+                "pid={}, si_code={}, si_status={}; exit-reason: {reason}",
                 info.si_pid(),
                 info.si_code,
                 info.si_status()

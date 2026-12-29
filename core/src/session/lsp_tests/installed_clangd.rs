@@ -90,6 +90,8 @@ async fn installed_clangd_reports_real_c_edits_in_the_diagnostic_sandbox() {
         "#include \"value.h\"\nint another(void) { return OMS_FIXTURE_VALUE; }\n"
     );
     check_header_edits(&s, &root, &cancel).await;
+    check_inactive_dependencies(&s, &cancel).await;
+    check_ordinary_syntax_errors(&s, &cancel).await;
     s.lsp.as_ref().unwrap().shutdown().await;
     assert!(s.lsp.as_ref().unwrap().observer().is_none());
 }
@@ -121,4 +123,55 @@ async fn check_header_edits(s: &Session, root: &Path, cancel: &CancellationToken
     )
     .await;
     assert!(out.contains("[LSP a-native.h: 0 new, 1 cleared]"), "{out}");
+}
+
+// Actual clangd must still diagnose the real C symbol after the projection
+// discards missing dependencies that the preprocessor cannot reach.
+async fn check_inactive_dependencies(s: &Session, cancel: &CancellationToken) {
+    let content = concat!(
+        "/*\n#include \"unused.h\"\n*/\n",
+        "#if 0\n#include \"unused.h\"\n#if UNKNOWN\n#include HEADER_MACRO\n#endif\n",
+        "#elif 1\n#inc\\\nlude \"value.h\"\n#else\n#include \"unused.h\"\n#endif\n",
+        "int use_active_header(void) {return OMS_FIXTURE_VALUE + oms_native_comment_missing;}\n",
+    );
+    let out = dispatch(
+        s,
+        "write_file",
+        json!({"path":"inactive.c","content":content}),
+        cancel,
+    )
+    .await;
+    assert!(
+        out.contains("[LSP inactive.c: 1 new, 0 cleared]")
+            && out.contains("error:")
+            && out.contains("oms_native_comment_missing"),
+        "{out}"
+    );
+}
+
+async fn check_ordinary_syntax_errors(s: &Session, cancel: &CancellationToken) {
+    for (path, good, malformed) in SYNTAX_FIXTURES {
+        let (introduced, repaired) = syntax_edit_roundtrip(s, cancel, path, good, malformed).await;
+        // Clangd can report more than one diagnostic for an unfinished string.
+        // Verify the new/cleared counts without hardcoding a compiler-specific
+        // warning count or relying on a synthetic marker.
+        let prefix = format!("[LSP {path}: ");
+        let count: usize = introduced
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .and_then(|line| line.strip_suffix(" new, 0 cleared]"))
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| panic!("{introduced}"));
+        assert!(
+            count > 0
+                && introduced.contains("error:")
+                && !introduced.contains("diagnostics unavailable"),
+            "{introduced}"
+        );
+        assert!(
+            repaired.contains(&format!("[LSP {path}: 0 new, {count} cleared]"))
+                && !repaired.contains("diagnostics unavailable"),
+            "{repaired}"
+        );
+    }
 }

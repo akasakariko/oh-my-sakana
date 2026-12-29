@@ -11,6 +11,8 @@ use super::changes::{Changes, Snapshot};
 use crate::policy::Policy;
 use crate::project_instructions::Workspace;
 
+mod preprocessor;
+
 const HEADERS: usize = 12;
 const HEADER_BYTES: usize = 64 * 1024;
 const TOTAL_BYTES: usize = 256 * 1024;
@@ -52,45 +54,27 @@ fn references(
     depth: usize,
 ) -> Result<()> {
     let parent = source.parent().context("missing file parent")?;
-    ensure!(
-        !text.contains("__has_include")
-            && !text.contains("__has_embed")
-            && !text.contains("\\\n")
-            && !text.contains("\\\r")
-            && !text.contains("??="),
-        "unsupported conditional or spliced dependency"
-    );
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let directive = trimmed
-            .strip_prefix('#')
-            .or_else(|| trimmed.strip_prefix("%:"));
-        let Some(directive) = directive else { continue };
-        let directive = directive.trim_start();
-        let Some(tail) = directive.strip_prefix("include") else {
-            ensure!(
-                !directive.starts_with("import") && !directive.starts_with("embed"),
-                "unsupported C dependency"
-            );
-            continue;
-        };
-        let tail = tail.trim_start();
+    preprocessor::includes(text, |tail| {
         if let Some(system) = tail.strip_prefix('<') {
-            let (name, _) = system
+            let (name, suffix) = system
                 .split_once('>')
                 .context("unsupported system include")?;
             ensure!(
-                plain_path(name) && !name.split('/').any(|p| p == ".."),
+                preprocessor::trim(suffix).is_empty()
+                    && plain_path(name)
+                    && !name.split('/').any(|p| p == ".."),
                 "unsupported system include"
             );
-            continue; // Only the backend's trusted installed headers may exist.
+            return Ok(()); // Only the backend's trusted installed headers may exist.
         }
-        let (name, _) = tail
+        let (name, suffix) = tail
             .strip_prefix('"')
             .and_then(|s| s.split_once('"'))
             .context("only literal header dependencies are supported")?;
         ensure!(
-            plain_path(name) && Path::new(name).extension().is_some_and(|e| e == "h"),
+            preprocessor::trim(suffix).is_empty()
+                && plain_path(name)
+                && Path::new(name).extension().is_some_and(|e| e == "h"),
             "unsupported local header"
         );
         use path_clean::PathClean as _;
@@ -106,8 +90,8 @@ fn references(
             "header dependency limit"
         );
         pending.push((relative, depth + 1));
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy)]

@@ -17,6 +17,8 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use sha2::{Digest, Sha256};
 
 mod diagnostic;
+#[cfg(test)]
+pub use diagnostic::verify_fixture_workspace;
 pub use diagnostic::{bounded_diagnostic_probe, verify_workspace, Verification};
 
 use super::OpenSessionError;

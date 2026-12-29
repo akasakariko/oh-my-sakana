@@ -254,7 +254,7 @@ pub(super) async fn controls(cat: &Path, profile: &str) -> String {
     };
     let worker_group = worker.id().and_then(|id| i32::try_from(id).ok());
     let mut bytes = Vec::new();
-    let status = tokio::time::timeout(Duration::from_secs(3), async {
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
         worker
             .stdout
             .take()
@@ -281,7 +281,7 @@ pub(super) async fn controls(cat: &Path, profile: &str) -> String {
         cleaned &= stop_and_reap(&mut worker).await;
     }
     let rows = control_labels(&String::from_utf8_lossy(&bytes));
-    if completed && rows.len() == 3 {
+    if completed && rows.len() == CONTROL_NAMES.len() {
         rows.join("; ")
     } else if !cleaned {
         "controls cleanup incomplete".to_owned()
@@ -292,18 +292,27 @@ pub(super) async fn controls(cat: &Path, profile: &str) -> String {
     }
 }
 
+const CONTROL_NAMES: &[&str] = &[
+    "plain",
+    "stock strict",
+    "same-policy no-log",
+    "root read signal",
+    "negative read signal",
+];
+
 fn control_labels(raw: &str) -> Vec<String> {
-    const NAMES: &[&str] = &["plain", "stock strict", "same-policy no-log"];
     const OUTCOMES: &[&str] = &[
         "pass",
         "abort",
+        "killed",
+        "unavailable",
         "failed",
         "io-error",
         "timeout",
         "cleanup-incomplete",
     ];
     let mut rows = Vec::new();
-    for name in NAMES {
+    for name in CONTROL_NAMES {
         let prefix = format!("OMS_CAT_CONTROL {name} ");
         if let Some(outcome) = raw
             .lines()
@@ -352,10 +361,19 @@ async fn stock_cat_controls_worker() {
     stock.args(["-p", &strict]).arg(&cat);
     let mut quiet = Command::new("/usr/bin/sandbox-exec");
     quiet.args(["-p", &no_log]).arg(&cat);
+    // This is a deny-only discriminator for one hypothesized filesystem
+    // operation. If the root rule naturally kills the inert fixture while
+    // the identical negative control does not, an access was attempted;
+    // that does not prove granting it would repair the production sandbox.
+    // https://github.com/chromium/chromium/blob/main/docs/mac/sandbox_debugging.md
+    let root_deny = signal_on_read(&strict, "/");
+    let mut root = Command::new("/usr/bin/sandbox-exec");
+    root.args(["-p", &root_deny]).arg(&cat);
     for (name, command) in [
         ("plain", &mut plain),
         ("stock strict", &mut stock),
         ("same-policy no-log", &mut quiet),
+        ("root read signal", &mut root),
     ] {
         let result = controlled_cat(command).await;
         writeln!(
@@ -364,6 +382,34 @@ async fn stock_cat_controls_worker() {
         )
         .unwrap();
     }
+    // An unused sibling of the exact private fixture, not a system path.
+    // No untrusted quote, escape, or newline can enter the deny expression.
+    let sibling = cat.parent().unwrap().join("oms-unused-negative-root-probe");
+    let negative = sibling.to_str().filter(|path| {
+        !path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+            && sibling
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    });
+    let result = if let Some(path) = negative {
+        let deny = signal_on_read(&strict, path);
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.args(["-p", &deny]).arg(&cat);
+        controlled_cat(&mut command).await
+    } else {
+        "unavailable"
+    };
+    writeln!(
+        std::io::stdout().lock(),
+        "\nOMS_CAT_CONTROL negative read signal {result}"
+    )
+    .unwrap();
+}
+
+fn signal_on_read(strict: &str, literal: &str) -> String {
+    format!("{strict}\n(deny file-read-data (literal \"{literal}\") (with send-signal SIGKILL))\n")
 }
 
 async fn controlled_cat(command: &mut Command) -> &'static str {
@@ -401,6 +447,7 @@ async fn controlled_cat(command: &mut Command) -> &'static str {
     match result {
         Ok(Ok((true, status))) if status.success() => "pass",
         Ok(Ok((_, status))) if status.signal() == Some(libc::SIGABRT) => "abort",
+        Ok(Ok((_, status))) if status.signal() == Some(libc::SIGKILL) => "killed",
         Ok(Ok(_)) => "failed",
         Ok(Err(_)) => {
             if stop_and_reap(&mut child).await {
@@ -482,6 +529,9 @@ OMS_CAT_CONTROL stock strict abort
 OMS_CAT_CONTROL same-policy no-log failed exit=42 signal=6
 OMS_CAT_CONTROL arbitrary pass
 OMS_CAT_CONTROL same-policy no-log timeout
+OMS_CAT_CONTROL root read signal killed
+OMS_CAT_CONTROL negative read signal private-token
+OMS_CAT_CONTROL negative read signal abort
 OMS_CAT_CONTROL plain pass
 ";
     assert_eq!(
@@ -489,7 +539,18 @@ OMS_CAT_CONTROL plain pass
         [
             "plain pass",
             "stock strict abort",
-            "same-policy no-log timeout"
+            "same-policy no-log timeout",
+            "root read signal killed",
+            "negative read signal abort"
         ]
+    );
+}
+
+#[test]
+fn root_signal_control_never_adds_an_allow() {
+    let base = "(version 1)\n(deny default)\n";
+    assert_eq!(
+        signal_on_read(base, "/"),
+        "(version 1)\n(deny default)\n\n(deny file-read-data (literal \"/\") (with send-signal SIGKILL))\n"
     );
 }

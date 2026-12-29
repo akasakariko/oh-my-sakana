@@ -44,11 +44,19 @@ impl Drop for WorkerSlot {
 }
 
 /// The writer needs a pre-edit snapshot, so this bounded preflight runs only
-/// before the first eligible observed write. A slow filesystem cannot hold
+/// before an eligible observed write and at diagnostic submission boundaries. A slow filesystem cannot hold
 /// the writer beyond the cap. The capped number of workers retain their slot
 /// until they really return; no repeat work is queued behind a stuck read.
 pub fn verify_workspace(origin: Arc<Workspace>) -> Verification {
     bounded_diagnostic_probe(move |end| verify_with(&origin, end, is_signature_trusted))
+        .unwrap_or(Verification::Unavailable)
+}
+
+#[cfg(test)]
+pub fn verify_fixture_workspace(origin: Arc<Workspace>) -> Verification {
+    // The fixture uses the real bounded signature construction, but never
+    // reads a user's saved approval record or grants an unchecked prompt.
+    bounded_diagnostic_probe(move |end| verify_with(&origin, end, |_| false))
         .unwrap_or(Verification::Unavailable)
 }
 

@@ -26,9 +26,11 @@ clangd's open-header overlay. An invalid explicit program gives unavailable
 feedback rather than silently falling back. Neither override grants workspace
 trust. Untrusted/unchecked workspaces, planning-only sessions and subagents
 do not start a compiler. A cwd-only headless session keeps its existing prompt
-behavior and checks any additional diagnostic trust only at the first eligible
-write observation, with a 256 KiB prompt-byte limit, 128 skill-directory
-entries and a 500 ms foreground wait. Unsupported or over-limit verification
+behavior. Each independent eligible write observation checks current diagnostic
+trust, and a successful edit rechecks it before dependency snapshots and
+compiler submission. The bounded signature uses a 256 KiB prompt-byte limit,
+128 skill-directory entries and a 500 ms foreground wait per check. A newly
+unchecked prompt stops feedback and retires the idle peer. Unsupported or over-limit verification
 does not block the edit. An unavailable executable or unsupported platform
 or missing Linux sandbox launcher is detected before capturing diagnostic
 source/header snapshots; executable discovery is bounded and cached for the session. If the compiler or required sandbox is unavailable,
@@ -45,8 +47,13 @@ keep the edit and report diagnostics unavailable.
 The original project tree is never mounted or granted to clangd. OMS sends
 the C source and admitted, ordinary local `.h` dependencies into a private
 in-memory editor view. Literal quoted includes can be nested six levels (12
-headers, 64 KiB each, 256 KiB total); an unadmitted dependency, including
-a multiply-linked file, makes feedback unavailable. Changed headers start
+headers, 64 KiB each, 256 KiB total). Commented directives and definitely
+inactive literal 0/1 conditional branches are ignored; other conditions are
+checked conservatively in all possible branches. Macro includes, unsupported
+preprocessing constructs, structurally malformed conditional directives and
+unadmitted dependencies (including multiply-linked files) make feedback unavailable. Ordinary
+unfinished strings, characters or block comments still receive compiler
+syntax diagnostics; malformed active include names remain unavailable. Changed headers start
 a fresh server epoch, so previous results cannot be reused against them. When a
 patch changes both a checked C file and a header it includes, its old source
 is compared using the old header, and the new source using the new header.

@@ -3,6 +3,7 @@
 //! server; the opt-in Linux test uses the installed sandboxed compiler.
 #[cfg(target_os = "linux")]
 mod installed_clangd;
+mod trust;
 use super::*;
 use crate::client::protocol::FunctionCall;
 use crate::lsp::tests::{fixture, Probe};
@@ -919,4 +920,185 @@ async fn deferred_headless_default_keeps_edits_with_bounded_prompt_verification(
         "int x;"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn c_dependency_projection_ignores_comments_and_literal_inactive_branches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("left.h"),
+        "#if 0\n#include \"unused.h\"\n#elif 1\n#inc\\\nlude \"leaf.h\"\n#endif\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("right.h"), "int right(void);\n").unwrap();
+    std::fs::write(root.join("leaf.h"), "int leaf(void);\n").unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    let content = concat!(
+        "/*\n#include \"unused.h\"\n*/\n",
+        "// spliced comment \\\n#include \"unused.h\"\n",
+        "#if 0 /* definitely inactive */\n#if UNKNOWN\n#include HEADER_MACRO\n#endif\n",
+        "#elif 1\n#if UNKNOWN\n#inc\\\nlude /*\ncomment */ \"left.h\"\n",
+        "#else\n#include \"right.h\"\n#endif\n",
+        "#else\n#include \"unused.h\"\n#endif\n",
+        "const char *example = \"/* #include \\\"ignored.h\\\" __has_include\"; char q = '\\'';\n",
+        "int run(void) {return BAD;}\n",
+    );
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"project.c","content":content}),
+        &cancel,
+    )
+    .await;
+    assert!(
+        out.contains("[LSP project.c: 1 new, 0 cleared]")
+            && out.contains("error: found BAD")
+            && !out.contains("diagnostics unavailable")
+            && !out.contains("STALE"),
+        "{out}"
+    );
+    let received = probe.received.lock().unwrap().clone();
+    for header in ["/leaf.h", "/left.h", "/right.h"] {
+        assert!(
+            received.iter().any(|(uri, _)| uri.ends_with(header)),
+            "{header}"
+        );
+    }
+    assert!(!received.iter().any(|(uri, _)| uri.ends_with("/unused.h")));
+}
+
+#[tokio::test]
+async fn c_dependency_projection_still_refuses_possible_missing_or_macro_includes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    for (name, content) in [
+        ("true.c", "#if 1\n#include \"unused.h\"\n#endif\nint run(void) {return BAD;}\n"),
+        ("unknown.c", "#if UNKNOWN\n#include \"unused.h\"\n#endif\nint run(void) {return BAD;}\n"),
+        ("macro.c", "#if 0\n#elif UNKNOWN\n#inc\\\nlude HEADER_MACRO\n#endif\nint run(void) {return BAD;}\n"),
+        ("broken.c", "#if 0\n#include \"unused.h\"\n#else\n#else\n#endif\n"),
+        ("quoted.c", "#include \"unterminated\nint run(void) {return BAD;}\n"),
+        ("angle.c", "#include <unterminated\nint run(void) {return BAD;}\n"),
+    ] {
+        let out = dispatch(&s, "write_file", json!({"path":name,"content":content}), &cancel).await;
+        assert!(out.contains("LSP diagnostics unavailable") && out.contains("edit kept") && !out.contains("found BAD"), "{out}");
+        assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), content);
+    }
+    assert_eq!(probe.launches.load(Ordering::SeqCst), 0);
+}
+
+// Use all three real editor entry points, including a patch to the malformed
+// file. Both the deterministic stdio peer and the native clangd test reuse
+// these exact syntax fixtures.
+const SYNTAX_FIXTURES: [(&str, &str, &str); 3] = [
+    (
+        "syntax-string.c",
+        crate::lsp::tests::SYNTAX_STRING_GOOD,
+        crate::lsp::tests::SYNTAX_STRING_BAD,
+    ),
+    (
+        "syntax-comment.c",
+        crate::lsp::tests::SYNTAX_COMMENT_GOOD,
+        crate::lsp::tests::SYNTAX_COMMENT_BAD,
+    ),
+    (
+        "syntax-guard.h",
+        crate::lsp::tests::SYNTAX_GUARD_GOOD,
+        crate::lsp::tests::SYNTAX_GUARD_BAD,
+    ),
+];
+
+async fn syntax_edit_roundtrip(
+    s: &Session,
+    cancel: &CancellationToken,
+    path: &str,
+    good: &str,
+    malformed: &str,
+) -> (String, String) {
+    let clean = dispatch(s, "write_file", json!({"path":path,"content":good}), cancel).await;
+    assert!(
+        clean.contains(&format!("[LSP {path}: 0 new, 0 cleared]")),
+        "{clean}"
+    );
+    let introduced = dispatch(
+        s,
+        "edit_file",
+        json!({"file_path":path,"old_string":good,"new_string":malformed}),
+        cancel,
+    )
+    .await;
+    let mut patch = format!("*** Begin Patch\n*** Update File: {path}\n@@\n");
+    use std::fmt::Write as _;
+    for line in malformed.lines() {
+        writeln!(&mut patch, "-{line}").unwrap();
+    }
+    for line in good.lines() {
+        writeln!(&mut patch, "+{line}").unwrap();
+    }
+    patch.push_str("*** End Patch");
+    let repaired = dispatch(s, "apply_patch", json!({"input":patch}), cancel).await;
+    (introduced, repaired)
+}
+
+#[tokio::test]
+async fn ordinary_malformed_c_literals_and_comments_reach_the_compiler_and_clear() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, _) = session(&root, false, Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    for (path, good, malformed) in SYNTAX_FIXTURES {
+        let (introduced, repaired) =
+            syntax_edit_roundtrip(&s, &cancel, path, good, malformed).await;
+        assert!(
+            introduced.contains(&format!("[LSP {path}: 1 new, 0 cleared]"))
+                && introduced.contains("error: unterminated")
+                && !introduced.contains("diagnostics unavailable"),
+            "{introduced}"
+        );
+        assert!(
+            repaired.contains(&format!("[LSP {path}: 0 new, 1 cleared]"))
+                && !repaired.contains("diagnostics unavailable"),
+            "{repaired}"
+        );
+        assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), good);
+    }
+}
+
+#[tokio::test]
+async fn inactive_malformed_includes_and_utf8_ucn_guards_admit_possible_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("guard.h"),
+        "#ifndef HELLO_世界\n#define HELLO_世界\nint a;\n#endif\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("other.h"), "int a;\n").unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    let content = concat!(
+        "#if 0\n#include <missing\n#include \"missing\n#if\n#include UNKNOWN_MACRO\n#endif\n#endif\n",
+        "#ifndef HELLO_\\u4E16\\u754C\n#include \"guard.h\"\n#else\n#include \"other.h\"\n#endif\n",
+        "int value(void) {return BAD;}\n"
+    );
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"guards.c","content":content}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        out.contains("[LSP guards.c: 1 new, 0 cleared]") && out.contains("error: found BAD"),
+        "{out}"
+    );
+    let received = probe.received.lock().unwrap().clone();
+    for header in ["/guard.h", "/other.h"] {
+        assert!(
+            received.iter().any(|(uri, _)| uri.ends_with(header)),
+            "{header}"
+        );
+    }
 }

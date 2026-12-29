@@ -161,6 +161,9 @@ pub struct ToolAfterResult {
 /// Per-project middleware state. Compiled implementations live in the shared
 /// registry; this value owns only activation, roots, state, and the LLM client.
 pub struct MiddlewareHost {
+    /// Test-only tap on the payload delivered to a real post-filter observer.
+    #[cfg(test)]
+    pub(crate) observer_tap: OnceLock<std::sync::mpsc::Sender<(String, bool, String)>>,
     enabled: bool,
     activation: BTreeMap<String, bool>,
     roots: Vec<PathBuf>,
@@ -186,6 +189,20 @@ impl std::fmt::Debug for MiddlewareHost {
 }
 
 impl MiddlewareHost {
+    /// Serialize only a short in-memory scratchpad check/publication with
+    /// registry/parameter replacement. Never run guest code or hooks here.
+    pub(crate) fn with_code_binding<T>(&self, apply: impl FnOnce(Option<&Arc<()>>) -> T) -> T {
+        if !self.enabled {
+            return apply(None);
+        }
+        let registry = registry::shared()
+            .read()
+            .expect("middleware registry poisoned");
+        let result = apply(Some(&registry.binding));
+        drop(registry);
+        result
+    }
+
     pub(crate) fn from_config(
         client: LlmClient,
         cwd: &Path,
@@ -197,6 +214,8 @@ impl MiddlewareHost {
             roots.push(home.join(".agents"));
         }
         Self {
+            #[cfg(test)]
+            observer_tap: OnceLock::new(),
             enabled: config.enabled,
             activation: config.module_activation_flags.clone(),
             roots,
@@ -220,6 +239,8 @@ impl MiddlewareHost {
     /// Clone self with initializing middleware state variable.
     pub(crate) fn fresh(&self) -> Self {
         Self {
+            #[cfg(test)]
+            observer_tap: OnceLock::new(),
             enabled: self.enabled,
             activation: self.activation.clone(),
             roots: self.roots.clone(),
@@ -616,6 +637,41 @@ impl MiddlewareHost {
         prior_edits: Vec<&'static str>,
         host_edit: impl FnOnce(&mut String) -> Vec<&'static str> + Send,
     ) -> ToolAfterResult {
+        self.reduce_tool_after_final(
+            turn,
+            call,
+            output,
+            media,
+            success,
+            used,
+            target,
+            prior_edits,
+            host_edit,
+            |_, _| false,
+        )
+        .await
+    }
+
+    /// The Code Mode transaction is optional. Finalize after all mutating
+    /// hooks and host edits, but before observers see the published status.
+    /// Finalization returns true only when it replaced a rejected outcome.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "same single-snapshot pass as reduce_tool_after"
+    )]
+    pub(crate) async fn reduce_tool_after_final(
+        &self,
+        turn: &MiddlewareTurnContext<'_>,
+        call: &ToolCall,
+        output: &mut String,
+        media: &mut Vec<ToolOutputImage>,
+        success: bool,
+        used: &[ToolCapability],
+        target: ToolResultTarget,
+        prior_edits: Vec<&'static str>,
+        host_edit: impl FnOnce(&mut String) -> Vec<&'static str> + Send,
+        finalize: impl FnOnce(&mut String, bool) -> bool + Send,
+    ) -> ToolAfterResult {
         let (changers, observers): (Vec<_>, Vec<_>) = self
             .handlers(POINT_TOOL_AFTER_EXECUTE)
             .into_iter()
@@ -623,6 +679,10 @@ impl MiddlewareHost {
         if changers.is_empty() && (observers.is_empty() || target == ToolResultTarget::Intermediate)
         {
             let host_edits = host_edit(output);
+            finalize(
+                output,
+                prior_edits.is_empty() && host_edits.is_empty() && media.is_empty(),
+            );
             return ToolAfterResult {
                 audit: None,
                 truncated: prior_edits.contains(&ToolResultEdit::TRUNCATED)
@@ -657,18 +717,25 @@ impl MiddlewareHost {
         let truncated = edits
             .iter()
             .any(|edit| edit.edit_kind_code == ToolResultEdit::TRUNCATED);
+        let rejected = finalize(
+            output,
+            edits.is_empty() && audit.is_empty() && media.is_empty(),
+        );
+        if rejected {
+            edits.push(ToolResultEdit::by_host(ToolResultEdit::REWRITTEN));
+        }
+        if rejected || target == ToolResultTarget::Intermediate {
+            // Rejected scratch data (including provisional diagnostics) never
+            // becomes a saved before/after image in a model-target audit.
+            audit.omit_content();
+        }
         if target == ToolResultTarget::Intermediate {
-            // Retain the fact of a rewrite, never the raw private result.
-            for action in &mut audit.applied {
-                action.before = None;
-                action.after = None;
-            }
             return ToolAfterResult {
                 audit: audit.into_nonempty(),
                 truncated,
             };
         }
-        let payload = tool_after_payload(call, output, &edits, media, success, used);
+        let payload = tool_after_payload(call, output, &edits, media, success && !rejected, used);
         for imp in &observers {
             let actions = imp
                 .invoke_one(
@@ -679,6 +746,12 @@ impl MiddlewareHost {
                     &mut audit,
                 )
                 .await;
+            #[cfg(test)]
+            if let (Some(tap), MiddlewareEventPayload::ToolAfterExecutePayload(p)) =
+                (self.observer_tap.get(), &payload)
+            {
+                let _ = tap.send((imp.id().to_owned(), p.success, p.tool_result.clone()));
+            }
             // No permission of theirs covers an action this point accepts.
             for action in actions {
                 reject_wrong_hook(POINT_TOOL_AFTER_EXECUTE, imp.id(), &action, &mut audit);
@@ -773,6 +846,8 @@ impl MiddlewareHost {
 impl Clone for MiddlewareHost {
     fn clone(&self) -> Self {
         Self {
+            #[cfg(test)]
+            observer_tap: OnceLock::new(),
             enabled: self.enabled,
             activation: self.activation.clone(),
             roots: self.roots.clone(),
