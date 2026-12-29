@@ -488,6 +488,10 @@ pub trait LlmStreamHandler: Send {
         Ok(())
     }
 
+    /// Observe the kind (not contents) of a Responses output item, including
+    /// items in the final response envelope. Ordinary consumers need not use it.
+    fn on_response_output_kind(&mut self, _kind: Option<&str>) {}
+
     /// Report a terminal incomplete response for accounting. It is still a failed call.
     fn on_response_incomplete(&mut self, _response: &Value) {}
 
@@ -550,6 +554,12 @@ impl<'a> LlmStreamHandler for Arc<Mutex<dyn LlmStreamHandler + 'a>> {
     }
     fn on_arguments_delta(&mut self, delta: &str) {
         self.lock().unwrap().on_arguments_delta(delta);
+    }
+
+    fn on_response_output_kind(&mut self, kind: Option<&str>) {
+        self.lock()
+            .expect("shared pointer for LLM event handler is poisoned")
+            .on_response_output_kind(kind);
     }
 
     fn on_response_incomplete(&mut self, response: &Value) {

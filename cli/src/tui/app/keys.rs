@@ -754,7 +754,10 @@ impl App {
             // Even a mistaken /login <key> must not reach prompt history.
             if !learning
                 && !private_native
-                && !matches!(name.as_str(), "login" | "diff" | "jobs" | "btw" | "mcp")
+                && !matches!(
+                    name.as_str(),
+                    "login" | "diff" | "jobs" | "btw" | "mcp" | "advisor"
+                )
             {
                 self.remember(&text);
             }
