@@ -70,7 +70,7 @@ impl BuiltinModule for CodeModule {
             "@std/codemode",
             "Code mode",
             "Batch read-only project queries in a fresh JavaScript sandbox.",
-            false,
+            true,
         )
     }
 

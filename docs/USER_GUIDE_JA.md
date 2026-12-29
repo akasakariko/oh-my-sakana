@@ -344,18 +344,20 @@ enabled = true
 "@std/output-limit" = false
 ```
 
-### 読み取り専用のコードモード（既定は無効）
+### 読み取り専用のコードモード
 
-`~/.sakana/config.toml`（または `$SAKANA_HOME/config.toml`）のユーザー設定に
-次の項目を追加し、新しいセッションを開始します。無効にするには項目を削除するか
-`false` に戻します。プロジェクトの設定からは有効化できません。
+新しいセッションでは、`/plan` 以外でモデル用の `code` ツールを設定なしで使えます。
+無効にする場合は、`~/.sakana/config.toml`（または `$SAKANA_HOME/config.toml`）の
+ユーザー設定に次の項目を追加し、新しいセッションを開始してください。項目を削除すると
+既定の動作に戻ります。プロジェクト設定からは変更できません。書き込み用の
+`code_edit` は別のツールで、既定では無効です。
 
 ```toml
 [runtime.tool_activation.modules]
-"@std/codemode" = true
+"@std/codemode" = false
 ```
 
-スラッシュコマンドではなく、モデル用の `code` ツールが追加されます。
+スラッシュコマンドではなく、たとえば
 「code で src 直下の Rust ファイルを調べ、TODO を含む行数だけを集計して」
 のように依頼できます。ツールは JSON の `code` 文字列として JavaScript の
 非同期関数の本体を受け取ります。
@@ -373,7 +375,7 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
 `Promise.allSettled` による個別のエラー処理が可能です。成功時にモデルへ返すのは
 `text(value)` の出力と最後の戻り値だけです。通常の呼び出しでは状態を共有しません。
 
-同じセッションで中間結果を再利用するときだけ、たとえば
+モデルは同じセッションで中間結果を再利用するときだけ、たとえば
 `{"state":"use","code":"state.values = [2,4,6]"}`、
 次に `{"state":"use","code":"return Math.max(...state.values)"}` と指定します。
 保持されるのは `state` オブジェクトの内容（UTF-8 JSON で最大 8 KiB）のみです。

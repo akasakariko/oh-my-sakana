@@ -651,18 +651,22 @@ on compact JSON for each request's instructions, tools and input, plus the
 returned calls and final text. Paths and snapshot values affect these
 estimates. The script measures a fixed strategy without a live model.
 
-### Read-only code mode (opt-in)
+<a id="read-only-code-mode-opt-in"></a>
 
-In `~/.sakana/config.toml` (or `$SAKANA_HOME/config.toml`), add this to
-the global tool settings, then start a new session. Remove the entry or set
-it to `false` to disable it. Project config cannot enable it.
+### Read-only code mode
+
+New sessions offer the model the read-only `code` tool outside `/plan`; no
+setup or slash command is needed. To opt out, set the following in
+`~/.sakana/config.toml` (or `$SAKANA_HOME/config.toml`) and start a new
+session. Remove the entry to restore the default. Project config cannot
+override this choice. The independent `code_edit` tool remains off by default.
 
 ```toml
 [runtime.tool_activation.modules]
-"@std/codemode" = true
+"@std/codemode" = false
 ```
 
-This adds a model tool named `code`, not a slash command. Try asking OMS:
+Try asking OMS:
 “Use code to count TODOs in the Rust files immediately under src/; show
 only the counts.” The tool takes a JSON object with one `code` string, an
 async JavaScript function body. For example:
@@ -678,7 +682,8 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
 As in [Pi's codemode](https://github.com/earendil-works/pi/blob/01ff087bc6b839e10ddb984d2d59cb1ded8a0245/packages/coding-agent/docs/codemode.md),
 a fresh QuickJS guest can loop, filter and use `Promise.allSettled` to handle
 individual errors. Only `text(value)` and the final return value go back to
-the model on success. Ordinary calls carry no state. To opt in, pass
+the model on success. Ordinary calls carry no state. For a multi-step task,
+the model can request working data on an individual call by passing
 `{"state":"use","code":"state.values = [2,4,6]; return state.values.length"}`.
 A later `{"state":"use","code":"return Math.max(...state.values)"}` returns
 `6` without reloading those values. Only properties of the `state` object
@@ -764,8 +769,8 @@ sends data. See the [exact fields and privacy boundaries](TELEMETRY_PREVIEW.md).
 ### Local turn tracing (opt-in)
 
 Run the same read-only task in two new sessions, with the same model and
-unchanged files. For the first run leave Code Mode off; for the second enable
-[read-only Code Mode](#read-only-code-mode-opt-in) in your global config.
+unchanged files. For the first run explicitly disable [read-only Code Mode](#read-only-code-mode)
+in your global config; for the second remove that override.
 Enable tracing in each OMS process, for example:
 
 ```sh
