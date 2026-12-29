@@ -30,7 +30,7 @@ type AwayDraft = (String, Labels, bool);
 
 enum Paste {
     Text(String),
-    Image(Vec<u8>),
+    Image { number: usize, png: Vec<u8> },
 }
 
 /// A stashed prompt draft preserving text, cursor, undo history, collapsed
@@ -439,18 +439,23 @@ impl Composer {
         let number = self
             .pastes
             .iter()
-            .filter(|(_, p)| matches!(p, Paste::Image(_)))
+            .filter(|(_, p)| matches!(p, Paste::Image { .. }))
             .count()
             + 1;
-        self.insert_label(format!("[Image #{number}]"), Paste::Image(png));
+        self.insert_label(format!("[Image #{number}]"), Paste::Image { number, png });
     }
 
     /// Only live image labels, in the order the user sees them.
     pub fn images(&self) -> impl Iterator<Item = &[u8]> {
+        self.numbered_images().map(|(_, png)| png)
+    }
+
+    /// Original marker identity is independent of display and submission order.
+    pub(super) fn numbered_images(&self) -> impl Iterator<Item = (usize, &[u8])> {
         self.labels
             .iter()
             .filter_map(|&(_, index)| match &self.pastes[index].1 {
-                Paste::Image(png) => Some(png.as_slice()),
+                Paste::Image { number, png } => Some((*number, png.as_slice())),
                 Paste::Text(_) => None,
             })
     }
@@ -480,8 +485,8 @@ impl Composer {
             let (label, content) = &self.pastes[paste];
             out.push_str(match content {
                 Paste::Text(text) => text,
-                Paste::Image(_) if include_images => label,
-                Paste::Image(_) => "",
+                Paste::Image { .. } if include_images => label,
+                Paste::Image { .. } => "",
             });
             at = start + label.len();
         }
