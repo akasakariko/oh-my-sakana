@@ -65,9 +65,10 @@ const bridge = (() => {
         output += separator + clipped;
     }
     return Object.freeze({
-        async start(fn, editing) {
+        async start(fn, editing, raw) {
             try {
-                const value = await fn(tools, text);
+                const state = raw ? JSON.parse(raw) : undefined;
+                const value = state === undefined ? await fn(tools, text) : await fn(tools, text, state);
                 if (editing) {
                     if (typeof value?.path !== "string" || typeof value?.content !== "string")
                         throw new TypeError("code_edit must return {path,content}");
@@ -75,7 +76,19 @@ const bridge = (() => {
                     return;
                 }
                 if (value !== undefined) text(value);
-                result = {output, truncated};
+                if (state === undefined) {
+                    result = {output, truncated};
+                } else {
+                    // The host separately validates object shape, JSON and byte limits.
+                    const state_json = JSON.stringify(state, (_key, v) => {
+                        if (["function", "symbol", "undefined", "bigint"].includes(typeof v) ||
+                            (typeof v === "number" && !Number.isFinite(v)))
+                            throw new TypeError("code state requires JSON values");
+                        return v;
+                    });
+                    if (state_json.length > 8192) throw new Error("code state exceeds 8 KiB");
+                    result = {output, truncated, state_json};
+                }
             } catch (error) {
                 result = {error: clip(String(error), 1024)};
             }

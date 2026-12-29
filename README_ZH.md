@@ -186,14 +186,7 @@ oms exec "说明项目的测试目录结构" --json -o summary.md > events.jsonl
 
 ## 扩展与 Code Mode
 
-运行 `oms module list` 查看中间件及其加载状态。要让模型用 JavaScript 批量执行只读项目查询，请在**用户配置**（`~/.sakana/config.toml` 或 `$SAKANA_HOME/config.toml`）中启用 [Code Mode](docs/USER_GUIDE.md#read-only-code-mode-opt-in)，然后新建会话。
-
-```toml
-[runtime.tool_activation.modules]
-"@std/codemode" = true
-```
-
-启用后，模型可以在 `/plan` 以外使用 `code` 工具。它没有对应的 `/code` 命令。
+运行 `oms module list` 可以查看中间件及其加载状态。除 `/plan` 外，[只读 Code Mode](docs/USER_GUIDE.md#read-only-code-mode) 默认可用，无需配置。模型可以批量读取项目文件，也可以在同一会话中保留少量 JSON 结果供后续调用使用。普通调用仍然相互隔离；单独的写入工具 `code_edit` 默认关闭。没有 `/code` 命令。
 
 ## 文档
 
