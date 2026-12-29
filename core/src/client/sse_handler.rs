@@ -249,10 +249,6 @@ where
     // not execute them. Keep their original wire identity for this origin.
     fn finish_interrupted(&mut self) {
         let retained = self.interrupted_actions();
-        if retained.is_empty() {
-            self.output_items.clear(); // portable text alone suffices
-            return;
-        }
 
         let mut texts = BTreeMap::<usize, String>::new();
         for (n, &(index, start)) in self.text_runs.iter().enumerate() {
@@ -266,32 +262,46 @@ where
                 .push_str(&self.content[start..end]);
         }
 
-        let mut ordered = Vec::new();
+        let mut ordered = BTreeMap::new();
+        let mut has_done_only_text = false;
         for (i, item) in std::mem::take(&mut self.output_items) {
             let keep = match item["type"].as_str() {
                 Some("function_call" | "web_search_call" | "reasoning") => retained.contains(&i),
                 Some("message") if item_is_finished(&item) => {
-                    let matching = texts.get(&i).is_some_and(|s| message_has_text(&item, s));
-                    if matching {
-                        texts.remove(&i);
+                    let Some(text) = completed_message_text(&item) else {
+                        continue;
+                    };
+                    if let Some(visible) = texts.get(&i) {
+                        *visible == text
+                    } else {
+                        // Some providers send only a finished message item.
+                        // Preserve its validated text in both projections.
+                        texts.insert(i, text);
+                        has_done_only_text = true;
+                        true
                     }
-                    matching
                 }
                 _ => false,
             };
             if keep {
-                ordered.push((i, item));
+                ordered.insert(i, item);
             }
         }
-        for (i, text) in texts {
-            ordered.push((i, serde_json::json!({"role": "assistant", "content": text})));
+        if has_done_only_text {
+            // Keep aggregate portable content consistent with the ordered raw
+            // items, including text never delivered via a streaming delta.
+            self.content = texts.values().map(String::as_str).collect();
+        } else if retained.is_empty() {
+            // With only visible deltas and no action group, the existing
+            // portable text replay is sufficient.
+            return;
         }
-        ordered.sort_by_key(|(i, _)| *i);
-        self.output_items = ordered
-            .into_iter()
-            .map(|(_, item)| item)
-            .enumerate()
-            .collect();
+        for (i, text) in texts {
+            ordered
+                .entry(i)
+                .or_insert_with(|| serde_json::json!({"role": "assistant", "content": text}));
+        }
+        self.output_items = ordered;
     }
 
     /// Responses has no reasoning-to-action foreign key. Its ordered output
@@ -467,27 +477,22 @@ fn item_is_finished(item: &Value) -> bool {
     item.get("status").is_none_or(|s| s == "completed")
 }
 
-/// A completed message can carry phase/annotations. Keep it verbatim if its
-/// visible parts match the deltas; never let raw items hide partial text.
-fn message_has_text(item: &Value, mut text: &str) -> bool {
+/// Accept only public text/refusal parts of a completed assistant message.
+/// Empty or malformed items must not become raw replay or portable content.
+fn completed_message_text(item: &Value) -> Option<String> {
     if item["role"] != "assistant" {
-        return false;
+        return None;
     }
-    let Some(parts) = item["content"].as_array() else {
-        return false;
-    };
-    for part in parts {
+    let mut text = String::new();
+    for part in item["content"].as_array()? {
         let value = match part["type"].as_str() {
             Some("output_text") => &part["text"],
             Some("refusal") => &part["refusal"],
-            _ => return false,
+            _ => return None,
         };
-        let Some(tail) = value.as_str().and_then(|s| text.strip_prefix(s)) else {
-            return false;
-        };
-        text = tail;
+        text.push_str(value.as_str()?);
     }
-    text.is_empty()
+    (!text.is_empty()).then_some(text)
 }
 
 impl ToolCallAccum {
