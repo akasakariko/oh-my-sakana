@@ -42,15 +42,15 @@ fn handle(frame: &[u8], initialized: &mut bool) -> Option<Value> {
     let Ok(value) = serde_json::from_slice::<Value>(frame) else {
         return Some(error(&Value::Null, -32700, "Parse error"));
     };
-    let invalid = || Some(error(&Value::Null, -32600, "Invalid Request"));
-    if value["jsonrpc"] != "2.0" {
+    // Malformed envelopes can still have a detectable request id. Correlate
+    // the error without changing the parse-error or notification behavior.
+    let raw_id = value.get("id");
+    let id = raw_id.filter(|v| v.is_string() || v.is_i64() || v.is_u64() || v.is_null());
+    let invalid = || Some(error(id.unwrap_or(&Value::Null), -32600, "Invalid Request"));
+    if value["jsonrpc"] != "2.0" || (raw_id.is_some() && id.is_none()) {
         return invalid();
     }
 
-    let id = value.get("id");
-    if id.is_some_and(|v| !(v.is_string() || v.is_i64() || v.is_u64() || v.is_null())) {
-        return invalid();
-    }
     let Some(method) = value.get("method") else {
         // This prototype never issues requests to a client. Responses have
         // no pending request to fulfill and must not cause a response loop.
