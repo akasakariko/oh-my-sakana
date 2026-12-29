@@ -12,6 +12,9 @@ use super::protocol::{FunctionCall, ToolCall, Usage};
 pub struct StreamAccumulator<H> {
     handler: H,
     content: String,
+    // (output_index, starting byte in content) per run, not a second copy
+    // of every token. Used only when reconstructing an interrupted stream.
+    text_runs: Vec<(usize, usize)>,
     tool_calls: BTreeMap<usize, ToolCallAccum>,
     output_items: BTreeMap<usize, Value>,
     response_id: Option<String>,
@@ -29,6 +32,7 @@ where
         Self {
             handler,
             content: String::new(),
+            text_runs: Vec::new(),
             tool_calls: BTreeMap::new(),
             output_items: BTreeMap::new(),
             response_id: None,
@@ -94,6 +98,10 @@ where
             Some("response.output_text.delta" | "response.refusal.delta") => {
                 if let Some(text) = event.get("delta").and_then(Value::as_str) {
                     if !text.is_empty() {
+                        let index = event_index(&event);
+                        if self.text_runs.last().is_none_or(|&(i, _)| i != index) {
+                            self.text_runs.push((index, self.content.len()));
+                        }
                         self.content.push_str(text);
                         if self.handler.on_message_delta(text).is_err() {
                             return false;
@@ -222,9 +230,80 @@ where
     }
 
     /// Finish into the assembled reply (message + reported usage).
-    pub fn into_reply(self) -> Reply {
+    pub fn into_reply(mut self) -> Reply {
+        if !self.completed {
+            self.finish_interrupted();
+        }
         let usage = self.usage;
         Reply::from_parts(self.into_message(), usage)
+    }
+
+    // HTTP accepts a missing terminal event only on local cancellation. An
+    // added call (even with parseable arguments) is not a finished call.
+    // The engine pairs finished local calls with aborted results; it does
+    // not execute them. Keep their original wire identity for this origin.
+    fn finish_interrupted(&mut self) {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let started = std::mem::take(&mut self.tool_calls);
+        for (i, item) in &self.output_items {
+            if let Some(call) = ToolCallAccum::finished(item) {
+                self.tool_calls.insert(*i, call);
+            }
+        }
+        if self.tool_calls.is_empty() {
+            self.output_items.clear(); // portable text alone suffices
+            return;
+        }
+
+        let mut texts = BTreeMap::<usize, String>::new();
+        for (n, &(index, start)) in self.text_runs.iter().enumerate() {
+            let end = self
+                .text_runs
+                .get(n + 1)
+                .map_or(self.content.len(), |r| r.1);
+            texts
+                .entry(index)
+                .or_default()
+                .push_str(&self.content[start..end]);
+        }
+
+        let mut ordered = Vec::new();
+        for (i, item) in std::mem::take(&mut self.output_items) {
+            let keep = match item["type"].as_str() {
+                Some("function_call") => self.tool_calls.contains_key(&i),
+                // Responses orders reasoning with its following call(s); it
+                // supplies no reasoning-to-call foreign key. Do not move a
+                // reasoning item across an unfinished call to a later batch.
+                Some("reasoning") => {
+                    item_is_finished(&item)
+                        && started
+                            .range((Excluded(i), Unbounded))
+                            .next()
+                            .is_some_and(|(next, _)| self.tool_calls.contains_key(next))
+                }
+                Some("message") if item_is_finished(&item) => {
+                    let matching = texts.get(&i).is_some_and(|s| message_has_text(&item, s));
+                    if matching {
+                        texts.remove(&i);
+                    }
+                    matching
+                }
+                _ => false,
+            };
+            if keep {
+                ordered.push((i, item));
+            }
+        }
+        for (i, text) in texts {
+            ordered.push((i, serde_json::json!({"role": "assistant", "content": text})));
+        }
+        ordered.sort_by_key(|(i, _)| *i);
+        self.output_items = ordered
+            .into_iter()
+            .map(|(_, item)| item)
+            .enumerate()
+            .collect();
     }
 
     pub fn into_message(self) -> Message {
@@ -318,6 +397,57 @@ struct ToolCallAccum {
     id: String,
     name: String,
     arguments: String,
+}
+
+fn item_is_finished(item: &Value) -> bool {
+    item.get("status").is_none_or(|s| s == "completed")
+}
+
+/// A completed message can carry phase/annotations. Keep it verbatim if its
+/// visible parts match the deltas; never let raw items hide partial text.
+fn message_has_text(item: &Value, mut text: &str) -> bool {
+    if item["role"] != "assistant" {
+        return false;
+    }
+    let Some(parts) = item["content"].as_array() else {
+        return false;
+    };
+    for part in parts {
+        let value = match part["type"].as_str() {
+            Some("output_text") => &part["text"],
+            Some("refusal") => &part["refusal"],
+            _ => return false,
+        };
+        let Some(tail) = value.as_str().and_then(|s| text.strip_prefix(s)) else {
+            return false;
+        };
+        text = tail;
+    }
+    text.is_empty()
+}
+
+impl ToolCallAccum {
+    /// An added call or parseable argument prefix is not proof of completion.
+    /// Accept the final item itself, never mutable deltas from the same index.
+    fn finished(item: &Value) -> Option<Self> {
+        if item["type"] != "function_call" || !item_is_finished(item) {
+            return None;
+        }
+        let id = item["call_id"].as_str()?;
+        let name = item["name"].as_str()?;
+        let arguments = item["arguments"].as_str()?;
+        if id.trim().is_empty()
+            || name.trim().is_empty()
+            || !serde_json::from_str::<Value>(arguments).ok()?.is_object()
+        {
+            return None;
+        }
+        Some(Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -452,12 +582,36 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_stream_keeps_only_visible_text_without_a_finished_call() {
+        let mut acc = StreamAccumulator::new(NullHandler);
+        acc.ingest(r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"orphan"}}"#);
+        acc.ingest(r#"data: {"type":"response.output_text.delta","delta":"visible"}"#);
+        // Even syntactically valid JSON can still be only a prefix.
+        acc.ingest(r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":"read_file","call_id":"partial"}}"#);
+        acc.ingest(r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}"#);
+        acc.ingest(r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","status":"incomplete","name":"read_file","call_id":"not-done","arguments":"{}"}}"#);
+        let reply = acc.into_reply();
+        assert!(reply.usage().is_none());
+        assert!(reply.message().tool_calls.is_none());
+        assert_eq!(
+            reply.message().to_response_items(),
+            [serde_json::json!({"role": "assistant", "content": "visible"})]
+        );
+    }
+
+    #[test]
     fn ingest_keeps_parallel_tool_calls_separate_by_index() {
         let mut acc = StreamAccumulator::new(NullHandler);
         acc.ingest(r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"a","name":"read_file","arguments":"{}"}}"#);
         acc.ingest(r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"b","name":"bash","arguments":"{}"}}"#);
 
-        let calls = acc.into_message().tool_calls.unwrap();
+        assert!(acc.ingest(
+            r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}}}"#,
+        ));
+        let reply = acc.into_reply();
+        assert_eq!(reply.usage().unwrap().total_tokens, 12);
+        assert_eq!(reply.message().response_items.len(), 2);
+        let calls = reply.message().tool_calls.as_ref().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].id, "a");
         assert_eq!(calls[1].id, "b");
