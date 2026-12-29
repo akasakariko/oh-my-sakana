@@ -1301,7 +1301,7 @@ impl Conversation {
             );
             let cancel = CancellationToken::new();
             let _guard = cancel.clone().drop_guard();
-            let args = ToolArgs::new(
+            let mut args = ToolArgs::new(
                 &arguments,
                 agent.cwd(),
                 agent.policy(),
@@ -1309,6 +1309,7 @@ impl Conversation {
                 Arc::clone(&agent),
                 &session.id,
             )?;
+            args.explicit_shell_result = true;
             // In particular a timeout error can contain raw captured output. Never
             // put that on the display via an unredacted error string.
             let mut result = crate::tools::builtins::USER_SHELL

@@ -117,7 +117,9 @@ mod tests {
     use crate::tools::tooldefs::{ToolArgs, ToolOutput};
 
     async fn bash(args: ToolArgs) -> anyhow::Result<ToolOutput> {
-        super::bash(args).await.map(|result| result.tool)
+        super::bash(args)
+            .await
+            .map(super::NativeShellOutput::into_legacy_tool)
     }
 
     #[tokio::test]

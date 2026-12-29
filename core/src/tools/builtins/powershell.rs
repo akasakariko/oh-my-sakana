@@ -135,7 +135,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     async fn powershell(args: ToolArgs) -> anyhow::Result<ToolOutput> {
-        super::powershell(args).await.map(|result| result.tool)
+        super::powershell(args)
+            .await
+            .map(super::NativeShellOutput::into_legacy_tool)
     }
 
     #[tokio::test]

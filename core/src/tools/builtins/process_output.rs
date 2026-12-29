@@ -64,22 +64,32 @@ impl NativeShellOutput {
         stdout: CappedCapture,
         stderr: CappedCapture,
     ) -> Self {
-        // Preserve the result shape and transcript header used by both shells.
-        let wire_code = code.unwrap_or(-1);
+        // Retain the exact OS observation. A signal is not a numeric exit.
         Self {
             code,
             tool: ToolOutput {
                 output: format!(
-                    "exit code {wire_code}\nelapsed {:.1}s\n{}{}",
+                    "elapsed {:.1}s\n{}{}",
                     elapsed.as_secs_f64(),
                     stdout.render("stdout"),
                     stderr.render("stderr"),
                 ),
-                exit_code: Some(wire_code),
+                exit_code: code,
                 used: Vec::new(),
                 images: Vec::new(),
             },
         }
+    }
+
+    /// Legacy model tools keep their existing non-null metadata and text header.
+    /// This presentation is not the source of a user command's exit status.
+    pub(crate) fn into_legacy_tool(mut self) -> ToolOutput {
+        let wire_code = self.code.unwrap_or(-1);
+        self.tool
+            .output
+            .insert_str(0, &format!("exit code {wire_code}\n"));
+        self.tool.exit_code = Some(wire_code);
+        self.tool
     }
 }
 
@@ -208,8 +218,11 @@ mod tests {
                 CappedCapture::default(),
             );
             assert_eq!(result.code, code);
-            assert_eq!(result.tool.exit_code, Some(-1));
-            assert!(result.tool.output.starts_with("exit code -1\n"));
+            assert_eq!(result.tool.exit_code, code);
+            assert!(!result.tool.output.starts_with("exit code"));
+            let legacy = result.into_legacy_tool();
+            assert_eq!(legacy.exit_code, Some(-1));
+            assert!(legacy.output.starts_with("exit code -1\n"));
         }
     }
 
