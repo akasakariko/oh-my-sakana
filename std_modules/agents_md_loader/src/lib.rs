@@ -1,18 +1,5 @@
-//! AGENTS.md loader middleware.
-//!
-//! A Sakana Code WASM middleware component (`sakanacode:middleware` world) that runs at the
-//! `model.before_call` hook. On each turn it looks for an `AGENTS.md` file in
-//! the project working directory (`event.runtime.cwd`) and, if present and
-//! non-empty, appends its contents to the existing base system prompt via
-//! `model.system.replace`. This keeps the project instructions in the leading
-//! system message instead of adding them as a detached context block.
-//!
-//! Security / capability notes:
-//! - The module only *reads* one file at a known path under the cwd.
-//! - Reading requires the host to link WASI (`links.wasi = true` in the
-//!   manifest) and to preopen the project cwd read-only. The host mounts the
-//!   cwd at the exact path handed to us via `event.runtime.cwd`, so we can open
-//!   `{cwd}/AGENTS.md` directly.
+//! Append host-selected project instructions to the base system prompt.
+//! The embedded module receives only text, not filesystem authority.
 
 #[rustfmt::skip]
 #[allow(warnings)]
@@ -23,9 +10,6 @@ use bindings::Guest;
 use protocol::{MiddlewareEventEnvelope, MiddlewareEventPayload};
 use sakanacode_sdk::middleware as protocol;
 use serde_json::{json, Value};
-
-/// The file we look for, relative to the project cwd.
-const AGENTS_FILE: &str = "AGENTS.md";
 
 struct Component;
 
@@ -71,30 +55,6 @@ fn handle_inner(event_json: &str) -> String {
         return empty_response(&event.invocation_id);
     };
 
-    let cwd = event.runtime.cwd.trim_end_matches('/');
-    if cwd.is_empty() {
-        host::log(
-            "debug",
-            "agents_md_loader: no cwd in runtime context; skipping",
-        );
-        return empty_response(&event.invocation_id);
-    }
-
-    let path = format!("{cwd}/{AGENTS_FILE}");
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(_) => {
-            // Missing file (or no read access) is the common, non-error case.
-            host::log("debug", &format!("agents_md_loader: no readable {path}"));
-            return empty_response(&event.invocation_id);
-        }
-    };
-
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return empty_response(&event.invocation_id);
-    }
-
     let existing_system_prompt = payload
         .messages
         .iter()
@@ -102,26 +62,61 @@ fn handle_inner(event_json: &str) -> String {
         .and_then(|message| message.content.as_deref())
         .unwrap_or("");
 
-    let agents_section = format!(
-        "The following project-specific instructions come from the workspace's AGENTS.md file:\n\n{trimmed}"
-    );
-    let replacement = append_section(existing_system_prompt, &agents_section);
-
-    host::log(
-        "info",
-        &format!(
-            "agents_md_loader: adding {} bytes from {path} to the base system prompt",
-            trimmed.len()
-        ),
-    );
-
-    response(
-        &event.invocation_id,
-        vec![json!({
-            "type": "model.system.replace",
-            "content": replacement,
-        })],
-    )
+    let parents = event.state.get("parents").and_then(Value::as_array);
+    let local = event.state.get("local").and_then(Value::as_str);
+    let rules: Vec<_> = parents
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(local)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    let mut selected = Vec::new();
+    let mut remaining = event.limits.max_output_bytes as usize;
+    // Fit the serialized result, not only the raw text (newlines and quotes
+    // can expand). Take a nearest-first suffix, then render it root first.
+    let single =
+        "The following project-specific instructions come from the workspace's AGENTS.md file:";
+    let nested = "Project-specific AGENTS.md instructions, from checkout root to working directory. More specific instructions come last and take precedence:";
+    let header = if parents.is_some_and(|p| !p.is_empty()) {
+        nested
+    } else {
+        single
+    };
+    let prefix = append_section(existing_system_prompt, header);
+    let action = |content: &str| {
+        response(
+            &event.invocation_id,
+            vec![json!({
+                "type": "model.system.replace", "content": content
+            })],
+        )
+    };
+    remaining = remaining.saturating_sub(action(&prefix).len());
+    for rule in rules.into_iter().rev() {
+        // A JSON string's surrounding quotes are already in the response;
+        // the two newlines between sections occupy four serialized bytes.
+        let bytes = serde_json::to_string(rule).unwrap().len() + 2;
+        if bytes <= remaining {
+            remaining -= bytes;
+            selected.push(rule);
+        } else {
+            host::log(
+                "warn",
+                "agents_md_loader: instruction exceeds remaining prompt budget",
+            );
+        }
+    }
+    if selected.is_empty() {
+        return empty_response(&event.invocation_id);
+    }
+    let mut prompt = prefix;
+    for rule in selected.into_iter().rev() {
+        prompt.push_str("\n\n");
+        prompt.push_str(rule);
+    }
+    action(&prompt)
 }
 
 fn append_section(existing_system_prompt: &str, section: &str) -> String {

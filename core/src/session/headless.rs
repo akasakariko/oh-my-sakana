@@ -63,6 +63,7 @@ impl SessionSidecars {
 pub struct HeadlessResume {
     id: String,
     project: PathBuf,
+    parents: Arc<[String]>,
     files: SessionSidecars,
     transcript: Transcript,
     history: Vec<Message>,
@@ -79,7 +80,7 @@ impl HeadlessResume {
     /// fail closed without opening an engine or changing the source session.
     pub fn open(cwd: &Path, id: &str, catalog_ref: &str) -> Result<Self> {
         let project = cwd.canonicalize()?;
-        trusted_repos::ensure_trusted(&project, id)?;
+        let parents = trusted_repos::ensure_trusted(&project, id)?;
         let (transcript, text, state, dir) = Transcript::existing(&project, id)?;
         // A syntactically valid final object is still unsafe to append to if
         // the previous writer did not finish its newline.
@@ -103,6 +104,7 @@ impl HeadlessResume {
         Ok(Self {
             id: id.to_owned(),
             project,
+            parents,
             files: SessionSidecars {
                 dir: Arc::new(dir),
                 id: id.to_owned(),
@@ -113,6 +115,10 @@ impl HeadlessResume {
             state,
             observed,
         })
+    }
+
+    pub(super) fn approved_parents(&self) -> Arc<[String]> {
+        Arc::clone(&self.parents)
     }
 
     /// Keep sidecar I/O in the same directory as the acquired writer.

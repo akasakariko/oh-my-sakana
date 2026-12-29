@@ -517,7 +517,7 @@ fn prompt_trust(cwd: &Path, signature: &str) -> Result<()> {
     let mut stderr = io::stderr().lock();
     writeln!(
         stderr,
-        "Sakana Code may behave in ways you do not intend because of this directory's settings (such as AGENTS.md).\nTrust the contents of {}? [y/N]",
+        "Sakana Code may behave in ways you do not intend because of workspace settings (including AGENTS.md files from the checkout root to this directory).\nTrust the contents applicable to {}? [y/N]",
         cwd.display()
     )?;
     stderr.flush()?;

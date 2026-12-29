@@ -552,8 +552,25 @@ impl Conversation {
     /// repository-specific prompts the user has not trusted yet.
     pub fn spawn(agent_state: AgentState) -> Result<Self, OpenSessionError> {
         let id = transcript::new_session_id();
-        trusted_repos::ensure_trusted(agent_state.cwd(), &id)?;
-        Ok(Self::spawn_with_id(id, agent_state))
+        let parents = trusted_repos::ensure_trusted(agent_state.cwd(), &id)?;
+        Ok(Self::spawn_with_id(
+            id,
+            agent_state.with_approved_parents(parents),
+        ))
+    }
+
+    /// Ordinary headless runs historically opt into cwd-local rules without
+    /// a prompt. Do not extend that implicit grant to a surrounding checkout.
+    ///
+    /// # Errors
+    /// A new or changed inherited rule requires interactive approval.
+    pub fn spawn_headless(agent: AgentState) -> Result<Self, OpenSessionError> {
+        let id = transcript::new_session_id();
+        let parents = trusted_repos::headless_parents(agent.cwd(), &id)?;
+        Ok(Self::spawn_with_id(
+            id,
+            agent.with_approved_parents(parents),
+        ))
     }
 
     /// Dedicated idle native swarm host. There is no ordinary engine loop,
@@ -633,8 +650,8 @@ impl Conversation {
     /// [`OpenSessionError::TrustRequired`] when the project carries
     /// repository-specific prompts the user has not trusted yet.
     pub fn resume(session_id: &str, agent_state: AgentState) -> Result<Self, OpenSessionError> {
-        trusted_repos::ensure_trusted(agent_state.cwd(), session_id)?;
-        Self::resume_unchecked(session_id, agent_state)
+        let parents = trusted_repos::ensure_trusted(agent_state.cwd(), session_id)?;
+        Self::resume_unchecked(session_id, agent_state.with_approved_parents(parents))
     }
 
     /// Resume without checking repository prompt trust.
@@ -674,7 +691,8 @@ impl Conversation {
         saved: super::HeadlessResume,
         agent_state: AgentState,
     ) -> anyhow::Result<Self> {
-        let (agent, engine, rx) = Self::prepare_agent(agent_state)?;
+        let (agent, engine, rx) =
+            Self::prepare_agent(agent_state.with_approved_parents(saved.approved_parents()))?;
         let session = saved.into_session(agent)?;
         Ok(Self::launch(session, engine, rx))
     }
@@ -740,7 +758,9 @@ impl Conversation {
             current.agent_state.cwd() == agent_state.cwd(),
             "the project changed"
         );
-        let (agent, engine, rx) = Self::prepare_agent(agent_state)?;
+        let (agent, engine, rx) = Self::prepare_agent(agent_state.with_approved_parents(
+            Arc::clone(&current.agent_state.middleware_host().agents_parents),
+        ))?;
         // Publication to the session index is required, not best-effort:
         // an unqualified cold resume must target exactly the committed model.
         let store = agent
@@ -939,7 +959,9 @@ impl Conversation {
         } else {
             None
         };
-        let (agent, engine, rx_event) = Self::prepare_agent(agent_state)?;
+        let (agent, engine, rx_event) = Self::prepare_agent(agent_state.with_approved_parents(
+            Arc::clone(&current.agent_state.middleware_host().agents_parents),
+        ))?;
         let handoff = Self::prepare_agent_handoff(current, agent, saved)?;
         // Keep the locked writer throughout. A general SDK handoff can
         // additionally take the old engine's final history and pending input.
@@ -970,8 +992,14 @@ impl Conversation {
             "Plan is unavailable for this session profile"
         );
         let history = self.saved_mode_history(&current)?;
-        let (agent, engine, rx_event) =
-            Self::prepare_agent(current.agent_state.planner_for_current_session())?;
+        let (agent, engine, rx_event) = Self::prepare_agent(
+            current
+                .agent_state
+                .planner_for_current_session()
+                .with_approved_parents(Arc::clone(
+                    &current.agent_state.middleware_host().agents_parents,
+                )),
+        )?;
         let handoff = Self::prepare_agent_handoff(current, agent, Some(history))?;
         // The handoff holds an Arc to the current session and locked writer.
         // All fallible checks precede shutdown; the writer is never reopened.
@@ -1055,7 +1083,9 @@ impl Conversation {
         // transcript appends before taking the checkpoint.
         current.wait_task().await;
         current.verify_plan_transcript()?;
-        let (agent, engine, rx_event) = Self::prepare_agent(agent_state)?;
+        let (agent, engine, rx_event) = Self::prepare_agent(agent_state.with_approved_parents(
+            Arc::clone(&current.agent_state.middleware_host().agents_parents),
+        ))?;
         let session = if fresh {
             let new = Session::new(transcript::new_session_id(), agent);
             new.transcript

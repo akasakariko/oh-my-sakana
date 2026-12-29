@@ -577,6 +577,11 @@ impl AgentState {
         self
     }
 
+    pub(crate) fn with_approved_parents(mut self, parents: Arc<[String]>) -> Self {
+        Arc::make_mut(&mut self.middleware_host).agents_parents = parents;
+        self
+    }
+
     pub(crate) fn refresh_middleware_host(mut self) -> Self {
         self.middleware_host = Arc::new(self.middleware_host.fresh());
         self

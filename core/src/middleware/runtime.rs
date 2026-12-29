@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use super::apply::SessionContinuation;
 use super::apply::{
@@ -164,6 +164,8 @@ pub struct MiddlewareHost {
     enabled: bool,
     activation: BTreeMap<String, bool>,
     roots: Vec<PathBuf>,
+    pub(crate) agents_parents: Arc<[String]>,
+    instruction_dir: Option<Arc<Path>>,
     state: Mutex<MiddlewareState>,
     pinned: OnceLock<SessionSidecars>,
     /// Scoped like `state`: sub-agents share both.
@@ -198,6 +200,12 @@ impl MiddlewareHost {
             enabled: config.enabled,
             activation: config.module_activation_flags.clone(),
             roots,
+            agents_parents: Arc::default(),
+            instruction_dir: if config.enabled {
+                cwd.canonicalize().ok().map(Arc::from)
+            } else {
+                None
+            },
             state: Mutex::new(BTreeMap::new()),
             pinned: OnceLock::new(),
             compactions: AtomicU64::new(0),
@@ -213,6 +221,8 @@ impl MiddlewareHost {
             enabled: self.enabled,
             activation: self.activation.clone(),
             roots: self.roots.clone(),
+            agents_parents: Arc::clone(&self.agents_parents),
+            instruction_dir: self.instruction_dir.clone(),
             state: Mutex::new(BTreeMap::new()),
             pinned: OnceLock::new(),
             compactions: AtomicU64::new(0),
@@ -693,6 +703,15 @@ impl MiddlewareHost {
             .iter()
             .filter(|imp| self.activation.get(imp.id()).copied().unwrap_or(true))
             .cloned()
+            .map(|mut imp| {
+                if let MiddlewareImpl::Wasm(module) = &mut imp {
+                    module.bind_project_instructions(
+                        self.instruction_dir.as_ref(),
+                        &self.agents_parents,
+                    );
+                }
+                imp
+            })
             .collect();
         let context = MiddlewareContext {
             cwd: self.cwd.display().to_string(),
@@ -733,6 +752,15 @@ impl MiddlewareHost {
             .iter()
             .filter(|imp| self.activation.get(imp.id()).copied().unwrap_or(true))
             .cloned()
+            .map(|mut imp| {
+                if let MiddlewareImpl::Wasm(module) = &mut imp {
+                    module.bind_project_instructions(
+                        self.instruction_dir.as_ref(),
+                        &self.agents_parents,
+                    );
+                }
+                imp
+            })
             .collect()
     }
 
@@ -755,6 +783,8 @@ impl Clone for MiddlewareHost {
             enabled: self.enabled,
             activation: self.activation.clone(),
             roots: self.roots.clone(),
+            agents_parents: Arc::clone(&self.agents_parents),
+            instruction_dir: self.instruction_dir.clone(),
             state: Mutex::new(self.state_snapshot()),
             pinned: self.pinned.clone(),
             compactions: AtomicU64::new(self.compaction_count()),
@@ -1010,7 +1040,12 @@ mod tests {
             .iter()
             .find(|module| module.locator() == "embedded:agents_md_loader.wasm")
             .unwrap();
-        let component = WasmImpl::embedded(module.manifest().unwrap(), module.wasm()).unwrap();
+        let mut component = WasmImpl::embedded(module.manifest().unwrap(), module.wasm()).unwrap();
+        let parents: Arc<[_]> = crate::project_instructions::inherited(cwd)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        component.bind_project_instructions(Some(&Arc::from(cwd)), &parents);
         let handlers = [MiddlewareImpl::Wasm(component)];
         let turn = MiddlewareTurnContext {
             client: Cow::Owned(LlmClient::new_null()),

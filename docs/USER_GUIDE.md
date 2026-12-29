@@ -230,7 +230,12 @@ build and test commands, and contribution conventions. Normal tool permissions
 apply. In read-only mode the model is asked to show a draft instead.
 
 Review the file before committing it. The built-in instructions loader includes
-it on subsequent model calls. Use `/learn` to propose individual rules later.
+it on subsequent model calls. Inside a Git checkout, the loader also includes
+approved `AGENTS.md` files from the nearest checkout root down to that directory.
+More specific rules come last. A linked worktree uses its own files, not the
+primary checkout's. Outside Git, only the current directory is considered.
+Editing a parent rule requires approval on the next session; the current
+session keeps the parent text it approved. Use `/learn` to propose rules later.
 
 ### Session goals (OMS)
 

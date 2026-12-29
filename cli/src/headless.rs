@@ -214,7 +214,7 @@ pub async fn run(
         } else if mcp_enabled {
             Conversation::spawn(agent)?
         } else {
-            Conversation::spawn_unchecked(agent)
+            Conversation::spawn_headless(agent)?
         };
         let log = EventLog::beside(convo.transcript_path());
         (convo, log)

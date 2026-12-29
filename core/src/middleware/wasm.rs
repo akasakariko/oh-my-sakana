@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use semver::Version;
@@ -213,6 +213,7 @@ fn embedded_skips_preopens(source: &str) -> bool {
     matches!(
         source,
         "embedded:base_system_prompt.wasm"
+            | "embedded:agents_md_loader.wasm"
             | "embedded:output_limit.wasm"
             | "embedded:session_title.wasm"
     )
@@ -246,6 +247,7 @@ pub struct Impl {
     parameter_overrides: BTreeMap<String, toml::Value>,
     parameters_json: Arc<str>,
     compiled: Arc<CompiledMiddleware>,
+    instruction_scope: Option<(Arc<Path>, Arc<[String]>)>,
 }
 
 impl Impl {
@@ -260,12 +262,30 @@ impl Impl {
             manifest: Arc::new(manifest),
             parameter_overrides: overrides,
             parameters_json,
+            instruction_scope: None,
             compiled: Arc::new(CompiledMiddleware::EmbeddedLazy {
                 wasm: bytes,
                 links,
                 pre: OnceLock::new(),
             }),
         })
+    }
+
+    fn is_project_instruction_loader(&self) -> bool {
+        matches!(
+            self.compiled.as_ref(),
+            CompiledMiddleware::EmbeddedLazy { .. }
+        ) && self.manifest.source() == "embedded:agents_md_loader.wasm"
+    }
+
+    pub(super) fn bind_project_instructions(
+        &mut self,
+        directory: Option<&Arc<Path>>,
+        parents: &Arc<[String]>,
+    ) {
+        if self.is_project_instruction_loader() {
+            self.instruction_scope = directory.map(|dir| (Arc::clone(dir), Arc::clone(parents)));
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -323,6 +343,7 @@ impl Impl {
             manifest: Arc::new(manifest),
             parameter_overrides: overrides,
             parameters_json,
+            instruction_scope: None,
             compiled: Arc::new(CompiledMiddleware::Eager(pre)),
         })
     }
@@ -434,7 +455,7 @@ impl Impl {
     ) -> Vec<MiddlewareAction> {
         let manifest = self.manifest();
         let module_id = manifest.name();
-        let envelope = self.make_envelope(
+        let mut envelope = self.make_envelope(
             module_id,
             point,
             turn_context,
@@ -442,6 +463,20 @@ impl Impl {
             manifest.to_limits(),
             state,
         );
+
+        if self.is_project_instruction_loader() {
+            // Ignore saved/plugin state even if no instruction directory could
+            // be bound. Only a host-provenanced snapshot can supply parents.
+            envelope.state =
+                self.instruction_scope
+                    .as_ref()
+                    .map_or(Value::Null, |(cwd, parents)| {
+                        let local = crate::project_instructions::contents(
+                            &cwd.join(crate::project_instructions::NAME),
+                        );
+                        serde_json::json!({"parents": parents.as_ref(), "local": local})
+                    });
+        }
 
         let event_json = serde_json::to_string(&envelope)
             .expect("MiddlewareEventEnvelope must always be serializable");

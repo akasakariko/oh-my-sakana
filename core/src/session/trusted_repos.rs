@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use glob::glob;
 use sha2::{Digest, Sha256};
@@ -29,7 +29,10 @@ static USER_TRUSTED_REPOS: LazyLock<RwLock<BTreeSet<String>>> = LazyLock::new(||
 /// Fail unless the repository-specific prompts under `cwd` are trusted.
 ///
 /// A project without any prompt file needs no consent and always passes.
-pub fn ensure_trusted(cwd: &Path, session_id: &str) -> Result<(), OpenSessionError> {
+pub(super) fn ensure_trusted(
+    cwd: &Path,
+    session_id: &str,
+) -> Result<Arc<[String]>, OpenSessionError> {
     ensure_trusted_with(cwd, session_id, is_signature_trusted)
 }
 
@@ -37,12 +40,39 @@ fn ensure_trusted_with(
     cwd: &Path,
     session_id: &str,
     is_trusted: impl Fn(&str) -> bool,
-) -> Result<(), OpenSessionError> {
-    let Some(signature) = repo_signature(cwd) else {
-        return Ok(());
+) -> Result<Arc<[String]>, OpenSessionError> {
+    approve_parents(
+        cwd,
+        session_id,
+        crate::project_instructions::inherited(cwd),
+        is_trusted,
+    )
+}
+
+/// Preserve the implicit *cwd-only* contract of a fresh headless run. Capture
+/// once: the same bytes checked here are the ones bound to the new session.
+pub(super) fn headless_parents(
+    cwd: &Path,
+    session_id: &str,
+) -> Result<Arc<[String]>, OpenSessionError> {
+    let parents = crate::project_instructions::inherited(cwd);
+    if parents.is_empty() {
+        return Ok(Arc::default());
+    }
+    approve_parents(cwd, session_id, parents, is_signature_trusted)
+}
+
+fn approve_parents(
+    cwd: &Path,
+    session_id: &str,
+    parents: Vec<(PathBuf, String)>,
+    is_trusted: impl Fn(&str) -> bool,
+) -> Result<Arc<[String]>, OpenSessionError> {
+    let Some(signature) = signature_with_parents(cwd, &parents) else {
+        return Ok(Arc::default());
     };
     if is_trusted(&signature) {
-        return Ok(());
+        return Ok(parents.into_iter().map(|(_, text)| text).collect());
     }
     Err(OpenSessionError::TrustRequired {
         session_id: session_id.to_owned(),
@@ -94,7 +124,12 @@ fn is_signature_trusted(signature: &str) -> bool {
 /// Returns `None` when the project has no prompt file. The signature is
 /// `"{path}\t{hash}"`, where the hash covers the files' contents concatenated
 /// in path order.
+#[cfg(test)]
 fn repo_signature(cwd: &Path) -> Option<String> {
+    signature_with_parents(cwd, &crate::project_instructions::inherited(cwd))
+}
+
+fn signature_with_parents(cwd: &Path, parents: &[(PathBuf, String)]) -> Option<String> {
     // Canonicalize so `.`, `..`, and symlinks to the same project produce one
     // signature instead of asking the user again.
     let cwd = std::fs::canonicalize(cwd).ok()?;
@@ -102,16 +137,38 @@ fn repo_signature(cwd: &Path) -> Option<String> {
     let mut hasher = Sha256::new();
     let mut found = false;
     for path in paths {
-        match std::fs::read(&path) {
-            Ok(bytes) => {
+        let bytes = if path == cwd.join(crate::project_instructions::NAME) {
+            use std::io::Read as _;
+            crate::project_instructions::open_rule(&path).and_then(|mut f| {
+                let mut bytes = Vec::new();
+                f.read_to_end(&mut bytes).ok().map(|_| bytes)
+            })
+        } else {
+            std::fs::read(&path).ok()
+        };
+        match bytes {
+            Some(bytes) => {
                 hasher.update(bytes);
                 found = true;
             }
-            Err(error) => log::warn!(
-                "sakanacode: can't read repository prompt {}: {error}",
-                path.display()
-            ),
+            None => log::debug!("not a readable repository prompt: {}", path.display()),
         }
+    }
+    if !parents.is_empty() {
+        // Preserve existing cwd-only approvals; inherited content has a
+        // separate domain and explicit file boundaries (including location).
+        let local = hasher.finalize();
+        hasher = Sha256::new();
+        hasher.update(b"oms/inherited-instructions/v1\0");
+        hasher.update(local);
+        for (path, body) in parents {
+            let path = path.as_os_str().as_encoded_bytes();
+            for field in [path, body.as_bytes()] {
+                hasher.update((field.len() as u64).to_le_bytes());
+                hasher.update(field);
+            }
+        }
+        found = true;
     }
     found.then(|| format!("{}\t{:x}", cwd.display(), hasher.finalize()))
 }
@@ -239,6 +296,25 @@ mod tests {
         assert!(
             ensure_trusted_with(dir.path(), "s1", |candidate| { candidate == signature }).is_ok()
         );
+    }
+
+    #[test]
+    fn position_and_contents_of_inherited_files_require_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let leaf = root.join("pkg/app");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        assert!(ensure_trusted_with(&leaf, "s", |_| false).is_ok());
+        std::fs::write(root.join("AGENTS.md"), "inherited").unwrap();
+        let sig = repo_signature(&leaf).unwrap();
+        let accepted = ensure_trusted_with(&leaf, "s", |candidate| candidate == sig).unwrap();
+        assert_eq!(accepted.as_ref(), ["inherited"]);
+        std::fs::rename(root.join("AGENTS.md"), root.join("pkg/AGENTS.md")).unwrap();
+        assert!(ensure_trusted_with(&leaf, "s", |candidate| candidate == sig).is_err());
+        // Bare mode must refuse before loading global configuration.
+        let error = crate::bare::verify_startup(&leaf).unwrap_err().to_string();
+        assert!(error.contains("inherited AGENTS.md"), "{error}");
     }
 
     #[test]
