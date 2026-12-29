@@ -10,7 +10,7 @@ from http.server import ThreadingHTTPServer
 
 sys.dont_write_bytecode = True
 from anthropic_provider import DIRECT, MODEL, NATIVE_ALT, OFFICIAL_KEY, ROW, Claude
-from login_picker import terminal, visible
+from login_picker import _AltGrid, terminal, visible
 from provider_presets import Loopback, ephemeral_tls
 
 RUNS = {"good": 0, "bad": 7}
@@ -147,11 +147,30 @@ def run(binary, root, server):
             if b"observed-continue-on-first" in p.read_bytes()]
     [session] = logs
     before = len(server.posts)
-    with terminal(binary, env, work, *opts, "resume", session.stem) as (_, see, _, submit, _):
+    with terminal(binary, env, work, *opts, "resume", session.stem) as (_, see, _, submit, stream):
         see("observed-continue-on-first")
         turn(submit, see, "resume second")
         submit("/model anthropic/" + MODEL)
-        see("the history is not a closed public text or supported tool exchange")
+        before_enter = see._mark_grid()
+        try:
+            see("the history is not a closed public text or supported tool exchange")
+        except AssertionError as exc:
+            # This exact resumed PTY uses only synthetic prompts and data.
+            # Observe the existing interaction; don't wait longer or send
+            # the command again. Distinguish busy/refused/switched and a
+            # frame matcher miss; don't dump inputs, raw wire or credentials.
+            after = _AltGrid()
+            after.feed(bytes(stream))
+            def status_rows(grid):
+                return [text[:220] for row in sorted(grid.rows)
+                        if (text := grid.row_bytes(row).decode(errors="replace").strip())
+                        and text.startswith(("· ", "Working", "Finished", "Interrupted", "› ",
+                                             "Error", "Failed", "Thinking", "Busy"))]
+            details = {"before_enter": status_rows(before_enter), "after_timeout": status_rows(after),
+                       "alternate": after.active, "saved_model": model(),
+                       "fixture_requests_before": before, "fixture_requests_now": len(server.posts),
+                       "fixture_error_count": len(server.errors)}
+            raise AssertionError(("expected closed-history refusal", str(exc), details)) from exc
         assert model() == NATIVE_ALT
     assert len(server.posts) == before + 1
     assert [p[0] for p in server.posts] == [MODEL] * 4 + [NATIVE_ALT, MODEL, NATIVE_ALT]
