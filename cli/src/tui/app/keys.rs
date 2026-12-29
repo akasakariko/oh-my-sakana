@@ -122,6 +122,7 @@ impl App {
             Default::default()
         };
         if origin.missed_input {
+            self.shell_confirmation = None;
             self.composer.end_paste_repeat();
         }
         self.on_input(ev, read_size, origin.bracketed);
@@ -133,6 +134,33 @@ impl App {
         read_size: impl FnOnce() -> Option<(u16, u16)>,
         bracketed: bool,
     ) {
+        // In an unbracketed terminal, a very short paste can be identical
+        // to typing. Text and Enter alone therefore never launch a process.
+        if !matches!(&ev, CtEvent::Resize(..))
+            && !matches!(&ev, CtEvent::Key(k) if k.kind != KeyEventKind::Press)
+        {
+            if let Some(command) = self.shell_confirmation.take() {
+                if matches!(&ev, CtEvent::Key(k) if k.kind == KeyEventKind::Press
+                    && k.modifiers.is_empty() && k.code == KeyCode::F(8))
+                {
+                    if self.fullscreen.is_some()
+                        && self.modal.is_none()
+                        && self.tool_view.is_none()
+                        && self.history_search.is_none()
+                        && self.swarm_board.is_none()
+                        && self.swarm_attached.is_none()
+                        && !self.is_busy()
+                        && self.planning.is_none()
+                        && self.composer.intentional_shell_prefix()
+                        && self.composer.expanded().strip_prefix('!') == Some(command.as_str())
+                    {
+                        self.request = Some(Request::ExplicitShell(command));
+                        self.composer.clear_submitted();
+                    }
+                    return;
+                }
+            }
+        }
         // Rendering, resizes and ignored key releases aren't composer gestures.
         match &ev {
             CtEvent::Resize(_, _) => {}
@@ -586,7 +614,11 @@ impl App {
     /// Apply an edit to the composer. One that changes the text restarts the
     /// palette selection: the match set may have changed.
     fn edit(&mut self, edit: Edit) {
-        self.composer.apply(edit);
+        if self.fullscreen.is_some() {
+            self.composer.apply_fullscreen_key(edit);
+        } else {
+            self.composer.apply(edit);
+        }
         if !edit.is_motion() {
             self.palette_selected = 0;
         }
@@ -642,6 +674,33 @@ impl App {
         if text.is_empty() {
             return;
         }
+        if self.fullscreen.is_some() {
+            if let Some(literal) = text.strip_prefix("\\!") {
+                self.submit_draft(format!("!{literal}"), false);
+                return;
+            }
+            if self.composer.intentional_shell_prefix() {
+                let expanded = self.composer.expanded();
+                let command = &expanded[1..];
+                if self.is_busy() || self.planning.is_some() || self.swarm_attached.is_some() {
+                    self.note(
+                        "· Wait for an idle ordinary conversation before running a command.".into(),
+                    );
+                } else if !self.composer.label_ranges().is_empty()
+                    || command.len() > 1000
+                    || command.trim().is_empty()
+                    || command.chars().any(char::is_control)
+                {
+                    self.note(
+                        "· Type one nonempty command on a single line, without attachments (up to 1000 bytes).".into(),
+                    );
+                } else {
+                    self.shell_confirmation = Some(command.to_owned());
+                    self.note("· F8 to run the displayed local command. Any other key cancels confirmation.".into());
+                }
+                return;
+            }
+        }
         // Built-ins run locally; middleware commands go to the session marked
         // as commands so middleware can handle them instead of treating them
         // as ordinary prompts.
@@ -693,6 +752,31 @@ impl App {
             return;
         }
         self.submit_draft(text, false);
+    }
+
+    /// Output stays local until the user reviews the ordinary draft and presses Enter.
+    pub(in crate::tui) fn shell_result(&mut self, result: anyhow::Result<(String, Option<i32>)>) {
+        let display = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .take(8192)
+                .collect()
+        };
+        match result {
+            Ok((output, code)) => {
+                let status = code.map_or_else(|| "unknown".into(), |v| v.to_string());
+                let text = format!("User command result (exit {status}):\n{}", display(&output));
+                self.note(text.clone());
+                self.composer.set(text);
+                self.note(
+                    "· Enter to share this result, or clear the draft to keep it local.".into(),
+                );
+            }
+            Err(err) => self.note(format!(
+                "· Shell not completed: {}",
+                display(&err.to_string())
+            )),
+        }
     }
 
     fn submit_draft(&mut self, text: String, is_cmd: bool) {

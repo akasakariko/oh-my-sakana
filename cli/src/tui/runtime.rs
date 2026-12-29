@@ -38,6 +38,9 @@ use crate::spawn::{self, ClientSettings};
 
 mod fixed_login;
 
+type ExplicitShell =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, Option<i32>)>> + Send>>;
+
 /// Owns the terminal and the current conversation for the session loop.
 struct Runtime {
     app: App,
@@ -66,6 +69,7 @@ struct Runtime {
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     // Owned/polled here, not spawned: dropping it closes only this transport.
+    explicit_shell: Option<ExplicitShell>,
     side_request: Option<sakanacode_core::session::side_question::SideRequest>,
     /// Live background `/swarm` handle (structured event stream + stop + corrections).
     swarm_handle: Option<sakanacode_core::swarm::SwarmHandle>,
@@ -213,6 +217,7 @@ fn retires_swarm(request: &Request) -> bool {
         | Request::Edit(_)
         | Request::ShellJobs(_)
         | Request::ShellJobStatus(_)
+        | Request::ExplicitShell(_)
         | Request::SideQuestion(..)
         | Request::McpStatus
         // This check is read-only. A subsequent binding change retires the swarm.
@@ -857,6 +862,16 @@ impl Runtime {
             () = self.app.finish_auto_copy(), if copy_active => {},
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
+                    if self.explicit_shell.is_some() && !matches!(ev, CtEvent::Resize(..)) {
+                        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+                        if matches!(&ev, CtEvent::Key(k) if k.kind == KeyEventKind::Press
+                            && (k.code == KeyCode::Esc || (k.code == KeyCode::Char('c')
+                                && k.modifiers.contains(KeyModifiers::CONTROL)))) {
+                            self.explicit_shell = None;
+                            self.app.note("· Local command cancelled; no result shared.".into());
+                        }
+                        return Flow::Continue;
+                    }
                     if self.fixed_login_probe.is_some() && fixed_login::retires_on_input(&ev) {
                         self.retire_fixed_login_probe();
                     }
@@ -914,6 +929,11 @@ impl Runtime {
                 if let Ok(version) = version {
                     self.app.offer_update(version, self.size);
                 }
+            },
+            result = async { self.explicit_shell.as_mut().expect("guarded").await },
+                if self.explicit_shell.is_some() => {
+                self.explicit_shell = None;
+                self.app.shell_result(result);
             },
             answer = async { self.side_request.as_mut().expect("guarded").await },
                 if self.side_request.is_some() => {
@@ -1195,6 +1215,16 @@ impl Runtime {
             // A permission-mode change or a `/model` pick: rebuild the
             // conversation, keeping the session id so the transcript context
             // carries over.
+            Request::ExplicitShell(command) => {
+                if self.fullscreen.is_some()
+                    && self.explicit_shell.is_none()
+                    && self.swarm_handle.is_none()
+                {
+                    self.explicit_shell = Some(Box::pin(self.convo.explicit_shell(command)));
+                    self.app
+                        .note("· Running local command. Esc or Ctrl+C stops it.".into());
+                }
+            }
             Request::SideQuestion(question, activity) => {
                 // A main event (e.g. a plan decision) can supersede the panel
                 // while we drain events. Never start an invisible request.
@@ -2920,6 +2950,7 @@ pub(crate) async fn run(
         painted_update: None,
         mcp_status_watch: McpStatusWatch::default(),
         quota_rx: None,
+        explicit_shell: None,
         side_request: None,
         swarm_handle: None,
         builtin_broker: None,

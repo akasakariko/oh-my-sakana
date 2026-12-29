@@ -1242,6 +1242,110 @@ impl Conversation {
         Box::pin(super::side_question::ask(client, question, activity))
     }
 
+    /// A local user action bound to this live session, not a model tool call.
+    /// The runtime owns and polls the returned future; dropping it cancels the runner.
+    pub fn explicit_shell(
+        &self,
+        command: String,
+    ) -> impl std::future::Future<Output = anyhow::Result<(String, Option<i32>)>> + Send + 'static
+    {
+        let session = self.session.clone();
+        let ordinary = !self.native_host_only && self.sub.mailbox_drained();
+        async move {
+            use crate::client::protocol::{FunctionCall, ToolCall};
+            use crate::middleware::runtime::ToolResultTarget;
+            use crate::tools::tooldefs::ToolArgs;
+            use tokio_util::sync::CancellationToken;
+            let session = session
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("session ended"))?;
+            let agent = session.agent_state();
+            let name = if cfg!(windows) { "powershell" } else { "bash" };
+            anyhow::ensure!(
+                ordinary
+                    && !session.is_busy()
+                    && agent.engine_builder().is_builtin()
+                    && matches!(agent.ui_kind(), crate::agent::UiKind::Cli)
+                    && agent.parent_agent().is_none()
+                    && agent.policy().check_read(agent.cwd())
+                    && agent.user_shell_enabled(name),
+                "native shell not available in this session"
+            );
+            anyhow::ensure!(
+                !command.trim().is_empty()
+                    && command.len() <= 1000
+                    && !command.chars().any(char::is_control),
+                "expected one short command"
+            );
+            let arguments = serde_json::json!({ "command": command }).to_string();
+            let id = crate::transcript::new_session_id();
+            let mut call = ToolCall {
+                id: id.clone(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: arguments.clone(),
+                },
+            };
+            let gate = session.gate_tool(&id, &mut call).await;
+            anyhow::ensure!(
+                gate.blocked_output.is_none(),
+                "shell command denied by policy"
+            );
+            anyhow::ensure!(
+                call.function.name == name
+                    && call.function.arguments == arguments
+                    && !session.is_busy()
+                    && agent.user_shell_enabled(name),
+                "shell command or its registration changed during approval"
+            );
+            let cancel = CancellationToken::new();
+            let _guard = cancel.clone().drop_guard();
+            let args = ToolArgs::new(
+                &arguments,
+                agent.cwd(),
+                agent.policy(),
+                &cancel,
+                Arc::clone(&agent),
+                &session.id,
+            )?;
+            // In particular a timeout error can contain raw captured output. Never
+            // put that on the display via an unredacted error string.
+            let mut result = crate::tools::builtins::USER_SHELL
+                .invoke(args)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("native runner failed, timed out, or execution was denied")
+                })?;
+            let limit = session.tool_output_max_bytes().min(8192);
+            let after = session
+                .middleware_host()
+                .reduce_tool_after(
+                    &session.middleware_turn_context(&id),
+                    &call,
+                    &mut result.output,
+                    &mut Vec::new(),
+                    result.exit_code == Some(0),
+                    &result.used,
+                    ToolResultTarget::Intermediate,
+                    Vec::new(),
+                    |output| {
+                        if super::cap_tool_output(output, limit) {
+                            vec![super::ToolResultEdit::TRUNCATED]
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                )
+                .await;
+            if let Some(audit) = after.audit {
+                session.record_middleware(&id, Some(id.clone()), audit);
+            }
+            super::cap_tool_output(&mut result.output, limit);
+            Ok((result.output, result.exit_code))
+        }
+    }
+
     /// A clonable submit handle, for driving the conversation from other tasks.
     pub fn submitter(&self) -> Submitter {
         self.sub.clone()
@@ -1877,6 +1981,23 @@ mod handoff_tests {
             .with_ui_kind(&crate::agent::UiKind::Cli)
             .with_session_store(Arc::new(super::super::store::SessionStore::in_memory()));
         Conversation::spawn(state).unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn explicit_shell_bounds_local_output_without_inventing_a_model_tool_call() {
+        let work = tempfile::tempdir().unwrap();
+        let mut convo = ordinary_read_only_cli(work.path());
+        let session = convo.session.upgrade().unwrap();
+        let before = session.history.lock().unwrap().len();
+        let (output, status) = convo
+            .explicit_shell("printf '%012000d' 7; exit 9".into())
+            .await
+            .unwrap();
+        assert_eq!(status, Some(9));
+        assert!(output.len() <= 8192 && output.contains("[truncated]") && output.ends_with('7'));
+        assert_eq!(session.history.lock().unwrap().len(), before);
+        convo.shutdown().await;
     }
 
     #[tokio::test(flavor = "current_thread")]

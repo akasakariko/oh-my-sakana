@@ -136,6 +136,8 @@ pub enum Request {
     Login {
         renew: bool,
     },
+    /// One command explicitly typed in the ordinary fullscreen composer.
+    ExplicitShell(String),
     /// Inspect native foreground shells, or stop exactly one without cancelling the turn.
     ShellJobs(Option<u64>),
     /// Query a single local job without affecting it.
@@ -215,6 +217,7 @@ pub struct App {
     // ── committed transcript ──
     transcript: transcript::Transcript,
     fullscreen: Option<scrollback::Scrollback>,
+    shell_confirmation: Option<String>,
     selection: selection::Selection,
     auto_copy: Option<clipboard::AutoCopy>,
     prompt_mouse: prompt_mouse::PromptMouse,
@@ -424,6 +427,7 @@ impl App {
             cwd,
             transcript: transcript::Transcript::new(),
             fullscreen: None,
+            shell_confirmation: None,
             selection: selection::Selection::default(),
             auto_copy: None,
             prompt_mouse: prompt_mouse::PromptMouse::default(),
@@ -832,6 +836,7 @@ impl App {
 
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
+        self.shell_confirmation = None;
         if self.session_id != id {
             self.reset_swarm_for_session_switch();
         }

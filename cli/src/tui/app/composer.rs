@@ -72,6 +72,8 @@ impl Edit {
 
 /// The input buffer and its cursor.
 pub struct Composer {
+    /// A fresh physical keypress, never restored by undo, recall, or a paste.
+    typed_bang: bool,
     /// The buffer; may span multiple lines (Shift/Alt+Enter).
     pub(crate) text: String,
     /// Byte index into `text`; always on a char boundary.
@@ -105,6 +107,7 @@ pub struct Composer {
 impl Composer {
     pub fn new() -> Self {
         Self {
+            typed_bang: false,
             text: String::new(),
             cursor: 0,
             selected: None,
@@ -226,6 +229,7 @@ impl Composer {
     /// the Esc/Ctrl+C path, where the whole point is that a mis-hit is
     /// recoverable.
     pub fn reset(&mut self) {
+        self.typed_bang = false;
         self.deselect();
         self.snapshot();
         self.text.clear();
@@ -236,6 +240,7 @@ impl Composer {
     /// Clear after the buffer's contents were SUBMITTED. No undo step: the
     /// text did not vanish, it became a turn, and `Up` is how it comes back.
     pub fn clear_submitted(&mut self) {
+        self.typed_bang = false;
         self.deselect();
         self.text.clear();
         self.cursor = 0;
@@ -249,6 +254,7 @@ impl Composer {
     /// Take the current non-empty draft (text, cursor, undo history, and
     /// paste/image attachments) and clear the composer. Returns `None` when empty.
     pub(super) fn take_draft(&mut self) -> Option<Draft> {
+        self.typed_bang = false;
         if self.is_empty() {
             return None;
         }
@@ -268,6 +274,7 @@ impl Composer {
     /// Restore a previously stashed draft (text, cursor, undo history, and
     /// attachments).
     pub(super) fn restore_draft(&mut self, draft: Draft) {
+        self.typed_bang = false;
         self.deselect();
         self.text = draft.text;
         self.cursor = draft.cursor.min(self.text.len());
@@ -288,6 +295,7 @@ impl Composer {
 
     /// Replace the whole buffer, cursor at the end.
     pub fn set(&mut self, text: String) {
+        self.typed_bang = false;
         self.deselect();
         self.snapshot();
         let labels = match &self.away {
@@ -305,6 +313,9 @@ impl Composer {
     /// Replace `range` of the text, keeping the labels where they are: one
     /// that starts inside the range goes with it, later ones shift.
     fn splice(&mut self, range: Range<usize>, with: &str) {
+        if range.start == 0 {
+            self.typed_bang = false;
+        }
         // A completion can rewrite a different range than a mouse selection.
         // Its old endpoints may no longer be UTF-8 boundaries.
         self.deselect();
@@ -538,6 +549,20 @@ impl Composer {
         self.splice(self.cursor..end, "");
     }
 
+    /// The ordinary fullscreen key handler is the sole arming path.
+    pub(super) fn apply_fullscreen_key(&mut self, edit: Edit) {
+        let arm = edit == Edit::Insert('!')
+            && self.selected.as_ref().map_or(self.cursor, |s| s.start) == 0;
+        self.apply(edit);
+        if arm {
+            self.typed_bang = true;
+        }
+    }
+
+    pub(super) fn intentional_shell_prefix(&self) -> bool {
+        self.typed_bang && self.text.starts_with('!')
+    }
+
     pub fn apply(&mut self, edit: Edit) {
         // Replacing a selection is one undoable edit, regardless of drag direction.
         if let Some(range) = self.selection() {
@@ -587,6 +612,7 @@ impl Composer {
 
     /// Step back one edit. Returns whether anything was taken back.
     pub fn undo(&mut self) -> bool {
+        self.typed_bang = false;
         self.deselect();
         let Some((text, cursor, labels)) = self.undo.pop() else {
             return false;
@@ -793,6 +819,29 @@ fn col_offset(line: &str, col: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_prefix_is_never_restored_or_inferred_from_content() {
+        let mut c = Composer::new();
+        c.paste_fullscreen("!literal");
+        assert!(!c.intentional_shell_prefix());
+        c.set("!recalled".into());
+        assert!(!c.intentional_shell_prefix());
+        c.clear_submitted();
+        c.apply_fullscreen_key(Edit::Insert('!'));
+        c.paste_fullscreen(" body");
+        assert!(c.intentional_shell_prefix());
+        c.mouse_select(0..1, false);
+        c.paste_fullscreen("!");
+        assert!(!c.intentional_shell_prefix());
+        assert!(c.undo());
+        assert!(!c.intentional_shell_prefix());
+        c.clear_submitted();
+        c.apply_fullscreen_key(Edit::Insert('!'));
+        let draft = c.take_draft().unwrap();
+        c.restore_draft(draft);
+        assert!(!c.intentional_shell_prefix());
+    }
 
     /// A composer holding `text` with the cursor at `|`.
     fn at(text: &str) -> Composer {
