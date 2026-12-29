@@ -506,3 +506,59 @@ async fn wide_listings_can_be_narrowed_by_prefix() {
         r#"[10,true,"listing exceeds 16 KiB; narrow by directory or prefix"]"#
     );
 }
+
+async fn session_code(
+    session: &Session,
+    args: serde_json::Value,
+    cancel: &CancellationToken,
+) -> String {
+    session
+        .call_tool(
+            "turn",
+            ToolCall {
+                id: "code-call".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "code".into(),
+                    arguments: args.to_string(),
+                },
+            },
+            cancel,
+        )
+        .await
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn session_json_reuses_one_actual_file_read_for_two_aggregates() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("sample"), "2 4 6").unwrap();
+    let session = Session::new("working-data", Arc::new(agent(tmp.path())));
+    let cancel = CancellationToken::new();
+    // Both modes run identical JS against the real read bridge. The counter
+    // is incremented only after an awaited project read actually succeeds.
+    let query = |operation: &str| {
+        format!(
+            r#"let reads = 0;
+            let values = typeof state === 'undefined' ? null : state.values;
+            if (!values) {{
+                values = (await tools.read({{path:'sample'}})).split(' ').map(Number);
+                reads++;
+                if (typeof state !== 'undefined') state.values = values;
+            }}
+            return [({operation}), reads];"#
+        )
+    };
+    let first = query("values.length");
+    let second = query("Math.max(...values)");
+    for (script, expected) in [(&first, "[3,1]"), (&second, "[6,1]")] {
+        assert_eq!(session_code(&session, json!({"code":script}), &cancel).await, expected);
+    }
+    for (script, expected) in [(&first, "[3,1]"), (&second, "[6,0]")] {
+        assert_eq!(
+            session_code(&session, json!({"state":"use","code":script}), &cancel).await,
+            expected
+        );
+    }
+}
