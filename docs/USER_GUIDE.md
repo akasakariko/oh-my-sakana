@@ -295,14 +295,16 @@ project trusted. Reopen the CLI to refresh skill commands.
 
 In an idle fullscreen chat, type the first `!` yourself, add a short, single-line
 command, then press Enter to review it and **F8** to run. Enter or a paste
-alone never starts a process. Use `\!` to send a literal leading exclamation
-mark. A pasted or recalled prefix is ordinary text. Multiline commands and
+alone never starts a process. Use `\!` to guarantee a literal leading exclamation
+mark. Detected pastes and recalled prefixes are ordinary text. A very short
+unbracketed paste can appear as typing and open the review, but F8 is still
+required to run. Multiline commands and
 attachments are refused. OMS uses this session’s native Bash or PowerShell
 runner, workspace and permissions; it does not raise permissions.
 
 Esc or Ctrl+C cancels a running command. The exit status and bounded output
-appear locally as an editable result. Press Enter to share that result with the
-conversation, or clear it to keep it local.
+appear locally as an editable result. Press F5 to share that result with the
+conversation, or Ctrl+C to keep it local. Enter never shares a local result.
 
 ### CLI Keyboard Shortcuts
 
@@ -667,18 +669,22 @@ on compact JSON for each request's instructions, tools and input, plus the
 returned calls and final text. Paths and snapshot values affect these
 estimates. The script measures a fixed strategy without a live model.
 
-### Read-only code mode (opt-in)
+<a id="read-only-code-mode-opt-in"></a>
 
-In `~/.sakana/config.toml` (or `$SAKANA_HOME/config.toml`), add this to
-the global tool settings, then start a new session. Remove the entry or set
-it to `false` to disable it. Project config cannot enable it.
+### Read-only code mode
+
+New sessions offer the model the read-only `code` tool outside `/plan`; no
+setup or slash command is needed. To opt out, set the following in
+`~/.sakana/config.toml` (or `$SAKANA_HOME/config.toml`) and start a new
+session. Remove the entry to restore the default. Project config cannot
+override this choice. The independent `code_edit` tool remains off by default.
 
 ```toml
 [runtime.tool_activation.modules]
-"@std/codemode" = true
+"@std/codemode" = false
 ```
 
-This adds a model tool named `code`, not a slash command. Try asking OMS:
+Try asking OMS:
 “Use code to count TODOs in the Rust files immediately under src/; show
 only the counts.” The tool takes a JSON object with one `code` string, an
 async JavaScript function body. For example:
@@ -694,7 +700,25 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
 As in [Pi's codemode](https://github.com/earendil-works/pi/blob/01ff087bc6b839e10ddb984d2d59cb1ded8a0245/packages/coding-agent/docs/codemode.md),
 a fresh QuickJS guest can loop, filter and use `Promise.allSettled` to handle
 individual errors. Only `text(value)` and the final return value go back to
-the model on success. No state carries over between calls.
+the model on success. Ordinary calls carry no state. For a multi-step task,
+the model can request working data on an individual call by passing
+`{"state":"use","code":"state.values = [2,4,6]; return state.values.length"}`.
+A later `{"state":"use","code":"return Math.max(...state.values)"}` returns
+`6` without reloading those values. Only properties of the `state` object
+are kept, as at most **8 KiB of UTF-8 JSON**. No live JS variables, functions,
+tool handles, approvals, or VM instances carry over. Nested tool calls always
+go through the normal checks again.
+
+Use `{"state":"inspect"}` to return the JSON or `{"state":"reset"}` to clear it;
+neither takes code. The slot exists only in this live session and is cleared on
+agent/permission rebind or session end. A live middleware registration, reload,
+or parameter refresh invalidates the slot and already-running state operations. Resume, fork, and other sessions start
+empty. A stateful nested call audits which middleware action ran, not the raw
+input or output it changed. Normal tool arguments and explicitly returned or
+inspected values can enter conversation history; reset does not erase them. Failed or
+cancelled scripts, oversized state, or filtered/truncated results do not commit. Overlapping stateful calls use the same snapshot only until
+one commits or resets; the other returns a conflict and may be retried.
+`code_edit` never receives this slot.
 
 - `await tools.read({path})` (alias `read_file`) returns UTF-8 text.
   For a larger file, use `tools.read({path, offset: 101, limit: 8})` to get
@@ -763,8 +787,8 @@ sends data. See the [exact fields and privacy boundaries](TELEMETRY_PREVIEW.md).
 ### Local turn tracing (opt-in)
 
 Run the same read-only task in two new sessions, with the same model and
-unchanged files. For the first run leave Code Mode off; for the second enable
-[read-only Code Mode](#read-only-code-mode-opt-in) in your global config.
+unchanged files. For the first run explicitly disable [read-only Code Mode](#read-only-code-mode)
+in your global config; for the second remove that override.
 Enable tracing in each OMS process, for example:
 
 ```sh

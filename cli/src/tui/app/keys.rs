@@ -470,6 +470,13 @@ impl App {
         }
 
         match key.code {
+            KeyCode::F(5) if key.modifiers.is_empty() && self.local_shell_result_pending => {
+                let text = self.composer.expanded().trim().to_owned();
+                if !text.is_empty() {
+                    self.submit_draft(text, false);
+                }
+                self.local_shell_result_pending = !self.composer.is_empty();
+            }
             KeyCode::Char('c') if ctrl => {
                 self.on_ctrl_c();
                 return; // keep the armed state this key set
@@ -580,6 +587,7 @@ impl App {
                     }
                     self.submitter.interrupt();
                 } else if clear_armed {
+                    self.local_shell_result_pending = false;
                     self.composer.reset();
                 } else {
                     // Esc is easy to hit by accident (it also cancels an IME
@@ -633,6 +641,7 @@ impl App {
             return;
         }
         if !self.composer.is_empty() {
+            self.local_shell_result_pending = false;
             self.composer.reset();
             self.exit_armed = false;
             return;
@@ -670,6 +679,14 @@ impl App {
 
     pub(super) fn submit(&mut self) {
         let text = self.composer.expanded().trim().to_string();
+        if self.local_shell_result_pending {
+            if text.is_empty() {
+                self.local_shell_result_pending = false;
+            } else {
+                self.note("· F5 to share this local result, or Ctrl+C to discard it.".into());
+            }
+            return;
+        }
         if text.is_empty() {
             return;
         }
@@ -790,9 +807,10 @@ impl App {
             self.composer.clear_submitted();
         }
         self.note("· Local command cancelled; no result shared.".into());
+        self.follow_model_list();
     }
 
-    /// Output stays local until the user reviews the ordinary draft and presses Enter.
+    /// Output stays local until the user reviews the ordinary draft and presses F5.
     pub(in crate::tui) fn shell_result(&mut self, result: anyhow::Result<(String, Option<i32>)>) {
         let same_draft = self.take_matching_explicit_shell();
         let display = |s: &str| -> String {
@@ -809,9 +827,8 @@ impl App {
                 if same_draft {
                     self.composer.clear_submitted();
                     self.composer.set(text);
-                    self.note(
-                        "· Enter to share this result, or clear the draft to keep it local.".into(),
-                    );
+                    self.local_shell_result_pending = true;
+                    self.note("· F5 to share this result, or Ctrl+C to keep it local.".into());
                 } else {
                     self.note("· Result kept local; current draft was not replaced.".into());
                 }
@@ -821,6 +838,7 @@ impl App {
                 display(&err.to_string())
             )),
         }
+        self.follow_model_list();
     }
 
     fn submit_draft(&mut self, text: String, is_cmd: bool) {
@@ -1115,6 +1133,9 @@ mod tests {
         app.on_term_event(k(KeyCode::Enter));
         assert_eq!(app.composer.text, draft, "queued Enter shared local output");
         assert!(!app.op.is_active());
+        app.on_term_event(k(KeyCode::F(5)));
+        assert!(app.composer.is_empty());
+        assert!(app.op.is_active());
     }
 
     #[tokio::test]
@@ -1136,6 +1157,8 @@ mod tests {
             "model discovery requested restart while local shell retained session"
         );
         assert_eq!(app.effort.as_deref(), Some("retired-level"));
+        app.shell_cancelled();
+        assert_eq!(app.take_request(), Some(Request::Restart));
     }
 
     #[tokio::test]

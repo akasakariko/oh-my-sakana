@@ -702,6 +702,13 @@ async fn hand_off_approved(
     app.implement_plan(plan, fresh);
 }
 
+fn explicit_shell_cancel_key(event: &CtEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    matches!(event, CtEvent::Key(k) if k.kind == KeyEventKind::Press
+        && (k.code == KeyCode::Esc || (k.code == KeyCode::Char('c')
+            && k.modifiers.contains(KeyModifiers::CONTROL))))
+}
+
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
@@ -839,6 +846,19 @@ impl Runtime {
         }
     }
 
+    /// Input accumulated while the command owned the terminal cannot
+    /// authorize sharing or become an ordinary draft on settlement.
+    fn discard_explicit_shell_input(&mut self) -> bool {
+        self.input.pause();
+        let mut cancel = false;
+        while let Ok(event) = self.term_rx.try_recv() {
+            cancel |= explicit_shell_cancel_key(&event);
+        }
+        self.input.resume();
+        self.refresh_size();
+        cancel
+    }
+
     /// Wait for the next event and fold it; then drain whatever the core has
     /// already queued, so a token burst costs ONE repaint instead of one per
     /// token (the flood shows as tearing mid-stream).
@@ -863,11 +883,9 @@ impl Runtime {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
                     if self.explicit_shell.is_some() && !matches!(ev, CtEvent::Resize(..)) {
-                        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
-                        if matches!(&ev, CtEvent::Key(k) if k.kind == KeyEventKind::Press
-                            && (k.code == KeyCode::Esc || (k.code == KeyCode::Char('c')
-                                && k.modifiers.contains(KeyModifiers::CONTROL)))) {
+                        if explicit_shell_cancel_key(&ev) {
                             self.explicit_shell = None;
+                            self.discard_explicit_shell_input();
                             self.app.shell_cancelled();
                         }
                         return Flow::Continue;
@@ -915,7 +933,7 @@ impl Runtime {
                 None => return Flow::Quit, // session gone
             },
             changed = async { self.models_rx.as_mut().expect("guarded").recv().await },
-                if self.models_rx.is_some() =>
+                if self.models_rx.is_some() && self.explicit_shell.is_none() =>
             {
                 if let Some(changed) = changed {
                     self.app.catalog_arrived(&changed);
@@ -933,7 +951,12 @@ impl Runtime {
             result = async { self.explicit_shell.as_mut().expect("guarded").await },
                 if self.explicit_shell.is_some() => {
                 self.explicit_shell = None;
-                self.app.shell_result(result);
+                if self.discard_explicit_shell_input() {
+                    self.app.shell_cancelled();
+                    self.app.note("· The runner settled at cancellation; no result was shared.".into());
+                } else {
+                    self.app.shell_result(result);
+                }
             },
             answer = async { self.side_request.as_mut().expect("guarded").await },
                 if self.side_request.is_some() => {

@@ -17,11 +17,11 @@ with fixture() as (server, work, env), terminal(
     ui.key(b'\r')
     ui.wait(lambda s: has(s, 'F8 to run'), 'local review before execution')
     ui.key(b'\x1b[19~')
-    state = ui.wait(lambda s: has(s, 'Enter to share'), 'native process has settled')
+    state = ui.wait(lambda s: has(s, 'F5 to share'), 'native process has settled')
     assert has(state, 'exit unknown') and not has(state, 'exit code -1'), (
         'signal termination has no numeric native exit code', state)
     assert server.requests.empty()
-    ui.key(b'\r')
+    ui.key(b'\x1b[15~')  # explicit share, not a queued Enter
     prompt = list(user_prompts(server.requests.get(timeout=15)))[-1]
     assert 'User command result (exit unknown)' in prompt and 'exit code -1' not in prompt, prompt
 "#;

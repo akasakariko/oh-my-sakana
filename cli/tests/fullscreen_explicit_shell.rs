@@ -28,11 +28,14 @@ with fixture() as (server, work, env), terminal(sys.argv[1], work, env, 108, 28,
     cmd = 'printf %s synthetic-result > composer-witness; printf %s output-only; exit 7'
     typed(ui, cmd)
     review(ui, server, work)
-    ui.wait(lambda s: has(s, 'exit 7') and has(s, 'output-only') and has(s, 'Enter to share'),
+    ui.wait(lambda s: has(s, 'exit 7') and has(s, 'output-only') and has(s, 'F5 to share'),
             'bounded local result and independent exit status')
     assert (work / 'composer-witness').read_text() == 'synthetic-result'
     assert server.requests.empty(), 'local result sent without explicit sharing'
-    ui.key(b'\r')
+    ui.key(b'\r')  # stale Enter must not share the local result
+    ui.wait(lambda s: has(s, 'F5 to share this local result'), 'stale Enter remains local')
+    assert server.requests.empty()
+    ui.key(b'\x1b[15~')  # fresh F5 share gesture
     req = server.requests.get(timeout=15)
     prompt = list(user_prompts(req))[-1]
     assert 'User command result (exit 7)' in prompt and 'output-only' in prompt, prompt

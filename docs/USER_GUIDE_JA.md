@@ -344,18 +344,20 @@ enabled = true
 "@std/output-limit" = false
 ```
 
-### 読み取り専用のコードモード（既定は無効）
+### 読み取り専用のコードモード
 
-`~/.sakana/config.toml`（または `$SAKANA_HOME/config.toml`）のユーザー設定に
-次の項目を追加し、新しいセッションを開始します。無効にするには項目を削除するか
-`false` に戻します。プロジェクトの設定からは有効化できません。
+新しいセッションでは、`/plan` 以外でモデル用の `code` ツールを設定なしで使えます。
+無効にする場合は、`~/.sakana/config.toml`（または `$SAKANA_HOME/config.toml`）の
+ユーザー設定に次の項目を追加し、新しいセッションを開始してください。項目を削除すると
+既定の動作に戻ります。プロジェクト設定からは変更できません。書き込み用の
+`code_edit` は別のツールで、既定では無効です。
 
 ```toml
 [runtime.tool_activation.modules]
-"@std/codemode" = true
+"@std/codemode" = false
 ```
 
-スラッシュコマンドではなく、モデル用の `code` ツールが追加されます。
+スラッシュコマンドではなく、たとえば
 「code で src 直下の Rust ファイルを調べ、TODO を含む行数だけを集計して」
 のように依頼できます。ツールは JSON の `code` 文字列として JavaScript の
 非同期関数の本体を受け取ります。
@@ -371,7 +373,19 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
 [Pi の codemode](https://github.com/earendil-works/pi/blob/01ff087bc6b839e10ddb984d2d59cb1ded8a0245/packages/coding-agent/docs/codemode.md)
 と同様、呼び出しごとに新しい QuickJS 環境を使います。ループ、絞り込み、
 `Promise.allSettled` による個別のエラー処理が可能です。成功時にモデルへ返すのは
-`text(value)` の出力と最後の戻り値だけです。呼び出し間で状態は共有しません。
+`text(value)` の出力と最後の戻り値だけです。通常の呼び出しでは状態を共有しません。
+
+モデルは同じセッションで中間結果を再利用するときだけ、たとえば
+`{"state":"use","code":"state.values = [2,4,6]"}`、
+次に `{"state":"use","code":"return Math.max(...state.values)"}` と指定します。
+保持されるのは `state` オブジェクトの内容（UTF-8 JSON で最大 8 KiB）のみです。
+`{"state":"inspect"}` で表示、`{"state":"reset"}` で消去できます。
+セッション終了時や権限・エージェント切替時に消去され、再開や分岐でも引き継がれません。
+ミドルウェアの登録・再読込や設定値の再読込でも古い状態・実行中の操作は無効になります。
+状態を使う内部呼び出しの監査には、ミドルウェア操作の種類を残し、変更前後の値は保存しません。
+ツール引数や表示済みの内容は通常どおり履歴に残り得ます。
+失敗・中断・上限超過では更新されず、同時更新の競合時は再試行が必要です。
+ツールや実行権限は保存されず、`code_edit` からは利用できません。
 
 - 大きなファイルの一部は `await tools.read({path, offset: 101, limit: 8})` で
   読めます。指定した行の UTF-8 テキストを返します。範囲指定時の開始行は

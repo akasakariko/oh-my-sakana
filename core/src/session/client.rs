@@ -1243,7 +1243,9 @@ impl Conversation {
     }
 
     /// A local user action bound to this live session, not a model tool call.
-    /// The runtime owns and polls the returned future; dropping it cancels the runner.
+    /// The ordinary CLI runtime owns and polls the future, excluding other
+    /// submissions and rebinding until it settles. Dropping it cancels the runner.
+    /// This is frontend-owned execution, not a concurrently callable Submitter op.
     pub fn explicit_shell(
         &self,
         command: String,

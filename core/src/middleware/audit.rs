@@ -82,6 +82,15 @@ impl MiddlewarePointAudit {
         (!self.is_empty()).then_some(self)
     }
 
+    /// For provisional session data, preserve what changed and who changed
+    /// it without persisting either side of a private value.
+    pub(crate) fn omit_content(&mut self) {
+        for applied in &mut self.applied {
+            applied.before = None;
+            applied.after = None;
+        }
+    }
+
     /// Stamp an applied mutation.
     pub(crate) fn record_applied(
         &mut self,

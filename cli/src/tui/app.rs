@@ -219,6 +219,7 @@ pub struct App {
     fullscreen: Option<scrollback::Scrollback>,
     shell_confirmation: Option<String>,
     pending_explicit_shell: Option<String>,
+    local_shell_result_pending: bool,
     selection: selection::Selection,
     auto_copy: Option<clipboard::AutoCopy>,
     prompt_mouse: prompt_mouse::PromptMouse,
@@ -430,6 +431,7 @@ impl App {
             fullscreen: None,
             shell_confirmation: None,
             pending_explicit_shell: None,
+            local_shell_result_pending: false,
             selection: selection::Selection::default(),
             auto_copy: None,
             prompt_mouse: prompt_mouse::PromptMouse::default(),
@@ -875,7 +877,10 @@ impl App {
     /// Whether a turn or compaction is running, or a continuation or a
     /// message sent mid-turn is about to start one.
     pub fn is_busy(&self) -> bool {
-        self.op.is_active() || self.continuation_pending.is_some() || !self.steering.is_empty()
+        self.pending_explicit_shell.is_some()
+            || self.op.is_active()
+            || self.continuation_pending.is_some()
+            || !self.steering.is_empty()
     }
 
     /// What the terminal is told the session is doing (OSC 7501). A finished
