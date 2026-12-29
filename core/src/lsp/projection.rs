@@ -9,6 +9,7 @@ use anyhow::{ensure, Context as _, Result};
 
 use super::changes::{Changes, Snapshot};
 use crate::policy::Policy;
+use crate::project_instructions::Workspace;
 
 const HEADERS: usize = 12;
 const HEADER_BYTES: usize = 64 * 1024;
@@ -125,7 +126,13 @@ impl Epoch {
 }
 
 impl View {
-    fn capture(root: &Path, policy: &Policy, changes: &Changes, epoch: Epoch) -> Result<Self> {
+    fn capture(
+        root: &Path,
+        policy: &Policy,
+        changes: &Changes,
+        epoch: Epoch,
+        origin: Option<&Workspace>,
+    ) -> Result<Self> {
         let mut pending = Vec::new();
         for (file, snapshots) in changes.targets() {
             let relative = file.strip_prefix(root)?;
@@ -136,8 +143,15 @@ impl View {
                     Snapshot::Missing => {}
                     Snapshot::Unavailable => anyhow::bail!("could not admit edited header"),
                 }
-            } else if let Snapshot::Text(s) = snapshot {
-                references(s, relative, &mut pending, 0)?;
+            } else if !matches!(snapshots.0, Snapshot::Unavailable)
+                && !matches!(snapshots.1, Snapshot::Unavailable)
+            {
+                // No comparison will be made for this C document unless
+                // both snapshots are available. Its unobserved dependencies
+                // cannot affect independently admitted C/header targets.
+                if let Snapshot::Text(s) = snapshot {
+                    references(s, relative, &mut pending, 0)?;
+                }
             }
         }
         let mut view = Self::default();
@@ -155,7 +169,7 @@ impl View {
             // the actual writer receipt for that epoch, not today's filesystem
             // as the baseline. Never infer header contents from the patch text.
             let observed = changes.files.get(&path).map_or_else(
-                || Snapshot::read(&path, policy, root),
+                || Snapshot::read(&path, policy, root, origin),
                 |snapshots| epoch.select(snapshots).clone(),
             );
             let Snapshot::Text(text) = observed else {
@@ -183,10 +197,21 @@ pub(super) struct Batch {
 }
 
 impl Batch {
-    pub(super) fn capture(root: &Path, policy: &Policy, changes: Changes) -> Result<Self> {
+    pub(super) fn capture(
+        root: &Path,
+        policy: &Policy,
+        changes: Changes,
+        origin: Option<&Workspace>,
+    ) -> Result<Self> {
         ensure!(!changes.omitted_header, "unrecorded header write in patch");
-        let before = Arc::new(View::capture(root, policy, &changes, Epoch::Before)?);
-        let current = View::capture(root, policy, &changes, Epoch::After)?;
+        let before = Arc::new(View::capture(
+            root,
+            policy,
+            &changes,
+            Epoch::Before,
+            origin,
+        )?);
+        let current = View::capture(root, policy, &changes, Epoch::After, origin)?;
         // A live dependency used in both versions must not change between reads.
         for (rel, old) in &before.headers {
             ensure!(
@@ -207,8 +232,13 @@ impl Batch {
         })
     }
 
-    pub(super) fn unchanged(&self, root: &Path, policy: &Policy) -> bool {
-        let same = |rel: &Path, expected: &str| matches!(Snapshot::read(&root.join(rel), policy, root), Snapshot::Text(current) if current == expected);
+    pub(super) fn unchanged(
+        &self,
+        root: &Path,
+        policy: &Policy,
+        origin: Option<&Workspace>,
+    ) -> bool {
+        let same = |rel: &Path, expected: &str| matches!(Snapshot::read(&root.join(rel), policy, root, origin), Snapshot::Text(current) if current == expected);
         self.after.headers.iter().all(|(rel, text)| same(rel, text))
             && self.before.headers.iter().all(|(rel, old)| {
                 self.after.headers.contains_key(rel)
@@ -216,8 +246,15 @@ impl Batch {
                     || same(rel, old)
             })
             && self.changes.files.iter().all(|(path, (_, expected))| {
-                expected != &Snapshot::Unavailable
-                    && &Snapshot::read(path, policy, root) == expected
+                match expected {
+                    // An explicitly unreportable C document has no claimed
+                    // current findings. Do not misclassify that absence of
+                    // evidence as a stale snapshot of another file.
+                    Snapshot::Unavailable => path.extension().is_some_and(|ext| ext == "c"),
+                    Snapshot::Missing | Snapshot::Text(_) => {
+                        &Snapshot::read(path, policy, root, origin) == expected
+                    }
+                }
             })
     }
 }

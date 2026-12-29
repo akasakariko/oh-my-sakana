@@ -1,18 +1,40 @@
-# C diagnostics after an edit (opt-in)
+# C diagnostics after an edit
 
-For immediate C syntax and type feedback, point OMS at an installed **clangd**
-and select the one workspace where OMS may read C source snapshots. Start OMS with these two
-environment variables:
+In a trusted workspace, OMS enables immediate C syntax and type feedback by
+default. Start OMS normally: no activation command or environment variables
+are required. After a successful C edit, OMS lazily discovers an installed
+trusted clangd from fixed platform system locations (Linux distribution
+clangd packages; macOS CommandLineTools or Xcode.app). It does not search
+PATH, run project executables, consult project-configured language servers,
+download or install anything.
+
+To turn feedback off for a launch, use:
 
 ```sh
-OMS_LSP_C_WORKSPACE="$(pwd -P)" OMS_LSP_CLANGD=/usr/bin/clangd oms
+OMS_LSP_C=0 oms
 ```
 
-Both paths must be absolute. Choose a clangd installation outside the project,
-with a single-link executable supporting clangd's open-header overlay.
-OMS doesn't install tools, search PATH, read a project-supplied launch command,
-or start a language server for another workspace or a nested agent. Leave either
-variable unset to retain ordinary behavior. Only C (`.c` source files and `.h` headers) is supported here.
+An operator can select an absolute clangd executable outside the workspace,
+and optionally bind the feature to one absolute workspace:
+
+```sh
+OMS_LSP_CLANGD=/usr/bin/clangd OMS_LSP_C_WORKSPACE="$(pwd -P)" oms
+```
+
+The selected executable must be a single-link installed program supporting
+clangd's open-header overlay. An invalid explicit program gives unavailable
+feedback rather than silently falling back. Neither override grants workspace
+trust. Untrusted/unchecked workspaces, planning-only sessions and subagents
+do not start a compiler. A cwd-only headless session keeps its existing prompt
+behavior and checks any additional diagnostic trust only at the first eligible
+write observation, with a 256 KiB prompt-byte limit, 128 skill-directory
+entries and a 500 ms foreground wait. Unsupported or over-limit verification
+does not block the edit. An unavailable executable or unsupported platform
+or missing Linux sandbox launcher is detected before capturing diagnostic
+source/header snapshots; executable discovery is bounded and cached for the session. If the compiler or required sandbox is unavailable,
+a successful eligible edit still succeeds and the result explains unavailable
+diagnostics. Only C (.c source files and .h headers) is supported here; other
+languages produce no diagnostic startup or noise.
 
 After the first successful `write_file`, `edit_file`, or `apply_patch` on a C
 source or header, OMS lazily starts clangd in a dedicated diagnostics sandbox. Linux

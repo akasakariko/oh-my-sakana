@@ -39,6 +39,7 @@ fn real_clangd_returns_new_and_cleared_c_diagnostics_to_the_model() {
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_oms"))
         .arg(&clangd)
+        .arg("--default-discovery")
         .output()
         .unwrap();
     assert!(

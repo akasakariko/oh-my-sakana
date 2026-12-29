@@ -348,7 +348,6 @@ async fn nested_admitted_headers_use_virtual_uris_and_change_the_server_epoch() 
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn multiply_linked_header_is_not_read_or_sent_and_the_edit_is_kept() {
     let tmp = tempfile::tempdir().unwrap();
@@ -739,4 +738,185 @@ async fn header_and_source_share_the_eight_file_and_row_budget() {
             "{out}"
         );
     }
+}
+
+#[tokio::test]
+async fn default_eligible_writes_report_missing_server_without_touching_unsupported_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let agent = AgentState::new(LlmClient::new_null(), &root)
+        .with_policy(Policy::workspace_write([root.clone()]))
+        .with_middleware_activation_config(MiddlewareActivation {
+            enabled: false,
+            module_activation_flags: Default::default(),
+        })
+        .with_approved_rules(super::trusted_repos::ensure_trusted(&root, "default-c").unwrap());
+    let mut s = Session::new("default-c", Arc::new(agent));
+    let calls = Arc::new(AtomicUsize::new(0));
+    s.lsp = crate::lsp::tests::missing_default(&s.agent_state(), Arc::clone(&calls));
+    assert!(s.lsp.is_some());
+    let cancel = CancellationToken::new();
+    let non_c = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"only.txt","content":"ok"}),
+        &cancel,
+    )
+    .await;
+    assert!(!non_c.contains("LSP") && calls.load(Ordering::SeqCst) == 0);
+    let content = "#include \"missing-local.h\"\nint x;\n";
+    let source = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"test.c","content":content}),
+        &cancel,
+    )
+    .await;
+    assert!(
+        source.contains("installed language server unavailable") && source.contains("edit kept"),
+        "{source}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(root.join("test.c")).unwrap(),
+        content
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_a_c_leaf_alias_keeps_the_pointee_and_other_source_reports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let original = "int original; // KEEP\n";
+    let target = root.join("real.c");
+    let alias = root.join("alias.c");
+    std::fs::write(&target, original).unwrap();
+    std::os::unix::fs::symlink("real.c", &alias).unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    let patch = "*** Begin Patch\n*** Delete File: alias.c\n*** Add File: other.c\n+int another; // BAD\n*** End Patch";
+    let out = dispatch(&s, "apply_patch", json!({"input":patch}), &cancel).await;
+    assert!(
+        out.contains("[LSP alias.c: deleted]")
+            && out.contains("[LSP other.c: 1 new, 0 cleared]")
+            && out.contains("other.c:1:1-1:2 error: found BAD")
+            && !out.contains("[LSP real.c:")
+            && !out.contains("found KEEP"),
+        "{out}"
+    );
+    assert!(alias.symlink_metadata().is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    assert!(probe
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(uri, _)| uri.ends_with("/other.c")));
+
+    // Writing the actual file and unlinking its alias in one operation must
+    // also keep two distinct receipts, even when the write comes first.
+    std::os::unix::fs::symlink("real.c", &alias).unwrap();
+    let patch = "*** Begin Patch\n*** Update File: real.c\n@@\n-int original; // KEEP\n+int original; // BAD\n*** Delete File: alias.c\n*** End Patch";
+    let out = dispatch(&s, "apply_patch", json!({"input":patch}), &cancel).await;
+    assert!(
+        out.contains("[LSP alias.c: deleted]")
+            && out.contains("[LSP real.c: 1 new, 1 cleared]")
+            && out.contains("real.c:1:1-1:2 error: found BAD"),
+        "{out}"
+    );
+    assert!(alias.symlink_metadata().is_err());
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "int original; // BAD\n"
+    );
+}
+
+#[tokio::test]
+async fn oversized_and_non_utf8_c_receipts_do_not_discard_a_valid_sibling_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let invalid = root.join("invalid.c");
+    std::fs::write(&invalid, [0xff, 0xfe]).unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    let large = format!("/*{}*/", "x".repeat(256 * 1024));
+    let patch = format!("*** Begin Patch\n*** Add File: huge.c\n+{large}\n*** Add File: invalid.c\n+#include UNKNOWN_HEADER_MACRO\n+int unreportable; // BAD\n*** Add File: small.c\n+int ok; // BAD\n*** End Patch");
+    let out = dispatch(
+        &s,
+        "apply_patch",
+        json!({"input":patch}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        out.contains("[LSP huge.c: diagnostics unavailable; bounded UTF-8 snapshots required]")
+            && out.contains(
+                "[LSP invalid.c: diagnostics unavailable; bounded UTF-8 snapshots required]"
+            )
+            && out.contains("[LSP small.c: 1 new, 0 cleared]")
+            && out.contains("small.c:1:1-1:2 error: found BAD")
+            && !out.contains("source or header changed during diagnostics"),
+        "{out}"
+    );
+    assert_eq!(out.matches("error: found BAD").count(), 1, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("huge.c")).unwrap(),
+        format!("{large}\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&invalid).unwrap(),
+        "#include UNKNOWN_HEADER_MACRO\nint unreportable; // BAD\n"
+    );
+    assert!(probe
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(uri, _)| uri.ends_with("/small.c")));
+}
+
+#[tokio::test]
+async fn deferred_headless_default_keeps_edits_with_bounded_prompt_verification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::File::create(root.join("CLAUDE.md"))
+        .unwrap()
+        .set_len((crate::project_instructions::LIMIT + 1) as u64)
+        .unwrap();
+    let agent = AgentState::new(LlmClient::new_null(), &root)
+        .with_policy(Policy::workspace_write([root.clone()]))
+        .with_middleware_activation_config(MiddlewareActivation {
+            enabled: false,
+            module_activation_flags: Default::default(),
+        })
+        .with_approved_rules(trusted_repos::headless_rules(&root, "deferred-fixture").unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut s = Session::new("deferred-fixture", Arc::new(agent));
+    s.lsp = crate::lsp::tests::missing_default(&s.agent_state, Arc::clone(&calls));
+    let cancel = CancellationToken::new();
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"plain.txt","content":"ok"}),
+        &cancel,
+    )
+    .await;
+    assert!(!out.contains("LSP"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"main.c","content":"int x;"}),
+        &cancel,
+    )
+    .await;
+    assert!(
+        out.contains("workspace trust could not be verified") && out.contains("edit kept"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("main.c")).unwrap(),
+        "int x;"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

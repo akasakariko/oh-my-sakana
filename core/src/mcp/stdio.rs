@@ -18,6 +18,8 @@ use crate::sandbox;
 
 #[cfg(target_os = "macos")]
 mod darwin_diagnostic;
+#[cfg(all(test, target_os = "macos"))]
+mod darwin_fixture_logs;
 
 pub struct ServerIo {
     pub(crate) stdin: Pin<Box<dyn AsyncWrite + Send + Unpin>>,
@@ -312,24 +314,28 @@ mod tests {
             Owner::Diagnostic { _guard } => _guard.fixture_status(),
             Owner::Native { .. } => "not a diagnostic child".to_owned(),
         };
+        let pid = |guard: &ChildGuard| match &guard._owner {
+            Owner::Diagnostic { _guard } => _guard.fixture_pid(),
+            Owner::Native { .. } => 0,
+        };
         let original_status = status(original);
         // Required acceptance always uses the production /dev/null sink.
         // Only after failure run this identical, harmless executable again
         // with a bounded stderr capture to explain a failed native runner.
-        let (repro, stderr) = match sandbox::diagnostic_command(root, cat)
-            .and_then(|plan| darwin_diagnostic::launch_cat_fixture(&plan))
-        {
-            Ok(value) => value,
-            Err(error) => {
-                return format!("original status {original_status}; reproducer failed: {error}")
-            }
+        let reproduced = sandbox::diagnostic_command(root, cat).and_then(|plan| {
+            let (io, stderr) = darwin_diagnostic::launch_cat_fixture(&plan)?;
+            Ok((io, stderr, plan.profile))
+        });
+        let Ok((repro, stderr, profile)) = reproduced else {
+            let logs = darwin_fixture_logs::denied_operations(&[pid(original)], cat).await;
+            return format!("original status {original_status}; reproducer unavailable; {logs}");
         };
         let ServerIo {
             mut stdin,
             mut stdout,
             guard,
         } = repro;
-        let reply = tokio::time::timeout(Duration::from_secs(2), async {
+        let reply = tokio::time::timeout(Duration::from_secs(1), async {
             stdin.write_all(b"A").await?;
             stdin.flush().await?;
             stdout.read_u8().await
@@ -337,13 +343,27 @@ mod tests {
         .await;
         let mut bytes = Vec::new();
         let _ = tokio::time::timeout(
-            Duration::from_millis(500),
+            Duration::from_millis(250),
             stderr.take(4096).read_to_end(&mut bytes),
         )
         .await;
         let repro_status = status(&guard);
-        format!("original status {original_status}; cat reproducer reply {reply:?}; status {repro_status}; bounded stderr: {}",
-            String::from_utf8_lossy(&bytes))
+        // Both pids remain owned/unreaped until this query finishes.
+        let logs = darwin_fixture_logs::denied_operations(&[pid(original), pid(&guard)], cat).await;
+        let controls = darwin_fixture_logs::controls(cat, &profile).await;
+        let reply = match reply {
+            Ok(Ok(b'A')) => "pass",
+            Ok(Ok(_)) => "unexpected-byte",
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => "eof",
+            Ok(Err(_)) => "io-error",
+            Err(_) => "timeout",
+        };
+        let stderr = if bytes.is_empty() {
+            "empty"
+        } else {
+            "nonempty-withheld"
+        };
+        format!("original status {original_status}; cat reproducer reply {reply}; status {repro_status}; bounded stderr: {stderr}; {logs}; {controls}")
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -406,7 +426,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             if first.is_err() {
                 panic!(
-                    "cat fixture first reply {first:?}; {}",
+                    "cat fixture first reply failed; {}",
                     explain_cat_failure(&root, &cat, &guard).await
                 );
             }

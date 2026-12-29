@@ -14,7 +14,7 @@ import tempfile
 import threading
 
 
-def run(binary, clangd):
+def run(binary, clangd, default_discovery=False):
     clean = '#include "api.h"\nint main(void) { return answer(); }\n'
     bad = clean.replace("answer()", "miss_one")
     final = clean.replace("answer()", "miss_two")
@@ -88,8 +88,9 @@ def run(binary, clangd):
         env = {k: os.environ[k] for k in ("PATH", "LANG", "SYSTEMROOT", "WINDIR") if k in os.environ}
         env.update(HOME=str(home), USERPROFILE=str(home), SAKANA_HOME=str(home),
                    XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(root / "cache"), NO_PROXY="127.0.0.1",
-                   SAKANA_BASE_URL=f"http://127.0.0.1:{server.server_port}", SAKANA_MODEL="local-test",
-                   OMS_LSP_C_WORKSPACE=str(work), OMS_LSP_CLANGD=str(clangd))
+                   SAKANA_BASE_URL=f"http://127.0.0.1:{server.server_port}", SAKANA_MODEL="local-test")
+        if not default_discovery:
+            env.update(OMS_LSP_C_WORKSPACE=str(work), OMS_LSP_CLANGD=str(clangd))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             proc = subprocess.run([str(binary), "--deny-network", "--no-web-search", "exec", "--json", "Edit demo.c"],
@@ -130,5 +131,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("oms", type=Path)
     parser.add_argument("clangd", type=Path)
+    parser.add_argument("--default-discovery", action="store_true")
     options = parser.parse_args()
-    run(options.oms.resolve(strict=True), options.clangd.resolve(strict=True))
+    run(options.oms.resolve(strict=True), options.clangd.resolve(strict=True), options.default_discovery)

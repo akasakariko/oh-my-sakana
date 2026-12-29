@@ -21,7 +21,7 @@ mod runtime;
 /// /proc, /dev, /etc/ld.so.cache, shell, HOME, shared /tmp, or session service.
 fn files(root: &Path, program: &Path, secrets: &[PathBuf]) -> Result<BTreeMap<PathBuf, File>> {
     let mut grants = BTreeMap::new();
-    let allowed = |p: &Path| !secrets.iter().any(|s| s.starts_with(p) || p.starts_with(s));
+    let allowed = |p: &Path| super::super::diagnostic_resource_allowed(root, p, secrets);
     let (fd, actual) = bwrap::opened(program)?.context("missing pinned server")?;
     ensure!(
         actual == program && allowed(&actual),
@@ -41,7 +41,6 @@ fn files(root: &Path, program: &Path, secrets: &[PathBuf]) -> Result<BTreeMap<Pa
             if actual == path
                 && super::super::trusted_compiler_resource(&actual)
                 && allowed(&actual)
-                && !actual.starts_with(root)
                 && fd.metadata()?.is_dir()
             {
                 grants.insert(path, fd);
@@ -104,7 +103,7 @@ pub(in crate::sandbox) fn command(
     secrets: &[PathBuf],
 ) -> Result<Command> {
     // Explicit flags, not best-effort namespace variants or a host-root bind.
-    let mut cmd = std::process::Command::new("/usr/bin/bwrap");
+    let mut cmd = std::process::Command::new(super::super::DIAGNOSTIC_LAUNCHER);
     cmd.env_clear().args([
         "--unshare-user",
         "--unshare-net",
@@ -296,6 +295,15 @@ mod tests {
         ] {
             assert!(!list.contains_key(Path::new(p)), "{p}");
         }
+        // Exercise the actual mount planner with a synthetic path under
+        // an installed include directory. Do not create it or mount/read a
+        // host project; a broad ancestor bind is forbidden even if trusted.
+        let nested = Path::new("/usr/include/__oms_overlap_fixture/project");
+        let nested_plan = files(nested, &program, &[]).unwrap();
+        assert!(!nested_plan.contains_key(Path::new("/usr/include")));
+        assert!(nested_plan
+            .keys()
+            .all(|p| { !nested.starts_with(p) && !p.starts_with(nested) }));
         let command = command(&root, &program, &[]).unwrap();
         let args: Vec<_> = command.as_std().get_args().collect();
         for expected in [

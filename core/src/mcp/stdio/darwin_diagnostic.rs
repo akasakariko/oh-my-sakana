@@ -212,6 +212,10 @@ pub(super) struct Child {
 }
 #[cfg(test)]
 impl Child {
+    pub(super) const fn fixture_pid(&self) -> libc::pid_t {
+        self.pid
+    }
+
     pub(super) fn fixture_status(&self) -> String {
         // SAFETY: a zeroed siginfo_t is writable, and WNOWAIT keeps the child
         // unreaped so the guard retains exclusive ownership of its pid.
@@ -224,7 +228,7 @@ impl Child {
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             ) != 0
             {
-                return io::Error::last_os_error().to_string();
+                return "status unavailable".to_owned();
             }
             format!(
                 "pid={}, si_code={}, si_status={}",

@@ -368,7 +368,7 @@ async fn write_file(args: crate::tools::tooldefs::ToolArgs) -> anyhow::Result<To
     let pending = observer.as_ref().and_then(|o| {
         let path = args.cwd.join(args.args.get("path")?.as_str()?).clean();
         let text = args.args.get("content")?.as_str()?;
-        o.prepare(&path, &args.policy, Some(text.as_bytes()))
+        o.prepare(&path, &args.policy, text.as_bytes())
     });
     let output = write_file_native(args).await?;
     if let (Some(o), Some(pending)) = (observer, pending) {

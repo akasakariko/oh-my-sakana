@@ -1,7 +1,7 @@
 //! Native product admission, using real compiler diagnostics and the ordinary
 //! session's actual edit tools. There is no fallback to the framed test peer.
 use super::*;
-use crate::lsp::tests::installed;
+use crate::lsp::tests::installed_default;
 
 #[tokio::test]
 async fn installed_clangd_reports_real_c_edits_in_the_diagnostic_sandbox() {
@@ -22,9 +22,15 @@ async fn installed_clangd_reports_real_c_edits_in_the_diagnostic_sandbox() {
         .with_middleware_activation_config(MiddlewareActivation {
             enabled: false,
             module_activation_flags: Default::default(),
-        });
+        })
+        .with_approved_rules(
+            super::super::trusted_repos::ensure_trusted(&root, "installed-c-diagnostics").unwrap(),
+        );
     let mut s = Session::new("installed-c-diagnostics", Arc::new(agent));
-    s.lsp = Some(installed(&root, &policy, program).expect("operator-pinned diagnostic launcher"));
+    s.lsp = Some(
+        installed_default(&s.agent_state(), program)
+            .expect("default diagnostic launcher in approved workspace"),
+    );
 
     std::fs::write(root.join("value.h"), "#define OMS_FIXTURE_VALUE 17\n").unwrap();
     let clean = "#include \"value.h\"\nint main(void) { return OMS_FIXTURE_VALUE; }\n";

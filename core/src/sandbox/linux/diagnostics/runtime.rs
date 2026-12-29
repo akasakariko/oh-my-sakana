@@ -176,10 +176,10 @@ fn installed_image(
     let m = fd.metadata()?;
     ensure!(
         actual.parent().is_some_and(|p| dirs.iter().any(|d| p == d))
-            && !actual.starts_with(root)
-            && !secrets
-                .iter()
-                .any(|s| actual.starts_with(s) || s.starts_with(&actual))
+            // The requested spelling is the mount destination, while
+            // `actual` is the held source inode. Both must be disjoint.
+            && super::super::super::diagnostic_resource_allowed(root, path, secrets)
+            && super::super::super::diagnostic_resource_allowed(root, &actual, secrets)
             && m.is_file()
             && m.nlink() == 1
             && m.uid() == 0

@@ -631,7 +631,9 @@ impl Conversation {
                 RuleSnapshot::Approved { origin, .. } => {
                     !Workspace::open(agent.cwd()).is_ok_and(|target| origin.same(&target))
                 }
-                RuleSnapshot::Empty | RuleSnapshot::DynamicLeaf => false,
+                RuleSnapshot::Empty
+                | RuleSnapshot::DynamicLeaf
+                | RuleSnapshot::DeferredDynamicLeaf { .. } => false,
             };
         if changed {
             return Err(OpenSessionError::TranscriptUnavailable {

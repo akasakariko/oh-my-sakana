@@ -528,7 +528,7 @@ impl HostState {
         let pending = self
             .lsp_edits
             .as_ref()
-            .and_then(|o| o.prepare(&target, policy, Some(content)));
+            .and_then(|o| o.prepare(&target, policy, content));
         policy
             .confined_write(&target, content)
             .map_err(|e| format!("{e:#}"))?;
@@ -596,15 +596,19 @@ impl sakanacode::tool::host::Host for HostState {
                 "cannot remove {path}: it is the file this call wrote as {written}"
             ));
         }
-        let pending = self
-            .lsp_edits
-            .as_ref()
-            .and_then(|o| o.prepare(&removed, policy, None));
-        policy
-            .confined_remove(&removed)
-            .map_err(|e| format!("{e:#}"))?;
-        if let (Some(o), Some(pending)) = (&self.lsp_edits, pending) {
-            o.committed(pending);
+        if let Some(observer) = &self.lsp_edits {
+            let pending = policy
+                .confined_remove_observed(&removed, |actual, dir, leaf| {
+                    observer.prepare_removal(&removed, actual, policy, dir, leaf)
+                })
+                .map_err(|e| format!("{e:#}"))?;
+            if let Some(pending) = pending {
+                observer.committed(pending);
+            }
+        } else {
+            policy
+                .confined_remove(&removed)
+                .map_err(|e| format!("{e:#}"))?;
         }
         Ok(())
     }

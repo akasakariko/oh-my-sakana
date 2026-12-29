@@ -169,6 +169,23 @@ pub(crate) type DiagnosticCommand = Command;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::DiagnosticCommand;
 
+// Use the same fixed launcher as the Linux diagnostic sandbox. This cheap
+// metadata check can identify known unavailable backends before any editor
+// snapshots; actual namespace admission still occurs only after a commit.
+#[cfg(target_os = "linux")]
+const DIAGNOSTIC_LAUNCHER: &str = "/usr/bin/bwrap";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn diagnostic_backend_present() -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(DIAGNOSTIC_LAUNCHER).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) const fn diagnostic_backend_present() -> bool {
+    true
+}
+
 /// Private, read-only diagnostics namespace: never fall back to shell/MCP's
 /// broader OS access or to an unconfined process when a backend is missing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -189,13 +206,11 @@ pub(crate) fn diagnostic_command(root: &Path, program: &Path) -> anyhow::Result<
             && program.canonicalize()? == program
             && program.is_file()
             && root.is_dir()
-            && !program.starts_with(root)
+            && diagnostic_resource_allowed(root, program, &secrets)
             && !secrets.iter().any(|s| {
                 let s = crate::policy::name_folded(s);
                 let root = crate::policy::name_folded(root);
-                root.starts_with(&s)
-                    || s.starts_with(&root)
-                    || crate::policy::name_folded(program).starts_with(s)
+                root.starts_with(&s) || s.starts_with(&root)
             }),
         "workspace or installed server intersects an untrusted or reserved location"
     );
@@ -223,10 +238,45 @@ pub(crate) fn diagnostic_cat_fixture(parent: &Path) -> std::path::PathBuf {
     cat
 }
 
+/// No diagnostic file-data or executable grant may be the workspace, lie
+/// within it, or contain it. Check both directions, not just the resource
+/// being below the selected root. Backends must check the mounted spelling
+/// and the actual opened/resolved path where these differ. Metadata-only
+/// ancestor rules are separate and do not grant directory contents.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_resource_allowed(root: &Path, path: &Path, secrets: &[std::path::PathBuf]) -> bool {
+    let folded = crate::policy::name_folded(path);
+    let disjoint = |other: &Path| {
+        let other = crate::policy::name_folded(other);
+        !other.starts_with(&folded) && !folded.starts_with(other)
+    };
+    root.is_absolute()
+        && path.is_absolute()
+        && disjoint(root)
+        && secrets.iter().all(|s| disjoint(s))
+        // Canonical spellings do not necessarily collapse bind mounts or
+        // APFS firmlinks. Compare the two anchors against opposite ancestors
+        // by identity as well, without reading file contents.
+        && !diagnostic_ancestor_alias(root, path)
+        && !diagnostic_ancestor_alias(path, root)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_ancestor_alias(anchor: &Path, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = anchor.metadata() else {
+        return false;
+    };
+    path.ancestors().any(|p| {
+        p.metadata()
+            .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino())
+    })
+}
+
 /// Additional installed compiler resources are implicit, unlike the explicitly
 /// selected executable. Never extend those grants into a user-writable tree.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn trusted_compiler_resource(path: &Path) -> bool {
+pub(crate) fn trusted_compiler_resource(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     path.is_absolute()
         && path.canonicalize().is_ok_and(|actual| {
@@ -280,6 +330,49 @@ mod tests {
     use std::process::Output;
 
     use super::*;
+
+    #[test]
+    fn diagnostic_grants_exclude_both_directions_and_existing_aliases() {
+        let resource = Path::new("/toolchain/include");
+        let nested = resource.join("project");
+        for (root, path) in [
+            (nested.as_path(), resource),
+            (resource, nested.as_path()),
+            (resource, resource),
+            (Path::new("/TOOLCHAIN/INCLUDE/project"), resource),
+        ] {
+            assert!(!diagnostic_resource_allowed(root, path, &[]));
+        }
+        assert!(diagnostic_resource_allowed(
+            Path::new("/toolchain/include-other"),
+            resource,
+            &[]
+        ));
+        assert!(!diagnostic_resource_allowed(
+            Path::new("/project"),
+            resource,
+            &[resource.join("reserved")]
+        ));
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let installed = base.join("compiler-headers");
+        let project = installed.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&installed, &alias).unwrap();
+        assert!(!diagnostic_resource_allowed(&project, &alias, &[]));
+        assert!(!diagnostic_resource_allowed(&alias, &project, &[]));
+        assert!(!diagnostic_resource_allowed(
+            &installed,
+            &alias.join("missing.h"),
+            &[]
+        ));
+        assert!(diagnostic_resource_allowed(
+            &base.join("independent-project"),
+            &installed,
+            &[]
+        ));
+    }
 
     /// A workspace under home, since temp is always writable.
     pub(super) fn workspace() -> tempfile::TempDir {

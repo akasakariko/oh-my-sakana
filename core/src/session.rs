@@ -23,6 +23,7 @@ pub use headless::{HeadlessResume, SessionSidecars};
 pub use progress::TurnProgress;
 pub use shell_jobs::{ShellJob, ShellJobStatus};
 pub use trusted_repos::trust_signature;
+pub(crate) use trusted_repos::{bounded_diagnostic_probe, verify_workspace, Verification};
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -321,7 +322,7 @@ impl Session {
     }
 
     fn start_fresh(id: String, transcript: Arc<Transcript>, agent_state: Arc<AgentState>) -> Self {
-        let lsp = crate::lsp::Diagnostics::configured(agent_state.cwd(), agent_state.policy());
+        let lsp = crate::lsp::Diagnostics::configured(&agent_state);
         Self::start_fresh_with_config(id, transcript, agent_state, compact_config(), lsp)
     }
 
@@ -505,7 +506,7 @@ impl Session {
     ) -> Self {
         let context_tokens = approx_history_tokens(&history);
         Self {
-            lsp: crate::lsp::Diagnostics::configured(agent_state.cwd(), agent_state.policy()),
+            lsp: crate::lsp::Diagnostics::configured(&agent_state),
             trace_session: crate::local_trace::next_id(),
             id,
             is_subagent: false,

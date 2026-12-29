@@ -164,11 +164,186 @@ fn last_position(text: &str) -> (usize, usize) {
     )
 }
 
-/// Use the normal operator-pinned production launcher without mutating the
-/// parallel test process's global environment.
+/// Exercise the exact default discovery, with no operator pin or global-env
+/// mutation. The CI caller requires the installed distribution executable.
 #[cfg(target_os = "linux")]
-pub fn installed(root: &Path, policy: &Policy, clangd: &Path) -> Option<Diagnostics> {
-    Diagnostics::pinned(root, policy, root, clangd)
+pub fn installed_default(agent: &AgentState, required: &Path) -> Option<Diagnostics> {
+    let expected = required.canonicalize().ok()?;
+    assert_eq!(
+        discover_installed(std::time::Instant::now() + Duration::from_secs(2)).as_ref(),
+        Some(&expected)
+    );
+    Diagnostics::configured_with(
+        agent,
+        Settings::from_values(None, None, None),
+        discover_installed,
+    )
+}
+
+pub fn missing_default(agent: &AgentState, calls: Arc<AtomicUsize>) -> Option<Diagnostics> {
+    Diagnostics::configured_with(agent, Settings::from_values(None, None, None), move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        None
+    })
+}
+
+fn approved_agent(root: &Path) -> AgentState {
+    AgentState::new(crate::client::LlmClient::new_null(), root)
+        .with_policy(Policy::workspace_write([root.to_owned()]))
+        .with_approved_rules(Arc::new(
+            crate::project_instructions::RuleSnapshot::Approved {
+                origin: Arc::new(Workspace::open(root).unwrap()),
+                parents: Vec::new(),
+                local: None,
+            },
+        ))
+}
+
+#[tokio::test]
+async fn default_requires_approved_origin_and_discovery_is_lazy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let unchecked = AgentState::new(crate::client::LlmClient::new_null(), &root)
+        .with_policy(Policy::workspace_write([root.clone()]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    assert!(missing_default(&unchecked, Arc::clone(&calls)).is_none());
+    let trusted = Arc::new(approved_agent(&root));
+    let child = trusted.fork_for_subagent("child").unwrap();
+    assert!(missing_default(&child, Arc::clone(&calls)).is_none());
+    let disabled = Settings::from_values(Some("0".into()), None, None);
+    assert!(
+        Diagnostics::configured_with(&trusted, disabled, |_| panic!("disabled discovery"))
+            .is_none()
+    );
+    let scoped = Settings::from_values(
+        None,
+        Some(root.parent().unwrap().as_os_str().to_owned()),
+        None,
+    );
+    assert!(Diagnostics::configured_with(&trusted, scoped, |_| panic!(
+        "wrong workspace discovery"
+    ))
+    .is_none());
+    let lsp = missing_default(&trusted, Arc::clone(&calls)).expect("approved default");
+    assert!(lsp.observer().is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(lsp
+        .start(
+            &CancellationToken::new(),
+            Instant::now() + DEADLINE,
+            Arc::default()
+        )
+        .await
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn deferred_default_trust_waits_for_a_real_eligible_write_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::File::create(root.join("CLAUDE.md"))
+        .unwrap()
+        .set_len((crate::project_instructions::LIMIT + 1) as u64)
+        .unwrap();
+    let rules = Arc::new(
+        crate::project_instructions::RuleSnapshot::DeferredDynamicLeaf {
+            origin: Arc::new(Workspace::open(&root).unwrap()),
+        },
+    );
+    let agent = AgentState::new(crate::client::LlmClient::new_null(), &root)
+        .with_policy(Policy::workspace_write([root.clone()]))
+        .with_approved_rules(Arc::clone(&rules));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let disabled = Settings::from_values(Some("0".into()), None, None);
+    assert!(
+        Diagnostics::configured_with(&agent, disabled, |_| panic!("disabled discovery")).is_none()
+    );
+    let read_only = AgentState::new(crate::client::LlmClient::new_null(), &root)
+        .with_policy(Policy::planning(&root))
+        .with_approved_rules(rules);
+    assert!(missing_default(&read_only, Arc::clone(&calls)).is_none());
+    let diagnostics = missing_default(&agent, Arc::clone(&calls)).unwrap();
+    let state = diagnostics.verification.as_ref().unwrap();
+    assert!(state.get().is_none());
+    let observation = diagnostics.observer().unwrap();
+    assert!(observation
+        .prepare(&root.join("plain.txt"), agent.policy(), b"ok")
+        .is_none());
+    assert!(state.get().is_none());
+    let pending = observation
+        .prepare(&root.join("main.c"), agent.policy(), b"int x;")
+        .unwrap();
+    assert_eq!(state.get(), Some(&Verification::Unavailable));
+    // A preflight alone is not a reported edit and launches no peer.
+    assert_eq!(
+        diagnostics
+            .report(&observation, agent.policy(), &CancellationToken::new())
+            .await,
+        ""
+    );
+    observation.committed(pending);
+    let out = diagnostics
+        .report(&observation, agent.policy(), &CancellationToken::new())
+        .await;
+    assert!(out.contains("workspace trust could not be verified") && out.contains("edit kept"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn explicit_bad_server_never_triggers_auto_fallback_and_unsafe_auto_binary_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let executable = root.join("clangd");
+    std::fs::write(&executable, b"fixture only").unwrap();
+    let agent = approved_agent(&root);
+    for input in [
+        std::ffi::OsString::from("clangd"),
+        executable.as_os_str().to_owned(),
+        root.join("missing").as_os_str().to_owned(),
+    ] {
+        let settings = Settings::from_values(None, None, Some(input));
+        let diag = Diagnostics::configured_with(&agent, settings, |_| {
+            panic!("explicit selection must not fall back")
+        })
+        .expect("eligible edit gets unavailable");
+        assert!(diag
+            .start(
+                &CancellationToken::new(),
+                Instant::now() + DEADLINE,
+                Arc::default()
+            )
+            .await
+            .is_err());
+    }
+    let diag =
+        Diagnostics::configured_with(&agent, Settings::from_values(None, None, None), move |_| {
+            Some(executable.clone())
+        })
+        .unwrap();
+    assert!(diag
+        .start(
+            &CancellationToken::new(),
+            Instant::now() + DEADLINE,
+            Arc::default()
+        )
+        .await
+        .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_the_approved_workspace_disables_default_observation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    let agent = approved_agent(&root);
+    let diag = missing_default(&agent, Arc::new(AtomicUsize::new(0))).unwrap();
+    std::fs::rename(&root, tmp.path().join("retained")).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(diag.observer().is_none());
+    assert!(missing_default(&agent, Arc::new(AtomicUsize::new(0))).is_none());
 }
 
 pub fn fixture(root: &Path, missing: bool, timeout: Duration) -> (Diagnostics, Arc<Probe>) {

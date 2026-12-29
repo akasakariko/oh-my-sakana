@@ -181,15 +181,10 @@ fn installed_sdk(
     );
     let include = sdk.join("usr/include");
     let settings = sdk.join("SDKSettings.json");
-    let intersects = |a: &Path, b: &Path| {
-        let a = crate::policy::name_folded(a);
-        let b = crate::policy::name_folded(b);
-        a.starts_with(&b) || b.starts_with(&a)
-    };
     ensure!(
         [&include, &settings]
             .into_iter()
-            .all(|p| !intersects(p, root) && !secrets.iter().any(|s| intersects(p, s))),
+            .all(|p| super::diagnostic_resource_allowed(root, p, secrets)),
         "installed MacOSX SDK intersects a reserved location"
     );
     ensure!(
@@ -221,6 +216,20 @@ fn diagnostic_path(path: &Path) -> anyhow::Result<String> {
     Ok(sbpl_string(path))
 }
 
+/// Check both the fixed SBPL spelling and the resolved object where it
+/// exists. Some dyld paths are virtual/absent on particular OS versions.
+/// For missing leaves use the existing fail-closed resolver, so a dangling
+/// symlink to an as-yet-missing project file still cannot be granted.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_read_allowed(root: &Path, path: &Path, secrets: &[PathBuf]) -> bool {
+    super::diagnostic_resource_allowed(root, path, secrets)
+        && path
+            .canonicalize()
+            .ok()
+            .or_else(|| crate::pathutils::resolve_symlinks(path))
+            .is_some_and(|actual| super::diagnostic_resource_allowed(root, &actual, secrets))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn diagnostic_profile(
     root: &Path,
@@ -230,7 +239,10 @@ fn diagnostic_profile(
 ) -> anyhow::Result<String> {
     use anyhow::Context as _;
     let mut p = String::from("(version 1)\n(deny default)\n(allow sysctl-read)\n(allow process-info* (target self))\n(allow signal (target self))\n");
-    let _ = root; // The live project is never exposed to the server.
+    anyhow::ensure!(
+        diagnostic_read_allowed(root, program, secrets),
+        "diagnostic server intersects the workspace or a reserved location"
+    );
     let exe = diagnostic_path(program)?;
     let _ = writeln!(
         p,
@@ -239,7 +251,7 @@ fn diagnostic_profile(
     // Traverse only known ancestors. No unrestricted filesystem reads, shell
     // execution, file writes, pasteboard/keychain services, or network grants.
     let mut metadata: BTreeSet<PathBuf> = program.ancestors().skip(1).map(Path::to_owned).collect();
-    diagnostic_system_runtime(&mut p, &mut metadata)?;
+    diagnostic_system_runtime(root, secrets, &mut p, &mut metadata)?;
     let prefix = program
         .parent()
         .and_then(Path::parent)
@@ -256,7 +268,9 @@ fn diagnostic_profile(
         "libclang_rt.osx_dynamic.dylib",
     ] {
         let location = lib.join(name);
-        if !super::trusted_compiler_resource(&location) {
+        if !super::trusted_compiler_resource(&location)
+            || !diagnostic_read_allowed(root, &location, secrets)
+        {
             continue;
         }
         metadata.extend(location.ancestors().skip(1).map(Path::to_owned));
@@ -276,6 +290,7 @@ fn diagnostic_profile(
             let headers = version.path().join("include");
             if super::trusted_compiler_resource(&headers)
                 && headers.canonicalize().is_ok_and(|s| s == headers)
+                && diagnostic_read_allowed(root, &headers, secrets)
             {
                 metadata.extend(headers.ancestors().map(Path::to_owned));
                 let _ = writeln!(
@@ -287,19 +302,7 @@ fn diagnostic_profile(
         }
     }
     if let Some(sdk) = sdk {
-        let include = sdk.join("usr/include");
-        let settings = sdk.join("SDKSettings.json");
-        metadata.extend(include.ancestors().map(Path::to_owned));
-        let _ = writeln!(
-            p,
-            "(allow file-read* (subpath {}))",
-            diagnostic_path(&include)?
-        );
-        let _ = writeln!(
-            p,
-            "(allow file-read* (literal {}))",
-            diagnostic_path(&settings)?
-        );
+        diagnostic_sdk_grants(root, sdk, secrets, &mut p, &mut metadata)?;
     }
     // Dyld and Clang stat known ancestor directories while resolving
     // already-granted resources. Metadata only, never directory contents.
@@ -321,7 +324,38 @@ fn diagnostic_profile(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_sdk_grants(
+    root: &Path,
+    sdk: &Path,
+    secrets: &[PathBuf],
+    p: &mut String,
+    metadata: &mut BTreeSet<PathBuf>,
+) -> anyhow::Result<()> {
+    let include = sdk.join("usr/include");
+    let settings = sdk.join("SDKSettings.json");
+    anyhow::ensure!(
+        diagnostic_read_allowed(root, &include, secrets)
+            && diagnostic_read_allowed(root, &settings, secrets),
+        "installed MacOSX SDK intersects the workspace or a reserved location"
+    );
+    metadata.extend(include.ancestors().map(Path::to_owned));
+    let _ = writeln!(
+        p,
+        "(allow file-read* (subpath {}))",
+        diagnostic_path(&include)?
+    );
+    let _ = writeln!(
+        p,
+        "(allow file-read* (literal {}))",
+        diagnostic_path(&settings)?
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn diagnostic_system_runtime(
+    root: &Path,
+    secrets: &[PathBuf],
     p: &mut String,
     metadata: &mut BTreeSet<PathBuf>,
 ) -> anyhow::Result<()> {
@@ -333,6 +367,13 @@ fn diagnostic_system_runtime(
         "/System/Library/Frameworks/Foundation.framework",
     ] {
         let dir = Path::new(dir);
+        anyhow::ensure!(
+            super::diagnostic_resource_allowed(root, dir, secrets),
+            "installed macOS runtime intersects the workspace or a reserved location"
+        );
+        if !diagnostic_read_allowed(root, dir, secrets) {
+            continue; // An unresolved alternate runtime path gets no data grant.
+        }
         metadata.extend(dir.ancestors().map(Path::to_owned));
         let _ = writeln!(
             p,
@@ -350,6 +391,13 @@ fn diagnostic_system_runtime(
         "libxml2.2.dylib",
     ] {
         let location = PathBuf::from("/usr/lib").join(name);
+        anyhow::ensure!(
+            super::diagnostic_resource_allowed(root, &location, secrets),
+            "installed macOS runtime intersects the workspace or a reserved location"
+        );
+        if !diagnostic_read_allowed(root, &location, secrets) {
+            continue;
+        }
         metadata.extend(location.ancestors().skip(1).map(Path::to_owned));
         let _ = writeln!(
             p,
@@ -481,6 +529,39 @@ mod tests {
         assert!(
             p.ends_with("(deny file-read* file-map-executable (subpath \"/private/reserved\"))\n")
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn macos_diagnostic_data_grants_reject_a_workspace_in_implicit_resources() {
+        let program = Path::new("/opt/toolchain/usr/bin/clangd");
+        for root in [
+            "/usr/lib/system/project",
+            "/usr/lib/system",
+            "/usr/lib",
+            "/System/Library/Dyld/project",
+            "/System/Library/Frameworks/CoreFoundation.framework/project",
+        ] {
+            assert!(
+                diagnostic_profile(Path::new(root), program, &[], None).is_err(),
+                "{root}"
+            );
+        }
+        let sdk = Path::new("/opt/CommandLineTools/SDKs/MacOSX.sdk");
+        assert!(
+            diagnostic_profile(&sdk.join("usr/include/project"), program, &[], Some(sdk)).is_err()
+        );
+        assert!(diagnostic_profile(&sdk.join("usr"), program, &[], Some(sdk)).is_err());
+        assert!(
+            diagnostic_profile(Path::new("/selected/project"), program, &[], Some(sdk)).is_ok()
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("selected");
+        std::fs::create_dir_all(&root).unwrap();
+        let alias = base.join("missing-header-alias");
+        std::os::unix::fs::symlink(root.join("not-created.h"), &alias).unwrap();
+        assert!(!diagnostic_read_allowed(&root, &alias, &[]));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
