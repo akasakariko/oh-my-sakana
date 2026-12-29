@@ -371,7 +371,17 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
 [Pi の codemode](https://github.com/earendil-works/pi/blob/01ff087bc6b839e10ddb984d2d59cb1ded8a0245/packages/coding-agent/docs/codemode.md)
 と同様、呼び出しごとに新しい QuickJS 環境を使います。ループ、絞り込み、
 `Promise.allSettled` による個別のエラー処理が可能です。成功時にモデルへ返すのは
-`text(value)` の出力と最後の戻り値だけです。呼び出し間で状態は共有しません。
+`text(value)` の出力と最後の戻り値だけです。通常の呼び出しでは状態を共有しません。
+
+同じセッションで中間結果を再利用するときだけ、たとえば
+`{"state":"use","code":"state.values = [2,4,6]"}`、
+次に `{"state":"use","code":"return Math.max(...state.values)"}` と指定します。
+保持されるのは `state` オブジェクトの内容（UTF-8 JSON で最大 8 KiB）のみです。
+`{"state":"inspect"}` で表示、`{"state":"reset"}` で消去できます。
+セッション終了時や権限・エージェント切替時に消去され、再開や分岐でも引き継がれません。
+表示済みの内容は通常のツール出力と同じく履歴に残り得ます。
+失敗・中断・上限超過では更新されず、同時更新の競合時は再試行が必要です。
+ツールや実行権限は保存されず、`code_edit` からは利用できません。
 
 - 大きなファイルの一部は `await tools.read({path, offset: 101, limit: 8})` で
   読めます。指定した行の UTF-8 テキストを返します。範囲指定時の開始行は

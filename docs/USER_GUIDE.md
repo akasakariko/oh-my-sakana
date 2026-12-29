@@ -678,7 +678,22 @@ return await Promise.all(paths.slice(0, 31).map(async name => ({
 As in [Pi's codemode](https://github.com/earendil-works/pi/blob/01ff087bc6b839e10ddb984d2d59cb1ded8a0245/packages/coding-agent/docs/codemode.md),
 a fresh QuickJS guest can loop, filter and use `Promise.allSettled` to handle
 individual errors. Only `text(value)` and the final return value go back to
-the model on success. No state carries over between calls.
+the model on success. Ordinary calls carry no state. To opt in, pass
+`{"state":"use","code":"state.values = [2,4,6]; return state.values.length"}`.
+A later `{"state":"use","code":"return Math.max(...state.values)"}` returns
+`6` without reloading those values. Only properties of the `state` object
+are kept, as at most **8 KiB of UTF-8 JSON**. No live JS variables, functions,
+tool handles, approvals, or VM instances carry over. Nested tool calls always
+go through the normal checks again.
+
+Use `{"state":"inspect"}` to return the JSON or `{"state":"reset"}` to clear it;
+neither takes code. The slot exists only in this live session and is cleared on
+agent/permission rebind or session end. Resume, fork, and other sessions start
+empty. Explicitly returned or inspected values, like any tool output, can enter
+the conversation history; reset does not erase earlier messages. Failed or
+cancelled scripts, oversized state, or filtered/truncated results do not commit. Overlapping stateful calls use the same snapshot only until
+one commits or resets; the other returns a conflict and may be retried.
+`code_edit` never receives this slot.
 
 - `await tools.read({path})` (alias `read_file`) returns UTF-8 text.
   For a larger file, use `tools.read({path, offset: 101, limit: 8})` to get

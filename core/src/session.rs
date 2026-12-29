@@ -5,6 +5,7 @@
 //! `engine.main_loop`.
 
 pub mod client;
+pub(crate) mod code_state;
 mod error;
 mod headless;
 #[cfg(test)]
@@ -179,6 +180,7 @@ pub(crate) struct ToolTurn {
     pub(crate) call_id: String,
     pub(crate) is_subagent: bool,
     shell_jobs: Arc<shell_jobs::ShellJobs>,
+    pub(crate) code_call: Option<Arc<code_state::CodeCall>>,
     shell_job_id: Option<u64>,
     shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
     read_receipt: Option<Arc<AtomicBool>>,
@@ -195,6 +197,7 @@ impl ToolTurn {
             call_id: call_id.to_owned(),
             is_subagent: session.is_subagent,
             shell_jobs: Arc::clone(&session.shell_jobs),
+            code_call: None,
             shell_job_id,
             shell_return: None,
             read_receipt: None,
@@ -287,6 +290,7 @@ pub struct Session {
     transcript: Arc<Transcript>,
     /// In-flight native shell calls controlled only by this session.
     shell_jobs: Arc<shell_jobs::ShellJobs>,
+    pub(crate) code_state: Arc<code_state::CodeState>,
     /// Cancel token of the running turn, if any.
     task_cancellation_token: Mutex<Option<CancellationToken>>,
     /// The latest foreground task, so a stopping session can wait for it.
@@ -350,6 +354,7 @@ impl Session {
             completed_tail: Mutex::default(),
             transcript,
             shell_jobs: Arc::default(),
+            code_state: Arc::default(),
             task_cancellation_token: Mutex::new(None),
             task: Mutex::new(None),
             submitter: None,
@@ -507,6 +512,7 @@ impl Session {
             completed_tail: Mutex::default(),
             transcript,
             shell_jobs: Arc::default(),
+            code_state: Arc::default(),
             task_cancellation_token: Mutex::new(None),
             task: Mutex::new(None),
             submitter: None,
@@ -561,6 +567,7 @@ impl Session {
     }
 
     fn rebind_with_history(&self, agent_state: Arc<AgentState>, history: Vec<Message>) -> Self {
+        self.code_state.close();
         let mut session = Self::from_parts(
             self.id.clone(),
             Arc::clone(&self.transcript),
@@ -2129,8 +2136,11 @@ impl Session {
         } else {
             let mut prior_edits = Vec::new();
             let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
+            let code_call = (call.function.name == "code")
+                .then(|| Arc::new(code_state::CodeCall::new(&self.code_state)));
+            turn.code_call.clone_from(&code_call);
             gate.bind_turn(&mut turn, shell_return.as_ref());
-            let (mut output, exit_code, used, images, dispatch_ok) = match self
+            let (mut output, mut exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
                 .dispatch_in_turn(
                     &call.function.name,
@@ -2179,6 +2189,21 @@ impl Session {
                     },
                 )
                 .await;
+            if let Some(staged) = code_call.filter(|_| success) {
+                let clean = after.audit.is_none()
+                    && !after.truncated
+                    && image_notice.is_none()
+                    && media.is_empty();
+                if let Err(error) = staged.settle(clean, cancel) {
+                    let (message, code, interruption) =
+                        tool_dispatch_failure(&error, max_bytes, &mut Vec::new());
+                    output = message;
+                    cap_tool_output(&mut output, max_bytes);
+                    exit_code = code;
+                    details.interruption = interruption;
+                    disposition = ToolRunDisposition::from_dispatch(false, interruption);
+                }
+            }
             observed_native_read = native_read_is_observed(
                 gate.read_receipt.as_deref(),
                 &after,

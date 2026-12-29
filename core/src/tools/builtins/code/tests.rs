@@ -553,7 +553,10 @@ async fn session_json_reuses_one_actual_file_read_for_two_aggregates() {
     let first = query("values.length");
     let second = query("Math.max(...values)");
     for (script, expected) in [(&first, "[3,1]"), (&second, "[6,1]")] {
-        assert_eq!(session_code(&session, json!({"code":script}), &cancel).await, expected);
+        assert_eq!(
+            session_code(&session, json!({"code":script}), &cancel).await,
+            expected
+        );
     }
     for (script, expected) in [(&first, "[3,1]"), (&second, "[6,0]")] {
         assert_eq!(
@@ -561,4 +564,128 @@ async fn session_json_reuses_one_actual_file_read_for_two_aggregates() {
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn session_json_is_volatile_and_isolated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(agent(tmp.path()));
+    let session = Session::new("first-state", Arc::clone(&agent));
+    let other = Session::new("second-state", Arc::clone(&agent));
+    let cancel = CancellationToken::new();
+    let inspect = json!({"state":"inspect"});
+    assert_eq!(session_code(&session, inspect.clone(), &cancel).await, "{}");
+    assert_eq!(
+        session_code(
+            &session,
+            json!({"state":"use", "code":"globalThis.ephemeral = 1; state.n = 7; return 1"}),
+            &cancel
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        session_code(
+            &session,
+            json!({"state":"use", "code":"return [state.n, typeof ephemeral]"}),
+            &cancel
+        )
+        .await,
+        r#"[7,"undefined"]"#
+    );
+    assert_eq!(
+        session_code(&session, json!({"code":"return typeof state"}), &cancel).await,
+        "undefined"
+    );
+    assert_eq!(session_code(&other, inspect.clone(), &cancel).await, "{}");
+    assert_eq!(
+        session_code(&session, inspect.clone(), &cancel).await,
+        r#"{"n":7}"#
+    );
+    assert_eq!(
+        session_code(&session, json!({"state":"reset"}), &cancel).await,
+        "{}"
+    );
+    assert_eq!(session_code(&session, inspect.clone(), &cancel).await, "{}");
+    session_code(
+        &session,
+        json!({"state":"use", "code":"state.n = 8"}),
+        &cancel,
+    )
+    .await;
+    drop(session);
+    let resumed = Session::resume("first-state".into(), agent).unwrap();
+    assert_eq!(session_code(&resumed, inspect, &cancel).await, "{}");
+}
+
+#[tokio::test]
+async fn session_json_failure_or_cancel_leaves_committed_data_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::new("state-limits", Arc::new(agent(tmp.path())));
+    let token = CancellationToken::new();
+    let arg = |code| json!({"state":"use","code":code});
+    assert_eq!(
+        session_code(&session, arg("state.n = 1; return 1"), &token).await,
+        "1"
+    );
+    for (source, diagnostic) in [
+        ("state.n = 2; throw Error('stopped')", "stopped"),
+        ("state.x = '猫'.repeat(4096)", "8 KiB"),
+        ("state.x = 'a'.repeat(8192)", "8 KiB"),
+        ("state.fn = tools.read", "JSON values"),
+        ("state.n = 2; return 'x'.repeat(16385)", "truncated"),
+        ("state.n = 2; return '猫'.repeat(8192)", "truncated"),
+    ] {
+        let result = session_code(&session, arg(source), &token).await;
+        assert!(result.contains(diagnostic), "{result}");
+    }
+    // Cancel only after the actual dispatch acquired its transactional snapshot.
+    // The existing VM tests independently interrupt both sync and async guest loops.
+    let current = session.code_state.snapshot(&token).unwrap();
+    let baseline = Arc::strong_count(&current);
+    let during = CancellationToken::new();
+    let cancel_running = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&current) == baseline {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        during.cancel();
+    };
+    let (result, ()) = tokio::join!(
+        session_code(&session, arg("state.n = 3; for (;;) {}"), &during),
+        cancel_running
+    );
+    assert!(result.contains("cancel"), "{result}");
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    for args in [arg("state.n = 3"), json!({"state":"reset"})] {
+        let result = session_code(&session, args, &cancelled).await;
+        assert!(result.to_lowercase().contains("cancel"), "{result}");
+    }
+    assert_eq!(
+        session_code(&session, json!({"state":"inspect"}), &token).await,
+        r#"{"n":1}"#
+    );
+}
+
+#[tokio::test]
+async fn session_json_does_not_enable_reads_or_store_tool_handles() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("sample"), "benign").unwrap();
+    let session = Session::new(
+        "state-read-gate",
+        Arc::new(agent(tmp.path()).without_tool("read_file")),
+    );
+    let token = CancellationToken::new();
+    let save = json!({"state":"use", "code":"state.path = 'sample'; return 1"});
+    assert_eq!(session_code(&session, save, &token).await, "1");
+    let read = json!({"state":"use", "code":"try { await tools.read({path:state.path}); return 'ok' } catch(e) {return e.message}"});
+    assert!(session_code(&session, read, &token)
+        .await
+        .contains("project reads disabled"));
+    let result = session_code(&session, json!({"state":"reset","code":"return 5"}), &token).await;
+    assert!(result.contains("do not take code"), "{result}");
 }
