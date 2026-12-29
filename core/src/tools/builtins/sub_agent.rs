@@ -749,6 +749,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn structured_result_does_not_round_a_different_number_into_success() {
+        use serde_json::json;
+        for background in [false, true] {
+            for (ty, source) in [
+                ("integer", "1.0000000000000001"),
+                ("number", "9007199254740993.5"),
+                ("number", "1e-999"),
+            ] {
+                let outcome = structured_result(background, json!({"type":ty}), source).await;
+                assert_eq!(outcome, json!({"status":"invalid_output"}), "{source}");
+            }
+            assert_eq!(
+                structured_result(background, json!({"type":"integer"}), "1.2500e+02").await,
+                json!({"status":"ok","value":125.0})
+            );
+            let literal = json!("\"1.0000000000000001");
+            assert_eq!(
+                structured_result(background, json!({"type":"string"}), &literal.to_string()).await,
+                json!({"status":"ok","value":literal})
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn structured_cancellation_and_child_deadline_are_not_success() {
         use serde_json::json;
         let server = MockServer::start().await;
