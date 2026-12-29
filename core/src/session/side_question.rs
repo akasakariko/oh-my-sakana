@@ -55,6 +55,7 @@ impl SideAnswer {
 struct Observer<'a> {
     usage: &'a mut (Option<u64>, Option<u64>),
     received: usize,
+    unexpected_output: &'a mut bool,
     cancel: CancellationToken,
 }
 
@@ -74,6 +75,12 @@ impl LlmStreamHandler for Observer<'_> {
             self.cancel.cancel();
         }
         Ok(())
+    }
+
+    fn on_response_output_kind(&mut self, kind: Option<&str>) {
+        if !matches!(kind, Some("message" | "reasoning")) {
+            *self.unexpected_output = true;
+        }
     }
 
     fn on_arguments_delta(&mut self, _: &str) {
@@ -128,9 +135,11 @@ pub(super) async fn read_only_once(
 ) -> Result<SideAnswer, SideAnswer> {
     let cancel = CancellationToken::new();
     let mut usage = (None, None);
+    let mut unexpected_output = false;
     let handler = Observer {
         usage: &mut usage,
         received: 0,
+        unexpected_output: &mut unexpected_output,
         cancel: cancel.clone(),
     };
     let response = tokio::time::timeout(
@@ -149,6 +158,7 @@ pub(super) async fn read_only_once(
     let text = match msg.content.as_deref().map(str::trim) {
         Some(text)
             if !cancel.is_cancelled()
+                && (!reject_raw_tools || !unexpected_output)
                 && !text.is_empty()
                 && text.len() <= MAX_ANSWER_BYTES
                 && msg.tool_calls.as_ref().is_none_or(Vec::is_empty)

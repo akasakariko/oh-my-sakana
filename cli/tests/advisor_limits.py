@@ -32,9 +32,10 @@ class Mock(BaseHTTPRequestHandler):
             if not self.server.release_tail.wait(30):
                 return
             event = {"type":"response.output_text.delta","delta":"LATE_CANCELLED_REVIEW"}
-        elif packet["task"] == "raw-tool":
+        elif packet["task"].startswith("raw-tool"):
             item = {"type":"code_interpreter_call","id":"tool-item","status":"completed"}
-            event = {"type":"response.output_item.done","output_index":0,"item":item}
+            event = {"type": "response.output_item.added" if packet["task"] == "raw-tool-added" else "response.output_item.done",
+                     "output_index":0, "item":item}
         elif packet["task"] == "first":
             item = {"type":"function_call","call_id":"made-up","name":"fixture_review_again","arguments":"{}"}
             event = {"type":"response.output_item.done","output_index":0,"item":item}
@@ -42,10 +43,15 @@ class Mock(BaseHTTPRequestHandler):
             event = {"type":"response.output_text.delta","delta":"Run the isolated regression; no result is verified."}
         usage = {"input_tokens":7,"output_tokens":3,"total_tokens":10}
         try:
-            events = [event]
-            if packet["task"] == "raw-tool":
+            events = []
+            terminal = {"usage":usage}
+            if packet["task"] == "raw-tool-terminal":
+                terminal["output"] = [item]
+            else:
+                events.append(event)
+            if packet["task"].startswith("raw-tool"):
                 events.append({"type":"response.output_text.delta","output_index":1,"delta":"FAKE_TOOL_RESULT"})
-            events.append({"type":"response.completed", "response":{"usage":usage}})
+            events.append({"type":"response.completed", "response":terminal})
             for payload in events:
                 self.wfile.write(("data: " + json.dumps(payload) + "\n\n").encode())
                 self.wfile.flush()
@@ -122,7 +128,7 @@ def in_flight(binary):
         ui.quit()
 
 
-def raw_tool(binary):
+def raw_tool(binary, task):
     with fixture(handler=Mock) as (server, work, env), terminal(
             binary, work, env, 120, 32, (), None, shell=True) as ui:
         ui.wait(caret_has("Ask OMS"), "fresh composer")
@@ -133,17 +139,21 @@ def raw_tool(binary):
             ui.key(b"\r")
             return ui.wait(lambda s: has(s, marker) and caret_has("Ask OMS")(s), marker)
 
-        cmd("task raw-tool", "Task staged")
         cmd("model fixture/peer", "Reviewer: fixture/peer")
+        cmd("task " + task, "Task staged")
         ui.paste("/advisor review")
         ui.wait(caret_has("/advisor review"), "review composer")
         ui.key(b"\r")
         def rejected(s):
             assert not has(s, "FAKE_TOOL_RESULT"), "hosted tool item was misclassified as ordinary feedback"
+            # Use cumulative attempts in the status after receiving the
+            # actual request; each rejection must settle independently.
             return has(s, "No text-only side answer was returned.") and caret_has("Ask OMS")(s)
-        ui.wait(rejected, "raw tool item refused")
         _, request = server.requests.get(timeout=3)
+        assert json.loads(next(user_prompts(request)))["task"] == task
         assert not request.get("tools")
+        ui.wait(rejected, task + " refused")
+        cmd("status", "Advisor: enabled; idle")
         assert server.requests.empty()
         ui.quit()
 
@@ -151,4 +161,5 @@ def raw_tool(binary):
 if __name__ == "__main__":
     exercise(str(Path(sys.argv[1]).resolve()))
     in_flight(str(Path(sys.argv[1]).resolve()))
-    raw_tool(str(Path(sys.argv[1]).resolve()))
+    for task in ("raw-tool", "raw-tool-added", "raw-tool-terminal"):
+        raw_tool(str(Path(sys.argv[1]).resolve()), task)

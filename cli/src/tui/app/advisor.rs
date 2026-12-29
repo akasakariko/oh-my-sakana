@@ -62,7 +62,11 @@ impl Advisor {
             *previous_status = None;
             return None;
         };
-        if value.get("command").and_then(|arg| arg.as_str()) != Some(command.as_str()) {
+        let Some(observed_command) = value.get("command").and_then(|arg| arg.as_str()) else {
+            *previous_status = None;
+            return None;
+        };
+        if observed_command != command.as_str() {
             return None;
         }
         let Some(status) = code.filter(|status| *status > 0) else {
@@ -411,9 +415,11 @@ mod tests {
         app.advisor_observe("bash", &oversized, Some(0));
         app.advisor_observe("bash", args, Some(1));
         assert!(app.advisor_watching());
-        app.advisor_observe("bash", "{invalid", None);
-        app.advisor_observe("bash", args, Some(2));
-        assert!(app.advisor_watching());
+        for malformed_shape in ["{invalid", "{}", r#"{"command":null}"#, r#"{"command":7}"#] {
+            app.advisor_observe("bash", malformed_shape, None);
+            app.advisor_observe("bash", args, Some(2));
+            assert!(app.advisor_watching());
+        }
         app.advisor_observe("bash", args, Some(3));
         assert!(!app.advisor_watching());
         assert!(last(&app).contains("reports 2, 3"));

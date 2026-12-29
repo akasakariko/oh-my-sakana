@@ -135,6 +135,8 @@ where
                 }
             }
             Some("response.output_item.added") => {
+                self.handler
+                    .on_response_output_kind(event.pointer("/item/type").and_then(Value::as_str));
                 let index = event_index(&event);
                 if let Some(item) = event.get("item") {
                     self.item_kinds.insert(index, OutputKind::of(item));
@@ -155,6 +157,8 @@ where
                 }
             }
             Some("response.output_item.done") => {
+                self.handler
+                    .on_response_output_kind(event.pointer("/item/type").and_then(Value::as_str));
                 let index = event_index(&event);
                 if let Some(item) = event.get_mut("item").map(Value::take) {
                     self.item_kinds.insert(index, OutputKind::of(&item));
@@ -178,6 +182,16 @@ where
                 self.emit_web_search_call(&event, None, status);
             }
             Some("response.completed") => {
+                if let Some(output) = event.pointer("/response/output") {
+                    if let Some(items) = output.as_array() {
+                        for item in items {
+                            self.handler
+                                .on_response_output_kind(item.get("type").and_then(Value::as_str));
+                        }
+                    } else {
+                        self.handler.on_response_output_kind(None);
+                    }
+                }
                 self.usage = event.pointer("/response/usage").and_then(response_usage);
                 self.completed = true;
                 return true;
