@@ -7,16 +7,32 @@ const SKIPPED: &str = "skipped-release";
 
 pub(crate) fn check_at_launch(enabled: bool) -> Option<oneshot::Receiver<Version>> {
     let installed = Version::parse(RELEASE_VERSION?).ok()?;
-    if releases::is_nightly_release_stamp(&installed)
-        || !enabled
-        || !io::stdin().is_terminal()
-        || !io::stdout().is_terminal()
-    {
+    if !enabled || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return None;
     }
     let (mut tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let check = async {
+            #[cfg(any(unix, windows))]
+            {
+                if managed_entry::is_launched_worker() {
+                    // All errors, stale workers and absent selections fail closed;
+                    // never fall back to the Stable lookup for a managed worker.
+                    let available =
+                        tokio::time::timeout(TIMEOUT, managed_action::check_installed())
+                            .await
+                            .ok()?
+                            .ok()??;
+                    let skipped = sakanacode_core::project_config::global_config_dir()
+                        .and_then(|dir| read_skip(&dir.join(SKIPPED)));
+                    return (available.cmp_precedence(&installed).is_gt()
+                        && skipped.as_ref() != Some(&available))
+                    .then_some(available);
+                }
+            }
+            if releases::is_nightly_release_stamp(&installed) {
+                return None;
+            }
             // Never follow release metadata redirects during an unsolicited check.
             let client = release_client()
                 .redirect(reqwest::redirect::Policy::none())

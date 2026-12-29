@@ -22,6 +22,14 @@ on:
       - cli/Cargo.lock
       - cli/src/cli.rs
       - cli/src/main.rs
+      - cli/tests/managed_activation.py
+      - cli/tests/managed_windows_e2e.py
+      - cli/tests/managed_windows_storage.rs
+      - cli/tests/managed_installer_frontend.py
+      - cli/tests/managed_installer_frontend.ps1
+      - cli/tests/startup_update.py
+      - cli/tests/provider_presets.py
+      - cli/src/update/**
       - cli/src/update.rs
       - .github/workflows/install_script.yml
   pull_request:
@@ -49,6 +57,8 @@ jobs:
         run: |
           # shellcheck disable=SC2086 # SHELLS is a space-separated shell list
           cli/install_test.sh $SHELLS
+      - name: Verify channel installer dispatch and rejection on disposable fixtures
+        run: python3 cli/tests/managed_installer_frontend.py ./install.sh sh bash
       - name: Check release tag validation
         run: sh cli/release_metadata_test.sh
       - name: Check release notes generation
@@ -194,16 +204,112 @@ jobs:
             $oms = Join-Path $binDir 'oms.exe'
             if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'installed version is not 0.0.10' }
 
+            # Literal custom install directories remain supported. A directory
+            # occupying oms.exe is never interpreted as a destination folder.
+            $literalDir = Join-Path $work 'custom [bin]'
+            $env:OMS_INSTALL_DIR = $literalDir
+            & pwsh -NoProfile -File $installer
+            if ($LASTEXITCODE -ne 0) { throw 'literal bracket-path install failed' }
+            $literalExe = Join-Path $literalDir 'oms.exe'
+            if ((& $literalExe --version).Trim() -ne 'oms 0.0.10') { throw 'wrong bracket-path binary' }
+            Remove-Item -LiteralPath $literalExe
+            [IO.Directory]::CreateDirectory($literalExe) | Out-Null
+            $sentinel = Join-Path $literalExe 'keep'
+            [IO.File]::WriteAllText($sentinel, 'untouched')
+            $dirLog = & pwsh -NoProfile -File $installer 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $dirLog -notmatch 'target is a directory') { throw "installer accepted directory target: $dirLog" }
+            if ([IO.File]::ReadAllText($sentinel) -ne 'untouched' -or [IO.Directory]::GetFileSystemEntries($literalExe).Length -ne 1) { throw 'directory target contents changed' }
+            $env:OMS_INSTALL_DIR = $binDir
+
+            # Exercise the rename fallback in a runspace whose Set-Location
+            # differs from the process CWD. The identically named native-CWD
+            # file is a decoy; it and its lock namespace must be untouched.
+            $psRoot = Join-Path $work 'runspace'
+            $nativeRoot = Join-Path $work 'native'
+            $relDir = 'relative [bin]'
+            $liveDir = Join-Path $psRoot $relDir
+            $decoyDir = Join-Path $nativeRoot $relDir
+            [IO.Directory]::CreateDirectory($liveDir) | Out-Null
+            [IO.Directory]::CreateDirectory($decoyDir) | Out-Null
+            $liveTarget = Join-Path $liveDir 'oms.exe'
+            $decoy = Join-Path $decoyDir 'oms.exe'
+            [IO.File]::WriteAllText($liveTarget, 'prior runspace executable')
+            [IO.File]::WriteAllText($decoy, 'unrelated native-CWD file')
+            $scriptPath = Join-Path $work 'relative-dir-reinstall.ps1'
+            @'
+          param($Installer, $PsRoot, $NativeRoot, $RelDir, $LiveTarget)
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $PsRoot
+          [Environment]::CurrentDirectory = $NativeRoot
+          if ((Get-Location).Path -eq [Environment]::CurrentDirectory) { throw 'fixture needs different directories' }
+          $env:OMS_INSTALL_DIR = $RelDir
+          # Deny in-place writes, but permit renaming the old handle aside.
+          $handle = [IO.File]::Open($LiveTarget, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+          try { & $Installer } finally { $handle.Dispose() }
+          '@ | Set-Content -Encoding utf8 -LiteralPath $scriptPath
+            & pwsh -NoProfile -File $scriptPath $installer $psRoot $nativeRoot $relDir $liveTarget
+            if ($LASTEXITCODE -ne 0) { throw 'relative-path fallback failed' }
+            if ((& $liveTarget --version).Trim() -ne 'oms 0.0.10') { throw 'wrong relative installation target' }
+            if ([IO.File]::ReadAllText($decoy) -ne 'unrelated native-CWD file' -or [IO.Directory]::GetFileSystemEntries($decoyDir).Length -ne 1) { throw 'installer wrote into the process-CWD namespace' }
+
+            # A read handle permitting writes and deletion observes the old
+            # file object even after the pathname is updated. Replacing the
+            # verified staged file must preserve those original bytes.
+            $heldDir = Join-Path $work 'held-install'
+            [IO.Directory]::CreateDirectory($heldDir) | Out-Null
+            $heldTarget = Join-Path $heldDir 'oms.exe'
+            [IO.File]::Copy($oms, $heldTarget)
+            $heldHash = (Get-FileHash -LiteralPath $heldTarget).Hash
+            $heldArchive = Join-Path $web 'install/oms-windows-x86_64.zip'
+            $heldSidecar = "$heldArchive.sha256"
+            $priorArchive = [IO.File]::ReadAllBytes($heldArchive)
+            $priorSidecar = [IO.File]::ReadAllBytes($heldSidecar)
+            $env:OMS_INSTALL_DIR = $heldDir
+            $handle = [IO.File]::Open($heldTarget, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+              [IO.File]::Copy("$web/download/v0.0.11/oms-windows-x86_64.zip", $heldArchive, $true)
+              [IO.File]::Copy("$web/download/v0.0.11/oms-windows-x86_64.zip.sha256", $heldSidecar, $true)
+              & pwsh -NoProfile -File $installer
+              if ($LASTEXITCODE -ne 0 -or (& $heldTarget --version).Trim() -ne 'oms 0.0.11') { throw 'staged replacement did not publish the new binary' }
+              $null = $handle.Seek(0, [IO.SeekOrigin]::Begin)
+              $retainedHash = [BitConverter]::ToString($sha.ComputeHash($handle)).Replace('-', '')
+              if ($retainedHash -ine $heldHash) { throw 'installer modified incumbent file object in place' }
+            } finally {
+              $sha.Dispose()
+              $handle.Dispose()
+              [IO.File]::WriteAllBytes($heldArchive, $priorArchive)
+              [IO.File]::WriteAllBytes($heldSidecar, $priorSidecar)
+              $env:OMS_INSTALL_DIR = $binDir
+            }
+
+            # This harmless native candidate has a valid archive checksum but
+            # fails its --version probe. A failed reinstall must leave working
+            # OMS byte-for-byte unchanged, not only return a failure status.
+            $originalHash = (Get-FileHash $oms -Algorithm SHA256).Hash
+            $badSource = Join-Path $work 'unusable.rs'
+            $badExe = Join-Path $work 'unusable.exe'
+            Set-Content -Encoding ascii $badSource 'fn main() { assert_eq!(std::env::args().nth(1).as_deref(), Some("--version")); eprintln!("fixture: candidate version probe failed"); std::process::exit(23) }'
+            rustc --crate-name unusable $badSource -o $badExe
+            if ($LASTEXITCODE -ne 0) { throw 'cannot build the synthetic candidate' }
+            Package-Oms $badExe "$web/install"
+            $probeLog = & pwsh -NoProfile -File $installer 2>&1 | Out-String
+            $probeExit = $LASTEXITCODE
+            if ($probeLog -notmatch 'fixture: candidate version probe failed') { throw "did not exercise failed probe: $probeLog" }
+            if ((Get-FileHash $oms -Algorithm SHA256).Hash -ne $originalHash) { throw 'failed version probe replaced working OMS' }
+            if ($probeExit -eq 0) { throw 'failed version probe reported a successful install' }
+            if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'incumbent no longer runs' }
+
             $checked = (& $oms update --check | Out-String)
             if ($checked -notmatch 'Latest:\s+OMS 0\.0\.11') { throw "update --check unexpected: $checked" }
 
             $checksum = "$web/download/v0.0.11/oms-windows-x86_64.zip.sha256"
-            $good = Get-Content -Raw $checksum
+            $good = [IO.File]::ReadAllBytes($checksum)
             Set-Content -Encoding ascii $checksum ("$('0' * 64)  oms-windows-x86_64.zip")
             & $oms update
             if ($LASTEXITCODE -eq 0) { throw 'update accepted a bad checksum' }
             if ((& $oms --version).Trim() -ne 'oms 0.0.10') { throw 'refused update changed the binary' }
-            Set-Content -Encoding ascii $checksum $good
+            [IO.File]::WriteAllBytes($checksum, $good)
 
             & $oms update
             if ($LASTEXITCODE -ne 0) { throw 'oms update failed' }
@@ -219,3 +325,24 @@ jobs:
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
+
+      - name: Verify PowerShell frontend rejection before network access
+        shell: pwsh
+        run: ./cli/tests/managed_installer_frontend.ps1 -Installer (Resolve-Path install.ps1)
+      - name: Verify the installer frontend on Windows PowerShell 5.1
+        shell: powershell
+        run: ./cli/tests/managed_installer_frontend.ps1 -Installer (Resolve-Path install.ps1)
+      - name: Test managed storage and recovery on native NTFS
+        shell: pwsh
+        run: |
+          $test = Join-Path $env:RUNNER_TEMP 'oms-managed-storage.exe'
+          rustc --edition=2021 --test cli/tests/managed_windows_storage.rs -o $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise verified Stable and Nightly managed channels on Windows
+        shell: pwsh
+        run: python cli/tests/managed_windows_e2e.py
+      - name: Run portable archive admission tests natively on Windows
+        shell: pwsh
+        run: cargo test --release --locked --manifest-path cli/Cargo.toml --bin oms portable_zip_tests -- --nocapture

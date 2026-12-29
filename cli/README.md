@@ -299,6 +299,8 @@ Built-in [DeepSeek, OpenCode Go and Command Code GOAT](../docs/PROVIDER_PRESETS.
 
 ## Updates
 
+For a managed Stable or Nightly installation, see [release channels](../docs/RELEASE_CHANNELS.md). `oms update --check` reports its installed channel and versions; `oms update` follows the saved channel, and `oms update --channel stable|nightly` explicitly switches. The startup prompt follows the same saved channel. These commands require a published compatible Stable bootstrap; they do not convert an existing standalone executable. The details below describe standalone builds.
+
 This section describes `main`; older binaries may not include channel queries or
 Nightly update protection. Check `oms update --help` for available options.
 
@@ -317,9 +319,10 @@ to compare versions without downloading the archive. Run `oms update` to
 install a newer stable release. OMS verifies the archive checksum and
 replaces only the running `oms` binary. Restart open sessions to use the new version.
 
-On a Nightly-stamped build, plain `oms update --check` reports the installed build
-without a remote lookup. Plain `oms update` refuses to install an update rather
-than switching to Stable.
+On a Nightly-stamped build, plain `oms update --check` compares the installed build
+with the newest Nightly in GitHub release metadata. This read-only check uses the
+build stamp, not a saved channel preference. Plain `oms update` still refuses to
+install an update rather than switching to Stable.
 
 To inspect either channel from a release-stamped build:
 
