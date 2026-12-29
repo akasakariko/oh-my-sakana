@@ -49,10 +49,19 @@ impl Advisor {
     // be folded twice: the turn removes its live tool before calling this.
     fn observe(&mut self, tool: &str, args: &str, code: Option<i32>) -> Option<[i32; 2]> {
         let (command, previous_status) = self.watch.as_mut()?;
-        if !matches!(tool, "bash" | "powershell") || args.len() > 8192 {
+        if !matches!(tool, "bash" | "powershell") {
             return None;
         }
-        let value = serde_json::from_str::<serde_json::Value>(args).ok()?;
+        // A shell call with unparseable arguments might be the watched
+        // command. Do not preserve a streak across an unknown outcome.
+        if args.len() > 8192 {
+            *previous_status = None;
+            return None;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(args) else {
+            *previous_status = None;
+            return None;
+        };
         if value.get("command").and_then(|arg| arg.as_str()) != Some(command.as_str()) {
             return None;
         }

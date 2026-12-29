@@ -17,7 +17,7 @@ statuses, OMS suggests a review once. No call, data transfer or budget charge
 occurs until you manually run `/advisor review`. A sandbox launcher can return
 an error before the check runs, so OMS never describes those statuses as proof
 that the tests ran or failed. Zero, negative statuses, shell codes 126 and above, and missing or interrupted results
-reset the streak. Unrelated commands do not advance it. Replacing the packet or
+reset the streak. Shell calls whose arguments cannot be safely parsed reset the streak too. Unrelated known commands do not advance it. Replacing the packet or
 reviewer disarms the reminder; use `/advisor unwatch` to disarm it yourself.
 
 Requests can incur provider charges; at most three review attempts are made per

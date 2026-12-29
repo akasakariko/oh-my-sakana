@@ -116,7 +116,7 @@ pub(super) async fn ask(
         Message::system(format!("Answer this independent side question in plain text. No tools are available. You cannot see the actual chat text or file contents. If details are missing, say so. Recent visible activity (categories only): [{labels}].")),
         Message::user(question),
     ];
-    read_only_once(client, &messages)
+    read_only_once(client, &messages, false)
         .await
         .unwrap_or_else(|note| note)
 }
@@ -124,6 +124,7 @@ pub(super) async fn ask(
 pub(super) async fn read_only_once(
     client: Client,
     messages: &[Message],
+    reject_raw_tools: bool,
 ) -> Result<SideAnswer, SideAnswer> {
     let cancel = CancellationToken::new();
     let mut usage = (None, None);
@@ -150,7 +151,14 @@ pub(super) async fn read_only_once(
             if !cancel.is_cancelled()
                 && !text.is_empty()
                 && text.len() <= MAX_ANSWER_BYTES
-                && msg.tool_calls.as_ref().is_none_or(Vec::is_empty) =>
+                && msg.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                && (!reject_raw_tools
+                    || msg.response_items.iter().all(|item| {
+                        matches!(
+                            item.get("type").and_then(serde_json::Value::as_str),
+                            Some("message" | "reasoning")
+                        )
+                    })) =>
         {
             text
         }

@@ -39,6 +39,7 @@ pub(super) async fn review(client: crate::client::HttpClient, packet: Packet) ->
     read_only_once(
         client.with_session_id(&crate::transcript::new_session_id()),
         &messages,
+        true,
     )
     .await
 }

@@ -1228,6 +1228,11 @@ impl Runtime {
         } else if self.swarm_is_retiring() {
             self.app
                 .note("· Waiting for /swarm to stop. This action wasn't run.".into());
+            if matches!(&request, Request::Advisor(_)) {
+                // The generic refusal must settle the review already admitted
+                // by the app. Its call budget remains spent, with no dispatch.
+                self.app.advisor_finished(None);
+            }
             return Ok(());
         }
         match request {
