@@ -1124,6 +1124,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_result_slash_palette_does_not_authorize_enter_or_tab() {
+        for key in [KeyCode::Enter, KeyCode::Tab] {
+            let mut app = mk();
+            app.set_ext_cmds(vec![sakanacode_core::middleware::ExtCmd {
+                module_id: "@test/commands".into(),
+                name: "deploy".into(),
+                descriptions: std::collections::HashMap::new(),
+            }]);
+            stage_local_shell_result(&mut app);
+            // Replace the whole edited result without a reset/clear. Its local
+            // provenance belongs to the draft, regardless of the text.
+            app.composer.mouse_select(0..app.composer.text.len(), false);
+            app.on_term_event(CtEvent::Paste("/dep".into()));
+            assert!(app.composer.is_local_shell_result());
+            app.on_term_event(k(key));
+            assert!(app.composer.is_local_shell_result(), "slash palette discarded local-only provenance");
+            assert!(!app.op.is_active(), "slash palette submitted a local-only draft");
+            assert!(app.take_request().is_none());
+            app.on_term_event(k(KeyCode::Enter));
+            assert!(app.composer.is_local_shell_result());
+            assert!(!app.op.is_active());
+        }
+    }
+
+    #[tokio::test]
     async fn local_result_undo_does_not_authorize_enter_sharing() {
         let mut app = mk();
         stage_local_shell_result(&mut app);
