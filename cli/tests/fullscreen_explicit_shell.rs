@@ -14,20 +14,21 @@ def typed(ui, command):
     ui.wait(caret_has(command), 'entire command displayed before review')
     ui.key(b'\r')
 
-def review(ui, server, work):
+def review(ui, server, work, queued_share=False):
     state = ui.wait(lambda s: has(s, 'F8 to run') or has(s, 'piped-reply'),
                     'local confirmation or old model echo')
     assert has(state, 'F8 to run'), ('typed command reached the model rather than local review', state)
     assert server.requests.empty()
     assert not (work / 'composer-witness').exists()
-    ui.key(b'\x1b[19~')  # xterm F8, never a character in pasted command text
+    # F5 in the same native terminal write predates any output or result review.
+    ui.key(b'\x1b[19~' + (b'\x1b[15~' if queued_share else b''))
 
 with fixture() as (server, work, env), terminal(sys.argv[1], work, env, 108, 28, (), None) as ui:
     ui.wait(caret_has('Ask OMS'), 'ordinary fullscreen composer')
     assert ALT_ENTER in ui.wire
     cmd = 'printf %s synthetic-result > composer-witness; printf %s output-only; exit 7'
     typed(ui, cmd)
-    review(ui, server, work)
+    review(ui, server, work, queued_share=True)
     ui.wait(lambda s: has(s, 'exit 7') and has(s, 'output-only') and has(s, 'F5 to share'),
             'bounded local result and independent exit status')
     assert (work / 'composer-witness').read_text() == 'synthetic-result'

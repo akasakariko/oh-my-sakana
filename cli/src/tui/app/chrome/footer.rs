@@ -122,7 +122,7 @@ impl App {
         if self.is_busy() {
             return first_fit(&["ctrl+c interrupt"]);
         }
-        if self.local_shell_result_pending {
+        if self.composer.is_local_shell_result() {
             return first_fit(&["f5 share local result · ctrl+c discard", "f5 share"]);
         }
         if let Some(action) = self.action_hint(room.try_into().unwrap_or(u16::MAX)) {

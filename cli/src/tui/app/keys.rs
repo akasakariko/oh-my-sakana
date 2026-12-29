@@ -470,12 +470,11 @@ impl App {
         }
 
         match key.code {
-            KeyCode::F(5) if key.modifiers.is_empty() && self.local_shell_result_pending => {
+            KeyCode::F(5) if key.modifiers.is_empty() && self.composer.is_local_shell_result() => {
                 let text = self.composer.expanded().trim().to_owned();
                 if !text.is_empty() {
                     self.submit_draft(text, false);
                 }
-                self.local_shell_result_pending = !self.composer.is_empty();
             }
             KeyCode::Char('c') if ctrl => {
                 self.on_ctrl_c();
@@ -587,7 +586,6 @@ impl App {
                     }
                     self.submitter.interrupt();
                 } else if clear_armed {
-                    self.local_shell_result_pending = false;
                     self.composer.reset();
                 } else {
                     // Esc is easy to hit by accident (it also cancels an IME
@@ -641,7 +639,6 @@ impl App {
             return;
         }
         if !self.composer.is_empty() {
-            self.local_shell_result_pending = false;
             self.composer.reset();
             self.exit_armed = false;
             return;
@@ -679,12 +676,8 @@ impl App {
 
     pub(super) fn submit(&mut self) {
         let text = self.composer.expanded().trim().to_string();
-        if self.local_shell_result_pending {
-            if text.is_empty() {
-                self.local_shell_result_pending = false;
-            } else {
-                self.note("· F5 to share this local result, or Ctrl+C to discard it.".into());
-            }
+        if self.composer.is_local_shell_result() {
+            self.note("· F5 to share this local result, or Ctrl+C to discard it.".into());
             return;
         }
         if text.is_empty() {
@@ -826,8 +819,7 @@ impl App {
                 self.note(text.clone());
                 if same_draft {
                     self.composer.clear_submitted();
-                    self.composer.set(text);
-                    self.local_shell_result_pending = true;
+                    self.composer.set_local_shell_result(text);
                     self.note("· F5 to share this result, or Ctrl+C to keep it local.".into());
                 } else {
                     self.note("· Result kept local; current draft was not replaced.".into());
@@ -937,7 +929,11 @@ impl App {
     /// Write the external editor's text back into the composer, ready to edit
     /// and send with Enter.
     pub fn set_composer(&mut self, text: String) {
-        self.composer.set(text);
+        if self.composer.is_local_shell_result() {
+            self.composer.set_local_shell_result(text);
+        } else {
+            self.composer.set(text);
+        }
         self.palette_selected = 0;
     }
 
@@ -1137,7 +1133,10 @@ mod tests {
         app.on_term_event(ctrl('z'));
         assert_eq!(app.composer.text, draft);
         app.on_term_event(k(KeyCode::Enter));
-        assert_eq!(app.composer.text, draft, "undo authorized local result disclosure");
+        assert_eq!(
+            app.composer.text, draft,
+            "undo authorized local result disclosure"
+        );
         assert!(!app.op.is_active());
     }
 
@@ -1152,7 +1151,10 @@ mod tests {
         app.on_term_event(ctrl('s'));
         assert_eq!(app.composer.text, draft);
         app.on_term_event(k(KeyCode::Enter));
-        assert_eq!(app.composer.text, draft, "stash restore authorized local result disclosure");
+        assert_eq!(
+            app.composer.text, draft,
+            "stash restore authorized local result disclosure"
+        );
         assert!(!app.op.is_active());
     }
 
@@ -1164,7 +1166,10 @@ mod tests {
         assert!(app.composer.is_empty());
         typ(&mut app, "ordinary fixture prompt");
         app.on_term_event(k(KeyCode::Enter));
-        assert!(app.composer.is_empty(), "unrelated prompt incorrectly required F5");
+        assert!(
+            app.composer.is_empty(),
+            "unrelated prompt incorrectly required F5"
+        );
         assert!(app.op.is_active());
     }
 

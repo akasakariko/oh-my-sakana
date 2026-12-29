@@ -25,6 +25,8 @@ const PASTE_BLOCK_LINES: usize = 10;
 
 /// Paste labels in a text as `(start, index into pastes)`, in text order.
 type Labels = Vec<(usize, usize)>;
+type UndoSnapshot = (String, usize, Labels, bool);
+type AwayDraft = (String, Labels, bool);
 
 enum Paste {
     Text(String),
@@ -36,9 +38,10 @@ enum Paste {
 pub(super) struct Draft {
     text: String,
     cursor: usize,
-    undo: Vec<(String, usize, Labels)>,
+    undo: Vec<UndoSnapshot>,
     pastes: Vec<(String, Paste)>,
     labels: Labels,
+    local_shell_result: bool,
 }
 
 /// One editing operation on the composer. The keys that produce each one are
@@ -74,6 +77,8 @@ impl Edit {
 pub struct Composer {
     /// A fresh physical keypress, never restored by undo, recall, or a paste.
     typed_bang: bool,
+    /// A local shell result requires its own explicit sharing gesture.
+    local_shell_result: bool,
     /// The buffer; may span multiple lines (Shift/Alt+Enter).
     pub(crate) text: String,
     /// Byte index into `text`; always on a char boundary.
@@ -81,7 +86,7 @@ pub struct Composer {
     /// Selected bytes in the draft (never display columns or a partial paste label).
     selected: Option<Range<usize>>,
     /// Undo snapshots of `(text, cursor, labels)`, oldest first.
-    undo: Vec<(String, usize, Labels)>,
+    undo: Vec<UndoSnapshot>,
     /// Whether the last mutation was a plain insertion. A run of typing takes
     /// ONE snapshot, so undo steps back over a word rather than a keystroke.
     coalescing: bool,
@@ -101,13 +106,14 @@ pub struct Composer {
     fresh_paste: Option<(usize, usize)>,
     /// The labelled buffer `set` last replaced. A history walk returns to
     /// its draft by setting the same text again, and gets the labels back.
-    away: Option<(String, Labels)>,
+    away: Option<AwayDraft>,
 }
 
 impl Composer {
     pub fn new() -> Self {
         Self {
             typed_bang: false,
+            local_shell_result: false,
             text: String::new(),
             cursor: 0,
             selected: None,
@@ -232,6 +238,7 @@ impl Composer {
         self.typed_bang = false;
         self.deselect();
         self.snapshot();
+        self.local_shell_result = false;
         self.text.clear();
         self.labels.clear();
         self.cursor = 0;
@@ -241,6 +248,7 @@ impl Composer {
     /// text did not vanish, it became a turn, and `Up` is how it comes back.
     pub fn clear_submitted(&mut self) {
         self.typed_bang = false;
+        self.local_shell_result = false;
         self.deselect();
         self.text.clear();
         self.cursor = 0;
@@ -264,6 +272,7 @@ impl Composer {
             undo: std::mem::take(&mut self.undo),
             pastes: std::mem::take(&mut self.pastes),
             labels: std::mem::take(&mut self.labels),
+            local_shell_result: std::mem::take(&mut self.local_shell_result),
         };
         self.deselect();
         self.away = None;
@@ -281,6 +290,7 @@ impl Composer {
         self.undo = draft.undo;
         self.pastes = draft.pastes;
         self.labels = draft.labels;
+        self.local_shell_result = draft.local_shell_result;
         self.away = None;
         self.moved();
     }
@@ -298,16 +308,28 @@ impl Composer {
         self.typed_bang = false;
         self.deselect();
         self.snapshot();
-        let labels = match &self.away {
-            Some((draft, labels)) if *draft == text => labels.clone(),
-            _ => Vec::new(),
+        let (labels, local_result) = match &self.away {
+            Some((draft, labels, local_result)) if *draft == text => {
+                (labels.clone(), *local_result)
+            }
+            _ => (Vec::new(), false),
         };
         let replaced = std::mem::replace(&mut self.labels, labels);
-        if !replaced.is_empty() {
-            self.away = Some((std::mem::take(&mut self.text), replaced));
+        let replaced_result = std::mem::replace(&mut self.local_shell_result, local_result);
+        if !replaced.is_empty() || replaced_result {
+            self.away = Some((std::mem::take(&mut self.text), replaced, replaced_result));
         }
         self.cursor = text.len();
         self.text = text;
+    }
+
+    pub(super) fn is_local_shell_result(&self) -> bool {
+        self.local_shell_result
+    }
+
+    pub(super) fn set_local_shell_result(&mut self, text: String) {
+        self.set(text);
+        self.local_shell_result = !self.text.is_empty();
     }
 
     /// Replace `range` of the text, keeping the labels where they are: one
@@ -326,6 +348,9 @@ impl Composer {
             }
         }
         self.text.replace_range(range, with);
+        if self.text.is_empty() {
+            self.local_shell_result = false;
+        }
     }
 
     /// Accept a completion as one undo step, moving following paste chips intact.
@@ -614,12 +639,13 @@ impl Composer {
     pub fn undo(&mut self) -> bool {
         self.typed_bang = false;
         self.deselect();
-        let Some((text, cursor, labels)) = self.undo.pop() else {
+        let Some((text, cursor, labels, local_result)) = self.undo.pop() else {
             return false;
         };
         self.text = text;
         self.cursor = cursor;
         self.labels = labels;
+        self.local_shell_result = local_result;
         self.moved();
         true
     }
@@ -722,12 +748,20 @@ impl Composer {
         if self
             .undo
             .last()
-            .is_some_and(|(text, _, labels)| text == &self.text && labels == &self.labels)
+            .is_some_and(|(text, _, labels, local_result)| {
+                text == &self.text
+                    && labels == &self.labels
+                    && *local_result == self.local_shell_result
+            })
         {
             return;
         }
-        self.undo
-            .push((self.text.clone(), self.cursor, self.labels.clone()));
+        self.undo.push((
+            self.text.clone(),
+            self.cursor,
+            self.labels.clone(),
+            self.local_shell_result,
+        ));
         if self.undo.len() > UNDO_DEPTH {
             self.undo.remove(0);
         }

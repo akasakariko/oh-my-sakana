@@ -854,6 +854,26 @@ impl Runtime {
         while let Ok(event) = self.term_rx.try_recv() {
             cancel |= explicit_shell_cancel_key(&event);
         }
+        // The parked input producer can still have an already-buffered
+        // terminal event below its channel boundary. Consume that backlog
+        // while we exclusively own the reader, with a fail-closed bound.
+        const MAX_BACKEND_EVENTS: usize = 128;
+        let mut drained = false;
+        for _ in 0..MAX_BACKEND_EVENTS {
+            match crossterm::event::poll(Duration::ZERO) {
+                Ok(false) => {
+                    drained = true;
+                    break;
+                }
+                Ok(true) => match crossterm::event::read() {
+                    Ok(event) => cancel |= explicit_shell_cancel_key(&event),
+                    Err(_) => break,
+                },
+                Err(_) => break,
+            }
+        }
+        // On overflow or read error, do not install a shareable result.
+        cancel |= !drained;
         self.input.resume();
         self.refresh_size();
         cancel
