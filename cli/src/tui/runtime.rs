@@ -3036,6 +3036,20 @@ pub(crate) async fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_shell_cancel_recognizes_the_ordinary_ctrl_bracket_alias() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        let event = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        assert!(super::explicit_shell_cancel_key(&event(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(super::explicit_shell_cancel_key(&event(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(super::explicit_shell_cancel_key(&event(KeyCode::Char('['), KeyModifiers::CONTROL)));
+        assert!(!super::explicit_shell_cancel_key(&event(KeyCode::Char('['), KeyModifiers::NONE)));
+        assert!(!super::explicit_shell_cancel_key(&event(KeyCode::Char('['), KeyModifiers::CONTROL | KeyModifiers::ALT)));
+        assert!(!super::explicit_shell_cancel_key(&Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('['), KeyModifiers::CONTROL, KeyEventKind::Release
+        ))));
+    }
+
     use super::*;
 
     fn revocation_fixture_pair(cwd: &std::path::Path) -> (App, Conversation) {
