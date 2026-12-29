@@ -30,8 +30,13 @@ pub enum CommandPhase<'a> {
     },
 }
 
+/// The display label shared by a command's started/completed items.
+pub fn command_label(tool: &str, args: &str) -> String {
+    format!("{tool}({})", oneline(args))
+}
+
 /// The lifecycle event, not its payload, determines whether the item is done.
-pub fn command_execution(id: &str, tool: &str, args: &str, phase: CommandPhase<'_>) -> Value {
+pub fn command_execution(id: &str, command: &str, phase: CommandPhase<'_>) -> Value {
     let (output, exit_code, status) = match phase {
         CommandPhase::Started => ("", None, "in_progress"),
         CommandPhase::Finished {
@@ -53,7 +58,7 @@ pub fn command_execution(id: &str, tool: &str, args: &str, phase: CommandPhase<'
     json!({
         "id": id,
         "type": "command_execution",
-        "command": format!("{tool}({})", oneline(args)),
+        "command": command,
         "aggregated_output": output,
         "exit_code": exit_code,
         "status": status,
@@ -217,15 +222,15 @@ mod tests {
         let mut ids = ItemIds::default();
         // A command's started/completed pair shares one item id.
         let id = ids.next();
-        let started = command_execution(&id, "bash", r#"{"command":"ls"}"#, CommandPhase::Started);
+        let label = command_label("bash", r#"{"command":"ls"}"#);
+        let started = command_execution(&id, &label, CommandPhase::Started);
         assert_eq!(started["id"], "item_0");
         assert_eq!(started["type"], "command_execution");
         assert_eq!(started["status"], "in_progress");
         assert_eq!(started["exit_code"], Value::Null);
         let done = command_execution(
             &id,
-            "bash",
-            r#"{"command":"ls"}"#,
+            &label,
             CommandPhase::Finished {
                 output: "ok",
                 exit_code: Some(0),
@@ -236,8 +241,7 @@ mod tests {
         assert_eq!(done["status"], "completed");
         let failed = command_execution(
             &ids.next(),
-            "bash",
-            "{}",
+            &command_label("bash", "{}"),
             CommandPhase::Finished {
                 output: "boom",
                 exit_code: Some(2),
