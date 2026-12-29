@@ -15,6 +15,7 @@ use anyhow::Context;
 
 use super::BuiltinModule;
 use crate::agent;
+use crate::agent::result_contract::{ContractTurn, Schema};
 use crate::agent::{EventSender, MailType};
 use crate::client::message::Message;
 use crate::client::protocol::ToolSpec;
@@ -60,6 +61,13 @@ impl BuiltinModule for SubAgentModule {
     }
 }
 
+fn output_schema_spec() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Optional local JSON Schema (4096 bytes; maximum nested depth 12). Each node requires a single type: object, array, string, number, integer, boolean, or null. Objects support properties, required, and boolean additionalProperties; arrays support items. No references or other keywords. Return up to 16384 bytes of JSON. The parent receives {status:ok,value:...}, invalid_output, cancelled, timeout, or failed; no automatic validation retries."
+    })
+}
+
 /// Build the specification for asynchronously spawning a sub-agent.
 fn spawn_sub_agent_spec() -> ToolSpec {
     serde_json::from_value(serde_json::json!({
@@ -73,6 +81,7 @@ fn spawn_sub_agent_spec() -> ToolSpec {
                     "type": "string",
                     "description": "Unique sub-agent name consisting of ASCII letters, digits, or underscores."
                 },
+                "output_schema": output_schema_spec(),
                 "system_prompt": {
                     "type": "string",
                     "description": "System prompt for the sub-agent. If you are about to monitor the progress with using `wait_sub_tasks` tool, you should instruct the agent to report progress (incl. the reasons of toolcall, what the agent is currently working for, and so on) before each tool-call."
@@ -93,30 +102,48 @@ fn spawn_sub_agent_spec() -> ToolSpec {
     .expect("Builtin JSON must be parsable.")
 }
 
+#[derive(serde::Deserialize)]
+struct ChildArgs {
+    name: String,
+    system_prompt: String,
+    instruction: String,
+    timeout_seconds: Option<u64>,
+}
+
+fn child_args(mut args: serde_json::Value) -> anyhow::Result<(ChildArgs, Option<Schema>)> {
+    let schema = Schema::from_args(&mut args)?;
+    let mut child: ChildArgs = serde_json::from_value(args)?;
+    if let Some(schema) = &schema {
+        anyhow::ensure!(
+            child.timeout_seconds != Some(0),
+            "timeout_seconds must be positive"
+        );
+        child.instruction = schema.instruction(&child.instruction);
+    }
+    Ok((child, schema))
+}
+
 /// Spawn a sub-agent and return without waiting for its response.
 async fn spawn_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
-    #[derive(serde::Deserialize)]
-    struct Args {
-        name: String,
-        system_prompt: String,
-        instruction: String,
-        timeout_seconds: Option<u64>,
-    }
-
     let ToolArgs {
         args: args_value,
         cancel,
         agent_state,
         ..
     } = tool_args;
-    let args: Args = serde_json::from_value(args_value)?;
+    let (args, schema) = child_args(args_value)?;
+    let parent = Arc::downgrade(&agent_state);
+    let sender = match schema {
+        Some(schema) => EventSender::Contract(Arc::new(ContractTurn::new(schema, Some(parent)))),
+        None => EventSender::AgentMailbox(parent),
+    };
 
     let sub_agent_state = Arc::new(
         agent_state
             .fork_for_subagent(&args.name)?
             .without_tool("spawn_sub_agent")
             .with_system_prompts([Message::system(&args.system_prompt)])
-            .with_event_sender(EventSender::AgentMailbox(Arc::downgrade(&agent_state))),
+            .with_event_sender(sender),
     );
     let sub_agent_id = sub_agent_state.agent_id().to_owned();
     let deadline = args.timeout_seconds.map(Duration::from_secs);
@@ -255,6 +282,7 @@ fn run_sub_agent_spec() -> ToolSpec {
                     "type": "string",
                     "description": "sub-agent name consisting of alpha-numeric characters or an underscore."
                 },
+                "output_schema": output_schema_spec(),
                 "system_prompt": {
                     "type": "string",
                     "description": "system prompt"
@@ -262,6 +290,10 @@ fn run_sub_agent_spec() -> ToolSpec {
                 "instruction": {
                     "type": "string",
                     "description": "the first message to be sent",
+                },
+                "timeout_seconds": {
+                    "type": "integer", "minimum": 1,
+                    "description": "Optional structured-result timeout in seconds; applies only with output_schema."
                 }
             },
             "required": ["name", "system_prompt", "instruction"]
@@ -270,31 +302,34 @@ fn run_sub_agent_spec() -> ToolSpec {
 }
 
 async fn run_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
-    #[derive(serde::Deserialize)]
-    struct Args {
-        name: String,
-        system_prompt: String,
-        instruction: String,
-    }
-
     let ToolArgs {
         args: args_value,
         cancel,
         agent_state,
         ..
     } = tool_args;
-    let args: Args = serde_json::from_value(args_value)?;
+    let (args, schema) = child_args(args_value)?;
 
-    // Keep the sub-agent's internal stream private. Its final message is returned
-    // through ToolOutput and the parent emits that as its ToolCallEnd.
+    let child = agent_state
+        .fork_for_subagent(&args.name)?
+        .with_system_prompts(&[Message::system(&args.system_prompt)]);
+    if let Some(schema) = schema {
+        let turn = Arc::new(ContractTurn::new(schema, None));
+        let state = Arc::new(child.with_event_sender(EventSender::Contract(Arc::clone(&turn))));
+        let outcome = agent::run_contract_turn(
+            &state,
+            &turn,
+            &args.instruction,
+            args.timeout_seconds.map(Duration::from_secs),
+            &cancel,
+        )
+        .await;
+        return Ok(ToolOutput::text(outcome.json()));
+    }
+
+    // Keep the plain-text path and its events private, as before.
     let (sub_event_tx, _) = tokio::sync::mpsc::unbounded_channel();
-    let sub_agent_state = Arc::new(
-        agent_state
-            .fork_for_subagent(&args.name)?
-            .with_system_prompts(&[Message::system(&args.system_prompt)])
-            .with_event_sender(sub_event_tx),
-    );
-
+    let sub_agent_state = Arc::new(child.with_event_sender(sub_event_tx));
     let session = agent::run_sub_agent(&sub_agent_state, &args.instruction, &cancel).await?;
     if cancel.is_cancelled() {
         anyhow::bail!(ToolCancelled("sub-agent cancelled"));
@@ -567,7 +602,11 @@ mod tests {
         );
     }
 
-    async fn structured_result(async_child: bool, schema: serde_json::Value, reply: &str) -> serde_json::Value {
+    async fn structured_result(
+        async_child: bool,
+        schema: serde_json::Value,
+        reply: &str,
+    ) -> serde_json::Value {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/responses"))
@@ -584,21 +623,36 @@ mod tests {
         let input = serde_json::json!({
             "name": "child", "system_prompt": "inspect the fixture", "instruction": "summarize",
             "output_schema": schema,
-        }).to_string();
-        let args = tool_args(&input, workspace.path(), &nopolicy(), &nocancel(), Arc::clone(&parent));
+        })
+        .to_string();
+        let args = tool_args(
+            &input,
+            workspace.path(),
+            &nopolicy(),
+            &nocancel(),
+            Arc::clone(&parent),
+        );
         let result = if async_child {
             spawn_sub_agent(args).await.unwrap();
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
                     for (kind, msg) in parent.peek_mail() {
-                        assert!(!matches!(kind, MailType::SubAgent { .. }), "unvalidated sub-agent mail");
-                        if matches!(kind, MailType::SubTaskCompleted { .. } | MailType::SubTaskAborted { .. }) {
+                        assert!(
+                            !matches!(kind, MailType::SubAgent { .. }),
+                            "unvalidated sub-agent mail"
+                        );
+                        if matches!(
+                            kind,
+                            MailType::SubTaskCompleted { .. } | MailType::SubTaskAborted { .. }
+                        ) {
                             return msg.content.unwrap();
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await.expect("structured terminal mail")
+            })
+            .await
+            .expect("structured terminal mail")
         } else {
             run_sub_agent(args).await.unwrap().output
         };
@@ -614,13 +668,137 @@ mod tests {
         },"required":["findings"]});
         for background in [false, true] {
             for value in [json!({"findings":[{"ok":true}]}), json!({"findings":[]})] {
-                let actual = structured_result(background, schema.clone(), &value.to_string()).await;
+                let actual =
+                    structured_result(background, schema.clone(), &value.to_string()).await;
                 assert_eq!(actual, json!({"status":"ok","value":value}));
             }
-            for output in ["{}".to_owned(), r#"{"findings":[{"ok":1}]}"#.to_owned(), "not JSON".to_owned(), " ".repeat(65537)] {
+            for output in [
+                "{}".to_owned(),
+                r#"{"findings":[{"ok":1}]}"#.to_owned(),
+                "not JSON".to_owned(),
+                " ".repeat(65537),
+            ] {
                 let actual = structured_result(background, schema.clone(), &output).await;
                 assert_eq!(actual["status"], "invalid_output");
                 assert!(actual.get("value").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_contracts_do_not_start_either_child() {
+        use serde_json::json;
+        let parent = AgentState::test_default(LlmClient::new_null());
+        parent.open_mailbox();
+        let mut deep = json!({"type":"null"});
+        for _ in 0..14 {
+            deep = json!({"type":"array","items":deep});
+        }
+        for schema in [
+            serde_json::Value::Null,
+            json!({"type":"mystery"}),
+            json!({"type":"object","required":["a","a"]}),
+            json!({"type":"array","items":{"type":"number","$ref":"https://example.invalid/schema"}}),
+            json!({"type":"object","patternProperties":{}}),
+            json!({"type":"object","required":["x".repeat(4096)]}),
+            deep,
+        ] {
+            let raw = json!({"name":"child","instruction":"fixture","system_prompt":"test","output_schema":schema}).to_string();
+            for background in [false, true] {
+                let a = tool_args(&raw, &cwd(), &nopolicy(), &nocancel(), Arc::clone(&parent));
+                let result = if background {
+                    spawn_sub_agent(a).await
+                } else {
+                    run_sub_agent(a).await
+                };
+                assert!(result.is_err());
+                assert_eq!(parent.sub_task_count(), 1);
+                assert!(parent.peek_mail().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_empty_values_and_size_boundary() {
+        use serde_json::json;
+        for background in [false, true] {
+            for (ty, value) in [
+                ("null", json!(null)),
+                ("string", json!("")),
+                ("array", json!([])),
+                ("object", json!({})),
+            ] {
+                let actual =
+                    structured_result(background, json!({"type":ty}), &value.to_string()).await;
+                assert_eq!(actual, json!({"status":"ok","value":value}));
+            }
+            let at_limit = "x".repeat(16382);
+            let actual = structured_result(
+                background,
+                json!({"type":"string"}),
+                &json!(at_limit).to_string(),
+            )
+            .await;
+            assert_eq!(actual, json!({"status":"ok","value":at_limit}));
+            let too_big = json!(format!("{at_limit}x")).to_string();
+            assert_eq!(
+                structured_result(background, json!({"type":"string"}), &too_big).await,
+                json!({"status":"invalid_output"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_cancellation_and_child_deadline_are_not_success() {
+        use serde_json::json;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("null").set_delay(Duration::from_secs(10)))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let workspace = tempfile::tempdir().unwrap();
+        for background in [false, true] {
+            for cancelled in [false, true] {
+                let (parent, _events) = AgentState::test_with_cwd_and_event_rx(
+                    LlmClient::new_http(server.uri(), "test-key", "test-model"),
+                    workspace.path(),
+                );
+                parent.open_mailbox();
+                let token = CancellationToken::new();
+                if cancelled {
+                    token.cancel();
+                }
+                let raw = json!({"name":"child","system_prompt":"fixture","instruction":"return null","timeout_seconds":1,"output_schema":{"type":"null"}}).to_string();
+                let a = tool_args(
+                    &raw,
+                    workspace.path(),
+                    &nopolicy(),
+                    &token,
+                    Arc::clone(&parent),
+                );
+                let output = if background {
+                    spawn_sub_agent(a).await.unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if let Some((kind, msg)) = parent.peek_mail().pop() {
+                                assert!(matches!(kind, MailType::SubTaskAborted { .. }));
+                                return msg.content.unwrap();
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap()
+                } else {
+                    run_sub_agent(a).await.unwrap().output
+                };
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+                    json!({"status": if cancelled {"cancelled"} else {"timeout"}})
+                );
+                assert_eq!(token.is_cancelled(), cancelled);
             }
         }
     }

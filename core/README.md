@@ -139,6 +139,32 @@ upgrade. Wasmtime's compiled-code disk cache is runtime-version specific:
 the first run on 48 can be cold. Subsequent invocations reuse compiled code
 and prelinked components, not per-call stores or filesystem permissions.
 
+## Structured sub-agent results
+
+The built-in `run_sub_agent` and `spawn_sub_agent` accept an optional
+`output_schema`. Omit it for the original text behavior. For example:
+
+```json
+{"name":"check","system_prompt":"Check the supplied fixture.","instruction":"Summarize the result.","output_schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}
+```
+
+A successful synchronous call returns JSON such as
+`{"status":"ok","value":{"ok":true}}`. A spawned child sends the same JSON as
+one terminal mailbox message attributed to its subtask ID; the initial spawn
+receipt is not the result. `wait_sub_tasks` still reports task status rather
+than consuming the mail. Failure envelopes have no `value`; their statuses
+are `invalid_output`, `cancelled`, `timeout`, and `failed` (engine failure).
+A valid JSON `null`, `""`, `[]`, or `{}` is not a failure.
+
+This local JSON Schema subset requires one explicit JSON type per node.
+Objects accept `properties`, `required`, and boolean `additionalProperties`;
+arrays accept `items`. Unknown keywords and all references are rejected before
+launch. The compact schema is limited to 4 KiB and 12 levels below its root.
+A final answer must be a single JSON value, within 16 KiB including surrounding
+whitespace, whose envelope fits the model's tool-result budget. Invalid
+answers do not trigger another child run. Use `timeout_seconds` for an optional
+structured child deadline; timing out a wait alone does not stop the child.
+
 ## Embedded modules
 
 `build.rs` embeds every `<name>.wasm` in `core/embedded_wasm/`, paired with
