@@ -32,6 +32,9 @@ class Mock(BaseHTTPRequestHandler):
             if not self.server.release_tail.wait(30):
                 return
             event = {"type":"response.output_text.delta","delta":"LATE_CANCELLED_REVIEW"}
+        elif packet["task"] == "raw-tool":
+            item = {"type":"code_interpreter_call","id":"tool-item","status":"completed"}
+            event = {"type":"response.output_item.done","output_index":0,"item":item}
         elif packet["task"] == "first":
             item = {"type":"function_call","call_id":"made-up","name":"fixture_review_again","arguments":"{}"}
             event = {"type":"response.output_item.done","output_index":0,"item":item}
@@ -39,7 +42,11 @@ class Mock(BaseHTTPRequestHandler):
             event = {"type":"response.output_text.delta","delta":"Run the isolated regression; no result is verified."}
         usage = {"input_tokens":7,"output_tokens":3,"total_tokens":10}
         try:
-            for payload in (event, {"type":"response.completed", "response":{"usage":usage}}):
+            events = [event]
+            if packet["task"] == "raw-tool":
+                events.append({"type":"response.output_text.delta","output_index":1,"delta":"FAKE_TOOL_RESULT"})
+            events.append({"type":"response.completed", "response":{"usage":usage}})
+            for payload in events:
                 self.wfile.write(("data: " + json.dumps(payload) + "\n\n").encode())
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
@@ -115,6 +122,33 @@ def in_flight(binary):
         ui.quit()
 
 
+def raw_tool(binary):
+    with fixture(handler=Mock) as (server, work, env), terminal(
+            binary, work, env, 120, 32, (), None, shell=True) as ui:
+        ui.wait(caret_has("Ask OMS"), "fresh composer")
+
+        def cmd(line, marker):
+            ui.paste("/advisor " + line)
+            ui.wait(caret_has("/advisor " + line), "composer: " + line)
+            ui.key(b"\r")
+            return ui.wait(lambda s: has(s, marker) and caret_has("Ask OMS")(s), marker)
+
+        cmd("task raw-tool", "Task staged")
+        cmd("model fixture/peer", "Reviewer: fixture/peer")
+        ui.paste("/advisor review")
+        ui.wait(caret_has("/advisor review"), "review composer")
+        ui.key(b"\r")
+        def rejected(s):
+            assert not has(s, "FAKE_TOOL_RESULT"), "hosted tool item was misclassified as ordinary feedback"
+            return has(s, "No text-only side answer was returned.") and caret_has("Ask OMS")(s)
+        ui.wait(rejected, "raw tool item refused")
+        _, request = server.requests.get(timeout=3)
+        assert not request.get("tools")
+        assert server.requests.empty()
+        ui.quit()
+
+
 if __name__ == "__main__":
     exercise(str(Path(sys.argv[1]).resolve()))
     in_flight(str(Path(sys.argv[1]).resolve()))
+    raw_tool(str(Path(sys.argv[1]).resolve()))

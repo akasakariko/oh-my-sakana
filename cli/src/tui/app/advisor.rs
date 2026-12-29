@@ -392,6 +392,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unparseable_shell_observation_breaks_reminder_streak() {
+        let mut app = mk();
+        app.advisor_command("watch cargo test");
+        let args = r#"{"command":"cargo test"}"#;
+        app.advisor_observe("bash", args, Some(1));
+        let oversized =
+            serde_json::json!({"command":"cargo test","workdir":"x".repeat(8192)}).to_string();
+        app.advisor_observe("bash", &oversized, Some(0));
+        app.advisor_observe("bash", args, Some(1));
+        assert!(app.advisor_watching());
+        app.advisor_observe("bash", "{invalid", None);
+        app.advisor_observe("bash", args, Some(2));
+        assert!(app.advisor_watching());
+        app.advisor_observe("bash", args, Some(3));
+        assert!(!app.advisor_watching());
+        assert!(last(&app).contains("reports 2, 3"));
+        assert!(app.take_request().is_none());
+    }
+
+    #[tokio::test]
     async fn observed_statuses_only_suggest_never_spend_or_send() {
         use sakanacode_core::session::ShellJobStatus;
         let mut app = mk();
