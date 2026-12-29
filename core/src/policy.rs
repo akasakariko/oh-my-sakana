@@ -189,6 +189,14 @@ impl Policy {
         }
     }
 
+    /// Deny writes while preserving all existing read and network restrictions.
+    /// Never widens `Policy::strict()`.
+    #[cfg(test)]
+    pub(crate) fn into_read_only(mut self) -> Self {
+        self.write_mode = WriteMode::Denied;
+        self
+    }
+
     /// Build a workspace-write policy confined to workspace roots.
     pub fn workspace_write<I>(roots: I) -> Self
     where
@@ -514,6 +522,15 @@ impl Policy {
             (!self.workspace_reads_only || within_roots(real, &roots))
                 && self.read_mode.check_under_home(real, &roots, home)
         }
+    }
+
+    /// A lexical compatibility check for an inert, memory-only preview.
+    /// This is not permission to read or write any disk path.
+    pub(crate) fn has_confined_workspace(&self, cwd: &Path) -> bool {
+        self.write_mode == WriteMode::Workspace
+            && self.read_mode != ReadMode::Denied
+            && cwd.is_absolute()
+            && within_roots(cwd, &self.workspaces)
     }
 
     /// Whether child processes run without the OS sandbox. This is not a

@@ -22,6 +22,55 @@ type Pack = (
     gix_pack::data::File<Vec<u8>>,
 );
 
+fn fanout_path(id: ObjectId) -> String {
+    let hex = id.to_string();
+    format!("{}/{}", &hex[..2], &hex[2..])
+}
+
+fn decode_loose(z: &[u8], limit: usize) -> Result<(Kind, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    flate2::read::ZlibDecoder::new(z)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, "Loose object exceeds its limit");
+    let end = bytes
+        .iter()
+        .take(64)
+        .position(|&c| c == 0)
+        .context("object header")?;
+    let (kind, size) = std::str::from_utf8(&bytes[..end])?
+        .split_once(' ')
+        .context("object header")?;
+    let kind = Kind::from_bytes(kind.as_bytes())?;
+    ensure!(size.parse::<usize>()? == bytes.len() - end - 1);
+    Ok((kind, bytes.split_off(end + 1)))
+}
+
+fn verify_object(id: ObjectId, want: Kind, kind: Kind, data: &[u8]) -> Result<()> {
+    ensure!(
+        kind == want && gix_object::compute_hash(HASH, kind, data)? == id,
+        "Object mismatch"
+    );
+    Ok(())
+}
+
+/// Read through an already-open, anchored objects directory. A private
+/// committed import never discovers packs, alternates, or a missing object.
+pub(crate) fn read_anchored_loose_object(
+    objects: &Dir,
+    id: ObjectId,
+    want: Kind,
+    body_limit: usize,
+) -> Result<Vec<u8>> {
+    let input_limit = body_limit.saturating_add(64 * 1024).min(OBJ);
+    let output_limit = body_limit.saturating_add(64).min(OBJ);
+    let bytes = fs::bytes(objects, Path::new(&fanout_path(id)), input_limit)?;
+    let (kind, data) = decode_loose(&bytes, output_limit)?;
+    ensure!(data.len() <= body_limit, "Object body exceeds its limit");
+    verify_object(id, want, kind, &data)?;
+    Ok(data)
+}
+
 struct DeltaEntry {
     kind: Kind,
     compressed_size: usize,
@@ -156,27 +205,9 @@ impl Store {
             std::time::Instant::now() < self.deadline && self.allowance > 0,
             "Object budget exhausted"
         );
-        let hex = id.to_string();
-        let path = format!("objects/{}/{}", &hex[..2], &hex[2..]);
+        let path = format!("objects/{}", fanout_path(id));
         let (kind, data) = match fs::bytes(&self.dir, Path::new(&path), OBJ) {
-            Ok(z) => {
-                let mut buf = Vec::new();
-                flate2::read::ZlibDecoder::new(&z[..])
-                    .take(OBJ as u64 + 1)
-                    .read_to_end(&mut buf)?;
-                ensure!(buf.len() <= OBJ);
-                let end = buf
-                    .iter()
-                    .take(64)
-                    .position(|&c| c == 0)
-                    .context("object header")?;
-                let (kind, size) = std::str::from_utf8(&buf[..end])?
-                    .split_once(' ')
-                    .context("object header")?;
-                let k = Kind::from_bytes(kind.as_bytes())?;
-                ensure!(size.parse::<usize>()? == buf.len() - end - 1);
-                (k, buf.split_off(end + 1))
-            }
+            Ok(z) => decode_loose(&z, OBJ)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.ensure_packs()?;
                 let mut found = None;
@@ -212,14 +243,21 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         };
+        self.checked_object(id, want, kind, data)
+    }
+
+    fn checked_object(
+        &mut self,
+        id: ObjectId,
+        want: Kind,
+        kind: Kind,
+        data: Vec<u8>,
+    ) -> Result<Vec<u8>> {
         self.allowance = self
             .allowance
             .checked_sub(data.len())
             .context("Object budget exhausted")?;
-        ensure!(
-            kind == want && gix_object::compute_hash(HASH, kind, &data)? == id,
-            "Object mismatch"
-        );
+        verify_object(id, want, kind, &data)?;
         Ok(data)
     }
 

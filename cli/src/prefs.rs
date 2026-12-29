@@ -8,26 +8,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use sakanacode_core::providers;
-use serde::{Deserialize, Serialize};
 
 const STATE_FILE_NAME: &str = "state.json";
 
-/// The persisted CLI state.
-#[derive(Debug, Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelPrefs {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// Provider/account namespace for new picks. Older state had a bare model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    /// Older files described a model namespace, not a durable provider choice.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub active: bool,
-    /// Absent means the model's default level.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
-}
+pub use sakanacode_core::swarm::SavedModelSelection as ModelPrefs;
 
 fn state_path() -> Option<PathBuf> {
     Some(sakanacode_core::project_config::global_config_dir()?.join(STATE_FILE_NAME))

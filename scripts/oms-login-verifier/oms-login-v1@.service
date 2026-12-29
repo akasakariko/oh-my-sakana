@@ -1,0 +1,44 @@
+[Unit]
+Description=One bounded local OMS login check
+RequiresMountsFor=/run/oms-verifier-jobs /var/lib/oms-login-verifier
+ConditionPathExists=/etc/oms-verifier/login-v1.images
+
+[Service]
+Type=exec
+User=oms-login-worker
+Group=oms-login-worker
+SupplementaryGroups=oms-login-engine
+ExecStart=/usr/bin/python3 -I -B /usr/lib/oms-login-verifier/worker.py
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+StateDirectory=oms-login-verifier
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ReadWritePaths=/run/oms-verifier-jobs
+LimitNOFILE=1024
+LimitCORE=0
+MemoryMax=512M
+TasksMax=96
+RuntimeMaxSec=49min
+TimeoutStopSec=75s
+KillMode=control-group
+Restart=no
