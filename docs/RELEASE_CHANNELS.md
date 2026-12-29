@@ -33,7 +33,9 @@ oms update --check
 Replace `nightly` with `stable` to explicitly enroll managed Stable. Set
 `OMS_INSTALL_DIR` before running the installer to choose another new directory.
 Windows requires the final name `oms-managed-v2`, a fixed local NTFS volume,
-a trusted parent, and no reparse-point ancestors. An old bootstrap or an
+a trusted parent, and no reparse-point ancestors. The reserved Windows leaf
+is case-insensitive for enrollment; do not use another spelling of it for a
+sibling config directory. An old bootstrap or an
 existing target causes an explicit managed installation to fail, not silently
 install Stable. Add the actual reported installation path to PATH ahead of
 other OMS binaries. Verify with `command -v oms` or `Get-Command oms`.

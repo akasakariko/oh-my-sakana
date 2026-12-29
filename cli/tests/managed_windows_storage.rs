@@ -265,6 +265,41 @@ fn ordinary_inherited_directory_is_not_enrolled_or_repermissioned() {
 }
 
 #[test]
+fn late_physical_overlap_removes_only_new_empty_config() {
+    let fixture = Fixture::new();
+    let parent = PinnedDir::open(&fixture.0).unwrap();
+    let destination = fixture.0.join(layout::PUBLIC_DIR);
+    let stage = parent.create_private_dir(OsStr::new("incoming")).unwrap();
+
+    // Force this storage-level boundary to observe an actual directory
+    // identity collision even on a volume without Unicode name aliases.
+    // The public installer ordinarily refuses the exact spelling earlier.
+    let err = layout::Layout::initialize(stage, &destination, b"bootstrap", &destination)
+        .err()
+        .expect("late overlap must be refused");
+    assert!(err.to_string().contains("overlapping install"), "{err}");
+    assert!(!destination.exists());
+
+    let existing = parent
+        .create_private_dir(OsStr::new(layout::PUBLIC_DIR))
+        .unwrap();
+    let predecessor = existing.id().unwrap();
+    let note = destination.join("keep");
+    fs::write(&note, b"keep").unwrap();
+    drop(existing);
+    let other = parent
+        .create_private_dir(OsStr::new("incoming-existing"))
+        .unwrap();
+    let refused = layout::Layout::initialize(other, &destination, b"bootstrap", &destination);
+    assert!(refused.is_err());
+    assert_eq!(
+        PinnedDir::open(&destination).unwrap().id().unwrap(),
+        predecessor
+    );
+    assert_eq!(fs::read(note).unwrap(), b"keep");
+}
+
+#[test]
 fn reopening_the_published_directory_finds_the_same_config_namespace() {
     let dir = Fixture::new();
     let cfg = Fixture::new();

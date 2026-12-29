@@ -221,9 +221,13 @@ impl Layout {
                     drop(dir);
                     drop(home);
                     let parent = PinnedDir::open(
-                        config.parent().ok_or_else(|| bad("missing config parent"))?,
+                        config
+                            .parent()
+                            .ok_or_else(|| bad("missing config parent"))?,
                     )?;
-                    let leaf = config.file_name().ok_or_else(|| bad("missing config name"))?;
+                    let leaf = config
+                        .file_name()
+                        .ok_or_else(|| bad("missing config name"))?;
                     // Native identity-preserving empty-directory removal;
                     // never remove an existing or externally populated tree.
                     parent.discard_empty_dir(leaf, id)?;

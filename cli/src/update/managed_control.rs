@@ -94,7 +94,7 @@ fn checked_config(parent: &Path, leaf: &std::ffi::OsStr) -> Result<PathBuf> {
             let b = fs::metadata(&config_parent)?;
             if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
                 ensure!(
-                    !config_leaf.eq_ignore_ascii_case(leaf),
+                    config_leaf != leaf,
                     "overlapping install and configuration"
                 );
             }

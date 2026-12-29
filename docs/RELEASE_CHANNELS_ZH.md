@@ -24,7 +24,7 @@ $env:Path = "$HOME\oms-managed-v2;$env:Path"
 oms update --check
 ```
 
-将 `nightly` 改为 `stable` 即可显式安装托管 Stable。提前设置 `OMS_INSTALL_DIR` 可指定其他尚不存在的目录。Windows 目标末级目录名必须为 `oms-managed-v2`，位于固定本地 NTFS 卷，父目录受信任且路径不经过重解析点。旧引导程序不兼容或目标已存在时，显式安装会失败，不会悄悄安装 Stable。将安装脚本实际报告的目录在 PATH 中放到其他 OMS 之前，用 `command -v oms` 或 `Get-Command oms` 确认。
+将 `nightly` 改为 `stable` 即可显式安装托管 Stable。提前设置 `OMS_INSTALL_DIR` 可指定其他尚不存在的目录。Windows 目标末级目录名必须为 `oms-managed-v2`，位于固定本地 NTFS 卷，父目录受信任且路径不经过重解析点。注册托管安装时，Windows 的保留末级目录名不区分大小写，请勿将其大小写变体用作同级配置目录。旧引导程序不兼容或目标已存在时，显式安装会失败，不会悄悄安装 Stable。将安装脚本实际报告的目录在 PATH 中放到其他 OMS 之前，用 `command -v oms` 或 `Get-Command oms` 确认。
 
 ## 查询、更新与切换
 
