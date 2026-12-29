@@ -762,20 +762,20 @@ impl Session {
     /// For a structured result, reject oversized text before cloning and never
     /// treat an intermediate tool-calling assistant message as the final answer.
     pub(crate) fn bounded_final_agent_message(&self, max_bytes: usize) -> Option<String> {
-        let history = self.history.lock().unwrap();
-        let last = history.last()?;
-        if last.role != "assistant"
-            || last
-                .tool_calls
+        self.history.lock().unwrap().last().and_then(|last| {
+            if last.role != "assistant"
+                || last
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+            {
+                return None;
+            }
+            last.content
                 .as_ref()
-                .is_some_and(|calls| !calls.is_empty())
-        {
-            return None;
-        }
-        last.content
-            .as_ref()
-            .filter(|text| text.len() <= max_bytes)
-            .cloned()
+                .filter(|text| text.len() <= max_bytes)
+                .cloned()
+        })
     }
 
     /// Attach the event loop's submit side before the session is shared.
