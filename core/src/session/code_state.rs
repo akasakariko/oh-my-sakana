@@ -6,11 +6,29 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{ensure, Context, Result};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) struct CodeState(Mutex<Option<Arc<str>>>);
+use crate::middleware::MiddlewareHost;
+
+pub struct CodeState(Mutex<Slot>);
+
+struct Slot {
+    value: Option<Arc<str>>,
+    binding: Option<Arc<()>>,
+}
+
+fn same_binding(a: Option<&Arc<()>>, b: Option<&Arc<()>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
 
 impl Default for CodeState {
     fn default() -> Self {
-        Self(Mutex::new(Some(Arc::from("{}"))))
+        Self(Mutex::new(Slot {
+            value: Some(Arc::from("{}")),
+            binding: None,
+        }))
     }
 }
 
@@ -21,7 +39,10 @@ impl CodeState {
             !cancel.is_cancelled(),
             crate::error::ToolCancelled("code cancelled")
         );
-        current.clone().context("code state binding has ended")
+        current
+            .value
+            .clone()
+            .context("code state binding has ended")
     }
 
     pub(crate) fn replace(
@@ -35,24 +56,38 @@ impl CodeState {
             !cancel.is_cancelled(),
             crate::error::ToolCancelled("code cancelled")
         );
-        let current = slot.as_ref().context("code state binding has ended")?;
+        let current = slot
+            .value
+            .as_ref()
+            .context("code state binding has ended")?;
         ensure!(
             previous.is_none_or(|expected| Arc::ptr_eq(current, expected)),
             "code state changed during execution; retry"
         );
-        *slot = Some(value);
+        slot.value = Some(value);
+        drop(slot);
         Ok(())
     }
 
+    fn observe_binding(&self, binding: Option<&Arc<()>>) {
+        let mut slot = self.0.lock().unwrap();
+        if slot.value.is_some() && !same_binding(slot.binding.as_ref(), binding) {
+            slot.value = Some(Arc::from("{}"));
+            slot.binding = binding.cloned();
+        }
+    }
+
     pub(crate) fn close(&self) {
-        *self.0.lock().unwrap() = None;
+        self.0.lock().unwrap().value = None;
     }
 }
 
 /// Only the built-in code tool can stage a change. The session settles it
 /// after the outer result's filters/limits; a dropped call just drops its proposal.
-pub(crate) struct CodeCall {
-    pub(crate) store: Arc<CodeState>,
+pub struct CodeCall {
+    store: Arc<CodeState>,
+    binding: Option<Arc<()>>,
+    inspected: OnceLock<Arc<str>>,
     pending: OnceLock<Mutation>,
 }
 
@@ -63,11 +98,46 @@ struct Mutation {
 }
 
 impl CodeCall {
-    pub(crate) fn new(store: &Arc<CodeState>) -> Self {
+    pub(crate) fn new(store: &Arc<CodeState>, host: &MiddlewareHost) -> Self {
         Self {
             store: Arc::clone(store),
+            binding: host.with_code_binding(|epoch| epoch.cloned()),
+            inspected: OnceLock::new(),
             pending: OnceLock::new(),
         }
+    }
+
+    fn checked<T>(&self, host: &MiddlewareHost, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        host.with_code_binding(|now| {
+            self.store.observe_binding(now);
+            ensure!(
+                same_binding(self.binding.as_ref(), now),
+                "code state binding changed; retry"
+            );
+            f()
+        })
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        host: &MiddlewareHost,
+        token: &CancellationToken,
+    ) -> Result<Arc<str>> {
+        self.checked(host, || self.store.snapshot(token))
+    }
+
+    pub(crate) fn inspect(
+        &self,
+        host: &MiddlewareHost,
+        token: &CancellationToken,
+    ) -> Result<String> {
+        let current = self.snapshot(host, token)?;
+        let output = String::from(&*current);
+        ensure!(
+            self.inspected.set(current).is_ok(),
+            "duplicate code state inspection"
+        );
+        Ok(output)
     }
 
     pub(crate) fn stage(
@@ -89,7 +159,21 @@ impl CodeCall {
         Ok(())
     }
 
-    pub(crate) fn settle(&self, clean: bool, cancel: &CancellationToken) -> Result<()> {
+    pub(crate) fn settle(
+        &self,
+        host: &MiddlewareHost,
+        clean: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if let Some(inspection) = self.inspected.get() {
+            return self.checked(host, || {
+                ensure!(
+                    Arc::ptr_eq(inspection, &self.store.snapshot(cancel)?),
+                    "code state changed during inspection; retry"
+                );
+                Ok(())
+            });
+        }
         let Some(update) = self.pending.get() else {
             return Ok(());
         };
@@ -104,8 +188,10 @@ impl CodeCall {
                 .is_none_or(|d| tokio::time::Instant::now() < d),
             "code timed out"
         );
-        self.store
-            .replace(update.previous.as_ref(), Arc::clone(&update.value), cancel)
+        self.checked(host, || {
+            self.store
+                .replace(update.previous.as_ref(), Arc::clone(&update.value), cancel)
+        })
     }
 }
 
@@ -147,7 +233,7 @@ mod tests {
             (true, true, false),
             (true, false, true),
         ] {
-            let pending = CodeCall::new(data);
+            let pending = CodeCall::new(data, first.middleware_host());
             pending
                 .stage(
                     Some(Arc::clone(&late)),
@@ -156,7 +242,11 @@ mod tests {
                 )
                 .unwrap();
             assert!(pending
-                .settle(clean, if cancelled { &cancel } else { &token })
+                .settle(
+                    first.middleware_host(),
+                    clean,
+                    if cancelled { &cancel } else { &token }
+                )
                 .is_err());
             assert_eq!(&*data.snapshot(&token).unwrap(), r#"{"a":1}"#);
         }

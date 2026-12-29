@@ -59,6 +59,7 @@ use crate::protocol::{
     EventMsg, Op, QueueMessageState, Submission, ToolInterruption, UserInputPayload,
 };
 use crate::tools::media::{ToolOutputAttachment, ToolOutputImage};
+use crate::tools::tooldefs::ToolOutput as DispatchedOutput;
 use crate::transcript;
 use crate::transcript::{CompactionReason, Record, Transcript};
 
@@ -2115,6 +2116,13 @@ impl Session {
         let client = self.agent_state.client();
         let native_model = client.native_model_binding().zip(client.model_id());
         let requested_shell = native_shell_request(&call, native_model.is_some());
+        // This call's trust view predates its first gate, not just its guest.
+        let code_call = (call.function.name == "code").then(|| {
+            Arc::new(code_state::CodeCall::new(
+                &self.code_state,
+                self.middleware_host(),
+            ))
+        });
         let mut gate = self.gate_tool(id, &mut call).await;
 
         let mut details = self.emit_tool_begin(id, &call);
@@ -2136,29 +2144,19 @@ impl Session {
         } else {
             let mut prior_edits = Vec::new();
             let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
-            let code_call = (call.function.name == "code")
-                .then(|| Arc::new(code_state::CodeCall::new(&self.code_state)));
             turn.code_call.clone_from(&code_call);
             gate.bind_turn(&mut turn, shell_return.as_ref());
-            let (mut output, mut exit_code, used, images, dispatch_ok) = match self
-                .agent_state()
-                .dispatch_in_turn(
-                    &call.function.name,
-                    &call.function.arguments,
-                    cancel,
-                    &self.id,
-                    Some(turn),
-                )
-                .await
-            {
-                Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
-                Err(e) => {
-                    let (output, exit_code, interruption) =
-                        tool_dispatch_failure(&e, max_bytes, &mut prior_edits);
-                    details.interruption = interruption;
-                    (output, exit_code, Vec::new(), Vec::new(), false)
-                }
-            };
+            let (
+                DispatchedOutput {
+                    mut output,
+                    mut exit_code,
+                    used,
+                    images,
+                },
+                dispatch_ok,
+            ) = self
+                .dispatch_gated_tool(&call, turn, cancel, &mut details, &mut prior_edits)
+                .await;
             disposition = ToolRunDisposition::from_dispatch(dispatch_ok, details.interruption);
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
@@ -2170,7 +2168,7 @@ impl Session {
             // latter see the result committed to session history.
             let after = self
                 .middleware_host()
-                .reduce_tool_after(
+                .reduce_tool_after_final(
                     &self.middleware_turn_context(id),
                     &call,
                     &mut output,
@@ -2179,31 +2177,26 @@ impl Session {
                     &used,
                     crate::middleware::runtime::ToolResultTarget::Model,
                     prior_edits,
-                    |output| {
-                        let mut edits = Vec::new();
-                        output.push_str(image_notice.as_deref().unwrap_or_default());
-                        if cap_tool_output(output, max_bytes) {
-                            edits.push(ToolResultEdit::TRUNCATED);
-                        }
-                        edits
+                    |output| finish_tool_text(output, image_notice.as_deref(), max_bytes),
+                    |output, clean| {
+                        let Some(staged) = code_call.as_ref().filter(|_| success) else {
+                            return success;
+                        };
+                        let Err(error) = staged.settle(self.middleware_host(), clean, cancel)
+                        else {
+                            return success;
+                        };
+                        let (message, code, interruption) =
+                            tool_dispatch_failure(&error, max_bytes, &mut Vec::new());
+                        *output = message;
+                        cap_tool_output(output, max_bytes);
+                        exit_code = code;
+                        details.interruption = interruption;
+                        disposition = ToolRunDisposition::from_dispatch(false, interruption);
+                        false
                     },
                 )
                 .await;
-            if let Some(staged) = code_call.filter(|_| success) {
-                let clean = after.audit.is_none()
-                    && !after.truncated
-                    && image_notice.is_none()
-                    && media.is_empty();
-                if let Err(error) = staged.settle(clean, cancel) {
-                    let (message, code, interruption) =
-                        tool_dispatch_failure(&error, max_bytes, &mut Vec::new());
-                    output = message;
-                    cap_tool_output(&mut output, max_bytes);
-                    exit_code = code;
-                    details.interruption = interruption;
-                    disposition = ToolRunDisposition::from_dispatch(false, interruption);
-                }
-            }
             observed_native_read = native_read_is_observed(
                 gate.read_receipt.as_deref(),
                 &after,
@@ -2237,6 +2230,39 @@ impl Session {
         result.observed_native_read = observed_native_read;
         self.emit_and_record_tool_result(id, result, details, media);
         Ok((output, exit_code, disposition))
+    }
+
+    /// Dispatch with the turn carrying the exact outer gate bindings. Keep
+    /// ordinary and stateful tools on the same error classification path.
+    async fn dispatch_gated_tool(
+        &self,
+        call: &ToolCall,
+        turn: ToolTurn,
+        cancel: &CancellationToken,
+        details: &mut EventDetails,
+        prior_edits: &mut Vec<&'static str>,
+    ) -> (DispatchedOutput, bool) {
+        match self
+            .agent_state()
+            .dispatch_in_turn(
+                &call.function.name,
+                &call.function.arguments,
+                cancel,
+                &self.id,
+                Some(turn),
+            )
+            .await
+        {
+            Ok(result) => (result, true),
+            Err(e) => {
+                let (output, exit_code, interruption) =
+                    tool_dispatch_failure(&e, self.tool_output_max_bytes(), prior_edits);
+                details.interruption = interruption;
+                let mut result = DispatchedOutput::text(output);
+                result.exit_code = exit_code;
+                (result, false)
+            }
+        }
     }
 
     /// Carry the same local shell identity on both sides of the event and
@@ -2891,6 +2917,19 @@ fn historical_shell_observation(
         binding: binding.to_owned(),
         model: model.to_owned(),
     }))
+}
+
+fn finish_tool_text(
+    output: &mut String,
+    image_notice: Option<&str>,
+    max_bytes: usize,
+) -> Vec<&'static str> {
+    output.push_str(image_notice.unwrap_or_default());
+    if cap_tool_output(output, max_bytes) {
+        vec![ToolResultEdit::TRUNCATED]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Cut `output` to `max_bytes`, keeping both ends under a header that says so:

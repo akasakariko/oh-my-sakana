@@ -1,0 +1,149 @@
+use std::fs;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use super::tests::{agent, session_code};
+use crate::middleware::audit::MiddlewarePointAudit;
+use crate::middleware::{
+    Middleware, MiddlewareAction, MiddlewareEventPayload, MiddlewareState, MiddlewareTurnContext,
+    POINT_TOOL_AFTER_EXECUTE,
+};
+use crate::project_config::MiddlewareActivation;
+use crate::session::Session;
+
+struct ReloadOnce(Arc<AtomicBool>);
+
+impl Middleware for ReloadOnce {
+    fn id(&self) -> &str {
+        "@test/code-state-live-reload"
+    }
+    fn handles(&self, point: &str) -> bool {
+        point == POINT_TOOL_AFTER_EXECUTE
+    }
+    fn priority(&self) -> i64 {
+        0
+    }
+    fn description(&self) -> &str {
+        "Reloads parameters once after a synthetic code call"
+    }
+    fn invoke_one(
+        &self,
+        _point: &str,
+        _turn: &MiddlewareTurnContext<'_>,
+        payload: MiddlewareEventPayload,
+        _state: &mut MiddlewareState,
+        _audit: &mut MiddlewarePointAudit,
+    ) -> Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
+        if matches!(payload, MiddlewareEventPayload::ToolAfterExecutePayload(p) if p.tool_name == "code")
+            && self.0.swap(false, Ordering::AcqRel)
+        {
+            crate::middleware::reload_middleware_parameters();
+        }
+        Box::pin(async { Vec::new() })
+    }
+}
+
+fn expect_observer(
+    rx: &std::sync::mpsc::Receiver<(String, bool, String)>,
+    success: bool,
+    output: &str,
+) {
+    let (id, ok, value) = rx.try_recv().expect("real read-before-write observer");
+    assert_eq!(
+        (id.as_str(), ok, value.as_str()),
+        ("@std/read-before-write", success, output)
+    );
+    assert!(rx.try_recv().is_err(), "unexpected duplicate observer");
+}
+
+#[tokio::test]
+async fn session_json_invalidates_live_middleware_reload_and_pending_update() {
+    const CHILD: &str = "OMS_TEST_SESSION_JSON_RELOAD_CHILD";
+    const NAME: &str = "tools::builtins::code::reload_tests::session_json_invalidates_live_middleware_reload_and_pending_update";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("SAKANA_HOME", home.path())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stdout).contains("1 passed"));
+        return;
+    }
+    check_live_reload().await;
+}
+
+async fn check_live_reload() {
+    let reload = Arc::new(AtomicBool::new(false));
+    crate::middleware::register_builtin_middleware(ReloadOnce(Arc::clone(&reload))).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let profile =
+        agent(root.path()).with_middleware_activation_config(MiddlewareActivation::default());
+    let session = Session::new("live-reload", Arc::new(profile));
+    let token = CancellationToken::new();
+    let use_data = |code| json!({"state":"use","code":code});
+    let inspect = json!({"state":"inspect"});
+    assert_eq!(
+        session_code(&session, use_data("state.rows = 3; return 3"), &token).await,
+        "3"
+    );
+    assert_eq!(
+        session_code(&session, inspect.clone(), &token).await,
+        r#"{"rows":3}"#
+    );
+
+    // The real guest has returned. Change the live filter in a mutating
+    // hook, deterministically before the session can publish the proposal.
+    let (tx, rx) = std::sync::mpsc::channel();
+    session.middleware_host().observer_tap.set(tx).unwrap();
+    fs::write(
+        crate::project_config::global_config_path().unwrap(),
+        "[runtime.component_parameters.components.\"@std/output-limit\"]\nmax_bytes = 1024\n",
+    )
+    .unwrap();
+    reload.store(true, Ordering::Release);
+    let late = session_code(&session, use_data("state.rows = 4; return 4"), &token).await;
+    assert!(late.contains("code state binding changed"), "{late}");
+    expect_observer(&rx, false, &late);
+    assert_eq!(session_code(&session, inspect.clone(), &token).await, "{}");
+    // Smaller than the 16 KiB guest cap, but the now-active outer filter
+    // truncates it. No staged value may survive that final filter.
+    expect_observer(&rx, true, "{}");
+    let filtered = session_code(
+        &session,
+        use_data("state.rows = 9; return 'x'.repeat(2048)"),
+        &token,
+    )
+    .await;
+    assert!(filtered.contains("state not saved"), "{filtered}");
+    expect_observer(&rx, false, &filtered);
+    assert_eq!(session_code(&session, inspect.clone(), &token).await, "{}");
+    expect_observer(&rx, true, "{}");
+    assert_eq!(
+        session_code(&session, use_data("state.rows = 5; return 5"), &token).await,
+        "5"
+    );
+    expect_observer(&rx, true, "5");
+    reload.store(true, Ordering::Release);
+    let stale = session_code(&session, inspect.clone(), &token).await;
+    assert!(
+        stale.contains("code state binding changed") && !stale.contains("rows"),
+        "{stale}"
+    );
+    expect_observer(&rx, false, &stale);
+    session_code(&session, use_data("state.rows = 6; return 6"), &token).await;
+    crate::middleware::reload_user_middlewares();
+    assert_eq!(session_code(&session, inspect, &token).await, "{}");
+}

@@ -507,7 +507,7 @@ async fn wide_listings_can_be_narrowed_by_prefix() {
     );
 }
 
-async fn session_code(
+pub(super) async fn session_code(
     session: &Session,
     args: serde_json::Value,
     cancel: &CancellationToken,

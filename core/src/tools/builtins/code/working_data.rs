@@ -37,7 +37,7 @@ pub(super) fn begin(args: &ToolArgs, editing: bool) -> Result<Operation> {
         .context("code state requires a live session")?;
     match op.as_str() {
         Some("use") => Ok(Operation::Run(Some(Update {
-            previous: call.store.snapshot(&args.cancel)?,
+            previous: call.snapshot(args.agent_state.middleware_host(), &args.cancel)?,
             call: Arc::clone(call),
         }))),
         Some(op @ ("inspect" | "reset")) => {
@@ -46,11 +46,11 @@ pub(super) fn begin(args: &ToolArgs, editing: bool) -> Result<Operation> {
                 "inspect/reset do not take code"
             );
             let output = if op == "reset" {
-                drop(call.store.snapshot(&args.cancel)?);
+                drop(call.snapshot(args.agent_state.middleware_host(), &args.cancel)?);
                 call.stage(None, Arc::from("{}"), None)?;
                 String::from("{}")
             } else {
-                String::from(&*call.store.snapshot(&args.cancel)?)
+                call.inspect(args.agent_state.middleware_host(), &args.cancel)?
             };
             Ok(Operation::Reply(ToolOutput::text(output)))
         }

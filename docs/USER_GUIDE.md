@@ -688,7 +688,8 @@ go through the normal checks again.
 
 Use `{"state":"inspect"}` to return the JSON or `{"state":"reset"}` to clear it;
 neither takes code. The slot exists only in this live session and is cleared on
-agent/permission rebind or session end. Resume, fork, and other sessions start
+agent/permission rebind or session end. A live middleware registration, reload,
+or parameter refresh invalidates the slot and already-running state operations. Resume, fork, and other sessions start
 empty. Explicitly returned or inspected values, like any tool output, can enter
 the conversation history; reset does not erase earlier messages. Failed or
 cancelled scripts, oversized state, or filtered/truncated results do not commit. Overlapping stateful calls use the same snapshot only until
