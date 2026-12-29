@@ -66,7 +66,7 @@ oms resume --last --fork   # セッション（名前・ID・--last で指定）
 
 会話・ツール出力・添付ファイル・アーカイブ済みの会話は、作業ディレクトリの `.sakana/sessions/` に保存されます。対話モードの入力履歴は `.sakana/history.jsonl` にあります。同じディレクトリで `oms resume` を実行すると再開できます。
 
-セッションを開く際、OMS は `.sakana/.gitignore` がなければ作成します。既定では `/sessions/`、`/history.jsonl`、`/relocation/`（Sakana Code から移動された記録用）、`/.gitignore` を除外し、プロジェクトの設定やスキルは共有できます。既存の `.sakana/.gitignore` は変更しないため、必要なパターンは手動で追加してください。読み取り専用などの理由で作成できなくてもセッションは続行します。
+セッションを開く際、OMS は `.sakana/.gitignore` がなければ作成します。既定では `/sessions/`、`/history.jsonl`、`/relocation/`（Sakana Code から移動された記録用）、`/.gitignore`、書き込み中断時の一時ファイル（`/.oms-gitignore-*.tmp`）を除外し、プロジェクトの設定やスキルは共有できます。既存の `.sakana/.gitignore` は変更しないため、必要なパターンは手動で追加してください。読み取り専用などの理由で作成できなくてもセッションは続行します。
 
 作業ディレクトリで `git ls-files -- .sakana/sessions .sakana/history.jsonl .sakana/relocation` を実行すると追跡済みの記録を、`git diff --cached --name-only -- .sakana` でステージ済みの変更を確認できます。除外設定は追跡を解除せず、過去のコミットの削除やバックアップも行いません。グローバルの索引・診断ログ・認証情報は対象外なので、`SAKANA_HOME` はリポジトリの外に置いてください。
 

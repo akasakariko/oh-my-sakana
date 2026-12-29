@@ -1,6 +1,6 @@
 //! The default staging policy belongs to the workspace that owns the records.
 //! Never modify Git metadata or edit a project-maintained ignore file.
-use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
+use cap_fs_ext::{DirExt as _, FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::Path;
@@ -8,7 +8,8 @@ use std::path::Path;
 use crate::constants::path::SAKANA_DIR;
 
 // Root the patterns: a skill can ship its own sessions/ or history.jsonl.
-const RULES: &[u8] = b"/.gitignore\n/sessions/\n/history.jsonl\n/relocation/\n";
+const RULES: &[u8] =
+    b"/.gitignore\n/sessions/\n/history.jsonl\n/relocation/\n/.oms-gitignore-*.tmp\n";
 
 pub(crate) fn protect_workspace_records(cwd: &Path) {
     if let Err(error) = install(cwd) {
@@ -28,20 +29,50 @@ fn install_with(
 ) -> io::Result<()> {
     let dir =
         Dir::open_ambient_dir(cwd, cap_std::ambient_authority())?.open_dir_nofollow(SAKANA_DIR)?;
+    if existing(&dir)? {
+        return Ok(());
+    }
+
+    // Publish a complete inode without replacing a concurrent project file.
+    // On filesystems without hard links we warn, never fall back to overwriting.
+    let name = format!(".oms-gitignore-{:032x}.tmp", rand::random::<u128>());
     let mut options = OpenOptions::new();
     options
         .write(true)
         .create_new(true)
         .follow(FollowSymlinks::No);
-    match dir.open_with(".gitignore", &options) {
-        Ok(mut file) => write(&mut file),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if dir.symlink_metadata(".gitignore")?.is_file() {
-                Ok(()) // The project's file, even if empty, is authoritative.
-            } else {
-                Err(io::Error::other(".gitignore is not a regular file"))
-            }
+    let mut file = dir.open_with(&name, &options)?;
+    let identity = file.metadata()?;
+    let stage_unchanged = || -> io::Result<bool> {
+        let named = dir.symlink_metadata(&name)?;
+        Ok(named.is_file() && named.dev() == identity.dev() && named.ino() == identity.ino())
+    };
+    let result = (|| {
+        write(&mut file)?;
+        file.sync_all()?;
+        if !stage_unchanged()? {
+            return Err(io::Error::other("staging file changed"));
         }
+        match dir.hard_link(&name, &dir, ".gitignore") {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && existing(&dir)? => Ok(()),
+            result => result,
+        }
+    })();
+    // Never remove an existing ignore file, an unknown sibling, or stale
+    // files from a different operation. A crash can leave only rule text here.
+    if stage_unchanged().unwrap_or(false) {
+        let cleanup = dir.remove_file(&name);
+        result.and(cleanup)
+    } else {
+        result
+    }
+}
+
+fn existing(dir: &Dir) -> io::Result<bool> {
+    match dir.symlink_metadata(".gitignore") {
+        Ok(meta) if meta.is_file() => Ok(true), // Even an empty project file is authoritative.
+        Ok(_) => Err(io::Error::other(".gitignore is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -62,6 +93,21 @@ mod tests {
             std::fs::read(path).unwrap(),
             b"# project-owned\r\n/local-data/"
         );
+    }
+
+    #[test]
+    fn a_project_file_created_during_staging_wins() {
+        let temp = tempfile::tempdir().unwrap();
+        let records = temp.path().join(SAKANA_DIR);
+        std::fs::create_dir(&records).unwrap();
+        let final_path = records.join(".gitignore");
+        install_with(temp.path(), |file| {
+            file.write_all(RULES)?;
+            std::fs::write(&final_path, b"# project wins\n")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(final_path).unwrap(), b"# project wins\n");
+        assert_eq!(std::fs::read_dir(records).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
