@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -12,8 +12,13 @@ use super::protocol::{FunctionCall, ToolCall, Usage};
 pub struct StreamAccumulator<H> {
     handler: H,
     content: String,
+    // (output_index, starting byte in content) per run, not a second copy
+    // of every token. Used only when reconstructing an interrupted stream.
+    text_runs: Vec<(usize, usize)>,
     tool_calls: BTreeMap<usize, ToolCallAccum>,
     output_items: BTreeMap<usize, Value>,
+    // Even an added item which never finishes separates adjacent action groups.
+    item_kinds: BTreeMap<usize, OutputKind>,
     response_id: Option<String>,
     usage: Option<Usage>,
     error: Option<LlmError>,
@@ -29,8 +34,10 @@ where
         Self {
             handler,
             content: String::new(),
+            text_runs: Vec::new(),
             tool_calls: BTreeMap::new(),
             output_items: BTreeMap::new(),
+            item_kinds: BTreeMap::new(),
             response_id: None,
             usage: None,
             error: None,
@@ -94,6 +101,10 @@ where
             Some("response.output_text.delta" | "response.refusal.delta") => {
                 if let Some(text) = event.get("delta").and_then(Value::as_str) {
                     if !text.is_empty() {
+                        let index = event_index(&event);
+                        if self.text_runs.last().is_none_or(|&(i, _)| i != index) {
+                            self.text_runs.push((index, self.content.len()));
+                        }
                         self.content.push_str(text);
                         if self.handler.on_message_delta(text).is_err() {
                             return false;
@@ -126,6 +137,7 @@ where
             Some("response.output_item.added") => {
                 let index = event_index(&event);
                 if let Some(item) = event.get("item") {
+                    self.item_kinds.insert(index, OutputKind::of(item));
                     self.seed_function_call(index, item);
                     if item["type"] == "reasoning" {
                         self.handler.on_reasoning_state(true);
@@ -145,6 +157,7 @@ where
             Some("response.output_item.done") => {
                 let index = event_index(&event);
                 if let Some(item) = event.get_mut("item").map(Value::take) {
+                    self.item_kinds.insert(index, OutputKind::of(&item));
                     self.seed_function_call(index, &item);
                     if item["type"] == "reasoning" {
                         self.handler.on_reasoning_state(false);
@@ -222,9 +235,130 @@ where
     }
 
     /// Finish into the assembled reply (message + reported usage).
-    pub fn into_reply(self) -> Reply {
+    pub fn into_reply(mut self) -> Reply {
+        if !self.completed {
+            self.finish_interrupted();
+        }
         let usage = self.usage;
         Reply::from_parts(self.into_message(), usage)
+    }
+
+    // HTTP accepts a missing terminal event only on local cancellation. An
+    // added call (even with parseable arguments) is not a finished call.
+    // The engine pairs finished local calls with aborted results; it does
+    // not execute them. Keep their original wire identity for this origin.
+    fn finish_interrupted(&mut self) {
+        let retained = self.interrupted_actions();
+
+        let mut texts = BTreeMap::<usize, String>::new();
+        for (n, &(index, start)) in self.text_runs.iter().enumerate() {
+            let end = self
+                .text_runs
+                .get(n + 1)
+                .map_or(self.content.len(), |r| r.1);
+            texts
+                .entry(index)
+                .or_default()
+                .push_str(&self.content[start..end]);
+        }
+
+        let mut ordered = BTreeMap::new();
+        let mut has_done_only_text = false;
+        for (i, item) in std::mem::take(&mut self.output_items) {
+            let keep = match item["type"].as_str() {
+                Some("function_call" | "web_search_call" | "reasoning") => retained.contains(&i),
+                Some("message") if item_is_finished(&item) => {
+                    let Some(text) = completed_message_text(&item) else {
+                        continue;
+                    };
+                    if let Some(visible) = texts.get(&i) {
+                        *visible == text
+                    } else {
+                        // Some providers send only a finished message item.
+                        // Preserve its validated text in both projections.
+                        texts.insert(i, text);
+                        has_done_only_text = true;
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if keep {
+                ordered.insert(i, item);
+            }
+        }
+        if has_done_only_text {
+            // Keep aggregate portable content consistent with the ordered raw
+            // items, including text never delivered via a streaming delta.
+            self.content = texts.values().map(String::as_str).collect();
+        } else if retained.is_empty() {
+            // With only visible deltas and no action group, the existing
+            // portable text replay is sufficient.
+            return;
+        }
+        for (i, text) in texts {
+            ordered
+                .entry(i)
+                .or_insert_with(|| serde_json::json!({"role": "assistant", "content": text}));
+        }
+        self.output_items = ordered;
+    }
+
+    /// Responses has no reasoning-to-action foreign key. Its ordered output
+    /// places reasoning before an action batch. Consecutive local calls form
+    /// one parallel batch even when an earlier sibling has not finished.
+    /// A hosted action, other item, or new reasoning block separates batches.
+    fn interrupted_actions(&mut self) -> BTreeSet<usize> {
+        // Lightweight compatible providers sometimes send deltas without an
+        // output_item.added. Include those observed local calls/text boundaries.
+        for i in self.tool_calls.keys() {
+            self.item_kinds.entry(*i).or_insert(OutputKind::Local);
+        }
+        for (i, _) in &self.text_runs {
+            self.item_kinds.entry(*i).or_insert(OutputKind::Other);
+        }
+        self.tool_calls.clear();
+
+        let mut retained = BTreeSet::new();
+        let mut group = None;
+        let mut has_finished_action = false;
+        for (&i, &kind) in self.item_kinds.iter().rev() {
+            let item = self.output_items.get(&i);
+            if kind == OutputKind::Reasoning {
+                if !item.is_some_and(item_is_finished) {
+                    has_finished_action = false;
+                } else if has_finished_action {
+                    retained.insert(i);
+                }
+                // Consecutive reasoning items share the following action group,
+                // but no earlier actions can be joined to it across reasoning.
+                group = None;
+                continue;
+            }
+            if group != Some(kind) {
+                has_finished_action = false;
+                group = Some(kind);
+            }
+            let finished = match kind {
+                OutputKind::Local => {
+                    let Some(call) = item.and_then(ToolCallAccum::finished) else {
+                        continue;
+                    };
+                    self.tool_calls.insert(i, call);
+                    true
+                }
+                OutputKind::HostedSearch => item.is_some_and(|item| {
+                    item["status"] == "completed"
+                        && item["id"].as_str().is_some_and(|id| !id.is_empty())
+                }),
+                OutputKind::Other | OutputKind::Reasoning => false,
+            };
+            if finished {
+                retained.insert(i);
+                has_finished_action = true;
+            }
+        }
+        retained
     }
 
     pub fn into_message(self) -> Message {
@@ -318,6 +452,71 @@ struct ToolCallAccum {
     id: String,
     name: String,
     arguments: String,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutputKind {
+    Local,
+    HostedSearch,
+    Reasoning,
+    Other,
+}
+
+impl OutputKind {
+    fn of(item: &Value) -> Self {
+        match item["type"].as_str() {
+            Some("function_call") => Self::Local,
+            Some("web_search_call") => Self::HostedSearch,
+            Some("reasoning") => Self::Reasoning,
+            _ => Self::Other,
+        }
+    }
+}
+
+fn item_is_finished(item: &Value) -> bool {
+    item.get("status").is_none_or(|s| s == "completed")
+}
+
+/// Accept only public text/refusal parts of a completed assistant message.
+/// Empty or malformed items must not become raw replay or portable content.
+fn completed_message_text(item: &Value) -> Option<String> {
+    if item["role"] != "assistant" {
+        return None;
+    }
+    let mut text = String::new();
+    for part in item["content"].as_array()? {
+        let value = match part["type"].as_str() {
+            Some("output_text") => &part["text"],
+            Some("refusal") => &part["refusal"],
+            _ => return None,
+        };
+        text.push_str(value.as_str()?);
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+impl ToolCallAccum {
+    /// An added call or parseable argument prefix is not proof of completion.
+    /// Accept the final item itself, never mutable deltas from the same index.
+    fn finished(item: &Value) -> Option<Self> {
+        if item["type"] != "function_call" || !item_is_finished(item) {
+            return None;
+        }
+        let id = item["call_id"].as_str()?;
+        let name = item["name"].as_str()?;
+        let arguments = item["arguments"].as_str()?;
+        if id.trim().is_empty()
+            || name.trim().is_empty()
+            || !serde_json::from_str::<Value>(arguments).ok()?.is_object()
+        {
+            return None;
+        }
+        Some(Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -452,12 +651,74 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_stream_keeps_only_visible_text_without_a_finished_call() {
+        let mut acc = StreamAccumulator::new(NullHandler);
+        acc.ingest(r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"orphan"}}"#);
+        acc.ingest(r#"data: {"type":"response.output_text.delta","delta":"visible"}"#);
+        // Even syntactically valid JSON can still be only a prefix.
+        acc.ingest(r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":"read_file","call_id":"partial"}}"#);
+        acc.ingest(r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}"#);
+        acc.ingest(r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","status":"incomplete","name":"read_file","call_id":"not-done","arguments":"{}"}}"#);
+        let reply = acc.into_reply();
+        assert!(reply.usage().is_none());
+        assert!(reply.message().tool_calls.is_none());
+        assert_eq!(
+            reply.message().to_response_items(),
+            [serde_json::json!({"role": "assistant", "content": "visible"})]
+        );
+    }
+
+    #[test]
+    fn interrupted_done_only_message_keeps_valid_text_without_a_tool_group() {
+        let mut acc = StreamAccumulator::new(NullHandler);
+        for line in [
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"done-message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done-only"}]}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"not-completed"}]}}"#,
+        ] {
+            acc.ingest(line);
+        }
+        let reply = acc.into_reply();
+        let message = reply.message();
+        assert_eq!(message.content.as_deref(), Some("done-only"));
+        assert!(message.tool_calls.is_none());
+        let native = message.to_response_items();
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0]["id"], "done-message");
+        assert_eq!(
+            message.portable_items(),
+            [serde_json::json!({"role":"assistant","content":"done-only"})]
+        );
+    }
+
+    #[test]
+    fn interrupted_hosted_action_is_a_boundary_even_without_a_done_item() {
+        let mut acc = StreamAccumulator::new(NullHandler);
+        for line in [
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"hosted-only"}}"#,
+            r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"web_search_call","id":"not-finished","status":"in_progress"}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":"local","name":"read","arguments":"{}"}}"#,
+        ] {
+            acc.ingest(line);
+        }
+        let reply = acc.into_reply();
+        let items = reply.message().to_response_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["call_id"], "local");
+    }
+
+    #[test]
     fn ingest_keeps_parallel_tool_calls_separate_by_index() {
         let mut acc = StreamAccumulator::new(NullHandler);
         acc.ingest(r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"a","name":"read_file","arguments":"{}"}}"#);
         acc.ingest(r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"b","name":"bash","arguments":"{}"}}"#);
 
-        let calls = acc.into_message().tool_calls.unwrap();
+        assert!(acc.ingest(
+            r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}}}"#,
+        ));
+        let reply = acc.into_reply();
+        assert_eq!(reply.usage().unwrap().total_tokens, 12);
+        assert_eq!(reply.message().response_items.len(), 2);
+        let calls = reply.message().tool_calls.as_ref().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].id, "a");
         assert_eq!(calls[1].id, "b");
