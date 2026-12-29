@@ -534,6 +534,118 @@ enabled = true
 "@std/output-limit" = false
 ```
 
+### Hashline editing (opt-in)
+
+To let the model edit a range without repeating the old text, enable this
+module in the global `$SAKANA_HOME/config.toml` (normally `~/.sakana/config.toml`)
+and start a new session.
+
+```toml
+[runtime.tool_activation.modules]
+"@std/hashline" = true
+```
+
+The module adds two tools. It leaves `read_file`, `edit_file` and `apply_patch`
+unchanged. When disabled, neither new tool is sent to the model.
+
+1. Call `read_hashlines` with `{"path":"example.txt"}`. The header identifies
+   the snapshot of the entire file. Each row starts with a 1-based line
+   number and a short check value. Use `offset` and `limit` for other pages
+   (defaults 1 and 200). The 32 KiB page limit includes the header.
+   A single row that cannot fit on a page returns an error.
+2. Copy the snapshot and the anchors before the `|` into one
+   `edit_hashlines` call. All edits refer to the original file, in any order.
+   For example, a read of `example.txt` might return the following page.
+
+```text
+[snapshot cc5a1fa80166cdc894c8fda7c346dedf, 5 lines]
+1#b3142b|Title
+2#70e787|Old paragraph
+3#424c75|Continued
+4#d57384|Obsolete
+5#eff4bd|Footer
+```
+
+This call inserts a blank line, replaces two lines and deletes one.
+
+```json
+{
+  "path": "example.txt",
+  "snapshot": "cc5a1fa80166cdc894c8fda7c346dedf",
+  "edits": [
+    {"op": "after", "start": "1#b3142b", "lines": [""]},
+    {"start": "2#70e787", "end": "3#424c75", "lines": ["New paragraph"]},
+    {"start": "4#d57384", "lines": []}
+  ]
+}
+```
+
+The default operation is `replace` with an inclusive, optional `end`.
+Use `before` or `after` with one anchor for insertion. Supply one string per
+new line without CR, LF or NUL. Use `[""]` for a blank line and `[]` to
+delete. Choose distinct anchors even for repeated text.
+Ranges must be disjoint and two insertions cannot share a gap.
+
+The original and edited files must be UTF-8 text without NUL, up to 4 MiB.
+Use `write_file` for a new file. For an existing empty file, call `read_file`
+before `write_file`. Hashline reads do not grant a whole-file overwrite.
+Normal read and write policies apply. Edits refuse read-only targets and
+require actual write access to the file, not just its directory. The staged
+replacement must match the original owner and access controls; hashline
+refuses files with permissions or extended metadata it cannot verify or
+preserve. On Linux this requires a recognized local POSIX filesystem
+(ext2/3/4, XFS, Btrfs, F2FS or tmpfs); network, stacked and unknown
+filesystems are refused. On macOS, files with extended attributes or resource
+forks that a replacement would discard are refused. Windows requires full
+128-bit file IDs for the target, stage and parent; if that identity cannot be
+verified, the checked edit is refused. An ordinary editor remains
+available and keeps its existing behavior. Hashline edits
+preserve CRLF and the file mode. When an edit joins a bare CR and an empty LF
+row, that empty row uses CRLF so the two lines do not collapse into one.
+
+The snapshot covers the resolved path and every byte, including line endings.
+A change on another page, an invalid anchor or a conflict rejects the entire
+batch. Read again before retrying or making another edit. The checked edit
+holds the original file lock and validates its bytes and location just
+before atomic replacement. On Linux, macOS and Windows, OMS native and Wasm
+file tools coordinate that publication through a directory gate, including
+ordinary writes and removals. A checked edit holds that gate from staging
+through publication or cleanup. It verifies that the temporary name still
+identifies the private file it opened. If that check detects another entry,
+it refuses to publish or remove it. A busy gate may require a retry. Checked
+edits refuse to write when the gate is unavailable. On Unix an ordinary
+writer without directory-read or filesystem locking support keeps its legacy
+behavior; on Windows the gate is local to the logon session. An unrelated editor,
+shell command or other nonparticipating writer can still change a directory entry
+between the last check and its rename or removal: this is not filesystem-wide
+compare-and-swap. The
+gate orders file publication; it does not change how a legacy editor selects
+content before its own, later write.
+
+#### Comparing hashline and exact replacement
+
+Run `uv run --with tiktoken scripts/hashline_bench.py cli/target/debug/oms`
+after building the CLI. A scripted local Responses server drives the real
+tools, first comparing the default, disabled, and enabled wire requests,
+then through seven tasks covering a long range, duplicate lines, Unicode
+with CRLF, insertion, deletion and two changes after the read but before
+the edit. Separate concurrent file-tool tests exercise the publication gate. Each run enables
+one editing format and allows one retry after a fresh read. Success requires
+the expected final bytes; a mismatch makes the command fail. Retries depend
+on the tool reply, not on the expected final file.
+
+| Editing format | Success | Retries | Input tokens | Output tokens | Total tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Exact replacement | 7/7 | 1 | 56,735 | 1,705 | 58,440 |
+| Hashline | 7/7 | 2 | 63,234 | 924 | 64,158 |
+
+In one Linux sample, replacing 80 lines used 117 output tokens with hashline and
+1,193 with exact replacement. Hashline added input for line labels and
+retried once more when an unrelated line changed. Counts use `o200k_base`
+on compact JSON for each request's instructions, tools and input, plus the
+returned calls and final text. Paths and snapshot values affect these
+estimates. The script measures a fixed strategy without a live model.
+
 ### Read-only code mode (opt-in)
 
 In `~/.sakana/config.toml` (or `$SAKANA_HOME/config.toml`), add this to

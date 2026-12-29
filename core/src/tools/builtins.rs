@@ -21,6 +21,7 @@
 mod code;
 mod cont;
 mod fs;
+mod hashline;
 pub(super) mod planning;
 #[cfg(target_os = "windows")]
 mod powershell;
@@ -45,6 +46,21 @@ use super::tooldefs::ToolImpl;
 use super::ToolCapability;
 use crate::client::protocol::ToolSpec;
 
+/// Required declarations for native file mutations, independent of which
+/// name a registry uses for the implementation.
+pub(crate) fn native_writer_capabilities(
+    tool: &Arc<ToolImpl>,
+) -> Option<&'static [ToolCapability]> {
+    use ToolCapability::{FsRead, FsWrite};
+    if is_native_file_writer(tool) {
+        Some(&[FsWrite])
+    } else if Arc::ptr_eq(tool, &hashline::WRITER) {
+        Some(&[FsRead, FsWrite])
+    } else {
+        None
+    }
+}
+
 /// Builtin tool module.
 pub(crate) trait BuiltinModule {
     /// Identity, settings-card text, and default activation (ids live in the
@@ -68,6 +84,7 @@ pub(crate) const BUILTIN_MODULES: &[&dyn BuiltinModule] = &[
     &tasks::TasksModule,
     &code::CodeModule,
     &code::CodeEditModule,
+    &hashline::HashlineModule,
 ];
 
 /// Register every builtin module into `r`, enabled or not, each under its id.
