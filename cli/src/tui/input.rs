@@ -28,7 +28,17 @@ pub(super) struct InputHandle {
 /// wrap or reinterpret their events. Only fullscreen chat consults this small
 /// trailing record; an evicted origin is *never* permission to deduplicate.
 #[derive(Default)]
-struct PasteOrigins(u128);
+struct PasteOrigins {
+    bracketed: u128,
+    sent: u64,
+    last_chat: u64,
+}
+
+#[derive(Default)]
+pub(super) struct InputBoundary {
+    pub(super) bracketed: bool,
+    pub(super) missed_input: bool,
+}
 
 impl PasteOrigins {
     fn enqueue(
@@ -39,12 +49,21 @@ impl PasteOrigins {
     ) -> Result<(), mpsc::error::SendError<CtEvent>> {
         let mut record = record.lock().unwrap_or_else(|e| e.into_inner());
         tx.send(event)?;
-        record.0 = (record.0 << 1) | u128::from(bracketed);
+        record.bracketed = (record.bracketed << 1) | u128::from(bracketed);
+        record.sent = record.sent.wrapping_add(1);
         Ok(())
     }
 
-    fn bracketed(&self, later_events: usize) -> bool {
-        later_events < u128::BITS as usize && (self.0 >> later_events) & 1 != 0
+    fn received(&mut self, later_events: usize) -> InputBoundary {
+        let sequence = self.sent.wrapping_sub(later_events as u64);
+        let previous = std::mem::replace(&mut self.last_chat, sequence);
+        InputBoundary {
+            bracketed: later_events < u128::BITS as usize
+                && (self.bracketed >> later_events) & 1 != 0,
+            // Borrowed screens use the same raw queue but do not dispatch into
+            // the composer. A gap ends its old gesture, not the new paste.
+            missed_input: previous.wrapping_add(1) != sequence,
+        }
     }
 }
 
@@ -79,9 +98,9 @@ impl InputHandle {
     /// Call immediately after the sole receiver pops this event, before its
     /// next pop. The queue length is exactly the number of more recent sends.
     /// Holding the sender's lock covers both its enqueue and the origin bit.
-    pub(super) fn received_bracketed(&self, rx: &mpsc::UnboundedReceiver<CtEvent>) -> bool {
-        let origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
-        origins.bracketed(rx.len())
+    pub(super) fn received_input(&self, rx: &mpsc::UnboundedReceiver<CtEvent>) -> InputBoundary {
+        let mut origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        origins.received(rx.len())
     }
 
     /// Park the input thread and wait until it is no longer polling the terminal.
@@ -385,14 +404,14 @@ mod tests {
                 .join()
                 .unwrap();
         });
-        assert!(!handle.received_bracketed(&rx));
+        assert!(!handle.received_input(&rx).bracketed);
         rx.try_recv().unwrap(); // resize
         rx.try_recv().unwrap(); // key
         assert_eq!(rx.try_recv().unwrap(), paste());
         send(paste(), false);
-        assert!(handle.received_bracketed(&rx));
+        assert!(handle.received_input(&rx).bracketed);
         assert_eq!(rx.try_recv().unwrap(), paste());
-        assert!(!handle.received_bracketed(&rx));
+        assert!(!handle.received_input(&rx).bracketed);
 
         // The oldest unrepresented event can't borrow a newer gesture's bit.
         send(paste(), true);
@@ -400,9 +419,9 @@ mod tests {
             send(paste(), true);
         }
         rx.try_recv().unwrap();
-        assert!(!handle.received_bracketed(&rx));
+        assert!(!handle.received_input(&rx).bracketed);
         rx.try_recv().unwrap();
-        assert!(handle.received_bracketed(&rx));
+        assert!(handle.received_input(&rx).bracketed);
     }
 
     #[test]

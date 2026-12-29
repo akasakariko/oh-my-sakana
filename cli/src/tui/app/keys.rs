@@ -116,10 +116,15 @@ impl App {
         reader: &crate::tui::input::InputHandle,
         rx: &tokio::sync::mpsc::UnboundedReceiver<CtEvent>,
     ) {
-        let bracketed = self.fullscreen.is_some()
-            && matches!(ev, CtEvent::Paste(_))
-            && reader.received_bracketed(rx);
-        self.on_input(ev, read_size, bracketed);
+        let origin = if self.fullscreen.is_some() {
+            reader.received_input(rx)
+        } else {
+            Default::default()
+        };
+        if origin.missed_input {
+            self.composer.end_paste_repeat();
+        }
+        self.on_input(ev, read_size, origin.bracketed);
     }
 
     fn on_input(
