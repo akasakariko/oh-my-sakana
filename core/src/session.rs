@@ -759,6 +759,25 @@ impl Session {
             .and_then(|message| message.content.clone())
     }
 
+    /// For a structured result, reject oversized text before cloning and never
+    /// treat an intermediate tool-calling assistant message as the final answer.
+    pub(crate) fn bounded_final_agent_message(&self, max_bytes: usize) -> Option<String> {
+        self.history.lock().unwrap().last().and_then(|last| {
+            if last.role != "assistant"
+                || last
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+            {
+                return None;
+            }
+            last.content
+                .as_ref()
+                .filter(|text| text.len() <= max_bytes)
+                .cloned()
+        })
+    }
+
     /// Attach the event loop's submit side before the session is shared.
     pub(crate) fn with_submitter(mut self, submitter: client::Submitter) -> Self {
         self.submitter = Some(submitter);
@@ -1314,7 +1333,7 @@ impl Session {
     /// quarter of its context window at 4 bytes per token, so one result still
     /// fits in half of it when dense text runs 2 bytes per token. An
     /// uncataloged model gets the fallback window.
-    fn tool_output_max_bytes(&self) -> usize {
+    pub(crate) fn tool_output_max_bytes(&self) -> usize {
         let window = match crate::model_catalog::context_window(self.client().catalog_ref()) {
             0 => crate::constants::agent::FALLBACK_CONTEXT_WINDOW,
             window => window,
@@ -2738,6 +2757,14 @@ fn tool_dispatch_failure(
     // A concurrent interrupt does not change what caused an independent
     // error. Classify it before middleware can rewrite its textual result.
     let cancelled = error.is::<ToolCancelled>();
+    if let Some(structured) = error.downcast_ref::<crate::agent::result_contract::CancelledResult>()
+    {
+        return (
+            structured.to_string(),
+            None,
+            Some(ToolInterruption::Cancelled),
+        );
+    }
     let output = error
         .downcast_ref::<crate::tools::builtins::CommandTimeout>()
         .map_or_else(
