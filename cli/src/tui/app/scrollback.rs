@@ -376,6 +376,9 @@ impl App {
     pub(in crate::tui) fn set_fullscreen(&mut self, enabled: bool) {
         if enabled != self.fullscreen.is_some() {
             self.fullscreen = enabled.then(Scrollback::default);
+            self.commands.fullscreen = enabled;
+            self.verbosity_hint = None;
+            self.transcript.set_tool_detail(Default::default());
             self.selection = if enabled {
                 super::selection::Selection::new(super::selection::CopyOnSelect::load())
             } else {
