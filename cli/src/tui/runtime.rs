@@ -886,10 +886,7 @@ impl Runtime {
                         self.resize_hold.is_some(),
                         read_size,
                     ) {
-                        let bracketed = self.fullscreen.is_some()
-                            && matches!(ev, CtEvent::Paste(_))
-                            && self.input.received_bracketed(&self.term_rx);
-                        self.app.on_input(ev, read_size, bracketed);
+                        self.app.on_received_input(ev, read_size, &self.input, &self.term_rx);
                     }
                 }
                 None => return Flow::Quit, // input thread ended

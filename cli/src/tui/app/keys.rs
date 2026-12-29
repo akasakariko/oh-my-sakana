@@ -109,7 +109,20 @@ impl App {
         self.on_input(ev, read_size, true);
     }
 
-    pub(in crate::tui) fn on_input(
+    pub(in crate::tui) fn on_received_input(
+        &mut self,
+        ev: CtEvent,
+        read_size: impl FnOnce() -> Option<(u16, u16)>,
+        reader: &crate::tui::input::InputHandle,
+        rx: &tokio::sync::mpsc::UnboundedReceiver<CtEvent>,
+    ) {
+        let bracketed = self.fullscreen.is_some()
+            && matches!(ev, CtEvent::Paste(_))
+            && reader.received_bracketed(rx);
+        self.on_input(ev, read_size, bracketed);
+    }
+
+    fn on_input(
         &mut self,
         ev: CtEvent,
         read_size: impl FnOnce() -> Option<(u16, u16)>,
@@ -950,6 +963,48 @@ mod tests {
     use super::super::slash;
     use super::super::test_support::*;
     use super::*;
+
+    #[tokio::test]
+    async fn external_screen_consuming_a_key_breaks_the_fullscreen_paste_gesture() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        let input = crate::tui::input::InputHandle::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let payload = "界".repeat(1001);
+        let send = |event, bracketed| input.enqueue_fullscreen(&tx, event, bracketed).unwrap();
+        let deliver = |app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<CtEvent>| {
+            let event = rx.try_recv().unwrap();
+            app.on_received_input(event, || None, &input, rx);
+        };
+        send(CtEvent::Paste(payload.clone()), true);
+        deliver(&mut app, &mut rx);
+        assert!(app.composer.can_repeat_paste());
+
+        // A borrowed screen consumes its own dismissal key. It must not be
+        // routed through App, nor should a later ordinary resize hide the gap.
+        send(k(KeyCode::Esc), false);
+        assert_eq!(rx.try_recv().unwrap(), k(KeyCode::Esc));
+        send(CtEvent::Resize(80, 24), false);
+        deliver(&mut app, &mut rx);
+        send(CtEvent::Paste(payload.clone()), true);
+        deliver(&mut app, &mut rx);
+        assert_eq!(
+            app.composer.text, "[Pasted text #1 1001 chars][Pasted text #2 1001 chars]",
+            "a paste after another input owner must add a second copy"
+        );
+        assert_eq!(app.composer.expanded(), payload.repeat(2));
+
+        // With no other owner, resizing between consecutive pastes is harmless.
+        send(CtEvent::Resize(81, 24), false);
+        deliver(&mut app, &mut rx);
+        send(CtEvent::Paste(payload.clone()), true);
+        deliver(&mut app, &mut rx);
+        assert_eq!(
+            app.composer.text,
+            format!("[Pasted text #1 1001 chars]{payload}")
+        );
+        assert_eq!(app.composer.expanded(), payload.repeat(2));
+    }
 
     #[tokio::test]
     async fn typing_builds_buffer_and_moves_cursor() {

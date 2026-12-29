@@ -67,6 +67,15 @@ impl Drop for AliveGuard {
 }
 
 impl InputHandle {
+    pub(super) fn enqueue_fullscreen(
+        &self,
+        tx: &mpsc::UnboundedSender<CtEvent>,
+        event: CtEvent,
+        bracketed: bool,
+    ) -> Result<(), mpsc::error::SendError<CtEvent>> {
+        PasteOrigins::enqueue(&self.origins, tx, event, bracketed)
+    }
+
     /// Call immediately after the sole receiver pops this event, before its
     /// next pop. The queue length is exactly the number of more recent sends.
     /// Holding the sender's lock covers both its enqueue and the origin bit.
@@ -111,9 +120,12 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
         }),
         Condvar::new(),
     ));
-    let origins = Arc::new(Mutex::new(PasteOrigins::default()));
-    let writer_origins = Arc::clone(&origins);
-    let thread_state = Arc::clone(&state);
+    let handle = InputHandle {
+        state,
+        ..Default::default()
+    };
+    let writer = handle.clone();
+    let thread_state = Arc::clone(&handle.state);
     let (ready, initialized) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let _alive = AliveGuard(Arc::clone(&thread_state));
@@ -194,7 +206,7 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
                     }
                 }
                 let sent = if fullscreen {
-                    PasteOrigins::enqueue(&writer_origins, &tx, ev, bracketed_tail && i == last)
+                    writer.enqueue_fullscreen(&tx, ev, bracketed_tail && i == last)
                 } else {
                     tx.send(ev)
                 };
@@ -205,7 +217,7 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
         }
     });
     let _ = initialized.recv();
-    InputHandle { state, origins }
+    handle
 }
 
 /// Maximum idle wait before re-checking whether the main thread asked to pause
