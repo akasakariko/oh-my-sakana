@@ -60,6 +60,19 @@ fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// Startup diagnostics belong in the CLI log, but never in a merged JSONL pipe.
+fn report_warning(
+    json: bool,
+    message: std::fmt::Arguments<'_>,
+    mut stderr: impl Write,
+) -> io::Result<()> {
+    log::warn!("{message}");
+    if !json {
+        ignore_broken_pipe(writeln!(stderr, "{message}"))?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
     sakanacode_core::sandbox::enter()?;
@@ -487,8 +500,8 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         warning = (!interactive).then(|| format!("Could not verify reasoning effort {level} for {model}; using the provider default and retaining the preference"));
         effort = Some(level.to_owned());
     }
-    if let Some(warning) = warning.as_ref().filter(|_| !interactive && !args.json) {
-        ignore_broken_pipe(writeln!(io::stderr(), "oms: {warning}"))?;
+    if let Some(warning) = warning.as_ref().filter(|_| !interactive) {
+        report_warning(args.json, format_args!("oms: {warning}"), io::stderr())?;
     }
     let awaiting_auth = interactive
         && if selected.is_chatgpt() {
