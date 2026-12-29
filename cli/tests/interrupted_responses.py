@@ -11,6 +11,11 @@ VISIBLE = "Visible before Escape."
 PARTIAL, ORPHAN = "partial-read-id", "orphan-reasoning-id"
 DONE = ["finished-left", "finished-right"]
 ARGS = json.dumps({"path": "not-read.txt"})
+ASSOCIATED = dict(type="reasoning", id="reason-before-completed-calls", summary=[],
+                  encrypted_content="synthetic-test-only", status="completed")
+CALLS = [dict(type="function_call", id="item-" + call_id, call_id=call_id,
+              namespace="sakana", name="read_file", arguments=ARGS, status="completed")
+         for call_id in DONE]
 
 
 class Interrupted(Responses):
@@ -34,15 +39,17 @@ class Interrupted(Responses):
             self.wfile.flush()
 
         if prompts[-1] == CUT:
-            send("response.output_item.done", output_index=0,
-                 item=dict(type="reasoning", id=ORPHAN, summary=[]))
-            for i, call_id in enumerate(DONE, 1):
-                send("response.output_item.done", output_index=i,
-                     item=dict(type="function_call", name="read_file", call_id=call_id, arguments=ARGS))
-            send("response.output_item.added", output_index=4,
+            send("response.output_item.done", output_index=0, item=ASSOCIATED)
+            for i, call in enumerate(CALLS, 1):
+                send("response.output_item.done", output_index=i, item=call)
+            send("response.output_item.done", output_index=4,
+                 item=dict(type="reasoning", id=ORPHAN, summary=[], status="completed",
+                           encrypted_content="unrelated-test-only"))
+            send("response.output_item.added", output_index=5,
                  item=dict(type="function_call", name="read_file", call_id=PARTIAL, arguments=""))
-            send("response.function_call_arguments.delta", output_index=4, delta='{"path":')
-            # Observing this later delta on the screen proves the prior events were ingested.
+            send("response.function_call_arguments.delta", output_index=5, delta='{"path":')
+            # The message at index 3 is after the finished calls. Seeing this
+            # late-arriving delta also proves the partial arguments were ingested.
             send("response.output_text.delta", output_index=3, delta=VISIBLE)
             self.server.release_tail.wait(90)  # no terminal event before Escape
         else:
@@ -53,14 +60,18 @@ class Interrupted(Responses):
 
 def clean_replay(req):
     items = req["input"]
-    calls = [i for i in items if i.get("type") == "function_call"]
+    try:
+        start = items.index(ASSOCIATED)
+    except ValueError:
+        return False
+    expected = [ASSOCIATED, *CALLS, {"role": "assistant", "content": VISIBLE}]
     outputs = [i for i in items if i.get("type") == "function_call_output"]
-    return ({"role": "assistant", "content": VISIBLE} in items
-            and [i.get("call_id") for i in calls] == DONE
-            and all(i.get("arguments") == ARGS and i.get("name") == "read_file" for i in calls)
+    return (items[start:start+len(expected)] == expected
+            and [i for i in items if i.get("type") in ("reasoning", "function_call")]
+            == [ASSOCIATED, *CALLS]
+            and items[start+len(expected):start+len(expected)+len(outputs)] == outputs
             and sorted((i.get("call_id"), i.get("output")) for i in outputs)
-            == [(call_id, "tool call aborted") for call_id in DONE]
-            and not any(i.get("type") == "reasoning" for i in items))
+            == [(call_id, "tool call aborted") for call_id in DONE])
 
 
 def exercise(binary):
@@ -101,6 +112,7 @@ def exercise(binary):
         msgs = [r for r in map(json.loads, log.read_text().splitlines()) if r.get("type") == "message"]
         [cut] = [m for m in msgs if m.get("role") == "assistant" and m.get("content") == VISIBLE]
         assert [c["id"] for c in cut["tool_calls"]] == DONE, cut
+        assert cut["response_items"] == [ASSOCIATED, *CALLS, {"role": "assistant", "content": VISIBLE}]
         assert PARTIAL not in json.dumps(msgs) and ORPHAN not in json.dumps(msgs)
         assert sorted(m["tool_call_id"] for m in msgs if m.get("role") == "tool") == DONE
         with terminal(binary, work, env, 110, 32, ("resume", log.stem, *mode), None) as ui:

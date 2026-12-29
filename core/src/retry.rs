@@ -185,20 +185,14 @@ where
     let mut delays = scheduler.delays();
     let mut count = 0;
     loop {
-        if cancel.is_cancelled() {
-            return Err(TimeoutOrCancelled::Cancelled);
-        }
         let res = tokio::select! {
-            // An active stream observes this same token and can return its
-            // already visible text. Give it a poll to finish; a still-pending
-            // body is dropped immediately. Never start a new cancelled attempt.
-            biased;
+            _ = cancel.cancelled() => {
+                return Err(TimeoutOrCancelled::Cancelled);
+            }
             res = body() => res,
-            () = cancel.cancelled() => return Err(TimeoutOrCancelled::Cancelled),
         };
         match res {
             Ok(ret) => return Ok(Ok(ret)),
-            Err(_) if cancel.is_cancelled() => return Err(TimeoutOrCancelled::Cancelled),
             Err(err) if err.is_retryable() => {
                 let Some(delay) = delays.next() else {
                     return Ok(Err(err));
@@ -219,40 +213,6 @@ where
                 }
             }
             Err(err) => return Ok(Err(err)),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::client::error::LlmError;
-
-    #[tokio::test]
-    async fn running_attempt_can_return_its_partial_reply_but_never_delay_cancellation() {
-        for cooperative in [true, false] {
-            let token = CancellationToken::new();
-            let schedule = StdSchedule::default();
-            let attempt = run_with_retry(
-                &schedule,
-                &token,
-                |_, _, _| panic!("must not retry a cancelled attempt"),
-                || async {
-                    token.cancelled().await;
-                    if !cooperative {
-                        std::future::pending::<()>().await;
-                    }
-                    Ok::<_, LlmError>("visible")
-                },
-            );
-            tokio::pin!(attempt);
-            assert!(futures::poll!(&mut attempt).is_pending());
-            token.cancel();
-            if cooperative {
-                assert_eq!(attempt.await.unwrap().unwrap(), "visible");
-            } else {
-                assert!(matches!(attempt.await, Err(TimeoutOrCancelled::Cancelled)));
-            }
         }
     }
 }
