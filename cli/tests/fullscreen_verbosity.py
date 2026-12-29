@@ -23,8 +23,10 @@ class Calls(Responses):
                     ("absent", "read_file", {"path": "absent.txt"}),
                 ])]
         else:
-            if not self.server.release_tail.wait(75):
-                return self.send_error(504)
+            # Screen.wait bounds every terminal step. fixture() also releases
+            # this gate in its finally block, including on an assertion failure.
+            # Do not race a second, unrelated deadline against a slow runner.
+            self.server.release_tail.wait()
             events = [{"type": "response.output_text.delta", "delta": "fixture finished"}]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -60,9 +62,15 @@ def exercise(binary):
             return (has(s, "Tool detail: compact") and has(s, "Read  failed")
                     and has(s, "Wrote") and not has(s, "wrote 4 bytes to out.txt")
                     and not has(s, marker))
-        ui.wait(compact, "fullscreen /verbosity compact must hide successful bodies, not errors")
+        before = ui.wait(compact, "fullscreen /verbosity compact must hide successful bodies, not errors")
         ui.resize(96, 44)
-        ui.wait(compact, "compact after resizing")
+        # Shrinking the emulator clips cells but does not move an in-range
+        # cursor. Only OMS drawing its shorter bottom-anchored layout can
+        # move both prompt and caret by the two removed rows.
+        def resized(s):
+            return (compact(s) and s["cursor"] == before["cursor"] - 2
+                    and caret_has("Ask OMS")(s))
+        ui.wait(resized, "compact after OMS redraws the resized composer")
         # The inspector is independent of chat density.
         ui.key(b"\x0f")
         ui.wait(lambda s: has(s, "Tool calls"), "open full tool inspection")
@@ -72,8 +80,9 @@ def exercise(binary):
         ui.key(b"\x0f")
         ui.wait(lambda s: not has(s, "Tool calls") and has(s, "Read  failed"), "back to chat")
         submit("/verbosity detailed")
-        ui.wait(lambda s: has(s, marker) and has(s, "wrote 4 bytes to out.txt") and has(s, "Read  failed"),
-                "detailed redraw during the same turn")
+        ui.wait(lambda s: has(s, "Tool detail: detailed") and has(s, marker)
+                and has(s, "wrote 4 bytes to out.txt") and has(s, "Read  failed"),
+                "detailed setting and redraw during the same turn")
         submit("/verbosity default")
         ui.wait(lambda s: has(s, "Tool detail: default") and has(s, "wrote 4 bytes to out.txt")
                 and not has(s, marker), "default restores the original fold")
