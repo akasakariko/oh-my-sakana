@@ -38,6 +38,7 @@ mod tool;
 mod tool_view;
 mod transcript;
 mod usage;
+mod verbosity;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -342,10 +343,12 @@ pub struct App {
     /// What a command just did, shown on the words line at rest (`/copy`).
     /// Any key clears it, so it never reaches the transcript.
     transient_note: Option<&'static str>,
+    /// Explicit fullscreen detail feedback until the next key or paste.
+    verbosity_hint: Option<&'static str>,
     /// Selected row in the slash palette (only meaningful while it is open).
     palette_selected: usize,
-    /// Additional slash commands published by this conversation's middleware.
-    ext_cmds: Vec<ExtCmd>,
+    /// Layout-local built-ins and this conversation's middleware commands.
+    commands: slash::Commands,
     /// The bottom modal (`/usage`, `/status`, `/help`, `/model`). While open it owns
     /// the keyboard and paints in place of the composer and status line.
     modal: Option<Modal>,
@@ -465,8 +468,9 @@ impl App {
             swap_armed: false,
             ctrl_d_armed: false,
             transient_note: None,
+            verbosity_hint: None,
             palette_selected: 0,
-            ext_cmds: Vec::new(),
+            commands: Default::default(),
             modal: None,
             tool_view: None,
             swarm: Default::default(),
@@ -831,21 +835,26 @@ impl App {
         self.ctrl_d_armed = false;
         self.steering.clear();
         self.submitter = submitter;
-        self.ext_cmds.clear();
+        self.commands.extensions.clear();
         // The new session inherits no continuation from the old one.
         self.continuation_pending = None;
     }
 
     /// Replace the middleware commands offered by the current conversation.
     pub fn set_ext_cmds(&mut self, ext_cmds: Vec<ExtCmd>) {
-        let unchanged = self.ext_cmds.len() == ext_cmds.len()
-            && self.ext_cmds.iter().zip(&ext_cmds).all(|(current, next)| {
-                current.module_id == next.module_id
-                    && current.name == next.name
-                    && current.descriptions == next.descriptions
-            });
+        let unchanged = self.commands.extensions.len() == ext_cmds.len()
+            && self
+                .commands
+                .extensions
+                .iter()
+                .zip(&ext_cmds)
+                .all(|(current, next)| {
+                    current.module_id == next.module_id
+                        && current.name == next.name
+                        && current.descriptions == next.descriptions
+                });
         if !unchanged {
-            self.ext_cmds = ext_cmds;
+            self.commands.extensions = ext_cmds;
         }
     }
 
@@ -854,6 +863,8 @@ impl App {
         self.shell_confirmation = None;
         self.pending_explicit_shell = None;
         if self.session_id != id {
+            self.verbosity_hint = None;
+            self.transcript.set_tool_detail(Default::default());
             self.reset_swarm_for_session_switch();
         }
         self.skip_plan_once = false;
@@ -871,7 +882,7 @@ impl App {
         self.rewind_armed = None;
         self.footer_totals = None;
         self.session_id = id;
-        self.ext_cmds.clear();
+        self.commands.extensions.clear();
         self.has_turns = false;
         self.recent_sessions = session_picker::recent(&self.store, &self.cwd, &self.session_id);
         if let Some(view) = &mut self.fullscreen {

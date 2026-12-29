@@ -102,8 +102,15 @@ def run(binary, root, server):
 
     def turn(submit, see, prompt):
         submit(prompt)
+        deadline = time.monotonic() + 55
         try:
             see("observed-" + prompt.replace(" ", "-"), timeout=55)
+            # Visible text is a streamed delta. Before issuing any subsequent
+            # idle-only /model command, require this same turn's terminal
+            # completion report after the prompt Enter (see()'s current mark).
+            # Share the original bound rather than granting a second timeout.
+            see("current native turn completed", timeout=max(0, deadline - time.monotonic()),
+                matches=lambda output: b"\x1b]7501;state=done:app=sakana-code\x1b\\" in output)
         except AssertionError as exc:
             # This fixture owns its temp workspace and uses only synthetic
             # files, commands and responses. Distinguish setup refusals from

@@ -180,6 +180,11 @@ def run(binary, case, base, journal, cache, http_only=False):
 
             with terminal(binary, env, work, *args) as (send, see, _, submit, _):
                 see("Ask OMS", timeout=60)
+                # Neither alternate tool-detail view can hide the real
+                # approval surface or advance a tool before the user's decision.
+                detail = "detailed" if case == "tui-allow" else "compact"
+                submit(f"/verbosity {detail}")
+                see(f"Tool detail: {detail}", timeout=15)
                 submit(PROMPT)
                 see("MCP tool approval", timeout=60)
                 see("lake" if http_only else "river", timeout=10)

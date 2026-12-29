@@ -9,8 +9,10 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use super::slash::Commands;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+#[cfg(test)]
 use sakanacode_core::middleware::ExtCmd;
 use sakanacode_core::providers::Quota;
 
@@ -36,7 +38,7 @@ pub(super) enum Panel {
     /// `/status`, with the facts captured when the command ran.
     Status(StatusInfo),
     /// `/help`.
-    Help(Vec<ExtCmd>),
+    Help(Commands),
     /// `/model` and `/effort`: choose a model and effort.
     Model(ModelPicker),
     Update {
@@ -339,13 +341,10 @@ const HELP_KEYS: &[(&str, &str)] = &[
 ];
 
 /// The `/help` panel: every command, then the keys worth naming.
-fn help_lines(width: usize, ext_cmds: &[ExtCmd]) -> Vec<Line<'static>> {
-    let builtin_name_w = super::slash::COMMANDS
-        .iter()
-        .map(|c| c.name.len())
-        .max()
-        .unwrap_or(6);
+fn help_lines(width: usize, ext_cmds: &Commands) -> Vec<Line<'static>> {
+    let builtin_name_w = ext_cmds.builtins().map(|c| c.name.len()).max().unwrap_or(6);
     let name_w = ext_cmds
+        .extensions
         .iter()
         .filter(|command| super::slash::extension_command(&command.name, ext_cmds).is_some())
         .map(|command| command.name.len())
@@ -353,7 +352,7 @@ fn help_lines(width: usize, ext_cmds: &[ExtCmd]) -> Vec<Line<'static>> {
         .unwrap_or(0)
         .max(builtin_name_w);
     let mut out = vec![ui::heading("Commands")];
-    out.extend(super::slash::COMMANDS.iter().map(|cmd| {
+    out.extend(ext_cmds.builtins().map(|cmd| {
         let row = format!(
             "{}/{:<name_w$}  {}",
             ui::ROW,
@@ -371,6 +370,7 @@ fn help_lines(width: usize, ext_cmds: &[ExtCmd]) -> Vec<Line<'static>> {
     }));
     out.extend(
         ext_cmds
+            .extensions
             .iter()
             .filter(|command| super::slash::extension_command(&command.name, ext_cmds).is_some())
             .map(|command| {
@@ -548,7 +548,10 @@ mod tests {
         assert_eq!(rows[2], "    Session     Untitled · a1b2c3d4");
         assert_eq!(rows[rows.len() - 2..], ["", "  esc close"]);
         assert!(rows.iter().all(|row| row.chars().count() <= 40));
-        assert!(flat(&Modal::new(Panel::Help(Vec::new())).lines(60, 60))[0].starts_with("─ Help ─"));
+        assert!(
+            flat(&Modal::new(Panel::Help(Default::default())).lines(60, 60))[0]
+                .starts_with("─ Help ─")
+        );
     }
 
     #[test]
@@ -568,7 +571,13 @@ mod tests {
                 descriptions: std::collections::HashMap::new(),
             },
         ];
-        let rows = flat(&help_lines(80, &commands));
+        let rows = flat(&help_lines(
+            80,
+            &Commands {
+                extensions: commands,
+                ..Default::default()
+            },
+        ));
         assert!(rows
             .iter()
             .any(|row| row.contains("/deploy") && row.contains("Deploy this project")));
@@ -577,7 +586,7 @@ mod tests {
 
     #[test]
     fn help_lists_reverse_search_next_to_prompt_history_navigation() {
-        let rows = flat(&help_lines(100, &[]));
+        let rows = flat(&help_lines(100, &Commands::default()));
         let history = rows
             .iter()
             .position(|row| row.contains("up / down"))
@@ -602,7 +611,7 @@ mod tests {
     /// Only a usage panel takes the answer.
     #[test]
     fn a_late_quota_does_not_replace_another_panel() {
-        let mut modal = Modal::new(Panel::Help(Vec::new()));
+        let mut modal = Modal::new(Panel::Help(Default::default()));
         modal.usage_arrived(Quota::unknown());
         assert!(matches!(modal.panel, Panel::Help(_)));
 
@@ -630,7 +639,8 @@ mod tests {
             !modal.usage_due(opened + Duration::from_secs(61)),
             "the wait restarts"
         );
-        assert!(!Modal::new(Panel::Help(Vec::new())).usage_due(opened + Duration::from_secs(600)));
+        assert!(!Modal::new(Panel::Help(Default::default()))
+            .usage_due(opened + Duration::from_secs(600)));
 
         modal.usage_arrived(payg(5_000_000));
         modal.usage_arrived(payg(4_000_000));
@@ -683,7 +693,7 @@ mod tests {
     /// stops at its last row.
     #[test]
     fn a_tall_panel_scrolls_inside_the_room() {
-        let modal = Modal::new(Panel::Help(Vec::new()));
+        let modal = Modal::new(Panel::Help(Default::default()));
         let whole = flat(&modal.lines(80, 200));
         assert_eq!(whole.last().unwrap(), "  esc close");
 
