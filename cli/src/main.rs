@@ -14,6 +14,7 @@
 //!   show-license       → print the license texts to stdout.
 //!   --engine <engine>  → agent loop: `builtin` or a Wasm engine manifest.
 
+mod acp;
 mod cli;
 mod doctor;
 mod headless;
@@ -82,6 +83,13 @@ fn main() -> Result<()> {
     }
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
+    if let Some(Command::Acp { experimental }) = args.command {
+        anyhow::ensure!(
+            experimental,
+            "ACP transport preview requires --experimental"
+        );
+        return ignore_broken_pipe(acp::run()).map_err(Into::into);
+    }
     if let Err(error) = headless_swarm_preflight(&args) {
         if args.json {
             println!("{}", headless::startup_failure(&error));
@@ -344,6 +352,7 @@ async fn run(args: Cli) -> Result<()> {
         }
         Some(
             Command::Update { .. }
+            | Command::Acp { .. }
             | Command::Install
             | Command::Mcp { .. }
             | Command::Notes { .. }

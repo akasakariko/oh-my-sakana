@@ -54,3 +54,21 @@ fn mock_client_negotiates_v1_and_only_protocol_reaches_stdout() {
     assert_eq!(replies[2]["error"]["code"], -32601);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn disabled_without_explicit_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_oms"))
+        .arg("acp")
+        .current_dir(dir.path())
+        .env("SAKANA_HOME", dir.path().join("unused-home"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("requires --experimental"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
