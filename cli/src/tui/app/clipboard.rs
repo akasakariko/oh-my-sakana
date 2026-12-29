@@ -71,15 +71,15 @@ mod image_pty {
 pub(super) fn keep_images<'a>(
     cwd: &Path,
     session_id: &str,
-    images: impl Iterator<Item = &'a [u8]>,
+    images: impl Iterator<Item = (usize, &'a [u8])>,
 ) -> Result<Vec<Attachment>> {
     let mut sources = Vec::new();
     let mut staged = Vec::new();
-    for (index, png) in images.enumerate() {
+    for (number, png) in images {
         let mut file = tempfile::NamedTempFile::new()?;
         file.write_all(png)?;
         let mut image = attachments::inspect(file.path())?;
-        image.name = format!("screenshot-{}.png", index + 1);
+        image.name = format!("screenshot-{number}.png");
         staged.push(image);
         sources.push(file.into_temp_path());
     }
