@@ -180,6 +180,7 @@ impl EngineImpl {
         // However the loop ended, an accepted continuation can no longer
         // start; close the slot so a still-running turn task cannot fill it.
         session.close_continuation_slot();
+        session.code_state.close();
         // Nothing the loop started outlives it.
         session.wait_task().await;
     }
