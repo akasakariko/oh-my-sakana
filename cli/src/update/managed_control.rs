@@ -93,10 +93,7 @@ fn checked_config(parent: &Path, leaf: &std::ffi::OsStr) -> Result<PathBuf> {
             let a = fs::metadata(parent)?;
             let b = fs::metadata(&config_parent)?;
             if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
-                ensure!(
-                    config_leaf != leaf,
-                    "overlapping install and configuration"
-                );
+                ensure!(config_leaf != leaf, "overlapping install and configuration");
             }
             Ok(config_parent.join(config_leaf))
         }
