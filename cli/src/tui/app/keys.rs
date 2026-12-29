@@ -155,7 +155,6 @@ impl App {
                         && self.composer.expanded().strip_prefix('!') == Some(command.as_str())
                     {
                         self.request = Some(Request::ExplicitShell(command));
-                        self.composer.clear_submitted();
                     }
                     return;
                 }
@@ -754,6 +753,29 @@ impl App {
         self.submit_draft(text, false);
     }
 
+    /// The runtime owns final admission. Do not discard a draft that was
+    /// refused or superseded while the terminal and core events drained.
+    pub(in crate::tui) fn admit_explicit_shell(&mut self, command: &str, available: bool) -> bool {
+        if !available
+            || self.fullscreen.is_none()
+            || self.is_busy()
+            || self.planning.is_some()
+            || self.modal.is_some()
+            || self.tool_view.is_some()
+            || self.history_search.is_some()
+            || self.swarm_board.is_some()
+            || self.swarm_attached.is_some()
+            || !self.composer.intentional_shell_prefix()
+            || self.composer.expanded().strip_prefix('!') != Some(command)
+            || !self.composer.label_ranges().is_empty()
+        {
+            self.note("· Local command not started; draft retained. Retry when the ordinary chat is idle.".into());
+            return false;
+        }
+        self.composer.clear_submitted();
+        true
+    }
+
     /// Output stays local until the user reviews the ordinary draft and presses Enter.
     pub(in crate::tui) fn shell_result(&mut self, result: anyhow::Result<(String, Option<i32>)>) {
         let display = |s: &str| -> String {
@@ -1070,9 +1092,42 @@ mod tests {
         );
         // The runtime may refuse to start. Until admission, neither the
         // pending request nor that refusal may consume the user's draft.
-        assert_eq!(app.composer.text, original, "request consumed draft before runtime admission");
+        assert_eq!(
+            app.composer.text, original,
+            "request consumed draft before runtime admission"
+        );
         assert_eq!(app.composer.cursor, cursor);
         assert!(app.composer.intentional_shell_prefix());
+    }
+
+    #[tokio::test]
+    async fn explicit_shell_admission_preserves_refused_or_changed_drafts() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        typ(&mut app, "!printf synthetic");
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(command)) = app.take_request() else {
+            panic!("expected explicit shell request");
+        };
+        let original = app.composer.text.clone();
+        let cursor = app.composer.cursor;
+        assert!(!app.admit_explicit_shell(&command, false));
+        assert_eq!(app.composer.text, original);
+        assert_eq!(app.composer.cursor, cursor);
+        assert!(app.composer.intentional_shell_prefix());
+        app.on_term_event(k(KeyCode::Char('x')));
+        assert!(!app.admit_explicit_shell(&command, true));
+        assert_eq!(app.composer.text, format!("{original}x"));
+        app.on_term_event(k(KeyCode::Backspace));
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(retry)) = app.take_request() else {
+            panic!("expected explicit retry");
+        };
+        assert_eq!(retry, command);
+        assert!(app.admit_explicit_shell(&retry, true));
+        assert!(app.composer.is_empty());
     }
 
     #[tokio::test]

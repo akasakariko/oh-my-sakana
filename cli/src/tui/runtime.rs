@@ -1156,6 +1156,19 @@ impl Runtime {
     async fn handle(&mut self, request: Request) -> Result<()> {
         // Requests may transfer the terminal or change session ownership.
         self.app.cancel_auto_copy().await?;
+        // This local action does not retire an unrelated background run.
+        // Confirm the live runtime can accept it before consuming the draft.
+        if let Request::ExplicitShell(command) = request {
+            let available = self.fullscreen.is_some()
+                && self.explicit_shell.is_none()
+                && self.swarm_handle.is_none();
+            if self.app.admit_explicit_shell(&command, available) {
+                self.explicit_shell = Some(Box::pin(self.convo.explicit_shell(command)));
+                self.app
+                    .note("· Running local command. Esc or Ctrl+C stops it.".into());
+            }
+            return Ok(());
+        }
         if let Request::SwarmCorrection(key) = &request {
             // Settle rejected corrections before the generic retirement
             // guard can discard the Request without restoring the draft.
@@ -1215,16 +1228,7 @@ impl Runtime {
             // A permission-mode change or a `/model` pick: rebuild the
             // conversation, keeping the session id so the transcript context
             // carries over.
-            Request::ExplicitShell(command) => {
-                if self.fullscreen.is_some()
-                    && self.explicit_shell.is_none()
-                    && self.swarm_handle.is_none()
-                {
-                    self.explicit_shell = Some(Box::pin(self.convo.explicit_shell(command)));
-                    self.app
-                        .note("· Running local command. Esc or Ctrl+C stops it.".into());
-                }
-            }
+            Request::ExplicitShell(_) => unreachable!("handled above"),
             Request::SideQuestion(question, activity) => {
                 // A main event (e.g. a plan decision) can supersede the panel
                 // while we drain events. Never start an invisible request.
