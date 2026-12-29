@@ -53,7 +53,8 @@ impl RuleSnapshot {
     pub fn input(&self, cwd: &Workspace) -> serde_json::Value {
         match self {
             Self::DynamicLeaf => {
-                serde_json::json!({"parents": [], "local": read_content(open_in(&cwd.dir))})
+                let local = open_in(&cwd.dir).and_then(read_content).ok().flatten();
+                serde_json::json!({"parents": [], "local": local})
             }
             Self::Approved {
                 origin,
@@ -90,53 +91,71 @@ pub fn ancestor_paths(cwd: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(Vec::new())
 }
 
-pub fn open_rule(path: &Path) -> Option<cap_std::fs::File> {
-    let dir = crate::pathutils::open_parent_nofollow(path.parent()?, Path::new(NAME), false)
-        .ok()?
-        .0;
-    (path.file_name()? == NAME).then(|| open_in(&dir)).flatten()
+pub fn open_rule(path: &Path) -> io::Result<Option<cap_std::fs::File>> {
+    let parent = path
+        .parent()
+        .filter(|_| path.file_name().is_some_and(|name| name == NAME))
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid instruction filename")
+        })?;
+    let (dir, _) = crate::pathutils::open_parent_nofollow(parent, Path::new(NAME), false)?;
+    open_in(&dir)
 }
 
-fn open_in(dir: &cap_std::fs::Dir) -> Option<cap_std::fs::File> {
+fn open_in(dir: &cap_std::fs::Dir) -> io::Result<Option<cap_std::fs::File>> {
     use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt as _};
-    if !dir.symlink_metadata(NAME).ok()?.is_file() {
-        return None;
+    match dir.symlink_metadata(NAME) {
+        Ok(m) if !m.is_file() => return Ok(None),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     }
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
     cap_std::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | libc::O_NOCTTY);
-    let file = dir.open_with(NAME, &options).ok()?;
-    let meta = file.metadata().ok()?;
-    (meta.is_file() && meta.nlink() == 1).then_some(file)
+    let file = dir.open_with(NAME, &options)?;
+    let meta = file.metadata()?;
+    Ok((meta.is_file() && meta.nlink() == 1).then_some(file))
 }
 
-pub fn contents(path: &Path) -> Option<String> {
-    read_content(open_rule(path))
+fn read_content(file: Option<cap_std::fs::File>) -> io::Result<Option<String>> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.trim().is_empty()))
 }
 
-fn read_content(file: Option<cap_std::fs::File>) -> Option<String> {
-    let file = file?;
-    let mut text = String::new();
-    file.take((LIMIT + 1) as u64)
-        .read_to_string(&mut text)
-        .ok()?;
-    (text.len() <= LIMIT && !text.trim().is_empty()).then_some(text)
-}
-
-pub fn inherited(cwd: &Path) -> Vec<(PathBuf, String)> {
+pub fn checked_inherited(cwd: &Path) -> io::Result<Vec<(PathBuf, String)>> {
     // Allocate at most the guest's total budget. Prefer nearer files if a
     // hierarchy is unusually large; preserve file boundaries and order.
     let mut remain = LIMIT;
     let mut files = Vec::new();
-    for path in ancestor_paths(cwd).unwrap_or_default().into_iter().rev() {
-        if let Some(text) = contents(&path).filter(|t| t.len() <= remain) {
+    for path in ancestor_paths(cwd)?.into_iter().rev() {
+        if let Some(text) = read_content(open_rule(&path)?)?.filter(|t| t.len() <= remain) {
             remain -= text.len();
             files.push((path, text));
         }
     }
     files.reverse();
-    files
+    Ok(files)
+}
+
+#[cfg(test)]
+pub fn contents(path: &Path) -> Option<String> {
+    read_content(open_rule(path).unwrap()).unwrap()
+}
+
+#[cfg(test)]
+pub fn inherited(cwd: &Path) -> Vec<(PathBuf, String)> {
+    checked_inherited(cwd).unwrap()
 }
 
 #[cfg(test)]

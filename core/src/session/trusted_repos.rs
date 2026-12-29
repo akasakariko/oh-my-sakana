@@ -41,10 +41,26 @@ fn ensure_trusted_with(
     session_id: &str,
     is_trusted: impl Fn(&str) -> bool,
 ) -> Result<Arc<RuleSnapshot>, OpenSessionError> {
-    let Ok(origin) = Workspace::open(cwd) else {
-        return Ok(Arc::new(RuleSnapshot::Empty));
-    };
-    let parents = crate::project_instructions::inherited(&origin.path);
+    checked_open(Workspace::open(cwd), session_id, is_trusted)
+}
+
+fn verification_error(id: &str, error: &io::Error) -> OpenSessionError {
+    OpenSessionError::TranscriptUnavailable {
+        session_id: id.to_owned(),
+        reason: format!("cannot verify workspace instructions: {error}"),
+    }
+}
+
+// Result seam also distinguishes a verification I/O failure from a verified
+// workspace containing no rules, without relying on test-process privileges.
+fn checked_open(
+    opened: io::Result<Workspace>,
+    session_id: &str,
+    is_trusted: impl Fn(&str) -> bool,
+) -> Result<Arc<RuleSnapshot>, OpenSessionError> {
+    let origin = opened.map_err(|e| verification_error(session_id, &e))?;
+    let parents = crate::project_instructions::checked_inherited(&origin.path)
+        .map_err(|e| verification_error(session_id, &e))?;
     approve_parents(origin, session_id, parents, is_trusted)
 }
 
@@ -54,10 +70,9 @@ pub(super) fn headless_rules(
     cwd: &Path,
     session_id: &str,
 ) -> Result<Arc<RuleSnapshot>, OpenSessionError> {
-    let Ok(origin) = Workspace::open(cwd) else {
-        return Ok(Arc::new(RuleSnapshot::Empty));
-    };
-    let parents = crate::project_instructions::inherited(&origin.path);
+    let origin = Workspace::open(cwd).map_err(|e| verification_error(session_id, &e))?;
+    let parents = crate::project_instructions::checked_inherited(&origin.path)
+        .map_err(|e| verification_error(session_id, &e))?;
     if parents.is_empty() {
         return Ok(Arc::default());
     }
@@ -84,7 +99,8 @@ fn approve_parents(
             reason: "cannot verify other prompt sources in this non-UTF-8 workspace".to_owned(),
         });
     }
-    let (signature, local) = signature_with_parents(&origin.path, &parents);
+    let (signature, local) = signature_with_parents(&origin.path, &parents)
+        .map_err(|e| verification_error(session_id, &e))?;
     if (signature.is_none() && !parents.is_empty())
         || !Workspace::open(&origin.path).is_ok_and(|now| origin.same(&now))
     {
@@ -147,63 +163,99 @@ fn is_signature_trusted(signature: &str) -> bool {
         .contains(signature)
 }
 
-/// Compute the signature of `cwd`'s repository-specific prompts.
-///
-/// Returns `None` when the project has no prompt file. The signature is
-/// `"{path}\t{hash}"`, where the hash covers the files' contents concatenated
-/// in path order.
+/// No signature is needed for a verified workspace without prompts.
 #[cfg(test)]
 fn repo_signature(cwd: &Path) -> Option<String> {
-    signature_with_parents(cwd, &crate::project_instructions::inherited(cwd)).0
+    let cwd = cwd.canonicalize().unwrap();
+    signature_with_parents(&cwd, &crate::project_instructions::inherited(&cwd))
+        .unwrap()
+        .0
+}
+
+// The selected local file has its own tagged, length-delimited commitment.
+// Keep at most the loader's limit while signing even a larger rejected file.
+struct SelectedLeaf {
+    size: u64,
+    digest: [u8; 32],
+    text: Option<String>,
+}
+
+impl SelectedLeaf {
+    fn read(mut file: impl io::Read, aggregate: &mut Sha256) -> io::Result<Self> {
+        let mut size = 0_u64;
+        let mut digest = Sha256::new();
+        let mut content = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let n = match file.read(&mut buffer) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if n == 0 {
+                break;
+            }
+            let bytes = &buffer[..n];
+            size += n as u64;
+            aggregate.update(bytes);
+            digest.update(bytes);
+            if size <= crate::project_instructions::LIMIT as u64 {
+                content.extend_from_slice(bytes);
+            }
+        }
+        let text = (size <= crate::project_instructions::LIMIT as u64)
+            .then(|| String::from_utf8(content).ok())
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        Ok(Self {
+            size,
+            digest: digest.finalize().into(),
+            text,
+        })
+    }
+}
+
+fn bind_selected_leaf(record: &mut Sha256, local: Option<&SelectedLeaf>) {
+    if let Some(leaf) = local {
+        record.update([1]);
+        record.update(leaf.size.to_le_bytes());
+        record.update(leaf.digest);
+    } else {
+        record.update([0]);
+    }
 }
 
 fn signature_with_parents(
     cwd: &Path,
     parents: &[(PathBuf, String)],
-) -> (Option<String>, Option<String>) {
-    // Canonicalize so `.`, `..`, and symlinks to the same project produce one
-    // signature instead of asking the user again.
-    let Ok(cwd) = cwd.canonicalize() else {
-        return (None, None);
-    };
-    let paths = repo_prompt_paths(&cwd);
+) -> io::Result<(Option<String>, Option<String>)> {
+    // The caller supplies the retained workspace's canonical path.
+    let paths = repo_prompt_paths(cwd);
     let mut hasher = Sha256::new();
     let mut found = false;
-    let mut approved_local = None;
+    let mut selected_leaf = None;
     let local_path = cwd.join(NAME);
     for path in paths {
-        let bytes = if path == local_path {
-            use std::io::Read as _;
-            crate::project_instructions::open_rule(&path).and_then(|mut f| {
-                let mut bytes = Vec::new();
-                f.read_to_end(&mut bytes).ok().map(|_| bytes)
-            })
-        } else {
-            std::fs::read(&path).ok()
-        };
-        match bytes {
-            Some(bytes) => {
-                hasher.update(&bytes);
-                if path == local_path && bytes.len() <= crate::project_instructions::LIMIT {
-                    approved_local = String::from_utf8(bytes)
-                        .ok()
-                        .filter(|t| !t.trim().is_empty());
-                }
+        if path == local_path {
+            if let Some(file) = crate::project_instructions::open_rule(&path)? {
+                selected_leaf = Some(SelectedLeaf::read(file, &mut hasher)?);
                 found = true;
             }
-            None => log::debug!("not a readable repository prompt: {}", path.display()),
+        } else {
+            hasher.update(std::fs::read(&path)?);
+            found = true;
         }
     }
-    if !parents.is_empty() || cwd.to_str().is_none() {
-        // Preserve existing cwd-only approvals; inherited content has a
-        // separate domain and explicit file boundaries (including location).
-        let local = hasher.finalize();
+    if !parents.is_empty() || selected_leaf.is_some() || cwd.to_str().is_none() {
+        // Do not reuse an old unframed approval to inject a selected local rule.
+        // Legacy cwd-only signatures remain usable when no AGENTS text participates.
+        let aggregate = hasher.finalize();
         hasher = Sha256::new();
-        hasher.update(b"oms/inherited-instructions/v1\0");
-        hasher.update(local);
+        hasher.update(b"oms/project-instructions/v2\0");
+        hasher.update(aggregate);
         let location = cwd.as_os_str().as_encoded_bytes();
         hasher.update((location.len() as u64).to_le_bytes());
         hasher.update(location);
+        bind_selected_leaf(&mut hasher, selected_leaf.as_ref());
         for (path, body) in parents {
             let path = path.as_os_str().as_encoded_bytes();
             for field in [path, body.as_bytes()] {
@@ -213,10 +265,11 @@ fn signature_with_parents(
         }
         found |= !parents.is_empty();
     }
-    (
+    let local = selected_leaf.and_then(|leaf| leaf.text);
+    Ok((
         found.then(|| format!("{}\t{:x}", cwd.display(), hasher.finalize())),
-        approved_local,
-    )
+        local,
+    ))
 }
 
 /// List the existing prompt files under `cwd` in path order.
@@ -280,7 +333,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signature_hashes_prompts_in_path_order() {
+    fn non_agents_only_signature_keeps_legacy_path_order() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".agents/skills/beta")).unwrap();
         std::fs::write(dir.path().join(".agents/skills/beta/SKILL.md"), "beta").unwrap();
@@ -289,16 +342,65 @@ mod tests {
         // Written last on purpose: the signature must not depend on creation or
         // directory read order.
         std::fs::write(dir.path().join("CLAUDE.md"), "claude").unwrap();
-        std::fs::write(dir.path().join("AGENTS.md"), "agents").unwrap();
 
         let signature = repo_signature(dir.path()).unwrap();
         let canonical = std::fs::canonicalize(dir.path()).unwrap();
         let expected = format!(
             "{}\t{:x}",
             canonical.display(),
-            Sha256::digest(b"alphabetaagentsclaude")
+            Sha256::digest(b"alphabetaclaude")
         );
         assert_eq!(signature, expected);
+    }
+
+    #[test]
+    fn selected_leaf_has_a_distinct_presence_and_contents_field() {
+        let field = |local: Option<&[u8]>| {
+            let mut signature = Sha256::new();
+            signature.update(b"constant synthetic record prefix");
+            let leaf = local.map(|bytes| SelectedLeaf::read(bytes, &mut Sha256::new()).unwrap());
+            bind_selected_leaf(&mut signature, leaf.as_ref());
+            signature.finalize()
+        };
+        assert_ne!(field(None), field(Some(b"")));
+        assert_ne!(field(Some(b"local one")), field(Some(b"local two")));
+        assert_ne!(field(Some(b"short")), field(Some(b"shorter")));
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join(NAME);
+        std::fs::write(&local, "fixture one").unwrap();
+        let first = repo_signature(dir.path()).unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let legacy = format!(
+            "{}\t{:x}",
+            canonical.display(),
+            Sha256::digest(b"fixture one")
+        );
+        assert_ne!(first, legacy);
+        assert!(matches!(
+            ensure_trusted_with(&canonical, "s", |s| s == legacy),
+            Err(OpenSessionError::TrustRequired { .. })
+        ));
+        std::fs::write(local, "fixture two").unwrap();
+        assert!(matches!(
+            ensure_trusted_with(&canonical, "s", |s| s == first),
+            Err(OpenSessionError::TrustRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn checked_open_rejects_verification_failure_before_consulting_consent() {
+        let failure = Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "synthetic open failure",
+        ));
+        let result = checked_open(failure, "checked", |_| panic!("unexpected consent check"));
+        assert!(
+            matches!(result, Err(OpenSessionError::TranscriptUnavailable { session_id, reason })
+            if session_id == "checked" && reason.contains("synthetic open failure"))
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ensure_trusted_with(dir.path(), "checked", |_| false).is_ok());
+        assert!(ensure_trusted_with(&dir.path().join("absent"), "checked", |_| false).is_err());
     }
 
     #[test]
