@@ -89,6 +89,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+T` | Collapse or expand the current task checklist above the composer. Its count reflects explicit step states, including reopened work, not an estimate from tool activity. |
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
+| `Ctrl+V` | In fullscreen on macOS, attach a PNG from the system clipboard. Backspace removes a whole `[Image #N]` marker; Ctrl+S stashes and restores it with the draft. Linux and Windows currently have no image clipboard reader. |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor by word |
 | `Ctrl+A` / `Ctrl+E` (or `Home` / `End`) | Jump to the start / end of the line |
