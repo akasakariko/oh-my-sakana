@@ -2757,6 +2757,14 @@ fn tool_dispatch_failure(
     // A concurrent interrupt does not change what caused an independent
     // error. Classify it before middleware can rewrite its textual result.
     let cancelled = error.is::<ToolCancelled>();
+    if let Some(structured) = error.downcast_ref::<crate::agent::result_contract::CancelledResult>()
+    {
+        return (
+            structured.to_string(),
+            None,
+            Some(ToolInterruption::Cancelled),
+        );
+    }
     let output = error
         .downcast_ref::<crate::tools::builtins::CommandTimeout>()
         .map_or_else(

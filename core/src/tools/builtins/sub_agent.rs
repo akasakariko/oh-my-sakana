@@ -324,7 +324,7 @@ async fn run_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
             &cancel,
         )
         .await;
-        return Ok(ToolOutput::text(outcome.json()));
+        return outcome.tool_result();
     }
 
     // Keep the plain-text path and its events private, as before.
@@ -792,7 +792,27 @@ mod tests {
                     .await
                     .unwrap()
                 } else {
-                    run_sub_agent(a).await.unwrap().output
+                    let session = Session::new("structured-parent", Arc::clone(&parent));
+                    let call = crate::client::protocol::ToolCall {
+                        id: "result".to_owned(),
+                        kind: "function".to_owned(),
+                        function: crate::client::protocol::FunctionCall {
+                            name: "run_sub_agent".to_owned(),
+                            arguments: raw,
+                        },
+                    };
+                    let (text, exit) = session.call_tool("turn", call, &token).await.unwrap();
+                    let history = session.messages();
+                    let message = history.last().unwrap();
+                    assert_eq!(
+                        message.tool_interruption,
+                        cancelled.then_some(crate::protocol::ToolInterruption::Cancelled)
+                    );
+                    assert_eq!(
+                        exit,
+                        (!cancelled).then_some(crate::constants::tool::FAILURE_EXIT_CODE)
+                    );
+                    text
                 };
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&output).unwrap(),

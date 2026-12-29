@@ -155,7 +155,32 @@ pub(crate) enum Outcome {
     Failed,
 }
 
+/// Typed display context for the ordinary ToolCancelled error. Never infer
+/// cancellation from JSON text supplied by a model or a plugin.
+#[derive(Debug)]
+pub(crate) struct CancelledResult;
+
+impl std::fmt::Display for CancelledResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&Outcome::Cancelled.json())
+    }
+}
+
 impl Outcome {
+    pub(crate) fn tool_result(&self) -> anyhow::Result<crate::tools::tooldefs::ToolOutput> {
+        if matches!(self, Self::Cancelled) {
+            return Err(
+                anyhow::Error::new(crate::error::ToolCancelled("sub-agent cancelled"))
+                    .context(CancelledResult),
+            );
+        }
+        let mut output = crate::tools::tooldefs::ToolOutput::text(self.json());
+        if !matches!(self, Self::Ok { .. }) {
+            output.exit_code = Some(crate::constants::tool::FAILURE_EXIT_CODE);
+        }
+        Ok(output)
+    }
+
     pub(crate) fn json(&self) -> String {
         serde_json::to_string(self).expect("JSON value only")
     }
