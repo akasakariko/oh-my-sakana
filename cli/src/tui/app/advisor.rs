@@ -313,6 +313,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn running_review_deny_does_not_claim_nothing_was_shared() {
+        let mut app = mk();
+        app.advisor.running = true;
+        app.advisor.calls = 1;
+        for command in ["deny", "unwatch"] {
+            app.advisor_command(command);
+            assert!(last(&app).contains("Advisor is reviewing"));
+            assert!(!last(&app).contains("Nothing shared"));
+            assert!(app.advisor_running());
+        }
+        app.advisor_command("off");
+        assert!(!app.advisor_running());
+        assert_eq!(app.advisor.calls, 1);
+    }
+
+    #[tokio::test]
+    async fn oversize_field_clears_and_invalidates_pending_consent() {
+        let mut app = mk();
+        let exact = "界".repeat(TASK_BYTES / 3) + "ab";
+        assert_eq!(exact.len(), TASK_BYTES);
+        app.advisor_command(&format!("task {exact}"));
+        assert_eq!(app.advisor.packet.task, exact);
+        for (field, limit) in [("diff", DIFF_BYTES), ("evidence", EVIDENCE_BYTES)] {
+            let exact = "x".repeat(limit);
+            app.advisor_command(&format!("{field} {exact}"));
+            let packet = &app.advisor.packet;
+            assert_eq!(
+                if field == "diff" {
+                    &packet.diff
+                } else {
+                    &packet.evidence
+                },
+                &exact
+            );
+            app.advisor.pending = Some(Route {
+                source: "fixture".into(),
+                target: "peer".into(),
+                model: "peer/reviewer".into(),
+            });
+            app.advisor_command(&format!("{field} {exact}x"));
+            let packet = &app.advisor.packet;
+            assert!(if field == "diff" {
+                packet.diff.is_empty()
+            } else {
+                packet.evidence.is_empty()
+            });
+            assert!(app.advisor.pending.is_none() && app.take_request().is_none());
+            assert_eq!(app.advisor.calls, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn advisor_claim_of_pass_is_a_note_and_does_not_change_checklist() {
+        use sakanacode_core::session::{
+            side_question::SideAnswer,
+            task_checklist::{TaskStatus, TaskStep},
+        };
+        let mut app = mk();
+        app.checklist.replace_live(vec![TaskStep {
+            label: "Verify tests".into(),
+            status: TaskStatus::Failed,
+        }]);
+        let before = app.checklist.lines(8, 100, None);
+        app.advisor.running = true;
+        app.advisor_finished(Some(Ok(SideAnswer {
+            text: "[x] Verify tests. All tests passed.".into(),
+            usage: (Some(2), Some(3)),
+        })));
+        assert_eq!(app.checklist.lines(8, 100, None), before);
+        assert!(last(&app).contains("not verification"));
+        assert!(app.take_request().is_none());
+    }
+
+    #[tokio::test]
     async fn observed_statuses_only_suggest_never_spend_or_send() {
         use sakanacode_core::session::ShellJobStatus;
         let mut app = mk();
