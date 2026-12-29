@@ -104,13 +104,10 @@ pub async fn run(
     }
     // Confined modes refuse the native shell on a host that cannot confine it.
     if mode != PermissionMode::FullAccess {
-        let shell = if cfg!(windows) { "powershell" } else { "bash" };
         let policy = spawn::policy_for(mode, cwd, allow_network);
         match sakanacode_core::sandbox::backend(&policy, cwd).await {
             Ok(backend) => report!("             enforced by {backend}"),
-            Err(e) => report!(
-                "             UNAVAILABLE — {e:#}; `{shell}` is refused (--yolo runs it unconfined)"
-            ),
+            Err(e) => report!("             {}", unavailable_shell(&e)),
         }
     }
     let network = match (mode, allow_network) {
@@ -127,4 +124,24 @@ pub async fn run(
     crate::ignore_broken_pipe(output).context("write doctor report")?;
     auth?;
     engine_check.map(drop)
+}
+
+fn unavailable_shell(error: &anyhow::Error) -> String {
+    let shell = if cfg!(windows) { "powershell" } else { "bash" };
+    format!("UNAVAILABLE — {error:#}; `{shell}` is refused (--yolo runs it unconfined)")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_unavailable_sandbox_names_the_platform_shell() {
+        let report = super::unavailable_shell(&anyhow::anyhow!("fixture failure"));
+        let expected = if cfg!(windows) {
+            "`powershell` is refused"
+        } else {
+            "`bash` is refused"
+        };
+        assert!(report.contains("UNAVAILABLE — fixture failure"));
+        assert!(report.contains(expected), "{report}");
+    }
 }
