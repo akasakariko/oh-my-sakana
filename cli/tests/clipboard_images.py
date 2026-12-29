@@ -103,7 +103,15 @@ def unsupported(binary):
 
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as server:
         root = Path(tmp)
-        server.hosts, server.model_api = {GATE}, Claude
+        catalog = threading.Event()
+
+        class Gateway(Claude):
+            def serve(self, method):
+                super().serve(method)
+                if method == "GET":
+                    catalog.set()
+
+        server.hosts, server.model_api = {GATE}, Gateway
         server.tls = ephemeral_tls(root, server.hosts)
         server.phase, server.gateway_tools = "text", True
         server.errors, server.posts, server.traffic, server.routes = [], [], [], []
@@ -121,6 +129,7 @@ def unsupported(binary):
         try:
             with terminal(binary, work, env, 120, 36, HARNESS, None) as ui:
                 ui.wait(caret_has("Ask OMS"), "ready")
+                assert catalog.wait(30), ("gateway catalog did not finish", server.traffic, server.errors)
                 ui.paste("keep ")
                 ui.wait(caret_has("keep"), "typed draft")
                 ui.paste("")

@@ -30,14 +30,14 @@ pub(super) fn read_png() -> Option<Vec<u8>> {
 // its own private slot; ordinary unit tests see an unavailable clipboard.
 #[cfg(test)]
 pub(super) fn read_png() -> Option<Vec<u8>> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(feature = "keychain")))]
     if let Some(slot) = image_pty::CLIPBOARD.get() {
         return std::fs::read(slot).ok();
     }
     None
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(feature = "keychain")))]
 mod image_pty {
     use clap::Parser;
     use std::path::{Path, PathBuf};
@@ -50,7 +50,25 @@ mod image_pty {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn screenshots_through_fullscreen() {
         if let Some(slot) = std::env::var_os("OMS_FIXTURE_PNG_SLOT") {
-            CLIPBOARD.set(PathBuf::from(slot)).unwrap();
+            // A caller's similarly named environment variable must never
+            // turn a normal test run into a CLI using their home or provider.
+            let slot = PathBuf::from(slot);
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            assert_eq!(slot, home.join("clipboard.png"));
+            assert_eq!(
+                PathBuf::from(std::env::var_os("SAKANA_HOME").unwrap()),
+                home.join("cfg")
+            );
+            assert_eq!(
+                std::env::current_dir().unwrap().canonicalize().unwrap(),
+                home.join("work").canonicalize().unwrap()
+            );
+            let proxy = std::env::var("HTTPS_PROXY").unwrap();
+            assert!(proxy
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some());
+            CLIPBOARD.set(slot).unwrap();
             let args = crate::cli::Cli::parse_from(["oms", "--permission-mode", "read-only"]);
             crate::run(args).await.unwrap();
             return;
