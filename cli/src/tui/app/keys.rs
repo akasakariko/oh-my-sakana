@@ -347,6 +347,7 @@ impl App {
         self.swap_armed = false;
         self.ctrl_d_armed = false;
         self.transient_note = None;
+        self.verbosity_hint = None;
         self.palette_selected = 0;
     }
 
@@ -374,6 +375,7 @@ impl App {
         let swap_armed = std::mem::take(&mut self.swap_armed);
         let ctrl_d_armed = std::mem::take(&mut self.ctrl_d_armed);
         self.transient_note = None;
+        self.verbosity_hint = None;
 
         // The interactive /swarm board owns the keyboard while open (including
         // Esc); handle before rewind_shortcut so Esc always closes the board.
@@ -534,7 +536,7 @@ impl App {
             }
             KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
                 if self.mentions.height() == 0
-                    && slash::match_count(&self.composer.text, &self.ext_cmds) == 0
+                    && slash::match_count(&self.composer.text, &self.commands) == 0
                 {
                     self.checklist.toggle();
                 }
@@ -729,7 +731,7 @@ impl App {
         // as commands so middleware can handle them instead of treating them
         // as ordinary prompts.
         if let Some((name, args)) = slash::parse(&text) {
-            if self.planning.is_none() && slash::extension_command(&name, &self.ext_cmds).is_some()
+            if self.planning.is_none() && slash::extension_command(&name, &self.commands).is_some()
             {
                 self.submit_draft(text, true);
                 return;
@@ -752,7 +754,9 @@ impl App {
                     .split_whitespace()
                     .any(|word| word == "--check-native" || word.starts_with("--check-native="));
             // Even a mistaken /login <key> must not reach prompt history.
+            let view_only = self.fullscreen.is_some() && name == "verbosity";
             if !learning
+                && !view_only
                 && !private_native
                 && !matches!(
                     name.as_str(),
@@ -1087,12 +1091,12 @@ impl App {
 
     /// Whether the slash palette is currently open for the composer buffer.
     fn palette_is_open(&self) -> bool {
-        slash::is_open(&self.composer.text, &self.ext_cmds)
+        slash::is_open(&self.composer.text, &self.commands)
     }
 
     /// Move the palette selection by `delta`, wrapping within the matches.
     fn palette_move(&mut self, delta: isize) {
-        let count = slash::match_count(&self.composer.text, &self.ext_cmds);
+        let count = slash::match_count(&self.composer.text, &self.commands);
         if count == 0 {
             return;
         }
@@ -1104,7 +1108,7 @@ impl App {
     /// take an argument.
     fn palette_complete(&mut self) {
         if let Some(name) =
-            slash::selected_name(&self.composer.text, self.palette_selected, &self.ext_cmds)
+            slash::selected_name(&self.composer.text, self.palette_selected, &self.commands)
         {
             self.set_composer(format!("/{name}"));
         }

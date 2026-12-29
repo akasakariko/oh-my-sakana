@@ -129,7 +129,7 @@ impl App {
             // In the compact layout these explicit notices are already in the composer.
             return (!compact && fits(action)).then(|| action.to_owned());
         }
-        let enter = if slash::is_open(&self.composer.text, &self.ext_cmds) {
+        let enter = if slash::is_open(&self.composer.text, &self.commands) {
             Some("enter run command")
         } else if self.composer.text.ends_with('\\')
             && self.composer.cursor == self.composer.text.len()

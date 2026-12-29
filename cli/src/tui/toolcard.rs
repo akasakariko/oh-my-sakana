@@ -60,6 +60,8 @@ pub enum Detail {
     Header,
     /// The transcript row: the header, then the body windowed and clipped.
     Row,
+    /// A taller transcript preview, including successful file reads.
+    Expanded,
     /// The Ctrl+O view's open call, as the model sent and read it: the whole
     /// input under the header, then the body whole and wrapped.
     Open,
@@ -97,6 +99,7 @@ const RESULT_CAP_DIFF: usize = 24;
 /// Result cap for plain bodies (bash & friends): the header already says what
 /// ran, so the body is just the closing lines; Ctrl+O reaches the rest.
 const RESULT_CAP_PLAIN: usize = 3;
+const RESULT_CAP_EXPANDED: usize = 16;
 /// Result cap for a FAILED call. A failure is the one result a reader always
 /// stops on, so it gets room the successes do not need.
 const RESULT_CAP_ERROR: usize = 10;
@@ -238,7 +241,8 @@ pub(super) fn render_with_tabs(
         .map(|b| b.split('\n').collect())
         .unwrap_or_default();
     let content = !unsuccessful && CONTENT_TOOLS.contains(&view.tool);
-    let folded = content && !open;
+    let expanded = matches!(view.detail, Detail::Expanded);
+    let folded = content && !open && !expanded;
 
     // The shell tool's result carries `exit code N` and `elapsed N.Ns`, which
     // the header says instead. They lead the result unless a layer that
@@ -307,7 +311,7 @@ pub(super) fn render_with_tabs(
     // end the row; a long input gives way to them rather than pushing them
     // off the edge.
     let mut facts: Vec<Span<'static>> = Vec::new();
-    if matches!(view.detail, Detail::Row) {
+    if matches!(view.detail, Detail::Row | Detail::Expanded) {
         if let Some(file) = edit.filter(|e| e.files.len() == 1).map(|e| &e.files[0]) {
             let stats = format!("  {}", file.stats());
             // Don't squeeze the filename out of a narrow header for stats.
@@ -403,6 +407,8 @@ pub(super) fn render_with_tabs(
     }
     let cap = if open {
         usize::MAX
+    } else if expanded {
+        RESULT_CAP_EXPANDED
     } else if unsuccessful {
         RESULT_CAP_ERROR
     } else {

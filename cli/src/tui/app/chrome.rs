@@ -88,7 +88,7 @@ impl App {
         if compact {
             return Vec::new();
         }
-        let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
+        let rows = slash::render(&self.composer.text, self.palette_selected, &self.commands);
         if rows.is_empty() {
             return rows;
         }
@@ -115,7 +115,7 @@ impl App {
     }
 
     pub(in crate::tui) fn has_inline_slash_menu(&self) -> bool {
-        self.permits_compact_tail() && slash::is_open(&self.composer.text, &self.ext_cmds)
+        self.permits_compact_tail() && slash::is_open(&self.composer.text, &self.commands)
     }
 
     /// Keep even a filter with no matches on the same welcome-screen row.
@@ -172,7 +172,7 @@ impl App {
         } else if compact {
             0 // Slash selection uses the existing composer rule, never an extra row.
         } else {
-            slash::match_count(&self.composer.text, &self.ext_cmds)
+            slash::match_count(&self.composer.text, &self.commands)
         };
         let extra = if matches == 0 && self.history_search.is_none() {
             let limit = room.min(usize::from(height / 4));
@@ -408,9 +408,9 @@ impl App {
     fn compact_composer_label(&self, editor_width: u16, label_width: u16) -> Option<String> {
         let fit = |label: String| (ui::cols(&label) <= usize::from(label_width)).then_some(label);
         if let Some(name) =
-            slash::selected_name(&self.composer.text, self.palette_selected, &self.ext_cmds)
+            slash::selected_name(&self.composer.text, self.palette_selected, &self.commands)
         {
-            let count = slash::match_count(&self.composer.text, &self.ext_cmds);
+            let count = slash::match_count(&self.composer.text, &self.commands);
             let selected = self.palette_selected.min(count - 1) + 1;
             return fit(format!(" /{name} ({selected}/{count}) · ↑↓ Tab "))
                 .or_else(|| fit(format!(" /{name} ({selected}/{count}) ")))
@@ -1149,7 +1149,7 @@ mod tests {
                     .join("\n"),
             },
         ));
-        app.modal = Some(Modal::new(Panel::Help(Vec::new())));
+        app.modal = Some(Modal::new(Panel::Help(Default::default())));
         let (width, height) = (80u16, 24u16);
         let live_len = app
             .live_lines_capped(width, super::App::LIVE_TEXT_ROWS)
