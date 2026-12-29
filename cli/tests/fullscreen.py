@@ -135,9 +135,9 @@ def setup(root, server):
 
 
 @contextlib.contextmanager
-def fixture(*, replies=None):
+def fixture(*, replies=None, handler=Responses):
     with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(
-        ("127.0.0.1", 0), Responses
+        ("127.0.0.1", 0), handler
     ) as server:
         server.requests, server.release_tail = queue.Queue(), threading.Event()
         server.replies = PRIOR if replies is None else PRIOR | replies
