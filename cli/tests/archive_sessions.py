@@ -9,7 +9,7 @@ import tempfile
 import threading
 
 from inline_grid import SynchronizedRows
-from login_picker import terminal
+from login_picker import terminal, visible
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -28,7 +28,13 @@ class Model(http.server.BaseHTTPRequestHandler):
             return self.send_error(404)
         body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.received.append(body)
-        marker = "RESTORED_FOLLOWUP_OK" if "CONTINUE_RESTORED_HISTORY" in json.dumps(body["input"]) else "ARCHIVE_HISTORY_ANSWER"
+        history = json.dumps(body["input"])
+        if "AFTER_INDEX_RECOVERY" in history:
+            marker = "RECOVERED_INDEX_FOLLOWUP_OK"
+        elif "CONTINUE_RESTORED_HISTORY" in history:
+            marker = "RESTORED_FOLLOWUP_OK"
+        else:
+            marker = "ARCHIVE_HISTORY_ANSWER"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -176,6 +182,12 @@ def exercise(binary, root, server, baseline=False):
         db.execute("insert into sessions (id, project, turns, created_at, updated_at) "
                    "select ?, project, X'01', created_at, updated_at from sessions where id=?",
                    ("invalid-display-row", sid))
+    # Give the malformed display row its own harmless, readable transcript.
+    # It must not be offered as a substitute for the healthy restored session.
+    invalid = log / "invalid-display-row.jsonl"
+    invalid.write_bytes(original)
+    valid_binding = metadata(cfg / "sessions.db", sid)[-2:]
+    before_posts = len(server.received)
     with terminal(binary, env, work, "--no-web-search") as (send, see, paste, submit, stream):
         see("enter send")
         submit("/restore")
@@ -183,7 +195,41 @@ def exercise(binary, root, server, baseline=False):
         see(sid)
         send(b"\r")
         see(f"Session {sid} restored")
-    assert source.read_bytes() == updated and not archived.exists()
+        assert source.read_bytes() == updated and not archived.exists()
+        submit("/resume")
+        def picker_or_empty(output):
+            if visible(output, "No past sessions in this workspace yet"):
+                raise AssertionError("restored healthy session hidden by unrelated malformed index row")
+            return visible(output, "Resume a session")
+        see("healthy restored session in /resume", matches=picker_or_empty, timeout=20)
+        see("My idle session")
+        see("1 unreadable index row omitted")
+        frames = SynchronizedRows(stream, 36, 155)
+        def only_healthy_row(output):
+            mark = len(stream) - len(output)
+            for _ in frames.changed_after(mark):
+                rows = frames.grid.lines()
+                if (any("Resume a session" in row for row in rows)
+                        and any("1 session" in row and "1 unreadable index row omitted" in row for row in rows)
+                        and any("My idle session" in row for row in rows)
+                        and not any("invalid-display-row" in row for row in rows)):
+                    return True
+            return False
+        see("one healthy restored session, one unreadable row omitted", matches=only_healthy_row, timeout=20)
+        assert len(server.received) == before_posts
+        send(b"\r")
+        see("restored chat ready after malformed index row", matches=after_resumed_chat(stream))
+        submit("AFTER_INDEX_RECOVERY")
+        see("RECOVERED_INDEX_FOLLOWUP_OK", timeout=30)
+    assert not archived.exists() and source.read_bytes().startswith(updated)
+    assert b"AFTER_INDEX_RECOVERY" in source.read_bytes()
+    assert invalid.read_bytes() == original
+    assert metadata(cfg / "sessions.db", sid)[-2:] == valid_binding
+    assert len(server.received) == before_posts + 1
+    request = json.dumps(server.received[-1]["input"])
+    assert all(x in request for x in ("ARCHIVE_HISTORY_QUESTION", "ARCHIVE_HISTORY_ANSWER",
+                                       "CONTINUE_RESTORED_HISTORY", "AFTER_INDEX_RECOVERY"))
+    assert all(x not in request for x in ("not another session", "original-attachment-"))
     assert [f.read_bytes() for f in [name, attachment, events]] == before_recovery
 
 

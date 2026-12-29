@@ -4,6 +4,9 @@
 //! act. The helpers keep the platform's own path syntax, because a Windows
 //! path carries a drive or UNC prefix and separates components with `\`.
 
+mod checked_access;
+pub mod commit_gate;
+
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, Write as _};
@@ -181,6 +184,16 @@ pub fn open_parent_nofollow<'a>(
 /// Open a regular file for reading without following a symlink in any
 /// component of `path`, the leaf included.
 pub fn open_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    open_regular_nofollow(path, false)
+}
+
+/// Acquire the kernel's nontruncating write permission on the actual regular
+/// file. A writable directory alone does not authorize a hashline edit.
+pub fn open_edit_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    open_regular_nofollow(path, true)
+}
+
+fn open_regular_nofollow(path: &Path, write: bool) -> io::Result<std::fs::File> {
     let root = anchor(path);
     let rel = path.strip_prefix(&root).unwrap_or(path);
     let (dir, leaf) = open_parent_nofollow(&root, rel, false)?;
@@ -190,12 +203,20 @@ pub fn open_nofollow(path: &Path) -> io::Result<std::fs::File> {
             "only regular files can be read",
         )
     };
-    let regular = |meta: cap_std::fs::Metadata| meta.is_file().then_some(()).ok_or_else(refused);
+    let regular = |meta: cap_std::fs::Metadata| {
+        if write && meta.permissions().readonly() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "target is read-only",
+            ));
+        }
+        meta.is_file().then_some(()).ok_or_else(refused)
+    };
     // Before the open: opening a FIFO wakes a waiting writer, and closing it
     // again breaks the writer's pipe.
     regular(dir.symlink_metadata(leaf)?)?;
     let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    options.read(true).write(write).follow(FollowSymlinks::No);
     // The leaf can be replaced after that check: a FIFO with no writer would
     // block in open(2), and a tty would become the controlling terminal.
     #[cfg(unix)]
@@ -217,16 +238,45 @@ pub fn write_atomic_in_dir(dir: &Dir, rel: &Path, content: &[u8]) -> io::Result<
         }
     }
     let permissions = dir.metadata(rel).ok().map(|meta| meta.permissions());
-    write_atomic_checked(dir, rel, content, permissions, || Ok(()))
+    stage_and_publish(
+        dir,
+        rel,
+        content,
+        permissions,
+        Publication::Uncoordinated,
+        || Ok(()),
+    )
+}
+
+/// Publish a confined native/Wasm file-tool write through the same directory
+/// gate as a checked hashline edit. The caller has already pinned the parent.
+pub fn write_policy_file(dir: &Dir, leaf: &Path, content: &[u8]) -> io::Result<()> {
+    let permissions = dir.metadata(leaf).ok().map(|meta| meta.permissions());
+    stage_and_publish(
+        dir,
+        leaf,
+        content,
+        permissions,
+        Publication::Ordinary,
+        || Ok(()),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum Publication<'a> {
+    Uncoordinated,
+    Ordinary,
+    Checked(&'a std::fs::File),
 }
 
 /// Stage the entire file before the final check. A refused commit gets the
 /// same temp-file cleanup as a failed write or rename.
-pub fn write_atomic_checked<E, F>(
+pub fn stage_and_publish<E, F>(
     dir: &Dir,
     rel: &Path,
     content: &[u8],
     permissions: Option<cap_std::fs::Permissions>,
+    publication: Publication<'_>,
     check: F,
 ) -> Result<(), E>
 where
@@ -234,18 +284,87 @@ where
     F: FnOnce() -> Result<(), E>,
 {
     let tmp = temp_sibling_rel(rel);
-    let mut file = dir.open_with(&tmp, &atomic_temp_options(permissions.is_some()))?;
-    let write = || -> Result<(), E> {
-        file.write_all(content)?;
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
+    let options = atomic_temp_options(permissions.is_some());
+    #[cfg(windows)]
+    let options = {
+        use cap_std::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        let mut options = options;
+        if matches!(publication, Publication::Checked(_)) {
+            options.read(true).share_mode(FILE_SHARE_DELETE);
         }
-        // Windows cannot rename a file that is still open.
-        drop(file);
+        options
+    };
+    let mut file = dir.open_with(&tmp, &options)?;
+    let write = || -> Result<(), E> {
+        let access = if let Publication::Checked(original) = publication {
+            let staged = file.try_clone()?.into_std();
+            #[cfg(unix)]
+            checked_access::require_private_stage(&staged)?;
+            let initial = checked_access::inspect(original)?;
+            if checked_access::inspect(&staged)? != initial {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cannot preserve the original file owner or access permissions",
+                )
+                .into());
+            }
+            Some((original, staged, initial))
+        } else {
+            None
+        };
+        // Do not place any payload in a stage with unverified permissions.
+        file.write_all(content)?;
+        let _gate = match publication {
+            Publication::Uncoordinated => None,
+            Publication::Ordinary => Some(commit_gate::Gate::acquire(
+                dir,
+                commit_gate::Operation::Ordinary,
+            )?),
+            Publication::Checked(_) => Some(commit_gate::Gate::acquire(
+                dir,
+                commit_gate::Operation::Checked,
+            )?),
+        };
         check()?;
+        if let Some((original, staged, initial)) = access {
+            #[cfg(unix)]
+            checked_access::require_private_stage(&staged)?;
+            if checked_access::inspect(original)? != initial
+                || checked_access::inspect(&staged)? != initial
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "file access permissions changed during edit",
+                )
+                .into());
+            }
+        }
+        if let Some(permissions) = permissions {
+            if matches!(publication, Publication::Checked(_)) {
+                file.set_permissions(permissions.clone())?;
+                if file.metadata()?.permissions() != permissions {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "checked edit could not restore the original file mode",
+                    )
+                    .into());
+                }
+            } else {
+                file.set_permissions(permissions)?;
+            }
+        }
+        // A Windows replacement shares DELETE only. Keep the handle through
+        // publication (or cleanup) so unaccepted payloads cannot be opened
+        // for reading across a failed check.
         Ok(dir.rename(&tmp, dir, rel)?)
     };
     if let Err(error) = write() {
+        if matches!(publication, Publication::Checked(_)) {
+            // Keep the refused payload out of a leftover temporary if directory
+            // permissions changed and removing its name is no longer possible.
+            let _ = file.set_len(0);
+        }
         let _ = dir.remove_file(&tmp);
         return Err(error);
     }

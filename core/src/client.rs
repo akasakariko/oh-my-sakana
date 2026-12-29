@@ -17,6 +17,7 @@ pub(crate) mod message;
 #[cfg(test)]
 pub(crate) mod mock;
 pub(crate) mod protocol;
+pub(crate) mod restricted_budget;
 pub(crate) mod retryable;
 pub(crate) mod sse_handler;
 
@@ -282,6 +283,29 @@ impl LlmClient {
         match self {
             Self::Http(client) if client.native_messages() => client.provider_key(),
             Self::Null | Self::Http(_) | Self::Retryable(_) => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
+    pub(crate) fn counted_swarm_session(&self) -> Option<restricted_budget::SelectedOpenAiSession> {
+        match self {
+            Self::Http(client) => client.counted_swarm_session(),
+            Self::Retryable(client) => client.counted_swarm_session(),
+            Self::Null => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
+    pub(crate) fn counted_swarm_credential(
+        &self,
+        account: &restricted_budget::SelectedOpenAiSession,
+    ) -> Option<restricted_budget::SelectedApiCredential> {
+        match self {
+            Self::Http(client) => client.counted_swarm_credential(account),
+            Self::Retryable(client) => client.counted_swarm_credential(account),
+            Self::Null => None,
             #[cfg(test)]
             Self::Mock(_) => None,
         }

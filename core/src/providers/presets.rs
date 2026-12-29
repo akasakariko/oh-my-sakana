@@ -68,7 +68,7 @@ impl Preset {
         Self::Direct(Direct::Azure),
     ];
 
-    pub(super) fn named(name: &str) -> Option<Self> {
+    pub(crate) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|preset| preset.id() == name)
     }
 
@@ -184,8 +184,12 @@ impl Preset {
         }
     }
 
-    pub(crate) fn provider(self) -> Provider {
-        let mut provider = Provider {
+    /// Pinned provider identity and defaults only. In particular, a Direct
+    /// account's cache namespace and reserved key variable do not depend on
+    /// its saved endpoint/deployments. Counted metadata selection must never
+    /// open those unrelated account route files.
+    pub(super) fn profile_metadata(self) -> Provider {
+        Provider {
             id: self.id().into(),
             base_url: self.base_url().into(),
             preset: Some(self),
@@ -216,7 +220,11 @@ impl Preset {
             model_list: ModelListOp::default(),
             login: Login::NotSupported,
             quota: QuotaMethod::Unknown,
-        };
+        }
+    }
+
+    pub(crate) fn provider(self) -> Provider {
+        let mut provider = self.profile_metadata();
         if let Self::Direct(d) = self {
             d.configure(&mut provider);
         }

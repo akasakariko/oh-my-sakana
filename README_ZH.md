@@ -24,6 +24,8 @@ OMS 基于 Rust 核心库 `sakanacode-core` 构建，目前处于实验阶段，
 - **管理项目约定。** 用 `/init` 生成 `AGENTS.md`，用 `/learn` 提议新规则或技能，审核后再保存。
 - **按需选择运行方式。** 用 `/model` 切换服务商，在脚本中读取 JSONL 事件，或用 WebAssembly 模块扩展 OMS。
 
+在用 [magpie](https://usemagpie.ai)？OMS 可以作为 magpie 的 agent 运行：`magpie plugin add github:akasakariko/magpie-agent-oms` — https://github.com/akasakariko/magpie-agent-oms
+
 ## 快速上手
 
 [安装](#安装)后，在项目目录运行 `oms`。使用 ChatGPT 时，输入 `/login` 并在浏览器中完成登录。使用 API Key 时，请参阅[服务商配置](#服务商)。可以在交互界面试试这条命令。

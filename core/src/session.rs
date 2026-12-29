@@ -316,6 +316,26 @@ impl Session {
     }
 
     fn start_fresh(id: String, transcript: Arc<Transcript>, agent_state: Arc<AgentState>) -> Self {
+        Self::start_fresh_with_config(id, transcript, agent_state, compact_config())
+    }
+
+    /// The separate native host actor never executes an ordinary engine turn,
+    /// creates a transcript/index, or loads repository configuration.
+    pub(crate) fn new_native_swarm_host(id: String, agent_state: Arc<AgentState>) -> Self {
+        Self::start_fresh_with_config(
+            id,
+            Arc::new(Transcript::native_host_memory_only()),
+            agent_state,
+            crate::project_config::ContextConfig::default(),
+        )
+    }
+
+    fn start_fresh_with_config(
+        id: String,
+        transcript: Arc<Transcript>,
+        agent_state: Arc<AgentState>,
+        context: crate::project_config::ContextConfig,
+    ) -> Self {
         let system_prompts = agent_state.system_prompts().to_vec();
         let context_tokens = approx_history_tokens(&system_prompts);
         let session = Self {
@@ -325,7 +345,7 @@ impl Session {
             history: Mutex::new(Vec::new()),
             token_count: TokenCounter::default_with_context_tokens(context_tokens),
             live_progress: Mutex::default(),
-            compact_config: compact_config(),
+            compact_config: context,
             tail_generation: AtomicU64::new(0),
             completed_tail: Mutex::default(),
             transcript,
@@ -1130,6 +1150,12 @@ impl Session {
     /// Latest known context-token count.
     pub(crate) fn context_tokens(&self) -> u64 {
         self.token_count.current_context_tokens()
+    }
+
+    /// Cumulative token usage recorded for this session.
+    #[cfg(test)]
+    pub(crate) fn token_usage_summary(&self) -> TokenUsageSummary {
+        self.token_count.summary()
     }
 
     /// Compaction signal: the last measured prompt plus an estimate of everything

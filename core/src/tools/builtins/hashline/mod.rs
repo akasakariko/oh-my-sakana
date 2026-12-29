@@ -130,7 +130,7 @@ async fn edit_hashlines(args: ToolArgs) -> Result<ToolOutput> {
         );
         let (target, file) = args
             .policy
-            .open_confined_read_target(&path)
+            .open_confined_edit_target(&path)
             .context("cannot open edit target, refresh with read_hashlines")?;
         file.try_lock()
             .context("file busy, refresh with read_hashlines")?;

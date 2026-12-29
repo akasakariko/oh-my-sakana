@@ -206,6 +206,9 @@ impl SidePanel {
 
 impl App {
     pub(super) fn open_side_question(&mut self, question: &str) {
+        if self.reject_while_swarm_retires() {
+            return;
+        }
         let question = question.trim();
         let panel = if self.signed_out() || self.provider_blocked.is_some() {
             SidePanel::Done(SideAnswer {

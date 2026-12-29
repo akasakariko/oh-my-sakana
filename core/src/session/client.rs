@@ -8,7 +8,7 @@ mod public_history;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -18,6 +18,7 @@ use crate::client::message::Message;
 use crate::constants::agent::LEGACY_DEFAULT_SYSTEM_PROMPT;
 use crate::engine::EngineImpl;
 use crate::middleware::ExtCmd;
+use crate::policy::Policy;
 use crate::protocol::{Attachment, Event, Op, Submission, ToolInterruption, UserInputPayload};
 use crate::session::task_checklist::TaskStep;
 use crate::session::trusted_repos;
@@ -64,6 +65,9 @@ pub struct Submitter {
 #[derive(Default)]
 struct SubmissionDelivery {
     next_id: AtomicU64,
+    // Short in-process publication/handoff lock. No network, awaits, core
+    // task locks, or filesystem reads may occur while holding this lock.
+    native_egress: Mutex<tokio_util::sync::CancellationToken>,
     // Submitter clones share this one owner. Each outstanding FIFO item
     // holds one extra strong reference until the engine has handled it.
     mailbox: Arc<()>,
@@ -84,18 +88,43 @@ impl Submitter {
 
     /// Submit an op and return its generated submission id.
     pub fn submit(&self, op: Op) -> String {
-        let id = self.mint_id();
+        // Publish the outstanding delivery before publishing its revision.
+        // An idle snapshot that observes the new ID must also see its FIFO
+        // receipt (or already-observed completion), even across submitter clones.
+        let mut gate = self
+            .delivery
+            .native_egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.cancel();
+        *gate = tokio_util::sync::CancellationToken::new();
+        let receipt = Arc::clone(&self.delivery.mailbox);
+        let id = self.mint_id_under_gate();
         let mut submission = Submission::new(id.clone(), op);
-        submission.mailbox_receipt = Some(Arc::clone(&self.delivery.mailbox));
+        submission.mailbox_receipt = Some(receipt);
         let _ = self.tx.send(submission);
+        drop(gate);
         id
     }
 
     /// Mint the next submission id without sending anything.
     pub(crate) fn mint_id(&self) -> String {
+        let mut gate = self
+            .delivery
+            .native_egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.cancel();
+        *gate = tokio_util::sync::CancellationToken::new();
+        let id = self.mint_id_under_gate();
+        drop(gate);
+        id
+    }
+
+    fn mint_id_under_gate(&self) -> String {
         format!(
             "sub-{}",
-            self.delivery.next_id.fetch_add(1, Ordering::Relaxed)
+            self.delivery.next_id.fetch_add(1, Ordering::Release)
         )
     }
 
@@ -166,16 +195,351 @@ pub struct EventDetails {
     pub shell_job_id: Option<u64>,
 }
 
+/// In-process binding for a private scratch consent; never serialized,
+/// exposed to a planner, or derived from text. A same-ID rebind still has a
+/// different submission counter. This tracks the idle frontend boundary,
+/// not a snapshot or version of any file in the user's project.
+pub(crate) struct IdleScratchBinding {
+    delivery: Arc<SubmissionDelivery>,
+    revision: u64,
+    native_revocation: tokio_util::sync::CancellationToken,
+    pub(crate) cwd: PathBuf,
+    pub(crate) policy: Policy,
+}
+
+impl IdleScratchBinding {
+    pub(crate) fn native_revocation(&self) -> &tokio_util::sync::CancellationToken {
+        &self.native_revocation
+    }
+
+    pub(crate) fn same_as(&self, current: &Self) -> bool {
+        Arc::ptr_eq(&self.delivery, &current.delivery)
+            && self.revision == current.revision
+            && !self.native_revocation.is_cancelled()
+            && self.cwd == current.cwd
+            && self.policy == current.policy
+    }
+}
+
+/// Opaque logical start of one already-approved native identity read.
+/// This carries no file or provider authority. A later publication cancels
+/// its acceptance; a read syscall already underway may still finish.
+pub(crate) struct NativeIdentityReadStart {
+    delivery: Arc<SubmissionDelivery>,
+    tx: mpsc::WeakUnboundedSender<Submission>,
+    revision: u64,
+    native_revocation: tokio_util::sync::CancellationToken,
+}
+
+impl NativeIdentityReadStart {
+    pub(crate) fn still_current(&self) -> bool {
+        // The lock is held for the same short atomic publication check as
+        // issuing the ticket. No metadata access, filesystem I/O or await
+        // happens here. The weak sender cannot keep a retired session open.
+        let Ok(gate) = self.delivery.native_egress.lock() else {
+            return false;
+        };
+        !self.native_revocation.is_cancelled()
+            && !gate.is_cancelled()
+            && self.delivery.next_id.load(Ordering::Acquire) == self.revision
+            && Arc::strong_count(&self.delivery.mailbox) == 1
+            && self.tx.upgrade().is_some_and(|tx| !tx.is_closed())
+    }
+}
+
+/// The actual frontend FIFO. Native liveness checks may observe but never consume it.
+type NativeFrontendReceiver = Mutex<UnboundedReceiver<FrontendEvent>>;
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_CONTENDED_HOOK:std::cell::RefCell<Option<Box<dyn FnOnce()>>>=std::cell::RefCell::new(None);
+    static NATIVE_APPROVAL_CLOCK:std::cell::Cell<Option<std::time::Instant>>=const{std::cell::Cell::new(None)};
+}
+
+fn native_approval_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(now) = NATIVE_APPROVAL_CLOCK.get() {
+        return now;
+    }
+    std::time::Instant::now()
+}
+
+// These mutexes protect only in-memory FIFO/publication operations and
+// never remain held across await or disk/network I/O. Retry a transient
+// legitimate poll/role contention, but fail closed on a bounded delay.
+fn native_short_lock<T>(lock: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, &'static str> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("native session synchronization unavailable")
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if let Some(hook) = NATIVE_CONTENDED_HOOK.with(|hook| hook.borrow_mut().take()) {
+                    hook();
+                    // The deterministic fixture synchronously released the
+                    // holder. Recheck the real mutex before the test's next
+                    // assertion (never compiled into release).
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(
+                        "native session synchronization still contended; operation blocked",
+                    );
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+fn native_frontend_idle(receiver: &NativeFrontendReceiver) -> Result<(), &'static str> {
+    let rx = native_short_lock(receiver)?;
+    if rx.is_empty() && !rx.is_closed() {
+        Ok(())
+    } else {
+        Err("native frontend has pending events or is closed")
+    }
+}
+
+/// Owned host view of the exact previously confirmed native conversation.
+/// It contains no credentials, cannot consume a frontend event, and uses
+/// weak receiver/session/sender references so retired UI bindings cannot be
+/// kept alive by an asynchronous role task.
+pub(crate) struct OwnedNativeSessionLease {
+    binding: IdleScratchBinding,
+    session: Weak<Session>,
+    rx: Weak<NativeFrontendReceiver>,
+    tx: mpsc::WeakUnboundedSender<Submission>,
+}
+
+impl OwnedNativeSessionLease {
+    pub(crate) fn revocation(&self) -> &tokio_util::sync::CancellationToken {
+        self.binding.native_revocation()
+    }
+
+    // The same complete idle conditions used by the native Conversation
+    // snapshot. Never hold its receiver or session-task mutex over await.
+    pub(crate) fn current_idle(&self) -> Result<(), &'static str> {
+        let session = self
+            .session
+            .upgrade()
+            .ok_or("native conversation no longer exists")?;
+        let rx = self
+            .rx
+            .upgrade()
+            .ok_or("native frontend no longer exists")?;
+        let agent = &session.agent_state;
+        let delivery = &self.binding.delivery;
+        if agent.planning
+            || !agent.engine_builder().is_builtin()
+            || !matches!(agent.ui_kind(), crate::agent::UiKind::Cli)
+            || agent.cwd() != self.binding.cwd
+            || agent.policy() != &self.binding.policy
+            || !agent.policy().has_confined_workspace(agent.cwd())
+            || !self.tx.upgrade().is_some_and(|tx| !tx.is_closed())
+            || Arc::strong_count(&delivery.mailbox) != 1
+            || session
+                .task
+                .lock()
+                .ok()
+                .is_none_or(|task| task.as_ref().is_some_and(|task| !task.is_finished()))
+            || session.is_busy()
+            || session
+                .queue
+                .lock()
+                .ok()
+                .is_none_or(|queue| !queue.is_empty())
+            || session
+                .autonomy
+                .slot
+                .lock()
+                .ok()
+                .is_none_or(|slot| slot.pending.is_some())
+            || delivery.next_id.load(Ordering::Acquire) != self.binding.revision
+            || self.binding.native_revocation.is_cancelled()
+        {
+            return Err("native role session changed or is no longer idle");
+        }
+        native_frontend_idle(&rx)?;
+        let gate = native_short_lock(&delivery.native_egress)?;
+        if gate.is_cancelled()
+            || self.binding.native_revocation.is_cancelled()
+            || delivery.next_id.load(Ordering::Acquire) != self.binding.revision
+            || Arc::strong_count(&delivery.mailbox) != 1
+        {
+            return Err("native role session publication changed");
+        }
+        // Check the actual FIFO again inside the short publication gate.
+        let idle = native_frontend_idle(&rx);
+        drop(gate);
+        idle
+    }
+
+    // Invoked after current_idle, under the owner gate, and rechecks the
+    // original session publication/current credential without taking any
+    // task/queue lock. The actual native handoff is synchronous.
+    pub(crate) fn handoff<T, F: FnOnce() -> T>(
+        &self,
+        account: &crate::client::restricted_budget::SelectedOpenAiSession,
+        expires: std::time::Instant,
+        action: F,
+    ) -> Result<T, &'static str> {
+        let delivery = &self.binding.delivery;
+        let gate = native_short_lock(&delivery.native_egress)?;
+        if gate.is_cancelled()
+            || self.binding.native_revocation.is_cancelled()
+            || delivery.next_id.load(Ordering::Acquire) != self.binding.revision
+            || Arc::strong_count(&delivery.mailbox) != 1
+            || !self.tx.upgrade().is_some_and(|tx| !tx.is_closed())
+            || native_approval_now() >= expires
+            || self
+                .session
+                .upgrade()
+                .ok_or("native conversation no longer exists")?
+                .agent_state
+                .client()
+                .counted_swarm_session()
+                .as_ref()
+                != Some(account)
+        {
+            return Err("native session revoked or role consent expired");
+        }
+        let rx = self
+            .rx
+            .upgrade()
+            .ok_or("native frontend no longer exists")?;
+        native_frontend_idle(&rx)?;
+        if native_approval_now() >= expires || self.binding.native_revocation.is_cancelled() {
+            return Err("native session revoked or role consent expired");
+        }
+        let result = action();
+        drop(gate);
+        Ok(result)
+    }
+
+    pub(crate) fn selected_credential(
+        &self,
+        account: &crate::client::restricted_budget::SelectedOpenAiSession,
+    ) -> Option<crate::client::restricted_budget::SelectedApiCredential> {
+        self.session
+            .upgrade()?
+            .agent_state
+            .client()
+            .counted_swarm_credential(account)
+    }
+
+    pub(crate) fn publication(
+        &self,
+        account: &crate::client::restricted_budget::SelectedOpenAiSession,
+        budget: &Arc<crate::client::restricted_budget::NativeProjectBudget>,
+        expires: std::time::Instant,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<NativeRolePublication, &'static str> {
+        if cancel.is_cancelled() {
+            return Err("native role operation cancelled");
+        }
+        self.handoff(account, expires, || {
+            let _ledger = budget.publication_gate()?;
+            if cancel.is_cancelled() || native_approval_now() >= expires {
+                return Err("native role publication expired or cancelled");
+            }
+            Ok(NativeRolePublication {
+                budget: Arc::clone(budget),
+                delivery: Arc::clone(&self.binding.delivery),
+                tx: self.tx.clone(),
+                rx: Weak::clone(&self.rx),
+                revision: self.binding.revision,
+                native_revocation: self.binding.native_revocation.clone(),
+                operation_cancel: cancel.clone(),
+                expires,
+            })
+        })?
+    }
+}
+
+/// Native publication stamp for accepting an already-settled role result.
+/// It carries no filesystem permission; only a sealed role contract can pair it
+/// with a host-issued observation.
+pub(crate) struct NativeRolePublication {
+    budget: Arc<crate::client::restricted_budget::NativeProjectBudget>,
+    delivery: Arc<SubmissionDelivery>,
+    tx: mpsc::WeakUnboundedSender<Submission>,
+    rx: Weak<NativeFrontendReceiver>,
+    revision: u64,
+    native_revocation: tokio_util::sync::CancellationToken,
+    operation_cancel: tokio_util::sync::CancellationToken,
+    expires: std::time::Instant,
+}
+
+impl NativeRolePublication {
+    /// Allow one bounded in-memory revision swap while the owner is live.
+    /// Return the unexecuted closure on refusal so any staged disk cleanup
+    /// remains outside both owner and ordinary publication locks.
+    pub(crate) fn commit<T, F: FnOnce() -> T>(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+        action: F,
+    ) -> Result<T, (F, &'static str)> {
+        let gate = match native_short_lock(&self.delivery.native_egress) {
+            Ok(gate) => gate,
+            Err(reason) => return Err((action, reason)),
+        };
+        if self.operation_cancel.is_cancelled()
+            || self.native_revocation.is_cancelled()
+            || gate.is_cancelled()
+            || self.revision != self.delivery.next_id.load(Ordering::Acquire)
+            || Arc::strong_count(&self.delivery.mailbox) != 1
+            || !self.tx.upgrade().is_some_and(|tx| !tx.is_closed())
+            || native_approval_now() >= self.expires
+            || cancel.is_cancelled()
+        {
+            drop(gate);
+            return Err((action, "native role publication expired or changed"));
+        }
+        let idle = self
+            .rx
+            .upgrade()
+            .ok_or("native frontend no longer exists")
+            .and_then(|rx| native_frontend_idle(&rx));
+        if let Err(reason) = idle {
+            drop(gate);
+            return Err((action, reason));
+        }
+        // A previously minted stamp is not authority to publish after a
+        // sibling freezes this run. Keep owner -> session -> ledger through
+        // the actual first local visibility, not merely a snapshot check.
+        let ledger = match self.budget.publication_gate() {
+            Ok(ledger) => ledger,
+            Err(reason) => return Err((action, reason)),
+        };
+        if self.operation_cancel.is_cancelled()
+            || self.native_revocation.is_cancelled()
+            || native_approval_now() >= self.expires
+            || cancel.is_cancelled()
+        {
+            return Err((action, "native role publication expired or changed"));
+        }
+        let result = action();
+        drop(ledger);
+        drop(gate);
+        Ok(result)
+    }
+}
+
 /// Public conversation handle: submit `Op`s, drain `Event`s.
 ///
 /// Dropping it ends the session; [`Conversation::shutdown`] also waits for that.
 pub struct Conversation {
     sub: Submitter,
-    rx_event: UnboundedReceiver<FrontendEvent>,
+    rx_event: Arc<NativeFrontendReceiver>,
     id: String,
     transcript_path: PathBuf,
     session: Weak<Session>,
     main_loop: Option<JoinHandle<()>>,
+    native_host_only: bool,
 }
 
 impl Conversation {
@@ -190,6 +554,49 @@ impl Conversation {
         let id = transcript::new_session_id();
         trusted_repos::ensure_trusted(agent_state.cwd(), &id)?;
         Ok(Self::spawn_with_id(id, agent_state))
+    }
+
+    /// Dedicated idle native swarm host. There is no ordinary engine loop,
+    /// repository configuration, transcript or session index. Submissions
+    /// retire its publication binding rather than executing a turn. The
+    /// selected native project and every role still require their own host
+    /// authorization; this is not a trust bypass for repository prompts.
+    pub fn spawn_native_swarm_host(
+        client: crate::client::LlmClient,
+        cwd: &std::path::Path,
+        policy: crate::policy::Policy,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            policy.has_confined_workspace(cwd),
+            "native swarm host requires a confined workspace"
+        );
+        let id = transcript::new_session_id();
+        let (events, rx_event) = mpsc::unbounded_channel();
+        let agent = Arc::new(
+            AgentState::native_swarm_host(client, cwd, policy)
+                .with_event_sender(EventSender::Frontend(events)),
+        );
+        let (tx_sub, mut rx_sub) = mpsc::unbounded_channel::<Submission>();
+        let sub = Submitter::new(tx_sub);
+        let session =
+            Arc::new(Session::new_native_swarm_host(id.clone(), agent).with_submitter(sub.clone()));
+        let weak = Arc::downgrade(&session);
+        // Keep the idle authority alive; any ordinary submission has already
+        // revoked native approval via Submitter::submit and only ends this
+        // actor. No engine initialization, child tasks or tool dispatch.
+        let main_loop = tokio::spawn(async move {
+            let _ = rx_sub.recv().await;
+            drop(session);
+        });
+        Ok(Self {
+            sub,
+            rx_event: Arc::new(Mutex::new(rx_event)),
+            id,
+            transcript_path: PathBuf::new(),
+            session: weak,
+            main_loop: Some(main_loop),
+            native_host_only: true,
+        })
     }
 
     /// Spawn without checking repository prompt trust.
@@ -276,6 +683,9 @@ impl Conversation {
     /// via an ordinary model picker restart. A genuinely empty session is free
     /// to select its initial destination.
     pub fn permits_native_configuration(&self, requested_key: Option<&str>) -> bool {
+        if self.native_host_only {
+            return false;
+        }
         self.session.upgrade().is_some_and(|session| {
             requested_key.is_some()
                 && session.agent_state.client().native_model_binding() == requested_key
@@ -290,6 +700,10 @@ impl Conversation {
         agent_state: AgentState,
     ) -> anyhow::Result<()> {
         use anyhow::{ensure, Context as _};
+        ensure!(
+            !self.native_host_only,
+            "native swarm host cannot become an ordinary conversation"
+        );
         let current = self.session.upgrade().context("the session has ended")?;
         let old = current.agent_state.client();
         let new = agent_state.client();
@@ -497,6 +911,10 @@ impl Conversation {
         mode_only: bool,
     ) -> anyhow::Result<()> {
         use anyhow::{ensure, Context as _};
+        ensure!(
+            !self.native_host_only,
+            "native swarm host cannot become an ordinary conversation"
+        );
 
         let current = self.session.upgrade().context("the session has ended")?;
         ensure!(
@@ -535,6 +953,10 @@ impl Conversation {
     /// input. The frontend must own submissions for the whole transition.
     pub async fn begin_planning(&mut self) -> anyhow::Result<()> {
         use anyhow::{ensure, Context as _};
+        ensure!(
+            !self.native_host_only,
+            "native swarm host cannot become an ordinary conversation"
+        );
 
         let current = self.session.upgrade().context("the session has ended")?;
         ensure!(!current.agent_state.planning, "already in Plan mode");
@@ -612,6 +1034,10 @@ impl Conversation {
         fresh: bool,
     ) -> anyhow::Result<()> {
         use anyhow::{ensure, Context as _};
+        ensure!(
+            !self.native_host_only,
+            "native swarm host cannot become an ordinary conversation"
+        );
 
         let current = self
             .session
@@ -683,11 +1109,12 @@ impl Conversation {
         let main_loop = tokio::spawn(engine.main_loop(session, rx_sub));
         Self {
             sub,
-            rx_event,
+            rx_event: Arc::new(Mutex::new(rx_event)),
             id,
             transcript_path,
             session: weak,
             main_loop: Some(main_loop),
+            native_host_only: false,
         }
     }
 
@@ -755,16 +1182,176 @@ impl Conversation {
         question: String,
         activity: Vec<super::side_question::VisibleActivity>,
     ) -> super::side_question::SideRequest {
-        let client = self
-            .session
-            .upgrade()
-            .and_then(|s| s.client().for_side_question());
+        let client = if self.native_host_only {
+            None
+        } else {
+            self.session
+                .upgrade()
+                .and_then(|s| s.client().for_side_question())
+        };
         Box::pin(super::side_question::ask(client, question, activity))
     }
 
     /// A clonable submit handle, for driving the conversation from other tasks.
     pub fn submitter(&self) -> Submitter {
         self.sub.clone()
+    }
+
+    /// Snapshot the idle built-in session for an isolated scratch consent.
+    /// Deny pending core work and compare the live stamp again at admission.
+    pub(crate) fn idle_scratch_binding(&self) -> Option<IdleScratchBinding> {
+        let revision = self.sub.delivery.next_id.load(Ordering::Acquire);
+        let session = self.session.upgrade()?;
+        let agent = &session.agent_state;
+        if agent.planning
+            || !agent.engine_builder().is_builtin()
+            || !matches!(agent.ui_kind(), crate::agent::UiKind::Cli)
+            || !agent.policy().has_confined_workspace(agent.cwd())
+            || self.sub.tx.is_closed()
+            || !self.sub.mailbox_drained()
+            || session
+                .task
+                .lock()
+                .ok()?
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+            || session.is_busy()
+            || !session.queue.lock().ok()?.is_empty()
+            || session.autonomy.slot.lock().ok()?.pending.is_some()
+            || native_frontend_idle(&self.rx_event).is_err()
+            || revision != self.sub.delivery.next_id.load(Ordering::Acquire)
+            || !self.sub.mailbox_drained()
+        {
+            return None;
+        }
+        let gate = native_short_lock(&self.sub.delivery.native_egress).ok()?;
+        if revision != self.sub.delivery.next_id.load(Ordering::Acquire)
+            || !self.sub.mailbox_drained()
+        {
+            return None;
+        }
+        let native_revocation = gate.clone();
+        drop(gate);
+        Some(IdleScratchBinding {
+            native_revocation,
+            delivery: Arc::clone(&self.sub.delivery),
+            revision,
+            cwd: agent.cwd().to_owned(),
+            policy: agent.policy().clone(),
+        })
+    }
+
+    /// Linearize the start of one previously approved identity read against
+    /// ordinary submission publication. The caller holds its run-owner gate
+    /// while requesting this ticket, and releases both before any I/O.
+    pub(crate) fn begin_native_identity_read(
+        &self,
+        binding: &IdleScratchBinding,
+        expires: std::time::Instant,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Option<NativeIdentityReadStart> {
+        if !Arc::ptr_eq(&binding.delivery, &self.sub.delivery) {
+            return None;
+        }
+        let gate = self.sub.delivery.native_egress.lock().ok()?;
+        if binding.revision != self.sub.delivery.next_id.load(Ordering::Acquire)
+            || binding.native_revocation.is_cancelled()
+            || gate.is_cancelled()
+            || !self.sub.mailbox_drained()
+            || self.sub.tx.is_closed()
+            || std::time::Instant::now() >= expires
+            || cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return None;
+        }
+        // Construct the immutable ticket under the publication lock; only
+        // then release the short gate. No filesystem access occurs here.
+        let start = NativeIdentityReadStart {
+            delivery: Arc::clone(&self.sub.delivery),
+            tx: self.sub.tx.downgrade(),
+            revision: binding.revision,
+            native_revocation: binding.native_revocation.clone(),
+        };
+        drop(gate);
+        Some(start)
+    }
+
+    /// Detach only after the original native consent still matches this
+    /// live idle Conversation. No event receiver or credential is
+    /// transferred to a model; the owned lease can only query liveness.
+    pub(crate) fn own_native_session(
+        &self,
+        binding: IdleScratchBinding,
+        account: &crate::client::restricted_budget::SelectedOpenAiSession,
+        expires: std::time::Instant,
+    ) -> Option<OwnedNativeSessionLease> {
+        if !self
+            .idle_scratch_binding()
+            .is_some_and(|now| binding.same_as(&now))
+        {
+            return None;
+        }
+        self.with_counted_swarm_handoff(&binding, account, expires, || ())?;
+        Some(OwnedNativeSessionLease {
+            binding,
+            session: Weak::clone(&self.session),
+            rx: Arc::downgrade(&self.rx_event),
+            tx: self.sub.tx.downgrade(),
+        })
+    }
+
+    /// Native host metadata only; obtain the identity from the immutable
+    /// selected transport, not a new provider lookup or ambient key.
+    pub(crate) fn counted_swarm_session(
+        &self,
+    ) -> Option<crate::client::restricted_budget::SelectedOpenAiSession> {
+        self.idle_scratch_binding()?;
+        self.session
+            .upgrade()?
+            .agent_state
+            .client()
+            .counted_swarm_session()
+    }
+
+    /// Short native consent handoff. The same lock covers all cloned
+    /// submitters' publication of new IDs/mailbox receipts. Only a synchronous
+    /// one-shot dispatch is permitted inside the closure, never an await.
+    /// This does not establish remote account entitlement or make a request.
+    pub(crate) fn with_counted_swarm_handoff<T, F: FnOnce() -> T>(
+        &self,
+        binding: &IdleScratchBinding,
+        account: &crate::client::restricted_budget::SelectedOpenAiSession,
+        expires: std::time::Instant,
+        handoff: F,
+    ) -> Option<T> {
+        if !Arc::ptr_eq(&binding.delivery, &self.sub.delivery) {
+            return None;
+        }
+        let gate = self.sub.delivery.native_egress.lock().ok()?;
+        // Under the publication lock, inspect only the immutable session
+        // client and atomic mailbox/stamp. Do not take core task/queue locks.
+        if binding.revision != self.sub.delivery.next_id.load(Ordering::Acquire)
+            || binding.native_revocation.is_cancelled()
+            || !self.sub.mailbox_drained()
+            || self.sub.tx.is_closed()
+            || std::time::Instant::now() >= expires
+            || self
+                .session
+                .upgrade()?
+                .agent_state
+                .client()
+                .counted_swarm_session()
+                .as_ref()
+                != Some(account)
+        {
+            return None;
+        }
+        if std::time::Instant::now() >= expires {
+            return None;
+        }
+        let result = handoff();
+        drop(gate);
+        Some(result)
     }
 
     /// This conversation's session id (the transcript file stem).
@@ -857,7 +1444,13 @@ impl Conversation {
     /// Receive the event alongside its in-process details, including the
     /// host-local job ID if this was a shell call.
     pub async fn next_event_with_details(&mut self) -> Option<(Event, EventDetails)> {
-        self.rx_event.recv().await
+        std::future::poll_fn(|cx| {
+            let Ok(mut rx) = self.rx_event.lock() else {
+                return std::task::Poll::Ready(None);
+            };
+            rx.poll_recv(cx)
+        })
+        .await
     }
 
     /// Take the latest opt-in checklist update if it belongs to this exact
@@ -972,6 +1565,60 @@ mod handoff_tests {
     use crate::protocol::EventMsg;
     use std::path::Path;
     use std::time::Duration;
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_swarm_host_never_opens_repo_config_or_transcript() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let original = tempfile::tempdir().unwrap();
+        let root = original.path().canonicalize().unwrap();
+        let sakana = root.join(".sakana");
+        std::fs::create_dir_all(&sakana).unwrap();
+        let config = sakana.join("config.toml");
+        std::fs::write(&config, b"inert-not-a-valid-repository-config").unwrap();
+        let path = std::ffi::CString::new(config.as_os_str().as_bytes()).unwrap();
+        // SAFETY: these are test-local ownership-checked file descriptors
+        // and a NUL-terminated path in a synthetic temporary directory.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(raw >= 0);
+        let monitor = unsafe { OwnedFd::from_raw_fd(raw) };
+        assert!(
+            unsafe {
+                libc::inotify_add_watch(
+                    monitor.as_raw_fd(),
+                    path.as_ptr(),
+                    libc::IN_OPEN | libc::IN_ACCESS,
+                )
+            } >= 0
+        );
+        let mut host = Conversation::spawn_native_swarm_host(
+            crate::client::LlmClient::new_null(),
+            &root,
+            crate::policy::Policy::workspace_write([root.clone()]),
+        )
+        .unwrap();
+        assert!(host.transcript_path().as_os_str().is_empty());
+        assert!(host.idle_scratch_binding().is_some());
+        assert!(host.begin_planning().await.is_err());
+        host.submitter().user_input("must not run an ordinary turn");
+        host.shutdown().await;
+        assert!(host.idle_scratch_binding().is_none());
+        let mut bytes = [0u8; 1024];
+        // SAFETY: monitor remains owned and the local buffer has declared capacity.
+        let n = unsafe { libc::read(monitor.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
+        assert!(
+            n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock,
+            "host-only actor opened original repository activation config"
+        );
+        drop(monitor);
+        assert!(!sakana.join("sessions").exists());
+        assert_eq!(std::fs::read_dir(&sakana).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            b"inert-not-a-valid-repository-config"
+        );
+    }
+
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer};
 
@@ -981,6 +1628,169 @@ mod handoff_tests {
             enabled: false,
             ..Default::default()
         })
+    }
+
+    // A separate thread retains the actual mutex until the tested waiter
+    // observes WouldBlock. No sleep can let the holder escape before then.
+    fn probe_real_native_contention<T: Send, R>(
+        mutex: &Mutex<T>,
+        on_contention: impl FnOnce() + 'static,
+        probe: impl FnOnce() -> R,
+    ) -> R {
+        std::thread::scope(|scope| {
+            let (ready, held) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let (dropped, joined) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                {
+                    let _guard = mutex.lock().unwrap();
+                    ready.send(()).unwrap();
+                    let _ = wait.recv();
+                }
+                let _ = dropped.send(());
+            });
+            held.recv().unwrap();
+            NATIVE_CONTENDED_HOOK.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    on_contention();
+                    release.send(()).unwrap();
+                    joined.recv().unwrap();
+                }));
+            });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(probe));
+            // If no contention was observed, dropping the unused hook's
+            // sender lets the fixture holder exit before asserting.
+            let unused = NATIVE_CONTENDED_HOOK.with(|slot| slot.borrow_mut().take());
+            let observed = unused.is_none();
+            drop(unused);
+            assert!(observed, "test did not observe native lock contention");
+            result.unwrap_or_else(|error| std::panic::resume_unwind(error))
+        })
+    }
+
+    fn assert_native_short_contention(
+        convo: &Conversation,
+        lease: &OwnedNativeSessionLease,
+        account: &crate::client::restricted_budget::SelectedOpenAiSession,
+    ) {
+        assert!(
+            probe_real_native_contention(&convo.rx_event, || {}, || lease.current_idle()).is_ok()
+        );
+        assert!(probe_real_native_contention(
+            &convo.sub.delivery.native_egress,
+            || {},
+            || lease.current_idle()
+        )
+        .is_ok());
+        {
+            let _guard = convo.rx_event.lock().unwrap();
+            assert!(lease.current_idle().unwrap_err().contains("contended"));
+        }
+        // Advance only the test's monotonic consent clock at the observed
+        // contention boundary. The lock itself still uses real time.
+        let now = std::time::Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        struct ResetClock;
+        impl Drop for ResetClock {
+            fn drop(&mut self) {
+                NATIVE_APPROVAL_CLOCK.set(None);
+            }
+        }
+        let _reset = ResetClock;
+        NATIVE_APPROVAL_CLOCK.set(Some(now));
+        let result = probe_real_native_contention(
+            &convo.rx_event,
+            move || NATIVE_APPROVAL_CLOCK.set(Some(deadline)),
+            || {
+                lease.handoff(account, deadline, || {
+                    panic!("expired native handoff action")
+                })
+            },
+        );
+        assert!(result.unwrap_err().contains("expired"));
+        assert!(lease.current_idle().is_ok());
+    }
+
+    #[tokio::test]
+    async fn owned_native_idle_checks_never_consume_frontend_fifo_or_details() {
+        use crate::client::HttpClient;
+        use crate::providers::Preset;
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().canonicalize().unwrap();
+        let client = LlmClient::Http(
+            HttpClient::new(
+                "https://api.openai.com/v1",
+                "inert-test-key",
+                "fixture-current",
+            )
+            .with_provider(&Preset::OpenAi.provider()),
+        )
+        .with_retry();
+        let state = execution(client, &cwd)
+            .with_policy(crate::policy::Policy::workspace_write([cwd]))
+            .with_ui_kind(&crate::agent::UiKind::Cli)
+            .with_session_store(Arc::new(super::super::store::SessionStore::in_memory()));
+        let mut convo = Conversation::spawn_unchecked(state);
+        let binding = convo.idle_scratch_binding().unwrap();
+        let account = convo.counted_swarm_session().unwrap();
+        let lease = convo
+            .own_native_session(
+                binding,
+                &account,
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(lease.current_idle().is_ok());
+        assert_native_short_contention(&convo, &lease, &account);
+        let session = convo.session.upgrade().unwrap();
+        // Register the real frontend receive waker before enqueueing two
+        // events with different local metadata. No model request occurs.
+        use std::future::Future;
+        let mut first = Box::pin(convo.next_event_with_details());
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        session.agent_state.emit_with_details(
+            "one",
+            EventMsg::TurnStarted,
+            EventDetails {
+                shell_job_id: Some(7),
+                ..Default::default()
+            },
+        );
+        session.agent_state.emit_with_details(
+            "two",
+            EventMsg::TurnStarted,
+            EventDetails {
+                shell_job_id: Some(9),
+                ..Default::default()
+            },
+        );
+        for _ in 0..3 {
+            assert!(lease.current_idle().is_err());
+        }
+        let (first_event, first_details) = first.await.unwrap();
+        let (second_event, second_details) = convo.next_event_with_details().await.unwrap();
+        assert_eq!(
+            (first_event.id, first_details.shell_job_id),
+            ("one".into(), Some(7))
+        );
+        assert_eq!(
+            (second_event.id, second_details.shell_job_id),
+            ("two".into(), Some(9))
+        );
+        assert!(lease.current_idle().is_ok());
+        let cloned = convo.submitter().clone();
+        cloned.interrupt();
+        assert!(lease.revocation().is_cancelled());
+        assert!(lease.current_idle().is_err());
+        drop(session);
+        drop(cloned);
+        convo.shutdown().await;
+        assert!(lease.current_idle().is_err());
     }
 
     #[tokio::test]
@@ -1934,7 +2744,7 @@ mod checklist_compatibility_tests {
                 assert!(convo.take_task_checklist_update(&end).is_none());
             }
             assert!(convo.take_task_checklist_update(&end).is_none());
-            assert!(convo.rx_event.try_recv().is_err());
+            assert!(convo.rx_event.lock().unwrap().try_recv().is_err());
             convo.shutdown().await;
         }
     }

@@ -802,6 +802,109 @@ static REGISTRY: LazyLock<anyhow::Result<Vec<Provider>>> = LazyLock::new(|| {
     Ok(providers)
 });
 
+/// Metadata-only profile selection for the dedicated counted headless route.
+///
+/// Never initialize REGISTRY or hydrate ordinary Direct routes: they may
+/// read other accounts' local keys or saved endpoint/deployment metadata.
+/// The only additional preset considered is the enrolled
+/// OpenAI route when it was explicitly registered or selected in saved state.
+pub(crate) fn counted_headless_provider(
+    explicit_model: Option<&str>,
+    saved_preference: Option<&str>,
+    reserved_secondary_id: &str,
+) -> anyhow::Result<(Provider, bool)> {
+    let environment = std::env::var("SAKANA_PROVIDER").ok();
+    let invalid = || {
+        anyhow::anyhow!(
+            "blocked: saved provider profiles are invalid or unreadable; no provider request"
+        )
+    };
+    let implicit = || {
+        // Preserve the ordinary implicit ID/default selection semantics
+        // without lazily activating a Direct route or the global registry.
+        if environment.as_deref() == Some("chatgpt") {
+            return Ok(vec![Provider::chatgpt()]);
+        }
+        if let Some(preset) = environment.as_deref().and_then(Preset::named) {
+            return Ok(vec![preset.profile_metadata()]);
+        }
+        parse_counted_profiles(BUNDLED_FILE)
+            .map(|profiles| profiles.into_iter().take(1).collect())
+            .map_err(|_| invalid())
+    };
+    let path = file_path().ok_or_else(invalid)?;
+    let mut available = match crate::swarm::headless_metadata::read(&path).map_err(|_| invalid())? {
+        Some(text) => parse_counted_profiles(&text).map_err(|_| invalid())?,
+        None => implicit()?,
+    };
+    let official = Preset::OpenAi.profile_metadata();
+    if (saved_preference == Some(official.cache_key().as_ref())
+        || api_login::enabled_at_login("openai"))
+        && !available.iter().any(|p| api_login::conflicts(p, &official))
+    {
+        available.push(official);
+    }
+    let by_id = |id: &str| available.iter().find(|p| p.id == id);
+    if let Some(id) = environment.as_deref() {
+        anyhow::ensure!(
+            by_id(id).is_some(),
+            "blocked: selected provider profile is unavailable; no provider request"
+        );
+    }
+    let selected = if let Some((prefix, _)) = explicit_model.and_then(|model| model.split_once('/')) {
+        by_id(prefix)
+    } else if let Some(id) = environment.as_deref() {
+        by_id(id)
+    } else if let Some(preference) = saved_preference {
+        available.iter().find(|p| if p.is_chatgpt() {
+            preference == CHATGPT_PREFERENCE
+        } else { p.cache_key() == preference })
+    } else {
+        let [only] = available.as_slice() else {
+            anyhow::bail!("blocked: multiple provider profiles; explicitly select an existing profile; no provider request");
+        };
+        Some(only)
+    }.context("blocked: selected provider profile is unavailable; explicitly select an existing profile; no provider request")?;
+    anyhow::ensure!(
+        crate::swarm::counted_project_profile_supported(selected),
+        "blocked: current profile has no enrolled counted provider route; no provider request"
+    );
+    // Never reinterpret a user-defined or ordinary profile name as the
+    // detached host's independently checked recipient. Use the same pure
+    // snapshot, not a second credential lookup or registry activation.
+    Ok((
+        selected.clone(),
+        available.iter().any(|p| p.id == reserved_secondary_id),
+    ))
+}
+
+/// Resolve only the already registered official Anthropic recipient, with
+/// metadata parsing but no registry activation, other account routes or keys.
+#[cfg(target_os = "linux")]
+pub(crate) fn counted_headless_anthropic_profile() -> anyhow::Result<Provider> {
+    let denied = || {
+        anyhow::anyhow!(
+            "blocked: explicitly register the official Anthropic profile; no provider request"
+        )
+    };
+    let path = file_path().ok_or_else(denied)?;
+    let canonical = Preset::Anthropic.profile_metadata();
+    let available = match crate::swarm::headless_metadata::read(&path).map_err(|_| denied())? {
+        Some(text) => parse_counted_profiles(&text).map_err(|_| denied())?,
+        None => Vec::new(),
+    };
+    if let Some(profile) = available.iter().find(|p| p.id == canonical.id) {
+        anyhow::ensure!(profile == &canonical, "blocked: secondary Anthropic profile is not the official built-in; no provider request");
+    } else {
+        anyhow::ensure!(
+            api_login::enabled_at_login("anthropic"),
+            "blocked: explicitly register the official Anthropic profile; no provider request"
+        );
+    }
+    anyhow::ensure!(std::env::var_os("ANTHROPIC_BASE_URL").is_none(), "blocked: Anthropic endpoint override unsupported for the counted Worker; no provider request");
+    Ok(canonical)
+}
+
 // One immutable snapshot per possible preset activation (plus ChatGPT).
 // Filling Azure's unbound configuration row consumes its activation slot just
 // like appending the preset; references into earlier snapshots remain valid.
@@ -1190,8 +1293,72 @@ fn quarantine_custom(mut provider: Provider) -> Provider {
     provider
 }
 
-fn parse_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
+/// Counted account identity must stay unambiguous before an ordinary JSON
+/// Value could discard an earlier duplicate name. Leave general/interactive
+/// parsing and unrelated profile extensions alone. These projections inspect
+/// only field names; the regular parser below still checks their actual types.
+fn parse_counted_profiles(text: &str) -> anyhow::Result<Vec<Provider>> {
+    use serde::de::IgnoredAny;
+
+    #[derive(Default, Deserialize)]
+    struct KeyBinding {
+        #[serde(default, rename = "api_key")]
+        _api_key: IgnoredAny,
+        #[serde(default, rename = "base_url")]
+        _base_url: IgnoredAny,
+        #[serde(default, rename = "sakana_console_url")]
+        _console_url: IgnoredAny,
+    }
+    #[derive(Deserialize)]
+    struct Identity {
+        #[serde(default, rename = "id")]
+        _id: IgnoredAny,
+        #[serde(default, rename = "builtin")]
+        _builtin: IgnoredAny,
+        #[serde(default, rename = "base_url")]
+        _base_url: IgnoredAny,
+        #[serde(default, rename = "region")]
+        _region: IgnoredAny,
+        #[serde(default, rename = "env_keys")]
+        _env_keys: KeyBinding,
+    }
+    #[derive(Deserialize)]
+    struct Identities {
+        #[serde(rename = "providers")]
+        _profiles: Vec<Identity>,
+    }
+    anyhow::ensure!(
+        text.trim_start().starts_with('{'),
+        "expected named provider document"
+    );
+    // Struct field visitors reject duplicate known names on the original bytes.
+    serde_json::from_str::<Identities>(text)?;
     let entries = serde_json::from_str::<ProvidersFile>(text)?.providers;
+    anyhow::ensure!(
+        entries.iter().all(|entry| entry.is_object()
+            && entry
+                .get("env_keys")
+                .is_none_or(serde_json::Value::is_object)),
+        "expected named provider metadata"
+    );
+    parse_provider_entries(entries, Preset::profile_metadata)
+}
+
+fn parse_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
+    parse_provider_entries(
+        serde_json::from_str::<ProvidersFile>(text)?.providers,
+        Preset::provider,
+    )
+}
+
+// Both callers enforce the same identities, reserved key variables and
+// collision checks. Only ordinary registry hydration supplies a constructor
+// that loads Direct routing metadata. The explicitly configured Bedrock and
+// Anthropic gateway branches below use pinned non-Direct presets.
+fn parse_provider_entries(
+    entries: Vec<serde_json::Value>,
+    make_preset: fn(Preset) -> Provider,
+) -> anyhow::Result<Vec<Provider>> {
     anyhow::ensure!(!entries.is_empty(), "it lists no providers");
     let mut providers = Vec::<Provider>::with_capacity(entries.len());
     for entry in entries {
@@ -1208,9 +1375,10 @@ fn parse_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
             if name == "chatgpt" {
                 Provider::chatgpt()
             } else {
-                Preset::named(name)
-                    .with_context(|| format!("unknown built-in provider {name}"))?
-                    .provider()
+                make_preset(
+                    Preset::named(name)
+                        .with_context(|| format!("unknown built-in provider {name}"))?,
+                )
             }
         } else {
             quarantine_custom(serde_json::from_value(entry)?)
@@ -1254,6 +1422,54 @@ mod tests {
     use super::*;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn counted_profile_identity_rejects_duplicate_binding_fields_without_changing_ordinary_parsing()
+    {
+        let inputs = [
+            r#"{"providers":[{"builtin":"other","builtin":"openai"}]}"#,
+            r#"{"providers":[{"builtin":"openai"},{"id":"first","id":"second","base_url":"https://inert.invalid","reasoning_efforts":[]}]}"#,
+            r#"{"providers":[{"builtin":"openai"},{"id":"other","base_url":"https://inert.invalid","reasoning_efforts":[],"env_keys":{"api_key":"INERT_A","api_key":"INERT_B"}}]}"#,
+        ];
+        for text in inputs {
+            assert!(parse_counted_profiles(text).is_err());
+            assert!(parse_providers(text).is_ok());
+        }
+        assert!(parse_counted_profiles(
+            r#"{"neutralExtension":true,"providers":[{"builtin":"openai"}]}"#
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn counted_direct_profiles_keep_id_cache_and_reserved_key_identity_without_route_hydration() {
+        let entries = parse_counted_profiles(r#"{"providers":[{"builtin":"openai"},{"builtin":"azure-openai"},{"builtin":"nvidia-nim"}]}"#).unwrap();
+        assert_eq!(entries.len(), 3);
+        for (profile, preset) in entries.iter().zip([
+            Preset::OpenAi,
+            Preset::Direct(direct::Direct::Azure),
+            Preset::Direct(direct::Direct::Nvidia),
+        ]) {
+            assert_eq!(profile.id, preset.id());
+            assert_eq!(profile.cache_key(), preset.cache_key());
+            assert_eq!(profile.env_keys.api_key.as_deref(), Some(preset.key_env()));
+            assert!(profile.model_override.is_empty());
+        }
+        assert!(entries[1].base_url.is_empty()); // unhydrated Azure identity
+        assert_eq!(entries[2].base_url, "https://integrate.api.nvidia.com/v1");
+
+        for invalid in [
+            r#"{"providers":[{"builtin":"openai"},{"builtin":"azure-openai"},{"builtin":"azure-openai"}]}"#,
+            r#"{"providers":[{"builtin":"openai"},{"builtin":"nvidia-nim"},{"id":"nvidia-nim","base_url":"https://inert.invalid","reasoning_efforts":[]}]}"#,
+            r#"{"providers":[{"builtin":"openai"},{"builtin":"azure-openai","base_url":"https://inert.invalid"}]}"#,
+            r#"{"providers":[{"builtin":"openai"},{"id":"other","base_url":"https://inert.invalid","reasoning_efforts":[],"env_keys":{"api_key":"OPENAI_API_KEY"}}]}"#,
+        ] {
+            assert!(parse_counted_profiles(invalid).is_err());
+        }
+        let ordinary_binding = parse_counted_profiles(r#"{"providers":[{"builtin":"openai"},{"builtin":"azure-openai"},{"id":"legacy","base_url":"https://inert.invalid","reasoning_efforts":[],"env_keys":{"api_key":"AZURE_OPENAI_API_KEY"}},{"id":"bedrock-eu-west-2","base_url":"https://inert.invalid","reasoning_efforts":[]}]}"#).unwrap();
+        assert!(ordinary_binding[2].disabled_custom());
+        assert_eq!(ordinary_binding[3].id, "bedrock-eu-west-2");
+    }
 
     fn provider_for(server: &MockServer) -> Provider {
         let mut provider = parse_first_provider(BUNDLED_FILE).unwrap();

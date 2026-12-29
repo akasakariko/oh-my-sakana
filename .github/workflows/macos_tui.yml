@@ -12,6 +12,8 @@ on:
       - core/src/constants.rs
       - core/src/policy.rs
       - core/src/pathutils.rs
+      - core/src/pathutils/**
+      - core/src/tools/builtins/hashline/**
       - core/src/sandbox.rs
       - core/src/sandbox/macos.rs
       - core/src/tools/builtins/fs.rs
@@ -66,6 +68,10 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
+      - name: Verify checked file editing on native macOS
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+        run: cargo test --locked --manifest-path core/Cargo.toml --lib hashline
       - name: Run CLI tests
         run: cargo nextest run --locked --manifest-path cli/Cargo.toml
       - name: Build CLI binary for the headless exercises
@@ -85,9 +91,9 @@ jobs:
         run: perl -e 'alarm shift; exec @ARGV' 360 python3 -u cli/tests/skill_links.py cli/target/debug/oms
       - name: Exercise native MCP tools in headless and interactive sessions
         run: perl -e 'alarm shift; exec @ARGV' 420 python3 -u cli/tests/mcp_session.py cli/target/debug/oms
-      - name: Exercise provider switching and turn progress in a native PTY
+      - name: Exercise interactive CLI flows in a native PTY
         run: |
-          for script in provider_switch turn_progress side_question login_picker chatgpt_new_chats; do
+          for script in provider_switch turn_progress side_question login_picker chatgpt_new_chats swarm_board swarm_consent swarm_project; do
             echo "::group::$script"
             perl -e 'alarm shift; exec @ARGV' 240 \
               python3 -u "cli/tests/$script.py" cli/target/debug/oms

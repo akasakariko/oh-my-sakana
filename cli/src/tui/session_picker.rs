@@ -124,6 +124,8 @@ pub struct SessionPicker {
     current_id: Option<String>,
     /// Where this was opened from; decides what Esc is called.
     context: Context,
+    /// Malformed index rows omitted from an explicit selection.
+    skipped_index_rows: usize,
     /// List rows the screen currently has room for, measured each frame.
     viewport: usize,
 }
@@ -148,6 +150,7 @@ impl SessionPicker {
             now_ms,
             current_id,
             context,
+            skipped_index_rows: 0,
             viewport: DEFAULT_VIEWPORT,
         }
     }
@@ -358,6 +361,11 @@ impl SessionPicker {
     /// live per workspace and nowhere else.
     fn header_lines(&self, workspace: &str) -> Vec<Line<'static>> {
         let total = self.sessions.len();
+        let warning = match self.skipped_index_rows {
+            0 => String::new(),
+            1 => " · 1 unreadable index row omitted".to_owned(),
+            n => format!(" · {n} unreadable index rows omitted"),
+        };
         vec![
             ui::heading(match self.context {
                 Context::Archive => "Archive a session",
@@ -365,7 +373,7 @@ impl SessionPicker {
                 Context::Launch | Context::InSession => "Resume a session",
             }),
             ui::caption(format!(
-                "Workspace {workspace}  {}  {total} session{}",
+                "Workspace {workspace}  {}  {total} session{}{warning}",
                 theme::glyph::DOT,
                 if total == 1 { "" } else { "s" }
             )),
@@ -833,8 +841,10 @@ pub(super) async fn run(
     current_id: Option<String>,
     context: Context,
     workspace: &str,
+    skipped_index_rows: usize,
 ) -> anyhow::Result<Picked> {
     let mut picker = SessionPicker::new(sessions, now_millis(), current_id, context);
+    picker.skipped_index_rows = skipped_index_rows;
     loop {
         guard.draw(|frame| picker.render_frame(frame, workspace))?;
         let Some(ev) = term_rx.recv().await else {

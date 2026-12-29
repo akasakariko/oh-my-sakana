@@ -154,6 +154,26 @@ fn explicit_blank_line_at_unterminated_eof_is_distinct_from_deletion() {
 }
 
 #[test]
+fn mixed_endings_do_not_swallow_an_empty_row_at_any_splice() {
+    for (text, op, lines, expected) in [
+        ("a\rb\nc", "replace", vec![""], "a\r\r\nc"),
+        ("a\rb\nc", "before", vec![""], "a\r\r\nb\nc"),
+        ("a\rb\n\nc", "replace", vec![], "a\r\r\nc"),
+        ("a\rb\n\nc", "replace", vec!["", ""], "a\r\r\n\n\nc"),
+        ("a\nb\r\nc", "after", vec![""], "a\nb\r\n\r\nc"),
+        ("a\rb\nc", "replace", vec!["魚"], "a\r魚\nc"),
+    ] {
+        let page = lines::page(text, "test", 1, 8).unwrap();
+        let (snapshot, anchors) = parse(&page);
+        let edits = serde_json::from_value(json!([
+            {"start":anchors[1],"op":op,"lines":lines}
+        ]))
+        .unwrap();
+        assert_eq!(lines::apply(text, snapshot, edits).unwrap(), expected);
+    }
+}
+
+#[test]
 fn lone_cr_rows_have_consistent_anchors_and_preserved_endings() {
     let text = "one\rtwo\rthree";
     let snapshot = lines::snapshot(Path::new("test"), text);
@@ -418,4 +438,198 @@ async fn same_snapshot_can_commit_only_once_and_cannot_override_read_only() {
         if one.is_ok() { "new\nb\n" } else { "a\nnew\n" }
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn legacy_file_tools_join_the_checked_publication_gate() {
+    use crate::pathutils::commit_gate::{Gate, Operation};
+    use cap_std::{ambient_authority, fs::Dir};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("test");
+    fs::write(&path, "old\n").unwrap();
+    let agent = editor(tmp.path());
+    let seen = call(&agent, "read_hashlines", json!({"path":"test"}))
+        .await
+        .unwrap();
+    let (snapshot, anchors) = parse(&seen);
+
+    // Model another OMS publication in its short verify/commit section.
+    // Hold it on its own thread (a Windows mutex has thread affinity).
+    let dir = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+    let (ready, started) = std::sync::mpsc::sync_channel(0);
+    let (release, done) = std::sync::mpsc::channel();
+    let owner = std::thread::spawn(move || {
+        let _held = Gate::acquire(&dir, Operation::Checked).unwrap();
+        ready.send(()).unwrap();
+        let _ = done.recv();
+    });
+    started.recv().unwrap();
+    for (tool, input) in [
+        ("write_file", json!({"path":"test","content":"native\n"})),
+        (
+            "edit_file",
+            json!({"file_path":"test","old_string":"old","new_string":"exact"}),
+        ),
+    ] {
+        let outcome = call(&agent, tool, input).await;
+        assert_eq!(fs::read(&path).unwrap(), b"old\n", "{tool}: {outcome:?}");
+        assert!(
+            !matches!(outcome, Ok(ref msg) if msg.contains("has been updated") || msg == "Updated file")
+        );
+    }
+    release.send(()).unwrap();
+    owner.join().unwrap();
+
+    // The normal exact editor still works. Its publication invalidates the
+    // hashline snapshot; rejecting the latter must not undo the exact edit.
+    let result = call(
+        &agent,
+        "edit_file",
+        json!({"file_path":"test","old_string":"old","new_string":"exact"}),
+    )
+    .await
+    .unwrap();
+    assert!(result.contains("has been updated"), "{result}");
+    let err = call(
+        &agent,
+        "edit_hashlines",
+        json!({"path":"test","snapshot":snapshot,
+        "edits":[{"start":anchors[0],"lines":["hash"]}]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("refresh with read_hashlines"));
+    assert_eq!(fs::read(&path).unwrap(), b"exact\n");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn staged_replacement_remains_private_until_accepted() {
+    use cap_std::{ambient_authority, fs::Dir};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("file");
+    fs::write(&path, "original").unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let dir = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+    let permissions = dir.metadata("file").unwrap().permissions();
+    let result = crate::pathutils::stage_and_publish(
+        &dir,
+        Path::new("file"),
+        b"update",
+        Some(permissions),
+        crate::pathutils::Publication::Checked(&fs::File::open(&path).unwrap()),
+        || -> std::io::Result<()> {
+            let entries = fs::read_dir(tmp.path())?.collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(entries.len(), 2);
+            let temporary = entries
+                .into_iter()
+                .find(|e| e.file_name() != "file")
+                .unwrap();
+            #[cfg(unix)]
+            assert_eq!(temporary.metadata()?.permissions().mode() & 0o077, 0);
+            #[cfg(windows)]
+            assert_eq!(
+                fs::read(temporary.path()).unwrap_err().raw_os_error(),
+                Some(32)
+            );
+            Err(std::io::Error::other("refused by check"))
+        },
+    );
+    assert_eq!(result.unwrap_err().to_string(), "refused by check");
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_write_permission_alone_cannot_authorize_a_hashline_edit() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("test");
+    fs::write(&file, "old\n").unwrap();
+    // The current owner cannot write. A write bit for an unrelated class
+    // still makes Permissions::readonly() false.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o402)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&file).is_ok() {
+        // Privileged test users can legitimately open this file.
+        return;
+    }
+    let agent = editor(tmp.path());
+    let page = call(&agent, "read_hashlines", json!({"path":"test"}))
+        .await
+        .unwrap();
+    let (snap, anchors) = parse(&page);
+    assert!(call(
+        &agent,
+        "edit_hashlines",
+        json!({"path":"test","snapshot":snap,
+        "edits":[{"start":anchors[0],"lines":["new"]}]})
+    )
+    .await
+    .is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"old\n");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o402
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn registered_hashline_writer_leaves_unpreserved_metadata_untouched() {
+    use std::os::fd::AsRawFd as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("test");
+    fs::write(&path, "old\n").unwrap();
+    let held = fs::File::open(&path).unwrap();
+    let value = b"fixture";
+    // SAFETY: the fd is held, with valid static name and sized value buffers.
+    assert_eq!(
+        unsafe {
+            libc::fsetxattr(
+                held.as_raw_fd(),
+                c"user.oms_test".as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        },
+        0
+    );
+    let agent = editor(tmp.path());
+    let read = call(&agent, "read_hashlines", json!({"path":"test"}))
+        .await
+        .unwrap();
+    let (snap, anchors) = parse(&read);
+    let err = call(
+        &agent,
+        "edit_hashlines",
+        json!({"path":"test","snapshot":snap,
+        "edits":[{"start":anchors[0],"lines":["replacement"]}]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("cannot preserve"));
+    assert_eq!(fs::read(&path).unwrap(), b"old\n");
+    let mut stored = [0; 7];
+    // SAFETY: read only the known attribute this fixture just set.
+    assert_eq!(
+        unsafe {
+            libc::fgetxattr(
+                held.as_raw_fd(),
+                c"user.oms_test".as_ptr(),
+                stored.as_mut_ptr().cast(),
+                stored.len(),
+            )
+        },
+        value.len() as isize
+    );
+    assert_eq!(&stored, value);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 }

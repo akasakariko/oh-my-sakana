@@ -33,7 +33,7 @@ use crate::constants::policy::{
     ALWAYS_WRITABLE, PROTECTED_WRITE_SUBPATHS, SECRET_SUBPATHS, UNMOVABLE_DIR_SUBPATHS,
 };
 use crate::pathutils::{
-    anchor, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
+    anchor, open_nofollow, open_parent_nofollow, resolve_symlinks, write_policy_file,
 };
 
 /// The mandatory credential floor needs an existing, absolute profile
@@ -189,6 +189,14 @@ impl Policy {
         }
     }
 
+    /// Deny writes while preserving all existing read and network restrictions.
+    /// Never widens `Policy::strict()`.
+    #[cfg(test)]
+    pub(crate) fn into_read_only(mut self) -> Self {
+        self.write_mode = WriteMode::Denied;
+        self
+    }
+
     /// Build a workspace-write policy confined to workspace roots.
     pub fn workspace_write<I>(roots: I) -> Self
     where
@@ -337,7 +345,7 @@ impl Policy {
     pub(crate) fn confined_write(&self, path: &Path, content: &[u8]) -> anyhow::Result<()> {
         let (root, rel) = self.locate_write(path, true)?;
         open_parent_nofollow(&root, &rel, true)
-            .and_then(|(dir, leaf)| write_atomic_in_dir(&dir, leaf, content))
+            .and_then(|(dir, leaf)| write_policy_file(&dir, leaf, content))
             .with_context(|| format!("Failed to write file {}", path.display()))
     }
 
@@ -360,6 +368,14 @@ impl Policy {
         let (dir, leaf) = open_parent_nofollow(&root, &rel, false)?;
         let held = cap_std::fs::File::from_std(original.try_clone()?).metadata()?;
         anyhow::ensure!(!held.permissions().readonly(), "target is read-only");
+        #[cfg(unix)]
+        {
+            use cap_std::fs::PermissionsExt as _;
+            anyhow::ensure!(
+                held.permissions().mode() & 0o7000 == 0,
+                "checked editing does not preserve special file modes"
+            );
+        }
         let check_entry = || -> anyhow::Result<()> {
             let entry = dir.symlink_metadata(leaf)?;
             anyhow::ensure!(
@@ -373,11 +389,12 @@ impl Policy {
             Ok(())
         };
         check_entry()?;
-        crate::pathutils::write_atomic_checked(
+        crate::pathutils::stage_and_publish(
             &dir,
             leaf,
             content,
             Some(held.permissions()),
+            crate::pathutils::Publication::Checked(original),
             || {
                 // Verify the bytes first. A redirect during this potentially
                 // lengthy read must not leave us committing to a detached parent.
@@ -437,7 +454,7 @@ impl Policy {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        write_atomic_in_dir(&dir, leaf, content)?;
+        write_policy_file(&dir, leaf, content)?;
         Ok(())
     }
 
@@ -446,7 +463,11 @@ impl Policy {
     pub(crate) fn confined_remove(&self, path: &Path) -> anyhow::Result<()> {
         let (root, rel) = self.locate_write(path, false)?;
         open_parent_nofollow(&root, &rel, false)
-            .and_then(|(dir, leaf)| dir.remove_file(leaf))
+            .and_then(|(dir, leaf)| {
+                use crate::pathutils::commit_gate::{Gate, Operation};
+                let _gate = Gate::acquire(&dir, Operation::Ordinary)?;
+                dir.remove_file(leaf)
+            })
             .with_context(|| format!("Failed to delete file {}", path.display()))
     }
 
@@ -552,16 +573,34 @@ impl Policy {
         &self,
         path: &Path,
     ) -> anyhow::Result<(PathBuf, std::fs::File)> {
+        let real = self.confined_read_target(path)?;
+        let file = open_nofollow(&real).with_context(|| format!("open {}", path.display()))?;
+        Ok((real, file))
+    }
+
+    /// Both OMS gates must admit the same target before requesting a real
+    /// nontruncating read/write handle for a conditional replacement.
+    pub(crate) fn open_confined_edit_target(
+        &self,
+        path: &Path,
+    ) -> anyhow::Result<(PathBuf, std::fs::File)> {
+        let real = self.confined_read_target(path)?;
+        let (root, rel) = self.locate_write(path, true)?;
+        anyhow::ensure!(root.join(rel) == real, "write target changed");
+        let file =
+            crate::pathutils::open_edit_nofollow(&real).context("edit target is not writable")?;
+        Ok((real, file))
+    }
+
+    fn confined_read_target(&self, path: &Path) -> anyhow::Result<PathBuf> {
         let deny = || self.file_policy_denial("reading", path);
         if !self.check_read(path) {
             return Err(deny());
         }
         let resolved = self.resolved_read_check();
-        let real = resolve_symlinks(path)
+        resolve_symlinks(path)
             .filter(|real| resolved(real))
-            .ok_or_else(deny)?;
-        let file = open_nofollow(&real).with_context(|| format!("open {}", path.display()))?;
-        Ok((real, file))
+            .ok_or_else(deny)
     }
 
     /// Check the actual path a reader will open against the policy's own
@@ -581,6 +620,15 @@ impl Policy {
             (!self.workspace_reads_only || within_roots(real, &roots))
                 && self.read_mode.check_under_home(real, &roots, home)
         }
+    }
+
+    /// A lexical compatibility check for an inert, memory-only preview.
+    /// This is not permission to read or write any disk path.
+    pub(crate) fn has_confined_workspace(&self, cwd: &Path) -> bool {
+        self.write_mode == WriteMode::Workspace
+            && self.read_mode != ReadMode::Denied
+            && cwd.is_absolute()
+            && within_roots(cwd, &self.workspaces)
     }
 
     /// Whether child processes run without the OS sandbox. This is not a

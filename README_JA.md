@@ -25,6 +25,8 @@ OMS は Rust 製のコアライブラリ `sakanacode-core` を使用していま
 - **プロジェクトのルールを管理。** `/init` で `AGENTS.md` を生成し、`/learn` で提案されたルールやスキルを確認してから保存できます。
 - **用途に合わせて実行。** `/model` でプロバイダーを切り替えたり、スクリプトで JSONL イベントを受け取ったり、WebAssembly モジュールで機能を拡張したりできます。
 
+[magpie](https://usemagpie.ai) を使っていますか。OMS は magpie のエージェントとして実行できます：`magpie plugin add github:akasakariko/magpie-agent-oms` — https://github.com/akasakariko/magpie-agent-oms
+
 ## クイックスタート
 
 [インストール](#インストール)後、プロジェクトのディレクトリで `oms` を実行します。ChatGPT を使う場合は `/login` と入力し、ブラウザーでログインします。API キーを使う場合は[プロバイダー](#プロバイダー)を参照してください。対話画面で次の例を試せます。

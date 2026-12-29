@@ -586,30 +586,50 @@ The original and edited files must be UTF-8 text without NUL, up to 4 MiB.
 Use `write_file` for a new file. For an existing empty file, call `read_file`
 before `write_file`. Hashline reads do not grant a whole-file overwrite.
 Normal read and write policies apply. Edits refuse read-only targets and
-preserve CRLF and the file mode.
+require actual write access to the file, not just its directory. The staged
+replacement must match the original owner and access controls; hashline
+refuses files with permissions or extended metadata it cannot verify or
+preserve. On Linux this requires a recognized local POSIX filesystem
+(ext2/3/4, XFS, Btrfs, F2FS or tmpfs); network, stacked and unknown
+filesystems are refused. On macOS, files with extended attributes or resource
+forks that a replacement would discard are refused. An ordinary editor remains
+available and keeps its existing behavior. Hashline edits
+preserve CRLF and the file mode. When an edit joins a bare CR and an empty LF
+row, that empty row uses CRLF so the two lines do not collapse into one.
 
 The snapshot covers the resolved path and every byte, including line endings.
 A change on another page, an invalid anchor or a conflict rejects the entire
-batch. Read again before retrying or making another edit. Hashline writers
-lock the original file and recheck it just before atomic replacement. On
-systems with advisory locks, other programs can still race the final check
-and rename.
+batch. Read again before retrying or making another edit. The checked edit
+holds the original file lock and validates its bytes and location just
+before atomic replacement. On Linux, macOS and Windows, OMS native and Wasm
+file tools coordinate that publication through a directory gate, including
+ordinary writes and removals. A busy gate may require a retry. Checked
+edits refuse to write when the gate is unavailable. On Unix an ordinary
+writer without directory-read or filesystem locking support keeps its legacy
+behavior; on Windows the gate is local to the logon session. An unrelated editor,
+shell command or other nonparticipating writer can still save between the
+last check and rename: this is not filesystem-wide compare-and-swap. The
+gate orders file publication; it does not change how a legacy editor selects
+content before its own, later write.
 
 #### Comparing hashline and exact replacement
 
 Run `uv run --with tiktoken scripts/hashline_bench.py cli/target/debug/oms`
 after building the CLI. A scripted local Responses server drives the real
-tools through seven tasks covering a long range, duplicate lines, Unicode
-with CRLF, insertion, deletion and two concurrent changes. Each run enables
+tools, first comparing the default, disabled, and enabled wire requests,
+then through seven tasks covering a long range, duplicate lines, Unicode
+with CRLF, insertion, deletion and two changes after the read but before
+the edit. Separate concurrent file-tool tests exercise the publication gate. Each run enables
 one editing format and allows one retry after a fresh read. Success requires
-the expected final bytes.
+the expected final bytes; a mismatch makes the command fail. Retries depend
+on the tool reply, not on the expected final file.
 
 | Editing format | Success | Retries | Input tokens | Output tokens | Total tokens |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Exact replacement | 7/7 | 1 | 57,310 | 1,705 | 59,015 |
-| Hashline | 7/7 | 2 | 63,841 | 924 | 64,765 |
+| Exact replacement | 7/7 | 1 | 56,735 | 1,705 | 58,440 |
+| Hashline | 7/7 | 2 | 63,234 | 924 | 64,158 |
 
-In this sample, replacing 80 lines used 116 output tokens with hashline and
+In one Linux sample, replacing 80 lines used 117 output tokens with hashline and
 1,193 with exact replacement. Hashline added input for line labels and
 retried once more when an unrelated line changed. Counts use `o200k_base`
 on compact JSON for each request's instructions, tools and input, plus the

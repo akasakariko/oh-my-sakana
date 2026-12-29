@@ -221,11 +221,13 @@ pub async fn run(
     };
     let mut out = tokio::io::stdout();
 
-    // On stderr in either output mode: stdout stays the JSONL stream.
+    // Log the native diagnostic even when the caller merges stdout and stderr.
     let policy = spawn::policy_for(mode, &cwd, allow_network);
-    if let Some(warning) = sakanacode_core::sandbox::warning(&policy) {
-        eprintln!("warning: {warning}");
-    }
+    report_sandbox_warning(
+        opts.json,
+        sakanacode_core::sandbox::warning(&policy),
+        std::io::stderr(),
+    )?;
     if opts.json {
         // codex `thread.started`, with the sakanacode record paths as extras.
         let header = json!({
@@ -273,10 +275,9 @@ pub async fn run(
     let (mut exit_code, last_message, metrics) =
         drain::drain_turn(&mut convo, &sub_id, &opts, &mut out, &mut log).await;
 
-    // `-o/--output-last-message`: persist the final assistant text — only
-    // when there is one, so file presence is a meaningful success signal.
-    // A write failure is reported but never masks the turn's exit code.
-    if let Some(path) = opts.output_last_message.as_deref() {
+    // A failed or interrupted turn can have a settled intermediate step.
+    // Never publish that step, even by creating an output directory.
+    if let (0, Some(path)) = (exit_code, opts.output_last_message.as_deref()) {
         if last_message.is_empty() {
             if !opts.json {
                 eprintln!("no assistant message; {} not written", path.display());
@@ -290,9 +291,7 @@ pub async fn run(
             } else {
                 eprintln!("error: {e:#}");
             }
-            if exit_code == 0 {
-                exit_code = 1;
-            }
+            exit_code = 1;
         }
     }
 
@@ -309,6 +308,18 @@ pub async fn run(
     finish_session(convo).await;
     if exit_code != 0 {
         std::process::exit(exit_code);
+    }
+    Ok(())
+}
+
+/// Keep presentation separate from the OS probe: some hosts have no warning.
+fn report_sandbox_warning(
+    json: bool,
+    warning: Option<sakanacode_core::sandbox::Warning>,
+    stderr: impl std::io::Write,
+) -> std::io::Result<()> {
+    if let Some(warning) = warning {
+        crate::report_warning(json, format_args!("warning: {warning}"), stderr)?;
     }
     Ok(())
 }
@@ -367,6 +378,16 @@ fn write_last_message(cwd: &Path, path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_diagnostic_is_visible_only_in_text_even_on_hosts_with_no_warning() {
+        let diagnostic = || sakanacode_core::sandbox::Warning::NoShell("fixture backend".into());
+        let mut merged = Vec::new();
+        report_sandbox_warning(true, Some(diagnostic()), &mut merged).unwrap();
+        assert!(merged.is_empty());
+        report_sandbox_warning(false, Some(diagnostic()), &mut merged).unwrap();
+        assert_eq!(merged, format!("warning: {}\n", diagnostic()).as_bytes());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn headless_exit_waits_for_the_engine_to_release_its_writer() {

@@ -259,7 +259,10 @@ def exercise(work, web, port, stem, asset, requests):
     # The startup fixture will copy it into its own temporary directory and
     # serve only pinned GitHub metadata over the local proxy. This does not
     # expose the installer, archive payloads or local configuration.
+    # The same fixture also checks Nightly doctor guidance using an isolated
+    # home and rejecting loopback endpoint, without making a provider request.
     nightly = build(ROOT / "cli/Cargo.toml", NEW + "-nightly.20261226.1")
+    print("Exercise Nightly update, startup and doctor guidance", flush=True)
     subprocess.run([
         sys.executable, "-u", ROOT / "cli/tests/startup_update.py",
         nightly, "--nightly-only",
