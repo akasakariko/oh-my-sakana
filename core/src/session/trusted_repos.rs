@@ -182,10 +182,10 @@ struct SelectedLeaf {
 
 impl SelectedLeaf {
     fn read(mut file: impl io::Read, aggregate: &mut Sha256) -> io::Result<Self> {
-        let mut size = 0_u64;
+        let mut size = 0u64;
         let mut digest = Sha256::new();
         let mut content = Vec::new();
-        let mut buffer = [0_u8; 8192];
+        let mut buffer = [0u8; 8192];
         loop {
             let n = match file.read(&mut buffer) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
