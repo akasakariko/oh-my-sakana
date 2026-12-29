@@ -55,6 +55,7 @@ use crate::cli::PermissionMode;
 use crate::spawn::ClientSettings;
 use chrome::cwd_label;
 use composer::Composer;
+pub(super) use keys::control_key;
 use modal::Modal;
 pub use transcript::Block;
 

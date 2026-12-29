@@ -64,7 +64,7 @@ impl Edit {
 /// Ctrl+I, Ctrl+M and Ctrl+[ as the Tab, Enter and Esc they have always
 /// been. With the kitty keyboard protocol on, the terminal reports them as
 /// their own keys.
-fn control_key(key: KeyEvent) -> KeyEvent {
+pub(in crate::tui) fn control_key(key: KeyEvent) -> KeyEvent {
     if key.modifiers != KeyModifiers::CONTROL {
         return key;
     }
@@ -1073,8 +1073,7 @@ impl App {
         if let Some(name) =
             slash::selected_name(&self.composer.text, self.palette_selected, &self.ext_cmds)
         {
-            self.composer.set(format!("/{name}"));
-            self.palette_selected = 0;
+            self.set_composer(format!("/{name}"));
         }
     }
 
@@ -1139,8 +1138,14 @@ mod tests {
             app.on_term_event(CtEvent::Paste("/dep".into()));
             assert!(app.composer.is_local_shell_result());
             app.on_term_event(k(key));
-            assert!(app.composer.is_local_shell_result(), "slash palette discarded local-only provenance");
-            assert!(!app.op.is_active(), "slash palette submitted a local-only draft");
+            assert!(
+                app.composer.is_local_shell_result(),
+                "slash palette discarded local-only provenance"
+            );
+            assert!(
+                !app.op.is_active(),
+                "slash palette submitted a local-only draft"
+            );
             assert!(app.take_request().is_none());
             app.on_term_event(k(KeyCode::Enter));
             assert!(app.composer.is_local_shell_result());

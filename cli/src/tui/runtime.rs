@@ -704,9 +704,15 @@ async fn hand_off_approved(
 
 fn explicit_shell_cancel_key(event: &CtEvent) -> bool {
     use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
-    matches!(event, CtEvent::Key(k) if k.kind == KeyEventKind::Press
-        && (k.code == KeyCode::Esc || (k.code == KeyCode::Char('c')
-            && k.modifiers.contains(KeyModifiers::CONTROL))))
+    let CtEvent::Key(key) = event else {
+        return false;
+    };
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+    let key = super::app::control_key(*key);
+    key.code == KeyCode::Esc
+        || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
 }
 
 impl Runtime {
@@ -3040,14 +3046,33 @@ mod tests {
     fn explicit_shell_cancel_recognizes_the_ordinary_ctrl_bracket_alias() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
         let event = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
-        assert!(super::explicit_shell_cancel_key(&event(KeyCode::Esc, KeyModifiers::NONE)));
-        assert!(super::explicit_shell_cancel_key(&event(KeyCode::Char('c'), KeyModifiers::CONTROL)));
-        assert!(super::explicit_shell_cancel_key(&event(KeyCode::Char('['), KeyModifiers::CONTROL)));
-        assert!(!super::explicit_shell_cancel_key(&event(KeyCode::Char('['), KeyModifiers::NONE)));
-        assert!(!super::explicit_shell_cancel_key(&event(KeyCode::Char('['), KeyModifiers::CONTROL | KeyModifiers::ALT)));
-        assert!(!super::explicit_shell_cancel_key(&Event::Key(KeyEvent::new_with_kind(
-            KeyCode::Char('['), KeyModifiers::CONTROL, KeyEventKind::Release
-        ))));
+        assert!(super::explicit_shell_cancel_key(&event(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        )));
+        assert!(super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('['),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('['),
+            KeyModifiers::NONE
+        )));
+        assert!(!super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('['),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )));
+        assert!(!super::explicit_shell_cancel_key(&Event::Key(
+            KeyEvent::new_with_kind(
+                KeyCode::Char('['),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Release
+            )
+        )));
     }
 
     use super::*;
