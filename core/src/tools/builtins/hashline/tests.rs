@@ -11,16 +11,9 @@ use crate::policy::Policy;
 use crate::project_config::ToolActivation;
 use crate::session::Session;
 
-fn enabled() -> ToolActivation {
-    let mut activation = ToolActivation::default();
-    activation.set_module_enabled("@std/hashline".into(), true);
-    activation
-}
-
 fn editor(root: &Path) -> Arc<AgentState> {
     Arc::new(
         AgentState::new(LlmClient::new_null(), root)
-            .with_tool_activation(&enabled())
             .with_policy(Policy::workspace_write([root.to_owned()])),
     )
 }
@@ -54,13 +47,24 @@ fn parse(rows: &str) -> (&str, Vec<&str>) {
 }
 
 #[tokio::test]
-async fn opt_in_keeps_existing_dialects_and_is_unavailable_in_planning() {
+async fn hashline_is_enabled_by_default_unless_disabled_or_planning() {
     let dir = tempfile::tempdir().unwrap();
     let active = editor(dir.path());
-    for state in [
-        AgentState::new(LlmClient::new_null(), dir.path()),
-        AgentState::planner(LlmClient::new_null(), dir.path()).with_tool_activation(&enabled()),
-    ] {
+    let mut activation = ToolActivation::default();
+    activation.set_module_enabled("@std/hashline".into(), false);
+    let disabled =
+        AgentState::new(LlmClient::new_null(), dir.path()).with_tool_activation(&activation);
+    for name in ["read_hashlines", "edit_hashlines"] {
+        assert!(active.tool_specs().iter().any(|s| s.name() == name));
+    }
+    for name in ["read_file", "edit_file", "apply_patch"] {
+        assert!(active.tool_specs().iter().any(|s| s.name() == name));
+        assert!(disabled.tool_specs().iter().any(|s| s.name() == name));
+    }
+    activation.set_module_enabled("@std/hashline".into(), true);
+    let planner =
+        AgentState::planner(LlmClient::new_null(), dir.path()).with_tool_activation(&activation);
+    for state in [disabled, planner] {
         let off = Arc::new(state);
         for name in ["read_hashlines", "edit_hashlines"] {
             assert!(!off.tool_specs().iter().any(|s| s.name() == name));
@@ -79,9 +83,6 @@ async fn opt_in_keeps_existing_dialects_and_is_unavailable_in_planning() {
         active.declared_tool_capabilities("edit_hashlines"),
         [FsRead, FsWrite]
     );
-    for name in ["read_file", "edit_file", "apply_patch"] {
-        assert!(active.tool_specs().iter().any(|s| s.name() == name));
-    }
 }
 
 #[tokio::test]
@@ -422,7 +423,6 @@ async fn same_snapshot_can_commit_only_once_and_cannot_override_read_only() {
     let batch = |i: usize| json!({"path":"test","snapshot":snapshot,"edits":[{"start":a[i],"lines":["new"]}]});
     let reader = Arc::new(
         AgentState::new(LlmClient::new_null(), dir.path())
-            .with_tool_activation(&enabled())
             .with_policy(Policy::read_only([dir.path().to_owned()])),
     );
     let error = call(&reader, "edit_hashlines", batch(0)).await.unwrap_err();
