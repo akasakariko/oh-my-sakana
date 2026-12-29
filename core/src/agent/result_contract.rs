@@ -208,9 +208,11 @@ fn accepts(schema: &Value, value: &Value) -> bool {
                 .is_none_or(|child| items.iter().all(|v| accepts(child, v)))
         }),
         Some("string") => value.is_string(),
-        Some("integer") => {
-            value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|n| n.fract() == 0.0)
-        }
+        Some("integer") => value.as_number().is_some_and(|n| {
+            n.is_i64()
+                || n.is_u64()
+                || decimal_key(&n.to_string()).is_some_and(|(_, _, scale)| scale >= 0)
+        }),
         Some("number") => value.is_number(),
         Some("boolean") => value.is_boolean(),
         Some("null") => value.is_null(),
