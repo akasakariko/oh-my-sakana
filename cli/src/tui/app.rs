@@ -6,6 +6,7 @@
 //! folding in `events`, painting in `transcript`/`chrome`, permission modes
 //! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`.
 
+pub(in crate::tui) mod advisor;
 mod btw;
 mod checklist;
 mod chrome;
@@ -146,6 +147,13 @@ pub enum Request {
     SideQuestion(
         String,
         Vec<sakanacode_core::session::side_question::VisibleActivity>,
+    ),
+    Advisor(
+        Box<(
+            advisor::Route,
+            sakanacode_core::session::advisor::Packet,
+            bool,
+        )>,
     ),
     /// Retry ChatGPT discovery for the current /effort command.
     RefreshEffort(String),
@@ -308,6 +316,7 @@ pub struct App {
     /// Offer the other confined mode on the next intentional shortcut.
     plan_bind_refused: bool,
     checklist: checklist::Checklist,
+    advisor: advisor::Advisor,
 
     // ── lifecycle ──
     pub should_quit: bool,
@@ -441,6 +450,7 @@ impl App {
             skip_plan_once: false,
             plan_bind_refused: false,
             checklist: Default::default(),
+            advisor: Default::default(),
             should_quit: false,
             exit_armed: false,
             clear_armed: false,
@@ -797,6 +807,7 @@ impl App {
 
     pub fn rebind(&mut self, submitter: Submitter) {
         self.dismiss_side_question();
+        self.advisor.reset_binding();
         if matches!(
             self.modal.as_ref().map(|m| &m.panel),
             Some(modal::Panel::SwarmGuide(_))
@@ -838,6 +849,7 @@ impl App {
         self.skip_plan_once = false;
         self.plan_bind_refused = false;
         self.dismiss_side_question();
+        self.advisor.reset_binding();
         self.learning = Default::default();
         self.file_checkpoints = Default::default();
         self.planning = None;

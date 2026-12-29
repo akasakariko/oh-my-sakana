@@ -116,6 +116,10 @@ pub(super) async fn ask(
         Message::system(format!("Answer this independent side question in plain text. No tools are available. You cannot see the actual chat text or file contents. If details are missing, say so. Recent visible activity (categories only): [{labels}].")),
         Message::user(question),
     ];
+    read_only_once(client, &messages).await
+}
+
+pub(super) async fn read_only_once(client: Client, messages: &[Message]) -> SideAnswer {
     let cancel = CancellationToken::new();
     let mut usage = (None, None);
     let handler = Observer {
@@ -125,7 +129,7 @@ pub(super) async fn ask(
     };
     let response = tokio::time::timeout(
         Duration::from_secs(90),
-        client.stream(&messages, &[], handler, &cancel),
+        client.stream(messages, &[], handler, &cancel),
     )
     .await;
     let Ok(Ok(reply)) = response else {

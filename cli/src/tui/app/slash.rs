@@ -129,6 +129,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: jobs::run,
     },
     SlashCmd {
+        name: "advisor",
+        aliases: &[],
+        desc: "Review a selected task and diff without changing your model",
+        needs_idle: false,
+        run: App::advisor_command,
+    },
+    SlashCmd {
         name: "btw",
         aliases: &[],
         desc: "Ask a temporary, tool-free side question (F6 keeps a draft)",
@@ -300,6 +307,7 @@ impl App {
                     | "jobs"
                     | "diff"
                     | "mcp"
+                    | "advisor"
                     | "btw"
                     | "swarm"
                     | "exit"

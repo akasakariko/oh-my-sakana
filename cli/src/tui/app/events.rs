@@ -47,6 +47,15 @@ impl App {
     }
 
     pub(in crate::tui) fn on_core_event_with_details(&mut self, ev: Event, details: EventDetails) {
+        self.on_live_core_event(ev, details, None);
+    }
+
+    pub(in crate::tui) fn on_live_core_event(
+        &mut self,
+        ev: Event,
+        details: EventDetails,
+        observed_code: Option<i32>,
+    ) {
         let EventDetails {
             interruption,
             shell_job_id,
@@ -238,6 +247,11 @@ impl App {
                     .turn_mut()
                     .and_then(|t| t.on_tool_end(&call_id, shell_job_id));
                 if let Some(lt) = done {
+                    if matches_active && interruption.is_none() && exit_code == observed_code {
+                        if let Some(code) = observed_code {
+                            self.advisor_observe(&lt.tool, &lt.args, code);
+                        }
+                    }
                     let status = CardStatus::settled(exit_code, interruption);
                     self.commit(Block::Tool {
                         tool: lt.tool,
