@@ -6,7 +6,7 @@ base system prompt **before every model call**.
 ## What it does
 
 - Hook point: `model.before_call`.
-- On each turn it reads `event.runtime.cwd` and tries to open `${cwd}/AGENTS.md`.
+- The host supplies approved ancestor instructions followed by the current directory’s instruction. The nearest checkout marker (directory or worktree file) is the boundary. Outside Git, only the working directory is considered.
 - If the file exists and is non-empty, it reads the assembled request's first
   `system` message from the `model.before_call` payload, appends a short
   `AGENTS.md` provenance header plus the file contents, and returns a
@@ -45,10 +45,7 @@ enabled = true
 
 ## Capabilities / security
 
-- The manifest sets `[links] wasi = true` so the module can read files.
-- The host preopens the project cwd **read-only** and mounts it at the exact
-  path passed via `event.runtime.cwd`, so the module can open `${cwd}/AGENTS.md`
-  directly. No write access and no network access are granted.
+- The embedded loader has no filesystem preopens. The host selects regular, non-symlink instruction files and passes text only to this component. Interactive approval fixes the selected contents for that launch; editing a file requires approval on the next launch. A fresh `oms exec` needs the same approval to inherit parent instructions. The existing unchecked cwd-only headless mode still rereads its local file each turn.
 - Only `model.system.replace` is permitted; any other action the module might
   emit is dropped by the host permission gate.
 
@@ -57,5 +54,4 @@ enabled = true
 - The combined replacement prompt must fit within the host rewrite cap and the
   module output cap (`limits.max_output_bytes`, 256 KiB by default). Raise the
   limit in `manifest.toml` if you need bigger files.
-- Only the file directly at the project cwd is read; parent directories are not
-  searched.
+- If space runs out, nearer rules get priority. A file larger than the limit is not included.
