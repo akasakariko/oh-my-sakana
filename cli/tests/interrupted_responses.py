@@ -13,6 +13,11 @@ DONE = ["finished-left", "finished-right"]
 ARGS = json.dumps({"path": "not-read.txt"})
 ASSOCIATED = dict(type="reasoning", id="reason-before-completed-calls", summary=[],
                   encrypted_content="synthetic-test-only", status="completed")
+WEB_REASON = dict(type="reasoning", id="reason-before-hosted-search", summary=[],
+                  encrypted_content="synthetic-hosted", status="completed")
+WEB = dict(type="web_search_call", id="completed-hosted-search", status="completed",
+           action=dict(type="search", query="local fixture"))
+PARALLEL_PARTIAL = "unfinished-parallel-sibling"
 CALLS = [dict(type="function_call", id="item-" + call_id, call_id=call_id,
               namespace="sakana", name="read_file", arguments=ARGS, status="completed")
          for call_id in DONE]
@@ -39,18 +44,23 @@ class Interrupted(Responses):
             self.wfile.flush()
 
         if prompts[-1] == CUT:
-            send("response.output_item.done", output_index=0, item=ASSOCIATED)
-            for i, call in enumerate(CALLS, 1):
+            send("response.output_item.done", output_index=0, item=WEB_REASON)
+            send("response.output_item.done", output_index=1, item=WEB)
+            send("response.output_item.done", output_index=2, item=ASSOCIATED)
+            # The first local parallel call started but a later sibling finished first.
+            send("response.output_item.added", output_index=3,
+                 item=dict(type="function_call", name="read_file", call_id=PARALLEL_PARTIAL))
+            send("response.function_call_arguments.delta", output_index=3, delta='{"path":')
+            for i, call in enumerate(CALLS, 4):
                 send("response.output_item.done", output_index=i, item=call)
-            send("response.output_item.done", output_index=4,
+            send("response.output_item.done", output_index=7,
                  item=dict(type="reasoning", id=ORPHAN, summary=[], status="completed",
                            encrypted_content="unrelated-test-only"))
-            send("response.output_item.added", output_index=5,
+            send("response.output_item.added", output_index=8,
                  item=dict(type="function_call", name="read_file", call_id=PARTIAL, arguments=""))
-            send("response.function_call_arguments.delta", output_index=5, delta='{"path":')
-            # The message at index 3 is after the finished calls. Seeing this
-            # late-arriving delta also proves the partial arguments were ingested.
-            send("response.output_text.delta", output_index=3, delta=VISIBLE)
+            send("response.function_call_arguments.delta", output_index=8, delta='{"path":')
+            # A late visible delta at index 6 proves the partial arguments arrived.
+            send("response.output_text.delta", output_index=6, delta=VISIBLE)
             self.server.release_tail.wait(90)  # no terminal event before Escape
         else:
             send("response.output_text.delta", delta="accepted-" + prompts[-1])
@@ -61,14 +71,14 @@ class Interrupted(Responses):
 def clean_replay(req):
     items = req["input"]
     try:
-        start = items.index(ASSOCIATED)
+        start = items.index(WEB_REASON)
     except ValueError:
         return False
-    expected = [ASSOCIATED, *CALLS, {"role": "assistant", "content": VISIBLE}]
+    expected = [WEB_REASON, WEB, ASSOCIATED, *CALLS, {"role": "assistant", "content": VISIBLE}]
     outputs = [i for i in items if i.get("type") == "function_call_output"]
     return (items[start:start+len(expected)] == expected
-            and [i for i in items if i.get("type") in ("reasoning", "function_call")]
-            == [ASSOCIATED, *CALLS]
+            and [i for i in items if i.get("type") in ("reasoning", "web_search_call", "function_call")]
+            == [WEB_REASON, WEB, ASSOCIATED, *CALLS]
             and items[start+len(expected):start+len(expected)+len(outputs)] == outputs
             and sorted((i.get("call_id"), i.get("output")) for i in outputs)
             == [(call_id, "tool call aborted") for call_id in DONE])
@@ -76,6 +86,8 @@ def clean_replay(req):
 
 def exercise(binary):
     with fixture(handler=Interrupted) as (server, work, env):
+        cfg = Path(env["SAKANA_HOME"]) / "config.toml"
+        cfg.write_text("[runtime.client]\nweb_search = true\n")
         mode = ("--permission-mode", "read-only")
 
         def idle(ui, marker):
@@ -101,7 +113,9 @@ def exercise(binary):
 
         with terminal(binary, work, env, 110, 32, mode, None) as ui:
             idle(ui, "read-only")
-            submit(ui, CUT)
+            first = submit(ui, CUT)
+            assert any(t.get("type") == "web_search" for t in first["tools"])
+            assert any(t.get("type") == "function" for t in first["tools"])
             ui.wait(lambda s: has(s, VISIBLE), "partial call was streamed")
             ui.key(b"\x1b")
             idle(ui, "Interrupted")
@@ -112,8 +126,8 @@ def exercise(binary):
         msgs = [r for r in map(json.loads, log.read_text().splitlines()) if r.get("type") == "message"]
         [cut] = [m for m in msgs if m.get("role") == "assistant" and m.get("content") == VISIBLE]
         assert [c["id"] for c in cut["tool_calls"]] == DONE, cut
-        assert cut["response_items"] == [ASSOCIATED, *CALLS, {"role": "assistant", "content": VISIBLE}]
-        assert PARTIAL not in json.dumps(msgs) and ORPHAN not in json.dumps(msgs)
+        assert cut["response_items"] == [WEB_REASON, WEB, ASSOCIATED, *CALLS, {"role": "assistant", "content": VISIBLE}]
+        assert all(value not in json.dumps(msgs) for value in (PARTIAL, PARALLEL_PARTIAL, ORPHAN))
         assert sorted(m["tool_call_id"] for m in msgs if m.get("role") == "tool") == DONE
         with terminal(binary, work, env, 110, 32, ("resume", log.stem, *mode), None) as ui:
             idle(ui, "accepted-" + LIVE)
