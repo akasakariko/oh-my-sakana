@@ -39,12 +39,18 @@ impl Middleware for ReloadOnce {
         _state: &mut MiddlewareState,
         _audit: &mut MiddlewarePointAudit,
     ) -> Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
-        if matches!(payload, MiddlewareEventPayload::ToolAfterExecutePayload(p) if p.tool_name == "code")
-            && self.0.swap(false, Ordering::AcqRel)
-        {
-            crate::middleware::reload_middleware_parameters();
+        let mut actions = Vec::new();
+        if let MiddlewareEventPayload::ToolAfterExecutePayload(p) = payload {
+            if p.tool_name == "code" && self.0.swap(false, Ordering::AcqRel) {
+                crate::middleware::reload_middleware_parameters();
+                if !p.success {
+                    actions.push(MiddlewareAction::tool_result_rewrite(
+                        "fixture reformatted a failed result",
+                    ));
+                }
+            }
         }
-        Box::pin(async { Vec::new() })
+        Box::pin(async move { actions })
     }
 }
 
@@ -143,7 +149,57 @@ async fn check_live_reload() {
         "{stale}"
     );
     expect_observer(&rx, false, &stale);
+    check_failed_publication(&session, &reload, &rx, &token, root.path()).await;
     session_code(&session, use_data("state.rows = 6; return 6"), &token).await;
     crate::middleware::reload_user_middlewares();
     assert_eq!(session_code(&session, inspect, &token).await, "{}");
+}
+
+async fn check_failed_publication(
+    session: &Session,
+    reload: &AtomicBool,
+    rx: &std::sync::mpsc::Receiver<(String, bool, String)>,
+    token: &CancellationToken,
+    root: &std::path::Path,
+) {
+    // Ordinary diagnostics on an unchanged binding remain useful. Neither
+    // program uses or prints any stored data.
+    let args = |source| json!({"state":"use","code":source});
+    let normal = session_code(
+        session,
+        args("throw Error('ordinary fixture error')"),
+        token,
+    )
+    .await;
+    assert!(normal.contains("ordinary fixture error"), "{normal}");
+    expect_observer(rx, false, &normal);
+    reload.store(true, Ordering::Release);
+    let failed = session_code(
+        session,
+        args("throw Error('provisional fixture error')"),
+        token,
+    )
+    .await;
+    assert!(failed.contains("code state binding changed"), "{failed}");
+    expect_observer(rx, false, &failed);
+    let path = crate::transcript::session_file_path(root, session.id());
+    let records = crate::transcript::read_records(&path).unwrap();
+    let changes: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r {
+            crate::transcript::Record::Middleware { audit, .. } => Some(&audit.applied),
+            _ => None,
+        })
+        .flatten()
+        .filter(|a| {
+            a.module_id == "@test/code-state-live-reload" && a.action == "tool.result.rewrite"
+        })
+        .collect();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].before.is_none() && changes[0].after.is_none());
+    let saved = fs::read_to_string(path).unwrap();
+    assert!(
+        !saved.contains("provisional fixture error")
+            && !saved.contains("fixture reformatted a failed result")
+    );
 }

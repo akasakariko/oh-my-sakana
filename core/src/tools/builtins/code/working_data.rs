@@ -37,7 +37,7 @@ pub(super) fn begin(args: &ToolArgs, editing: bool) -> Result<Operation> {
         .context("code state requires a live session")?;
     match op.as_str() {
         Some("use") => Ok(Operation::Run(Some(Update {
-            previous: call.snapshot(args.agent_state.middleware_host(), &args.cancel)?,
+            previous: call.read(args.agent_state.middleware_host(), &args.cancel)?,
             call: Arc::clone(call),
         }))),
         Some(op @ ("inspect" | "reset")) => {
@@ -50,7 +50,7 @@ pub(super) fn begin(args: &ToolArgs, editing: bool) -> Result<Operation> {
                 call.stage(None, Arc::from("{}"), None)?;
                 String::from("{}")
             } else {
-                call.inspect(args.agent_state.middleware_host(), &args.cancel)?
+                String::from(&*call.read(args.agent_state.middleware_host(), &args.cancel)?)
             };
             Ok(Operation::Reply(ToolOutput::text(output)))
         }

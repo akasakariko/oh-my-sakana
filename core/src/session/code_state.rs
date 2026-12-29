@@ -15,6 +15,10 @@ struct Slot {
     binding: Option<Arc<()>>,
 }
 
+fn owned_binding(binding: Option<&Arc<()>>) -> Option<Arc<()>> {
+    binding.cloned()
+}
+
 fn same_binding(a: Option<&Arc<()>>, b: Option<&Arc<()>>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -87,7 +91,7 @@ impl CodeState {
 pub struct CodeCall {
     store: Arc<CodeState>,
     binding: Option<Arc<()>>,
-    inspected: OnceLock<Arc<str>>,
+    read_ticket: OnceLock<Arc<str>>,
     pending: OnceLock<Mutation>,
 }
 
@@ -101,8 +105,8 @@ impl CodeCall {
     pub(crate) fn new(store: &Arc<CodeState>, host: &MiddlewareHost) -> Self {
         Self {
             store: Arc::clone(store),
-            binding: host.with_code_binding(|epoch| epoch.cloned()),
-            inspected: OnceLock::new(),
+            binding: host.with_code_binding(owned_binding),
+            read_ticket: OnceLock::new(),
             pending: OnceLock::new(),
         }
     }
@@ -126,18 +130,19 @@ impl CodeCall {
         self.checked(host, || self.store.snapshot(token))
     }
 
-    pub(crate) fn inspect(
+    /// Take the read ticket before entering the guest: both success outputs
+    /// and ordinary error diagnostics must belong to a still-live binding.
+    pub(crate) fn read(
         &self,
         host: &MiddlewareHost,
         token: &CancellationToken,
-    ) -> Result<String> {
+    ) -> Result<Arc<str>> {
         let current = self.snapshot(host, token)?;
-        let output = String::from(&*current);
         ensure!(
-            self.inspected.set(current).is_ok(),
-            "duplicate code state inspection"
+            self.read_ticket.set(Arc::clone(&current)).is_ok(),
+            "duplicate code state read"
         );
-        Ok(output)
+        Ok(current)
     }
 
     pub(crate) fn stage(
@@ -165,30 +170,30 @@ impl CodeCall {
         clean: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        if let Some(inspection) = self.inspected.get() {
-            return self.checked(host, || {
-                ensure!(
-                    Arc::ptr_eq(inspection, &self.store.snapshot(cancel)?),
-                    "code state changed during inspection; retry"
-                );
-                Ok(())
-            });
-        }
-        let Some(update) = self.pending.get() else {
+        if self.read_ticket.get().is_none() && self.pending.get().is_none() {
             return Ok(());
-        };
-        ensure!(
-            !cancel.is_cancelled(),
-            crate::error::ToolCancelled("code cancelled")
-        );
-        ensure!(clean, "code result was filtered; state not saved");
-        ensure!(
-            update
-                .deadline
-                .is_none_or(|d| tokio::time::Instant::now() < d),
-            "code timed out"
-        );
+        }
         self.checked(host, || {
+            if let Some(ticket) = self.read_ticket.get() {
+                ensure!(
+                    Arc::ptr_eq(ticket, &self.store.snapshot(cancel)?),
+                    "code state changed during execution; retry"
+                );
+            }
+            let Some(update) = self.pending.get() else {
+                return Ok(());
+            };
+            ensure!(
+                !cancel.is_cancelled(),
+                crate::error::ToolCancelled("code cancelled")
+            );
+            ensure!(clean, "code result was filtered; state not saved");
+            ensure!(
+                update
+                    .deadline
+                    .is_none_or(|d| tokio::time::Instant::now() < d),
+                "code timed out"
+            );
             self.store
                 .replace(update.previous.as_ref(), Arc::clone(&update.value), cancel)
         })

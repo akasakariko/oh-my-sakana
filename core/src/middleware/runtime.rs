@@ -647,13 +647,14 @@ impl MiddlewareHost {
             target,
             prior_edits,
             host_edit,
-            |_, _| success,
+            |_, _| false,
         )
         .await
     }
 
     /// The Code Mode transaction is optional. Finalize after all mutating
     /// hooks and host edits, but before observers see the published status.
+    /// Finalization returns true only when it replaced a rejected outcome.
     #[allow(
         clippy::too_many_arguments,
         reason = "same single-snapshot pass as reduce_tool_after"
@@ -716,25 +717,28 @@ impl MiddlewareHost {
         let truncated = edits
             .iter()
             .any(|edit| edit.edit_kind_code == ToolResultEdit::TRUNCATED);
-        let published_success = finalize(
+        let rejected = finalize(
             output,
             edits.is_empty() && audit.is_empty() && media.is_empty(),
         );
-        if success && !published_success {
+        if rejected {
             edits.push(ToolResultEdit::by_host(ToolResultEdit::REWRITTEN));
         }
-        if target == ToolResultTarget::Intermediate {
-            // Retain the fact of a rewrite, never the raw private result.
+        if rejected || target == ToolResultTarget::Intermediate {
+            // Rejected scratch data (including provisional diagnostics) never
+            // becomes a saved before/after image in a model-target audit.
             for action in &mut audit.applied {
                 action.before = None;
                 action.after = None;
             }
+        }
+        if target == ToolResultTarget::Intermediate {
             return ToolAfterResult {
                 audit: audit.into_nonempty(),
                 truncated,
             };
         }
-        let payload = tool_after_payload(call, output, &edits, media, published_success, used);
+        let payload = tool_after_payload(call, output, &edits, media, success && !rejected, used);
         for imp in &observers {
             let actions = imp
                 .invoke_one(

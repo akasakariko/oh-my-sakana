@@ -2146,22 +2146,16 @@ impl Session {
             let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
             turn.code_call.clone_from(&code_call);
             gate.bind_turn(&mut turn, shell_return.as_ref());
-            let (
-                DispatchedOutput {
-                    mut output,
-                    mut exit_code,
-                    used,
-                    images,
-                },
-                dispatch_ok,
-            ) = self
+            let (result, dispatch_ok) = self
                 .dispatch_gated_tool(&call, turn, cancel, &mut details, &mut prior_edits)
                 .await;
+            let mut output = result.output;
+            let mut exit_code = result.exit_code;
             disposition = ToolRunDisposition::from_dispatch(dispatch_ok, details.interruption);
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
             // dropped and the model is told in-band.
-            let (mut media, image_notice) = validate_tool_media(images, &mut prior_edits);
+            let (mut media, image_notice) = validate_tool_media(result.images, &mut prior_edits);
             let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
             // The host's own edits run inside the pass: after the handlers
             // that may change the result and before those that cannot, so the
@@ -2174,17 +2168,18 @@ impl Session {
                     &mut output,
                     &mut media,
                     success,
-                    &used,
+                    &result.used,
                     crate::middleware::runtime::ToolResultTarget::Model,
                     prior_edits,
                     |output| finish_tool_text(output, image_notice.as_deref(), max_bytes),
                     |output, clean| {
-                        let Some(staged) = code_call.as_ref().filter(|_| success) else {
-                            return success;
+                        let Some(staged) = code_call.as_ref() else {
+                            return false;
                         };
-                        let Err(error) = staged.settle(self.middleware_host(), clean, cancel)
+                        let Err(error) =
+                            staged.settle(self.middleware_host(), success && clean, cancel)
                         else {
-                            return success;
+                            return false;
                         };
                         let (message, code, interruption) =
                             tool_dispatch_failure(&error, max_bytes, &mut Vec::new());
@@ -2193,7 +2188,7 @@ impl Session {
                         exit_code = code;
                         details.interruption = interruption;
                         disposition = ToolRunDisposition::from_dispatch(false, interruption);
-                        false
+                        true
                     },
                 )
                 .await;
