@@ -167,6 +167,32 @@ def exercise(root, server, packages, asset):
         assert run(chosen / "oms", "--version", extra=custom).strip() == "oms " + STABLE
         assert len(list((profile / ".oms-channels-v2").glob("*/active.json"))) == 1
 
+    # A case-only spelling difference is not a collision on filesystems
+    # that actually support separate names. Probe this parent, not the OS.
+    case_target, case_config = root / "OMS-工具", root / "oms-工具"
+    case_target.mkdir()
+    same_case = case_config.exists() and case_target.samefile(case_config)
+    case_target.rmdir()
+    if not same_case:
+        custom = {"OMS_CHANNEL": "stable", "OMS_INSTALL_DIR": str(case_target),
+                  "SAKANA_HOME": str(case_config)}
+        run("/bin/sh", installer, extra=custom)
+        assert run(case_target / "oms", "--version", extra=custom).strip() == "oms " + STABLE
+        assert len(list((case_config / ".oms-channels-v2").glob("*/active.json"))) == 1
+        existing_target, existing_config = root / "OMS-预建", root / "oms-预建"
+        existing_config.mkdir(mode=0o700)
+        existing = dict(custom, OMS_INSTALL_DIR=str(existing_target), SAKANA_HOME=str(existing_config))
+        run("/bin/sh", installer, extra=existing)
+        assert run(existing_target / "oms", "--version", extra=existing).strip() == "oms " + STABLE
+    else:
+        run(bootstrap, "__managed-install-v2", "--channel", "stable", "--target", case_target,
+            extra={"SAKANA_HOME": str(case_config)}, fail=True)
+        assert not case_target.exists() and not case_config.exists()
+        other = {"OMS_CHANNEL": "stable", "OMS_INSTALL_DIR": str(case_target),
+                 "SAKANA_HOME": str(root / "config-after-case")}
+        run("/bin/sh", installer, extra=other)
+        assert run(case_target / "oms", "--version", extra=other).strip() == "oms " + STABLE
+
     # Observe normalization on the actual parent filesystem before running
     # the alias case; case-sensitive Linux need not pretend to be APFS.
     normalized, alias_name = root / "café", root / "cafe\u0301"
