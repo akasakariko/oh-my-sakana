@@ -1040,7 +1040,7 @@ mod tests {
         let repo = temp.path().canonicalize().unwrap().join("repo");
         let leaf = repo.join("packages/without-file/app");
         fs::create_dir_all(&leaf).unwrap();
-        fs::create_dir(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
         fs::write(repo.join("AGENTS.md"), "FIXTURE_ROOT").unwrap();
         fs::write(repo.join("packages/AGENTS.md"), "FIXTURE_PACKAGES").unwrap();
         fs::write(leaf.join("AGENTS.md"), "FIXTURE_LEAF").unwrap();

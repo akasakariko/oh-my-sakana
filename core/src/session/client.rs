@@ -2749,3 +2749,6 @@ mod checklist_compatibility_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod instruction_hierarchy_tests;
