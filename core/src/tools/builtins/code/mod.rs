@@ -3,6 +3,7 @@
 mod edit;
 mod reads;
 mod vm;
+mod working_data;
 
 /// Prepare and run a fixed inert VM self-test; never receives user data.
 pub fn prepare_pure_js_checker(cancels: Vec<tokio_util::sync::CancellationToken>) -> Result<()> {
@@ -69,7 +70,7 @@ impl BuiltinModule for CodeModule {
             "@std/codemode",
             "Code mode",
             "Batch read-only project queries in a fresh JavaScript sandbox.",
-            false,
+            true,
         )
     }
 
@@ -77,11 +78,13 @@ impl BuiltinModule for CodeModule {
         let spec = serde_json::from_value(json!({
             "type": "function",
             "name": "code",
-            "description": "Batch project reads and aggregate locally. Use an async JavaScript function body. await tools.read({path}) (alias read_file) gives UTF-8 text; optionally page with offset (1-based) and limit (default 32, max 48) for larger files, scanning at most 4 MiB and rejecting clipped lines; await tools.ls({path: '.', prefix: ''}) gives immediate names by optional prefix; await tools.grep({path, pattern}) gives lines containing a literal string (an empty pattern matches every actual line). All file queries reject if a filter truncated the result. Use Promise.all for independent reads or Promise.allSettled to handle failures separately. Only text(value) and return go back to you. Example: return (await Promise.all(['a','b'].map(async path => (await tools.read({path})).length))). Project-relative non-hidden paths only, no links, shell, writes, network, modules or other tools. Max 32 requests, 128 KiB/unpaged file, 5 seconds, 16 KiB output.",
+            "description": "Batch project reads and aggregate locally. Use an async JavaScript function body. await tools.read({path}) (alias read_file) gives UTF-8 text; optionally page with offset (1-based) and limit (default 32, max 48) for larger files, scanning at most 4 MiB and rejecting clipped lines; await tools.ls({path: '.', prefix: ''}) gives immediate names by optional prefix; await tools.grep({path, pattern}) gives lines containing a literal string (an empty pattern matches every actual line). All file queries reject if a filter truncated the result. Use Promise.all for independent reads or Promise.allSettled to handle failures separately. Only text(value) and return go back to you. Example: return (await Promise.all(['a','b'].map(async path => (await tools.read({path})).length))). Project-relative non-hidden paths only, no links, shell, writes, network, modules or other tools. Max 32 requests, 128 KiB/unpaged file, 5 seconds, 16 KiB output. Isolated by default. Set state to use to access one session-local mutable JSON object named state (8 KiB), or inspect/reset without code. State is not resumed or shared on permission or agent changes.",
             "parameters": {
                 "type": "object",
-                "properties": {"code": {"type": "string", "description": "JavaScript function body, up to 16 KiB."}},
-                "required": ["code"]
+                "properties": {
+                    "code": {"type": "string", "description": "JavaScript function body, up to 16 KiB; required except for inspect/reset."},
+                    "state": {"type":"string", "description":"Optional live-session JSON data operation. Omit for isolated execution.", "enum":["use","inspect","reset"]}
+                }
             }
         })).expect("valid code spec");
         vec![(
@@ -99,10 +102,21 @@ static SLOTS: Semaphore = Semaphore::const_new(4);
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Step {
-    Calls { calls: Vec<reads::Request> },
-    Done { output: String, truncated: bool },
-    Failed { error: String },
-    Write { write: edit::Proposal },
+    Calls {
+        calls: Vec<reads::Request>,
+    },
+    Done {
+        output: String,
+        truncated: bool,
+        #[serde(default)]
+        state_json: Option<String>,
+    },
+    Failed {
+        error: String,
+    },
+    Write {
+        write: edit::Proposal,
+    },
 }
 
 fn bounded(value: String, max: usize) -> String {
@@ -119,19 +133,39 @@ fn bound_output(mut value: String, max: usize, already_truncated: bool) -> Strin
 }
 
 enum Completion {
-    Read(ToolOutput),
+    Read(ToolOutput, Option<Arc<str>>),
     Write(edit::Proposal, bool),
 }
 
-async fn execute(mut args: ToolArgs, editing: bool) -> Result<ToolOutput> {
+fn script_for(args: &ToolArgs, editing: bool, working: bool) -> Result<String> {
     let source = args.args["code"]
         .as_str()
         .context("expected string argument: code")?;
     ensure!(source.len() <= LIMIT, "code source exceeds 16 KiB");
-    let script = format!(
-        "{}\nbridge.start(async (tools,text) => {{\n'use strict';\n{source}\n}}, {editing});bridge;",
-        include_str!("bridge.js")
-    );
+    let prelude = include_str!("bridge.js");
+    Ok(if working {
+        format!("{prelude}\n({{bridge, start: raw => bridge.start(async (tools,text,state) => {{\n'use strict';\n{source}\n}}, false, raw)}})")
+    } else {
+        format!("{prelude}\nbridge.start(async (tools,text) => {{\n'use strict';\n{source}\n}}, {editing});bridge;")
+    })
+}
+
+fn start_guest(vm: &mut vm::Vm<'_>, script: &str, input: Option<&str>) -> Result<u32> {
+    let handle = vm.eval_handle(script)?;
+    let Some(raw) = input else { return Ok(handle) };
+    let bridge = vm.prop(handle, "bridge")?;
+    let start = vm.prop(handle, "start")?;
+    vm.call_with_str(start, handle, raw)?;
+    Ok(bridge)
+}
+
+async fn execute(mut args: ToolArgs, editing: bool) -> Result<ToolOutput> {
+    let update = match working_data::begin(&args, editing)? {
+        working_data::Operation::Run(update) => update,
+        working_data::Operation::Reply(output) => return Ok(output),
+    };
+    let script = script_for(&args, editing, update.is_some())?;
+    let input = update.as_ref().map(|u| Arc::clone(&u.previous));
     let token = args.cancel.child_token();
     args.cancel = token.clone();
     let _guard = token.clone().drop_guard();
@@ -153,7 +187,7 @@ async fn execute(mut args: ToolArgs, editing: bool) -> Result<ToolOutput> {
         let _permit = permit;
         let runtime = tokio::runtime::Handle::current();
         vm::run(module, args.cancel.clone(), TIMEOUT, |vm| {
-            let bridge = vm.eval_handle(&script)?;
+            let bridge = start_guest(vm, &script, input.as_deref())?;
             let poll_fn = vm.prop(bridge, "poll")?;
             let settle_fn = vm.prop(bridge, "settleJson")?;
             let mut count = 0;
@@ -161,11 +195,21 @@ async fn execute(mut args: ToolArgs, editing: bool) -> Result<ToolOutput> {
                 vm.drain_jobs()?;
                 let message = vm.call_noargs_string(poll_fn, bridge)?;
                 match serde_json::from_str::<Step>(&message).context("invalid code response")? {
-                    Step::Done { output, truncated } => {
+                    Step::Done {
+                        output,
+                        truncated,
+                        state_json,
+                    } => {
                         ensure!(!editing, "expected one file proposal");
+                        let next = working_data::checked(
+                            input.is_some(),
+                            state_json,
+                            truncated || output.len() > LIMIT,
+                        )?;
                         return Ok(Completion::Read(
                             ToolOutput::text(bound_output(output, LIMIT, truncated))
                                 .with_used((count != 0).then_some(ToolCapability::FsRead)),
+                            next,
                         ));
                     }
                     Step::Write { write } => {
@@ -205,7 +249,13 @@ async fn execute(mut args: ToolArgs, editing: bool) -> Result<ToolOutput> {
         result = tokio::time::timeout_at(deadline, work) => result.context("code timed out")?,
     }??;
     match prepared {
-        Completion::Read(output) => Ok(output),
+        Completion::Read(output, next) => {
+            if let (Some(update), Some(next)) = (update, next) {
+                ensure!(tokio::time::Instant::now() < deadline, "code timed out");
+                update.stage(next, deadline)?;
+            }
+            Ok(output)
+        }
         Completion::Write(proposal, read) => edit::commit(&args, proposal, read, deadline).await,
     }
 }
@@ -215,3 +265,6 @@ mod tests;
 
 #[cfg(test)]
 mod edit_tests;
+
+#[cfg(test)]
+mod reload_tests;

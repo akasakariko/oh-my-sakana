@@ -103,8 +103,8 @@ def check(binary, server, root, mode):
         (work / ".sakana/config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
         for name, value in zip(NAMES, VALUES):
             (work / name).write_text(value)
-    if mode == "code":
-        (home / "config.toml").write_text('[runtime.tool_activation.modules]\n"@std/codemode" = true\n')
+    if mode == "plain":
+        (home / "config.toml").write_text('[runtime.tool_activation.modules]\n"@std/codemode" = false\n')
     if mode == "broken":
         (home / "traces").write_text("fixture")
     env = dict(PATH=os.defpath, HOME=str(home), SAKANA_HOME=str(home),
@@ -123,6 +123,10 @@ def check(binary, server, root, mode):
     run = subprocess.run([binary, "--no-web-search", "exec", "--json", "private-prompt: read both files"],
                          env=env, cwd=work, text=True, capture_output=True, timeout=300)
     assert run.returncode == 0 and "private-answer" in run.stdout, (mode, run.stdout, run.stderr)
+    if mode in ("plain", "code"):
+        offered = {t.get("name") for t in server.calls[0]["tools"]}
+        assert ("code" in offered) == (mode == "code"), (mode, offered)
+        assert "code_edit" not in offered, offered
     if mode == "otlp":
         check_otlp(home, server.calls, before_ns, time.time_ns())
         return
