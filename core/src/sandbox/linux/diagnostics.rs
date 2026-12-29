@@ -225,7 +225,7 @@ mod tests {
         let outside = parent.join("other-fixture.txt");
         std::fs::write(&local, "project fixture").unwrap();
         std::fs::write(&outside, "other fixture").unwrap();
-        let cat = Path::new("/bin/cat").canonicalize().unwrap();
+        let cat = crate::sandbox::diagnostic_cat_fixture(&parent);
         let required = std::env::var_os("CI").is_some();
         let first = command(&project, &cat, &[]);
         if !required && !crate::sandbox::trusted_compiler_resource(Path::new("/usr/lib")) {
@@ -278,9 +278,10 @@ mod tests {
     #[test]
     fn the_real_project_is_absent_from_the_compiler_mount_plan() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap().join("project");
+        let parent = tmp.path().canonicalize().unwrap();
+        let root = parent.join("project");
         std::fs::create_dir_all(&root).unwrap();
-        let program = Path::new("/bin/cat").canonicalize().unwrap();
+        let program = crate::sandbox::diagnostic_cat_fixture(&parent);
         let list = files(&root, &program, &[]);
         if std::env::var_os("CI").is_none()
             && !crate::sandbox::trusted_compiler_resource(Path::new("/usr/lib"))

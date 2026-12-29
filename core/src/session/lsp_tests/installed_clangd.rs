@@ -83,6 +83,36 @@ async fn installed_clangd_reports_real_c_edits_in_the_diagnostic_sandbox() {
         std::fs::read_to_string(root.join("second.c")).unwrap(),
         "#include \"value.h\"\nint another(void) { return OMS_FIXTURE_VALUE; }\n"
     );
+    check_header_edits(&s, &root, &cancel).await;
     s.lsp.as_ref().unwrap().shutdown().await;
     assert!(s.lsp.as_ref().unwrap().observer().is_none());
+}
+
+// A header edited in isolation must compile as C, with its nested dependency
+// in the private in-memory view rather than the host project filesystem.
+async fn check_header_edits(s: &Session, root: &Path, cancel: &CancellationToken) {
+    std::fs::write(root.join("z-native.h"), "#define OMS_HEADER_VALUE 17\n").unwrap();
+    let content = "#include \"z-native.h\"\nint use_c_keyword(int * restrict value) { return *value + OMS_HEADER_VALUE + oms_native_header_missing; }\n";
+    let out = dispatch(
+        s,
+        "write_file",
+        json!({"path":"a-native.h","content":content}),
+        cancel,
+    )
+    .await;
+    assert!(
+        out.contains("[LSP a-native.h: 1 new, 0 cleared]")
+            && out.contains("a-native.h:2:")
+            && out.contains("error:")
+            && out.contains("oms_native_header_missing"),
+        "{out}"
+    );
+    let out = dispatch(
+        s,
+        "edit_file",
+        json!({"file_path":"a-native.h","old_string":"oms_native_header_missing","new_string":"1"}),
+        cancel,
+    )
+    .await;
+    assert!(out.contains("[LSP a-native.h: 0 new, 1 cleared]"), "{out}");
 }

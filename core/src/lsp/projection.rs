@@ -127,9 +127,17 @@ impl Epoch {
 impl View {
     fn capture(root: &Path, policy: &Policy, changes: &Changes, epoch: Epoch) -> Result<Self> {
         let mut pending = Vec::new();
-        for (file, snapshots) in changes.sources() {
-            if let Snapshot::Text(s) = epoch.select(snapshots) {
-                references(s, file.strip_prefix(root)?, &mut pending, 0)?;
+        for (file, snapshots) in changes.targets() {
+            let relative = file.strip_prefix(root)?;
+            let snapshot = epoch.select(snapshots);
+            if file.extension().is_some_and(|ext| ext == "h") {
+                match snapshot {
+                    Snapshot::Text(_) => pending.push((relative.to_owned(), 0)),
+                    Snapshot::Missing => {}
+                    Snapshot::Unavailable => anyhow::bail!("could not admit edited header"),
+                }
+            } else if let Snapshot::Text(s) = snapshot {
+                references(s, relative, &mut pending, 0)?;
             }
         }
         let mut view = Self::default();

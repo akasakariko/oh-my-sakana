@@ -147,7 +147,7 @@ impl Diagnostics {
         cancel: &CancellationToken,
     ) -> String {
         let changes = receipt.take();
-        if changes.sources().next().is_none() {
+        if changes.targets().next().is_none() {
             return String::new();
         }
         let end = Instant::now() + self.timeout;
@@ -165,17 +165,21 @@ impl Diagnostics {
             })
             .await??;
             let mut baselines = std::collections::BTreeMap::new();
-            let has_baseline = batch.changes.sources().any(|(_, (old, new))| {
+            let has_baseline = batch.changes.targets().any(|(_, (old, new))| {
                 matches!((old, new), (Snapshot::Text(_), Snapshot::Text(_)))
             });
             let old = if has_baseline {
                 let mut old = self.activate(cancel, end, &batch.before).await?;
-                for (path, (before, after)) in batch.changes.sources() {
+                for (path, (before, after)) in batch.changes.targets() {
                     if let (Snapshot::Text(text), Snapshot::Text(_)) = (before, after) {
                         baselines.insert(
                             path.clone(),
-                            old.check(source_uri(&self.root, path)?.as_str(), text)
-                                .await?,
+                            old.check(
+                                source_uri(&self.root, path)?.as_str(),
+                                text,
+                                path.extension().is_some_and(|ext| ext == "h"),
+                            )
+                            .await?,
                         );
                     }
                 }
@@ -338,9 +342,10 @@ async fn summarize(
 ) -> Result<String> {
     let mut out = String::new();
     let mut left = MAX_NEW;
-    for (path, (before, after)) in changes.sources() {
+    for (path, (before, after)) in changes.targets() {
         let uri = source_uri(root, path)?;
         let uri = uri.as_str();
+        let header = path.extension().is_some_and(|ext| ext == "h");
         let name = label(
             path.strip_prefix(root)?
                 .to_str()
@@ -357,10 +362,12 @@ async fn summarize(
                     old.as_str(),
                 )
             } else {
-                client.close_document(uri).await?;
+                if !header {
+                    client.close_document(uri).await?;
+                }
                 (Arc::default(), "")
             };
-            let now = client.check(uri, new).await?;
+            let now = client.check(uri, new, header).await?;
             let delta = correlate::delta(previous, new, &initial, &now);
             append_new(&mut out, &name, delta, &mut left);
         } else {
@@ -371,7 +378,7 @@ async fn summarize(
             );
         }
     }
-    if changes.omitted {
+    if changes.targets_omitted() {
         out.push_str("\n[LSP: additional files not checked (per-edit limit)]");
     }
     Ok(out)

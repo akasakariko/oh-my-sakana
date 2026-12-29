@@ -9,6 +9,7 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -34,6 +35,18 @@ def run(binary, clangd):
         mixed_call("answer", "alternative", "rename declaration"),
         mixed_call("alternative", "answer", "restore declaration"),
     ]
+    # Creating a fresh C file is a positive SDK check: a missing standard
+    # header is then a NEW diagnostic, not a pre-existing invisible error.
+    sdk_c = ('#include <stdio.h>\n#include <stdlib.h>\n'
+             'int sdk_example(void) { return puts("sdk") < 0 ? EXIT_FAILURE : EXIT_SUCCESS; }\n')
+    if sys.platform == "darwin":
+        calls.extend([
+            ("write_file", {"path": "standard.c", "content": sdk_c}),
+            ("edit_file", {"file_path": "standard.c", "old_string": "EXIT_SUCCESS",
+                           "new_string": "oms_missing_sdk_value"}),
+            ("edit_file", {"file_path": "standard.c", "old_string": "oms_missing_sdk_value",
+                           "new_string": "EXIT_SUCCESS"}),
+        ])
     replies = []
 
     class Peer(BaseHTTPRequestHandler):
@@ -90,10 +103,25 @@ def run(binary, clangd):
                 or (work / "api.h").read_text() != "int answer(void);\n"):
             raise RuntimeError(f"did not complete all three edits: {replies!r}")
         observations = [r[-1] for r in replies[2:]]
-        expected = [("error:", "miss_one"), ("0 new, 1 cleared",), ("error:", "miss_two"), ("0 new, 0 cleared",),
-                    ("0 new, 1 cleared",), ("1 new, 0 cleared", "answer"), ("0 new, 1 cleared",)]
+        expected = [
+            ("[LSP demo.c: 1 new, 0 cleared]", "error:", "miss_one"),
+            ("[LSP demo.c: 0 new, 1 cleared]",),
+            ("[LSP demo.c: 1 new, 0 cleared]", "error:", "miss_two"),
+            ("[LSP demo.c: 0 new, 0 cleared]",),
+            ("[LSP demo.c: 0 new, 1 cleared]",),
+            ("[LSP demo.c: 1 new, 0 cleared]", "[LSP api.h: 0 new, 0 cleared]", "answer"),
+            ("[LSP demo.c: 0 new, 1 cleared]", "[LSP api.h: 0 new, 0 cleared]"),
+        ]
+        if sys.platform == "darwin":
+            if (work / "standard.c").read_text() != sdk_c:
+                raise RuntimeError("did not restore the standard-header fixture")
+            expected.extend([
+                ("[LSP standard.c: 0 new, 0 cleared]",),
+                ("[LSP standard.c: 1 new, 0 cleared]", "oms_missing_sdk_value"),
+                ("[LSP standard.c: 0 new, 1 cleared]",),
+            ])
         for (name, _), reply, terms in zip(calls[1:], observations, expected):
-            if not all(term in reply for term in terms):
+            if "diagnostics unavailable" in reply or not all(term in reply for term in terms):
                 raise RuntimeError(f"{name}: {reply}")
             print(f"{name}: {reply.strip()}")
 

@@ -27,6 +27,10 @@ async fn peer(mut peer: Wire, p: Arc<Probe>) -> Result<()> {
                     args["capabilities"]["textDocument"]["publishDiagnostics"]["versionSupport"],
                     true
                 );
+                assert_eq!(
+                    args["initializationOptions"]["fallbackFlags"],
+                    json!(["-x", "c"])
+                );
                 peer.send(&json!({"jsonrpc":"2.0","id":m["id"],"result":{"capabilities":{"textDocumentSync":{"openClose":true,"change":2}}}})).await?;
             }
             Some("initialized") => (),
@@ -50,6 +54,14 @@ async fn peer(mut peer: Wire, p: Arc<Probe>) -> Result<()> {
                     doc["text"].as_str().unwrap()
                 } else {
                     let old = docs.get(uri).expect("change before open");
+                    assert_eq!(args["wantDiagnostics"], true);
+                    assert_eq!(args["forceRebuild"], uri.ends_with(".h"));
+                    if uri.ends_with(".h") {
+                        assert_eq!(
+                            args["contentChanges"][0]["text"].as_str(),
+                            Some(old.as_str())
+                        );
+                    }
                     let change = &args["contentChanges"][0];
                     let (line, end) = last_position(old);
                     assert_eq!(
@@ -68,28 +80,13 @@ async fn peer(mut peer: Wire, p: Arc<Probe>) -> Result<()> {
                     p.stalled.notify_one();
                     continue;
                 }
-                if value.contains("RACE") {
+                if value.contains("RACE")
+                    || (value.contains("HEADERWAIT") && m["method"] == "textDocument/didChange")
+                {
                     p.stalled.notify_one();
                     p.resume.notified().await;
                 }
-                let mut problems = value.lines().enumerate().flat_map(|(line,text)|{
-                    ["KEEP","BAD"].into_iter().filter(move |token| text.contains(*token)).map(move |token|
-                        json!({"range":{"start":{"line":line,"character":0},"end":{"line":line,"character":1}},
-                            "severity":if token=="BAD"{1}else{2},"message":format!("found {token}")}))
-                }).collect::<Vec<_>>();
-                if uri.ends_with("/use.c")
-                    && value.contains("answer()")
-                    && !docs
-                        .iter()
-                        .any(|(u, h)| u.ends_with("/api.h") && h.contains("int answer(void);"))
-                {
-                    let line = value
-                        .lines()
-                        .position(|line| line.contains("answer()"))
-                        .unwrap();
-                    problems.push(json!({"range":{"start":{"line":line,"character":0},"end":{"line":line,"character":1}},
-                        "severity":1,"message":"undeclared function 'answer'"}));
-                }
+                let problems = fixture_problems(uri, value, &docs);
                 let bogus = json!([{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"severity":1,"message":"STALE"}]);
                 for (uri, version, ds) in [
                     (uri, Value::Null, &bogus),
@@ -108,6 +105,50 @@ async fn peer(mut peer: Wire, p: Arc<Probe>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn fixture_problems(
+    uri: &str,
+    value: &str,
+    docs: &std::collections::BTreeMap<String, String>,
+) -> Vec<Value> {
+    let mut problems = value
+        .lines()
+        .enumerate()
+        .flat_map(|(line, text)| {
+            ["KEEP","BAD"].into_iter().filter(move |token| text.contains(*token)).map(move |token|
+            json!({"range":{"start":{"line":line,"character":0},"end":{"line":line,"character":1}},
+                "severity":if token=="BAD"{1}else{2},"message":format!("found {token}")}))
+        })
+        .collect::<Vec<_>>();
+    // Simulate the earlier header's initial parse before its
+    // lexically later dependency is open. Only the post-overlay
+    // forced reparse may be used as a diagnostic baseline.
+    if uri.ends_with("/a.h")
+        && value.contains("#include \"z.h\"")
+        && !docs.keys().any(|name| name.ends_with("/z.h"))
+    {
+        problems.push(
+            json!({"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},
+            "severity":1,"code":"pp_file_not_found","message":"'z.h' file not found"}),
+        );
+    }
+    if uri.ends_with("/use.c")
+        && value.contains("answer()")
+        && !docs
+            .iter()
+            .any(|(u, h)| u.ends_with("/api.h") && h.contains("int answer(void);"))
+    {
+        let line = value
+            .lines()
+            .position(|line| line.contains("answer()"))
+            .unwrap();
+        problems.push(
+            json!({"range":{"start":{"line":line,"character":0},"end":{"line":line,"character":1}},
+            "severity":1,"message":"undeclared function 'answer'"}),
+        );
+    }
+    problems
 }
 
 fn last_position(text: &str) -> (usize, usize) {

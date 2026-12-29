@@ -210,6 +210,19 @@ pub(crate) fn diagnostic_command(root: &Path, program: &Path) -> anyhow::Result<
     macos::diagnostic_command(root, program, &secrets)
 }
 
+/// Install a harmless private fixture with a single inode name. Some Linux
+/// distributions use multicall coreutils with hard-linked installed commands.
+/// Production admission remains strict; tests must supply an eligible program.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn diagnostic_cat_fixture(parent: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+    let cat = parent.join("cat");
+    std::fs::copy("/bin/cat", &cat).unwrap();
+    let m = cat.metadata().unwrap();
+    assert!(m.is_file() && m.nlink() == 1 && m.mode() & 0o111 != 0);
+    cat
+}
+
 /// Additional installed compiler resources are implicit, unlike the explicitly
 /// selected executable. Never extend those grants into a user-writable tree.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

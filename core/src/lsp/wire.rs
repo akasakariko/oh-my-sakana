@@ -177,7 +177,15 @@ fn findings(value: &Value, text: &str) -> Result<Findings> {
 struct Document {
     end: (u32, u32),
     digest: [u8; 32],
-    diagnostics: std::sync::Arc<Findings>,
+    // Header overlay notifications sent during load_view are not a usable
+    // diagnostic baseline: referenced headers may not yet be open.
+    diagnostics: Option<std::sync::Arc<Findings>>,
+    overlay: bool,
+}
+
+fn digest(text: &str) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(text.as_bytes()).into()
 }
 
 fn end_position(text: &str) -> (u32, u32) {
@@ -208,7 +216,9 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) async fn initialize(mut wire: Wire, root: &str) -> Result<Self> {
-        wire.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":root,"capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true}}}}})).await?;
+        // clangd otherwise defaults ambiguous .h files to Objective-C++ even
+        // when the LSP languageId is c. These fixed fallback flags select C.
+        wire.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":root,"initializationOptions":{"fallbackFlags":["-x","c"]},"capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true}}}}})).await?;
         let msg = wire
             .await_message(|v| v.get("method").is_none() && v["id"] == 1)
             .await?;
@@ -249,19 +259,26 @@ impl Client {
             let version = self.version;
             self.wire.send(&json!({"jsonrpc":"2.0","method":"textDocument/didOpen",
                 "params":{"textDocument":{"uri":uri,"languageId":"c","version":version,"text":text}}})).await?;
-            self.wire
-                .await_message(|m| {
-                    m["method"] == "textDocument/publishDiagnostics"
-                        && m["params"]["uri"].as_str() == Some(uri)
-                        && m["params"]["version"].as_i64() == Some(i64::from(version))
-                })
-                .await?;
+            self.diagnostic_message(uri, version).await?;
+            self.files.insert(
+                uri.to_owned(),
+                Document {
+                    end: end_position(text),
+                    digest: digest(text),
+                    diagnostics: None,
+                    overlay: true,
+                },
+            );
         }
         self.view = view;
         Ok(())
     }
 
     pub(super) async fn close_document(&mut self, uri: &str) -> Result<()> {
+        ensure!(
+            self.files.get(uri).is_none_or(|doc| !doc.overlay),
+            "cannot close admitted header overlay"
+        );
         if self.files.remove(uri).is_some() {
             self.wire.send(&json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}})).await?;
         }
@@ -272,12 +289,21 @@ impl Client {
         &mut self,
         uri: &str,
         text: &str,
+        header: bool,
     ) -> Result<std::sync::Arc<Findings>> {
-        use sha2::{Digest as _, Sha256};
-        let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        let digest = digest(text);
         let previous = self.files.get(uri);
-        if let Some(doc) = previous.filter(|d| d.digest == digest) {
-            return Ok(std::sync::Arc::clone(&doc.diagnostics));
+        ensure!(
+            previous.is_some_and(|doc| doc.overlay) == header,
+            "header target outside admitted overlay"
+        );
+        if let Some(doc) = previous {
+            ensure!(!header || doc.digest == digest, "header epoch changed");
+            if doc.digest == digest {
+                if let Some(diagnostics) = &doc.diagnostics {
+                    return Ok(std::sync::Arc::clone(diagnostics));
+                }
+            }
         }
         self.version = self.version.checked_add(1).context("version exhausted")?;
         let version = self.version;
@@ -286,25 +312,27 @@ impl Client {
             if self.incremental {
                 change["range"] = json!({"start":{"line":0,"character":0},"end":{"line":doc.end.0,"character":doc.end.1}});
             }
-            json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":version},"contentChanges":[change]}})
+            // For a targeted header whose initial diagnostics were discarded,
+            // force a fresh version only after every header is open. clangd's
+            // forceRebuild invalidates the cached preamble, including missing
+            // includes; wantDiagnostics requires this exact version.
+            json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":version},"contentChanges":[change],"wantDiagnostics":true,"forceRebuild":header}})
         } else {
-            if self.files.len() >= MAX_OPEN {
-                if let Some(old) = self.files.keys().next().cloned() {
-                    self.close_document(&old).await?;
-                }
+            // Header overlays are fixed for this epoch and never subject to
+            // the source-document cache's eviction or MAX_OPEN capacity.
+            if self.files.values().filter(|doc| !doc.overlay).count() >= MAX_OPEN {
+                let oldest = self
+                    .files
+                    .iter()
+                    .find(|(_, doc)| !doc.overlay)
+                    .map(|(uri, _)| uri.clone())
+                    .context("missing source cache entry")?;
+                self.close_document(&oldest).await?;
             }
             json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"c","version":version,"text":text}}})
         };
         self.wire.send(&msg).await?;
-        // A versionless push is not evidence for the just-committed buffer.
-        let value = self
-            .wire
-            .await_message(|m| {
-                m["method"] == "textDocument/publishDiagnostics"
-                    && m["params"]["uri"].as_str() == Some(uri)
-                    && m["params"]["version"].as_i64() == Some(i64::from(version))
-            })
-            .await?;
+        let value = self.diagnostic_message(uri, version).await?;
         // A project-specific include mechanism/SDK outside the private view is
         // not evidence that the user's real build has a new compiler error.
         ensure!(
@@ -327,10 +355,22 @@ impl Client {
             Document {
                 end: end_position(text),
                 digest,
-                diagnostics: std::sync::Arc::clone(&result),
+                diagnostics: Some(std::sync::Arc::clone(&result)),
+                overlay: header,
             },
         );
         Ok(result)
+    }
+
+    // A versionless push is not evidence for the just-committed buffer.
+    async fn diagnostic_message(&mut self, uri: &str, version: i32) -> Result<Value> {
+        self.wire
+            .await_message(|m| {
+                m["method"] == "textDocument/publishDiagnostics"
+                    && m["params"]["uri"].as_str() == Some(uri)
+                    && m["params"]["version"].as_i64() == Some(i64::from(version))
+            })
+            .await
     }
 
     pub(super) async fn shutdown(mut self) -> Result<()> {

@@ -303,6 +303,49 @@ mod tests {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    async fn explain_cat_failure(root: &Path, cat: &Path, original: &ChildGuard) -> String {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let status = |guard: &ChildGuard| match &guard._owner {
+            Owner::Diagnostic { _guard } => _guard.fixture_status(),
+            Owner::Native { .. } => "not a diagnostic child".to_owned(),
+        };
+        let original_status = status(original);
+        // Required acceptance always uses the production /dev/null sink.
+        // Only after failure run this identical, harmless executable again
+        // with a bounded stderr capture to explain a failed native runner.
+        let (repro, stderr) = match sandbox::diagnostic_command(root, cat)
+            .and_then(|plan| darwin_diagnostic::launch_cat_fixture(&plan))
+        {
+            Ok(value) => value,
+            Err(error) => {
+                return format!("original status {original_status}; reproducer failed: {error}")
+            }
+        };
+        let ServerIo {
+            mut stdin,
+            mut stdout,
+            guard,
+        } = repro;
+        let reply = tokio::time::timeout(Duration::from_secs(2), async {
+            stdin.write_all(b"A").await?;
+            stdin.flush().await?;
+            stdout.read_u8().await
+        })
+        .await;
+        let mut bytes = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            stderr.take(4096).read_to_end(&mut bytes),
+        )
+        .await;
+        let repro_status = status(&guard);
+        format!("original status {original_status}; cat reproducer reply {reply:?}; status {repro_status}; bounded stderr: {}",
+            String::from_utf8_lossy(&bytes))
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn automatic_diagnostic_closes_ambient_fd_but_keeps_protocol_pipes() {
@@ -330,8 +373,10 @@ mod tests {
             return;
         }
         let ws = tempfile::tempdir().unwrap();
-        let root = ws.path().canonicalize().unwrap();
-        let cat = Path::new("/bin/cat").canonicalize().unwrap();
+        let parent = ws.path().canonicalize().unwrap();
+        let root = parent.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let cat = sandbox::diagnostic_cat_fixture(&parent);
         #[cfg(target_os = "linux")]
         if std::env::var_os("CI").is_none() && !developer_diagnostic_available(&root, &cat).await {
             return;
@@ -357,7 +402,15 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             stdin.write_all(b"A").await.unwrap();
             stdin.flush().await.unwrap();
-            assert_eq!(stdout.read_u8().await.unwrap(), b'A');
+            let first = stdout.read_u8().await;
+            #[cfg(target_os = "macos")]
+            if first.is_err() {
+                panic!(
+                    "cat fixture first reply {first:?}; {}",
+                    explain_cat_failure(&root, &cat, &guard).await
+                );
+            }
+            assert_eq!(first.unwrap(), b'A');
             // EOF while cat is provably alive means no copy of the extra fd
             // survived. The second reply proves this wasn't process exit.
             assert_eq!(sentinel.read(&mut [0]).await.unwrap(), 0);

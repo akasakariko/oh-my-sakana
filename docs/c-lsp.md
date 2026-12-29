@@ -12,10 +12,10 @@ Both paths must be absolute. Choose a clangd installation outside the project,
 with a single-link executable supporting clangd's open-header overlay.
 OMS doesn't install tools, search PATH, read a project-supplied launch command,
 or start a language server for another workspace or a nested agent. Leave either
-variable unset to retain ordinary behavior. Only C (`.c`) is supported here.
+variable unset to retain ordinary behavior. Only C (`.c` source files and `.h` headers) is supported here.
 
-After the first successful `write_file`, `edit_file`, or `apply_patch` on C
-source, OMS lazily starts clangd in a dedicated diagnostics sandbox. Linux
+After the first successful `write_file`, `edit_file`, or `apply_patch` on a C
+source or header, OMS lazily starts clangd in a dedicated diagnostics sandbox. Linux
 requires bubblewrap with user, PID, IPC and network namespaces and file-descriptor
 bind support; macOS requires Seatbelt. Other platforms (including Windows)
 keep the edit and report diagnostics unavailable.
@@ -28,11 +28,20 @@ a multiply-linked file, makes feedback unavailable. Changed headers start
 a fresh server epoch, so previous results cannot be reused against them. When a
 patch changes both a checked C file and a header it includes, its old source
 is compared using the old header, and the new source using the new header.
+Edited headers are checked directly too, using fresh versioned diagnostics
+after the epoch's complete header overlay is installed. Their initial
+open-buffer diagnostics are not counted as evidence.
 Only the compiler and narrowly named trusted installed headers/libraries are
 exposed; the server has no host network, shell session services or filesystem writes.
 Project compilation databases, clangd configuration, query drivers and plugins
-are not enabled. This first C path uses clangd's default C flags; custom build
-flags and SDKs outside the granted toolchain are not discovered.
+are not enabled. This first C path uses clangd's default flags with C language
+explicitly selected. On macOS, standard C headers are supported when the pinned
+clangd is in an installed, canonical, root-controlled XcodeDefault.xctoolchain
+or CommandLineTools layout. The sibling MacOSX.sdk must resolve within its
+SDKs directory, and only trusted SDK include files and SDKSettings.json are
+admitted. Unsupported or mutable installations are unavailable; there is no
+ambient SDKROOT, active SDK auto-discovery, project SDK grant, or arbitrary
+framework/library grant. Custom build flags and other SDKs are not discovered.
 The process is reused for that session only and ends when the session closes.
 The result compares diagnostics on the previous contents with the newly
 committed contents. Existing findings are paired one-to-one across unchanged

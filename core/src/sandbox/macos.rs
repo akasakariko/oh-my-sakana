@@ -3,6 +3,8 @@
 
 use std::fmt::Write;
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{collections::BTreeSet, path::PathBuf};
 
 use tokio::process::Command;
 
@@ -29,6 +31,7 @@ pub struct DiagnosticCommand {
     pub(crate) profile: String,
     pub(crate) program: std::path::PathBuf,
     pub(crate) cwd: std::path::PathBuf,
+    pub(crate) sdk: Option<PathBuf>,
 }
 
 /// The interactive shell intentionally can read most system files and contact
@@ -39,11 +42,183 @@ pub(super) fn diagnostic_command(
     program: &Path,
     secrets: &[std::path::PathBuf],
 ) -> anyhow::Result<DiagnosticCommand> {
+    let sdk = installed_sdk(root, program, secrets)?;
     Ok(DiagnosticCommand {
-        profile: diagnostic_profile(root, program, secrets)?,
+        profile: diagnostic_profile(root, program, secrets, sdk.as_deref())?,
         program: program.to_owned(),
-        cwd: std::path::PathBuf::from("/"),
+        cwd: PathBuf::from("/"),
+        sdk,
     })
+}
+
+/// Recognize the Apple-installed layout relative to the explicitly selected
+/// clangd, not the active Xcode selection, PATH or caller's SDKROOT.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sdk_directory(program: &Path) -> Option<PathBuf> {
+    if !program.ends_with("usr/bin/clangd") || !program.is_absolute() {
+        return None;
+    }
+    let installation = program.parent()?.parent()?.parent()?;
+    if installation.file_name()?.to_str()? == "CommandLineTools" {
+        return Some(installation.join("SDKs"));
+    }
+    if installation.file_name()?.to_str()? != "XcodeDefault.xctoolchain" {
+        return None;
+    }
+    let developer = installation.parent()?.parent()?;
+    if !developer.ends_with("Contents/Developer")
+        || installation.parent()?.file_name()?.to_str()? != "Toolchains"
+    {
+        return None;
+    }
+    let app = developer.parent()?.parent()?;
+    let name = app.file_name()?.to_str()?;
+    let suffix = name.strip_prefix("Xcode")?.strip_suffix(".app")?;
+    if !suffix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return None;
+    }
+    Some(developer.join("Platforms/MacOSX.platform/Developer/SDKs"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn macos_sdk_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("MacOSX")?.strip_suffix(".sdk"))
+        .is_some_and(|version| {
+            version.is_empty()
+                || version
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// The added subpath is read-only and installed. Verify the actual directory
+/// tree as well as its ancestors, so an untrusted writable descendant cannot
+/// supply a file. Symlink entries do not grant their targets: the Seatbelt
+/// profile names only the canonical include subtree.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sdk_headers_trusted(include: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if !include.canonicalize().is_ok_and(|p| p == include)
+        || !include.is_dir()
+        || !super::trusted_compiler_resource(include)
+    {
+        return false;
+    }
+    let mut stack = vec![(include.to_owned(), 0)];
+    let mut count = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 32 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for item in entries {
+            count += 1;
+            if count > 32_768 {
+                return false;
+            }
+            let Ok(item) = item else { return false };
+            let path = item.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if meta.uid() != 0 {
+                return false;
+            }
+            if meta.file_type().is_symlink() {
+                // Never traverse through a directory alias. Canonical target
+                // permissions still govern any link resolving outside this
+                // subtree, and in-tree targets are checked in this walk.
+                continue;
+            }
+            if meta.mode() & 0o022 != 0 {
+                return false;
+            }
+            if meta.is_dir() {
+                stack.push((path, depth + 1));
+            } else if !meta.is_file() || meta.nlink() != 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn installed_sdk(
+    root: &Path,
+    program: &Path,
+    secrets: &[PathBuf],
+) -> anyhow::Result<Option<PathBuf>> {
+    use anyhow::{ensure, Context as _};
+    let Some(base) = sdk_directory(program) else {
+        return Ok(None);
+    };
+    ensure!(
+        super::trusted_compiler_resource(program)
+            && base.canonicalize().is_ok_and(|p| p == base)
+            && super::trusted_compiler_resource(&base),
+        "untrusted installed Apple toolchain"
+    );
+    // The normal SDK alias may be a symlink to a versioned directory, but
+    // resolve it once and require the actual object under this very SDKs dir.
+    let sdk = base
+        .join("MacOSX.sdk")
+        .canonicalize()
+        .context("installed MacOSX SDK unavailable")?;
+    ensure!(
+        sdk.parent() == Some(base.as_path())
+            && macos_sdk_name(&sdk)
+            && sdk.is_dir()
+            && super::trusted_compiler_resource(&sdk),
+        "untrusted installed MacOSX SDK"
+    );
+    let include = sdk.join("usr/include");
+    let settings = sdk.join("SDKSettings.json");
+    let intersects = |a: &Path, b: &Path| {
+        let a = crate::policy::name_folded(a);
+        let b = crate::policy::name_folded(b);
+        a.starts_with(&b) || b.starts_with(&a)
+    };
+    ensure!(
+        [&include, &settings]
+            .into_iter()
+            .all(|p| !intersects(p, root) && !secrets.iter().any(|s| intersects(p, s))),
+        "installed MacOSX SDK intersects a reserved location"
+    );
+    ensure!(
+        sdk_headers_trusted(&include),
+        "untrusted installed SDK headers"
+    );
+    // Read only the named SDK descriptor Clang uses for platform inference.
+    use std::os::unix::fs::MetadataExt as _;
+    ensure!(
+        settings.canonicalize().is_ok_and(|p| p == settings)
+            && super::trusted_compiler_resource(&settings)
+            && settings
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.nlink() == 1),
+        "untrusted installed SDK settings"
+    );
+    Ok(Some(sdk))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_path(path: &Path) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        path.is_absolute()
+            && path
+                .to_str()
+                .is_some_and(|s| !s.chars().any(char::is_control)),
+        "unsupported diagnostics path"
+    );
+    Ok(sbpl_string(path))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -51,61 +226,20 @@ fn diagnostic_profile(
     root: &Path,
     program: &Path,
     secrets: &[std::path::PathBuf],
+    sdk: Option<&Path>,
 ) -> anyhow::Result<String> {
-    use anyhow::{ensure, Context as _};
+    use anyhow::Context as _;
     let mut p = String::from("(version 1)\n(deny default)\n(allow sysctl-read)\n(allow process-info* (target self))\n(allow signal (target self))\n");
-    let at = |path: &Path| -> anyhow::Result<String> {
-        ensure!(
-            path.is_absolute()
-                && path
-                    .to_str()
-                    .is_some_and(|s| !s.chars().any(char::is_control)),
-            "unsupported diagnostics path"
-        );
-        Ok(sbpl_string(path))
-    };
     let _ = root; // The live project is never exposed to the server.
-    let exe = at(program)?;
+    let exe = diagnostic_path(program)?;
     let _ = writeln!(
         p,
         "(allow process-exec file-read* file-map-executable (literal {exe}))"
     );
     // Traverse only known ancestors. No unrestricted filesystem reads, shell
     // execution, file writes, pasteboard/keychain services, or network grants.
-    {
-        for dir in program.ancestors().skip(1) {
-            let _ = writeln!(p, "(allow file-read-metadata (literal {}))", at(dir)?);
-        }
-    }
-    for dir in [
-        "/usr/lib/system",
-        "/System/Library/dyld",
-        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
-        "/System/Library/Frameworks/CoreFoundation.framework",
-        "/System/Library/Frameworks/Foundation.framework",
-    ] {
-        let _ = writeln!(
-            p,
-            "(allow file-read* file-map-executable (subpath {}))",
-            at(Path::new(dir))?
-        );
-    }
-    for name in [
-        "dyld",
-        "libSystem.B.dylib",
-        "libc++.1.dylib",
-        "libc++abi.dylib",
-        "libz.1.dylib",
-        "libobjc.A.dylib",
-        "libxml2.2.dylib",
-    ] {
-        let location = std::path::PathBuf::from("/usr/lib").join(name);
-        let _ = writeln!(
-            p,
-            "(allow file-read* file-map-executable (literal {}))",
-            at(&location)?
-        );
-    }
+    let mut metadata: BTreeSet<PathBuf> = program.ancestors().skip(1).map(Path::to_owned).collect();
+    diagnostic_system_runtime(&mut p, &mut metadata)?;
     let prefix = program
         .parent()
         .and_then(Path::parent)
@@ -125,10 +259,11 @@ fn diagnostic_profile(
         if !super::trusted_compiler_resource(&location) {
             continue;
         }
+        metadata.extend(location.ancestors().skip(1).map(Path::to_owned));
         let _ = writeln!(
             p,
             "(allow file-read* file-map-executable (literal {}))",
-            at(&location)?
+            diagnostic_path(&location)?
         );
     }
     if let Ok(entries) = std::fs::read_dir(lib.join("clang")) {
@@ -142,18 +277,87 @@ fn diagnostic_profile(
             if super::trusted_compiler_resource(&headers)
                 && headers.canonicalize().is_ok_and(|s| s == headers)
             {
-                let _ = writeln!(p, "(allow file-read* (subpath {}))", at(&headers)?);
+                metadata.extend(headers.ancestors().map(Path::to_owned));
+                let _ = writeln!(
+                    p,
+                    "(allow file-read* (subpath {}))",
+                    diagnostic_path(&headers)?
+                );
             }
         }
+    }
+    if let Some(sdk) = sdk {
+        let include = sdk.join("usr/include");
+        let settings = sdk.join("SDKSettings.json");
+        metadata.extend(include.ancestors().map(Path::to_owned));
+        let _ = writeln!(
+            p,
+            "(allow file-read* (subpath {}))",
+            diagnostic_path(&include)?
+        );
+        let _ = writeln!(
+            p,
+            "(allow file-read* (literal {}))",
+            diagnostic_path(&settings)?
+        );
+    }
+    // Dyld and Clang stat known ancestor directories while resolving
+    // already-granted resources. Metadata only, never directory contents.
+    for dir in metadata {
+        let _ = writeln!(
+            p,
+            "(allow file-read-metadata (literal {}))",
+            diagnostic_path(&dir)?
+        );
     }
     for secret in secrets {
         let _ = writeln!(
             p,
             "(deny file-read* file-map-executable (subpath {}))",
-            at(secret)?
+            diagnostic_path(secret)?
         );
     }
     Ok(p)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_system_runtime(
+    p: &mut String,
+    metadata: &mut BTreeSet<PathBuf>,
+) -> anyhow::Result<()> {
+    for dir in [
+        "/usr/lib/system",
+        "/System/Library/dyld",
+        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+        "/System/Library/Frameworks/CoreFoundation.framework",
+        "/System/Library/Frameworks/Foundation.framework",
+    ] {
+        let dir = Path::new(dir);
+        metadata.extend(dir.ancestors().map(Path::to_owned));
+        let _ = writeln!(
+            p,
+            "(allow file-read* file-map-executable (subpath {}))",
+            diagnostic_path(dir)?
+        );
+    }
+    for name in [
+        "dyld",
+        "libSystem.B.dylib",
+        "libc++.1.dylib",
+        "libc++abi.dylib",
+        "libz.1.dylib",
+        "libobjc.A.dylib",
+        "libxml2.2.dylib",
+    ] {
+        let location = PathBuf::from("/usr/lib").join(name);
+        metadata.extend(location.ancestors().skip(1).map(Path::to_owned));
+        let _ = writeln!(
+            p,
+            "(allow file-read* file-map-executable (literal {}))",
+            diagnostic_path(&location)?
+        );
+    }
+    Ok(())
 }
 
 /// The Seatbelt profile enforcing `policy`.
@@ -266,7 +470,7 @@ mod tests {
         let workspace = Path::new("/project/c");
         let clangd = Path::new("/tool/clang/bin/clangd");
         let protected = std::path::PathBuf::from("/private/reserved");
-        let p = diagnostic_profile(workspace, clangd, &[protected]).unwrap();
+        let p = diagnostic_profile(workspace, clangd, &[protected], None).unwrap();
         assert!(p.contains("(deny default)") && !p.contains("/project/c"));
         assert!(
             !p.contains("(allow default)")
@@ -277,6 +481,81 @@ mod tests {
         assert!(
             p.ends_with("(deny file-read* file-map-executable (subpath \"/private/reserved\"))\n")
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn diagnostic_sdk_layout_is_relative_to_the_pinned_apple_binary() {
+        let clt = Path::new("/Library/Developer/CommandLineTools");
+        assert_eq!(
+            sdk_directory(&clt.join("usr/bin/clangd")),
+            Some(clt.join("SDKs"))
+        );
+        let developer = Path::new("/Applications/Xcode_26.6.app/Contents/Developer");
+        assert_eq!(
+            sdk_directory(&developer.join("Toolchains/XcodeDefault.xctoolchain/usr/bin/clangd")),
+            Some(developer.join("Platforms/MacOSX.platform/Developer/SDKs"))
+        );
+        for p in [
+            "/usr/bin/clangd", "/opt/llvm/bin/clangd", "/opt/CommandLineTools/bin/clangd",
+            "/Applications/Anything.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clangd",
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/Other.xctoolchain/usr/bin/clangd",
+        ] {
+            assert!(sdk_directory(Path::new(p)).is_none(), "{p}");
+        }
+        for name in ["MacOSX.sdk", "MacOSX26.sdk", "MacOSX26.6.sdk"] {
+            assert!(macos_sdk_name(Path::new(name)));
+        }
+        for name in [
+            "iPhoneOS.sdk",
+            "MacOSX..sdk",
+            "MacOSX26beta.sdk",
+            "MacOSX26..6.sdk",
+        ] {
+            assert!(!macos_sdk_name(Path::new(name)));
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let fabricated = root.join("CommandLineTools/usr/bin/clangd");
+        assert!(installed_sdk(&root, &fabricated, &[]).is_err());
+        assert!(installed_sdk(&root, Path::new("/opt/llvm/bin/clangd"), &[])
+            .unwrap()
+            .is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn diagnostic_sdk_profile_never_grants_the_sdk_or_toolchain_tree() {
+        let developer = Path::new("/Applications/Xcode.app/Contents/Developer");
+        let sdk = developer.join("Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.6.sdk");
+        let program = developer.join("Toolchains/XcodeDefault.xctoolchain/usr/bin/clangd");
+        let root = Path::new("/selected/project");
+        let secret = PathBuf::from("/private/protected");
+        let p =
+            diagnostic_profile(root, &program, std::slice::from_ref(&secret), Some(&sdk)).unwrap();
+        let include = sbpl_string(&sdk.join("usr/include"));
+        let settings = sbpl_string(&sdk.join("SDKSettings.json"));
+        assert!(p.contains(&format!("(allow file-read* (subpath {include}))")));
+        assert!(p.contains(&format!("(allow file-read* (literal {settings}))")));
+        for path in [&sdk, developer, Path::new("/Applications")] {
+            let at = sbpl_string(path);
+            assert!(p.contains(&format!("(allow file-read-metadata (literal {at}))")));
+            assert!(!p.contains(&format!("(allow file-read* (subpath {at}))")));
+            assert!(!p.contains(&format!(
+                "(allow file-read* file-map-executable (subpath {at}))"
+            )));
+        }
+        assert!(
+            !p.contains("xcrun")
+                && !p.contains("(allow network")
+                && !p.contains("(allow file-write")
+                && !p.contains("(allow mach-lookup")
+        );
+        assert!(!p.contains("/selected/project"));
+        assert!(p.ends_with(&format!(
+            "(deny file-read* file-map-executable (subpath {}))\n",
+            sbpl_string(&secret)
+        )));
     }
 
     #[test]

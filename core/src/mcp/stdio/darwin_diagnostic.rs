@@ -14,12 +14,36 @@ use super::{ChildGuard, Owner, ServerIo};
 use crate::sandbox::DiagnosticCommand;
 
 pub(super) fn launch(plan: &DiagnosticCommand, args: &[String]) -> Result<ServerIo> {
+    launch_with_stderr(plan, args, None)
+}
+
+/// Keep the same executable, profile and descriptor admission as production.
+/// Only an inert synthetic cat may use this bounded test feedback path.
+#[cfg(test)]
+pub(super) fn launch_cat_fixture(plan: &DiagnosticCommand) -> Result<(ServerIo, Receiver)> {
+    ensure!(
+        plan.program.file_name() == Some(std::ffi::OsStr::new("cat")),
+        "not the cat fixture"
+    );
+    let (read, write) = io::pipe()?;
+    let read = Receiver::from_owned_fd(read.into())?;
+    let io = launch_with_stderr(plan, &[], Some(&write))?;
+    Ok((io, read))
+}
+
+fn launch_with_stderr(
+    plan: &DiagnosticCommand,
+    args: &[String],
+    fixture_stderr: Option<&io::PipeWriter>,
+) -> Result<ServerIo> {
     let (read, input) = io::pipe()?;
     let (output, write) = io::pipe()?;
     // No file action may overwrite a later action's source, even when the
     // host started with a missing standard descriptor.
     ensure!(
-        read.as_raw_fd() > 2 && write.as_raw_fd() > 2,
+        read.as_raw_fd() > 2
+            && write.as_raw_fd() > 2
+            && fixture_stderr.is_none_or(|fd| fd.as_raw_fd() > 2),
         "invalid diagnostic pipes"
     );
     let input = Sender::from_owned_fd(input.into())?;
@@ -39,35 +63,28 @@ pub(super) fn launch(plan: &DiagnosticCommand, args: &[String]) -> Result<Server
         .map(|a| a.as_ptr().cast_mut())
         .chain(std::iter::once(ptr::null_mut()))
         .collect();
+    // The sole optional environment entry was derived from the validated
+    // pinned Apple installation. In particular never inherit SDKROOT, PATH,
+    // DEVELOPER_DIR or other caller variables into sandbox-exec or clangd.
+    let sdk = plan
+        .sdk
+        .as_ref()
+        .map(|sdk| {
+            let mut value = b"SDKROOT=".to_vec();
+            value.extend_from_slice(sdk.as_os_str().as_bytes());
+            CString::new(value)
+        })
+        .transpose()?;
+    let envp = [
+        sdk.as_ref()
+            .map_or(ptr::null_mut(), |s| s.as_ptr().cast_mut()),
+        ptr::null_mut(),
+    ];
     let cwd = CString::new(plan.cwd.as_os_str().as_bytes())?;
-    let mut actions = ptr::null_mut();
+    let actions = pipe_actions(&cwd, &read, &write, fixture_stderr)?;
     // SAFETY: these APIs run in the parent. Owned fds, C strings, opaque
     // objects and the null-terminated argv/envp stay live throughout spawn.
     let mut child = unsafe {
-        status(libc::posix_spawn_file_actions_init(&mut actions))?;
-        let mut actions = Actions(actions);
-        status(libc::posix_spawn_file_actions_addchdir_np(
-            &mut actions.0,
-            cwd.as_ptr(),
-        ))?;
-        status(libc::posix_spawn_file_actions_adddup2(
-            &mut actions.0,
-            read.as_raw_fd(),
-            0,
-        ))?;
-        status(libc::posix_spawn_file_actions_adddup2(
-            &mut actions.0,
-            write.as_raw_fd(),
-            1,
-        ))?;
-        status(libc::posix_spawn_file_actions_addopen(
-            &mut actions.0,
-            2,
-            c"/dev/null".as_ptr(),
-            libc::O_WRONLY,
-            0,
-        ))?;
-
         let mut attr = ptr::null_mut();
         status(libc::posix_spawnattr_init(&mut attr))?;
         let mut attr = Attributes(attr);
@@ -94,7 +111,7 @@ pub(super) fn launch(plan: &DiagnosticCommand, args: &[String]) -> Result<Server
             &actions.0,
             &attr.0,
             ptrs.as_ptr(),
-            [ptr::null_mut()].as_ptr(),
+            envp.as_ptr(),
         ))?;
         Child {
             pid,
@@ -115,6 +132,53 @@ pub(super) fn launch(plan: &DiagnosticCommand, args: &[String]) -> Result<Server
             _owner: Owner::Diagnostic { _guard: child },
         },
     })
+}
+
+/// Construct all fd actions with live, owned sources. Darwin marks only the
+/// three destination descriptors as explicitly inherited when spawning.
+fn pipe_actions(
+    cwd: &std::ffi::CStr,
+    read: &io::PipeReader,
+    write: &io::PipeWriter,
+    fixture_stderr: Option<&io::PipeWriter>,
+) -> Result<Actions> {
+    let mut actions = ptr::null_mut();
+    // SAFETY: runs in the parent, not after fork; CStr and sources are alive
+    // and remain owned by the caller until the file actions execute.
+    unsafe {
+        status(libc::posix_spawn_file_actions_init(&mut actions))?;
+        let mut actions = Actions(actions);
+        status(libc::posix_spawn_file_actions_addchdir_np(
+            &mut actions.0,
+            cwd.as_ptr(),
+        ))?;
+        status(libc::posix_spawn_file_actions_adddup2(
+            &mut actions.0,
+            read.as_raw_fd(),
+            0,
+        ))?;
+        status(libc::posix_spawn_file_actions_adddup2(
+            &mut actions.0,
+            write.as_raw_fd(),
+            1,
+        ))?;
+        if let Some(fixture) = fixture_stderr {
+            status(libc::posix_spawn_file_actions_adddup2(
+                &mut actions.0,
+                fixture.as_raw_fd(),
+                2,
+            ))?;
+        } else {
+            status(libc::posix_spawn_file_actions_addopen(
+                &mut actions.0,
+                2,
+                c"/dev/null".as_ptr(),
+                libc::O_WRONLY,
+                0,
+            ))?;
+        }
+        Ok(actions)
+    }
 }
 
 fn status(error: libc::c_int) -> io::Result<()> {
@@ -146,6 +210,32 @@ pub(super) struct Child {
     pid: libc::pid_t,
     session: bool,
 }
+#[cfg(test)]
+impl Child {
+    pub(super) fn fixture_status(&self) -> String {
+        // SAFETY: a zeroed siginfo_t is writable, and WNOWAIT keeps the child
+        // unreaped so the guard retains exclusive ownership of its pid.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                self.pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) != 0
+            {
+                return io::Error::last_os_error().to_string();
+            }
+            format!(
+                "pid={}, si_code={}, si_status={}",
+                info.si_pid(),
+                info.si_code,
+                info.si_status()
+            )
+        }
+    }
+}
+
 impl Drop for Child {
     fn drop(&mut self) {
         let pid = self.pid;

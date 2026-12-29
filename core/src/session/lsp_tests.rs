@@ -574,7 +574,8 @@ async fn a_mixed_source_header_patch_compares_both_real_epochs_and_reports_the_r
     ] {
         let patch = format!("*** Begin Patch\n*** Update File: api.h\n@@\n-int {before}(void);\n+int {after}(void);\n*** Update File: use.c\n@@\n-{line}\n+{comment}\n+{line}\n*** End Patch", line = "int run(void) {return answer();}");
         let out = dispatch(&s, "apply_patch", json!({"input":patch}), &cancel).await;
-        assert!(out.contains(expected), "{out}");
+        assert!(out.contains(&format!("[LSP use.c: {expected}]")), "{out}");
+        assert!(out.contains("[LSP api.h: 0 new, 0 cleared]"), "{out}");
         assert_eq!(
             out.contains("error: undeclared function 'answer'"),
             before == "answer",
@@ -582,4 +583,160 @@ async fn a_mixed_source_header_patch_compares_both_real_epochs_and_reports_the_r
         );
     }
     assert_eq!(probe.launches.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn edited_header_standalone_reports_its_own_occurrences_after_all_dependencies_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("z.h"), "int helper(void);\n").unwrap();
+    let (s, p) = session(&root, false, Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    let content = "#include \"z.h\"\nint first; // BAD\nint second; // BAD\n";
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"a.h","content":content}),
+        &cancel,
+    )
+    .await;
+    assert!(
+        out.contains("[LSP a.h: 2 new, 0 cleared]")
+            && out.contains("a.h:2:1-2:2 error: found BAD")
+            && out.contains("a.h:3:1-3:2 error: found BAD")
+            && !out.contains("file not found")
+            && !out.contains("STALE"),
+        "{out}"
+    );
+    // Initial diagnostics of a.h must be ignored; z.h is opened before
+    // the second, exact-content a.h diagnostic request.
+    let received = p.received.lock().unwrap().clone();
+    assert_eq!(received.len(), 3);
+    assert!(
+        received[0].0.ends_with("/a.h")
+            && received[1].0.ends_with("/z.h")
+            && received[2].0.ends_with("/a.h")
+    );
+    assert_eq!(received[0].1, received[2].1);
+    let out = dispatch(
+        &s,
+        "edit_file",
+        json!({"file_path":"a.h","old_string":"int first; // BAD","new_string":"int first;"}),
+        &cancel,
+    )
+    .await;
+    assert!(
+        out.contains("[LSP a.h: 0 new, 1 cleared]") && !out.contains("STALE"),
+        "{out}"
+    );
+    assert_eq!(p.launches.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn mixed_new_header_and_source_preserve_same_range_occurrences_and_required_overlay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, _) = session(&root, false, Duration::from_secs(5));
+    // api.h is alphabetically first. A prior Missing header must not be
+    // closed after its admission; otherwise use.c loses answer().
+    let patch = "*** Begin Patch\n*** Add File: api.h\n+int answer(void); // BAD\n*** Add File: use.c\n+#include \"api.h\" // BAD\n+int run(void) {return answer();}\n*** End Patch";
+    let out = dispatch(
+        &s,
+        "apply_patch",
+        json!({"input":patch}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        out.contains("[LSP api.h: 1 new, 0 cleared]")
+            && out.contains("api.h:1:1-1:2 error: found BAD")
+            && out.contains("[LSP use.c: 1 new, 0 cleared]")
+            && out.contains("use.c:1:1-1:2 error: found BAD")
+            && !out.contains("undeclared function")
+            && !out.contains("STALE"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn header_reparse_dependency_race_and_unsupported_include_leave_edits_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("z.h"), "int trusted(void);\n").unwrap();
+    let (s, p) = session(&root, false, Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    let unsupported = "#include UNSUPPORTED_MACRO\nint a; // BAD\n";
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"macro.h","content":unsupported}),
+        &cancel,
+    )
+    .await;
+    assert!(
+        out.contains("LSP diagnostics unavailable")
+            && out.contains("bounded compiler view")
+            && !out.contains("found BAD"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("macro.h")).unwrap(),
+        unsupported
+    );
+    assert_eq!(p.launches.load(Ordering::SeqCst), 0);
+
+    let content = "#include \"z.h\"\nint target; // HEADERWAIT BAD\n";
+    let edit = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"a.h","content":content}),
+        &cancel,
+    );
+    let race = async {
+        tokio::time::timeout(Duration::from_secs(3), p.stalled.notified())
+            .await
+            .unwrap();
+        std::fs::write(root.join("z.h"), "int changed(void);\n").unwrap();
+        p.resume.notify_one();
+    };
+    let (out, ()) = tokio::join!(edit, race);
+    assert!(
+        out.contains("source or header changed during diagnostics")
+            && out.contains("edit kept")
+            && !out.contains("found BAD"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("a.h")).unwrap(), content);
+}
+
+#[tokio::test]
+async fn header_and_source_share_the_eight_file_and_row_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, _) = session(&root, false, Duration::from_secs(5));
+    let mut patch = String::from("*** Begin Patch\n");
+    for n in 0..9 {
+        let extension = if n % 2 == 0 { "h" } else { "c" };
+        use std::fmt::Write as _;
+        writeln!(&mut patch, "*** Add File: {n}.{extension}\n+int a; // BAD").unwrap();
+    }
+    patch.push_str("*** End Patch");
+    let out = dispatch(
+        &s,
+        "apply_patch",
+        json!({"input":patch}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(out.matches("error: found BAD").count(), 8, "{out}");
+    assert!(
+        out.contains("additional files not checked (per-edit limit)") && !out.contains("[LSP 8.h:"),
+        "{out}"
+    );
+    for path in ["0.h", "1.c", "2.h", "3.c", "4.h", "5.c", "6.h", "7.c"] {
+        assert!(
+            out.contains(&format!("[LSP {path}: 1 new, 0 cleared]")),
+            "{out}"
+        );
+    }
 }

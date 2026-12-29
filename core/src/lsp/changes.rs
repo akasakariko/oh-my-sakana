@@ -121,6 +121,10 @@ impl Observer {
         }
         let file = crate::pathutils::resolve_symlinks(path)?;
         if !file.starts_with(self.root.as_ref())
+            || !matches!(
+                file.extension().and_then(|ext| ext.to_str()),
+                Some("c" | "h")
+            )
             || !policy.check_read(&file)
             || !policy.check_write(&file)
         {
@@ -172,9 +176,14 @@ impl Changes {
             || self.files.keys().filter(|p| p.extension() == ext).count() < limit
     }
 
-    pub(super) fn sources(&self) -> impl Iterator<Item = (&PathBuf, &(Snapshot, Snapshot))> {
-        self.files
-            .iter()
-            .filter(|(path, _)| path.extension().is_some_and(|ext| ext == "c"))
+    /// Report at most eight edited C documents in total. Keep the independent
+    /// header receipt bound so an omitted report target's header can still
+    /// supply before/after dependency snapshots for an admitted target.
+    pub(super) fn targets(&self) -> impl Iterator<Item = (&PathBuf, &(Snapshot, Snapshot))> {
+        self.files.iter().take(FILES_PER_CALL)
+    }
+
+    pub(super) fn targets_omitted(&self) -> bool {
+        self.omitted || self.files.len() > FILES_PER_CALL
     }
 }
