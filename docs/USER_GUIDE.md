@@ -690,8 +690,9 @@ Use `{"state":"inspect"}` to return the JSON or `{"state":"reset"}` to clear it;
 neither takes code. The slot exists only in this live session and is cleared on
 agent/permission rebind or session end. A live middleware registration, reload,
 or parameter refresh invalidates the slot and already-running state operations. Resume, fork, and other sessions start
-empty. Explicitly returned or inspected values, like any tool output, can enter
-the conversation history; reset does not erase earlier messages. Failed or
+empty. A stateful nested call audits which middleware action ran, not the raw
+input or output it changed. Normal tool arguments and explicitly returned or
+inspected values can enter conversation history; reset does not erase them. Failed or
 cancelled scripts, oversized state, or filtered/truncated results do not commit. Overlapping stateful calls use the same snapshot only until
 one commits or resets; the other returns a conflict and may be retried.
 `code_edit` never receives this slot.

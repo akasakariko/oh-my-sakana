@@ -145,6 +145,10 @@ impl CodeCall {
         Ok(current)
     }
 
+    pub(crate) fn has_read_ticket(&self) -> bool {
+        self.read_ticket.get().is_some()
+    }
+
     pub(crate) fn stage(
         &self,
         previous: Option<Arc<str>>,
@@ -212,19 +216,34 @@ mod tests {
     async fn reset_race_cancel_and_permission_rebind_reject_old_completions() {
         let root = tempfile::tempdir().unwrap();
         let profile = |policy| {
-            Arc::new(AgentState::new(LlmClient::new_null(), root.path()).with_policy(policy))
+            Arc::new(
+                AgentState::new(LlmClient::new_null(), root.path())
+                    .with_policy(policy)
+                    .with_middleware_activation_config(
+                        crate::project_config::MiddlewareActivation {
+                            // This test exercises explicit rebind. Independently tested live
+                            // registry reloads in unrelated libtests must not race its setup.
+                            enabled: false,
+                            ..Default::default()
+                        },
+                    ),
+            )
         };
         let first = Session::new("state-rebind", profile(Policy::full_access()));
         let data = &first.code_state;
         let token = CancellationToken::new();
-        let original = data.snapshot(&token).unwrap();
+        let original = CodeCall::new(data, first.middleware_host())
+            .read(first.middleware_host(), &token)
+            .unwrap();
         data.replace(None, Arc::from("{}"), &token).unwrap();
         assert!(data
             .replace(Some(&original), Arc::from("{}"), &token)
             .is_err());
-        let current = data.snapshot(&token).unwrap();
-        data.replace(Some(&current), Arc::from(r#"{"a":1}"#), &token)
+        let seed = CodeCall::new(data, first.middleware_host());
+        let current = seed.read(first.middleware_host(), &token).unwrap();
+        seed.stage(Some(Arc::clone(&current)), Arc::from(r#"{"a":1}"#), None)
             .unwrap();
+        seed.settle(first.middleware_host(), true, &token).unwrap();
         assert!(data
             .replace(Some(&current), Arc::from("{}"), &token)
             .is_err());
@@ -239,9 +258,10 @@ mod tests {
             (true, false, true),
         ] {
             let pending = CodeCall::new(data, first.middleware_host());
+            let before = pending.read(first.middleware_host(), &token).unwrap();
             pending
                 .stage(
-                    Some(Arc::clone(&late)),
+                    Some(before),
                     Arc::from("{}"),
                     expired.then(tokio::time::Instant::now),
                 )

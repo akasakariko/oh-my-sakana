@@ -11,10 +11,12 @@ use super::tests::{agent, session_code};
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::middleware::{
     Middleware, MiddlewareAction, MiddlewareEventPayload, MiddlewareState, MiddlewareTurnContext,
-    POINT_TOOL_AFTER_EXECUTE,
+    POINT_TOOL_AFTER_EXECUTE, POINT_TOOL_BEFORE_EXECUTE,
 };
 use crate::project_config::MiddlewareActivation;
 use crate::session::Session;
+
+type ObserverMailbox = std::sync::Mutex<std::sync::mpsc::Receiver<(String, bool, String)>>;
 
 struct ReloadOnce(Arc<AtomicBool>);
 
@@ -23,7 +25,7 @@ impl Middleware for ReloadOnce {
         "@test/code-state-live-reload"
     }
     fn handles(&self, point: &str) -> bool {
-        point == POINT_TOOL_AFTER_EXECUTE
+        matches!(point, POINT_TOOL_AFTER_EXECUTE | POINT_TOOL_BEFORE_EXECUTE)
     }
     fn priority(&self) -> i64 {
         0
@@ -40,6 +42,12 @@ impl Middleware for ReloadOnce {
         _audit: &mut MiddlewarePointAudit,
     ) -> Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
         let mut actions = Vec::new();
+        if matches!(&payload, MiddlewareEventPayload::ToolBeforeExecutePayload(p) if p.tool_name == "read_file")
+        {
+            actions.push(MiddlewareAction::tool_input_rewrite(
+                r#"{"path":"sample-b"}"#,
+            ));
+        }
         if let MiddlewareEventPayload::ToolAfterExecutePayload(p) = payload {
             if p.tool_name == "code" && self.0.swap(false, Ordering::AcqRel) {
                 crate::middleware::reload_middleware_parameters();
@@ -54,17 +62,17 @@ impl Middleware for ReloadOnce {
     }
 }
 
-fn expect_observer(
-    rx: &std::sync::mpsc::Receiver<(String, bool, String)>,
-    success: bool,
-    output: &str,
-) {
-    let (id, ok, value) = rx.try_recv().expect("real read-before-write observer");
+fn expect_observer(rx: &ObserverMailbox, success: bool, output: &str) {
+    let (first, extra) = {
+        let guard = rx.lock().unwrap();
+        (guard.try_recv(), guard.try_recv())
+    };
+    let (id, ok, value) = first.expect("real read-before-write observer");
     assert_eq!(
         (id.as_str(), ok, value.as_str()),
         ("@std/read-before-write", success, output)
     );
-    assert!(rx.try_recv().is_err(), "unexpected duplicate observer");
+    assert!(extra.is_err(), "unexpected duplicate observer");
 }
 
 #[tokio::test]
@@ -113,6 +121,7 @@ async fn check_live_reload() {
     // The real guest has returned. Change the live filter in a mutating
     // hook, deterministically before the session can publish the proposal.
     let (tx, rx) = std::sync::mpsc::channel();
+    let rx = ObserverMailbox::new(rx);
     session.middleware_host().observer_tap.set(tx).unwrap();
     fs::write(
         crate::project_config::global_config_path().unwrap(),
@@ -151,6 +160,7 @@ async fn check_live_reload() {
     expect_observer(&rx, false, &stale);
     check_failed_publication(&session, &reload, &rx, &token, root.path()).await;
     session_code(&session, use_data("state.rows = 6; return 6"), &token).await;
+    check_nested_audit(&session, &token, root.path()).await;
     crate::middleware::reload_user_middlewares();
     assert_eq!(session_code(&session, inspect, &token).await, "{}");
 }
@@ -158,7 +168,7 @@ async fn check_live_reload() {
 async fn check_failed_publication(
     session: &Session,
     reload: &AtomicBool,
-    rx: &std::sync::mpsc::Receiver<(String, bool, String)>,
+    rx: &ObserverMailbox,
     token: &CancellationToken,
     root: &std::path::Path,
 ) {
@@ -186,9 +196,12 @@ async fn check_failed_publication(
     let records = crate::transcript::read_records(&path).unwrap();
     let changes: Vec<_> = records
         .iter()
-        .filter_map(|r| match r {
-            crate::transcript::Record::Middleware { audit, .. } => Some(&audit.applied),
-            _ => None,
+        .filter_map(|r| {
+            if let crate::transcript::Record::Middleware { audit, .. } = r {
+                Some(&audit.applied)
+            } else {
+                None
+            }
         })
         .flatten()
         .filter(|a| {
@@ -202,4 +215,50 @@ async fn check_failed_publication(
         !saved.contains("provisional fixture error")
             && !saved.contains("fixture reformatted a failed result")
     );
+}
+
+async fn check_nested_audit(session: &Session, token: &CancellationToken, root: &std::path::Path) {
+    let script = "return await tools.read({path:'sample-a'})";
+    for args in [json!({"state":"use","code":script}), json!({"code":script})] {
+        let result = session_code(session, args, token).await;
+        assert!(
+            result.contains("nested read denied or modified"),
+            "{result}"
+        );
+    }
+    // Identical nested input gates decline both calls before any file opens.
+    // The explicit state operation keeps only the action metadata; ordinary
+    // isolated mode retains the existing before/after audit for the same input.
+    let records =
+        crate::transcript::read_records(&crate::transcript::session_file_path(root, session.id()))
+            .unwrap();
+    let changes: Vec<_> = records
+        .iter()
+        .filter_map(|r| {
+            if let crate::transcript::Record::Middleware {
+                audit,
+                call_id: Some(id),
+                ..
+            } = r
+            {
+                (id == "code-call:0").then_some(&audit.applied)
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .filter(|a| {
+            a.module_id == "@test/code-state-live-reload" && a.action == "tool.input.rewrite"
+        })
+        .collect();
+    assert_eq!(changes.len(), 2);
+    assert!(changes[0].before.is_none() && changes[0].after.is_none());
+    assert!(changes[1]
+        .before
+        .as_deref()
+        .is_some_and(|s| s.contains("sample-a")));
+    assert!(changes[1]
+        .after
+        .as_deref()
+        .is_some_and(|s| s.contains("sample-b")));
 }

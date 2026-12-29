@@ -215,7 +215,14 @@ impl ToolTurn {
         self.read_receipt.clone()
     }
 
-    pub(crate) fn audit(&self, call_id: &str, audit: MiddlewarePointAudit) {
+    pub(crate) fn audit(&self, call_id: &str, mut audit: MiddlewarePointAudit) {
+        // Both nested hook phases run before the outer scratch transaction
+        // settles. Their inputs/results are derived data even if the guest
+        // ultimately returns nothing. Ordinary code and code_edit retain
+        // their normal audit; neither has opted into the session slot.
+        if self.code_call.as_ref().is_some_and(|c| c.has_read_ticket()) {
+            audit.omit_content();
+        }
         self.transcript.append(&Record::middleware(
             &self.id,
             Some(call_id.to_owned()),

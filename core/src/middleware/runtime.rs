@@ -727,10 +727,7 @@ impl MiddlewareHost {
         if rejected || target == ToolResultTarget::Intermediate {
             // Rejected scratch data (including provisional diagnostics) never
             // becomes a saved before/after image in a model-target audit.
-            for action in &mut audit.applied {
-                action.before = None;
-                action.after = None;
-            }
+            audit.omit_content();
         }
         if target == ToolResultTarget::Intermediate {
             return ToolAfterResult {
