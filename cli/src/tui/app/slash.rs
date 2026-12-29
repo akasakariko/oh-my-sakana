@@ -57,6 +57,28 @@ impl SlashCmd {
     }
 }
 
+/// A layout's local commands and the current conversation's middleware commands.
+/// Use the same catalog for completion, help, precedence and dispatch.
+#[derive(Clone, Default)]
+pub(super) struct Commands {
+    pub(super) extensions: Vec<ExtCmd>,
+    pub(super) fullscreen: bool,
+}
+
+impl Commands {
+    pub(super) fn builtins(&self) -> impl Iterator<Item = &'static SlashCmd> {
+        COMMANDS.iter().chain(self.fullscreen.then_some(&VERBOSITY))
+    }
+}
+
+const VERBOSITY: SlashCmd = SlashCmd {
+    name: "verbosity",
+    aliases: &[],
+    desc: "Show tool detail or set compact, default or detailed (Ctrl+O inspects)",
+    needs_idle: false,
+    run: App::set_verbosity,
+};
+
 /// A palette entry borrowed from the built-in or middleware command list.
 enum PaletteCommand<'a> {
     Builtin(&'static SlashCmd),
@@ -284,7 +306,11 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
 impl App {
     /// Run the command called `name`, or hint when it is unknown.
     pub(super) fn run_slash(&mut self, name: &str, args: &str) {
-        let Some(cmd) = COMMANDS.iter().find(|c| c.names().any(|n| n == name)) else {
+        let Some(cmd) = self
+            .commands
+            .builtins()
+            .find(|c| c.names().any(|n| n == name))
+        else {
             self.note(format!("· Unknown command /{name} — try /help"));
             return;
         };
@@ -297,6 +323,7 @@ impl App {
                     | "rewind"
                     | "help"
                     | "status"
+                    | "verbosity"
                     | "jobs"
                     | "diff"
                     | "mcp"
@@ -331,6 +358,7 @@ impl App {
                 "plan"
                     | "help"
                     | "status"
+                    | "verbosity"
                     | "jobs"
                     | "diff"
                     | "mcp"
@@ -350,19 +378,22 @@ impl App {
 }
 
 /// Find a middleware command unless a built-in command or alias owns its name.
-pub(super) fn extension_command<'a>(name: &str, commands: &'a [ExtCmd]) -> Option<&'a ExtCmd> {
-    if COMMANDS
-        .iter()
+pub(super) fn extension_command<'a>(name: &str, commands: &'a Commands) -> Option<&'a ExtCmd> {
+    if commands
+        .builtins()
         .any(|command| command.names().any(|builtin| builtin == name))
     {
         return None;
     }
-    commands.iter().find(|command| command.name == name)
+    commands
+        .extensions
+        .iter()
+        .find(|command| command.name == name)
 }
 
 /// `/help`: the rows are painted from the registry at render time.
 fn help(app: &mut App, _args: &str) {
-    app.modal = Some(Modal::new(Panel::Help(app.ext_cmds.clone())));
+    app.modal = Some(Modal::new(Panel::Help(app.commands.clone())));
 }
 
 fn login(app: &mut App, args: &str) {
@@ -467,11 +498,12 @@ fn token(buffer: &str) -> Option<&str> {
 /// case-insensitively.
 ///
 /// An empty token matches everything.
-fn filter<'a>(token: &str, ext_cmds: &'a [ExtCmd]) -> Vec<PaletteCommand<'a>> {
+fn filter<'a>(token: &str, ext_cmds: &'a Commands) -> Vec<PaletteCommand<'a>> {
     let t = token.to_ascii_lowercase();
-    let mut commands: Vec<_> = COMMANDS.iter().map(PaletteCommand::Builtin).collect();
+    let mut commands: Vec<_> = ext_cmds.builtins().map(PaletteCommand::Builtin).collect();
     commands.extend(
         ext_cmds
+            .extensions
             .iter()
             .filter(|command| extension_command(&command.name, ext_cmds).is_some())
             .map(PaletteCommand::Middleware),
@@ -488,7 +520,7 @@ fn filter<'a>(token: &str, ext_cmds: &'a [ExtCmd]) -> Vec<PaletteCommand<'a>> {
 /// argument and matches at least one command. Once the user types a space
 /// after the command (starting an argument), it dismisses so it never sits
 /// painted over the transcript while a value is typed.
-pub(super) fn is_open(buffer: &str, ext_cmds: &[ExtCmd]) -> bool {
+pub(super) fn is_open(buffer: &str, ext_cmds: &Commands) -> bool {
     if buffer.contains('\n') {
         return false;
     }
@@ -503,7 +535,7 @@ pub(super) fn is_open(buffer: &str, ext_cmds: &[ExtCmd]) -> bool {
 /// Returns one line per matching command, the selected row marked with the
 /// fish and the only bright, bold one. Empty when the buffer is
 /// not an open palette. Frameless — the rows sit directly above the composer.
-pub(super) fn render(buffer: &str, selected: usize, ext_cmds: &[ExtCmd]) -> Vec<Line<'static>> {
+pub(super) fn render(buffer: &str, selected: usize, ext_cmds: &Commands) -> Vec<Line<'static>> {
     if !is_open(buffer, ext_cmds) {
         return Vec::new();
     }
@@ -539,7 +571,7 @@ pub(super) fn render(buffer: &str, selected: usize, ext_cmds: &[ExtCmd]) -> Vec<
 /// The number of commands currently matching `buffer`'s token (0 when closed).
 ///
 /// Used by the app to clamp the palette selection index.
-pub(super) fn match_count(buffer: &str, ext_cmds: &[ExtCmd]) -> usize {
+pub(super) fn match_count(buffer: &str, ext_cmds: &Commands) -> usize {
     if is_open(buffer, ext_cmds) {
         filter(token(buffer).unwrap_or(""), ext_cmds).len()
     } else {
@@ -549,7 +581,7 @@ pub(super) fn match_count(buffer: &str, ext_cmds: &[ExtCmd]) -> usize {
 
 /// The name of the `selected` matching command for `buffer`, if the palette is
 /// open.
-pub(super) fn selected_name(buffer: &str, selected: usize, ext_cmds: &[ExtCmd]) -> Option<String> {
+pub(super) fn selected_name(buffer: &str, selected: usize, ext_cmds: &Commands) -> Option<String> {
     if !is_open(buffer, ext_cmds) {
         return None;
     }
@@ -649,10 +681,16 @@ mod tests {
         let mut app = mk();
         app.run_slash("quit", "");
         assert!(app.should_quit);
-        assert_eq!(selected_name("/q", 0, &[]).as_deref(), Some("exit"));
-        assert_eq!(selected_name("/quit", 0, &[]).as_deref(), Some("exit"));
+        assert_eq!(
+            selected_name("/q", 0, &Commands::default()).as_deref(),
+            Some("exit")
+        );
+        assert_eq!(
+            selected_name("/quit", 0, &Commands::default()).as_deref(),
+            Some("exit")
+        );
         // The row is the command's own, with the alias in its description.
-        let row: String = render("/q", 0, &[])[0]
+        let row: String = render("/q", 0, &Commands::default())[0]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
@@ -663,22 +701,25 @@ mod tests {
     #[test]
     fn palette_opens_for_matching_slash_tokens_only() {
         // Bare `/` matches everything.
-        assert!(is_open("/", &[]));
-        assert_eq!(match_count("/", &[]), COMMANDS.len());
+        assert!(is_open("/", &Commands::default()));
+        assert_eq!(match_count("/", &Commands::default()), COMMANDS.len());
         // A prefix filters.
-        assert!(is_open("/cl", &[]));
-        assert_eq!(filter("cl", &[]).len(), 1);
-        assert_eq!(filter("cl", &[])[0].name(), "clear");
+        assert!(is_open("/cl", &Commands::default()));
+        assert_eq!(filter("cl", &Commands::default()).len(), 1);
+        assert_eq!(filter("cl", &Commands::default())[0].name(), "clear");
         // Closed cases: not a slash line, has an argument, no match, multiline.
-        assert!(!is_open("hello", &[]));
-        assert!(!is_open("/clear ", &[]));
-        assert!(!is_open("/zzz", &[]));
-        assert!(!is_open("/help\nx", &[]));
+        assert!(!is_open("hello", &Commands::default()));
+        assert!(!is_open("/clear ", &Commands::default()));
+        assert!(!is_open("/zzz", &Commands::default()));
+        assert!(!is_open("/help\nx", &Commands::default()));
     }
 
     #[test]
     fn middleware_commands_join_the_palette_but_do_not_shadow_builtins() {
-        let commands = [middleware_command("deploy"), middleware_command("help")];
+        let commands = Commands {
+            extensions: vec![middleware_command("deploy"), middleware_command("help")],
+            ..Default::default()
+        };
         assert!(is_open("/dep", &commands));
         assert_eq!(
             selected_name("/dep", 0, &commands).as_deref(),
@@ -708,12 +749,12 @@ mod tests {
     #[test]
     fn render_marks_the_selected_row_and_selected_name_tracks_it() {
         // `/` lists all; row 1 is the second command.
-        let rows = render("/", 1, &[]);
+        let rows = render("/", 1, &Commands::default());
         assert_eq!(rows.len(), COMMANDS.len());
         let flat: String = rows[1].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(flat.contains(ui::MARKER), "selected row carries the fish");
         assert_eq!(
-            selected_name("/", 1, &[]).as_deref(),
+            selected_name("/", 1, &Commands::default()).as_deref(),
             Some(COMMANDS[1].name)
         );
         // Without color the selected row still stands out: its whole name,
@@ -736,8 +777,23 @@ mod tests {
             assert_eq!(fg(row)[1..], [muted, dim], "row {i}");
         }
         // A closed buffer renders nothing and has no selection.
-        assert!(render("hello", 0, &[]).is_empty());
-        assert_eq!(selected_name("hello", 0, &[]), None);
+        assert!(render("hello", 0, &Commands::default()).is_empty());
+        assert_eq!(selected_name("hello", 0, &Commands::default()), None);
+    }
+
+    #[test]
+    fn fullscreen_catalog_offers_verbosity_without_shadowing_a_classic_extension() {
+        let mut catalog = Commands::default();
+        assert_eq!(match_count("/verb", &catalog), 0);
+        catalog.extensions.push(middleware_command("verbosity"));
+        assert!(extension_command("verbosity", &catalog).is_some());
+        catalog.fullscreen = true;
+        assert_eq!(
+            selected_name("/verb", 0, &catalog).as_deref(),
+            Some("verbosity")
+        );
+        assert_eq!(match_count("/verb", &catalog), 1);
+        assert!(extension_command("verbosity", &catalog).is_none());
     }
 
     #[test]
