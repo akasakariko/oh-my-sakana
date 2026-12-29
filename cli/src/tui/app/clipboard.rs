@@ -9,21 +9,79 @@ use std::process::{Command, Stdio};
 use anyhow::Result;
 use sakanacode_core::{attachments, protocol::Attachment};
 
-#[cfg(target_os = "macos")]
+#[cfg(all(not(test), target_os = "macos"))]
 pub(super) fn read_png() -> Option<Vec<u8>> {
     objc2::rc::autoreleasepool(|_| png_from(&objc2_app_kit::NSPasteboard::generalPasteboard()))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(not(test), target_os = "macos"))]
 fn png_from(board: &objc2_app_kit::NSPasteboard) -> Option<Vec<u8>> {
     let data = board.dataForType(objc2_foundation::ns_string!("public.png"))?;
     let png = data.to_vec();
     png.starts_with(b"\x89PNG\r\n\x1a\n").then_some(png)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(test), not(target_os = "macos")))]
 pub(super) fn read_png() -> Option<Vec<u8>> {
     None
+}
+
+// A test build never opens the system pasteboard. The PTY harness supplies
+// its own private slot; ordinary unit tests see an unavailable clipboard.
+#[cfg(test)]
+pub(super) fn read_png() -> Option<Vec<u8>> {
+    #[cfg(all(unix, not(feature = "keychain")))]
+    if let Some(slot) = image_pty::CLIPBOARD.get() {
+        return std::fs::read(slot).ok();
+    }
+    None
+}
+
+#[cfg(all(test, unix, not(feature = "keychain")))]
+mod image_pty {
+    use clap::Parser;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    pub(super) static CLIPBOARD: OnceLock<PathBuf> = OnceLock::new();
+
+    // The child runs the ordinary interactive CLI dispatch in a fresh PTY.
+    // Only this binary's clipboard transport is replaced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screenshots_through_fullscreen() {
+        if let Some(slot) = std::env::var_os("OMS_FIXTURE_PNG_SLOT") {
+            // A caller's similarly named environment variable must never
+            // turn a normal test run into a CLI using their home or provider.
+            let slot = PathBuf::from(slot);
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            assert_eq!(slot, home.join("clipboard.png"));
+            assert_eq!(
+                PathBuf::from(std::env::var_os("SAKANA_HOME").unwrap()),
+                home.join("cfg")
+            );
+            assert_eq!(
+                std::env::current_dir().unwrap().canonicalize().unwrap(),
+                home.join("work").canonicalize().unwrap()
+            );
+            let proxy = std::env::var("HTTPS_PROXY").unwrap();
+            assert!(proxy
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some());
+            CLIPBOARD.set(slot).unwrap();
+            let args = crate::cli::Cli::parse_from(["oms", "--permission-mode", "read-only"]);
+            crate::run(args).await.unwrap();
+            return;
+        }
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/clipboard_images.py");
+        let status = std::process::Command::new("python3")
+            .args(["-B", "-u"])
+            .arg(fixture)
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .expect("start the isolated screenshot PTY");
+        assert!(status.success(), "fullscreen screenshot fixture: {status}");
+    }
 }
 
 /// The core imports attachments by path. Stage the draft in private files
@@ -31,15 +89,15 @@ pub(super) fn read_png() -> Option<Vec<u8>> {
 pub(super) fn keep_images<'a>(
     cwd: &Path,
     session_id: &str,
-    images: impl Iterator<Item = &'a [u8]>,
+    images: impl Iterator<Item = (usize, &'a [u8])>,
 ) -> Result<Vec<Attachment>> {
     let mut sources = Vec::new();
     let mut staged = Vec::new();
-    for (index, png) in images.enumerate() {
+    for (number, png) in images {
         let mut file = tempfile::NamedTempFile::new()?;
         file.write_all(png)?;
         let mut image = attachments::inspect(file.path())?;
-        image.name = format!("screenshot-{}.png", index + 1);
+        image.name = format!("screenshot-{number}.png");
         staged.push(image);
         sources.push(file.into_temp_path());
     }
