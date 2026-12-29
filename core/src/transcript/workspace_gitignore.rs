@@ -19,6 +19,13 @@ pub(crate) fn protect_workspace_records(cwd: &Path) {
 }
 
 fn install(cwd: &Path) -> io::Result<()> {
+    install_with(cwd, |file| file.write_all(RULES))
+}
+
+fn install_with(
+    cwd: &Path,
+    write: impl FnOnce(&mut cap_std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let dir =
         Dir::open_ambient_dir(cwd, cap_std::ambient_authority())?.open_dir_nofollow(SAKANA_DIR)?;
     let mut options = OpenOptions::new();
@@ -27,7 +34,7 @@ fn install(cwd: &Path) -> io::Result<()> {
         .create_new(true)
         .follow(FollowSymlinks::No);
     match dir.open_with(".gitignore", &options) {
-        Ok(mut file) => file.write_all(RULES),
+        Ok(mut file) => write(&mut file),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             if dir.symlink_metadata(".gitignore")?.is_file() {
                 Ok(()) // The project's file, even if empty, is authoritative.
@@ -54,6 +61,51 @@ mod tests {
         assert_eq!(
             std::fs::read(path).unwrap(),
             b"# project-owned\r\n/local-data/"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_short_write_can_retry_without_staging_session_records() {
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("project");
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let records = work.join(SAKANA_DIR);
+        std::fs::create_dir_all(&records).unwrap();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "core.excludesFile=/dev/null"])
+                .args(args)
+                .current_dir(&work)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result.stderr);
+            result.stdout
+        };
+        git(&["init", "-q", "--template="]);
+        std::fs::write(records.join("config.toml"), b"# shared\n").unwrap();
+        let error = install_with(&work, |file| {
+            file.write_all(b"/.gitignore\n")?;
+            Err(io::Error::other("synthetic short write"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "synthetic short write");
+        // Retry through the normal session open, not the injected writer.
+        let transcript = super::super::Transcript::open(&work, "retry");
+        assert!(transcript.sync());
+        std::fs::write(records.join("history.jsonl"), b"\"fixture\"\n").unwrap();
+        git(&["add", "-A"]);
+        let index = String::from_utf8(git(&["ls-files"])).unwrap();
+        assert_eq!(
+            index, ".sakana/config.toml\n",
+            "retry staged private records"
         );
     }
 

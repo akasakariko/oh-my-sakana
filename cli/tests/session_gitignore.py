@@ -61,8 +61,28 @@ def check(binary):
         assert rules.read_bytes() == b"/keep-private.txt\n"
 
 
+def check_headless(binary):
+    with fixture(replies={"log fixture": "event fixture"}) as (_, work, env):
+        clean = {**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "core.excludesFile=/dev/null", *args], cwd=work, env=clean)
+        git("init", "-q", "--template=")
+        run = subprocess.run([binary, "--no-web-search", "--deny-network", "--permission-mode",
+                              "read-only", "exec", "log fixture"], cwd=work, env=env,
+                             text=True, capture_output=True, check=True, timeout=45)
+        assert "event fixture" in run.stdout
+        sessions = work / ".sakana/sessions"
+        [events] = sessions.glob("*.events.jsonl")
+        transcript = sessions / (events.name.removesuffix(".events.jsonl") + ".jsonl")
+        assert events.stat().st_size and "log fixture" in transcript.read_text()
+        git("add", "-A")
+        assert git("ls-files", "-z") == b".sakana/config.toml\0", "headless session was staged"
+
+
 if __name__ == "__main__":
     signal.signal(signal.SIGALRM, suite_timeout)
     signal.alarm(120)
     check(str(Path(sys.argv[1]).resolve()))
+    check_headless(str(Path(sys.argv[1]).resolve()))
     print("PASS: generated records private, tracked and shared files visible")
