@@ -52,10 +52,57 @@ async fn quickjs_reuses_compiled_module_but_not_guest_state() {
 }
 
 #[tokio::test]
-async fn default_off_and_never_a_planner_tool() {
+async fn fresh_default_offers_read_only_code_with_optional_working_data() {
     let tmp = tempfile::tempdir().unwrap();
+    let profile = AgentState::new(LlmClient::new_null(), tmp.path())
+        .with_middleware_activation_config(MiddlewareActivation {
+            enabled: false,
+            ..Default::default()
+        });
+    let specs = profile.tool_specs();
+    assert!(
+        specs.iter().any(|spec| spec.name() == "code"),
+        "fresh profile without module overrides must offer read-only code"
+    );
+    assert!(!specs.iter().any(|spec| spec.name() == "code_edit"));
+    assert_eq!(
+        profile.declared_tool_capabilities("code"),
+        [ToolCapability::FsRead]
+    );
+    let profile = Arc::new(profile);
+    let cancel = CancellationToken::new();
+    let off = Arc::clone(&profile)
+        .dispatch_tool("code_edit", "{}", &cancel, "default-off")
+        .await
+        .unwrap_err();
+    assert!(off.to_string().contains("unknown tool"), "{off}");
+    let session = Session::new("fresh-default-code", profile);
+    assert_eq!(
+        session_code(
+            &session,
+            json!({"state":"use","code":"state.n = 2; return state.n"}),
+            &cancel
+        )
+        .await,
+        "2"
+    );
+    assert_eq!(
+        session_code(&session, json!({"code":"return typeof state"}), &cancel).await,
+        "undefined"
+    );
+    assert_eq!(
+        session_code(&session, json!({"state":"inspect"}), &cancel).await,
+        r#"{"n":2}"#
+    );
+}
+
+#[tokio::test]
+async fn explicit_opt_out_and_planning_never_offer_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut off = ToolActivation::default();
+    off.set_module_enabled("@std/codemode".into(), false);
     for profile in [
-        agent(tmp.path()).with_tool_activation(&ToolActivation::default()),
+        agent(tmp.path()).with_tool_activation(&off),
         AgentState::planner(LlmClient::new_null(), tmp.path()).with_tool_activation(&enabled()),
     ] {
         assert!(!profile
