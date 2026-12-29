@@ -27,6 +27,7 @@ mod notes;
 mod prefs;
 mod sessions;
 mod spawn;
+mod swarm;
 mod telemetry;
 mod tui;
 mod update;
@@ -64,6 +65,13 @@ fn main() -> Result<()> {
     sakanacode_core::sandbox::enter()?;
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
+    if let Err(error) = headless_swarm_preflight(&args) {
+        if args.json {
+            println!("{}", headless::startup_failure(&error));
+            std::process::exit(1);
+        }
+        return Err(error);
+    }
     // License notices must be readable offline, even if configuration is broken.
     if matches!(args.command, Some(Command::ShowLicense)) {
         return licenses::print().map_err(Into::into);
@@ -122,9 +130,14 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    logger::init();
-    let json_exec =
-        args.json && (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })));
+    // The dedicated native swarm route is deliberately memory-only. Even a
+    // global log must not create or append anything before exact approval.
+    if !matches!(args.command, Some(Command::Swarm(_))) {
+        logger::init();
+    }
+    let json_exec = args.json
+        && (args.prompt.is_some()
+            || matches!(args.command, Some(Command::Exec { .. } | Command::Swarm(_))));
     match runtime
         .block_on(run(args))
         .inspect_err(|error| log::error!("{error:#}"))
@@ -137,7 +150,15 @@ fn main() -> Result<()> {
     }
 }
 
+fn headless_swarm_preflight(args: &Cli) -> Result<()> {
+    if let Some(Command::Swarm(swarm_args)) = &args.command {
+        return swarm::preflight(args, swarm_args);
+    }
+    Ok(())
+}
+
 async fn run(args: Cli) -> Result<()> {
+    headless_swarm_preflight(&args)?;
     // `-C/--cwd`: the workspace subcommands report on (and, later, the
     // directory the agent's tools run in). Defaults to the process cwd.
     let cwd = args
@@ -147,6 +168,11 @@ async fn run(args: Cli) -> Result<()> {
     // Absolute, once: the sandbox changes root before it enters the folder,
     // where a relative `-C project` would name `/project`.
     let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+    if let Some(Command::Swarm(swarm_args)) = &args.command {
+        // No ordinary session resolution, model-catalog fetch, plugin or
+        // credential activity before the separate trusted headless route.
+        return swarm::run(cwd, &args, swarm_args.as_ref().clone()).await;
+    }
     let mode = args.sandbox_mode();
     let allow_network = !args.deny_network;
     let mcp_profile = if let Some(profile) = args.mcp_profile.as_deref() {
@@ -238,6 +264,7 @@ async fn run(args: Cli) -> Result<()> {
             )
             .await
         }
+        Some(Command::Swarm(_)) => anyhow::bail!("headless swarm must use the native scoped entry"),
         Some(Command::Module { cmd }) => match cmd {
             ModuleCmd::List { verbose } => module::list(&cwd, verbose, args.json),
             ModuleCmd::Check { manifest } => module::check(&cwd, &manifest),
@@ -361,7 +388,7 @@ fn startup_model<'a>(
         .find(|m| !m.is_empty());
     if matches!(
         args.command,
-        None | Some(Command::Doctor | Command::Exec { .. })
+        None | Some(Command::Doctor | Command::Exec { .. } | Command::Swarm(_))
     ) {
         if let Err(unavailable) = providers::check_startup_preference() {
             // There is no default to attach a bare slug to. Use the strict
@@ -423,7 +450,8 @@ async fn client_settings(args: &Cli, web_search: bool) -> Result<spawn::ClientSe
         .filter(|_| !interactive && target.requires_exact_explicit_effort());
     if let Some(level) = strict_effort {
         spawn::require_catalog_effort(target, slug, level).await?;
-    } else if (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
+    } else if (args.prompt.is_some()
+        || matches!(args.command, Some(Command::Exec { .. } | Command::Swarm(_))))
         && requested.is_some()
         && !target.is_chatgpt() // startup_catalog already fetched this account
         && target.needs_effort_catalog(slug, requested)
@@ -500,7 +528,8 @@ fn saved_for_launch() -> prefs::ModelPrefs {
 
 async fn startup_catalog(provider: &providers::Provider, args: &Cli) -> Result<Vec<String>> {
     let mut models = if provider.is_chatgpt()
-        && (args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. })))
+        && (args.prompt.is_some()
+            || matches!(args.command, Some(Command::Exec { .. } | Command::Swarm(_))))
     {
         model_catalog::refresh_provider(provider).await?
     } else {
@@ -721,6 +750,27 @@ fn resolve_effort(model: &str, requested: Option<&str>) -> (Option<String>, Opti
 #[cfg(test)]
 mod tests {
     use super::{chatgpt_model_sources, resolve_model, unnamed_model, DEFAULT_MODEL};
+
+    #[tokio::test]
+    async fn headless_swarm_denies_before_provider_or_profile_resolution() {
+        use clap::Parser;
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("no-profile.toml");
+        let cli = super::Cli::try_parse_from([
+            "oms",
+            "--model",
+            "unconfigured-fixture/model",
+            "--mcp-profile",
+            profile.to_str().unwrap(),
+            "swarm",
+            "synthetic",
+        ])
+        .unwrap();
+        let failure = super::run(cli).await.unwrap_err().to_string();
+        assert!(failure.starts_with("swarm_billing_disclosure_unenrolled:"));
+        assert!(failure.contains("host-approved private workspace"));
+        assert!(!profile.exists());
+    }
 
     #[test]
     fn chatgpt_falls_back_from_unlisted_configured_models() {

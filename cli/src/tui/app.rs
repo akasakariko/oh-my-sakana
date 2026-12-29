@@ -31,6 +31,8 @@ mod scrollback;
 mod selection;
 mod slash;
 mod stream;
+mod swarm;
+mod swarm_guide;
 mod tool;
 mod tool_view;
 mod transcript;
@@ -97,6 +99,8 @@ impl ConfinedMode {
 pub enum Request {
     /// Respawn the session on the same id, under the current mode and model.
     Restart,
+    /// Rebind only after the owned swarm stops; the old settings are still live.
+    SwarmRebind(SwarmBindingChange),
     /// Bind a confined mode without giving up the current session writer.
     CycleConfined(ConfinedMode),
     /// Checked same-session native API switch; no prefs or UI changes until bound.
@@ -149,6 +153,39 @@ pub enum Request {
     McpStatus,
     /// Fetch the quota for the `/usage` panel.
     Usage,
+    /// Launch a background `/swarm` run with explicit overrides.
+    StartSwarm {
+        prompt: String,
+        overrides: sakanacode_core::swarm::SwarmRunOverrides,
+        project_selection: Option<Box<sakanacode_core::swarm::ProjectSelection>>,
+        /// Keep the user's original guided task on cancellation/preflight refusal.
+        guide_command: Option<String>,
+    },
+    /// Cooperatively stop the running `/swarm`.
+    StopSwarm,
+    /// Present the exact, verified private patch for separate native export.
+    ExportSwarmProject,
+    /// Explicitly open an independently queued native swarm approval.
+    ApproveSwarm,
+    /// Submit the exact pending correction; App owns the original draft.
+    SwarmCorrection(SwarmCorrectionKey),
+}
+
+/// Correlate a board correction with its exact draft, run and conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwarmCorrectionKey {
+    pub(super) request_id: u64,
+    pub(super) session_id: String,
+    pub(super) run_id: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SwarmBindingChange {
+    Permission(ConfinedMode),
+    Model {
+        model: String,
+        effort: Option<String>,
+    },
 }
 
 /// Why inference is blocked pending a usable destination.
@@ -301,6 +338,13 @@ pub struct App {
     /// The Ctrl+O tool call view. While open it owns the keyboard and the
     /// whole screen (see [`tool_view`]).
     tool_view: Option<tool_view::ToolView>,
+    /// Live `/swarm` progress and shared board state.
+    swarm: swarm::SwarmUiState,
+    // Runtime ownership, not the asynchronously rendered board's active flag.
+    swarm_attached: Option<swarm::AttachedSwarm>,
+    swarm_corrections: swarm::SwarmCorrections,
+    /// Interactive `/swarm board` view (borrowed alternate screen while open).
+    swarm_board: Option<swarm::SwarmBoardView>,
     /// Models the endpoint offers, fetched once at startup. `None` until
     /// discovery answers; the picker falls back to its static list meanwhile.
     known_models: Option<Vec<String>>,
@@ -408,6 +452,10 @@ impl App {
             ext_cmds: Vec::new(),
             modal: None,
             tool_view: None,
+            swarm: Default::default(),
+            swarm_attached: None,
+            swarm_corrections: Default::default(),
+            swarm_board: None,
             known_models: None,
             model_due: None,
             store,
@@ -538,6 +586,7 @@ impl App {
             || self.is_busy()
             || self.planning.is_some()
             || self.request.is_some()
+            || self.swarm_attached.is_some()
         {
             return;
         }
@@ -578,6 +627,7 @@ impl App {
             && self.composer.images().next().is_none()
             && self.history_search.is_none()
             && self.tool_view.is_none()
+            && self.swarm_board.is_none()
         {
             self.modal = Some(Modal::new(modal::Panel::Update {
                 version,
@@ -617,6 +667,10 @@ impl App {
         self.request.take()
     }
 
+    pub(super) fn pending_request(&self) -> Option<&Request> {
+        self.request.as_ref()
+    }
+
     pub(super) fn open_mcp_status(&mut self, rows: Vec<String>) {
         self.modal = Some(Modal::new(if rows.is_empty() {
             modal::Panel::Mcp(crate::mcp::offline_rows(
@@ -647,9 +701,10 @@ impl App {
         true
     }
 
-    pub(super) fn can_show_mcp_approval(&self) -> bool {
+    pub(super) fn can_show_trusted_approval(&self) -> bool {
         self.modal.is_none()
             && self.tool_view.is_none()
+            && self.swarm_board.is_none()
             && self.planning.is_none()
             && !self.should_quit
     }
@@ -685,6 +740,7 @@ impl App {
             *view = Default::default();
         }
         self.tool_view = None;
+        self.swarm_board = None;
         self.checklist = Default::default();
         self.context_tokens = None;
         self.context_status = None;
@@ -727,8 +783,26 @@ impl App {
         self.pending_login = settings.pending_login;
     }
 
+    pub(super) fn stage_swarm_binding(&mut self, change: SwarmBindingChange) {
+        self.request = Some(Request::SwarmRebind(change));
+        self.note("· Binding change pending until the current /swarm stops.".into());
+    }
+
+    /// Called by Runtime only after the same-session model binding has succeeded.
+    pub(super) fn commit_swarm_model_binding(&mut self, settings: ClientSettings) {
+        self.restore_settings(settings);
+        self.note_model_binding();
+        self.save_model_default();
+    }
+
     pub fn rebind(&mut self, submitter: Submitter) {
         self.dismiss_side_question();
+        if matches!(
+            self.modal.as_ref().map(|m| &m.panel),
+            Some(modal::Panel::SwarmGuide(_))
+        ) {
+            self.modal = None;
+        }
         self.footer_totals = None;
         self.learning = Default::default();
         self.file_checkpoints = Default::default();
@@ -758,6 +832,9 @@ impl App {
 
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
+        if self.session_id != id {
+            self.reset_swarm_for_session_switch();
+        }
         self.skip_plan_once = false;
         self.plan_bind_refused = false;
         self.dismiss_side_question();

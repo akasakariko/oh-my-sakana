@@ -496,6 +496,58 @@ impl Client {
         self
     }
 
+    /// Only the selected, canonical direct OpenAI API profile can supply
+    /// the local role-approval identity. This does not fetch a login, expose
+    /// the key, prove billing identity, or grant model access.
+    pub(super) fn counted_swarm_session(
+        &self,
+    ) -> Option<super::restricted_budget::SelectedOpenAiSession> {
+        use crate::providers::Preset;
+        let Auth::ApiKey(key) = &self.auth else {
+            return None;
+        };
+        let profile = Preset::OpenAi.provider();
+        if self.preset != Some(Preset::OpenAi)
+            || self.base_url != super::restricted_budget::AUTHORITY
+            || self.invalid_direct
+            || self.direct.is_some()
+            || self.model.len() > 256
+            || key.trim().is_empty()
+            || key.len() > 4096
+            || !key.bytes().all(|byte| byte.is_ascii_graphic())
+            || HeaderValue::from_str(key).is_err()
+            || self.catalog_ref.as_deref()
+                != Some(format!("{}/{}", profile.id, self.model).as_str())
+        {
+            return None;
+        }
+        let expected = profile.session_key_for(&self.base_url, Some(key));
+        if self.provider_key.as_deref() != Some(expected.as_str()) {
+            return None;
+        }
+        Some(super::restricted_budget::SelectedOpenAiSession::new(
+            expected,
+            self.model.clone(),
+        ))
+    }
+
+    pub(super) fn counted_swarm_credential(
+        &self,
+        account: &super::restricted_budget::SelectedOpenAiSession,
+    ) -> Option<super::restricted_budget::SelectedApiCredential> {
+        if self.counted_swarm_session().as_ref() != Some(account) {
+            return None;
+        }
+        let Auth::ApiKey(key) = &self.auth else {
+            return None;
+        };
+        let mut header = HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+        header.set_sensitive(true);
+        Some(super::restricted_budget::SelectedApiCredential::new(
+            header, account,
+        ))
+    }
+
     pub fn provider_key(&self) -> Option<&str> {
         self.provider_key.as_deref()
     }
@@ -574,7 +626,7 @@ impl Client {
     }
 
     /// Build request payload JSON.
-    fn build_request_payload(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
+    pub(super) fn build_request_payload(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
         let origin = self.response_origin();
         if let Some(dialect) = super::glm::Dialect::for_preset(self.preset) {
             return super::glm::request(

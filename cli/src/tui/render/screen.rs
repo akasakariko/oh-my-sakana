@@ -27,6 +27,23 @@ enum ActiveShrink {
     Anchored,
 }
 
+/// A primary-buffer cursor row known from successfully delivered hard rows.
+/// Never a measurement of scrollback, shell content or the user's viewport.
+#[derive(Clone, Copy)]
+pub(in crate::tui) struct DeliveredCursor {
+    size: (u16, u16),
+    row: usize,
+}
+
+impl DeliveredCursor {
+    fn top(self, caret: usize) -> Option<Self> {
+        Some(Self {
+            row: self.row.checked_sub(caret)?,
+            ..self
+        })
+    }
+}
+
 /// Differential renderer for the live tail on the main buffer.
 ///
 /// Tracks the rows painted last frame and the row the hardware cursor was
@@ -36,6 +53,9 @@ enum ActiveShrink {
 /// lines pushing everything up into native scrollback) free.
 #[derive(Default)]
 pub(in crate::tui) struct Screen {
+    /// Optional proof used only to park/restore a Classic board. The normal
+    /// renderer remains relative and does not require a known shell origin.
+    delivered_cursor: Option<DeliveredCursor>,
     /// Painted tail rows as of the last frame, as escape strings.
     prev: Vec<String>,
     /// Reusable output buffer across frames.
@@ -298,6 +318,7 @@ impl Screen {
     /// the current cursor row — used at startup and after a suspend, editor, or
     /// alt-screen flow when foreign output moved the cursor.
     pub(in crate::tui) fn reset(&mut self) {
+        self.delivered_cursor = None;
         self.prev.clear();
         self.prev_tail_cells = 0;
         self.cursor_row = 0;
@@ -307,6 +328,90 @@ impl Screen {
         self.height = 0;
         self.compact_padding = None;
         self.deferred_active_shrink = ActiveShrink::None;
+    }
+
+    pub(in crate::tui) fn delivered_cursor(&self) -> Option<DeliveredCursor> {
+        self.delivered_cursor
+    }
+
+    pub(in crate::tui) fn restore_delivered_cursor(
+        &mut self,
+        saved: Option<DeliveredCursor>,
+        actual: Option<(u16, u16)>,
+    ) {
+        self.delivered_cursor = saved.filter(|p| Some(p.size) == actual);
+    }
+
+    /// The native buffer may drop rows *below its cursor* when its height
+    /// shrinks, even while the alternate buffer is displayed. Park at its
+    /// lower edge using CUD (no printing, scrolling, or terminal input).
+    /// Do nothing if the last successful paint cannot establish our origin.
+    pub(in crate::tui) fn park_board(
+        &mut self,
+        w: &mut impl Write,
+        actual: Option<(u16, u16)>,
+    ) -> io::Result<Option<DeliveredCursor>> {
+        let Some(origin) = self.delivered_cursor.filter(|p| Some(p.size) == actual) else {
+            return Ok(None);
+        };
+        let bottom = usize::from(origin.size.1.saturating_sub(1));
+        self.out.clear();
+        move_rows(&mut self.out, origin.row, bottom);
+        self.emit(w)?;
+        self.delivered_cursor = None;
+        Ok(Some(origin))
+    }
+
+    /// The existing 1049 leave restores the parked cursor. Reclaim our
+    /// own erased tail only at the original geometry. At a different or
+    /// unreadable size do not climb through terminal-owned reflow.
+    pub(in crate::tui) fn unpark_board(
+        &mut self,
+        w: &mut impl Write,
+        origin: Option<DeliveredCursor>,
+        actual: Option<(u16, u16)>,
+    ) -> io::Result<()> {
+        if let Some(origin) = origin.filter(|p| Some(p.size) == actual) {
+            self.out.clear();
+            move_rows(&mut self.out, usize::from(origin.size.1 - 1), origin.row);
+            self.emit(w)?;
+            self.delivered_cursor = Some(origin);
+        }
+        Ok(())
+    }
+
+    /// Track only bytes that actually reached the tty. A full viewport of CRLFs
+    /// establishes the bottom even with an unknown shell origin. Unmodeled moves
+    /// discard the proof; neither transcript watermarks nor estimated widths count.
+    fn cursor_after_paint(
+        &self,
+        size: (u16, u16),
+        full: bool,
+        dropped_blanks: bool,
+        flushed: usize,
+        tail_last: usize,
+        caret: usize,
+    ) -> Option<DeliveredCursor> {
+        if size.0 == 0 || dropped_blanks {
+            return None;
+        }
+        let bottom = usize::from(size.1.checked_sub(1)?);
+        let top = self
+            .delivered_cursor
+            .filter(|p| p.size == size)
+            .and_then(|p| p.top(self.cursor_row));
+        let row = if full {
+            let advanced = flushed.saturating_add(tail_last);
+            let end = if advanced >= bottom {
+                bottom
+            } else {
+                top?.row.saturating_add(advanced).min(bottom)
+            };
+            end.checked_sub(tail_last.checked_sub(caret)?)?
+        } else {
+            top?.row.checked_add(caret).filter(|&r| r <= bottom)?
+        };
+        Some(DeliveredCursor { size, row })
     }
 
     fn remember_draft_layout(&mut self, draft: DraftLayout, padding: usize) {
@@ -522,6 +627,14 @@ impl Screen {
 
         self.emit(w)?;
 
+        self.delivered_cursor = self.cursor_after_paint(
+            size,
+            full,
+            drop_blank != 0,
+            flush.len(),
+            rows.len().saturating_sub(1),
+            usize::from(park.y),
+        );
         self.cursor_row = park.y as usize;
         self.last_cursor = cursor;
         self.prev = rows;
@@ -605,7 +718,9 @@ impl Screen {
         self.out.push('\r');
         self.out.push_str(esc::ERASE_BELOW);
         self.emit(w)?;
+        let origin = self.delivered_cursor.and_then(|p| p.top(self.cursor_row));
         self.reset();
+        self.delivered_cursor = origin;
         Ok(())
     }
 }
@@ -1016,6 +1131,48 @@ mod tests {
         let next = draw_str(&mut s, (40, 12), &[], &["live", "composer", "status"], None);
         assert!(next.contains("\x1b[0J"), "state forgotten: full repaint");
         assert!(next.contains("composer"), "rows repainted");
+    }
+
+    #[test]
+    fn board_parks_only_at_proven_geometry_and_never_climbs_at_a_different_size() {
+        let mut s = Screen::new();
+        let mut bytes = Vec::new();
+        let size = (40, 12);
+        let tail = &["live", "editor", "status"];
+        let caret = Some(Position::new(2, 1));
+        draw_str(&mut s, size, &[], tail, caret);
+        s.erase_tail(&mut bytes).unwrap();
+        bytes.clear();
+        assert!(s.park_board(&mut bytes, Some(size)).unwrap().is_none());
+        assert!(
+            bytes.is_empty(),
+            "unknown shell cursor is not a bottom anchor"
+        );
+
+        draw_str(
+            &mut s,
+            size,
+            &std::array::from_fn::<_, 19, _>(|_| Line::raw("old")),
+            tail,
+            caret,
+        );
+        s.erase_tail(&mut bytes).unwrap();
+        bytes.clear();
+        assert!(s.park_board(&mut bytes, Some((41, 12))).unwrap().is_none());
+        assert!(bytes.is_empty());
+        let origin = s.park_board(&mut bytes, Some(size)).unwrap();
+        assert_eq!(bytes, b"\x1b[2B");
+        bytes.clear();
+        s.unpark_board(&mut bytes, origin, Some((36, 8))).unwrap();
+        s.unpark_board(&mut bytes, origin, None).unwrap();
+        assert!(bytes.is_empty(), "never guess upward into reflowed history");
+        s.unpark_board(&mut bytes, origin, Some(size)).unwrap();
+        assert_eq!(bytes, b"\x1b[2A");
+        s.reset();
+        assert!(
+            s.delivered_cursor().is_none(),
+            "foreign output invalidates proof"
+        );
     }
 
     /// The cursor parks at the composer position, relative to the tail.
