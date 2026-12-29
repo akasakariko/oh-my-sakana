@@ -1098,6 +1098,47 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn explicit_shell_settlement_cannot_share_on_command_owned_enter() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        typ(&mut app, "!printf synthetic");
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(command)) = app.take_request() else {
+            panic!("expected explicit command");
+        };
+        assert!(app.admit_explicit_shell(&command, true));
+        app.shell_result(Ok(("synthetic output".into(), Some(0))));
+        let draft = app.composer.text.clone();
+        // Deterministically deliver an Enter already queued during execution
+        // immediately after the result, before a fresh sharing gesture.
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(app.composer.text, draft, "queued Enter shared local output");
+        assert!(!app.op.is_active());
+    }
+
+    #[tokio::test]
+    async fn explicit_shell_defers_model_discovery_rebinding() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        app.model_named = true;
+        app.effort = Some("retired-level".into());
+        typ(&mut app, "!printf synthetic");
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(command)) = app.take_request() else {
+            panic!("expected explicit command");
+        };
+        assert!(app.admit_explicit_shell(&command, true));
+        app.set_known_models(vec![app.model.clone()], None);
+        assert!(
+            app.take_request().is_none(),
+            "model discovery requested restart while local shell retained session"
+        );
+        assert_eq!(app.effort.as_deref(), Some("retired-level"));
+    }
+
+    #[tokio::test]
     async fn explicit_shell_request_keeps_the_exact_draft_until_runtime_admission() {
         let mut app = mk();
         app.set_fullscreen(true);
