@@ -1,0 +1,147 @@
+name: OMS 248 temporary sealed compiler feasibility
+
+on:
+  push:
+    branches: [oms248-mac-seal-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-mac:
+    # Only creation of this one temporary ref in the owner's repository.
+    # No pull request, issue comment, dispatch, schedule or main trigger.
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/oms248-mac-seal-probe' && github.event.created == true }}
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+    steps:
+      # Exact commit of the existing repository's actions/checkout v7.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      # Exact commit of the existing stable Rust toolchain action, with
+      # the Rust release used for local verification explicitly selected.
+      - name: Install locked Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.101.0
+      - name: Verify native architecture and synthetic protocol controls
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -eu
+          if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
+            printf '%s\n' 'native-architecture:fail'
+            exit 1
+          fi
+          printf '%s\n' 'native-architecture:macos-arm64'
+          log="$(mktemp "$RUNNER_TEMP/oms248-seal-controller.XXXXXX")"
+          trap 'rm -f -- "$log"' EXIT
+          if /usr/bin/python3 -I -B core/src/mcp/stdio/darwin_sealed_probe/test_drive.py >"$log" 2>&1 &&
+             grep -Eq '^Ran 6 tests in [0-9.]+s$' "$log" &&
+             grep -Fxq 'OK' "$log"; then
+            printf '%s\n' 'synthetic-controller:pass'
+          else
+            printf '%s\n' 'synthetic-controller:fail'
+            exit 1
+          fi
+      - name: Build exact locked core test binary
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -eu
+          log="$(mktemp "$RUNNER_TEMP/oms248-seal-build.XXXXXX")"
+          trap 'rm -f -- "$log"' EXIT
+          if cargo test --locked --manifest-path core/Cargo.toml --lib --no-run >"$log" 2>&1; then
+            printf '%s\n' 'locked-core-build:pass'
+          else
+            printf '%s\n' 'locked-core-build:fail'
+            exit 1
+          fi
+      - name: Execute only reviewed sealed feasibility tests
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -eu
+          log="$(mktemp "$RUNNER_TEMP/oms248-seal-native.XXXXXX")"
+          trap 'rm -f -- "$log"' EXIT
+          failed=0
+          for label in selected-manifest bootstrap real-libclang; do
+            case "$label" in
+              selected-manifest) suffix=policy::tests::only_selected_developer_resources_survive ;;
+              bootstrap) suffix=bootstrap_closes_fds_and_denies_data_and_exec_before_ready ;;
+              real-libclang) suffix=sealed_installed_libclang_compiles_after_ready ;;
+            esac
+            test="mcp::stdio::darwin_sealed_probe::$suffix"
+            rc=0
+            cargo test --locked --offline --manifest-path core/Cargo.toml --lib "$test" -- --exact --include-ignored --test-threads=1 >"$log" 2>&1 || rc=$?
+            # Never print the captured process output or a raw panic/OS log.
+            # Only report fixed test identities and validated finite buckets.
+            if /usr/bin/python3 -I -B - "$label" "$test" "$rc" "$log" <<'PY'
+          import sys
+          label, test, rc, path = sys.argv[1:]
+          with open(path, 'rb') as f:
+              raw = f.read(262145)
+          if len(raw) > 262144:
+              print(label + ':fail:output-limit')
+              sys.exit(1)
+          lines = [line.strip() for line in raw.decode('utf-8', 'replace').splitlines()]
+          if (rc == '0' and ('test ' + test + ' ... ok') in lines
+                  and 'running 1 test' in lines
+                  and any(line.startswith('test result: ok. 1 passed; 0 failed; 0 ignored;')
+                          for line in lines)):
+              print(label + ':pass')
+              sys.exit(0)
+          stages = {
+              'sealing', 'readiness', 'live-fd-fence', 'mapping-compiler',
+              'c-error', 'c-clear', 'cpp-error', 'cpp-clear', 'live-challenge', 'cleanup',
+          }
+          reasons = {
+              'legacy-policy-unavailable', 'preload-fd-boundary', 'denied-read-control',
+              'admitted-read-control', 'exec-denial-control', 'pinned-dso-or-abi-unavailable',
+              'postload-fd-boundary', 'descriptor-fixture', 'spawn', 'sentinel-not-closed',
+              'child-signaled', 'unexpected-fixture-invocation', 'missing-or-invalid-confirmation',
+              'group-cleanup-failed', 'cancelled',
+          }
+          for line in lines:
+              if line.startswith('sealed probe failed: '):
+                  pair = line[len('sealed probe failed: '):].split(':')
+                  if len(pair) == 2 and pair[0] in stages and pair[1] in reasons:
+                      print(label + ':fail:' + ':'.join(pair))
+                      sys.exit(1)
+          preflight = (
+              ('fixed trusted Apple build tools unavailable', 'apple-build-tools'),
+              ('fixed trusted clangd unavailable', 'apple-clangd'),
+              ('canonical trusted libclang unavailable', 'apple-libclang'),
+              ('existing Apple plan unavailable', 'apple-plan'),
+              ('validated Apple SDK unavailable', 'apple-sdk'),
+              ('no unique already-admitted Clang include', 'compiler-headers'),
+              ('strict selected compiler manifest unavailable', 'selected-manifest'),
+              ('sealed fixture failed to build', 'fixture-build'),
+              ('unexpected bootstrap direct dependency', 'direct-dependency'),
+              ('unrecognized Mach-O imports', 'direct-dependency'),
+              ('sealed fixture image verification failed', 'image-verification'),
+              ('fixture controller gave no valid stage', 'invalid-stage'),
+          )
+          for text, category in preflight:
+              if any(line == text or line.startswith(text + ':') for line in lines):
+                  print(label + ':fail:' + category)
+                  sys.exit(1)
+          print(label + ':fail:unclassified')
+          sys.exit(1)
+          PY
+            then
+              :
+            else
+              failed=1
+            fi
+          done
+          exit "$failed"
