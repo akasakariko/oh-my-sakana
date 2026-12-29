@@ -1,6 +1,6 @@
 name = "@std/agents-md-loader"
 version = "0.1.0"
-description = "Reads AGENTS.md from the project cwd and appends it to the base system prompt before each model call."
+description = "Receives scoped AGENTS.md text from the host and appends it to the base system prompt before each model call."
 kind = "middleware.wasm_module"
 api_version = "1.0.0"
 source = "./agents_md_loader.wasm"
@@ -9,8 +9,8 @@ trust = "sandboxed-runtime"
 [build]
 toolchain = "cargo-component"
 
-# WASI must be linked so the module can read AGENTS.md. The host preopens the
-# project cwd read-only; no network or write access is granted.
+# Rust component plumbing imports WASI. The embedded loader receives no host
+# filesystem preopens, network or write access.
 [links]
 wasi = true
 
