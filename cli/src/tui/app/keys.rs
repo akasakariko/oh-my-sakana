@@ -293,7 +293,17 @@ impl App {
 
     fn paste(&mut self, text: &str, bracketed: bool, read_png: impl FnOnce() -> Option<Vec<u8>>) {
         if text.is_empty() {
-            let Some(png) = read_png() else { return };
+            // An inferred paste (regrouped text keys) is never permission to
+            // inspect the system clipboard. Only an explicit paste may do so.
+            if self.fullscreen.is_some() && !bracketed {
+                return;
+            }
+            let Some(png) = read_png() else {
+                if self.fullscreen.is_some() {
+                    self.note("· No PNG image available from the system clipboard.".into());
+                }
+                return;
+            };
             self.composer.paste_image(png);
         } else {
             // Terminals may send pasted line breaks as CR or CRLF.
@@ -443,6 +453,11 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char('v')
+                if self.fullscreen.is_some() && key.modifiers == KeyModifiers::CONTROL =>
+            {
+                self.paste("", true, clipboard::read_png);
+            }
             KeyCode::Char('c') if ctrl => {
                 self.on_ctrl_c();
                 return; // keep the armed state this key set
@@ -710,7 +725,22 @@ impl App {
             self.note(super::LOGIN_HINT.into());
             return;
         }
-        let kept = clipboard::keep_images(&self.cwd, &self.session_id, self.composer.images());
+        // The native Messages codec rejects images before inference. Detect
+        // the actual bound transport, not a model name a gateway can reuse.
+        let fullscreen = self.fullscreen.is_some();
+        if fullscreen
+            && self.submitter.native_model().is_some()
+            && self.composer.images().next().is_some()
+        {
+            self.note("· This provider connection does not support image input. Your draft is unchanged; remove the image to send text.".into());
+            return;
+        }
+        let images = self
+            .composer
+            .numbered_images()
+            .enumerate()
+            .map(|(index, (number, png))| (if fullscreen { number } else { index + 1 }, png));
+        let kept = clipboard::keep_images(&self.cwd, &self.session_id, images);
         let attachments = match kept {
             Ok(images) => images,
             Err(err) => {
