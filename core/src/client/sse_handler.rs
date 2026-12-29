@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -17,6 +17,8 @@ pub struct StreamAccumulator<H> {
     text_runs: Vec<(usize, usize)>,
     tool_calls: BTreeMap<usize, ToolCallAccum>,
     output_items: BTreeMap<usize, Value>,
+    // Even an added item which never finishes separates adjacent action groups.
+    item_kinds: BTreeMap<usize, OutputKind>,
     response_id: Option<String>,
     usage: Option<Usage>,
     error: Option<LlmError>,
@@ -35,6 +37,7 @@ where
             text_runs: Vec::new(),
             tool_calls: BTreeMap::new(),
             output_items: BTreeMap::new(),
+            item_kinds: BTreeMap::new(),
             response_id: None,
             usage: None,
             error: None,
@@ -134,6 +137,7 @@ where
             Some("response.output_item.added") => {
                 let index = event_index(&event);
                 if let Some(item) = event.get("item") {
+                    self.item_kinds.insert(index, OutputKind::of(item));
                     self.seed_function_call(index, item);
                     if item["type"] == "reasoning" {
                         self.handler.on_reasoning_state(true);
@@ -153,6 +157,7 @@ where
             Some("response.output_item.done") => {
                 let index = event_index(&event);
                 if let Some(item) = event.get_mut("item").map(Value::take) {
+                    self.item_kinds.insert(index, OutputKind::of(&item));
                     self.seed_function_call(index, &item);
                     if item["type"] == "reasoning" {
                         self.handler.on_reasoning_state(false);
@@ -243,15 +248,8 @@ where
     // The engine pairs finished local calls with aborted results; it does
     // not execute them. Keep their original wire identity for this origin.
     fn finish_interrupted(&mut self) {
-        use std::ops::Bound::{Excluded, Unbounded};
-
-        let started = std::mem::take(&mut self.tool_calls);
-        for (i, item) in &self.output_items {
-            if let Some(call) = ToolCallAccum::finished(item) {
-                self.tool_calls.insert(*i, call);
-            }
-        }
-        if self.tool_calls.is_empty() {
+        let retained = self.interrupted_actions();
+        if retained.is_empty() {
             self.output_items.clear(); // portable text alone suffices
             return;
         }
@@ -271,17 +269,7 @@ where
         let mut ordered = Vec::new();
         for (i, item) in std::mem::take(&mut self.output_items) {
             let keep = match item["type"].as_str() {
-                Some("function_call") => self.tool_calls.contains_key(&i),
-                // Responses orders reasoning with its following call(s); it
-                // supplies no reasoning-to-call foreign key. Do not move a
-                // reasoning item across an unfinished call to a later batch.
-                Some("reasoning") => {
-                    item_is_finished(&item)
-                        && started
-                            .range((Excluded(i), Unbounded))
-                            .next()
-                            .is_some_and(|(next, _)| self.tool_calls.contains_key(next))
-                }
+                Some("function_call" | "web_search_call" | "reasoning") => retained.contains(&i),
                 Some("message") if item_is_finished(&item) => {
                     let matching = texts.get(&i).is_some_and(|s| message_has_text(&item, s));
                     if matching {
@@ -304,6 +292,63 @@ where
             .map(|(_, item)| item)
             .enumerate()
             .collect();
+    }
+
+    /// Responses has no reasoning-to-action foreign key. Its ordered output
+    /// places reasoning before an action batch. Consecutive local calls form
+    /// one parallel batch even when an earlier sibling has not finished.
+    /// A hosted action, other item, or new reasoning block separates batches.
+    fn interrupted_actions(&mut self) -> BTreeSet<usize> {
+        // Lightweight compatible providers sometimes send deltas without an
+        // output_item.added. Include those observed local calls/text boundaries.
+        for i in self.tool_calls.keys() {
+            self.item_kinds.entry(*i).or_insert(OutputKind::Local);
+        }
+        for (i, _) in &self.text_runs {
+            self.item_kinds.entry(*i).or_insert(OutputKind::Other);
+        }
+        self.tool_calls.clear();
+
+        let mut retained = BTreeSet::new();
+        let mut group = None;
+        let mut has_finished_action = false;
+        for (&i, &kind) in self.item_kinds.iter().rev() {
+            let item = self.output_items.get(&i);
+            if kind == OutputKind::Reasoning {
+                if !item.is_some_and(item_is_finished) {
+                    has_finished_action = false;
+                } else if has_finished_action {
+                    retained.insert(i);
+                }
+                // Consecutive reasoning items share the following action group,
+                // but no earlier actions can be joined to it across reasoning.
+                group = None;
+                continue;
+            }
+            if group != Some(kind) {
+                has_finished_action = false;
+                group = Some(kind);
+            }
+            let finished = match kind {
+                OutputKind::Local => {
+                    let Some(call) = item.and_then(ToolCallAccum::finished) else {
+                        continue;
+                    };
+                    self.tool_calls.insert(i, call);
+                    true
+                }
+                OutputKind::HostedSearch => item.is_some_and(|item| {
+                    item["status"] == "completed"
+                        && item["id"].as_str().is_some_and(|id| !id.is_empty())
+                }),
+                OutputKind::Other | OutputKind::Reasoning => false,
+            };
+            if finished {
+                retained.insert(i);
+                has_finished_action = true;
+            }
+        }
+        retained
     }
 
     pub fn into_message(self) -> Message {
@@ -397,6 +442,25 @@ struct ToolCallAccum {
     id: String,
     name: String,
     arguments: String,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutputKind {
+    Local,
+    HostedSearch,
+    Reasoning,
+    Other,
+}
+
+impl OutputKind {
+    fn of(item: &Value) -> Self {
+        match item["type"].as_str() {
+            Some("function_call") => Self::Local,
+            Some("web_search_call") => Self::HostedSearch,
+            Some("reasoning") => Self::Reasoning,
+            _ => Self::Other,
+        }
+    }
 }
 
 fn item_is_finished(item: &Value) -> bool {
@@ -597,6 +661,22 @@ mod tests {
             reply.message().to_response_items(),
             [serde_json::json!({"role": "assistant", "content": "visible"})]
         );
+    }
+
+    #[test]
+    fn interrupted_hosted_action_is_a_boundary_even_without_a_done_item() {
+        let mut acc = StreamAccumulator::new(NullHandler);
+        for line in [
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"hosted-only"}}"#,
+            r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"web_search_call","id":"not-finished","status":"in_progress"}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":"local","name":"read","arguments":"{}"}}"#,
+        ] {
+            acc.ingest(line);
+        }
+        let reply = acc.into_reply();
+        let items = reply.message().to_response_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["call_id"], "local");
     }
 
     #[test]
