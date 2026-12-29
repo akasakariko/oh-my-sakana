@@ -22,6 +22,6 @@ reviewer disarms the reminder; use `/advisor unwatch` to disarm it yourself.
 
 Requests can incur provider charges; at most three review attempts are made per
 TUI process. A failed or cancelled call still consumes one attempt. `/advisor off`
-cancels local waiting and clears the staged fields, without resetting the cap;
+cancels local waiting (it cannot recall data already sent) and clears the staged fields, without resetting the cap;
 `/advisor on` enables the command again. No active chat model or durable profile
 is changed.

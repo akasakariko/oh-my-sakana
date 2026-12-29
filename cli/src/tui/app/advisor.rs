@@ -204,9 +204,14 @@ impl App {
                 self.note(format!("Advisor: {state}; {running}; reviewer {model}; attempts {}/{CALL_LIMIT}; automatic trigger {watch}.\n{HELP}",self.advisor.calls));
             }
             "off" => {
+                let in_flight = self.advisor.running;
                 self.advisor.reset_binding();
                 self.advisor.disabled = true;
-                self.note("Advisor disabled; staged data and trigger cleared.".into());
+                self.note(if in_flight {
+                    "Advisor disabled; stopped waiting locally. Data already sent cannot be recalled.".into()
+                } else {
+                    "Advisor disabled; staged data and trigger cleared.".into()
+                });
             }
             "on" => {
                 self.advisor.disabled = false;
@@ -215,12 +220,12 @@ impl App {
             _ if self.advisor.disabled => {
                 self.note("Advisor disabled; use /advisor on. Nothing sent.".into())
             }
+            _ if self.advisor.running => {
+                self.note("Advisor is reviewing; /advisor off stops local waiting. A request already sent cannot be recalled.".into())
+            }
             "deny" | "unwatch" => {
                 self.advisor.changed();
-                self.note("Nothing shared; pending consent and automatic trigger cleared.".into());
-            }
-            _ if self.advisor.running => {
-                self.note("Advisor is reviewing; /advisor off cancels.".into())
+                self.note("Nothing shared by this action; pending consent and local reminder cleared.".into());
             }
             "task" | "diff" | "evidence" => {
                 self.advisor.changed();
