@@ -71,6 +71,7 @@ struct Runtime {
     // Owned/polled here, not spawned: dropping it closes only this transport.
     explicit_shell: Option<ExplicitShell>,
     side_request: Option<sakanacode_core::session::side_question::SideRequest>,
+    advisor_request: Option<sakanacode_core::session::advisor::ReviewRequest>,
     /// Live background `/swarm` handle (structured event stream + stop + corrections).
     swarm_handle: Option<sakanacode_core::swarm::SwarmHandle>,
     builtin_broker: Option<sakanacode_core::swarm::BuiltinProjectBrokerHost>,
@@ -159,7 +160,36 @@ fn fold_core_event(app: &mut App, convo: &Conversation, event: Event, details: E
     ) {
         app.on_task_checklist_update(&event.id, steps);
     }
-    app.on_core_event_with_details(event, details);
+    // Only a real native job can attest the monitored process exit. Middleware
+    // failures, replay, blocked or unknown invocations must not arm a review.
+    let observed = match &event.msg {
+        sakanacode_core::protocol::EventMsg::ToolCallEnd { exit_code, .. }
+            if app.advisor_watching() && details.interruption.is_none() =>
+        {
+            advisor_observed_status(
+                details
+                    .shell_job_id
+                    .and_then(|id| convo.shell_job_status(id)),
+                *exit_code,
+            )
+        }
+        _ => None,
+    };
+    app.on_live_core_event(event, details, observed);
+}
+
+pub(super) fn advisor_observed_status(
+    status: Option<sakanacode_core::session::ShellJobStatus>,
+    reported: Option<i32>,
+) -> Option<i32> {
+    match status {
+        Some(sakanacode_core::session::ShellJobStatus::ProcessStatus(code))
+            if (0..=125).contains(&code) && Some(code) == reported =>
+        {
+            Some(code)
+        }
+        _ => None,
+    }
 }
 
 async fn drain_after_input(
@@ -217,6 +247,7 @@ fn retires_swarm(request: &Request) -> bool {
         | Request::Edit(_)
         | Request::ShellJobs(_)
         | Request::ShellJobStatus(_)
+        | Request::Advisor(_)
         | Request::ExplicitShell(_)
         | Request::SideQuestion(..)
         | Request::McpStatus
@@ -889,6 +920,9 @@ impl Runtime {
     /// already queued, so a token burst costs ONE repaint instead of one per
     /// token (the flood shows as tearing mid-stream).
     async fn pump(&mut self) -> Flow {
+        if !self.app.advisor_running() {
+            self.advisor_request = None;
+        }
         if !self.app.waiting_for_side_answer() {
             self.side_request = None;
         }
@@ -973,6 +1007,11 @@ impl Runtime {
                 if let Ok(version) = version {
                     self.app.offer_update(version, self.size);
                 }
+            },
+            answer = async { self.advisor_request.as_mut().expect("guarded").await },
+                if self.advisor_request.is_some() => {
+                self.advisor_request = None;
+                self.app.advisor_finished(Some(answer));
             },
             result = async { self.explicit_shell.as_mut().expect("guarded").await },
                 if self.explicit_shell.is_some() => {
@@ -1271,12 +1310,38 @@ impl Runtime {
         } else if self.swarm_is_retiring() {
             self.app
                 .note("· Waiting for /swarm to stop. This action wasn't run.".into());
+            if matches!(&request, Request::Advisor(_)) {
+                // The generic refusal must settle the review already admitted
+                // by the app. Its call budget remains spent, with no dispatch.
+                self.app.advisor_finished(None);
+            }
             return Ok(());
         }
         match request {
             // A permission-mode change or a `/model` pick: rebuild the
             // conversation, keeping the session id so the transcript context
             // carries over.
+            Request::Advisor(request) => {
+                if self.app.advisor_running() {
+                    let (route, packet, shared) = *request;
+                    let mut settings = self.app.client_settings();
+                    settings.model = route.model;
+                    settings.effort = None;
+                    settings.web_search = false;
+                    self.advisor_request = settings.client("oms").ok().and_then(|client| {
+                        self.convo.advisor_review(
+                            &route.source,
+                            &route.target,
+                            client,
+                            packet,
+                            shared,
+                        )
+                    });
+                    if self.advisor_request.is_none() {
+                        self.app.advisor_finished(None);
+                    }
+                }
+            }
             Request::ExplicitShell(_) => unreachable!("handled above"),
             Request::SideQuestion(question, activity) => {
                 // A main event (e.g. a plan decision) can supersede the panel
@@ -3005,6 +3070,7 @@ pub(crate) async fn run(
         quota_rx: None,
         explicit_shell: None,
         side_request: None,
+        advisor_request: None,
         swarm_handle: None,
         builtin_broker: None,
         pending_builtin: None,

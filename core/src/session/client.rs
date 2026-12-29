@@ -1242,6 +1242,29 @@ impl Conversation {
         Box::pin(super::side_question::ask(client, question, activity))
     }
 
+    /// Start a single isolated review only if the original live binding and the
+    /// explicitly selected destination still match the frontend's decision.
+    /// The caller budgets requests, and never receives a submitter for this job.
+    pub fn advisor_review(
+        &self,
+        source: &str,
+        target: &str,
+        reviewer: crate::client::LlmClient,
+        packet: super::advisor::Packet,
+        shared: bool,
+    ) -> Option<super::advisor::ReviewRequest> {
+        if self.native_host_only
+            || !packet.valid()
+            || (!shared && source != target)
+            || self.session.upgrade()?.client().provider_key() != Some(source)
+            || reviewer.provider_key() != Some(target)
+        {
+            return None;
+        }
+        let client = reviewer.for_side_question()?;
+        Some(Box::pin(super::advisor::review(client, packet)))
+    }
+
     /// A local user action bound to this live session, not a model tool call.
     /// The ordinary CLI runtime owns and polls the future, excluding other
     /// submissions and rebinding until it settles. Dropping it cancels the runner.

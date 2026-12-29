@@ -4,6 +4,7 @@
 //! owns the submission sender and event receiver, and spawns the
 //! `engine.main_loop`.
 
+pub mod advisor;
 pub mod client;
 pub(crate) mod code_state;
 mod error;
