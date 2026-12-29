@@ -87,7 +87,11 @@ oms resume "auth refactor" # Reopen a session by its /rename title or short sess
 oms resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
 ```
 
-Session transcripts are stored in `~/.sakana/sessions/` by default. Run `oms resume` in the same project to reopen a session.
+Session transcripts, tool output, attachments and archived transcripts live in the workspace's `.sakana/sessions/`. Interactive prompt history is `.sakana/history.jsonl`. Run `oms resume` in the same workspace.
+
+OMS creates `.sakana/.gitignore` for local records when opening a session, unless the file already exists. The default patterns are `/sessions/`, `/history.jsonl`, `/relocation/` (for workspaces with relocated Sakana Code records) and `/.gitignore`. Project config and skills remain shareable. If you maintain your own `.sakana/.gitignore`, add the patterns you want yourself. If the directory is read-only or the file cannot be created, OMS continues; check the index before committing.
+
+From the workspace, run `git ls-files -- .sakana/sessions .sakana/history.jsonl .sakana/relocation` to list records already tracked, and `git diff --cached --name-only -- .sakana` to check what is staged. Ignore rules do not untrack files, remove earlier commits or back up local sessions. Keep `SAKANA_HOME` outside a repository: its global session index, diagnostic log and credentials are not protected by project rules.
 
 Interactive chat uses fullscreen by default. The prompt and status stay at
 the bottom while the conversation scrolls. Use the mouse wheel or Page Up /
@@ -422,22 +426,22 @@ All global flags can be used with interactive `oms`, `oms resume`, or headless `
 | `SAKANA_PROVIDER` | Default provider ID, such as `chatgpt` or `deepseek` |
 | `SAKANA_MODEL` | Default model ID or `provider/model` |
 | `SAKANA_REASONING_EFFORT` | Default reasoning effort for the selected model |
-| `SAKANA_HOME` | Base directory for config, sessions, and skills (default: `~/.sakana`) |
+| `SAKANA_HOME` | Base directory for user config, the session index, and user skills (default: `~/.sakana`) |
 | `SAKANA_THEME` | Force CLI theme palette (`dark` or `light`) |
 
-#### Files & Directories (`$SAKANA_HOME`, default `~/.sakana`)
+#### User and project files (`$SAKANA_HOME` defaults to `~/.sakana`)
 
 | Path | Purpose |
 | --- | --- |
 | `~/.sakana/config.toml` | User configuration (default model, `[runtime.client] web_search`, registered Wasm tool manifests) |
 | `~/.sakana/credentials.json` | ChatGPT and plugin credentials on builds without the OS keychain (`0600` on Unix). |
-| `~/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
+| `<project>/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
 | `~/.sakana/skills/<name>/SKILL.md` | User-level skills loaded across all workspaces |
 | `~/.agents/skills/<name>/SKILL.md` | User-level skills shared with other agents |
 | `<project>/.sakana/skills/<name>/SKILL.md` | Project-level skills (override user skills of the same name) |
 | `<project>/.agents/skills/<name>/SKILL.md` | Project-level skills shared through the repository |
 | `<project>/AGENTS.md` | Project instructions automatically loaded into the agent's context |
-| `~/.sakana/application-log.txt` | Application and runtime diagnostic logs |
+| `~/.sakana/cli-log.txt` | Application and runtime diagnostic logs |
 
 For skills with the same name, project skills take priority over user skills; within each scope, `.agents/skills` takes priority over `.sakana/skills`.
 
