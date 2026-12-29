@@ -57,3 +57,51 @@ async fn a_resume_fails_if_it_cannot_open_a_writer() {
         Err(OpenSessionError::TranscriptUnavailable { .. })
     ));
 }
+
+// The native Windows job runs this target. Exercise publication on NTFS as
+// well as the writer itself; the fullscreen/headless end-to-end tests use PTYs
+// and run on Linux and macOS.
+#[cfg(windows)]
+#[test]
+fn fresh_session_leaves_only_shareable_files_in_the_git_index() {
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let cwd = temp.path().join("workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        let output = cmd
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", home.join("unused-config"))
+            .arg("-c")
+            .arg(format!(
+                "core.excludesFile={}",
+                home.join("no-excludes").display()
+            ))
+            .args(args)
+            .current_dir(&cwd)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        output.stdout
+    };
+    git(&["init", "-q", "--template="]);
+    let transcript = Transcript::open(&cwd, "fixture");
+    assert!(transcript.append(&user_record("synthetic NTFS prompt")));
+    drop(transcript);
+    let records = cwd.join(".sakana");
+    std::fs::write(records.join("config.toml"), b"# shared\n").unwrap();
+    std::fs::write(records.join("history.jsonl"), b"\"fixture\"\n").unwrap();
+    git(&["add", "-A"]);
+    assert_eq!(git(&["ls-files", "-z"]), b".sakana/config.toml\0");
+}
