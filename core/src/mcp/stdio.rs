@@ -16,21 +16,26 @@ use crate::policy::Policy;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 
-pub(super) struct ServerIo {
-    pub(super) stdin: Pin<Box<dyn AsyncWrite + Send + Unpin>>,
-    pub(super) stdout: Pin<Box<dyn AsyncRead + Send + Unpin>>,
-    pub(super) guard: ChildGuard,
+#[cfg(target_os = "macos")]
+mod darwin_diagnostic;
+
+pub struct ServerIo {
+    pub(crate) stdin: Pin<Box<dyn AsyncWrite + Send + Unpin>>,
+    pub(crate) stdout: Pin<Box<dyn AsyncRead + Send + Unpin>>,
+    pub(crate) guard: ChildGuard,
 }
 
 /// Own the process even if protocol negotiation never completes. Ports and
 /// sessions do not hold a process-wide registry of these guards.
-pub(super) struct ChildGuard {
+pub struct ChildGuard {
     _owner: Owner,
 }
 
 enum Owner {
     #[cfg(not(windows))]
     Native { _guard: NativeGuard },
+    #[cfg(target_os = "macos")]
+    Diagnostic { _guard: darwin_diagnostic::Child },
     #[cfg(windows)]
     Mxc { _guard: ContainerGuard },
 }
@@ -70,6 +75,36 @@ impl Drop for ContainerGuard {
     fn drop(&mut self) {
         self.stderr.abort();
     }
+}
+
+/// Automatic diagnostics use a narrower host allowlist than interactive MCP.
+pub fn diagnostic_io(program: &Path, args: &[String], root: &Path) -> anyhow::Result<ServerIo> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        launch_diagnostic(sandbox::diagnostic_command(root, program)?, args)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (program, args, root);
+        anyhow::bail!("no workspace-only diagnostics sandbox available")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn launch_diagnostic(
+    mut plan: sandbox::DiagnosticCommand,
+    args: &[String],
+) -> anyhow::Result<ServerIo> {
+    plan.args(args);
+    native(plan)
+}
+
+#[cfg(target_os = "macos")]
+fn launch_diagnostic(
+    plan: sandbox::DiagnosticCommand,
+    args: &[String],
+) -> anyhow::Result<ServerIo> {
+    darwin_diagnostic::launch(&plan, args)
 }
 
 /// A policy combination we cannot implement with session-owned stdio.
@@ -224,6 +259,116 @@ mod tests {
             assert_eq!(error.to_string(), reason);
         }
         assert_eq!(policy_unavailable(&policy.allow_network(false)), None);
+    }
+
+    // A developer container may lack a trusted host runtime or user namespace.
+    // CI bypasses this developer-only probe: admitted platforms must always
+    // demonstrate both protocol replies and the sentinel reaching EOF.
+    #[cfg(target_os = "linux")]
+    async fn developer_diagnostic_available(root: &Path, cat: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut plan = match sandbox::diagnostic_command(root, cat) {
+            Ok(plan) => plan,
+            Err(error)
+                if std::fs::metadata("/usr/lib").is_ok_and(|m| m.uid() != 0)
+                    && error
+                        .chain()
+                        .any(|cause| cause.to_string() == "untrusted installed runtime") =>
+            {
+                return false
+            }
+            Err(error) => panic!("diagnostic fixture: {error:#}"),
+        };
+        let probe = plan.output().await;
+        if probe
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return false;
+        }
+        let result = probe.unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        if !result.status.success()
+            && [
+                "No permissions to create",
+                "Creating new namespace failed",
+                "Failed to create NETLINK_ROUTE socket: Operation not permitted",
+            ]
+            .iter()
+            .any(|expected| error.contains(expected))
+        {
+            return false;
+        }
+        assert!(result.status.success(), "{error}");
+        true
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn automatic_diagnostic_closes_ambient_fd_but_keeps_protocol_pipes() {
+        use std::io;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // An inheritable synthetic pipe must not affect concurrent tests or
+        // the children they spawn. A one-test process owns the entire fixture.
+        const WORKER: &str = "OMS_TEST_DIAGNOSTIC_PIPE_WORKER";
+        const TEST: &str =
+            "mcp::stdio::tests::automatic_diagnostic_closes_ambient_fd_but_keeps_protocol_pipes";
+        if std::env::var_os(WORKER).is_none() {
+            let r = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(WORKER, "1")
+                .output()
+                .unwrap();
+            assert!(
+                r.status.success() && String::from_utf8_lossy(&r.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let cat = Path::new("/bin/cat").canonicalize().unwrap();
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("CI").is_none() && !developer_diagnostic_available(&root, &cat).await {
+            return;
+        }
+
+        let plan = sandbox::diagnostic_command(&root, &cat).unwrap();
+        // Allocate *after* command preparation, to catch a parent-time list.
+        let (read, write) = io::pipe().unwrap();
+        let mut sentinel = tokio::net::unix::pipe::Receiver::from_owned_fd(read.into()).unwrap();
+        // SAFETY: duplicate only this synthetic pipe writer to an unoccupied
+        // descriptor. F_DUPFD deliberately clears FD_CLOEXEC on the copy.
+        let fd = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_DUPFD, 64) };
+        assert!(fd >= 64);
+        let writer = unsafe { OwnedFd::from_raw_fd(fd) };
+        drop(write);
+        let ServerIo {
+            mut stdin,
+            mut stdout,
+            guard,
+        } = launch_diagnostic(plan, &[]).unwrap();
+        drop(writer);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            stdin.write_all(b"A").await.unwrap();
+            stdin.flush().await.unwrap();
+            assert_eq!(stdout.read_u8().await.unwrap(), b'A');
+            // EOF while cat is provably alive means no copy of the extra fd
+            // survived. The second reply proves this wasn't process exit.
+            assert_eq!(sentinel.read(&mut [0]).await.unwrap(), 0);
+            stdin.write_all(b"B").await.unwrap();
+            stdin.flush().await.unwrap();
+            assert_eq!(stdout.read_u8().await.unwrap(), b'B');
+            drop(guard);
+            assert_eq!(stdout.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("diagnostic guard or descriptor ownership");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

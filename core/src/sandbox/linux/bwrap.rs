@@ -365,7 +365,7 @@ fn held(paths: &[PathBuf]) -> io::Result<Vec<(File, PathBuf)>> {
 /// access to its contents, and no waiting on a pipe. `None`: nothing to mount
 /// there, which covers a name under a file (`.git` in a linked worktree) and
 /// a link in a loop.
-fn opened(path: &Path) -> io::Result<Option<(File, PathBuf)>> {
+pub(super) fn opened(path: &Path) -> io::Result<Option<(File, PathBuf)>> {
     let spelled = CString::new(path.as_os_str().as_bytes())?;
     // Not `OpenOptions`: on musl it drops `O_PATH` from the custom flags, and
     // the plain open left would block on a FIFO the agent put at this name.
@@ -389,7 +389,7 @@ fn opened(path: &Path) -> io::Result<Option<(File, PathBuf)>> {
 
 /// `filter` as `--seccomp` reads it: the raw instructions, on a pipe. The
 /// program is far smaller than a pipe buffer, so the write cannot block.
-fn piped(filter: &[seccompiler::sock_filter]) -> io::Result<PipeReader> {
+pub(super) fn piped(filter: &[seccompiler::sock_filter]) -> io::Result<PipeReader> {
     let (reader, mut writer) = io::pipe()?;
     for instruction in filter {
         writer.write_all(&instruction.code.to_ne_bytes())?;

@@ -22,6 +22,140 @@ pub fn confine(
     Ok(cmd)
 }
 
+/// Only the Darwin close-by-default launcher can consume this plan. It
+/// cannot accidentally be spawned through the interactive MCP transport.
+#[cfg(target_os = "macos")]
+pub struct DiagnosticCommand {
+    pub(crate) profile: String,
+    pub(crate) program: std::path::PathBuf,
+    pub(crate) cwd: std::path::PathBuf,
+}
+
+/// The interactive shell intentionally can read most system files and contact
+/// credential helpers. Never use that profile for an automatically started LSP.
+#[cfg(target_os = "macos")]
+pub(super) fn diagnostic_command(
+    root: &Path,
+    program: &Path,
+    secrets: &[std::path::PathBuf],
+) -> anyhow::Result<DiagnosticCommand> {
+    Ok(DiagnosticCommand {
+        profile: diagnostic_profile(root, program, secrets)?,
+        program: program.to_owned(),
+        cwd: std::path::PathBuf::from("/"),
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_profile(
+    root: &Path,
+    program: &Path,
+    secrets: &[std::path::PathBuf],
+) -> anyhow::Result<String> {
+    use anyhow::{ensure, Context as _};
+    let mut p = String::from("(version 1)\n(deny default)\n(allow sysctl-read)\n(allow process-info* (target self))\n(allow signal (target self))\n");
+    let at = |path: &Path| -> anyhow::Result<String> {
+        ensure!(
+            path.is_absolute()
+                && path
+                    .to_str()
+                    .is_some_and(|s| !s.chars().any(char::is_control)),
+            "unsupported diagnostics path"
+        );
+        Ok(sbpl_string(path))
+    };
+    let _ = root; // The live project is never exposed to the server.
+    let exe = at(program)?;
+    let _ = writeln!(
+        p,
+        "(allow process-exec file-read* file-map-executable (literal {exe}))"
+    );
+    // Traverse only known ancestors. No unrestricted filesystem reads, shell
+    // execution, file writes, pasteboard/keychain services, or network grants.
+    {
+        for dir in program.ancestors().skip(1) {
+            let _ = writeln!(p, "(allow file-read-metadata (literal {}))", at(dir)?);
+        }
+    }
+    for dir in [
+        "/usr/lib/system",
+        "/System/Library/dyld",
+        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+        "/System/Library/Frameworks/CoreFoundation.framework",
+        "/System/Library/Frameworks/Foundation.framework",
+    ] {
+        let _ = writeln!(
+            p,
+            "(allow file-read* file-map-executable (subpath {}))",
+            at(Path::new(dir))?
+        );
+    }
+    for name in [
+        "dyld",
+        "libSystem.B.dylib",
+        "libc++.1.dylib",
+        "libc++abi.dylib",
+        "libz.1.dylib",
+        "libobjc.A.dylib",
+        "libxml2.2.dylib",
+    ] {
+        let location = std::path::PathBuf::from("/usr/lib").join(name);
+        let _ = writeln!(
+            p,
+            "(allow file-read* file-map-executable (literal {}))",
+            at(&location)?
+        );
+    }
+    let prefix = program
+        .parent()
+        .and_then(Path::parent)
+        .context("unsupported toolchain layout")?;
+    // Only these installed compiler libraries, never the toolchain prefix or
+    // an entire directory containing a user's other projects.
+    let lib = prefix.join("lib");
+    for name in [
+        "libclang-cpp.dylib",
+        "libclang.dylib",
+        "libLTO.dylib",
+        "libLLVM.dylib",
+        "liblldb.dylib",
+        "libclang_rt.osx_dynamic.dylib",
+    ] {
+        let location = lib.join(name);
+        if !super::trusted_compiler_resource(&location) {
+            continue;
+        }
+        let _ = writeln!(
+            p,
+            "(allow file-read* file-map-executable (literal {}))",
+            at(&location)?
+        );
+    }
+    if let Ok(entries) = std::fs::read_dir(lib.join("clang")) {
+        for version in entries.take(16).flatten() {
+            if !version.file_name().to_str().is_some_and(|n| {
+                !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+            }) {
+                continue;
+            }
+            let headers = version.path().join("include");
+            if super::trusted_compiler_resource(&headers)
+                && headers.canonicalize().is_ok_and(|s| s == headers)
+            {
+                let _ = writeln!(p, "(allow file-read* (subpath {}))", at(&headers)?);
+            }
+        }
+    }
+    for secret in secrets {
+        let _ = writeln!(
+            p,
+            "(deny file-read* file-map-executable (subpath {}))",
+            at(secret)?
+        );
+    }
+    Ok(p)
+}
+
 /// The Seatbelt profile enforcing `policy`.
 ///
 /// It is allow-by-default (a bare `(deny default)` aborts processes at
@@ -124,6 +258,25 @@ mod tests {
 
     fn ws() -> Policy {
         Policy::workspace_write([PathBuf::from("/work/space")])
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn automatic_diagnostics_profile_uses_positive_file_grants_and_no_host_ipc() {
+        let workspace = Path::new("/project/c");
+        let clangd = Path::new("/tool/clang/bin/clangd");
+        let protected = std::path::PathBuf::from("/private/reserved");
+        let p = diagnostic_profile(workspace, clangd, &[protected]).unwrap();
+        assert!(p.contains("(deny default)") && !p.contains("/project/c"));
+        assert!(
+            !p.contains("(allow default)")
+                && !p.contains("(allow mach-lookup")
+                && !p.contains("(allow network")
+        );
+        assert!(!p.contains("(subpath \"/\")") && !p.contains("(subpath \"/tool\")"));
+        assert!(
+            p.ends_with("(deny file-read* file-map-executable (subpath \"/private/reserved\"))\n")
+        );
     }
 
     #[test]

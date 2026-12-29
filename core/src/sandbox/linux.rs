@@ -23,6 +23,8 @@
 //! home as the workspace.
 
 mod bwrap;
+mod diagnostics;
+pub(super) use diagnostics::command as diagnostic_command;
 mod landlock;
 mod seccomp;
 

@@ -164,6 +164,65 @@ pub(crate) fn stdio_command(policy: &Policy, cwd: &Path, program: &str) -> anyho
     Ok(cmd)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) type DiagnosticCommand = Command;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::DiagnosticCommand;
+
+/// Private, read-only diagnostics namespace: never fall back to shell/MCP's
+/// broader OS access or to an unconfined process when a backend is missing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn diagnostic_command(root: &Path, program: &Path) -> anyhow::Result<DiagnosticCommand> {
+    use anyhow::ensure;
+    use std::os::unix::fs::MetadataExt as _;
+    let executable = program.metadata()?;
+    ensure!(
+        executable.is_file() && executable.nlink() == 1 && executable.mode() & 0o111 != 0,
+        "expected a single-link installed executable"
+    );
+    let home = dirs::home_dir().and_then(|p| p.canonicalize().ok());
+    let home = confined_credential_home(home.as_deref())?;
+    let secrets = Policy::planning(root).secret_paths(Some(home));
+    ensure!(
+        root.parent().is_some()
+            && root.canonicalize()? == root
+            && program.canonicalize()? == program
+            && program.is_file()
+            && root.is_dir()
+            && !program.starts_with(root)
+            && !secrets.iter().any(|s| {
+                let s = crate::policy::name_folded(s);
+                let root = crate::policy::name_folded(root);
+                root.starts_with(&s)
+                    || s.starts_with(&root)
+                    || crate::policy::name_folded(program).starts_with(s)
+            }),
+        "workspace or installed server intersects an untrusted or reserved location"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = linux::diagnostic_command(root, program, &secrets)?;
+        cmd.current_dir("/").env_clear();
+        detach_from_terminal(&mut cmd);
+        Ok(cmd)
+    }
+    #[cfg(target_os = "macos")]
+    macos::diagnostic_command(root, program, &secrets)
+}
+
+/// Additional installed compiler resources are implicit, unlike the explicitly
+/// selected executable. Never extend those grants into a user-writable tree.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn trusted_compiler_resource(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    path.is_absolute()
+        && path.canonicalize().is_ok_and(|actual| {
+            actual
+                .ancestors()
+                .all(|p| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0))
+        })
+}
+
 /// No stdin and no controlling terminal: a command that prompts (`rm` on
 /// stdin, `openssl` on `/dev/tty`) fails at once instead of taking the CLI's
 /// keystrokes.

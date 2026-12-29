@@ -1,0 +1,88 @@
+//! Native product admission, using real compiler diagnostics and the ordinary
+//! session's actual edit tools. There is no fallback to the framed test peer.
+use super::*;
+use crate::lsp::tests::installed;
+
+#[tokio::test]
+async fn installed_clangd_reports_real_c_edits_in_the_diagnostic_sandbox() {
+    // A developer without clangd/namespace support can run the regular
+    // suite. CI supplies its authenticated distribution's installed clangd
+    // executable explicitly; once supplied, any diagnostic failure is fatal.
+    let Some(program) = std::env::var_os("OMS_TEST_REQUIRED_CLANGD") else {
+        return;
+    };
+    let program = Path::new(&program);
+    assert!(program.is_absolute() && program.is_file(), "{program:?}");
+
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let policy = Policy::workspace_write([root.clone()]);
+    let agent = AgentState::new(LlmClient::new_null(), &root)
+        .with_policy(policy.clone())
+        .with_middleware_activation_config(MiddlewareActivation {
+            enabled: false,
+            module_activation_flags: Default::default(),
+        });
+    let mut s = Session::new("installed-c-diagnostics", Arc::new(agent));
+    s.lsp = Some(installed(&root, &policy, program).expect("operator-pinned diagnostic launcher"));
+
+    std::fs::write(root.join("value.h"), "#define OMS_FIXTURE_VALUE 17\n").unwrap();
+    let clean = "#include \"value.h\"\nint main(void) { return OMS_FIXTURE_VALUE; }\n";
+    let cancel = CancellationToken::new();
+    // Start with a *new* file. Otherwise an existing missing-header error
+    // could cancel out of the before/after delta and evade this positive test.
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"demo.c","content":clean}),
+        &cancel,
+    )
+    .await;
+    assert!(out.contains("[LSP demo.c: 0 new, 0 cleared]"), "{out}");
+
+    let bad = clean.replace("OMS_FIXTURE_VALUE", "oms_native_missing_one");
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"demo.c","content":bad}),
+        &cancel,
+    )
+    .await;
+    assert!(
+        out.contains("[LSP demo.c: 1 new, 0 cleared]")
+            && out.contains("error:")
+            && out.contains("oms_native_missing_one"),
+        "{out}"
+    );
+
+    let out = dispatch(
+        &s,
+        "edit_file",
+        json!({"file_path":"demo.c","old_string":"oms_native_missing_one","new_string":"OMS_FIXTURE_VALUE"}),
+        &cancel,
+    )
+    .await;
+    assert!(out.contains("[LSP demo.c: 0 new, 1 cleared]"), "{out}");
+    assert_eq!(std::fs::read_to_string(root.join("demo.c")).unwrap(), clean);
+
+    let replacement = clean.replace("OMS_FIXTURE_VALUE", "oms_native_missing_two");
+    let patch = "*** Begin Patch\n*** Update File: demo.c\n@@\n-int main(void) { return OMS_FIXTURE_VALUE; }\n+int main(void) { return oms_native_missing_two; }\n*** Add File: second.c\n+#include \"value.h\"\n+int another(void) { return OMS_FIXTURE_VALUE; }\n*** End Patch";
+    let out = dispatch(&s, "apply_patch", json!({"input":patch}), &cancel).await;
+    assert!(
+        out.contains("[LSP demo.c: 1 new, 0 cleared]")
+            && out.contains("error:")
+            && out.contains("oms_native_missing_two")
+            && out.contains("[LSP second.c: 0 new, 0 cleared]"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("demo.c")).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("second.c")).unwrap(),
+        "#include \"value.h\"\nint another(void) { return OMS_FIXTURE_VALUE; }\n"
+    );
+    s.lsp.as_ref().unwrap().shutdown().await;
+    assert!(s.lsp.as_ref().unwrap().observer().is_none());
+}

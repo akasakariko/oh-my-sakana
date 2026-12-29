@@ -197,3 +197,5 @@ on the tagged `type` field.
 First-party code in this repository is licensed under the
 [Apache License, Version 2.0](https://github.com/akasakariko/oh-my-sakana/blob/main/LICENSE).
 Third-party code and assets keep their own licenses.
+
+After an edit, optionally get [incremental C diagnostics from clangd](../docs/c-lsp.md). This is off by default and requires an explicitly selected workspace and server.

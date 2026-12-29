@@ -72,6 +72,10 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
         run: cargo test --locked --manifest-path core/Cargo.toml --lib hashline
+      - name: Verify native diagnostic descriptor isolation and protocol pipes on macOS
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+        run: cargo test --locked --manifest-path core/Cargo.toml --lib mcp::stdio::tests::automatic_diagnostic_closes_ambient_fd_but_keeps_protocol_pipes -- --exact
       - name: Run CLI tests
         run: cargo nextest run --locked --manifest-path cli/Cargo.toml
       - name: Build CLI binary for the headless exercises

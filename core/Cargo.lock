@@ -3024,6 +3024,7 @@ dependencies = [
  "libc",
  "log",
  "mxc-sdk",
+ "object",
  "open",
  "path-clean",
  "percent-encoding",

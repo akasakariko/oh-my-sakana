@@ -8,6 +8,8 @@ pub mod client;
 mod error;
 mod headless;
 #[cfg(test)]
+mod lsp_tests;
+#[cfg(test)]
 mod native_write_observation_tests;
 mod progress;
 pub(crate) mod shell_jobs;
@@ -182,6 +184,7 @@ pub(crate) struct ToolTurn {
     shell_job_id: Option<u64>,
     shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
     read_receipt: Option<Arc<AtomicBool>>,
+    pub(crate) lsp_edits: Option<crate::lsp::Observer>,
     pub(crate) native_write_gate: Option<crate::agent::NativeWriteGate>,
     #[cfg(test)]
     pub(crate) write_commit_capture: Option<NativeWriteCapture>,
@@ -198,6 +201,7 @@ impl ToolTurn {
             shell_job_id,
             shell_return: None,
             read_receipt: None,
+            lsp_edits: None,
             native_write_gate: None,
             #[cfg(test)]
             write_commit_capture: None,
@@ -265,6 +269,7 @@ pub(crate) enum Step<'a> {
 }
 
 pub struct Session {
+    lsp: Option<crate::lsp::Diagnostics>,
     trace_session: u64,
     /// Stable session id; names the transcript file.
     id: String,
@@ -316,7 +321,8 @@ impl Session {
     }
 
     fn start_fresh(id: String, transcript: Arc<Transcript>, agent_state: Arc<AgentState>) -> Self {
-        Self::start_fresh_with_config(id, transcript, agent_state, compact_config())
+        let lsp = crate::lsp::Diagnostics::configured(agent_state.cwd(), agent_state.policy());
+        Self::start_fresh_with_config(id, transcript, agent_state, compact_config(), lsp)
     }
 
     /// The separate native host actor never executes an ordinary engine turn,
@@ -327,6 +333,7 @@ impl Session {
             Arc::new(Transcript::native_host_memory_only()),
             agent_state,
             crate::project_config::ContextConfig::default(),
+            None,
         )
     }
 
@@ -335,10 +342,12 @@ impl Session {
         transcript: Arc<Transcript>,
         agent_state: Arc<AgentState>,
         context: crate::project_config::ContextConfig,
+        lsp: Option<crate::lsp::Diagnostics>,
     ) -> Self {
         let system_prompts = agent_state.system_prompts().to_vec();
         let context_tokens = approx_history_tokens(&system_prompts);
         let session = Self {
+            lsp,
             trace_session: crate::local_trace::next_id(),
             id,
             is_subagent: false,
@@ -496,6 +505,7 @@ impl Session {
     ) -> Self {
         let context_tokens = approx_history_tokens(&history);
         Self {
+            lsp: crate::lsp::Diagnostics::configured(agent_state.cwd(), agent_state.policy()),
             trace_session: crate::local_trace::next_id(),
             id,
             is_subagent: false,
@@ -2080,6 +2090,20 @@ impl Session {
         }
     }
 
+    fn bind_edit_diagnostics<'a>(
+        &'a self,
+        name: &str,
+        turn: &mut ToolTurn,
+    ) -> Option<(&'a crate::lsp::Diagnostics, crate::lsp::Observer)> {
+        if self.is_subagent || !matches!(name, "write_file" | "edit_file" | "apply_patch") {
+            return None;
+        }
+        let lsp = self.lsp.as_ref()?;
+        let observer = lsp.observer()?;
+        turn.lsp_edits = Some(observer.clone());
+        Some((lsp, observer))
+    }
+
     async fn run_tool(
         &self,
         id: &str,
@@ -2111,6 +2135,7 @@ impl Session {
             let mut prior_edits = Vec::new();
             let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
             gate.bind_turn(&mut turn, shell_return.as_ref());
+            let feedback = self.bind_edit_diagnostics(&call.function.name, &mut turn);
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
                 .dispatch_in_turn(
@@ -2136,6 +2161,9 @@ impl Session {
             // dropped and the model is told in-band.
             let (mut media, image_notice) = validate_tool_media(images, &mut prior_edits);
             let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
+            if let Some((lsp, edits)) = feedback.filter(|_| success) {
+                output.push_str(&lsp.report(&edits, self.agent_state.policy(), cancel).await);
+            }
             // The host's own edits run inside the pass: after the handlers
             // that may change the result and before those that cannot, so the
             // latter see the result committed to session history.

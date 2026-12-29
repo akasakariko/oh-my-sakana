@@ -1579,8 +1579,12 @@ impl Conversation {
     /// Events emitted on the way out can still be drained afterwards.
     pub async fn shutdown(&mut self) {
         self.close_mcp();
+        let session = self.session.upgrade();
         self.sub.interrupt();
         self.sub.submit(Op::End);
+        if let Some(lsp) = session.as_ref().and_then(|s| s.lsp.as_ref()) {
+            lsp.shutdown().await;
+        }
         if let Some(main_loop) = self.main_loop.take() {
             let _ = main_loop.await;
         }
@@ -1601,6 +1605,11 @@ impl Drop for Conversation {
     fn drop(&mut self) {
         if self.main_loop.is_some() {
             self.close_mcp();
+            if let Some(s) = self.session.upgrade() {
+                if let Some(lsp) = &s.lsp {
+                    lsp.stop();
+                }
+            }
             self.sub.interrupt();
             self.sub.submit(Op::End);
         }

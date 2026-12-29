@@ -1,0 +1,585 @@
+//! Exercise the real session dispatcher, native writer, and shipped WASM
+//! edit/patch components. Most cases use a deterministic stdio language
+//! server; the opt-in Linux test uses the installed sandboxed compiler.
+#[cfg(target_os = "linux")]
+mod installed_clangd;
+use super::*;
+use crate::client::protocol::FunctionCall;
+use crate::lsp::tests::{fixture, Probe};
+use crate::policy::Policy;
+use crate::project_config::MiddlewareActivation;
+use serde_json::{json, Value};
+use std::path::Path;
+
+fn session(root: &Path, missing: bool, timeout: Duration) -> (Session, Arc<Probe>) {
+    let agent = AgentState::new(LlmClient::new_null(), root)
+        .with_policy(Policy::workspace_write([root.to_owned()]))
+        .with_middleware_activation_config(MiddlewareActivation {
+            enabled: false,
+            module_activation_flags: Default::default(),
+        });
+    let mut session = Session::new("c-diagnostics", Arc::new(agent));
+    let (lsp, probe) = fixture(root, missing, timeout);
+    session.lsp = Some(lsp);
+    (session, probe)
+}
+
+async fn dispatch(s: &Session, name: &str, args: Value, cancel: &CancellationToken) -> String {
+    let call = ToolCall {
+        kind: "function".to_owned(),
+        id: format!("case-{}", s.messages().len()),
+        function: FunctionCall {
+            name: name.to_owned(),
+            arguments: args.to_string(),
+        },
+    };
+    s.record(Message::assistant("").with_tool_calls([call.clone()]));
+    let (out, code, disposition) = s.run_tool("turn", call, cancel).await.unwrap();
+    assert!(code.is_none_or(|v| v == 0), "{name}: {out}");
+    assert!(
+        !matches!(
+            disposition,
+            ToolRunDisposition::DispatchFailed | ToolRunDisposition::DispatchCancelled
+        ),
+        "{name}: {out}"
+    );
+    assert_eq!(
+        s.messages().last().unwrap().content.as_deref(),
+        Some(out.as_str())
+    );
+    out
+}
+
+#[tokio::test]
+async fn three_real_edits_report_versioned_new_errors_clear_and_reuse_the_session_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("demo.c"), "KEEP\r\nint x; /* 🐟 */\r\n").unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    let c = CancellationToken::new();
+    assert_eq!(probe.launches.load(Ordering::SeqCst), 0);
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"ignored.txt","content":"unchanged frontend"}),
+        &c,
+    )
+    .await;
+    assert!(!out.contains("LSP"));
+    assert_eq!(probe.launches.load(Ordering::SeqCst), 0);
+
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"demo.c","content":"KEEP\r\nint x; /* 🐟 */\r\nBAD\r\n"}),
+        &c,
+    )
+    .await;
+    assert!(out.contains("demo.c:3:1-3:2 error: found BAD"), "{out}");
+    assert!(
+        !out.contains("found KEEP") && !out.contains("STALE"),
+        "{out}"
+    );
+
+    let out = dispatch(
+        &s,
+        "edit_file",
+        json!({"file_path":"demo.c","old_string":"BAD","new_string":"ok"}),
+        &c,
+    )
+    .await;
+    assert!(
+        out.contains("0 new, 1 cleared") && !out.contains("STALE"),
+        "{out}"
+    );
+
+    let out=dispatch(&s,"apply_patch",json!({"input":"*** Begin Patch\n*** Update File: demo.c\n@@\n-ok\n+BAD\n*** Add File: extra.c\n+BAD\n*** End Patch"}),&c).await;
+    assert!(
+        out.contains("demo.c:3:1-3:2 error: found BAD")
+            && out.contains("extra.c:1:1-1:2 error: found BAD")
+            && !out.contains("STALE"),
+        "{out}"
+    );
+    assert_eq!(probe.launches.load(Ordering::SeqCst), 1);
+    let versions = probe.versions.lock().unwrap().clone();
+    assert!(
+        versions.len() >= 5 && versions.windows(2).all(|v| v[0] < v[1]),
+        "{versions:?}"
+    );
+    s.lsp.as_ref().unwrap().shutdown().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while probe.closed.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(s.lsp.as_ref().unwrap().observer().is_none());
+}
+
+fn hang_args(name: &str, marker: &str) -> Value {
+    match name {
+        "write_file" => json!({"path":"test.c","content":format!("{marker}\nkeep\n")}),
+        "edit_file" => json!({"file_path":"test.c","old_string":"OK","new_string":marker}),
+        "apply_patch" => {
+            json!({"input":format!("*** Begin Patch\n*** Update File: test.c\n@@\n-OK\n+{marker}\n*** End Patch")})
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn missing_timed_out_and_cancelled_diagnostics_leave_all_three_edits_committed() {
+    for name in ["write_file", "edit_file", "apply_patch"] {
+        for case in ["missing", "timeout", "cancel", "changed"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let file = root.join("test.c");
+            std::fs::write(&file, "OK\nkeep\n").unwrap();
+            let (s, probe) = session(
+                &root,
+                case == "missing",
+                Duration::from_secs(if case == "timeout" { 1 } else { 8 }),
+            );
+            let c = CancellationToken::new();
+            let collect = dispatch(
+                &s,
+                name,
+                hang_args(
+                    name,
+                    if case == "changed" {
+                        "RACE BAD"
+                    } else {
+                        "HANG"
+                    },
+                ),
+                &c,
+            );
+            let trigger = async {
+                if case == "cancel" || case == "changed" {
+                    tokio::time::timeout(Duration::from_secs(15), probe.stalled.notified())
+                        .await
+                        .unwrap();
+                    if case == "changed" {
+                        std::fs::write(&file, "user edit\n").unwrap();
+                        probe.resume.notify_one();
+                    } else {
+                        c.cancel();
+                    }
+                }
+            };
+            let (out, ()) = tokio::join!(collect, trigger);
+            assert!(
+                out.contains("LSP diagnostics unavailable") && out.contains("edit kept"),
+                "{name}/{case}: {out}"
+            );
+            if case == "changed" {
+                assert!(
+                    !out.contains("found BAD")
+                        && !out.contains("cancelled")
+                        && !out.contains("timed out"),
+                    "{out}"
+                );
+            }
+            if case == "cancel" {
+                assert!(out.contains("cancelled"), "{out}");
+            }
+            if case == "timeout" {
+                assert!(out.contains("timed out"), "{out}");
+            }
+            let expected = if case == "changed" {
+                "user edit\n"
+            } else {
+                "HANG\nkeep\n"
+            };
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                expected,
+                "{name}/{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bounds_new_diagnostics_and_does_not_follow_an_uncommitted_or_unrelated_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    let c = CancellationToken::new();
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"many.c","content":"BAD\n".repeat(12)}),
+        &c,
+    )
+    .await;
+    assert!(
+        out.contains("12 new") && out.matches("error: found BAD").count() == 8,
+        "{out}"
+    );
+    let n = probe.versions.lock().unwrap().len();
+    let out = dispatch(&s, "read_file", json!({"path":"many.c"}), &c).await;
+    assert!(!out.contains("LSP"));
+    assert_eq!(n, probe.versions.lock().unwrap().len());
+}
+
+#[tokio::test]
+async fn prepending_lines_preserves_duplicate_errors_and_tracks_occurrences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, _) = session(&root, false, Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    let file = root.join("same.c");
+    std::fs::write(&file, "int a; // BAD\nint b; // BAD\n").unwrap();
+    for (content, expected) in [
+        (
+            "// harmless\n\nint a; // BAD\nint b; // BAD\n",
+            "0 new, 0 cleared",
+        ),
+        (
+            "// harmless\n\nint a; // BAD\n \t\n/* spacing only */\n\nint b; // BAD\n",
+            "0 new, 0 cleared",
+        ),
+        (
+            "// harmless\n\nint a; // BAD\nint c; // BAD\nint b; // BAD\n",
+            "1 new, 0 cleared",
+        ),
+        (
+            "\nint a; // BAD\nint c;\nint b; // BAD\n",
+            "0 new, 1 cleared",
+        ),
+    ] {
+        let result = dispatch(
+            &s,
+            "write_file",
+            json!({"path":"same.c","content":content}),
+            &cancel,
+        )
+        .await;
+        assert!(result.contains(expected), "{result}");
+    }
+}
+
+#[tokio::test]
+async fn earlier_patch_file_changed_while_the_later_file_is_pending_is_not_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    let command = json!({"input":"*** Begin Patch\n*** Add File: a.c\n+BAD\n*** Add File: b.c\n+RACE BAD\n*** End Patch"});
+    let collect = dispatch(&s, "apply_patch", command, &cancel);
+    let replace = async {
+        tokio::time::timeout(Duration::from_secs(3), probe.stalled.notified())
+            .await
+            .unwrap();
+        std::fs::write(root.join("a.c"), "new user content\n").unwrap();
+        probe.resume.notify_one();
+    };
+    let (out, ()) = tokio::join!(collect, replace);
+    assert!(
+        out.contains("LSP diagnostics unavailable") && !out.contains("found BAD"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.c")).unwrap(),
+        "new user content\n"
+    );
+}
+
+#[tokio::test]
+async fn nested_admitted_headers_use_virtual_uris_and_change_the_server_epoch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("inc")).unwrap();
+    std::fs::write(root.join("api.h"), "#include \"inc/value.h\"\n").unwrap();
+    std::fs::write(root.join("inc/value.h"), "int from_first_epoch;\n").unwrap();
+    let (s, p) = session(&root, false, Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    let main = "#include \"api.h\"\nint a;";
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"demo.c","content":main}),
+        &cancel,
+    )
+    .await;
+    assert!(out.contains("0 new, 0 cleared"), "{out}");
+    assert_eq!(p.launches.load(Ordering::SeqCst), 1);
+    std::fs::write(root.join("inc/value.h"), "int from_second_epoch;\n").unwrap();
+    let out = dispatch(
+        &s,
+        "edit_file",
+        json!({"file_path":"demo.c","old_string":"int a;","new_string":"int b;"}),
+        &cancel,
+    )
+    .await;
+    assert!(out.contains("0 new, 0 cleared"), "{out}");
+    assert_eq!(p.launches.load(Ordering::SeqCst), 2);
+    {
+        let received = p.received.lock().unwrap().clone();
+        assert!(received
+            .iter()
+            .all(|(uri, _)| uri.contains("/__oms_c_lsp_buffers/")
+                && !uri.contains(root.to_str().unwrap())));
+        assert!(["from_first_epoch", "from_second_epoch"]
+            .iter()
+            .all(|expected| received
+                .iter()
+                .any(|(uri, text)| uri.ends_with("/inc/value.h") && text.contains(expected))));
+    }
+    let stalled = dispatch(
+        &s,
+        "edit_file",
+        json!({"file_path":"demo.c","old_string":"int b;","new_string":"RACE BAD"}),
+        &cancel,
+    );
+    let mutate = async {
+        tokio::time::timeout(Duration::from_secs(3), p.stalled.notified())
+            .await
+            .unwrap();
+        std::fs::write(root.join("inc/value.h"), "int changed_while_waiting;\n").unwrap();
+        p.resume.notify_one();
+    };
+    let (out, ()) = tokio::join!(stalled, mutate);
+    assert!(
+        out.contains("LSP diagnostics unavailable") && !out.contains("found BAD"),
+        "{out}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multiply_linked_header_is_not_read_or_sent_and_the_edit_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let benign = root.join("sample.txt");
+    std::fs::write(&benign, "harmless test fixture").unwrap();
+    std::fs::hard_link(&benign, root.join("alias.h")).unwrap();
+    let (s, p) = session(&root, false, Duration::from_secs(5));
+    let content = "#include \"alias.h\"\nint a;\n";
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"demo.c","content":content}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        out.contains("LSP diagnostics unavailable") && out.contains("edit kept"),
+        "{out}"
+    );
+    assert_eq!(p.launches.load(Ordering::SeqCst), 0);
+    assert!(p.received.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.join("demo.c")).unwrap(),
+        content
+    );
+}
+
+#[tokio::test]
+async fn foreground_interrupt_stops_diagnostics_after_commit_and_recovers_next_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, p) = session(&root, false, Duration::from_secs(15));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let sub = client::Submitter::new(tx);
+    let s = Arc::new(s.with_submitter(sub.clone()));
+    let engine = tokio::spawn({
+        let s = Arc::clone(&s);
+        async move { crate::engine::EngineImpl::Builtin.main_loop(s, rx).await }
+    });
+    assert!(!s.set_busy());
+    let cancel = s.active_cancel_token().unwrap();
+    let collect = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"demo.c","content":"HANG\n"}),
+        &cancel,
+    );
+    let escape = async {
+        p.stalled.notified().await;
+        sub.interrupt(); // same frontend operation as Esc in a busy TUI
+    };
+    let (out, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(collect, escape)
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.contains("cancelled") && out.contains("edit kept"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("demo.c")).unwrap(),
+        "HANG\n"
+    );
+    s.unset_busy();
+    std::fs::write(root.join("demo.c"), "ok\n").unwrap();
+    let reboot = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"demo.c","content":"BAD\n"}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        reboot.contains("1 new") && p.launches.load(Ordering::SeqCst) == 2,
+        "{reboot}"
+    );
+    sub.submit(Op::End);
+    engine.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_large_new_report_keeps_eight_warning_rows_across_the_whole_patch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, _) = session(&root, false, Duration::from_secs(5));
+    let patch = format!(
+        "*** Begin Patch\n*** Add File: a.c\n{}*** Add File: z.c\n{}*** End Patch",
+        "+#warning KEEP\n".repeat(300),
+        "+#warning KEEP\n".repeat(10)
+    );
+    let out = dispatch(
+        &s,
+        "apply_patch",
+        json!({"input":patch}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(out.contains("a.c: current report truncated (44 entries omitted); at least 256 new; cleared not determined; showing 8 of 256 confirmed rows"), "{out}");
+    assert!(
+        out.contains("z.c: 10 new, 0 cleared; showing 0 of 10 confirmed rows"),
+        "{out}"
+    );
+    assert_eq!(out.matches("warning: found KEEP").count(), 8, "{out}");
+}
+
+#[tokio::test]
+async fn a_partial_baseline_never_promotes_a_shifted_tail_duplicate_to_new() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("tail.c"), "int clean;\n").unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    let c = CancellationToken::new();
+    let first = format!("{}BAD\n", "#warning KEEP\n".repeat(299));
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"tail.c","content":first}),
+        &c,
+    )
+    .await;
+    assert!(
+        out.contains("at least 256 new") && out.matches("warning: found KEEP").count() == 8,
+        "{out}"
+    );
+    // The BAD in the unseen tail moves into the sample, and both reports
+    // overflow. The before version is reused from the session cache.
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"tail.c","content":format!("BAD\n{}", "#warning KEEP\n".repeat(299))}),
+        &c,
+    )
+    .await;
+    assert!(out.contains("baseline truncated (44 entries omitted); current report truncated (44 entries omitted); new and cleared not determined"), "{out}");
+    assert!(
+        !out.contains("found BAD") && !out.contains("found KEEP"),
+        "{out}"
+    );
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"tail.c","content":"BAD\n"}),
+        &c,
+    )
+    .await;
+    assert!(
+        out.contains("baseline truncated (44 entries omitted); new and cleared not determined")
+            && !out.contains("found BAD"),
+        "{out}"
+    );
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"tail.c","content":"int fixed;\n"}),
+        &c,
+    )
+    .await;
+    assert!(out.contains("0 new, 1 cleared"), "{out}");
+    assert_eq!(probe.launches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_partial_report_only_adds_duplicates_if_every_old_occurrence_is_accounted_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let c = CancellationToken::new();
+    let (s, _) = session(&root, false, Duration::from_secs(5));
+    let before = "int a; // KEEP\nint b; // KEEP\n";
+    // Truly novel BAD is provable; reformatted KEEP occurrences might be old.
+    std::fs::write(root.join("format.c"), before).unwrap();
+    let changed = format!(
+        "/* notes */\n   int a; // KEEP\n\n   int b; // KEEP\n{}",
+        "BAD\n".repeat(298)
+    );
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"format.c","content":changed}),
+        &c,
+    )
+    .await;
+    assert!(
+        out.contains("at least 254 new")
+            && !out.contains("found KEEP")
+            && out.matches("error: found BAD").count() == 8,
+        "{out}"
+    );
+    // Conversely, reserve both unchanged occurrences first; all remaining
+    // same-message diagnostics in the retained sample really are additional.
+    std::fs::write(root.join("append.c"), before).unwrap();
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"append.c","content":format!("{before}{}", "#warning KEEP\n".repeat(298))}),
+        &c,
+    )
+    .await;
+    assert!(
+        out.contains("at least 254 new")
+            && out.contains("append.c:3:1-3:2 warning")
+            && out.matches("warning: found KEEP").count() == 8,
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn a_mixed_source_header_patch_compares_both_real_epochs_and_reports_the_reverse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    std::fs::write(root.join("api.h"), "int answer(void);\n").unwrap();
+    std::fs::write(
+        root.join("use.c"),
+        "#include \"api.h\"\nint run(void) {return answer();}\n",
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    for (before, after, comment, expected) in [
+        ("answer", "alternative", "// one", "1 new, 0 cleared"),
+        ("alternative", "answer", "// two", "0 new, 1 cleared"),
+    ] {
+        let patch = format!("*** Begin Patch\n*** Update File: api.h\n@@\n-int {before}(void);\n+int {after}(void);\n*** Update File: use.c\n@@\n-{line}\n+{comment}\n+{line}\n*** End Patch", line = "int run(void) {return answer();}");
+        let out = dispatch(&s, "apply_patch", json!({"input":patch}), &cancel).await;
+        assert!(out.contains(expected), "{out}");
+        assert_eq!(
+            out.contains("error: undeclared function 'answer'"),
+            before == "answer",
+            "{out}"
+        );
+    }
+    assert_eq!(probe.launches.load(Ordering::SeqCst), 3);
+}
