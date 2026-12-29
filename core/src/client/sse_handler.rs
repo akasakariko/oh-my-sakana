@@ -222,7 +222,17 @@ where
     }
 
     /// Finish into the assembled reply (message + reported usage).
-    pub fn into_reply(self) -> Reply {
+    pub fn into_reply(mut self) -> Reply {
+        if !self.completed {
+            // The HTTP reader only accepts a missing terminal event on local
+            // cancellation. Raw items can hide the visible text or be orphaned.
+            // Keep only calls explicitly finished by the provider; the engine
+            // pairs these with aborted results instead of executing them.
+            self.tool_calls = std::mem::take(&mut self.output_items)
+                .into_iter()
+                .filter_map(|(i, item)| ToolCallAccum::finished(&item).map(|call| (i, call)))
+                .collect();
+        }
         let usage = self.usage;
         Reply::from_parts(self.into_message(), usage)
     }
@@ -318,6 +328,30 @@ struct ToolCallAccum {
     id: String,
     name: String,
     arguments: String,
+}
+
+impl ToolCallAccum {
+    /// An added call or parseable argument prefix is not proof of completion.
+    /// Accept the final item itself, never mutable deltas from the same index.
+    fn finished(item: &Value) -> Option<Self> {
+        if item["type"] != "function_call" || item.get("status").is_some_and(|s| s != "completed") {
+            return None;
+        }
+        let id = item["call_id"].as_str()?;
+        let name = item["name"].as_str()?;
+        let arguments = item["arguments"].as_str()?;
+        if id.trim().is_empty()
+            || name.trim().is_empty()
+            || !serde_json::from_str::<Value>(arguments).ok()?.is_object()
+        {
+            return None;
+        }
+        Some(Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -452,12 +486,36 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_stream_keeps_only_visible_text_without_a_finished_call() {
+        let mut acc = StreamAccumulator::new(NullHandler);
+        acc.ingest(r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"orphan"}}"#);
+        acc.ingest(r#"data: {"type":"response.output_text.delta","delta":"visible"}"#);
+        // Even syntactically valid JSON can still be only a prefix.
+        acc.ingest(r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":"read_file","call_id":"partial"}}"#);
+        acc.ingest(r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}"#);
+        acc.ingest(r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","status":"incomplete","name":"read_file","call_id":"not-done","arguments":"{}"}}"#);
+        let reply = acc.into_reply();
+        assert!(reply.usage().is_none());
+        assert!(reply.message().tool_calls.is_none());
+        assert_eq!(
+            reply.message().to_response_items(),
+            [serde_json::json!({"role": "assistant", "content": "visible"})]
+        );
+    }
+
+    #[test]
     fn ingest_keeps_parallel_tool_calls_separate_by_index() {
         let mut acc = StreamAccumulator::new(NullHandler);
         acc.ingest(r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"a","name":"read_file","arguments":"{}"}}"#);
         acc.ingest(r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"b","name":"bash","arguments":"{}"}}"#);
 
-        let calls = acc.into_message().tool_calls.unwrap();
+        assert!(acc.ingest(
+            r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}}}"#,
+        ));
+        let reply = acc.into_reply();
+        assert_eq!(reply.usage().unwrap().total_tokens, 12);
+        assert_eq!(reply.message().response_items.len(), 2);
+        let calls = reply.message().tool_calls.as_ref().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].id, "a");
         assert_eq!(calls[1].id, "b");
