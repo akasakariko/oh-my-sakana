@@ -94,6 +94,9 @@ pub struct Composer {
     /// The labels in the text. Position, not wording, is what makes text a
     /// label: the same words typed or pasted by hand are plain text.
     labels: Labels,
+    /// Position and attachment index of the last newly collapsed fullscreen paste.
+    /// This is an input gesture, not draft or undo state.
+    fresh_paste: Option<(usize, usize)>,
     /// The labelled buffer `set` last replaced. A history walk returns to
     /// its draft by setting the same text again, and gets the labels back.
     away: Option<(String, Labels)>,
@@ -110,6 +113,7 @@ impl Composer {
             goal_col: None,
             pastes: Vec::new(),
             labels: Vec::new(),
+            fresh_paste: None,
             away: None,
         }
     }
@@ -157,6 +161,7 @@ impl Composer {
     }
 
     pub(super) fn deselect(&mut self) {
+        self.end_paste_repeat();
         self.selected = None;
     }
 
@@ -348,6 +353,36 @@ impl Composer {
             let label = format!("[Pasted text #{} {size}]", self.pastes.len() + 1);
             self.insert_label(label, Paste::Text(text.to_string()));
         }
+    }
+
+    /// A matching second paste opens only its own live chip, never matching
+    /// literal label text or a chip restored by undo/history.
+    pub(super) fn paste_fullscreen(&mut self, text: &str) {
+        let matching = self.fresh_paste.take().and_then(|(start, id)| {
+            let (label, content) = self.pastes.get(id)?;
+            (matches!(content, Paste::Text(stored) if stored == text)
+                && self.cursor == start + label.len()
+                && self.labels.binary_search(&(start, id)).is_ok()
+                && self.selected.is_none())
+            .then_some(start..self.cursor)
+        });
+        if let Some(range) = matching {
+            self.complete(range, text);
+            return;
+        }
+        let id = self.pastes.len();
+        self.paste(text);
+        if let Some((label, _)) = self.pastes.get(id) {
+            self.fresh_paste = Some((self.cursor - label.len(), id));
+        }
+    }
+
+    pub(super) fn can_repeat_paste(&self) -> bool {
+        self.fresh_paste.is_some()
+    }
+
+    pub(super) fn end_paste_repeat(&mut self) {
+        self.fresh_paste = None;
     }
 
     fn insert_paste(&mut self, text: &str) {
@@ -687,6 +722,7 @@ impl Composer {
     /// End both runs a keystroke can be part of: the typing that undo
     /// coalesces, and the vertical travel that holds a column.
     fn moved(&mut self) {
+        self.end_paste_repeat();
         self.coalescing = false;
         self.goal_col = None;
     }
@@ -790,6 +826,29 @@ mod tests {
         assert_eq!(wrapped("ab\n\ncd ef", 4), ["ab", "", "cd ", "ef"]);
         // Wide glyphs count two columns each.
         assert_eq!(wrapped("日本語のテキスト", 6), ["日本語", "のテキ", "スト"]);
+    }
+
+    #[test]
+    fn repeated_chip_preserves_adjacent_attachments_and_literal_label_text() {
+        let big = "界".repeat(PASTE_BLOCK_CHARS + 1);
+        let literal = "[Pasted text #2 1001 chars]";
+        let mut c = at(&format!("quote {literal}: |after"));
+        c.paste_image(vec![1, 2]);
+        c.move_left();
+        c.paste_fullscreen(&big);
+        c.paste_fullscreen(&big);
+        assert_eq!(shown(&c), format!("quote {literal}: {big}|[Image #1]after"));
+        assert_eq!(c.images().collect::<Vec<_>>(), [&[1, 2][..]]);
+        assert!(c.undo());
+        assert_eq!(
+            shown(&c),
+            format!("quote {literal}: {literal}|[Image #1]after")
+        );
+        c.paste_fullscreen(&big);
+        assert_eq!(
+            c.expanded(),
+            format!("quote {literal}: {big}{big}[Image #1]after")
+        );
     }
 
     #[test]

@@ -100,20 +100,66 @@ impl App {
         self.on_term_event_with_size(ev, || None);
     }
 
+    #[cfg(test)]
     pub(in crate::tui) fn on_term_event_with_size(
         &mut self,
         ev: CtEvent,
         read_size: impl FnOnce() -> Option<(u16, u16)>,
     ) {
+        self.on_input(ev, read_size, true);
+    }
+
+    pub(in crate::tui) fn on_received_input(
+        &mut self,
+        ev: CtEvent,
+        read_size: impl FnOnce() -> Option<(u16, u16)>,
+        reader: &crate::tui::input::InputHandle,
+        rx: &tokio::sync::mpsc::UnboundedReceiver<CtEvent>,
+    ) {
+        let origin = if self.fullscreen.is_some() {
+            reader.received_input(rx)
+        } else {
+            Default::default()
+        };
+        if origin.missed_input {
+            self.composer.end_paste_repeat();
+        }
+        self.on_input(ev, read_size, origin.bracketed);
+    }
+
+    fn on_input(
+        &mut self,
+        ev: CtEvent,
+        read_size: impl FnOnce() -> Option<(u16, u16)>,
+        bracketed: bool,
+    ) {
+        // Rendering, resizes and ignored key releases aren't composer gestures.
+        match &ev {
+            CtEvent::Resize(_, _) => {}
+            CtEvent::Key(k) if k.kind != KeyEventKind::Press => {}
+            CtEvent::Paste(s)
+                if bracketed
+                    && !s.is_empty()
+                    && self.modal.is_none()
+                    && self.tool_view.is_none()
+                    && self.history_search.is_none()
+                    && self.swarm_board.is_none() => {}
+            _ => self.composer.end_paste_repeat(),
+        }
         if !matches!(ev, CtEvent::Mouse(_)) {
             self.selection.cancel();
             self.prompt_mouse.invalidate();
         }
-        self.route_term_event(ev, read_size);
+        self.route_term_event(ev, read_size, bracketed);
         self.sync_mentions();
     }
 
-    fn route_term_event(&mut self, ev: CtEvent, read_size: impl FnOnce() -> Option<(u16, u16)>) {
+    fn route_term_event(
+        &mut self,
+        ev: CtEvent,
+        read_size: impl FnOnce() -> Option<(u16, u16)>,
+        bracketed: bool,
+    ) {
         // The startup offer may arrive just as typing starts. Navigation keys
         // choose a row; typing, pasting or using a shortcut continues normally.
         if matches!(
@@ -159,7 +205,7 @@ impl App {
                 }
             }
             CtEvent::Paste(s) if self.history_search.is_some() => self.paste_history_query(&s),
-            CtEvent::Paste(s) => self.paste(&s, clipboard::read_png),
+            CtEvent::Paste(s) => self.paste(&s, bracketed, clipboard::read_png),
             CtEvent::Resize(_, _) => {
                 if let Some(board) = self.swarm_board.as_mut() {
                     board.on_resize();
@@ -245,14 +291,18 @@ impl App {
         true
     }
 
-    fn paste(&mut self, text: &str, read_png: impl FnOnce() -> Option<Vec<u8>>) {
+    fn paste(&mut self, text: &str, bracketed: bool, read_png: impl FnOnce() -> Option<Vec<u8>>) {
         if text.is_empty() {
             let Some(png) = read_png() else { return };
             self.composer.paste_image(png);
         } else {
             // Terminals may send pasted line breaks as CR or CRLF.
-            self.composer
-                .paste(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            if bracketed && self.fullscreen.is_some() {
+                self.composer.paste_fullscreen(&text);
+            } else {
+                self.composer.paste(&text);
+            }
         }
         self.history.end_walk();
         self.clear_armed = false;
@@ -920,6 +970,48 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn external_screen_consuming_a_key_breaks_the_fullscreen_paste_gesture() {
+        let mut app = mk();
+        app.set_fullscreen(true);
+        let input = crate::tui::input::InputHandle::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let payload = "界".repeat(1001);
+        let send = |event, bracketed| input.enqueue_fullscreen(&tx, event, bracketed).unwrap();
+        let deliver = |app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<CtEvent>| {
+            let event = rx.try_recv().unwrap();
+            app.on_received_input(event, || None, &input, rx);
+        };
+        send(CtEvent::Paste(payload.clone()), true);
+        deliver(&mut app, &mut rx);
+        assert!(app.composer.can_repeat_paste());
+
+        // A borrowed screen consumes its own dismissal key. It must not be
+        // routed through App, nor should a later ordinary resize hide the gap.
+        send(k(KeyCode::Esc), false);
+        assert_eq!(rx.try_recv().unwrap(), k(KeyCode::Esc));
+        send(CtEvent::Resize(80, 24), false);
+        deliver(&mut app, &mut rx);
+        send(CtEvent::Paste(payload.clone()), true);
+        deliver(&mut app, &mut rx);
+        assert_eq!(
+            app.composer.text, "[Pasted text #1 1001 chars][Pasted text #2 1001 chars]",
+            "a paste after another input owner must add a second copy"
+        );
+        assert_eq!(app.composer.expanded(), payload.repeat(2));
+
+        // With no other owner, resizing between consecutive pastes is harmless.
+        send(CtEvent::Resize(81, 24), false);
+        deliver(&mut app, &mut rx);
+        send(CtEvent::Paste(payload.clone()), true);
+        deliver(&mut app, &mut rx);
+        assert_eq!(
+            app.composer.text,
+            format!("[Pasted text #1 1001 chars]{payload}")
+        );
+        assert_eq!(app.composer.expanded(), payload.repeat(2));
+    }
+
+    #[tokio::test]
     async fn typing_builds_buffer_and_moves_cursor() {
         let mut app = mk();
         typ(&mut app, "hello");
@@ -1354,8 +1446,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = mk_in(dir.path().to_owned());
         let png = b"\x89PNG\r\n\x1a\n";
-        app.paste("look ", || panic!("text should not read the clipboard"));
-        app.paste("", || Some(png.to_vec()));
+        app.paste("look ", true, || {
+            panic!("text should not read the clipboard")
+        });
+        app.paste("", true, || Some(png.to_vec()));
         assert_eq!(app.composer.text, "look [Image #1]");
         app.on_term_event(k(KeyCode::Backspace));
         assert_eq!(app.composer.text, "look ");
@@ -2433,7 +2527,7 @@ mod tests {
         typ(&mut app, "first ");
         let long = format!("{}\n", ["line"; 12].join("\n"));
         app.on_term_event(CtEvent::Paste(long.clone()));
-        app.paste("", || Some(vec![9, 8, 7]));
+        app.paste("", true, || Some(vec![9, 8, 7]));
         typ(&mut app, " tail");
         app.on_term_event(k(KeyCode::Left));
         app.on_term_event(k(KeyCode::Left));
