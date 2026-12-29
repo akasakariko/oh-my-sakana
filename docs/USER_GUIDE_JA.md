@@ -64,7 +64,11 @@ oms resume "auth refactor" # /rename で付けた名前や短縮セッション 
 oms resume --last --fork   # セッション（名前・ID・--last で指定）のコピーで続行。元のセッションはそのまま
 ```
 
-セッションの履歴は既定で `~/.sakana/sessions/` に保存されます。同じプロジェクトで `oms resume` を実行すると再開できます。
+会話・ツール出力・添付ファイル・アーカイブ済みの会話は、作業ディレクトリの `.sakana/sessions/` に保存されます。対話モードの入力履歴は `.sakana/history.jsonl` にあります。同じディレクトリで `oms resume` を実行すると再開できます。
+
+セッションを開く際、OMS は `.sakana/.gitignore` がなければ作成します。既定では `/sessions/`、`/history.jsonl`、`/relocation/`（Sakana Code から移動された記録用）、`/.gitignore`、書き込み中断時の一時ファイル（`/.oms-gitignore-*.tmp`）を除外し、プロジェクトの設定やスキルは共有できます。既存の `.sakana/.gitignore` は変更しないため、必要なパターンは手動で追加してください。読み取り専用などの理由で作成できなくてもセッションは続行します。
+
+作業ディレクトリで `git ls-files -- .sakana/sessions .sakana/history.jsonl .sakana/relocation` を実行すると追跡済みの記録を、`git diff --cached --name-only -- .sakana` でステージ済みの変更を確認できます。除外設定は追跡を解除せず、過去のコミットの削除やバックアップも行いません。グローバルの索引・診断ログ・認証情報は対象外なので、`SAKANA_HOME` はリポジトリの外に置いてください。
 
 対話モードは既定で全画面表示です。入力欄とステータスは下部に固定されます。ホイールまたは Page Up / Page Down で履歴を読む間、新しい出力が届いても表示位置は変わりません。Ctrl+End で最新の出力に戻れます。終了時にはシェルの画面とスクロールバックが復元されます。ターミナル標準の履歴・選択・検索を使う場合は `oms --classic` で起動してください。
 
@@ -245,22 +249,22 @@ cat prompt.txt | oms exec -
 | `SAKANA_PROVIDER` | 既定のプロバイダー ID（`chatgpt`、`deepseek` など） |
 | `SAKANA_MODEL` | 既定のモデル ID または `provider/model` |
 | `SAKANA_REASONING_EFFORT` | デフォルトの推論エフォート（`high`, `xhigh`） |
-| `SAKANA_HOME` | 設定、セッション、スキルの基底ディレクトリ（デフォルト: `~/.sakana`） |
+| `SAKANA_HOME` | ユーザー設定、セッション索引、ユーザー共通スキルの基底ディレクトリ（デフォルト: `~/.sakana`） |
 | `SAKANA_THEME` | CLI の配色パレットを強制（`dark` または `light`） |
 
-#### ファイル・ディレクトリ構成（`$SAKANA_HOME`、デフォルト `~/.sakana`）
+#### ユーザーとプロジェクトのファイル（`$SAKANA_HOME` のデフォルトは `~/.sakana`）
 
 | パス | 用途 |
 | --- | --- |
 | `~/.sakana/config.toml` | ユーザー設定（デフォルトモデル、`[runtime.client] web_search`、Wasm ツール登録など） |
 | `~/.sakana/credentials.json` | OS のキーチェーンを使わないビルドでの ChatGPT やプラグインの認証情報（Unix では `0600`）。 |
-| `~/.sakana/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
+| `<project>/.sakana/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
 | `~/.sakana/skills/<name>/SKILL.md` | 全ワークスペースで読み込まれるユーザー共通スキル |
 | `~/.agents/skills/<name>/SKILL.md` | 他のエージェントとも共有できるユーザー共通スキル |
 | `<project>/.sakana/skills/<name>/SKILL.md` | プロジェクト個別スキル（同名のユーザースキルより優先） |
 | `<project>/.agents/skills/<name>/SKILL.md` | リポジトリで共有できるプロジェクト個別スキル |
 | `<project>/AGENTS.md` | エージェントのコンテキストに自動読み込みされるプロジェクト指示書 |
-| `~/.sakana/application-log.txt` | アプリケーションおよびランタイムの診断ログ |
+| `~/.sakana/cli-log.txt` | アプリケーションおよびランタイムの診断ログ |
 
 同名のスキルはプロジェクト側がユーザー側より優先されます。同じスコープ内では `.agents/skills` が `.sakana/skills` より優先されます。
 

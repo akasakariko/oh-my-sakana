@@ -137,6 +137,8 @@ impl HeadlessResume {
                 && agent.client().model_id() == Some(row.model.as_str()),
             "session workspace or destination changed"
         );
+        // A legacy workspace can resume here without first opening a fresh transcript.
+        transcript::protect_workspace_records(&self.project);
         Ok(Session::resume_parts(
             self.id,
             Arc::new(self.transcript),

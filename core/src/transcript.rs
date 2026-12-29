@@ -27,6 +27,9 @@ use crate::constants::session_store::{PREVIEW_LINES, SUMMARY_CHARS};
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::protocol::{EventMsg, QueueMessageState, UserInputPayload};
 
+mod workspace_gitignore;
+pub(crate) use workspace_gitignore::protect_workspace_records;
+
 /// Compaction format version stamped on every compaction record, so old
 /// transcripts stay replayable under the compaction logic that wrote them.
 pub const COMPACTION_FORMAT_VERSION: u32 = 1;
@@ -367,7 +370,10 @@ impl Transcript {
     /// in-memory session. Never return an unlocked disk writer.
     pub(crate) fn try_open(cwd: &Path, session_id: &str) -> Result<Self, TryLockError> {
         let path = session_file_path(cwd, session_id);
-        std::fs::create_dir_all(sessions_dir(cwd)).map_err(TryLockError::Error)?;
+        let directory = std::fs::create_dir_all(sessions_dir(cwd));
+        // A session that falls back to memory may still save prompt history.
+        protect_workspace_records(cwd);
+        directory.map_err(TryLockError::Error)?;
         let _gate =
             crate::session_archive::active_guard(cwd, session_id).map_err(TryLockError::Error)?;
         let file = open_writer(&path)?;
