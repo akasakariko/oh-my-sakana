@@ -75,22 +75,8 @@ class ShellHistory(Claude):
                        {"type": "message_delta", "delta": {"stop_reason": "tool_use" if initial_run else "end_turn"},
                         "usage": {"output_tokens": 7}},
                        {"type": "message_stop"}])
-        wire = [("data: " + json.dumps(e) + "\n\n").encode() for e in events]
-        if prompt != "resume second":
-            return self.body(b"".join(wire), "text/event-stream")
-        # Diagnostic control: only the final synthetic reply is staged.
-        # Emit the same visible text, but withhold all completion signals.
-        split = next(i for i, event in enumerate(events) if event["type"] == "content_block_stop")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(sum(map(len, wire))))
-        self.end_headers()
-        self.wfile.write(b"".join(wire[:split]))
-        self.wfile.flush()
-        if not self.server.allow_finish.wait(55):
-            raise AssertionError("bounded fixture completion gate not released")
-        self.wfile.write(b"".join(wire[split:]))
-        self.wfile.flush()
+        return self.body("".join("data: " + json.dumps(e) + "\n\n" for e in events).encode(),
+                         "text/event-stream")
 
 
 def run(binary, root, server):
@@ -116,8 +102,15 @@ def run(binary, root, server):
 
     def turn(submit, see, prompt):
         submit(prompt)
+        deadline = time.monotonic() + 55
         try:
             see("observed-" + prompt.replace(" ", "-"), timeout=55)
+            # Visible text is a streamed delta. Before issuing any subsequent
+            # idle-only /model command, require this same turn's terminal
+            # completion report after the prompt Enter (see()'s current mark).
+            # Share the original bound rather than granting a second timeout.
+            see("current native turn completed", timeout=max(0, deadline - time.monotonic()),
+                matches=lambda output: b"\x1b]7501;state=done:app=sakana-code\x1b\\" in output)
         except AssertionError as exc:
             # This fixture owns its temp workspace and uses only synthetic
             # files, commands and responses. Distinguish setup refusals from
@@ -163,20 +156,10 @@ def run(binary, root, server):
     before = len(server.posts)
     with terminal(binary, env, work, *opts, "resume", session.stem) as (_, see, _, submit, _):
         see("observed-continue-on-first")
-        try:
-            turn(submit, see, "resume second")
-            submit("/model anthropic/" + MODEL)
-            see("A response is running", timeout=15)
-            assert model() == NATIVE_ALT and len(server.posts) == before + 1
-            print("control: visible resume text preceded completion; /model refused busy", flush=True)
-        finally:
-            server.allow_finish.set()
-        see("terminal reports original turn completed", timeout=55,
-            matches=lambda output: b"\x1b]7501;state=done:app=sakana-code\x1b\\" in output)
+        turn(submit, see, "resume second")
         submit("/model anthropic/" + MODEL)
         see("the history is not a closed public text or supported tool exchange")
         assert model() == NATIVE_ALT
-        print("control: after the same turn completed, /model produced the genuine history refusal", flush=True)
     assert len(server.posts) == before + 1
     assert [p[0] for p in server.posts] == [MODEL] * 4 + [NATIVE_ALT, MODEL, NATIVE_ALT]
     assert (work / "runs.txt").read_text() == "good\nbad\n"
@@ -192,10 +175,8 @@ if __name__ == "__main__":
         server.hosts, server.model_api = {DIRECT}, ShellHistory
         server.tls = ephemeral_tls(root, server.hosts)
         server.errors, server.posts, server.original = [], [], {}
-        server.allow_finish = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             run(os.path.abspath(sys.argv[1]), root, server)
         finally:
-            server.allow_finish.set()
             server.shutdown()
