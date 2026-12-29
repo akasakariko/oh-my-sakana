@@ -35,12 +35,16 @@ impl BuiltinModule for PowerShellModule {
     fn tools(&self) -> Vec<(ToolSpec, Arc<ToolImpl>, Vec<ToolCapability>)> {
         vec![(
             powershell_spec(),
-            ToolImpl::from_async_fn(|args| {
-                crate::session::shell_jobs::track(args, "powershell", powershell)
-            }),
+            Arc::clone(&super::USER_SHELL),
             vec![ToolCapability::ProcessExec],
         )]
     }
+}
+
+pub(super) fn runner() -> Arc<ToolImpl> {
+    ToolImpl::from_async_fn(|args| {
+        crate::session::shell_jobs::track(args, "powershell", powershell)
+    })
 }
 
 define_tool!(
@@ -131,7 +135,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     async fn powershell(args: ToolArgs) -> anyhow::Result<ToolOutput> {
-        super::powershell(args).await.map(|result| result.tool)
+        super::powershell(args)
+            .await
+            .map(super::NativeShellOutput::into_legacy_tool)
     }
 
     #[tokio::test]

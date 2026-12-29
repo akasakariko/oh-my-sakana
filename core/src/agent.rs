@@ -828,6 +828,14 @@ impl AgentState {
             )
     }
 
+    pub(crate) fn user_shell_enabled(&self, name: &str) -> bool {
+        !self.planning
+            && self.resolve_tool_entry(name).is_some_and(|entry| {
+                entry.declared() == [ToolCapability::ProcessExec]
+                    && Arc::ptr_eq(entry.implementation(), &crate::tools::builtins::USER_SHELL)
+            })
+    }
+
     pub(crate) fn native_write_gate(
         self: &Arc<Self>,
         name: &str,

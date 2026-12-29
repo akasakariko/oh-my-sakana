@@ -31,10 +31,14 @@ impl BuiltinModule for ShellModule {
     fn tools(&self) -> Vec<(ToolSpec, Arc<ToolImpl>, Vec<ToolCapability>)> {
         vec![(
             bash_spec(),
-            ToolImpl::from_async_fn(|args| crate::session::shell_jobs::track(args, "bash", bash)),
+            Arc::clone(&super::USER_SHELL),
             vec![ToolCapability::ProcessExec],
         )]
     }
+}
+
+pub(super) fn runner() -> Arc<ToolImpl> {
+    ToolImpl::from_async_fn(|args| crate::session::shell_jobs::track(args, "bash", bash))
 }
 
 define_tool!(
@@ -113,7 +117,9 @@ mod tests {
     use crate::tools::tooldefs::{ToolArgs, ToolOutput};
 
     async fn bash(args: ToolArgs) -> anyhow::Result<ToolOutput> {
-        super::bash(args).await.map(|result| result.tool)
+        super::bash(args)
+            .await
+            .map(super::NativeShellOutput::into_legacy_tool)
     }
 
     #[tokio::test]
