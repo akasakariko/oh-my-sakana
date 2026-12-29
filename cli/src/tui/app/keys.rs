@@ -1115,6 +1115,59 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
 
+    fn stage_local_shell_result(app: &mut App) {
+        app.set_fullscreen(true);
+        typ(app, "!printf synthetic");
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(k(KeyCode::F(8)));
+        let Some(Request::ExplicitShell(command)) = app.take_request() else {
+            panic!("expected explicit command");
+        };
+        assert!(app.admit_explicit_shell(&command, true));
+        app.shell_result(Ok(("synthetic local-only output".into(), Some(0))));
+    }
+
+    #[tokio::test]
+    async fn local_result_undo_does_not_authorize_enter_sharing() {
+        let mut app = mk();
+        stage_local_shell_result(&mut app);
+        let draft = app.composer.text.clone();
+        app.on_term_event(ctrl('c'));
+        assert!(app.composer.is_empty());
+        app.on_term_event(ctrl('z'));
+        assert_eq!(app.composer.text, draft);
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(app.composer.text, draft, "undo authorized local result disclosure");
+        assert!(!app.op.is_active());
+    }
+
+    #[tokio::test]
+    async fn local_result_stash_restore_does_not_authorize_enter_sharing() {
+        let mut app = mk();
+        stage_local_shell_result(&mut app);
+        let draft = app.composer.text.clone();
+        app.on_term_event(ctrl('s'));
+        assert!(app.composer.is_empty());
+        app.on_term_event(k(KeyCode::Enter));
+        app.on_term_event(ctrl('s'));
+        assert_eq!(app.composer.text, draft);
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(app.composer.text, draft, "stash restore authorized local result disclosure");
+        assert!(!app.op.is_active());
+    }
+
+    #[tokio::test]
+    async fn stashed_local_result_does_not_gate_unrelated_ordinary_prompt() {
+        let mut app = mk();
+        stage_local_shell_result(&mut app);
+        app.on_term_event(ctrl('s'));
+        assert!(app.composer.is_empty());
+        typ(&mut app, "ordinary fixture prompt");
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(app.composer.is_empty(), "unrelated prompt incorrectly required F5");
+        assert!(app.op.is_active());
+    }
+
     #[tokio::test]
     async fn explicit_shell_settlement_cannot_share_on_command_owned_enter() {
         let mut app = mk();
