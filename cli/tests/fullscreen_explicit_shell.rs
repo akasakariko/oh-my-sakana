@@ -10,7 +10,9 @@ with fixture() as (server, work, env), terminal(sys.argv[1], work, env, 108, 28,
     assert ALT_ENTER in ui.wire
     # The model never emits a tool call. Only a local runner can create this file.
     cmd = '!printf %s synthetic-result > composer-witness'
-    ui.key(cmd.encode())
+    ui.key(b'!')
+    ui.wait(caret_has('!'), 'physical prefix rendered separately from payload')
+    ui.paste(cmd[1:])
     ui.wait(caret_has(cmd), 'command visibly typed before submission')
     ui.key(b'\r')
     try:
