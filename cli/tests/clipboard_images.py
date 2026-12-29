@@ -1,12 +1,19 @@
 """Real fullscreen dispatcher, private PNG clipboard and loopback Responses."""
 import base64
 import os
+import json
+from http.server import ThreadingHTTPServer
+import threading
+import tempfile
+import traceback
 from pathlib import Path
 import struct
 import sys
 import zlib
 
-from fullscreen import caret_has, fixture, has, terminal
+from fullscreen import caret_has, fixture, has, setup, terminal
+
+HARNESS = ("--exact", "tui::app::clipboard::image_pty::screenshots_through_fullscreen", "--nocapture")
 
 
 def pixel(rgb):
@@ -28,15 +35,18 @@ def parts(request):
 
 def exercise(binary):
     a, b, c = [pixel(rgb) for rgb in [(255, 0, 0), (0, 255, 0), (0, 0, 255)]]
-    name = "tui::app::clipboard::image_pty::screenshots_through_fullscreen"
     with fixture() as (server, work, env):
         slot = work.parent / "clipboard.png"
         staging = work.parent / "stage"
         staging.mkdir()
         env.update(OMS_FIXTURE_PNG_SLOT=str(slot), TMPDIR=str(staging))
-        with terminal(binary, work, env, 120, 36, ("--exact", name, "--nocapture"), None) as ui:
+        with terminal(binary, work, env, 120, 36, HARNESS, None) as ui:
             def see(text):
-                return ui.wait(caret_has(text), "composer: " + text)
+                # The terminal view strips trailing blanks. Match the entire
+                # edited row, so an old frame with one more chip cannot pass.
+                match = (caret_has(text) if text == "Ask OMS" else
+                         lambda state: state["live"][state["cursor"]].endswith("› " + text.rstrip()))
+                return ui.wait(match, "composer: " + text)
 
             def put(data, trigger):
                 slot.write_bytes(data)
@@ -85,5 +95,63 @@ def exercise(binary):
             assert server.requests.empty()
 
 
+def unsupported(binary):
+    # A real native Messages client bound to a synthetic gateway, not an
+    # inference about the model's name. This proxy cannot forward traffic.
+    from anthropic_provider import BASE, Claude, GATE, GATE_KEY, MODEL
+    from provider_presets import Loopback, ephemeral_tls
+
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as server:
+        root = Path(tmp)
+        server.hosts, server.model_api = {GATE}, Claude
+        server.tls = ephemeral_tls(root, server.hosts)
+        server.phase, server.gateway_tools = "text", True
+        server.errors, server.posts, server.traffic, server.routes = [], [], [], []
+        work, env = setup(root, server)
+        cfg = Path(env["SAKANA_HOME"])
+        (cfg / "providers.json").write_text(json.dumps({"providers": [
+            {"builtin": "anthropic-gateway", "base_url": BASE}]}))
+        slot = root / "clipboard.png"
+        slot.write_bytes(pixel((22, 66, 88)))
+        env.update(OMS_FIXTURE_PNG_SLOT=str(slot), SAKANA_PROVIDER="anthropic-gateway",
+                   SAKANA_MODEL=MODEL, OMS_ANTHROPIC_GATEWAY_KEY_ENDPOINT=BASE,
+                   OMS_ANTHROPIC_GATEWAY_API_KEY=GATE_KEY, SSL_CERT_FILE=str(root / "ca.pem"))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with terminal(binary, work, env, 120, 36, HARNESS, None) as ui:
+                ui.wait(caret_has("Ask OMS"), "ready")
+                ui.paste("keep ")
+                ui.wait(caret_has("keep"), "typed draft")
+                ui.paste("")
+                ui.wait(caret_has("keep [Image #1]"), "attached")
+                ui.key(b"\r")
+                ui.wait(lambda s: has(s, "does not support image input")
+                        and caret_has("keep [Image #1]")(s), "draft and image remain editable")
+                assert server.traffic and all(method == "GET" for method, _, _ in server.traffic)
+                assert not list(work.glob(".sakana/sessions/*.files/*"))
+                # Only an explicit deletion releases the attachment; text
+                # should then reach the same mock (not a different route).
+                ui.key(b"\x7f")
+                ui.wait(lambda s: s["live"][s["cursor"]].endswith("› keep"), "image removed")
+                ui.key(b"\r")
+                ui.wait(lambda s: has(s, "fixture-complete") and not has(s, "esc interrupt"),
+                        "text-only retry")
+                assert server.posts == [GATE] and not server.errors
+                ui.quit()
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 if __name__ == "__main__":
-    exercise(os.path.abspath(sys.argv[1]))
+    exe = os.path.abspath(sys.argv[1])
+    failures = []
+    for scenario in (exercise, unsupported):
+        try:
+            scenario(exe)
+        except Exception:
+            traceback.print_exc()
+            failures.append(scenario.__name__)
+    if failures:
+        raise SystemExit("Failed fullscreen screenshot scenarios: " + ", ".join(failures))
