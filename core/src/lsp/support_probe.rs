@@ -67,7 +67,7 @@ mod native {
     #[cfg(target_os = "linux")]
     const CAT: &str = "/usr/bin/cat";
     #[cfg(target_os = "macos")]
-    const CAT: &str = "/bin/cat";
+    const CAT: &str = crate::sandbox::DARWIN_SEALED_BOOTSTRAP;
     pub(super) async fn run(
         root: Arc<Path>,
         permit: tokio::sync::OwnedSemaphorePermit,
@@ -77,7 +77,8 @@ mod native {
         let (io, _permit) = tokio::task::spawn_blocking(move || {
             token.check_now()?;
             // Do not accept a project-selected binary, even a syntactically
-            // valid pin. This is always the literal, installed OS utility.
+            // valid pin. Only the fixed Linux utility or the installed Mac bootstrap
+            // can answer this source-free challenge.
             let path = Path::new(CAT);
             ensure!(
                 super::super::trusted_installed(path).as_deref() == Some(path)
@@ -85,7 +86,7 @@ mod native {
                 "untrusted sandbox capability utility"
             );
             let assets = DiagnosticAssets {
-                profile: DiagnosticProfile::Minimal,
+                profile: DiagnosticProfile::Capability,
                 files: &[],
                 env: &[],
                 clang_resource_dir: None,

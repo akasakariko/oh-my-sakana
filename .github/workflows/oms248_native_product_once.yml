@@ -1,0 +1,67 @@
+name: OMS 248 one-time native product feasibility
+
+on:
+  push:
+    branches: [ci/oms248-native-product-one]
+
+permissions:
+  contents: read
+
+jobs:
+  actual-native-product:
+    if: ${{ github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/ci/oms248-native-product-one' && github.event.created == true }}
+    runs-on: macos-26
+    timeout-minutes: 48
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install pinned Rust for actual OMS core
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.101.0
+      - name: Verify native platform and controller controls
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set -eu
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 && "$(id -u)" != 0 ]]
+          /usr/bin/python3 -I -B tools/diagnostics/test_ci_native_product_seal.py
+      - name: Build and verify only the two fixed single-image components
+        id: components
+        shell: bash
+        timeout-minutes: 5
+        env:
+          OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: /usr/bin/python3 -I -B tools/diagnostics/ci_native_product_seal.py
+      - name: Compile actual locked OMS core tests
+        id: build
+        timeout-minutes: 32
+        shell: bash
+        run: |
+          set -eu
+          log="$(mktemp "$RUNNER_TEMP/oms248-product-build.XXXXXX")"
+          trap 'rm -f -- "$log"' EXIT
+          if cargo test --locked --manifest-path core/Cargo.toml --lib --no-run >"$log" 2>&1; then
+            printf '%s\n' 'actual-core-build:pass'
+          else
+            printf '%s\n' 'actual-core-build:fail'
+            exit 1
+          fi
+      - name: Real default cold discovery, product readiness, static handshake and Apple compiler
+        shell: bash
+        timeout-minutes: 9
+        run: /usr/bin/python3 -I -B tools/diagnostics/ci_native_product_results.py product
+      - name: Independently preserve legacy direct stock Apple clangd evidence
+        if: ${{ !cancelled() && steps.components.outcome == 'success' && steps.build.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 2
+        run: /usr/bin/python3 -I -B tools/diagnostics/ci_native_product_results.py legacy

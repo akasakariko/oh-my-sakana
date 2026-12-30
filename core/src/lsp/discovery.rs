@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[path = "discovery_native_cold.rs"]
+mod native_cold;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Status {
     Ready(PathBuf),
@@ -74,11 +78,24 @@ impl Registry {
     }
     pub(super) fn still_eligible(&self, lang: Language, path: &Path) -> bool {
         self.root.canonicalize().ok().as_ref() == Some(&self.identity)
-            && super::eligible_program(
+            && self.eligible(
+                lang,
                 path,
-                &self.identity,
                 !(lang.clang() && self.settings.program.is_some()),
             )
+    }
+    fn eligible(&self, lang: Language, path: &Path, automatic: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(module) = lang.profile().sealed_program() {
+            return automatic
+                && path == module
+                && !path.starts_with(&self.identity)
+                && crate::sandbox::diagnostic_backend_present()
+                && crate::sandbox::eligible_sealed_program(path);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = lang;
+        super::eligible_program(path, &self.identity, automatic)
     }
     pub(super) fn enabled(&self, lang: Language) -> bool {
         !lang.clang() || self.clang_enabled
@@ -215,8 +232,12 @@ impl Registry {
             }
             if lang.clang() {
                 if let Some(path) = &self.settings.program {
+                    #[cfg(target_os = "macos")]
+                    if !clang_candidates().contains(path) {
+                        return Status::UnsafeOrWrongPin;
+                    }
                     return super::select_explicit(path, &self.root, &self.root, &self.identity)
-                        .filter(|p| super::eligible_program(p, &self.identity, false))
+                        .filter(|p| self.eligible(lang, p, false))
                         .map_or(Status::UnsafeOrWrongPin, Status::Ready);
                 }
             }
@@ -229,16 +250,28 @@ impl Registry {
                 if spec.candidates.is_empty() {
                     return Status::Unsupported;
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    let Some(module) = lang.profile().sealed_program() else {
+                        return Status::Unsupported;
+                    };
+                    vec![module.to_owned()]
+                }
+                #[cfg(not(target_os = "macos"))]
                 spec.candidates.iter().map(PathBuf::from).collect()
             };
             for path in candidates {
                 if !live() || Instant::now() >= end {
                     return Status::Unavailable;
                 }
-                match candidate(&path) {
-                    Status::Ready(p) if super::eligible_program(&p, &self.identity, true) => {
-                        return Status::Ready(p)
-                    }
+                // A fixed package name may itself fall inside the selected
+                // workspace (for example when editing a packaging checkout).
+                // No header or other image bytes are inspected in that case.
+                if path.starts_with(&self.identity) || self.identity.starts_with(&path) {
+                    return Status::UnsafeOrWrongPin;
+                }
+                match candidate(&path, lang) {
+                    Status::Ready(p) if self.eligible(lang, &p, true) => return Status::Ready(p),
                     Status::ConfirmedMissing => {}
                     Status::Ready(_) => return Status::UnsafeOrWrongPin,
                     other @ (Status::Disabled
@@ -289,8 +322,10 @@ fn clang_candidates() -> Vec<PathBuf> {
     ["/Library/Developer/CommandLineTools/usr/bin/clangd","/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clangd"].into_iter().map(PathBuf::from).collect()
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn candidate(path: &Path) -> Status {
+fn candidate(path: &Path, language: Language) -> Status {
     use std::io::ErrorKind;
+    #[cfg(not(target_os = "macos"))]
+    let _ = language;
     // An inaccessible or dangling parent is not proof of an absent package.
     let mut ancestors: Vec<_> = path.ancestors().skip(1).collect();
     while let Some(parent) = ancestors.pop() {
@@ -304,6 +339,16 @@ fn candidate(path: &Path) -> Status {
     match path.symlink_metadata() {
         Err(e) if e.kind() == ErrorKind::NotFound => Status::ConfirmedMissing,
         Err(_) => Status::Unavailable,
+        #[cfg(target_os = "macos")]
+        Ok(_) if language.profile().sealed_program().is_some() => {
+            if language.profile().sealed_program() == Some(path)
+                && crate::sandbox::eligible_sealed_program(path)
+            {
+                Status::Ready(path.to_owned())
+            } else {
+                Status::UnsafeOrWrongPin
+            }
+        }
         Ok(_) => super::trusted_installed(path).map_or(Status::UnsafeOrWrongPin, Status::Ready),
     }
 }

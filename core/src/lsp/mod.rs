@@ -13,6 +13,8 @@ mod support_probe;
 #[cfg(test)]
 pub mod tests;
 mod wire;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use wire::native_cindex_utf16_span;
 
 pub use changes::Observer;
 use changes::{Admission, Changes, Snapshot};

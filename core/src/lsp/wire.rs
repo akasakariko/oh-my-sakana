@@ -61,29 +61,10 @@ impl Wire {
         language: Language,
         spec: &Recipe,
     ) -> crate::sandbox::DiagnosticAssets<'_> {
-        use crate::sandbox::DiagnosticProfile as P;
-        let profile = match language {
-            Language::C => P::C,
-            Language::Cpp => P::Cpp,
-            Language::Rust => P::Rust,
-            Language::Python => P::Ty,
-            Language::JavaScript
-            | Language::JavaScriptReact
-            | Language::TypeScript
-            | Language::TypeScriptReact => P::TypeScript,
-            Language::Go => P::Go,
-            Language::Swift => P::Swift,
-            Language::Java
-            | Language::CSharp
-            | Language::Kotlin
-            | Language::Php
-            | Language::Ruby
-            | Language::Shell => P::Minimal,
-        };
         crate::sandbox::DiagnosticAssets {
             clang_resource_dir: spec.clang_resource_dir.as_deref(),
             cpp_includes: &spec.cpp_includes,
-            profile,
+            profile: language.profile(),
             files: spec.resources,
             env: spec.env,
         }
@@ -273,15 +254,19 @@ fn findings(value: &Value, text: &str, encoding: Encoding) -> Result<Findings> {
         .iter()
         .map(|line| line.encode_utf16().count())
         .collect();
-    let mappings = (encoding == Encoding::Utf32).then(|| {
+    // Exact scalar boundaries only: libclang returns byte columns, Shuck
+    // returns scalar columns. Neither an invalid UTF-8 continuation offset
+    // nor an out-of-line position may be silently rounded into a finding.
+    let mappings = (encoding != Encoding::Utf16).then(|| {
         lines
             .iter()
             .map(|line| {
-                let mut units = 0u32;
-                std::iter::once(0)
+                let (mut column, mut utf16) = (0, 0);
+                std::iter::once((0, 0))
                     .chain(line.chars().map(|c| {
-                        units += c.len_utf16() as u32;
-                        units
+                        column += encoding.units(c);
+                        utf16 += c.len_utf16() as u32;
+                        (column, utf16)
                     }))
                     .collect::<Vec<_>>()
             })
@@ -289,10 +274,12 @@ fn findings(value: &Value, text: &str, encoding: Encoding) -> Result<Findings> {
     });
     let convert = |p: &mut Position| -> Result<()> {
         if let Some(m) = &mappings {
-            p.character = *m
-                .get(p.line as usize)
-                .and_then(|v| v.get(p.character as usize))
-                .context("invalid character offset")?;
+            let line = m.get(p.line as usize).context("invalid diagnostic line")?;
+            let index = line
+                .binary_search_by_key(&p.character, |&(offset, _)| offset)
+                .ok()
+                .context("invalid character boundary")?;
+            p.character = line[index].1;
         }
         ensure!(
             lengths
@@ -322,6 +309,22 @@ fn findings(value: &Value, text: &str, encoding: Encoding) -> Result<Findings> {
     })
 }
 
+/// Test-only bridge: route actual native CIndex rows through precisely the
+/// same peer-encoding conversion as the OMS edit-result renderer.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn native_cindex_utf16_span(
+    rows: &[Value],
+    source: &str,
+) -> Result<((u32, u32), (u32, u32))> {
+    let found = findings(&Value::Array(rows.to_vec()), source, Encoding::Utf8)?;
+    ensure!(found.rows.len() == 1, "expected one native finding");
+    let row = found.rows.first().context("missing native finding")?;
+    Ok((
+        (row.range.start.line, row.range.start.character),
+        (row.range.end.line, row.range.end.character),
+    ))
+}
+
 struct Document {
     end: (u32, u32),
     digest: [u8; 32],
@@ -338,8 +341,34 @@ fn digest(text: &str) -> [u8; 32] {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Encoding {
+    Utf8,
     Utf16,
     Utf32,
+}
+impl Encoding {
+    fn for_peer(lang: Language, apple: bool) -> Self {
+        if lang == Language::Shell {
+            Self::Utf32
+        } else if apple && lang.clang() {
+            Self::Utf8
+        } else {
+            Self::Utf16
+        }
+    }
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Utf16 => "utf-16",
+            Self::Utf32 => "utf-32",
+        }
+    }
+    fn units(self, c: char) -> u32 {
+        match self {
+            Self::Utf8 => c.len_utf8() as u32,
+            Self::Utf16 => c.len_utf16() as u32,
+            Self::Utf32 => 1,
+        }
+    }
 }
 fn end_position(text: &str, encoding: Encoding) -> (u32, u32) {
     // LSP column units are UTF-16; CRLF is a single line ending.
@@ -353,11 +382,7 @@ fn end_position(text: &str, encoding: Encoding) -> (u32, u32) {
             line += 1;
             column = 0;
         } else {
-            column += if encoding == Encoding::Utf16 {
-                ch.len_utf16() as u32
-            } else {
-                1
-            };
+            column += encoding.units(ch);
         }
     }
     (line, column)
@@ -385,18 +410,10 @@ impl Client {
         spec: Recipe,
         verify: bool,
     ) -> Result<Self> {
-        let encoding = if language == Language::Shell {
-            Encoding::Utf32
-        } else {
-            Encoding::Utf16
-        };
-        let wire_encoding = if encoding == Encoding::Utf32 {
-            "utf-32"
-        } else {
-            "utf-16"
-        };
+        let encoding = Encoding::for_peer(language, cfg!(target_os = "macos"));
+        let wire_encoding = encoding.id();
         let mut caps = json!({"general":{"positionEncodings":[wire_encoding]},"textDocument":{"publishDiagnostics":{"versionSupport":true}}});
-        if language == Language::Rust {
+        if language.detached_rust() {
             caps["experimental"] = json!({"serverStatusNotification":true});
         }
         if spec.mode == Mode::Pull {
@@ -431,7 +448,8 @@ impl Client {
         );
         let mode = sync.as_u64().or_else(|| sync["change"].as_u64());
         ensure!(matches!(mode, Some(1 | 2)), "unsupported document sync");
-        wire.ts_registration = verify
+        wire.ts_registration = !cfg!(target_os = "macos")
+            && verify
             && matches!(
                 language,
                 Language::JavaScript
@@ -441,7 +459,7 @@ impl Client {
             );
         wire.send(&json!({"jsonrpc":"2.0","method":"initialized","params":{}}))
             .await?;
-        if language == Language::Rust {
+        if language.detached_rust() {
             // A detached crate can return a vacuously clean report while it
             // is still being indexed. Wait for the pinned analyzer's ready
             // announcement even before sending a single source byte.
@@ -761,6 +779,20 @@ mod contract {
             init: json!({}),
             scope: "test",
         }
+    }
+    #[test]
+    fn apple_cindex_byte_columns_and_lsp_end_use_exact_unicode_boundaries() {
+        let source = "/*🌊*/ 你x\r\ny";
+        let row = |a, b| serde_json::json!([{"range":{"start":{"line":0,"character":a},"end":{"line":0,"character":b}},"message":"typed failure","severity":1}]);
+        assert_eq!(end_position("α\r\n🌊", Encoding::Utf8), (1, 4));
+        assert_eq!(Encoding::for_peer(Language::Cpp, true), Encoding::Utf8);
+        assert_eq!(Encoding::for_peer(Language::Cpp, false), Encoding::Utf16);
+        assert_eq!(Encoding::for_peer(Language::Shell, true), Encoding::Utf32);
+        let finding = findings(&row(9, 12), source, Encoding::Utf8).unwrap();
+        let range = &finding.rows.first().unwrap().range;
+        assert_eq!((range.start.character, range.end.character), (7, 8));
+        assert!(findings(&row(10, 12), source, Encoding::Utf8).is_err());
+        assert!(findings(&row(9, 14), source, Encoding::Utf8).is_err());
     }
     #[test]
     fn shell_scalar_positions_roundtrip_and_canonical_model_columns_are_utf16() {
