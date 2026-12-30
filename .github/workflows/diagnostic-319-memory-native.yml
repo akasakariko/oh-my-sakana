@@ -1,0 +1,64 @@
+name: DO NOT MERGE - 319 memory native test proof
+
+on:
+  push:
+    branches: [diagnose/319-memory-native-48e9e0b]
+    paths: ['.github/workflows/diagnostic-319-memory-native.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostic-319-memory-native-48e9e0b
+  cancel-in-progress: true
+
+jobs:
+  named-memory-tests:
+    if: github.ref == 'refs/heads/diagnose/319-memory-native-48e9e0b' && github.repository == 'akasakariko/oh-my-sakana' && github.event.deleted == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C linker=rust-lld' || '' }}
+    steps:
+      - name: Use committed line endings in this disposable checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          ref: 48e9e0bc12656dd02a2e26a861d076655ebb708d
+          persist-credentials: false
+      - name: Confirm exact candidate and three source blobs
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = '48e9e0bc12656dd02a2e26a861d076655ebb708d'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree.rs)" = '968596646f209386b1f611910f73ed1d47d05970'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/memory.rs)" = 'f649233f561acaa18d7c013476eb0a85fcdd4454'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/memory/tests.rs)" = '882a4fae39c680a41986be4fe117c697ea82eec3'
+          echo "Exact #344 source and test bytes"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Materialize tracked core embeds on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem std_modules -Directory | ForEach-Object {
+            $name = $_.Name
+            Remove-Item "core/embedded_wasm/$name.wasm", "core/embedded_wasm/$name.toml" -Force
+            Copy-Item "std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm"
+            Copy-Item "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
+          }
+          if (!(Test-Path core/protocol -PathType Container)) {
+            Remove-Item core/protocol -Force
+            Copy-Item protocol core/protocol -Recurse
+          }
+      - name: Execute the five named core storage tests (no simulations)
+        run: cargo test --locked --manifest-path core/Cargo.toml --lib swarm::project_tree::memory::tests
