@@ -1,0 +1,86 @@
+name: DO NOT MERGE - 319 reservation native test proof
+
+on:
+  push:
+    branches: [diagnose/319-reservation-native-1d8ba28]
+    paths: ['.github/workflows/diagnostic-319-reservation-native.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostic-319-reservation-native-1d8ba28
+  cancel-in-progress: true
+
+jobs:
+  named-reservation-tests:
+    if: github.ref == 'refs/heads/diagnose/319-reservation-native-1d8ba28' && github.repository == 'akasakariko/oh-my-sakana' && github.event.deleted == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C linker=rust-lld' || '' }}
+    steps:
+      - name: Use committed line endings in this disposable checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          ref: 1d8ba28d7f8e7e99170461401c4eaec2344c2b73
+          persist-credentials: false
+      - name: Confirm exact candidate tree and source blobs
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = '1d8ba28d7f8e7e99170461401c4eaec2344c2b73'
+          test "$(git rev-parse HEAD^{tree})" = 'aa86383917cf7f6e9985750b38dc93cbcb10ebca'
+          test "$(git hash-object --no-filters core/Cargo.lock)" = '1971b64aaf3fd0072fc6efd97121fd469ee21320'
+          test "$(git hash-object --no-filters core/Cargo.toml)" = '02927037640efc2c58e9ab0211d0d483b03ef37d'
+          test "$(git hash-object --no-filters core/src/session/client.rs)" = '4649fadb682b0279fe3d47091efbbd9964e4a2ab'
+          test "$(git hash-object --no-filters core/src/session/client/project_reservation.rs)" = 'b6c31f6dd558d0f6b2171c965b1f3d85817ea18a'
+          test "$(git hash-object --no-filters core/src/session.rs)" = 'ee41e7dde32cce93e0b64bd34056642c133cfe96'
+          test "$(git hash-object --no-filters core/src/engine.rs)" = '70d7a0edaeba99effcf7b150b658a3ba2d5eee14'
+          echo "Exact #346 synchronized candidate and locked dependencies"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Materialize tracked core embeds on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem -LiteralPath std_modules -Directory | ForEach-Object {
+            $name = $_.Name
+            Remove-Item -LiteralPath "core/embedded_wasm/$name.wasm", "core/embedded_wasm/$name.toml" -Force
+            Copy-Item -LiteralPath "std_modules/$name/$name.wasm" -Destination "core/embedded_wasm/$name.wasm"
+            Copy-Item -LiteralPath "std_modules/$name/manifest.toml" -Destination "core/embedded_wasm/$name.toml"
+          }
+          if (!(Test-Path -LiteralPath core/protocol -PathType Container)) {
+            Remove-Item -LiteralPath core/protocol -Force
+            Copy-Item -LiteralPath protocol -Destination core/protocol -Recurse
+          }
+      - name: Execute and attest all eight named reservation tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path core/Cargo.toml --lib session::client::project_reservation::tests:: -- --test-threads=1 2>&1 | tee reservation-native.log
+          tr -d '\r' < reservation-native.log > reservation-native-normalized.log
+          grep -Fx 'running 8 tests' reservation-native-normalized.log
+          for name in \
+            receipt_held_after_dequeue_still_blocks_reservation \
+            submit_and_mint_invalidate_without_releasing_slot \
+            cancel_and_abandon_never_cancel_parent_or_free_slot \
+            stale_marker_cannot_clear_new_reservation \
+            expiry_does_not_retire_owner_and_closed_sender_is_refused \
+            contested_witness_observes_real_submit_before_retry \
+            gate_contention_and_poison_refuse \
+            ordinary_conversation_shutdown_revokes_exact_delivery; do
+            grep -Fx "test session::client::project_reservation::tests::$name ... ok" reservation-native-normalized.log
+          done
+          grep -F 'test result: ok. 8 passed; 0 failed; 0 ignored;' reservation-native-normalized.log
