@@ -48,7 +48,9 @@ impl Candidate {
             cancellation: gate.child_token(),
             expires,
         };
-        candidate.current(&gate).then_some(candidate)
+        let current = candidate.current(&gate);
+        drop(gate);
+        current.then_some(candidate)
     }
 
     fn current(&self, gate: &CancellationToken) -> bool {
@@ -161,7 +163,10 @@ mod tests {
     fn receipt_held_after_dequeue_still_blocks_reservation() {
         let (sub, mut rx) = sender();
         let old = candidate(&sub);
-        let _ = sub.clone().submit(Op::Interrupt);
+        let clone = sub.clone();
+        let _ = std::thread::spawn(move || clone.submit(Op::Interrupt))
+            .join()
+            .unwrap();
         let mut item = rx.try_recv().unwrap();
         assert!(rx.is_empty());
         assert!(Candidate::prepare(&sub, Instant::now() + Duration::from_secs(60)).is_none());
@@ -181,10 +186,17 @@ mod tests {
             let (sub, mut rx) = sender();
             let reservation = candidate(&sub).reserve().unwrap();
             assert!(candidate(&sub).reserve().is_none());
-            if mint {
-                let _ = sub.clone().mint_id();
-            } else {
-                let _ = sub.clone().submit(Op::Interrupt);
+            let clone = sub.clone();
+            let _ = std::thread::spawn(move || {
+                if mint {
+                    clone.mint_id()
+                } else {
+                    clone.submit(Op::Interrupt)
+                }
+            })
+            .join()
+            .unwrap();
+            if !mint {
                 drop(rx.try_recv().unwrap());
             }
             assert!(!reservation.current_witness());

@@ -7,7 +7,10 @@
 mod public_history;
 
 // No runtime issuer or caller until the complete parent lifetime is enrolled.
-#[cfg_attr(not(test), allow(dead_code, reason = "dormant project reservation substrate"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "dormant project reservation substrate")
+)]
 mod project_reservation;
 
 use std::path::PathBuf;
@@ -73,7 +76,10 @@ struct SubmissionDelivery {
     // task locks, or filesystem reads may occur while holding this lock.
     native_egress: Mutex<tokio_util::sync::CancellationToken>,
     // Project-only occupation; always accessed under native_egress first.
-    #[cfg_attr(not(test), allow(dead_code, reason = "dormant project reservation substrate"))]
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "dormant project reservation substrate")
+    )]
     project_reservation: Mutex<Option<Arc<()>>>,
     // Submitter clones share this one owner. Each outstanding FIFO item
     // holds one extra strong reference until the engine has handled it.
