@@ -213,6 +213,200 @@ mod tests {
         );
     }
 
+    // The private project tree uses these same native, handle-relative
+    // Unix creation primitives. These tests qualify only their Mac behaviour;
+    // they do not enroll project storage or change the swarm platform gate.
+    fn private_directory(parent: &cap_std::fs::Dir, leaf: &str) -> cap_std::fs::Dir {
+        use cap_fs_ext::DirExt as _;
+        use cap_std::fs::{DirBuilder, DirBuilderExt as _, MetadataExt as U};
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        parent.create_dir_with(leaf, &builder).unwrap();
+        let directory = parent.open_dir_nofollow(leaf).unwrap();
+        let meta = directory.dir_metadata().unwrap();
+        // SAFETY: scalar process identity query, no pointers.
+        assert_eq!(U::uid(&meta), unsafe { libc::geteuid() });
+        assert_eq!(U::mode(&meta) & 0o7777, 0o700);
+        directory
+    }
+
+    fn private_file(parent: &cap_std::fs::Dir, leaf: &str) -> io::Result<File> {
+        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+        use cap_std::fs::{OpenOptions, OpenOptionsExt as _};
+        use std::os::unix::fs::MetadataExt as _;
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .follow(FollowSymlinks::No);
+        let file = parent.open_with(leaf, &options)?.into_std();
+        let meta = file.metadata()?;
+        // SAFETY: scalar process identity query, no pointers.
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert!(meta.is_file());
+        assert_eq!((meta.nlink(), meta.len()), (1, 0));
+        Ok(file)
+    }
+
+    // Independent test-only Darwin directory capability probe. The existing
+    // file inspector also requests data/resource-fork attributes and is not a
+    // directory inspector. Never use this probe as project-runtime authority.
+    fn directory_acl_size(directory: &cap_std::fs::Dir) -> u32 {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Reply {
+            size: u32,
+            acl_offset: i32,
+            acl_size: u32,
+        }
+
+        let fd = directory.as_raw_fd();
+        require_local_acl_semantics(fd).expect("local ownership and ACL enforcement");
+        let mut request = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_EXTENDED_SECURITY,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut reply = Reply::default();
+        // SAFETY: fixed aligned reply and request are live for this metadata
+        // query on our own fixture directory; never dereference the offset.
+        assert_eq!(
+            unsafe {
+                libc::fgetattrlist(
+                    fd,
+                    ptr::from_mut(&mut request).cast(),
+                    ptr::from_mut(&mut reply).cast(),
+                    size_of::<Reply>(),
+                    libc::FSOPT_REPORT_FULLSIZE,
+                )
+            },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        let end_offset = size_of::<Reply>() - offset_of!(Reply, acl_offset);
+        assert_eq!(usize::try_from(reply.acl_offset), Ok(end_offset));
+        if reply.acl_size == 0 {
+            assert_eq!(reply.size as usize, size_of::<Reply>());
+        } else {
+            assert!(reply.size as usize >= size_of::<Reply>() + reply.acl_size as usize);
+        }
+        reply.acl_size
+    }
+
+    #[test]
+    fn hashline_macos_shared_private_storage_handles() {
+        use cap_fs_ext::DirExt as _;
+        use std::os::unix::fs::{symlink, MetadataExt as _};
+        let fixture = tempfile::tempdir().unwrap();
+        chmod(&["-N"], fixture.path());
+        let root = std::fs::canonicalize(fixture.path()).unwrap();
+        let parent =
+            cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let first = private_directory(&parent, "revision-one");
+        assert_eq!(directory_acl_size(&first), 0);
+        let mut file = private_file(&first, "source.txt").unwrap();
+        let meta = file.metadata().unwrap();
+        // SAFETY: scalar process identity query, no pointers.
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert!(meta.is_file());
+        assert_eq!((meta.nlink(), meta.len()), (1, 0));
+        let identity = (meta.dev(), meta.ino());
+        assert_ne!(identity.1, 0);
+        super::super::require_private_stage(&file).unwrap();
+        let access = inspect(&file).expect("empty ACL-free stage");
+        assert_eq!(
+            private_file(&first, "source.txt").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        file.write_all(b"synthetic source").unwrap();
+        let live = root.join("revision-one/source.txt");
+        let reopened = crate::pathutils::open_nofollow(&live).unwrap();
+        let meta = reopened.metadata().unwrap();
+        assert_eq!((meta.dev(), meta.ino()), identity);
+        assert!(access == inspect(&reopened).unwrap());
+
+        // All link targets stay within this test. Check read-only no-follow
+        // separately from create-new, which alone would refuse collisions.
+        symlink("source.txt", root.join("revision-one/link.txt")).unwrap();
+        assert!(crate::pathutils::open_nofollow(&root.join("revision-one/link.txt")).is_err());
+        symlink("revision-one", root.join("dir-link")).unwrap();
+        assert!(parent.open_dir_nofollow("dir-link").is_err());
+        assert!(crate::pathutils::open_nofollow(&root.join("dir-link/source.txt")).is_err());
+
+        let hardlink = root.join("revision-one/hardlink.txt");
+        std::fs::hard_link(&live, &hardlink).unwrap();
+        assert_eq!(file.metadata().unwrap().nlink(), 2);
+        std::fs::remove_file(hardlink).unwrap();
+        assert_eq!(file.metadata().unwrap().nlink(), 1);
+
+        let next = private_directory(&parent, "revision-two");
+        assert_eq!(directory_acl_size(&next), 0);
+        let mut replacement = private_file(&next, "source.txt").unwrap();
+        assert!(access == inspect(&replacement).unwrap());
+        replacement.write_all(b"synthetic revision").unwrap();
+        let new_meta = replacement.metadata().unwrap();
+        assert_ne!((new_meta.dev(), new_meta.ino()), identity);
+
+        // Move only the fixture's existing name; held handles must continue
+        // referring to the first object, not its independent replacement.
+        parent.rename("revision-one", &parent, "retained").unwrap();
+        parent
+            .rename("revision-two", &parent, "revision-one")
+            .unwrap();
+        let old_meta = file.metadata().unwrap();
+        assert_eq!((old_meta.dev(), old_meta.ino()), identity);
+        let retained = crate::pathutils::open_nofollow(&root.join("retained/source.txt")).unwrap();
+        let meta = retained.metadata().unwrap();
+        assert_eq!((meta.dev(), meta.ino()), identity);
+        let active = crate::pathutils::open_nofollow(&live).unwrap();
+        let meta = active.metadata().unwrap();
+        assert_eq!((meta.dev(), meta.ino()), (new_meta.dev(), new_meta.ino()));
+        assert_eq!(
+            std::fs::read(root.join("retained/source.txt")).unwrap(),
+            b"synthetic source"
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), b"synthetic revision");
+    }
+
+    #[test]
+    fn hashline_macos_shared_private_storage_inherited_acl() {
+        let fixture = tempfile::tempdir().unwrap();
+        chmod(&["-N"], fixture.path());
+        let root = cap_std::fs::Dir::open_ambient_dir(fixture.path(), cap_std::ambient_authority())
+            .unwrap();
+        let stage = private_directory(&root, "stage");
+        assert_eq!(directory_acl_size(&stage), 0);
+        // Mark only our empty fixture with a metadata-read ACE. Even though
+        // its Unix mode remains 0700, explicit ACL metadata is not absent.
+        chmod(
+            &[
+                "+a",
+                "group:everyone allow readattr,file_inherit,directory_inherit",
+            ],
+            &fixture.path().join("stage"),
+        );
+        assert_ne!(directory_acl_size(&stage), 0);
+        let inherited = private_directory(&stage, "child");
+        assert_ne!(directory_acl_size(&inherited), 0);
+        let file = private_file(&inherited, "empty.txt").unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        super::super::require_private_stage(&file).unwrap();
+        assert_eq!(
+            inspect(&file).err().expect("inherited ACL").kind(),
+            io::ErrorKind::Unsupported
+        );
+        // An ACL-bearing fixture is used for metadata only, never payload.
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
+
     #[test]
     fn hashline_macos_extended_attribute_and_resource_fork_refusal() {
         let dir = tempfile::tempdir().unwrap();
