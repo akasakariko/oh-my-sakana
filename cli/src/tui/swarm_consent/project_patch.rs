@@ -430,7 +430,7 @@ async fn review_pages(
                 if signal.is_some(){return Ok(Decision::Resumed);}
                 *continued=None;
             }
-            core=conversation.next_event_with_details()=>return Ok(match core {
+            core=conversation.next_event_with_annotations()=>return Ok(match core {
                 Some((event,details))=>Decision::CoreChanged(event,details),
                 None=>Decision::Cancelled,
             }),

@@ -36,6 +36,7 @@ pub(super) fn summary(bytes: &[u8; 24]) -> String {
         (25, _) => "sandbox",
         (26, _) => "security",
         (30, _) => "port-space",
+        (35, _) => "libignition",
         _ => "other",
     };
     format!(
@@ -64,6 +65,12 @@ mod tests {
         assert_eq!(
             summary(&record(6, 6, 0x604, u32::MAX)),
             "dyld-filesystem-sandbox; userspace=true; abort=true; shared-region-fault=true"
+        );
+        // XNU OS_REASON_LIBIGNITION. A known namespace is sufficient; do
+        // not expose unknown reason codes, raw flags or payload contents.
+        assert_eq!(
+            summary(&record(35, u64::MAX, 0x204, u32::MAX)),
+            "libignition; userspace=true; abort=true; shared-region-fault=false"
         );
         assert_eq!(
             summary(&record(2, 6, 0, 0)),

@@ -15,9 +15,16 @@ on:
       - core/src/pathutils/**
       - core/src/tools/builtins/hashline/**
       - core/src/sandbox.rs
-      - core/src/sandbox/macos.rs
+      - core/src/sandbox/**
+      - core/src/lsp/**
+      - core/src/mcp/stdio.rs
+      - core/src/mcp/stdio/**
+      - core/src/session.rs
+      - core/src/session/**
+      - tools/diagnostics/**
+      - scripts/lsp*.py
       - core/src/tools/builtins/fs.rs
-      - core/src/tools/builtins/code/reads.rs
+      - core/src/tools/builtins/code/**
       - .github/workflows/macos_tui.yml
   pull_request:
     paths: *paths
@@ -52,6 +59,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Install sccache
@@ -69,6 +78,7 @@ jobs:
         with:
           tool: nextest
       - name: Verify checked file editing on native macOS
+        id: native_hashline
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
         run: cargo test --locked --manifest-path core/Cargo.toml --lib hashline
@@ -88,7 +98,11 @@ jobs:
         run: cargo test --locked --manifest-path cli/Cargo.toml --test c_lsp -- real_clangd_returns_new_and_cleared_c_diagnostics_to_the_model --exact
       - name: Run CLI tests
         run: cargo nextest run --locked --manifest-path cli/Cargo.toml
+      # Keep collecting independent evidence when either old native check fails. Never
+      # turn a preceding failure green, and never install anything following a setup failure.
       - name: Build CLI binary for the headless exercises
+        id: native_oms_build
+        if: ${{ !cancelled() && steps.native_hashline.outcome == 'success' }}
         run: cargo build --locked --manifest-path cli/Cargo.toml
       # Bound each native exercise individually so a timeout identifies the script.
       - name: Exercise the headless CLI
@@ -113,3 +127,67 @@ jobs:
               python3 -u "cli/tests/$script.py" cli/target/debug/oms
             echo "::endgroup::"
           done
+
+      # The original descriptor and installed CLT checks above remain independent and blocking.
+      # No self-signed entitlement, OS privilege change, custom peer executable, synthetic seal,
+      # package restore during an OMS session or project/runtime mounting is used in these gates.
+      - name: Require default-discovered real C diagnostics in the native Mac CLI
+        if: ${{ !cancelled() && steps.native_oms_build.outcome == 'success' }}
+        run: python3 -Bu scripts/lsp_smoke.py cli/target/debug/oms /Library/Developer/CommandLineTools/usr/bin/clangd --default-discovery
+      - name: Prepare and verify all fixed native diagnostic packages on the disposable Apple Silicon runner
+        id: native_mac_packs
+        if: ${{ !cancelled() && steps.native_oms_build.outcome == 'success' }}
+        env:
+          OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          GOTOOLCHAIN: local
+          GOPROXY: "off"
+          GOSUMDB: "off"
+          GOWORK: "off"
+        run: |
+          set -eu
+          python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_ci_build_env.py
+          python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_test_native_macos.py
+          python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_jvm_sdk_provenance.py
+          python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- -m unittest discover -s tools/diagnostics/swift -p test_build_macos.py
+          python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/oms_missing_preflight.py "$PWD/cli/target/debug/oms"
+          python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_native_macos.py
+      - name: Require native C++, PHP, Ruby and Shell OMS edits on macOS
+        if: ${{ !cancelled() && steps.native_mac_packs.outcome == 'success' }}
+        run: |
+          failed=0
+          for lane in cpp php ruby shell; do
+            echo "::group::Native $lane edits"
+            python3 -Bu tools/diagnostics/oms_crps_smoke.py cli/target/debug/oms --lane "$lane" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Require native Rust, Python, JS/TS variants and Go OMS edits on macOS
+        if: ${{ !cancelled() && steps.native_mac_packs.outcome == 'success' }}
+        run: |
+          failed=0
+          for lane in rust python javascript typescript javascriptreact typescriptreact go; do
+            echo "::group::Native $lane edits"
+            python3 -Bu tools/diagnostics/oms_rust_web_go_cases.py cli/target/debug/oms "$lane" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Require native Java, Kotlin, C# and Swift OMS edits on macOS
+        if: ${{ !cancelled() && steps.native_mac_packs.outcome == 'success' }}
+        run: |
+          failed=0
+          for lane in java kotlin csharp swift; do
+            echo "::group::Native $lane edits"
+            python3 -Bu tools/diagnostics/oms_jvm_swift_cases.py cli/target/debug/oms "$lane" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Require real incomplete compiler phases without false clearance on macOS
+        if: ${{ !cancelled() && steps.native_mac_packs.outcome == 'success' }}
+        run: |
+          failed=0
+          for lane in go java kotlin csharp swift; do
+            echo "::group::Native $lane compiler phases"
+            python3 -Bu tools/diagnostics/oms_compiler_phases.py cli/target/debug/oms "$lane" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"

@@ -41,6 +41,12 @@ fn lib_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
 }
 
+pub(super) fn library_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(lib_name)
+}
+
 // Read a bounded number of small ranges of the pinned inode, not the whole
 // (potentially huge) file. No section headers, symbols, mapping or execution.
 fn requests(fd: &File) -> Result<(Option<PathBuf>, Vec<String>)> {
@@ -195,7 +201,9 @@ pub(super) fn install(
     program: &Path,
     executable: File,
     secrets: &[PathBuf],
+    bundled: BTreeMap<PathBuf, File>,
     grants: &mut BTreeMap<PathBuf, File>,
+    audit: &crate::sandbox::PlanAudit<'_>,
 ) -> Result<()> {
     let mut dirs: Vec<_> = LIB_DIRS.iter().map(PathBuf::from).collect();
     // Distribution clangd may be in /usr/lib/llvm-N/bin. Its exact versioned
@@ -211,10 +219,24 @@ pub(super) fn install(
             dirs.push(prefix.join("lib"));
         }
     }
-    let mut pending = vec![(program.to_owned(), executable)];
+    let mut declared = BTreeSet::new();
+    for path in bundled.keys() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid packaged library")?;
+        ensure!(
+            lib_name(name) && declared.insert(name.to_owned()),
+            "ambiguous packaged library"
+        );
+    }
+    let mut pending: Vec<_> = bundled.into_iter().collect();
+    ensure!(pending.len() < MAX_IMAGES, "too many packaged libraries");
+    pending.push((program.to_owned(), executable));
     let mut names = BTreeSet::new();
     let mut image_bytes = 0u64;
     while let Some((at, fd)) = pending.pop() {
+        audit.check()?;
         if grants.contains_key(&at) {
             continue;
         }
@@ -251,11 +273,12 @@ pub(super) fn install(
             }
         }
         for name in needed {
-            if !names.insert(name.clone()) {
+            if declared.contains(&name) || !names.insert(name.clone()) {
                 continue;
             }
             let mut found = false;
             for path in dirs.iter().map(|d| d.join(&name)) {
+                audit.check()?;
                 if grants.contains_key(&path) || pending.iter().any(|(p, _)| *p == path) {
                     found = true;
                     break;

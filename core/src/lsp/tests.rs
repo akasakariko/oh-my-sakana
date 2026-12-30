@@ -143,6 +143,12 @@ fn fixture_problems(
             "severity":1,"code":"pp_file_not_found","message":"'z.h' file not found"}),
         );
     }
+    // Genuine clangd may put this fatal only on the open dependency;
+    // its including source can publish an empty set.
+    if uri.ends_with("/view.h") && value.contains("oms_uninstalled_sdk_detail.h") {
+        problems.push(json!({"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},
+            "severity":1,"source":"clang","code":"pp_file_not_found","message":"'oms_uninstalled_sdk_detail.h' file not found"}));
+    }
     if uri.ends_with("/use.c")
         && value.contains("answer()")
         && !docs
@@ -198,11 +204,14 @@ pub fn installed_default(agent: &AgentState, required: &Path) -> Option<Diagnost
         discover_installed(std::time::Instant::now() + Duration::from_secs(2)).as_ref(),
         Some(&expected)
     );
-    Diagnostics::configured_with(
-        agent,
-        Settings::from_values(None, None, None),
-        discover_installed,
-    )
+    // Prove the production routing/discovery path, not merely a fixture
+    // closure resolving to the same installed program.
+    let diag = Diagnostics::configured(agent)?;
+    assert_eq!(
+        diag.registry.as_ref()?.status_with(Language::C, || true),
+        Status::Ready(expected)
+    );
+    Some(diag)
 }
 
 pub fn missing_default(agent: &AgentState, calls: Arc<AtomicUsize>) -> Option<Diagnostics> {
@@ -427,6 +436,38 @@ async fn prompt_changed_after_receipt_never_reaches_the_diagnostic_peer() {
 }
 
 #[tokio::test]
+async fn failed_launch_and_failed_handshake_report_distinct_fixed_stages() {
+    for (fail_launch, reason) in [
+        (true, "could not start sandboxed language server"),
+        (false, "language server initialization did not complete"),
+    ] {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let path = root.join("main.c");
+        let policy = Policy::workspace_write([root.clone()]);
+        let launch = move || {
+            ensure!(!fail_launch, "synthetic private detail");
+            Ok(Wire::fixture(
+                Box::pin(tokio::io::empty()),
+                Box::pin(tokio::io::sink()),
+            ))
+        };
+        let diag = Diagnostics::new(root, Arc::new(launch), DEADLINE);
+        let receipt = diag.observer().unwrap();
+        let content = b"int example;";
+        let pending = receipt.prepare(&path, &policy, content).unwrap();
+        std::fs::write(&path, content).unwrap();
+        receipt.committed(pending);
+        assert_eq!(
+            diag.report(&receipt, &policy, &CancellationToken::new())
+                .await,
+            format!("\n[LSP diagnostics unavailable: {reason}; edit kept]")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+    }
+}
+
+#[tokio::test]
 async fn relative_program_other_workspace_and_project_owned_program_do_not_launch() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().canonicalize().unwrap();
@@ -461,4 +502,201 @@ async fn untrusted_server_cannot_allocate_from_an_unbounded_header_or_length() {
         other.write_all(&content).await.unwrap();
         assert!(wire.next().await.is_err());
     }
+}
+
+/// Status-only injection covers frontend signalling; installed compiler and
+/// namespace tests are separate and must never treat this as native evidence.
+pub fn status_fixture(agent: &AgentState, case: &str) -> Option<Diagnostics> {
+    let diag = Diagnostics::configured(agent)?;
+    let status = match case {
+        "missing" | "missing_backend_rejected" => Status::ConfirmedMissing,
+        "unsupported" => Status::Unsupported,
+        "unsafe" => Status::UnsafeOrWrongPin,
+        "unavailable" => Status::Unavailable,
+        "launch" => Status::Ready(PathBuf::from("/nonexistent-oms-diagnostic-fixture")),
+        _ => panic!("invalid test fixture"),
+    };
+    diag.support_probe.seed(case != "missing_backend_rejected");
+    diag.registry.as_ref()?.seed_test(Language::Python, status);
+    Some(diag)
+}
+
+#[test]
+fn compiler_phase_or_position_uncertainty_never_formats_numeric_new_and_cleared_counts() {
+    use serde_json::json;
+    let item = |char_index: u32| -> wire::Diagnostic {
+        serde_json::from_value(json!({"severity":1,"message":"incompatible types","range":{"start":{"line":0,"character":char_index},"end":{"line":0,"character":char_index+1}}})).unwrap()
+    };
+    let mut a = wire::Findings::default();
+    a.rows.insert(item(0));
+    let mut b = wire::Findings::default();
+    b.rows.insert(item(1));
+    b.incomplete = true;
+    for (old, new) in [(&a, &b), (&b, &a)] {
+        let mut out = String::new();
+        let mut remaining = 2;
+        append_comparison(
+            &mut out,
+            "sample.go",
+            Language::Go,
+            ("xx", "yy"),
+            (old, new),
+            &mut remaining,
+        );
+        assert!(
+            out.contains("partial compiler analysis; new and cleared not determined")
+                && out.contains("error: incompatible types"),
+            "{out}"
+        );
+        assert!(!out.contains("1 new") && !out.contains("1 cleared"));
+        assert_eq!(remaining, 1);
+    }
+    let mut ambiguous = String::new();
+    let mut rows = 1;
+    append_new(
+        &mut ambiguous,
+        "sample.py",
+        correlate::Delta {
+            counts: correlate::Counts::Uncertain,
+            new: b.rows.iter().collect(),
+        },
+        &mut rows,
+    );
+    assert!(
+        ambiguous.contains("diagnostic locations ambiguous; new and cleared not determined")
+            && ambiguous.contains("showing 1 current findings")
+            && ambiguous.contains("error: incompatible types")
+    );
+    assert!(!ambiguous.contains("confirmed rows"));
+}
+#[test]
+fn truncated_non_clang_reports_always_show_the_actual_current_sample_without_delta_claims() {
+    let item = |index: u32, message: &'static str| -> wire::Diagnostic {
+        serde_json::from_value(json!({"severity":1,"message":message,"range":{
+            "start":{"line":index,"character":5}, "end":{"line":index,"character":12}
+        }}))
+        .unwrap()
+    };
+    let old = wire::Findings {
+        rows: std::iter::once(item(0, "unknown MissingType")).collect(),
+        ..wire::Findings::default()
+    };
+    let many = wire::Findings {
+        rows: (1..=256).map(|i| item(i, "invalid argument")).collect(),
+        omitted: 1,
+        incomplete: false,
+    };
+    let empty = wire::Findings::default();
+    for (a, b, notice, count, row) in [
+        (
+            &old,
+            &many,
+            "current report truncated",
+            8,
+            Some("invalid argument"),
+        ),
+        (
+            &many,
+            &old,
+            "baseline truncated",
+            1,
+            Some("unknown MissingType"),
+        ),
+        (
+            &empty,
+            &many,
+            "current report truncated",
+            8,
+            Some("invalid argument"),
+        ),
+        (&many, &empty, "baseline truncated", 0, None),
+    ] {
+        let mut out = String::new();
+        let mut left = 8;
+        append_comparison(
+            &mut out,
+            "cap.py",
+            Language::Python,
+            ("x", "y"),
+            (a, b),
+            &mut left,
+        );
+        assert!(out.contains(&format!("{notice} (1 entries omitted); new and cleared not determined; showing {count} current diagnostics")));
+        assert!(!out.contains("at least") && !out.contains("confirmed rows"));
+        assert_eq!(8 - left, count);
+        if let Some(message) = row {
+            assert!(out.contains(message));
+        }
+    }
+}
+#[tokio::test]
+async fn mixed_missing_languages_share_only_the_current_successful_receipts_capability_proof() {
+    use std::sync::atomic::AtomicBool;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let policy = Policy::workspace_write([root.clone()]);
+    let (mut diag, _) = fixture(&root, false, DEADLINE);
+    let registry = Arc::new(Registry::new(&root, Settings::from_values(None, None, None)).unwrap());
+    for lang in [Language::Python, Language::Rust] {
+        registry.seed_test(lang, Status::ConfirmedMissing);
+    }
+    diag.registry = Some(registry);
+    let able = Arc::new(AtomicBool::new(true));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (a, n) = (Arc::clone(&able), Arc::clone(&runs));
+    diag.support_probe.seed_with(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+        a.load(Ordering::SeqCst)
+    });
+    for (index, working) in [true, false, true].into_iter().enumerate() {
+        able.store(working, Ordering::SeqCst);
+        let receipt = diag.observer().unwrap();
+        for name in ["check.py", "check.rs"] {
+            let path = root.join(name);
+            let content = format!("fixture {index}");
+            let pending = receipt.prepare(&path, &policy, content.as_bytes()).unwrap();
+            std::fs::write(path, content).unwrap();
+            receipt.committed(pending);
+        }
+        let (out, notices) = diag
+            .report_with_notices(&receipt, &policy, &CancellationToken::new())
+            .await;
+        assert_eq!(
+            out.contains("not installed in a supported system location"),
+            working
+        );
+        assert_eq!(notices.iter().count(), if working { 2 } else { 0 });
+        assert_eq!(runs.load(Ordering::SeqCst), index + 1);
+    }
+}
+
+#[tokio::test]
+async fn expired_idle_package_is_not_reused_after_it_is_known_unavailable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let policy = Policy::workspace_write([root.clone()]);
+    let (mut diag, probe) = fixture(&root, false, DEADLINE);
+    let observe = |d: &Diagnostics, name: &str| {
+        let receipt = d.observer().unwrap();
+        let path = root.join(name);
+        let source = b"int s;";
+        let pending = receipt.prepare(&path, &policy, source).unwrap();
+        std::fs::write(path, source).unwrap();
+        receipt.committed(pending);
+        receipt
+    };
+    let cancel = CancellationToken::new();
+    let first = observe(&diag, "first.c");
+    let _ = diag.report(&first, &policy, &cancel).await;
+    assert!(diag.idle.lock().unwrap().is_some());
+    let launched = probe.launches.load(Ordering::SeqCst);
+    let registry = Arc::new(Registry::new(&root, Settings::from_values(None, None, None)).unwrap());
+    registry.seed_test(Language::C, Status::Ready("/inert/clangd".into()));
+    registry.failed(Language::C, Status::Unavailable);
+    diag.registry = Some(registry);
+    let next = observe(&diag, "later.c");
+    let (out, offers) = diag.report_with_notices(&next, &policy, &cancel).await;
+    assert!(out.contains("unavailable") && offers.is_empty());
+    assert!(diag.idle.lock().unwrap().is_none());
+    assert_eq!(probe.launches.load(Ordering::SeqCst), launched);
 }

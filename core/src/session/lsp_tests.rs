@@ -633,6 +633,46 @@ async fn edited_header_standalone_reports_its_own_occurrences_after_all_dependen
 }
 
 #[tokio::test]
+async fn unresolved_rechecked_header_blocks_even_an_empty_parent_diagnostic_set() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (s, probe) = session(&root, false, Duration::from_secs(5));
+    std::fs::write(
+        root.join("view.h"),
+        "#include <oms_uninstalled_sdk_detail.h>\n",
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let src = "#include \"view.h\"\nint main(void) { return 0; }\n";
+    let out = dispatch(
+        &s,
+        "write_file",
+        json!({"path":"coverage.c","content":src}),
+        &cancel,
+    )
+    .await;
+    assert!(
+        out.contains("local or installed header outside the bounded compiler view")
+            && !out.contains(" new,")
+            && !out.contains("cleared"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("coverage.c")).unwrap(),
+        src
+    );
+    let sent = probe.received.lock().unwrap();
+    assert_eq!(
+        sent.iter()
+            .filter(|(uri, _)| uri.ends_with("/view.h"))
+            .count(),
+        2
+    );
+    assert!(!sent.iter().any(|(uri, _)| uri.ends_with("/coverage.c")));
+    drop(sent);
+}
+
+#[tokio::test]
 async fn mixed_new_header_and_source_preserve_same_range_occurrences_and_required_overlay() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -1100,5 +1140,76 @@ async fn inactive_malformed_includes_and_utf8_ucn_guards_admit_possible_headers(
             received.iter().any(|(uri, _)| uri.ends_with(header)),
             "{header}"
         );
+    }
+}
+
+#[tokio::test]
+async fn only_a_successful_trusted_edit_with_a_confirmed_missing_server_offers_guidance() {
+    use crate::agent::EventSender;
+    for (state, trusted, valid, expected) in [
+        ("missing", true, true, true),
+        ("missing_backend_rejected", true, true, false),
+        ("missing", true, false, false),
+        ("missing", false, true, false),
+        ("unsafe", true, true, false),
+        ("unsupported", true, true, false),
+        ("unavailable", true, true, false),
+        ("launch", true, true, false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = AgentState::new(LlmClient::new_null(), &root)
+            .with_policy(Policy::workspace_write([root.clone()]))
+            .with_event_sender(EventSender::Frontend(tx))
+            .with_middleware_activation_config(MiddlewareActivation {
+                enabled: false,
+                module_activation_flags: Default::default(),
+            });
+        if trusted {
+            agent = agent.with_approved_rules(
+                trusted_repos::ensure_trusted(&root, "diagnostic-offer").unwrap(),
+            );
+        }
+        let mut s = Session::new("diagnostic-offer", Arc::new(agent));
+        s.lsp = crate::lsp::tests::status_fixture(&s.agent_state, state);
+        let (name, args) = if valid {
+            ("write_file", json!({"path":"demo.py","content":"x=1"}))
+        } else {
+            (
+                "edit_file",
+                json!({"file_path":"demo.py","old_string":"absent","new_string":"x=1"}),
+            )
+        };
+        let call = ToolCall {
+            kind: "function".into(),
+            id: "test-edit".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.to_string(),
+            },
+        };
+        s.record(Message::assistant("").with_tool_calls([call.clone()]));
+        s.run_tool("turn", call, &CancellationToken::new())
+            .await
+            .unwrap();
+        let mut end = false;
+        while let Ok((event, details)) = rx.try_recv() {
+            if matches!(event.msg, EventMsg::ToolCallEnd { .. }) {
+                end = true;
+                let shown: Vec<_> = details.diagnostic_servers_missing.iter().collect();
+                assert_eq!(
+                    shown.as_slice(),
+                    if expected { &["ty"][..] } else { &[][..] },
+                    "{state} {valid} {trusted}"
+                );
+            } else {
+                assert!(details.diagnostic_servers_missing.iter().next().is_none());
+            }
+            let json = serde_json::to_string(&event).unwrap();
+            assert!(!json.contains("diagnostic_servers_missing"));
+        }
+        assert!(end);
+        assert_eq!(root.join("demo.py").is_file(), valid);
     }
 }

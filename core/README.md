@@ -226,4 +226,4 @@ First-party code in this repository is licensed under the
 [Apache License, Version 2.0](https://github.com/akasakariko/oh-my-sakana/blob/main/LICENSE).
 Third-party code and assets keep their own licenses.
 
-After a successful C edit, [incremental diagnostics from installed clangd](../docs/c-lsp.md) are enabled by default in a trusted workspace. A missing compiler or unsupported sandbox keeps the edit and reports unavailable feedback. Set OMS_LSP_C=0 to disable them for a launch.
+[Edit diagnostics](../docs/edit-diagnostics.md) are on by default in trusted workspaces. After a successful edit, OMS reports new or cleared findings from the installed checker and leaves the change in place if feedback is unavailable. Use `OMS_LSP=0` to opt out for a launch.

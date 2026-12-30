@@ -8,6 +8,8 @@ pub use linux::inspect;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+pub(crate) use macos::diagnostic_mode_only;
+#[cfg(target_os = "macos")]
 pub use macos::inspect;
 
 #[cfg(windows)]

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>oms-roslyn</AssemblyName><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization><UseSharedCompilation>false</UseSharedCompilation>
+    <RoslynRefs>$(MSBuildSDKsPath)/../../../packs/Microsoft.NETCore.App.Ref/10.0.16/ref/net10.0</RoslynRefs>
+  </PropertyGroup>
+  <!-- Build-time SDK components only. The peer never runs dotnet, MSBuild, NuGet or emit. -->
+  <ItemGroup>
+    <Reference Include="Microsoft.CodeAnalysis"><HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll</HintPath></Reference>
+    <Reference Include="Microsoft.CodeAnalysis.CSharp"><HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll</HintPath></Reference>
+    <EmbeddedResource Include="$(RoslynRefs)/System.Runtime.dll;$(RoslynRefs)/System.Collections.dll;$(RoslynRefs)/System.Console.dll;$(RoslynRefs)/System.Linq.dll;$(RoslynRefs)/System.Threading.Tasks.dll;$(RoslynRefs)/netstandard.dll">
+      <LogicalName>oms.ref.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+</Project>

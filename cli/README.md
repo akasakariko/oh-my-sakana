@@ -43,6 +43,13 @@ Use `oms --classic` to run inline instead, with native terminal search and text
 selection. In either mode, `/copy` copies the last reply. Over SSH or without a
 local clipboard tool, this uses OSC 52, which the terminal must allow.
 
+After a successful edit in a trusted workspace, OMS may offer installation
+instructions for a missing diagnostics server. Press `F2` to read the local
+guide or `Esc` for **Not now**. Typing and pasting go straight to your draft.
+The offer waits for an idle, empty composer and appears at most once per server
+in that interactive session. It never opens a website, installs software, or
+asks you to turn diagnostics on. Headless commands do not show the offer.
+
 When you approve a plan containing top-level numbered steps or Markdown task
 items, OMS shows a compact checklist. Numbered steps start pending. Explicit
 markers mean pending `[ ]`, active `[>]`, completed `[x]`, failed `[!]`, or
@@ -89,6 +96,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+T` | Collapse or expand the current task checklist above the composer. Its count reflects explicit step states, including reopened work, not an estimate from tool activity. |
 | `Ctrl+O` | Open the tool call view: `/` searches calls, `n/N` step through matches, `f/r` toggle failed/running calls, and `y/Y` copy the selected command/recorded output even when folded. `End` selects the latest visible call. `Esc` clears search, then returns to chat; the turn keeps running |
+| `Ctrl+V` | In fullscreen on macOS, attach a PNG from the system clipboard. Backspace removes a whole `[Image #N]` marker; Ctrl+S stashes and restores it with the draft. Linux and Windows currently have no image clipboard reader. |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor by word |
 | `Ctrl+A` / `Ctrl+E` (or `Home` / `End`) | Jump to the start / end of the line |

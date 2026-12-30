@@ -1,7 +1,8 @@
 //! Capture only the actual host writer, never parse a patch or a tool's output.
 //! Both snapshots are optional evidence: failure cannot turn a committed edit
 //! into a failed tool call or trigger a more permissive file read.
-use std::collections::BTreeMap;
+use super::adapters::Language;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,13 +34,14 @@ impl Snapshot {
         path.starts_with(root) && policy.check_read(path) && policy.resolved_read_check()(path)
     }
 
-    pub(super) fn read(
+    fn read_checked(
         path: &Path,
         policy: &Policy,
         root: &Path,
         origin: Option<&Workspace>,
+        check: &dyn Fn() -> bool,
     ) -> Self {
-        if !Self::allowed(path, policy, root) {
+        if !Self::allowed(path, policy, root) || !check() {
             return Self::Unavailable;
         }
         // The receipt already names the actual entry. Do not open through a
@@ -49,7 +51,15 @@ impl Snapshot {
             |o| o.open_diagnostic_file(path),
         );
         match opened {
-            Ok(file) => Self::from_file(file),
+            Ok(file) if check() => {
+                let result = Self::from_file(file, check);
+                if check() {
+                    result
+                } else {
+                    Self::Unavailable
+                }
+            }
+            Ok(_) => Self::Unavailable,
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
                     && crate::pathutils::resolve_symlinks(path).as_deref() == Some(path) =>
@@ -60,24 +70,29 @@ impl Snapshot {
         }
     }
 
-    fn from_file(file: std::fs::File) -> Self {
-        let file = cap_std::fs::File::from_std(file);
-        if !file.metadata().is_ok_and(|m| admissible(&m)) {
+    fn from_file(file: std::fs::File, check: &dyn Fn() -> bool) -> Self {
+        let mut file = cap_std::fs::File::from_std(file);
+        let Ok(meta) = file.metadata() else {
+            return Self::Unavailable;
+        };
+        if !admissible(&meta) {
             return Self::Unavailable;
         }
-        let mut text = String::new();
-        if file
-            .take(DOCUMENT_BYTES as u64 + 1)
-            .read_to_string(&mut text)
-            .is_ok()
-            && text.len() <= DOCUMENT_BYTES
-        {
-            Self::Text(text)
-        } else {
-            Self::Unavailable
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        let mut segment = [0u8; 16 * 1024];
+        while bytes.len() <= DOCUMENT_BYTES {
+            if !check() {
+                return Self::Unavailable;
+            }
+            let count = segment.len().min(DOCUMENT_BYTES + 1 - bytes.len());
+            match file.read(&mut segment[..count]) {
+                Ok(0) => return String::from_utf8(bytes).map_or(Self::Unavailable, Self::Text),
+                Ok(n) => bytes.extend_from_slice(&segment[..n]),
+                Err(_) => return Self::Unavailable,
+            }
         }
+        Self::Unavailable
     }
-
     pub(crate) fn written(bytes: Option<&[u8]>) -> Self {
         match bytes {
             None => Self::Missing,
@@ -94,6 +109,7 @@ pub(super) struct Changes {
     pub(super) files: BTreeMap<PathBuf, (Snapshot, Snapshot)>,
     pub(super) omitted: bool,
     pub(super) omitted_header: bool,
+    selected: Option<BTreeSet<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -103,6 +119,11 @@ pub struct Observer {
     verification: Option<Arc<VerificationState>>,
     available: Option<Arc<super::Availability>>,
     changes: Arc<Mutex<Changes>>,
+    stopped: Option<tokio_util::sync::CancellationToken>,
+    cancelled: Option<tokio_util::sync::CancellationToken>,
+    pub(super) registry: Option<Arc<super::discovery::Registry>>,
+    origin_changed: Arc<std::sync::atomic::AtomicBool>,
+    baseline_end: Arc<std::sync::OnceLock<std::time::Instant>>,
 }
 
 struct VerificationState {
@@ -129,6 +150,68 @@ impl VerificationState {
     }
 }
 
+/// This guard also lives inside blocking workers. Dropping an async waiter
+/// alone never authorizes that worker to perform the next read or spawn.
+#[derive(Clone)]
+pub(super) struct Admission {
+    receipt: Observer,
+    pub(super) cancel: tokio_util::sync::CancellationToken,
+    closed: tokio_util::sync::CancellationToken,
+    pub(super) end: tokio::time::Instant,
+}
+impl Admission {
+    pub(super) fn new(
+        receipt: &Observer,
+        cancel: &tokio_util::sync::CancellationToken,
+        closed: &tokio_util::sync::CancellationToken,
+        end: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            receipt: receipt.clone(),
+            cancel: cancel.clone(),
+            closed: closed.clone(),
+            end,
+        }
+    }
+    pub(super) fn progress(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.closed.is_cancelled(), super::Unavailable::Closed);
+        anyhow::ensure!(!self.cancel.is_cancelled(), super::Unavailable::Cancelled);
+        anyhow::ensure!(
+            tokio::time::Instant::now() < self.end,
+            super::Unavailable::Timeout
+        );
+        Ok(())
+    }
+    pub(super) fn check_now(&self) -> anyhow::Result<()> {
+        self.progress()?;
+        anyhow::ensure!(self.receipt.original(), super::Unavailable::TrustRefused);
+        match self.receipt.admitted() {
+            Verification::Refused => anyhow::bail!(super::Unavailable::TrustRefused),
+            Verification::Unavailable => anyhow::bail!(super::Unavailable::TrustUnknown),
+            Verification::Approved => self.progress(),
+        }
+    }
+    pub(super) async fn check(&self) -> anyhow::Result<()> {
+        self.progress()?;
+        if self.receipt.verification.is_none() && self.receipt.origin.is_none() {
+            return Ok(());
+        }
+        let guard = self.clone();
+        tokio::task::spawn_blocking(move || guard.check_now()).await?
+    }
+    pub(super) fn read(&self, path: &Path, policy: &Policy) -> anyhow::Result<Snapshot> {
+        self.check_now()?;
+        let result = Snapshot::read_checked(
+            path,
+            policy,
+            &self.receipt.root,
+            self.receipt.origin.as_deref(),
+            &|| self.check_now().is_ok(),
+        );
+        self.check_now()?;
+        Ok(result)
+    }
+}
 pub struct Pending {
     file: PathBuf,
     before: Snapshot,
@@ -155,10 +238,68 @@ impl Observer {
             }),
             available,
             changes: Arc::default(),
+            stopped: None,
+            cancelled: None,
+            registry: None,
+            origin_changed: Arc::default(),
+            baseline_end: Arc::default(),
         }
     }
 
+    pub(super) fn set_session(&mut self, closed: &tokio_util::sync::CancellationToken) {
+        self.stopped = Some(closed.clone());
+    }
+    pub(crate) fn set_cancel(&mut self, cancel: &tokio_util::sync::CancellationToken) {
+        self.cancelled = Some(cancel.clone());
+    }
+    pub(super) fn live(&self) -> bool {
+        [&self.stopped, &self.cancelled]
+            .iter()
+            .all(|t| t.as_ref().is_none_or(|c| !c.is_cancelled()))
+    }
+    fn original(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.origin_changed.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .origin
+            .as_ref()
+            .is_some_and(|o| !super::same_workspace(o, &self.root))
+        {
+            self.origin_changed.store(true, Ordering::Release);
+            return false;
+        }
+        true
+    }
+    fn baseline_live(&self) -> bool {
+        self.live()
+            && std::time::Instant::now()
+                < *self.baseline_end.get_or_init(|| {
+                    std::time::Instant::now() + std::time::Duration::from_millis(1500)
+                })
+    }
+    fn baseline_admitted(&self) -> bool {
+        self.baseline_live()
+            && self.original()
+            && self.admitted() == Verification::Approved
+            && self.baseline_live()
+    }
+    pub(super) fn admitted(&self) -> Verification {
+        if !self.live() {
+            return Verification::Unavailable;
+        }
+        self.verification
+            .as_ref()
+            .map_or(Verification::Approved, |state| state.before_snapshot(true))
+    }
     pub(super) fn verification(&self) -> Option<Verification> {
+        if self
+            .origin_changed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Some(Verification::Refused);
+        }
         self.verification
             .as_ref()
             .and_then(|state| *state.last.lock().unwrap())
@@ -169,12 +310,14 @@ impl Observer {
     }
 
     pub(crate) fn prepare(&self, path: &Path, policy: &Policy, after: &[u8]) -> Option<Pending> {
-        if !eligible(path, policy) {
+        if !self.eligible(path, policy) {
             return None;
         }
         let file = crate::pathutils::resolve_symlinks(path)?;
         self.prepare_at(file, policy, Some(after), |file| {
-            Snapshot::read(file, policy, &self.root, self.origin.as_deref())
+            Snapshot::read_checked(file, policy, &self.root, self.origin.as_deref(), &|| {
+                self.baseline_admitted()
+            })
         })
     }
 
@@ -186,7 +329,7 @@ impl Observer {
         dir: &cap_std::fs::Dir,
         leaf: &Path,
     ) -> Option<Pending> {
-        if !eligible(requested, policy) {
+        if !self.eligible(requested, policy) {
             return None;
         }
         // The policy gives us its selected leaf and pinned parent. In
@@ -202,8 +345,24 @@ impl Observer {
             {
                 return Snapshot::Unavailable;
             }
-            crate::pathutils::open_regular_entry_nofollow(dir, leaf, false)
-                .map_or(Snapshot::Unavailable, Snapshot::from_file)
+            if !self.baseline_admitted() {
+                return Snapshot::Unavailable;
+            }
+            let read = crate::pathutils::open_regular_entry_nofollow(dir, leaf, false).map_or(
+                Snapshot::Unavailable,
+                |fd| {
+                    if self.baseline_admitted() {
+                        Snapshot::from_file(fd, &|| self.baseline_admitted())
+                    } else {
+                        Snapshot::Unavailable
+                    }
+                },
+            );
+            if self.baseline_admitted() {
+                read
+            } else {
+                Snapshot::Unavailable
+            }
         })
     }
 
@@ -217,12 +376,10 @@ impl Observer {
     where
         F: FnOnce(&Path) -> Snapshot,
     {
-        if !file.starts_with(self.root.as_ref())
-            || !eligible(&file, policy)
-            || self
-                .origin
-                .as_ref()
-                .is_some_and(|o| !super::same_workspace(o, &self.root))
+        if !self.live()
+            || !file.starts_with(self.root.as_ref())
+            || !self.eligible(&file, policy)
+            || !self.original()
         {
             return None;
         }
@@ -237,14 +394,27 @@ impl Observer {
             .verification
             .as_ref()
             .map_or(Verification::Approved, |state| {
-                state.before_snapshot(has_slot)
+                state.before_snapshot(has_slot && self.baseline_live())
             });
         if admission == Verification::Refused {
             return None;
         }
         let (before, after) = if has_slot
+            && self.baseline_live()
             && admission == Verification::Approved
-            && self.available.as_ref().is_none_or(|available| available())
+            && self.registry.as_ref().map_or_else(
+                || self.available.as_ref().is_none_or(|available| available()),
+                |r| {
+                    Language::from_path(&file).is_some_and(|l| {
+                        let receipt = self.clone();
+                        matches!(
+                            r.status_with(l, move || receipt.baseline_live()),
+                            super::discovery::Status::Ready(_)
+                        )
+                    })
+                },
+            )
+            && ((self.available.is_none() && self.registry.is_none()) || self.baseline_admitted())
         {
             (read_before(&file), Snapshot::written(after))
         } else {
@@ -265,40 +435,73 @@ impl Observer {
             changes.files.insert(edit.file, (edit.before, edit.after));
         } else {
             changes.omitted = true;
-            changes.omitted_header |= edit.file.extension().is_some_and(|ext| ext == "h");
+            changes.omitted_header |= Language::header(&edit.file);
         }
     }
+    fn eligible(&self, path: &Path, policy: &Policy) -> bool {
+        Language::from_path(path).is_some_and(|l| {
+            self.registry
+                .as_ref()
+                .map_or(l == Language::C, |r| r.enabled(l))
+        }) && policy.check_write(path)
+            && policy.check_read(path)
+    }
 }
-
-fn eligible(path: &Path, policy: &Policy) -> bool {
-    matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some("c" | "h")
-    ) && policy.check_write(path)
-        && policy.check_read(path)
-}
-
 impl Changes {
     fn has_slot(&self, at: &Path) -> bool {
-        let ext = at.extension();
-        let limit = if ext.is_some_and(|e| e == "h") {
+        let header = Language::header(at);
+        let limit = if header {
             HEADERS_PER_CALL
         } else {
             FILES_PER_CALL
         };
         self.files.contains_key(at)
-            || self.files.keys().filter(|p| p.extension() == ext).count() < limit
+            || self
+                .files
+                .keys()
+                .filter(|p| Language::header(p) == header)
+                .count()
+                < limit
     }
-
+    // The global target budget is applied before splitting. Receipts for
+    // other changed headers are retained solely to avoid rereading their
+    // post-edit bytes when constructing a C/C++ baseline.
+    pub(super) fn group(&self, language: Language, paths: &[PathBuf]) -> Self {
+        let selected: BTreeSet<_> = paths.iter().cloned().collect();
+        let files = self
+            .files
+            .iter()
+            .filter(|(p, _)| {
+                selected.contains(p.as_path())
+                    || (language.clang()
+                        && Language::header(p)
+                        && (language == Language::Cpp || p.extension().is_some_and(|e| e == "h")))
+            })
+            .map(|(p, b)| (p.clone(), b.clone()))
+            .collect();
+        Self {
+            files,
+            selected: Some(selected),
+            omitted: false,
+            omitted_header: language.clang() && self.omitted_header,
+        }
+    }
     /// Report at most eight edited C documents in total. Keep the independent
     /// header receipt bound so an omitted report target's header can still
     /// supply before/after dependency snapshots for an admitted target.
     pub(super) fn targets(&self) -> impl Iterator<Item = (&PathBuf, &(Snapshot, Snapshot))> {
-        self.files.iter().take(FILES_PER_CALL)
+        self.files
+            .iter()
+            .filter(|(p, _)| {
+                self.selected
+                    .as_ref()
+                    .is_none_or(|set| set.contains(p.as_path()))
+            })
+            .take(FILES_PER_CALL)
     }
 
     pub(super) fn targets_omitted(&self) -> bool {
-        self.omitted || self.files.len() > FILES_PER_CALL
+        self.omitted || (self.selected.is_none() && self.files.len() > FILES_PER_CALL)
     }
 }
 
@@ -306,6 +509,66 @@ impl Changes {
 mod tests {
     use super::*;
 
+    #[test]
+    fn revocation_during_eligibility_wait_blocks_the_first_actual_baseline_read() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let policy = Policy::workspace_write([root.clone()]);
+        let approved = Arc::new(AtomicBool::new(true));
+        let state = Arc::clone(&approved);
+        let o = Observer::new(
+            Arc::from(root.clone()),
+            None,
+            Some(Arc::new(move || {
+                if state.load(Ordering::SeqCst) {
+                    Verification::Approved
+                } else {
+                    Verification::Refused
+                }
+            })),
+            Some(Arc::new(move || {
+                approved.store(false, Ordering::SeqCst);
+                true
+            })),
+        );
+        let opens = AtomicUsize::new(0);
+        let pending = o
+            .prepare_at(root.join("sample.c"), &policy, Some(b"int n;"), |_| {
+                opens.fetch_add(1, Ordering::SeqCst);
+                Snapshot::Missing
+            })
+            .unwrap();
+        o.committed(pending);
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        assert_eq!(o.verification(), Some(Verification::Refused));
+    }
+    #[test]
+    fn known_failed_installation_blocks_later_real_baseline_callbacks() {
+        use super::super::discovery::{Registry, Status};
+        use super::super::Settings;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let policy = Policy::workspace_write([root.clone()]);
+        let reg = Arc::new(Registry::new(&root, Settings::from_values(None, None, None)).unwrap());
+        reg.seed_test(Language::Python, Status::Ready("/inert/ty".into()));
+        let mut o = Observer::new(Arc::from(root.clone()), None, None, None);
+        o.registry = Some(Arc::clone(&reg));
+        let reads = AtomicUsize::new(0);
+        let observe = || {
+            o.prepare_at(root.join("sample.py"), &policy, Some(b"x = 1"), |_| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Snapshot::Missing
+            })
+            .unwrap();
+        };
+        observe();
+        reg.failed(Language::Python, Status::Unavailable);
+        observe();
+        observe();
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
     #[test]
     fn compound_writer_refreshes_admission_before_each_available_baseline() {
         use std::sync::atomic::{AtomicUsize, Ordering};

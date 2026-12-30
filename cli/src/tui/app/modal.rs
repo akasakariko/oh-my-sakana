@@ -9,8 +9,10 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use super::slash::Commands;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+#[cfg(test)]
 use sakanacode_core::middleware::ExtCmd;
 use sakanacode_core::providers::Quota;
 
@@ -31,12 +33,16 @@ pub(super) enum Panel {
     SwarmRunStatus(Vec<String>),
     SwarmStatus(Vec<String>),
     SwarmGuide(Box<super::swarm_guide::Guide>),
+    DiagnosticInstall(
+        &'static super::diagnostic_install::Guide,
+        super::diagnostic_install::Page,
+    ),
     Side(super::btw::SidePanel),
     Rewind(super::rewind::Picker),
     /// `/status`, with the facts captured when the command ran.
     Status(StatusInfo),
     /// `/help`.
-    Help(Vec<ExtCmd>),
+    Help(Commands),
     /// `/model` and `/effort`: choose a model and effort.
     Model(ModelPicker),
     Update {
@@ -99,15 +105,25 @@ impl Modal {
         self.top.set(self.top.get().saturating_add_signed(rows));
     }
 
-    pub(super) fn update_fits(&self, width: u16, room: u16) -> bool {
-        if !matches!(self.panel, Panel::Update { .. }) {
+    pub(super) fn offer_fits(&self, width: u16, room: u16) -> bool {
+        if !matches!(
+            self.panel,
+            Panel::Update { .. }
+                | Panel::DiagnosticInstall(_, super::diagnostic_install::Page::Offer)
+        ) {
             return true;
         }
         // Include the rule prefix and use wide ambiguous glyphs for the
         // separator/arrow. Never show an actionable row under a clipped tag.
         let heading = format!("─ {}", self.title());
+        let lines = self.lines(width, u16::MAX);
         unicode_width::UnicodeWidthStr::width_cjk(heading.as_str()) <= usize::from(width)
-            && self.lines(width, u16::MAX).len() <= usize::from(room)
+            && lines.len() <= usize::from(room)
+            && (matches!(self.panel, Panel::Update { .. })
+                || lines
+                    .iter()
+                    .skip(1)
+                    .all(|line| line.width() <= usize::from(width)))
     }
 
     fn title(&self) -> String {
@@ -115,6 +131,7 @@ impl Modal {
             Panel::Update { version, .. } => {
                 format!("OMS update: {} → {version}", crate::update::VERSION)
             }
+            Panel::DiagnosticInstall(guide, page) => guide.title(*page),
             Panel::Side(_) => "Side question".into(),
             Panel::Diff(_) => "Working tree diff".into(),
             Panel::Rewind(_) => "Rewind conversation".into(),
@@ -156,6 +173,7 @@ impl Modal {
                 .flat_map(|row| markdown::wrap_plain(row, width.max(1)))
                 .map(Line::from)
                 .collect(),
+            Panel::DiagnosticInstall(guide, page) => guide.lines(*page, width),
             Panel::Side(panel) => panel.lines(width),
             Panel::Usage(None) => quiet("Checking usage…"),
             // Core reports a provider without a quota API and a failed query
@@ -223,6 +241,19 @@ impl Modal {
             _ => None,
         };
         let (keys, top) = match choice {
+            None if matches!(
+                self.panel,
+                Panel::DiagnosticInstall(_, super::diagnostic_install::Page::Offer)
+            ) =>
+            {
+                (
+                    ui::hints(
+                        &[("F2", "View installation instructions"), ("esc", "Not now")],
+                        width,
+                    ),
+                    0,
+                )
+            }
             Some((selected, enter, esc)) => {
                 let mut hints = vec![("↑↓", "browse"), ("enter", enter), ("esc", esc)];
                 if matches!(&self.panel, Panel::Model(p) if p.is_model_step()) {
@@ -339,13 +370,10 @@ const HELP_KEYS: &[(&str, &str)] = &[
 ];
 
 /// The `/help` panel: every command, then the keys worth naming.
-fn help_lines(width: usize, ext_cmds: &[ExtCmd]) -> Vec<Line<'static>> {
-    let builtin_name_w = super::slash::COMMANDS
-        .iter()
-        .map(|c| c.name.len())
-        .max()
-        .unwrap_or(6);
+fn help_lines(width: usize, ext_cmds: &Commands) -> Vec<Line<'static>> {
+    let builtin_name_w = ext_cmds.builtins().map(|c| c.name.len()).max().unwrap_or(6);
     let name_w = ext_cmds
+        .extensions
         .iter()
         .filter(|command| super::slash::extension_command(&command.name, ext_cmds).is_some())
         .map(|command| command.name.len())
@@ -353,7 +381,7 @@ fn help_lines(width: usize, ext_cmds: &[ExtCmd]) -> Vec<Line<'static>> {
         .unwrap_or(0)
         .max(builtin_name_w);
     let mut out = vec![ui::heading("Commands")];
-    out.extend(super::slash::COMMANDS.iter().map(|cmd| {
+    out.extend(ext_cmds.builtins().map(|cmd| {
         let row = format!(
             "{}/{:<name_w$}  {}",
             ui::ROW,
@@ -371,6 +399,7 @@ fn help_lines(width: usize, ext_cmds: &[ExtCmd]) -> Vec<Line<'static>> {
     }));
     out.extend(
         ext_cmds
+            .extensions
             .iter()
             .filter(|command| super::slash::extension_command(&command.name, ext_cmds).is_some())
             .map(|command| {
@@ -548,7 +577,10 @@ mod tests {
         assert_eq!(rows[2], "    Session     Untitled · a1b2c3d4");
         assert_eq!(rows[rows.len() - 2..], ["", "  esc close"]);
         assert!(rows.iter().all(|row| row.chars().count() <= 40));
-        assert!(flat(&Modal::new(Panel::Help(Vec::new())).lines(60, 60))[0].starts_with("─ Help ─"));
+        assert!(
+            flat(&Modal::new(Panel::Help(Default::default())).lines(60, 60))[0]
+                .starts_with("─ Help ─")
+        );
     }
 
     #[test]
@@ -568,7 +600,13 @@ mod tests {
                 descriptions: std::collections::HashMap::new(),
             },
         ];
-        let rows = flat(&help_lines(80, &commands));
+        let rows = flat(&help_lines(
+            80,
+            &Commands {
+                extensions: commands,
+                ..Default::default()
+            },
+        ));
         assert!(rows
             .iter()
             .any(|row| row.contains("/deploy") && row.contains("Deploy this project")));
@@ -577,7 +615,7 @@ mod tests {
 
     #[test]
     fn help_lists_reverse_search_next_to_prompt_history_navigation() {
-        let rows = flat(&help_lines(100, &[]));
+        let rows = flat(&help_lines(100, &Commands::default()));
         let history = rows
             .iter()
             .position(|row| row.contains("up / down"))
@@ -602,7 +640,7 @@ mod tests {
     /// Only a usage panel takes the answer.
     #[test]
     fn a_late_quota_does_not_replace_another_panel() {
-        let mut modal = Modal::new(Panel::Help(Vec::new()));
+        let mut modal = Modal::new(Panel::Help(Default::default()));
         modal.usage_arrived(Quota::unknown());
         assert!(matches!(modal.panel, Panel::Help(_)));
 
@@ -630,7 +668,8 @@ mod tests {
             !modal.usage_due(opened + Duration::from_secs(61)),
             "the wait restarts"
         );
-        assert!(!Modal::new(Panel::Help(Vec::new())).usage_due(opened + Duration::from_secs(600)));
+        assert!(!Modal::new(Panel::Help(Default::default()))
+            .usage_due(opened + Duration::from_secs(600)));
 
         modal.usage_arrived(payg(5_000_000));
         modal.usage_arrived(payg(4_000_000));
@@ -683,7 +722,7 @@ mod tests {
     /// stops at its last row.
     #[test]
     fn a_tall_panel_scrolls_inside_the_room() {
-        let modal = Modal::new(Panel::Help(Vec::new()));
+        let modal = Modal::new(Panel::Help(Default::default()));
         let whole = flat(&modal.lines(80, 200));
         assert_eq!(whole.last().unwrap(), "  esc close");
 

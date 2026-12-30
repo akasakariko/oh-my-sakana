@@ -17,7 +17,7 @@ pub(super) async fn denied_operations(pids: &[libc::pid_t], cat: &Path) -> Strin
     }
     let predicates: Vec<_> = markers
         .iter()
-        .map(|s| format!("eventMessage CONTAINS \"{s}\""))
+        .map(|(_, s)| format!("eventMessage CONTAINS \"{s}\""))
         .collect();
     let predicate = format!(
         "(process == \"kernel\" OR process == \"sandboxd\") AND ({})",
@@ -84,15 +84,19 @@ async fn stop_and_reap(child: &mut Child) -> bool {
     )
 }
 
-fn markers(pids: &[libc::pid_t]) -> Vec<String> {
+// The same PID can name sandbox-exec before exec and the copied cat after
+// exec. Preserve only this fixed distinction, never the raw event or PID.
+type Marker = (&'static str, String);
+
+fn markers(pids: &[libc::pid_t]) -> Vec<Marker> {
     pids.iter()
         .copied()
         .filter(|&pid| pid > 0)
         .take(2)
         .flat_map(|pid| {
             [
-                format!("Sandbox: cat({pid}) deny("),
-                format!("Sandbox: sandbox-exec({pid}) deny("),
+                ("fixture", format!("Sandbox: cat({pid}) deny(")),
+                ("launcher", format!("Sandbox: sandbox-exec({pid}) deny(")),
             ]
         })
         .collect()
@@ -194,13 +198,12 @@ fn target_label(operation: &str, target: &str, cat: &Path) -> &'static str {
     }
 }
 
-fn sanitized_denials(raw: &str, markers: &[String], cat: &Path) -> Vec<String> {
+fn sanitized_denials(raw: &str, markers: &[Marker], cat: &Path) -> Vec<String> {
     let mut rows = Vec::new();
     for line in raw.lines() {
-        let Some(rest) = markers
-            .iter()
-            .find_map(|marker| line.split_once(marker).map(|(_, rest)| rest))
-        else {
+        let Some((process, rest)) = markers.iter().find_map(|(process, marker)| {
+            line.split_once(marker).map(|(_, rest)| (*process, rest))
+        }) else {
             continue;
         };
         let Some((code, tail)) = rest.split_once(") ") else {
@@ -214,7 +217,7 @@ fn sanitized_denials(raw: &str, markers: &[String], cat: &Path) -> Vec<String> {
             continue;
         };
         let row = format!(
-            "{operation} {}",
+            "{process} {operation} {}",
             target_label(operation, target.trim(), cat)
         );
         if !rows.contains(&row) {
@@ -254,7 +257,7 @@ pub(super) async fn controls(cat: &Path, profile: &str) -> String {
     };
     let worker_group = worker.id().and_then(|id| i32::try_from(id).ok());
     let mut bytes = Vec::new();
-    let status = tokio::time::timeout(Duration::from_secs(5), async {
+    let status = tokio::time::timeout(Duration::from_secs(6), async {
         worker
             .stdout
             .take()
@@ -298,6 +301,7 @@ const CONTROL_NAMES: &[&str] = &[
     "same-policy no-log",
     "root read signal",
     "negative read signal",
+    "strict runtime cwd",
 ];
 
 fn control_labels(raw: &str) -> Vec<String> {
@@ -375,7 +379,7 @@ async fn stock_cat_controls_worker() {
         ("same-policy no-log", &mut quiet),
         ("root read signal", &mut root),
     ] {
-        let result = controlled_cat(command).await;
+        let result = controlled_cat(command, Path::new("/")).await;
         writeln!(
             std::io::stdout().lock(),
             "\nOMS_CAT_CONTROL {name} {result}"
@@ -397,7 +401,7 @@ async fn stock_cat_controls_worker() {
         let deny = signal_on_read(&strict, path);
         let mut command = Command::new("/usr/bin/sandbox-exec");
         command.args(["-p", &deny]).arg(&cat);
-        controlled_cat(&mut command).await
+        controlled_cat(&mut command, Path::new("/")).await
     } else {
         "unavailable"
     };
@@ -406,17 +410,44 @@ async fn stock_cat_controls_worker() {
         "\nOMS_CAT_CONTROL negative read signal {result}"
     )
     .unwrap();
+    // Only cwd differs from stock strict. Do not add any grant, use arbitrary
+    // cwd input, or change the mandatory production descriptor/LSP tests.
+    let result = if let Some(cwd) = admitted_runtime_cwd(&strict) {
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.args(["-p", &strict]).arg(&cat);
+        controlled_cat(&mut command, cwd).await
+    } else {
+        "unavailable"
+    };
+    writeln!(
+        std::io::stdout().lock(),
+        "\nOMS_CAT_CONTROL strict runtime cwd {result}"
+    )
+    .unwrap();
+}
+
+// An exact, already-granted platform directory on the sealed system volume.
+// Refuse unknown layouts, symlink redirections and mutable installations.
+// This selector belongs only to the copied-cat failure worker.
+fn admitted_runtime_cwd(profile: &str) -> Option<&'static Path> {
+    let dir = Path::new("/System/Library/Frameworks/CoreFoundation.framework");
+    const GRANT: &str = r#"(allow file-read* file-map-executable (subpath "/System/Library/Frameworks/CoreFoundation.framework"))"#;
+    (profile.lines().any(|line| line == GRANT)
+        && dir.is_dir()
+        && dir.canonicalize().is_ok_and(|actual| actual == dir)
+        && crate::sandbox::trusted_compiler_resource(dir))
+    .then_some(dir)
 }
 
 fn signal_on_read(strict: &str, literal: &str) -> String {
     format!("{strict}\n(deny file-read-data (literal \"{literal}\") (with send-signal SIGKILL))\n")
 }
 
-async fn controlled_cat(command: &mut Command) -> &'static str {
+async fn controlled_cat(command: &mut Command, cwd: &Path) -> &'static str {
     use std::os::unix::process::ExitStatusExt as _;
     let Ok(mut child) = command
         .env_clear()
-        .current_dir("/")
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -472,7 +503,10 @@ async fn control_timeout_stops_and_reaps_inert_child() {
     // controller; it is never run by the production diagnostic launcher.
     let mut command = Command::new("/bin/sleep");
     command.arg("3");
-    assert_eq!(controlled_cat(&mut command).await, "timeout");
+    assert_eq!(
+        controlled_cat(&mut command, Path::new("/")).await,
+        "timeout"
+    );
 }
 
 #[test]
@@ -480,6 +514,10 @@ fn fixture_denials_only_expose_owned_pid_operations_and_fixed_platform_labels() 
     let raw = "kernel: (Sandbox) Sandbox: cat(42) deny(1) file-read-data /usr/lib/dyld
 \
 sandboxd: Sandbox: sandbox-exec(43) deny(1) mach-lookup com.apple.securityd
+\
+kernel: Sandbox: sandbox-exec(42) deny(1) file-read-data /
+\
+kernel: Sandbox: cat(42) deny(1) file-read-data /
 \
 kernel: Sandbox: cat(420) deny(1) file-read-data /usr/lib/unrelated
 \
@@ -507,15 +545,17 @@ kernel: Sandbox: cat(43) deny(x) invalid-unique
     assert_eq!(
         output,
         [
-            "file-read-data /usr/lib/dyld",
-            "mach-lookup com.apple.securityd",
-            "file-read-data <other target>",
-            "file-read-data <platform library subtree>",
-            "file-read-data <system library subtree>",
-            "file-read-data <platform preboot library subtree>",
-            "mach-lookup <other target>",
-            "sysctl-read <other target>",
-            "file-read-metadata <fixture executable>"
+            "fixture file-read-data /usr/lib/dyld",
+            "launcher mach-lookup com.apple.securityd",
+            "launcher file-read-data /",
+            "fixture file-read-data /",
+            "fixture file-read-data <other target>",
+            "fixture file-read-data <platform library subtree>",
+            "fixture file-read-data <system library subtree>",
+            "fixture file-read-data <platform preboot library subtree>",
+            "fixture mach-lookup <other target>",
+            "fixture sysctl-read <other target>",
+            "fixture file-read-metadata <fixture executable>"
         ]
     );
     assert!(!output.join(" ").contains("private-token"));
@@ -532,6 +572,8 @@ OMS_CAT_CONTROL same-policy no-log timeout
 OMS_CAT_CONTROL root read signal killed
 OMS_CAT_CONTROL negative read signal private-token
 OMS_CAT_CONTROL negative read signal abort
+OMS_CAT_CONTROL strict runtime cwd private-token
+OMS_CAT_CONTROL strict runtime cwd abort
 OMS_CAT_CONTROL plain pass
 ";
     assert_eq!(
@@ -541,9 +583,16 @@ OMS_CAT_CONTROL plain pass
             "stock strict abort",
             "same-policy no-log timeout",
             "root read signal killed",
-            "negative read signal abort"
+            "negative read signal abort",
+            "strict runtime cwd abort"
         ]
     );
+}
+
+#[test]
+fn runtime_cwd_control_requires_an_existing_exact_grant() {
+    assert!(admitted_runtime_cwd("(version 1)\n(deny default)\n").is_none());
+    assert!(admitted_runtime_cwd(r#"(allow file-read* (subpath "/"))"#).is_none());
 }
 
 #[test]

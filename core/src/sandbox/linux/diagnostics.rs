@@ -14,12 +14,36 @@ use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 use tokio::process::Command;
 
 use super::bwrap;
+use crate::sandbox::{DiagnosticAssets, PlanAudit};
 
+mod headers;
 mod runtime;
+struct Plan {
+    files: BTreeMap<PathBuf, File>,
+    headers: headers::HeaderPlan,
+}
 
 /// Open each source ONCE and ask bubblewrap to mount that descriptor. No host
 /// /proc, /dev, /etc/ld.so.cache, shell, HOME, shared /tmp, or session service.
+#[cfg(test)]
 fn files(root: &Path, program: &Path, secrets: &[PathBuf]) -> Result<BTreeMap<PathBuf, File>> {
+    Ok(files_for(
+        root,
+        program,
+        secrets,
+        DiagnosticAssets::CLANG,
+        &PlanAudit::NOOP,
+    )?
+    .files)
+}
+fn files_for(
+    root: &Path,
+    program: &Path,
+    secrets: &[PathBuf],
+    assets: DiagnosticAssets<'_>,
+    audit: &PlanAudit<'_>,
+) -> Result<Plan> {
+    use std::os::unix::fs::MetadataExt as _;
     let mut grants = BTreeMap::new();
     let allowed = |p: &Path| super::super::diagnostic_resource_allowed(root, p, secrets);
     let (fd, actual) = bwrap::opened(program)?.context("missing pinned server")?;
@@ -29,41 +53,85 @@ fn files(root: &Path, program: &Path, secrets: &[PathBuf]) -> Result<BTreeMap<Pa
     );
     // Resolve only the literal runtime requests of this exact executable
     // and their transitive dependencies, never enumerate unrelated libraries.
-    runtime::install(root, program, fd, secrets, &mut grants)?;
-    // There is deliberately no mount of root: local project dependencies are
-    // admitted by OMS and supplied to clangd as immutable, in-memory buffers.
-    let mut include = vec![PathBuf::from("/usr/include")];
-    if let Some(parent) = program.parent().and_then(Path::parent) {
-        clang_headers(parent, &mut include);
-    }
-    for path in include {
-        if let Some((fd, actual)) = bwrap::opened(&path)? {
-            if actual == path
-                && super::super::trusted_compiler_resource(&actual)
+    let mut images = BTreeMap::new();
+    let mut data = BTreeMap::new();
+    let mut bytes = 0u64;
+    for &name in assets.files {
+        audit.check()?;
+        let path = Path::new(name);
+        let (resource, actual) = bwrap::opened(path)?.context("missing fixed adapter resource")?;
+        let m = resource.metadata()?;
+        ensure!(
+            actual == path
+                && allowed(path)
                 && allowed(&actual)
-                && fd.metadata()?.is_dir()
-            {
-                grants.insert(path, fd);
-            }
-        }
+                && super::super::trusted_compiler_resource(&actual)
+                && m.is_file()
+                && m.uid() == 0
+                && m.nlink() == 1
+                && m.mode() & 0o022 == 0,
+            "untrusted adapter resource"
+        );
+        // O_PATH attests identity but not whether this user can actually
+        // read the adapter's fixed reference file. Acquire its read handle,
+        // no content, before any source baseline; do not mount a path reopen.
+        let resource = crate::sandbox::diagnostic_access::readable_held(&resource)?;
+        ensure!(
+            assets.profile.empty() != Some(name) || m.len() == 0,
+            "detached crate anchor must be empty"
+        );
+        bytes = bytes
+            .checked_add(m.len())
+            .context("adapter resource sizes")?;
+        ensure!(bytes <= 1024 * 1024 * 1024, "adapter resource size limit");
+        let map = if runtime::library_path(path) {
+            &mut images
+        } else {
+            &mut data
+        };
+        ensure!(
+            map.insert(actual, resource).is_none(),
+            "duplicate adapter resource"
+        );
     }
-    ensure!(grants.len() <= 1024, "too many compiler resources");
-    Ok(grants)
+    runtime::install(root, program, fd, secrets, images, &mut grants, audit)?;
+    grants.extend(data);
+    let headers = if assets.profile.clang() {
+        let cpp = (assets.profile == crate::sandbox::DiagnosticProfile::Cpp)
+            .then_some(assets.cpp_includes);
+        headers::install(
+            root,
+            program,
+            secrets,
+            cpp,
+            assets.clang_resource_dir,
+            assets.profile.requires_headers(),
+            audit.materialize(),
+            &|| audit.check(),
+            &|path| audit.record(path),
+        )?
+    } else {
+        headers::HeaderPlan::default()
+    };
+    ensure!(
+        grants.len() <= headers::MAX_GRANTS,
+        "too many installed runtime resources"
+    );
+    Ok(Plan {
+        files: grants,
+        headers,
+    })
 }
 
-fn clang_headers(prefix: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(versions) = std::fs::read_dir(prefix.join("lib/clang")) else {
-        return;
-    };
-    for item in versions.take(16).flatten() {
-        if item
-            .file_name()
-            .to_str()
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
-        {
-            out.push(item.path().join("include"));
-        }
-    }
+pub(in crate::sandbox) fn installed_clang_resource_dir(
+    root: &Path,
+    program: &Path,
+    secrets: &[PathBuf],
+    audit: &PlanAudit<'_>,
+) -> Result<PathBuf> {
+    headers::installed_resource_dir(root, program, secrets, &|| audit.check(), &|path| {
+        audit.record(path)
+    })
 }
 
 fn filter() -> Result<BpfProgram> {
@@ -97,13 +165,38 @@ fn filter() -> Result<BpfProgram> {
     .try_into()?)
 }
 
-pub(in crate::sandbox) fn command(
+#[cfg(test)]
+fn command(root: &Path, program: &Path, secrets: &[PathBuf]) -> Result<Command> {
+    command_for(
+        root,
+        program,
+        secrets,
+        DiagnosticAssets::CLANG,
+        &PlanAudit::NOOP,
+    )
+}
+pub(in crate::sandbox) fn command_for(
     root: &Path,
     program: &Path,
     secrets: &[PathBuf],
+    assets: DiagnosticAssets<'_>,
+    audit: &PlanAudit<'_>,
 ) -> Result<Command> {
     // Explicit flags, not best-effort namespace variants or a host-root bind.
-    let mut cmd = std::process::Command::new(super::super::DIAGNOSTIC_LAUNCHER);
+    audit.check()?;
+    let launcher = Path::new(super::super::DIAGNOSTIC_LAUNCHER);
+    ensure!(
+        super::super::diagnostic_backend_present(),
+        "untrusted diagnostic launcher"
+    );
+    let (launcher_fd, actual) =
+        bwrap::opened(launcher)?.context("diagnostic launcher unavailable")?;
+    ensure!(actual == launcher, "diagnostic launcher moved");
+    audit.record(launcher)?;
+    // Exec this opened ELF, not a second lookup of the installation path.
+    // CLOEXEC closes its handle at exec. This is the trusted host launcher;
+    // it does not expose procfs or another descriptor to the language server.
+    let mut cmd = std::process::Command::new(format!("/proc/self/fd/{}", launcher_fd.as_raw_fd()));
     cmd.env_clear().args([
         "--unshare-user",
         "--unshare-net",
@@ -116,12 +209,41 @@ pub(in crate::sandbox) fn command(
         "--die-with-parent",
     ]);
     let mut held: Vec<OwnedFd> = Vec::new();
-    for (at, fd) in files(root, program, secrets)? {
+    let plan = files_for(root, program, secrets, assets, audit)?;
+    for (at, fd) in plan.files {
+        audit.record(&at)?;
+        let actual = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        if actual != at {
+            audit.record(&actual)?;
+        }
         // bubblewrap creates missing parent directories in its empty tmpfs.
         cmd.arg("--ro-bind-fd")
             .arg(fd.as_raw_fd().to_string())
             .arg(at);
         held.push(fd.into());
+    }
+    // Copy sealed header content into the private tmpfs. No host include
+    // directory (or live host header file) is bind-mounted. The root is
+    // remounted read-only before executing the diagnostic peer.
+    for (at, fd) in plan.headers.copies {
+        cmd.arg("--perms")
+            .arg("0444")
+            .arg("--file")
+            .arg(fd.as_raw_fd().to_string())
+            .arg(at);
+        held.push(fd.into());
+    }
+    for (at, target) in plan.headers.links {
+        cmd.arg("--symlink").arg(target).arg(at);
+    }
+    // Native TypeScript resolves its packaged declarations relative to its
+    // own program. This is one immutable synthetic symlink to that *same*
+    // admitted binary, not a procfs mount; no fd table or host PID is visible.
+    if assets.profile == crate::sandbox::DiagnosticProfile::TypeScript {
+        cmd.arg("--symlink").arg(program).arg("/proc/self/exe");
+    }
+    for &(key, value) in assets.env {
+        cmd.args(["--setenv", key, value]);
     }
     let seccomp = bwrap::piped(&filter()?)?;
     cmd.arg("--seccomp").arg(seccomp.as_raw_fd().to_string());
@@ -137,6 +259,13 @@ pub(in crate::sandbox) fn command(
     .arg("--")
     .arg(program);
     allow_setup_fds(&mut cmd, held)?;
+    // Keep the launcher's CLOEXEC fd alive until Command is dropped or spawned.
+    unsafe {
+        cmd.pre_exec(move || {
+            let _ = launcher_fd.as_raw_fd();
+            Ok(())
+        });
+    }
     Ok(Command::from(cmd))
 }
 
@@ -227,6 +356,13 @@ mod tests {
         let cat = crate::sandbox::diagnostic_cat_fixture(&parent);
         let required = std::env::var_os("CI").is_some();
         let first = command(&project, &cat, &[]);
+        if !required && !crate::sandbox::diagnostic_backend_present() {
+            let Err(e) = first else {
+                panic!("untrusted diagnostic launcher was admitted")
+            };
+            assert_eq!(e.to_string(), "untrusted diagnostic launcher");
+            return;
+        }
         if !required && !crate::sandbox::trusted_compiler_resource(Path::new("/usr/lib")) {
             let Err(e) = first else {
                 panic!("untrusted runtime was admitted")

@@ -8,7 +8,7 @@ use crossterm::event::{Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use sakanacode_core::protocol::Event;
-use sakanacode_core::session::client::{Conversation, EventDetails};
+use sakanacode_core::session::client::{Conversation, LiveEventAnnotations};
 use sakanacode_core::swarm::{
     BuiltinCheckOffer, NativeApprovalRetirement, NativeApprovalWatch, NativeBuiltinCheckerOffer,
     NativeCheckOffer, NativeCheckRegistrationOffer, NativeCheckerBrokerOffer,
@@ -42,7 +42,7 @@ pub(super) enum Decision {
     AbsoluteScopeTooLarge,
     Unrepresentable,
     Resumed,
-    CoreChanged(Event, EventDetails),
+    CoreChanged(Event, LiveEventAnnotations),
 }
 
 pub trait ApprovalView {
@@ -487,7 +487,7 @@ pub(super) async fn review(
                 }
                 *continued = None;
             }
-            core = conversation.next_event_with_details() => {
+            core = conversation.next_event_with_annotations() => {
                 return Ok(match core {
                     Some((event, details)) => Decision::CoreChanged(event, details),
                     None => Decision::Cancelled,

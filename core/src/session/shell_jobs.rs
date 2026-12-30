@@ -202,7 +202,14 @@ where
         .as_ref()
         .and_then(|t| t.shell_job_id.map(|id| (t, id)))
     else {
-        return run(args).await.map(|output| output.tool);
+        let explicit = args.explicit_shell_result;
+        return run(args).await.map(|output| {
+            if explicit {
+                output.tool
+            } else {
+                output.into_legacy_tool()
+            }
+        });
     };
     let observation = turn.shell_return.clone();
     let parent = args.cancel.clone();
@@ -232,7 +239,7 @@ where
                 monitored_status,
             });
         }
-        output.tool
+        output.into_legacy_tool()
     })
 }
 

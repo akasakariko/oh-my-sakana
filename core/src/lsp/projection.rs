@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context as _, Result};
 
-use super::changes::{Changes, Snapshot};
+use super::changes::{Admission, Changes, Snapshot};
 use crate::policy::Policy;
-use crate::project_instructions::Workspace;
 
+mod cpp;
 mod preprocessor;
+use super::adapters::Language;
 
 const HEADERS: usize = 12;
 const HEADER_BYTES: usize = 64 * 1024;
@@ -115,13 +116,19 @@ impl View {
         policy: &Policy,
         changes: &Changes,
         epoch: Epoch,
-        origin: Option<&Workspace>,
+        language: Language,
+        guard: &Admission,
     ) -> Result<Self> {
+        let dependencies = if language == Language::Cpp {
+            cpp::references
+        } else {
+            references
+        };
         let mut pending = Vec::new();
         for (file, snapshots) in changes.targets() {
             let relative = file.strip_prefix(root)?;
             let snapshot = epoch.select(snapshots);
-            if file.extension().is_some_and(|ext| ext == "h") {
+            if Language::header(file) {
                 match snapshot {
                     Snapshot::Text(_) => pending.push((relative.to_owned(), 0)),
                     Snapshot::Missing => {}
@@ -134,7 +141,7 @@ impl View {
                 // both snapshots are available. Its unobserved dependencies
                 // cannot affect independently admitted C/header targets.
                 if let Snapshot::Text(s) = snapshot {
-                    references(s, relative, &mut pending, 0)?;
+                    dependencies(s, relative, &mut pending, 0)?;
                 }
             }
         }
@@ -152,10 +159,11 @@ impl View {
             // A compound patch can change both a C source and its header. Use
             // the actual writer receipt for that epoch, not today's filesystem
             // as the baseline. Never infer header contents from the patch text.
-            let observed = changes.files.get(&path).map_or_else(
-                || Snapshot::read(&path, policy, root, origin),
-                |snapshots| epoch.select(snapshots).clone(),
-            );
+            guard.progress()?;
+            let observed = match changes.files.get(&path) {
+                Some(snapshots) => epoch.select(snapshots).clone(),
+                None => guard.read(&path, policy)?,
+            };
             let Snapshot::Text(text) = observed else {
                 anyhow::bail!("could not admit header");
             };
@@ -164,7 +172,7 @@ impl View {
                 text.len() <= HEADER_BYTES && bytes <= TOTAL_BYTES,
                 "oversize headers"
             );
-            references(&text, &rel, &mut pending, depth)?;
+            dependencies(&text, &rel, &mut pending, depth)?;
             view.headers.insert(rel, text);
         }
         Ok(view)
@@ -185,17 +193,26 @@ impl Batch {
         root: &Path,
         policy: &Policy,
         changes: Changes,
-        origin: Option<&Workspace>,
+        language: Language,
+        guard: &Admission,
     ) -> Result<Self> {
+        if !language.clang() {
+            return Ok(Self {
+                changes,
+                before: Arc::default(),
+                after: Arc::default(),
+            });
+        }
         ensure!(!changes.omitted_header, "unrecorded header write in patch");
         let before = Arc::new(View::capture(
             root,
             policy,
             &changes,
             Epoch::Before,
-            origin,
+            language,
+            guard,
         )?);
-        let current = View::capture(root, policy, &changes, Epoch::After, origin)?;
+        let current = View::capture(root, policy, &changes, Epoch::After, language, guard)?;
         // A live dependency used in both versions must not change between reads.
         for (rel, old) in &before.headers {
             ensure!(
@@ -220,25 +237,31 @@ impl Batch {
         &self,
         root: &Path,
         policy: &Policy,
-        origin: Option<&Workspace>,
-    ) -> bool {
-        let same = |rel: &Path, expected: &str| matches!(Snapshot::read(&root.join(rel), policy, root, origin), Snapshot::Text(current) if current == expected);
-        self.after.headers.iter().all(|(rel, text)| same(rel, text))
-            && self.before.headers.iter().all(|(rel, old)| {
-                self.after.headers.contains_key(rel)
-                    || self.changes.files.contains_key(&root.join(rel))
-                    || same(rel, old)
-            })
-            && self.changes.files.iter().all(|(path, (_, expected))| {
-                match expected {
-                    // An explicitly unreportable C document has no claimed
-                    // current findings. Do not misclassify that absence of
-                    // evidence as a stale snapshot of another file.
-                    Snapshot::Unavailable => path.extension().is_some_and(|ext| ext == "c"),
-                    Snapshot::Missing | Snapshot::Text(_) => {
-                        &Snapshot::read(path, policy, root, origin) == expected
-                    }
-                }
-            })
+        guard: &Admission,
+    ) -> Result<bool> {
+        for (rel, text) in &self.after.headers {
+            if !matches!(guard.read(&root.join(rel),policy)?, Snapshot::Text(s) if &s==text) {
+                return Ok(false);
+            }
+        }
+        for (rel, old) in &self.before.headers {
+            if !self.after.headers.contains_key(rel)
+                && !self.changes.files.contains_key(&root.join(rel))
+                && !matches!(guard.read(&root.join(rel),policy)?,Snapshot::Text(s) if &s==old)
+            {
+                return Ok(false);
+            }
+        }
+        for (path, (_, expected)) in &self.changes.files {
+            let matches = match expected {
+                Snapshot::Unavailable => !Language::header(path),
+                Snapshot::Missing | Snapshot::Text(_) => &guard.read(path, policy)? == expected,
+            };
+            if !matches {
+                return Ok(false);
+            }
+        }
+        guard.progress()?;
+        Ok(true)
     }
 }

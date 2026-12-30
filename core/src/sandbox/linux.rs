@@ -24,7 +24,7 @@
 
 mod bwrap;
 mod diagnostics;
-pub(super) use diagnostics::command as diagnostic_command;
+pub(super) use diagnostics::{command_for as diagnostic_command_for, installed_clang_resource_dir};
 mod landlock;
 mod seccomp;
 

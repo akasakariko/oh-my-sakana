@@ -1,21 +1,29 @@
-//! Default-on, session-owned C diagnostics in an approved workspace.
+//! Default-on, session-owned diagnostics in an approved workspace.
 //! Executable authority comes from fixed trusted installed system locations
 //! or an explicit operator selection, never repository or tool/model input.
+mod adapters;
 mod changes;
+mod discovery;
+use crate::session::client::MissingDiagnosticServers;
+use adapters::Language;
+use discovery::{Registry, Status};
 mod correlate;
 mod projection;
+mod support_probe;
 #[cfg(test)]
 pub mod tests;
 mod wire;
 
 pub use changes::Observer;
-use changes::{Changes, Snapshot};
+use changes::{Admission, Changes, Snapshot};
 use wire::{Client, Wire};
 
 use anyhow::{ensure, Context as _, Result};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(test)]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::Instant;
@@ -24,7 +32,9 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::AgentState;
 use crate::policy::Policy;
 use crate::project_instructions::Workspace;
-use crate::session::{bounded_diagnostic_probe, verify_workspace, Verification};
+#[cfg(test)]
+use crate::session::bounded_diagnostic_probe;
+use crate::session::{verify_workspace, Verification};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const SHUTDOWN: Duration = Duration::from_millis(250);
@@ -93,12 +103,13 @@ fn trusted_installed(path: &Path) -> Option<PathBuf> {
     }
     let actual = path.canonicalize().ok()?;
     (crate::sandbox::trusted_compiler_resource(&actual)
-        && actual
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.mode() & 0o111 != 0))
+        && actual.metadata().is_ok_and(|m| {
+            m.is_file() && m.nlink() == 1 && m.mode() & 0o111 != 0 && m.mode() & 0o6000 == 0
+        }))
     .then_some(actual)
 }
 
+#[cfg(test)]
 fn discover_installed(end: std::time::Instant) -> Option<PathBuf> {
     if std::time::Instant::now() >= end {
         return None;
@@ -137,10 +148,11 @@ fn eligible_program(program: &Path, identity: &Path, automatic: bool) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     crate::sandbox::diagnostic_backend_present()
         && !program.starts_with(identity)
+        && crate::sandbox::effective_executable(program)
         && program.canonicalize().ok().as_deref() == Some(program)
-        && program
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.mode() & 0o111 != 0)
+        && program.metadata().is_ok_and(|m| {
+            m.is_file() && m.nlink() == 1 && m.mode() & 0o111 != 0 && m.mode() & 0o6000 == 0
+        })
         && (!automatic || crate::sandbox::trusted_compiler_resource(program))
 }
 
@@ -149,8 +161,21 @@ fn eligible_program(_program: &Path, _identity: &Path, _automatic: bool) -> bool
     false
 }
 
+#[derive(Clone, Copy)]
+struct Lane<'a> {
+    language: Language,
+    document: Option<&'a Path>,
+}
+struct ReportBudget {
+    remaining: usize,
+    proofs: Vec<(Language, Arc<projection::Batch>)>,
+    guard: Admission,
+}
+
 pub struct Diagnostics {
     root: Arc<Path>,
+    registry: Option<Arc<Registry>>,
+    support_probe: support_probe::Probe,
     origin: Option<Arc<Workspace>>,
     trust: Option<Arc<TrustCheck>>,
     available: Option<Arc<Availability>>,
@@ -164,9 +189,40 @@ pub struct Diagnostics {
 
 impl Diagnostics {
     pub(crate) fn configured(agent: &AgentState) -> Option<Self> {
-        Self::configured_with(agent, Settings::from_env(), discover_installed)
+        let global = Settings::from_values(std::env::var_os("OMS_LSP"), None, None);
+        if !global.enabled || agent.planning || agent.parent_agent().is_some() {
+            return None;
+        }
+        let (origin, deferred) = agent.middleware_host().agent_rules.diagnostic_workspace()?;
+        let cwd = agent.cwd();
+        let policy = agent.policy();
+        if !same_workspace(&origin, cwd)
+            || !cwd.is_absolute()
+            || !policy.check_read(cwd)
+            || !policy.check_write(cwd)
+        {
+            return None;
+        }
+        let root = crate::pathutils::resolve_symlinks(cwd)?;
+        if !policy.check_read(&root) {
+            return None;
+        }
+        let registry = Arc::new(Registry::new(&root, Settings::from_env())?);
+        let mut s = Self::new(
+            root,
+            Arc::new(|| anyhow::bail!("no fixture launcher")),
+            DEADLINE,
+        );
+        if deferred {
+            let o = Arc::clone(&origin);
+            s.trust = Some(Arc::new(move || verify_workspace(Arc::clone(&o))));
+        }
+        s.origin = Some(origin);
+        s.registry = Some(registry);
+        Some(s)
     }
 
+    #[cfg(test)]
     fn configured_with(
         agent: &AgentState,
         settings: Settings,
@@ -200,6 +256,7 @@ impl Diagnostics {
         Self::select(cwd, policy, workspace, Some(clangd), None, false, |_| None)
     }
 
+    #[cfg(test)]
     fn select(
         cwd: &Path,
         policy: &Policy,
@@ -276,6 +333,8 @@ impl Diagnostics {
     fn new(root: PathBuf, launch: Arc<Launcher>, timeout: Duration) -> Self {
         Self {
             root: Arc::from(root),
+            registry: None,
+            support_probe: support_probe::Probe::default(),
             origin: None,
             trust: None,
             available: None,
@@ -295,85 +354,185 @@ impl Diagnostics {
                 .as_ref()
                 .is_none_or(|o| same_workspace(o, &self.root)))
         .then(|| {
-            Observer::new(
+            let mut observer = Observer::new(
                 Arc::clone(&self.root),
                 self.origin.as_ref().map(Arc::clone),
                 self.trust.as_ref().map(Arc::clone),
                 self.available.as_ref().map(Arc::clone),
-            )
+            );
+            observer.registry = self.registry.clone();
+            observer.set_session(&self.closed);
+            observer
         })
     }
 
+    #[cfg(test)]
     async fn start(
         &self,
         cancel: &CancellationToken,
         end: Instant,
         view: Arc<projection::View>,
     ) -> Result<Client> {
-        let open = Arc::clone(&self.launch);
-        let slot = Arc::clone(&self.launch_slot).try_acquire_owned()?;
-        let stopped = self.closed.clone();
-        let cancelled = cancel.clone();
-        // Some OS process managers are synchronous. If a timeout wins, the
-        // one launch slot stays occupied until this job releases its guard.
-        let wire = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            ensure!(
-                !stopped.is_cancelled() && !cancelled.is_cancelled() && Instant::now() < end,
-                "closed"
-            );
-            open()
-        })
-        .await??;
-        let virtual_root = projection::virtual_root(&self.root);
-        let root = reqwest::Url::from_directory_path(&virtual_root)
-            .map_err(|()| anyhow::anyhow!("invalid workspace URI"))?;
-        let mut client = Client::initialize(wire, root.as_str()).await?;
-        client.load_view(&virtual_root, view, self).await?;
-        Ok(client)
+        let receipt = self.observer().context("workspace changed")?;
+        let guard = Admission::new(&receipt, cancel, &self.closed, end);
+        self.start_for(&guard, view, Language::C, None).await
     }
 
+    async fn start_for(
+        &self,
+        guard: &Admission,
+        view: Arc<projection::View>,
+        lang: Language,
+        epoch: Option<&Path>,
+    ) -> Result<Client> {
+        let virtual_root = if lang == Language::Rust {
+            PathBuf::from(adapters::RUST_EMPTY)
+                .parent()
+                .context("invalid detached crate")?
+                .to_owned()
+        } else {
+            projection::virtual_root(&self.root)
+        };
+        let uri = reqwest::Url::from_directory_path(&virtual_root)
+            .map_err(|()| anyhow::anyhow!("invalid virtual root"))?;
+        let doc = epoch
+            .map(|p| source_uri_for(&self.root, p, lang))
+            .transpose()?;
+        let spec = adapters::recipe(
+            lang,
+            uri.as_str(),
+            doc.as_ref().map_or("", reqwest::Url::as_str),
+        )
+        .context("incompatible language adapter")?;
+        ensure!(
+            !spec.server.is_empty() && spec.docs.starts_with("https://"),
+            "incomplete built-in diagnostic recipe"
+        );
+        let (wire, spec) = self.prepare_wire(guard, lang, spec).await?;
+        let mut client = match Client::initialize(
+            wire,
+            uri.as_str(),
+            lang,
+            epoch.map(Path::to_owned),
+            spec,
+            self.registry.is_some(),
+        )
+        .await
+        {
+            Ok(client) => client,
+            Err(e) if matches!(e.downcast_ref::<Unavailable>(), Some(Unavailable::WrongPin)) => {
+                if let Some(reg) = &self.registry {
+                    reg.failed(lang, Status::WrongPin);
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                guard.check().await?;
+                if let Some(reg) = &self.registry {
+                    reg.failed(lang, Status::Unavailable);
+                }
+                return Err(e.context(Unavailable::Initialize));
+            }
+        };
+        client.load_view(&virtual_root, view, guard).await?;
+        Ok(client)
+    }
+    async fn prepare_wire(
+        &self,
+        guard: &Admission,
+        lang: Language,
+        mut spec: adapters::Recipe,
+    ) -> Result<(Wire, adapters::Recipe)> {
+        let registry = self.registry.clone();
+        let root = Arc::clone(&self.root);
+        let origin = self.origin.clone();
+        let fixture = Arc::clone(&self.launch);
+        let slot = Arc::clone(&self.launch_slot).try_acquire_owned()?;
+        let admission = guard.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            admission.check_now()?;
+            if let Some(reg) = registry {
+                let token = admission.clone();
+                let Status::Ready(program) =
+                    reg.status_with(lang, move || token.progress().is_ok())
+                else {
+                    anyhow::bail!("installed language server unavailable")
+                };
+                anyhow::ensure!(
+                    origin.as_ref().is_none_or(|o| same_workspace(o, &root))
+                        && reg.still_eligible(lang, &program),
+                    "launch path changed"
+                );
+                adapters::complete_installed(lang, &root, &program, &mut spec, &|| {
+                    admission.progress()
+                })?;
+                admission.progress()?;
+                let wire = Wire::open_for(
+                    &program,
+                    &root,
+                    lang,
+                    &spec,
+                    &|| admission.progress(),
+                    &|| {
+                        let token = admission.clone();
+                        anyhow::ensure!(
+                            reg.status_with(lang, move || token.progress().is_ok())
+                                == Status::Ready(program.clone()),
+                            "package changed"
+                        );
+                        admission.check_now()
+                    },
+                )?;
+                Ok::<_, anyhow::Error>((wire, spec))
+            } else {
+                admission.check_now()?;
+                Ok((fixture()?, spec))
+            }
+        })
+        .await?;
+        guard.check().await?;
+        prepared.map_err(|e| {
+            if e.is::<Unavailable>() {
+                return e;
+            }
+
+            if let Some(reg) = &self.registry {
+                reg.failed(lang, Status::Unavailable);
+            }
+            e.context(Unavailable::Launch)
+        })
+    }
     async fn activate(
         &self,
-        cancel: &CancellationToken,
-        end: Instant,
+        guard: &Admission,
         view: &Arc<projection::View>,
+        lang: Language,
+        epoch: Option<&Path>,
     ) -> Result<Client> {
-        self.require_current_trust().await?;
-        let idle = self.idle.lock().unwrap().take().filter(|c| c.view == *view);
+        guard.check().await?;
+        if let Some(reg) = &self.registry {
+            if !matches!(reg.status_async(lang, guard).await?, Status::Ready(_)) {
+                self.discard_idle();
+                anyhow::bail!(Unavailable::Launch)
+            }
+        }
+        guard.check().await?;
+        let idle = self
+            .idle
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|c| c.view == *view && c.language == lang && c.epoch.as_deref() == epoch);
         match idle {
             Some(c) => Ok(c),
-            None => self.start(cancel, end, Arc::clone(view)).await,
+            None => self.start_for(guard, Arc::clone(view), lang, epoch).await,
         }
     }
 
     fn discard_idle(&self) {
         let idle = self.idle.lock().unwrap().take();
         drop(idle);
-    }
-
-    // A headless cwd-only rule snapshot is intentionally dynamic. The
-    // ordinary interactive snapshot remains pinned; only this optional
-    // diagnostic capability needs separate, fresh admission for every
-    // writer and before transmitting another editor view to the peer.
-    async fn require_current_trust(&self) -> Result<()> {
-        let Some(check) = self.trust.as_ref().map(Arc::clone) else {
-            return Ok(());
-        };
-        let result = tokio::task::spawn_blocking(move || check())
-            .await
-            .unwrap_or(Verification::Unavailable);
-        match result {
-            Verification::Approved => Ok(()),
-            Verification::Refused => {
-                self.discard_idle();
-                Err(Unavailable::TrustRefused.into())
-            }
-            Verification::Unavailable => {
-                self.discard_idle();
-                Err(Unavailable::TrustUnknown.into())
-            }
-        }
     }
 
     fn unavailable_reason(&self, receipt: &Observer) -> Option<&'static str> {
@@ -390,37 +549,42 @@ impl Diagnostics {
         }
     }
 
-    async fn capture_batch(&self, policy: &Policy, changes: Changes) -> Result<projection::Batch> {
-        // A patch can change both source files and the dynamic prompt itself.
-        // Recheck after the writer commits, before reading any dependencies.
-        self.require_current_trust().await?;
+    async fn capture_batch(
+        &self,
+        policy: &Policy,
+        changes: Changes,
+        lang: Language,
+        guard: &Admission,
+    ) -> Result<projection::Batch> {
+        guard.check().await?;
         let root = Arc::clone(&self.root);
         let policy = policy.clone();
-        let origin = self.origin.as_ref().map(Arc::clone);
-        let capture_slot = Arc::clone(&self.launch_slot).try_acquire_owned()?;
+        let admission = guard.clone();
+        let slot = Arc::clone(&self.launch_slot).try_acquire_owned()?;
         tokio::task::spawn_blocking(move || {
-            let _slot = capture_slot;
-            ensure!(
-                origin.as_ref().is_none_or(|o| same_workspace(o, &root)),
-                Unavailable::Changed
-            );
-            let batch = projection::Batch::capture(&root, &policy, changes, origin.as_deref())
-                .context(Unavailable::HeaderView)?;
-            ensure!(
-                origin.as_ref().is_none_or(|o| same_workspace(o, &root)),
-                Unavailable::Changed
-            );
-            Ok(batch)
+            let _slot = slot;
+            admission.check_now()?;
+            let captured = projection::Batch::capture(&root, &policy, changes, lang, &admission);
+            admission.check_now()?;
+            captured.context(Unavailable::HeaderView)
         })
         .await?
     }
-
+    #[cfg(test)]
     pub(crate) async fn report(
         &self,
         receipt: &Observer,
         policy: &Policy,
         cancel: &CancellationToken,
     ) -> String {
+        self.report_with_notices(receipt, policy, cancel).await.0
+    }
+    pub(crate) async fn report_with_notices(
+        &self,
+        receipt: &Observer,
+        policy: &Policy,
+        cancel: &CancellationToken,
+    ) -> (String, MissingDiagnosticServers) {
         let changes = receipt.take();
         let verification = receipt.verification();
         if matches!(
@@ -429,40 +593,271 @@ impl Diagnostics {
         ) {
             self.discard_idle();
         }
-        // An earlier file in a compound writer may already have a snapshot.
-        // A refused later admission invalidates the entire receipt, even if
-        // trust is restored before the writer returns.
-        if verification == Some(Verification::Refused) {
-            return String::new();
-        }
-        if changes.targets().next().is_none() {
-            return String::new();
+        if verification == Some(Verification::Refused) || changes.targets().next().is_none() {
+            return Default::default();
         }
         if let Some(reason) = self.unavailable_reason(receipt) {
-            return unavailable(reason);
+            return (unavailable(reason), MissingDiagnosticServers::default());
         }
         let end = Instant::now() + self.timeout;
+        let guard = Admission::new(receipt, cancel, &self.closed, end);
+        let mut budget = ReportBudget {
+            remaining: MAX_NEW,
+            proofs: Vec::new(),
+            guard: guard.clone(),
+        };
+        let Some(registry) = &self.registry else {
+            return (
+                self.report_lane(
+                    changes,
+                    policy,
+                    Lane {
+                        language: Language::C,
+                        document: None,
+                    },
+                    &mut budget,
+                )
+                .await
+                .unwrap_or_else(|cause| {
+                    if matches!(cause, Unavailable::TrustRefused) {
+                        String::new()
+                    } else {
+                        unavailable(&cause.to_string())
+                    }
+                }),
+                MissingDiagnosticServers::default(),
+            );
+        };
+        let work = self.report_groups(registry, changes, policy, &mut budget);
+        tokio::select! {biased;
+            ()=self.closed.cancelled()=>(unavailable("session closed"),MissingDiagnosticServers::default()),
+            ()=cancel.cancelled()=>(unavailable("cancelled"),MissingDiagnosticServers::default()),
+            result=tokio::time::timeout_at(end,work)=>match result{
+                Ok(Ok(r))=>r,
+                Ok(Err(e)) if matches!(e.downcast_ref::<Unavailable>(),Some(Unavailable::TrustRefused))=>{self.discard_idle();Default::default()},
+                Ok(Err(e))=>{self.discard_idle();(unavailable(e.downcast_ref::<Unavailable>().map_or_else(||"workspace trust or current edit could not be verified".to_owned(),ToString::to_string).as_str()),MissingDiagnosticServers::default())},
+                Err(_)=>(unavailable("language server timed out"),MissingDiagnosticServers::default()),
+            }
+        }
+    }
+    async fn report_groups(
+        &self,
+        registry: &Arc<Registry>,
+        changes: Changes,
+        policy: &Policy,
+        budget: &mut ReportBudget,
+    ) -> Result<(String, MissingDiagnosticServers)> {
+        let guard = budget.guard.clone();
+        // C and C++ use a dependency epoch; other languages are standalone
+        // admitted documents. At most one guarded process is retained for the
+        // session; changing the language, real document identity or view drops it.
+        let mut groups =
+            std::collections::BTreeMap::<(Language, Option<PathBuf>), Vec<PathBuf>>::new();
+        for (p, _) in changes.targets() {
+            if let Some(lang) = Language::from_path(p) {
+                groups
+                    .entry((lang, (!lang.clang()).then(|| p.clone())))
+                    .or_default()
+                    .push(p.clone());
+            }
+        }
+        let mixed = groups.len() > 1;
+        let mut out = String::new();
+        let mut notices = MissingDiagnosticServers::default();
+        let mut absent = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for ((lang, epoch), paths) in groups {
+            guard.check().await?;
+            let status = registry.status_async(lang, &guard).await?;
+            match status {
+                Status::Ready(_) => {
+                    let group = changes.group(lang, &paths);
+                    let result = self
+                        .report_lane(
+                            group,
+                            policy,
+                            Lane {
+                                language: lang,
+                                document: epoch.as_deref(),
+                            },
+                            budget,
+                        )
+                        .await?;
+                    if !result.is_empty() && !lang.clang() {
+                        if let Some(spec) = adapters::template(lang) {
+                            let _ = write!(out, "\n[LSP {}: {}]", lang.id(), spec.scope);
+                        }
+                    }
+                    out.push_str(&result);
+                }
+                Status::Disabled => {}
+                Status::ConfirmedMissing => {
+                    if seen.insert(lang.server_id()) {
+                        absent.push(lang);
+                    }
+                }
+                status @ (Status::Unsupported
+                | Status::UnsafeOrWrongPin
+                | Status::WrongPin
+                | Status::Unavailable) => {
+                    self.discard_idle();
+                    if seen.insert(lang.server_id()) {
+                        let _ = write!(
+                            out,
+                            "\n[LSP diagnostics unavailable: {}: {}; edit kept]",
+                            lang.id(),
+                            status.reason()
+                        );
+                    }
+                }
+            }
+        }
+        if changes.targets_omitted() {
+            out.push_str("\n[LSP: additional files not checked (per-edit limit)]");
+        }
+        self.report_absent(registry, absent, &guard, &mut out, &mut notices)
+            .await?;
+        guard.check().await?;
+        if mixed {
+            self.recheck_mixed(registry, policy, budget).await?;
+        }
+        ensure!(
+            self.origin
+                .as_ref()
+                .is_none_or(|o| same_workspace(o, &self.root)),
+            Unavailable::Changed
+        );
+        guard.check().await?;
+        Ok::<_, anyhow::Error>((out, notices))
+    }
+    async fn report_absent(
+        &self,
+        registry: &Arc<Registry>,
+        absent: Vec<Language>,
+        guard: &Admission,
+        out: &mut String,
+        notices: &mut MissingDiagnosticServers,
+    ) -> Result<()> {
+        // A mixed committed edit gets at most one real kernel challenge, and
+        // only if at least one known package is still confirmed absent.
+        let mut still_missing = Vec::new();
+        for lang in absent {
+            if registry.status_async(lang, guard).await? == Status::ConfirmedMissing {
+                still_missing.push(lang);
+            } else {
+                let _ = write!(
+                    out,
+                    "\n[LSP diagnostics unavailable: {}: installation changed; edit kept]",
+                    lang.id()
+                );
+            }
+        }
+        if still_missing.is_empty() {
+            return Ok(());
+        }
+        let supported = self.offer_backend(guard).await?;
+        for lang in still_missing {
+            let status = if supported
+                && registry.status_async(lang, guard).await? == Status::ConfirmedMissing
+            {
+                notices.insert(lang.server_id());
+                Status::ConfirmedMissing
+            } else {
+                Status::Unavailable
+            };
+            let _ = write!(
+                out,
+                "\n[LSP diagnostics unavailable: {}: {}; edit kept]",
+                lang.id(),
+                status.reason()
+            );
+        }
+        Ok(())
+    }
+    async fn offer_backend(&self, guard: &Admission) -> Result<bool> {
+        let _lane = self.lane.lock().await;
+        self.discard_idle();
+        self.support_probe
+            .usable(&self.root, &self.launch_slot, guard)
+            .await
+    }
+
+    async fn recheck_mixed(
+        &self,
+        registry: &Arc<Registry>,
+        policy: &Policy,
+        budget: &mut ReportBudget,
+    ) -> Result<()> {
+        let guard = budget.guard.clone();
+        // An earlier language's files or included headers may have
+        // changed while another peer was working. Do not publish a
+        // mixed result based on checks performed at different times.
+        if !budget.proofs.is_empty() {
+            let root = Arc::clone(&self.root);
+            let policy = policy.clone();
+            let proofs = std::mem::take(&mut budget.proofs);
+            for (lang, _) in &proofs {
+                ensure!(
+                    matches!(
+                        registry.status_async(*lang, &guard).await?,
+                        Status::Ready(_)
+                    ),
+                    Unavailable::Launch
+                );
+            }
+            let permit = Arc::clone(&self.launch_slot).try_acquire_owned()?;
+            let audit = guard.clone();
+            let current = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                for (_, batch) in proofs {
+                    if !batch.unchanged(&root, &policy, &audit)? {
+                        return Ok::<_, anyhow::Error>(false);
+                    }
+                }
+                Ok(true)
+            })
+            .await??;
+            guard.check().await?;
+            ensure!(current, Unavailable::Changed);
+        }
+        Ok(())
+    }
+    async fn report_lane(
+        &self,
+        changes: Changes,
+        policy: &Policy,
+        lane: Lane<'_>,
+        budget: &mut ReportBudget,
+    ) -> Result<String, Unavailable> {
+        let Lane {
+            language: lang,
+            document: epoch,
+        } = lane;
+        let guard = budget.guard.clone();
+        let cancel = &guard.cancel;
+        let end = guard.end;
         // A failed/cancelled/partially framed client is never reused. Taking
         // its owner out of the slot also makes dropping this future safe.
         let work = async {
             let _lane = self.lane.lock().await;
 
-            let batch = self.capture_batch(policy, changes).await?;
+            let batch = Arc::new(self.capture_batch(policy, changes, lang, &guard).await?);
             let mut baselines = std::collections::BTreeMap::new();
             let has_baseline = batch.changes.targets().any(|(_, (old, new))| {
                 matches!((old, new), (Snapshot::Text(_), Snapshot::Text(_)))
             });
             let old = if has_baseline {
-                let mut old = self.activate(cancel, end, &batch.before).await?;
+                let mut old = self.activate(&guard, &batch.before, lang, epoch).await?;
                 for (path, (before, after)) in batch.changes.targets() {
                     if let (Snapshot::Text(text), Snapshot::Text(_)) = (before, after) {
-                        self.require_current_trust().await?;
+                        guard.check().await?;
                         baselines.insert(
                             path.clone(),
-                            old.check(
-                                source_uri(&self.root, path)?.as_str(),
+                            old.check_guarded(
+                                source_uri_for(&self.root, path, lang)?.as_str(),
                                 text,
-                                path.extension().is_some_and(|ext| ext == "h"),
+                                lang.clang() && Language::header(path),
+                                Some(&guard),
                             )
                             .await?,
                         );
@@ -476,28 +871,42 @@ impl Diagnostics {
             };
             let mut client = match old {
                 Some(client) => client,
-                None => self.activate(cancel, end, &batch.after).await?,
+                None => self.activate(&guard, &batch.after, lang, epoch).await?,
             };
-            let report = summarize(&mut client, self, &batch.changes, &baselines).await?;
+            let mut left = budget.remaining;
+            let report = summarize(
+                &mut client,
+                &self.root,
+                &guard,
+                &batch.changes,
+                &baselines,
+                &mut left,
+            )
+            .await?;
             // The last compiler response is another asynchronous boundary.
             // Dynamic admission may have expired during that wait: recheck
             // before reopening any of the final source or header snapshots.
-            self.require_current_trust().await?;
+            guard.check().await?;
             let root = Arc::clone(&self.root);
             let policy = policy.clone();
-            let origin = self.origin.as_ref().map(Arc::clone);
-            let guard = Arc::clone(&self.launch_slot).try_acquire_owned()?;
+            let slot = Arc::clone(&self.launch_slot).try_acquire_owned()?;
+            let checked = Arc::clone(&batch);
+            let audit = guard.clone();
             let unchanged = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                origin.as_ref().is_none_or(|o| same_workspace(o, &root))
-                    && batch.unchanged(&root, &policy, origin.as_deref())
-                    && origin.as_ref().is_none_or(|o| same_workspace(o, &root))
+                let _slot = slot;
+                checked.unchanged(&root, &policy, &audit)
             })
-            .await?;
+            .await??;
             // Revocation during final verification must also take precedence
             // over a concurrent file change or any computed diagnostics.
-            self.require_current_trust().await?;
+            guard.check().await?;
             ensure!(unchanged, Unavailable::Changed);
+            if let Some(reg) = &self.registry {
+                ensure!(
+                    matches!(reg.status_async(lang, &guard).await?, Status::Ready(_)),
+                    Unavailable::Launch
+                );
+            }
             let mut idle = self.idle.lock().unwrap();
             ensure!(
                 !cancel.is_cancelled() && !self.closed.is_cancelled(),
@@ -505,19 +914,22 @@ impl Diagnostics {
             );
             *idle = Some(client);
             drop(idle);
+            budget.remaining = left;
+            budget.proofs.push((lang, batch));
             Ok::<_, anyhow::Error>(report)
         };
         tokio::select! { biased;
-            ()=self.closed.cancelled()=> unavailable("session closed"),
-            ()=cancel.cancelled()=> unavailable("cancelled"),
+            ()=self.closed.cancelled()=>Ok(unavailable("session closed")),
+            ()=cancel.cancelled()=>Ok(unavailable("cancelled")),
             result=tokio::time::timeout_at(end,work)=>match result {
-                Ok(Ok(report))=>report,
+                Ok(Ok(report))=>Ok(report),
                 Ok(Err(error))=>match error.downcast_ref::<Unavailable>() {
-                    Some(Unavailable::TrustRefused) => String::new(),
-                    Some(reason) => unavailable(&reason.to_string()),
-                    None => unavailable("server, sandbox or file snapshot unavailable"),
+                    Some(Unavailable::TrustRefused) => {self.discard_idle();Err(Unavailable::TrustRefused)},
+                    Some(Unavailable::TrustUnknown) => {self.discard_idle();Err(Unavailable::TrustUnknown)},
+                    Some(reason) => Ok(unavailable(&reason.to_string())),
+                    None => Ok(unavailable("server, sandbox or file snapshot unavailable")),
                 },
-                Err(_)=>unavailable("language server timed out"),
+                Err(_)=>Ok(unavailable("language server timed out")),
             }
         }
     }
@@ -541,6 +953,12 @@ impl Diagnostics {
 
 #[derive(Debug)]
 enum Unavailable {
+    Closed,
+    Cancelled,
+    Timeout,
+    WrongPin,
+    Launch,
+    Initialize,
     HeaderView,
     Changed,
     TrustRefused,
@@ -550,6 +968,14 @@ enum Unavailable {
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Closed => "session closed",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "language server timed out",
+            Self::WrongPin => {
+                "installed language server identity or version does not match the approved package"
+            }
+            Self::Launch => "could not start sandboxed language server",
+            Self::Initialize => "language server initialization did not complete",
             Self::HeaderView => "local or installed header outside the bounded compiler view",
             Self::Changed => "source or header changed during diagnostics",
             Self::TrustRefused => "workspace trust no longer approved",
@@ -572,6 +998,19 @@ fn append_new(out: &mut String, file: &str, delta: correlate::Delta<'_>, left: &
     let count = delta.new.len();
     let _ = write!(out, "\n[LSP {file}: ");
     match delta.counts {
+        correlate::Counts::Uncertain => {
+            let _=write!(out,"diagnostic locations ambiguous; new and cleared not determined; showing {} current findings]",count.min(*left));
+            append_rows(out, file, delta.new.into_iter(), left);
+            return;
+        }
+        correlate::Counts::UncertainPartial {
+            baseline_omitted,
+            current_omitted,
+        } => {
+            append_sample_summary(out, baseline_omitted, current_omitted, count.min(*left));
+            append_rows(out, file, delta.new.into_iter(), left);
+            return;
+        }
         correlate::Counts::Complete { cleared } => {
             let _ = write!(out, "{count} new, {cleared} cleared");
         }
@@ -604,7 +1043,39 @@ fn append_new(out: &mut String, file: &str, delta: correlate::Delta<'_>, left: &
         let _ = write!(out, "; showing {} of {count} confirmed rows", *left);
     }
     out.push(']');
-    for d in delta.new.into_iter().take(*left) {
+    append_rows(out, file, delta.new.into_iter(), left);
+}
+fn append_sample_summary(
+    out: &mut String,
+    baseline_omitted: usize,
+    current_omitted: usize,
+    shown: usize,
+) {
+    if baseline_omitted != 0 {
+        let _ = write!(
+            out,
+            "baseline truncated ({baseline_omitted} entries omitted); "
+        );
+    }
+    if current_omitted != 0 {
+        let _ = write!(
+            out,
+            "current report truncated ({current_omitted} entries omitted); "
+        );
+    }
+    let _ = write!(
+        out,
+        "new and cleared not determined; showing {shown} current diagnostics]"
+    );
+}
+
+fn append_rows<'a>(
+    out: &mut String,
+    file: &str,
+    rows: impl Iterator<Item = &'a wire::Diagnostic>,
+    left: &mut usize,
+) {
+    for d in rows.take(*left) {
         let severity = match d.severity {
             Some(1) => "error",
             Some(2) => "warning",
@@ -627,25 +1098,57 @@ fn append_new(out: &mut String, file: &str, delta: correlate::Delta<'_>, left: &
     }
 }
 
-fn source_uri(root: &Path, path: &Path) -> Result<reqwest::Url> {
-    reqwest::Url::from_file_path(projection::virtual_root(root).join(path.strip_prefix(root)?))
+fn source_uri_for(root: &Path, path: &Path, lang: Language) -> Result<reqwest::Url> {
+    let rel = path.strip_prefix(root)?;
+    if lang == Language::Rust {
+        return reqwest::Url::from_file_path(adapters::RUST_EMPTY)
+            .map_err(|()| anyhow::anyhow!("invalid detached source URI"));
+    }
+    let name = if lang.clang() {
+        rel
+    } else {
+        Path::new(rel.file_name().context("missing file name")?)
+    };
+    reqwest::Url::from_file_path(projection::virtual_root(root).join(name))
         .map_err(|()| anyhow::anyhow!("invalid file URI"))
 }
 
+fn append_comparison(
+    out: &mut String,
+    name: &str,
+    lang: Language,
+    text: (&str, &str),
+    observations: (&wire::Findings, &wire::Findings),
+    left: &mut usize,
+) {
+    let (initial, now) = observations;
+    if initial.incomplete || now.incomplete {
+        let _ = write!(out, "\n[LSP {name}: partial compiler analysis; ");
+        append_sample_summary(out, initial.omitted, now.omitted, now.rows.len().min(*left));
+        append_rows(out, name, now.rows.iter(), left);
+    } else {
+        append_new(
+            out,
+            name,
+            correlate::delta_for(lang, text.0, text.1, initial, now),
+            left,
+        );
+    }
+}
 async fn summarize(
     client: &mut Client,
-    diagnostics: &Diagnostics,
+    root: &Path,
+    guard: &Admission,
     changes: &Changes,
     baselines: &std::collections::BTreeMap<PathBuf, Arc<wire::Findings>>,
+    left: &mut usize,
 ) -> Result<String> {
     let mut out = String::new();
-    let mut left = MAX_NEW;
-    let root = diagnostics.root.as_ref();
     for (path, (before, after)) in changes.targets() {
-        diagnostics.require_current_trust().await?;
-        let uri = source_uri(root, path)?;
+        guard.check().await?;
+        let uri = source_uri_for(root, path, client.language)?;
         let uri = uri.as_str();
-        let header = path.extension().is_some_and(|ext| ext == "h");
+        let header = client.language.clang() && Language::header(path);
         let name = label(
             path.strip_prefix(root)?
                 .to_str()
@@ -667,9 +1170,15 @@ async fn summarize(
                 }
                 (Arc::default(), "")
             };
-            let now = client.check(uri, new, header).await?;
-            let delta = correlate::delta(previous, new, &initial, &now);
-            append_new(&mut out, &name, delta, &mut left);
+            let now = client.check_guarded(uri, new, header, Some(guard)).await?;
+            append_comparison(
+                &mut out,
+                &name,
+                client.language,
+                (previous, new),
+                (&initial, &now),
+                left,
+            );
         } else {
             client.close_document(uri).await?;
             let _ = write!(

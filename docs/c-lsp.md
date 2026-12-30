@@ -1,5 +1,7 @@
 # C diagnostics after an edit
 
+For other languages, installation prompts, and the global opt-out, see [Edit diagnostics](edit-diagnostics.md).
+
 In a trusted workspace, OMS enables immediate C syntax and type feedback by
 default. Start OMS normally: no activation command or environment variables
 are required. After a successful C edit, OMS lazily discovers an installed
@@ -35,8 +37,7 @@ does not block the edit. An unavailable executable or unsupported platform
 or missing Linux sandbox launcher is detected before capturing diagnostic
 source/header snapshots; executable discovery is bounded and cached for the session. If the compiler or required sandbox is unavailable,
 a successful eligible edit still succeeds and the result explains unavailable
-diagnostics. Only C (.c source files and .h headers) is supported here; other
-languages produce no diagnostic startup or noise.
+diagnostics. This page describes the C lane (.c source files and standalone .h headers). Other file types use separate, explicitly bounded adapters.
 
 After the first successful `write_file`, `edit_file`, or `apply_patch` on a C
 source or header, OMS lazily starts clangd in a dedicated diagnostics sandbox. Linux

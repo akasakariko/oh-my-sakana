@@ -30,8 +30,13 @@ pub enum CommandPhase<'a> {
     },
 }
 
+/// The display label shared by a command's started/completed items.
+pub fn command_label(tool: &str, args: &str) -> String {
+    format!("{tool}({})", oneline(args))
+}
+
 /// The lifecycle event, not its payload, determines whether the item is done.
-pub fn command_execution(id: &str, tool: &str, args: &str, phase: CommandPhase<'_>) -> Value {
+pub fn command_execution(id: &str, command: &str, phase: CommandPhase<'_>) -> Value {
     let (output, exit_code, status) = match phase {
         CommandPhase::Started => ("", None, "in_progress"),
         CommandPhase::Finished {
@@ -53,7 +58,7 @@ pub fn command_execution(id: &str, tool: &str, args: &str, phase: CommandPhase<'
     json!({
         "id": id,
         "type": "command_execution",
-        "command": format!("{tool}({})", oneline(args)),
+        "command": command,
         "aggregated_output": output,
         "exit_code": exit_code,
         "status": status,
@@ -128,19 +133,61 @@ pub fn outcome_word(exit_code: i32) -> &'static str {
 /// Collapse a tool `args` blob to a single diagnostic line, clipped to 120
 /// characters (chars, not bytes, so multibyte args don't truncate early).
 pub fn oneline(s: &str) -> String {
-    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > 120 {
-        let clipped: String = flat.chars().take(119).collect();
-        format!("{clipped}…")
-    } else {
-        flat
+    const LIMIT: usize = 120;
+    let s = s.trim_start();
+    let mut out = String::with_capacity(s.len().min(LIMIT));
+    let mut count = 0;
+    let mut gap = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            gap = !out.is_empty();
+            continue;
+        }
+        // Only materialize a separator once a following word exists.
+        if gap && count < LIMIT {
+            out.push(' ');
+            count += 1;
+        }
+        if count == LIMIT {
+            // Exactly LIMIT is unchanged; this character proves overflow.
+            out.pop();
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        gap = false;
     }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::web_search::Searches;
+
+    #[test]
+    fn tool_arg_preview_matches_collapsed_unicode_scalar_boundaries() {
+        // Preserve the output contract of the previous full flatten-and-clip.
+        fn reference(s: &str) -> String {
+            let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            if flat.chars().count() > 120 {
+                flat.chars().take(119).chain(['…']).collect()
+            } else {
+                flat
+            }
+        }
+        for n in [0, 1, 117, 118, 119, 120, 121, 122] {
+            for atom in ["x", "界", "🦀", "e\u{301}"] {
+                for end in ["", "  ", "\t界", "\u{3000} 🦀 ", "🦀🦀", "\u{200b}"] {
+                    let input = format!(" \n{}{end}", atom.repeat(n));
+                    assert_eq!(oneline(&input), reference(&input));
+                }
+            }
+        }
+        let large = format!("{}{}", "🐟".repeat(119), "x ".repeat(65536));
+        assert_eq!(oneline(&large), format!("{}…", "🐟".repeat(119)));
+    }
 
     /// A settled search says what it looked for and how it ended. One that
     /// failed, or whose provider gave no action, still has its item.
@@ -175,15 +222,15 @@ mod tests {
         let mut ids = ItemIds::default();
         // A command's started/completed pair shares one item id.
         let id = ids.next();
-        let started = command_execution(&id, "bash", r#"{"command":"ls"}"#, CommandPhase::Started);
+        let label = command_label("bash", r#"{"command":"ls"}"#);
+        let started = command_execution(&id, &label, CommandPhase::Started);
         assert_eq!(started["id"], "item_0");
         assert_eq!(started["type"], "command_execution");
         assert_eq!(started["status"], "in_progress");
         assert_eq!(started["exit_code"], Value::Null);
         let done = command_execution(
             &id,
-            "bash",
-            r#"{"command":"ls"}"#,
+            &label,
             CommandPhase::Finished {
                 output: "ok",
                 exit_code: Some(0),
@@ -194,8 +241,7 @@ mod tests {
         assert_eq!(done["status"], "completed");
         let failed = command_execution(
             &ids.next(),
-            "bash",
-            "{}",
+            &command_label("bash", "{}"),
             CommandPhase::Finished {
                 output: "boom",
                 exit_code: Some(2),

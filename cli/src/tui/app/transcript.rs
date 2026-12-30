@@ -13,6 +13,7 @@ use super::super::notice::Notice;
 use super::super::toolcard::{self, CardStatus, CardView, Detail};
 use super::super::{banner, edits, fish, markdown, theme, ui, working};
 use super::op::Operation;
+use super::verbosity::Verbosity;
 use super::App;
 
 /// A committed scrollback entry, stored by SOURCE (not painted text) so it can
@@ -87,6 +88,7 @@ fn render_block_rows(
     width: u16,
     recent: &[(String, String)],
     cwd: &Path,
+    verbosity: Verbosity,
 ) -> Vec<Row> {
     let mut out = vec![Row::from(Line::raw(""))];
     match block {
@@ -161,7 +163,7 @@ fn render_block_rows(
                 *status,
                 *duration,
                 width as usize,
-                Detail::Row,
+                verbosity.detail(*status),
                 cwd,
                 |view| toolcard::render_with_tabs(view, Some(&mut tabs)),
             );
@@ -257,7 +259,7 @@ fn render_block(
     recent: &[(String, String)],
     cwd: &Path,
 ) -> Vec<Line<'static>> {
-    render_block_rows(block, opens, width, recent, cwd)
+    render_block_rows(block, opens, width, recent, cwd, Verbosity::Default)
         .into_iter()
         .map(|row| row.line)
         .collect()
@@ -613,6 +615,7 @@ struct LiveFileRows {
 
 /// Source blocks can always be rendered again at a different width.
 pub(super) struct Transcript {
+    pub(super) verbosity: Verbosity,
     blocks: Vec<Block>,
     /// Tool calls started so far: the next one's number.
     calls_started: usize,
@@ -623,7 +626,7 @@ pub(super) struct Transcript {
     /// Start indices of turns in this display, even when no message block or
     /// terminal frame separates them. Never serialized into the session.
     turn_breaks: Vec<usize>,
-    /// Start of the one repaintable group the user explicitly unfolded.
+    /// Start of the repaintable group whose default fold the user toggled.
     expanded_live: Option<usize>,
     /// The layout pass and draw, including subsequent animation frames,
     /// reuse settled cards rather than decoding and aligning file contents.
@@ -636,6 +639,7 @@ impl Transcript {
     pub(super) fn new() -> Self {
         Self {
             blocks: vec![Block::Banner],
+            verbosity: Verbosity::Default,
             calls_started: 0,
             started_before: vec![0],
             turn_breaks: Vec::new(),
@@ -643,6 +647,12 @@ impl Transcript {
             live_file_rows: RefCell::new(None),
             flushed: 0,
         }
+    }
+
+    pub(super) fn set_tool_detail(&mut self, level: Verbosity) {
+        self.verbosity = level;
+        self.expanded_live = None;
+        self.live_file_rows.get_mut().take();
     }
 
     /// Append a block — the ONE way blocks enter the transcript (besides
@@ -728,6 +738,10 @@ impl Transcript {
             .count()
     }
 
+    fn group_expanded(&self, start: usize) -> bool {
+        (self.verbosity == Verbosity::Detailed) != (self.expanded_live == Some(start))
+    }
+
     fn toggle_live_group(&mut self) {
         let at = self.open_group_from();
         if self.blocks.len() - at >= 2 {
@@ -776,13 +790,15 @@ impl Transcript {
                 breaks.next();
             }
             let boundary = breaks.peek().copied().unwrap_or(to).min(to);
-            if let Some(kind) = file_group(&self.blocks[at]) {
+            if let Some(kind) = file_group(&self.blocks[at])
+                .filter(|_| live || self.verbosity != Verbosity::Detailed)
+            {
                 let len = self.blocks[at..boundary]
                     .iter()
                     .take_while(|b| file_group(b) == Some(kind))
                     .count();
                 if len >= 2 {
-                    let rows = if live && self.expanded_live == Some(at) {
+                    let rows = if live && self.group_expanded(at) {
                         let mut rows = Vec::new();
                         let skipped = len.saturating_sub(MAX_LIVE_FILE_CARDS);
                         if skipped > 0 {
@@ -791,7 +807,14 @@ impl Transcript {
                             ))));
                         }
                         for block in &self.blocks[at + skipped..at + len] {
-                            rows.extend(render_block_rows(block, false, width, recent, cwd));
+                            rows.extend(render_block_rows(
+                                block,
+                                false,
+                                width,
+                                recent,
+                                cwd,
+                                self.verbosity,
+                            ));
                         }
                         rows
                     } else {
@@ -804,7 +827,14 @@ impl Transcript {
             }
             visit(
                 at,
-                render_block_rows(&self.blocks[at], self.opens_reply(at), width, recent, cwd),
+                render_block_rows(
+                    &self.blocks[at],
+                    self.opens_reply(at),
+                    width,
+                    recent,
+                    cwd,
+                    self.verbosity,
+                ),
             );
             at += 1;
         }
@@ -815,7 +845,7 @@ impl Transcript {
         if range.is_empty() {
             return Vec::new();
         }
-        let expanded = self.expanded_live == Some(range.start);
+        let expanded = self.group_expanded(range.start);
         let mut slot = self.live_file_rows.borrow_mut();
         if let Some(hit) = &*slot {
             if hit.range == range
@@ -985,7 +1015,9 @@ impl App {
                         CardStatus::Running(self.anim_frame),
                         None,
                         width as usize,
-                        Detail::Row,
+                        self.transcript
+                            .verbosity
+                            .detail(CardStatus::Running(self.anim_frame)),
                         &self.cwd,
                         |view| toolcard::render_with_tabs(view, Some(&mut metadata)),
                     );
@@ -1045,7 +1077,11 @@ impl App {
         let hint_line = |text: &str| {
             Line::styled(format!("{text} "), Style::default().fg(theme::dim())).right_aligned()
         };
-        let top_hint = if self.op.is_active() && self.swap_armed {
+        let top_hint = if let Some(message) = self.verbosity_hint {
+            // The explicit answer occupies the hint row for this key only.
+            // Keep the turn/approval surface and any stashed draft intact.
+            hint_line(message)
+        } else if self.op.is_active() && self.swap_armed {
             hint_line(DRAFT_SWAP_HINT)
         } else if let Some(feedback) = self.selection.feedback() {
             hint_line(feedback.trim_end())
@@ -1752,6 +1788,31 @@ mod tests {
         assert!(user_lines[1].starts_with("▌ second"));
     }
 
+    #[test]
+    fn live_group_respects_density_and_explicit_folds_without_changing_results() {
+        let mut transcript = Transcript::new();
+        transcript.begin_display_turn();
+        transcript.commit(read("a.txt", "a-result", 0));
+        transcript.commit(read("b.txt", "b-result", 1));
+        let show = |t: &Transcript| {
+            t.live_file_rows(90, Path::new("."))
+                .into_iter()
+                .map(|r| r.line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(show(&transcript).contains("2 files"));
+        transcript.set_tool_detail(Verbosity::Detailed);
+        assert!(show(&transcript).contains("b-result"));
+        transcript.toggle_live_group();
+        assert!(show(&transcript).contains("2 files"));
+        transcript.toggle_live_group();
+        assert!(show(&transcript).contains("b-result"));
+        transcript.set_tool_detail(Verbosity::Compact);
+        assert!(show(&transcript).contains("2 files"));
+        assert!(!show(&transcript).contains("b-result"));
+    }
+
     fn read(path: &str, output: &str, seq: usize) -> Block {
         Block::Tool {
             tool: "read_file".into(),
@@ -1796,7 +1857,14 @@ mod tests {
         for rows in [
             app.live_card_rows(width),
             app.live_card_rows(width),
-            render_block_rows(&settled, false, width, &[], Path::new(".")),
+            render_block_rows(
+                &settled,
+                false,
+                width,
+                &[],
+                Path::new("."),
+                Verbosity::Default,
+            ),
         ] {
             let y = rows
                 .iter()

@@ -82,35 +82,55 @@ impl Drop for ContainerGuard {
 }
 
 /// Automatic diagnostics use a narrower host allowlist than interactive MCP.
-pub fn diagnostic_io(program: &Path, args: &[String], root: &Path) -> anyhow::Result<ServerIo> {
+pub fn diagnostic_io_for(
+    program: &Path,
+    args: &[String],
+    root: &Path,
+    assets: sandbox::DiagnosticAssets<'_>,
+    progress: &dyn Fn() -> anyhow::Result<()>,
+    authorize: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<ServerIo> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        launch_diagnostic(sandbox::diagnostic_command(root, program)?, args)
+        let plan = sandbox::diagnostic_command_for(
+            root,
+            program,
+            assets,
+            &sandbox::PlanAudit::checking(progress),
+        )?;
+        launch_diagnostic_checked(plan, args, authorize)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (program, args, root);
+        let _ = (program, args, root, assets, progress, authorize);
         anyhow::bail!("no workspace-only diagnostics sandbox available")
     }
 }
 
-#[cfg(target_os = "linux")]
-fn launch_diagnostic(
-    mut plan: sandbox::DiagnosticCommand,
-    args: &[String],
-) -> anyhow::Result<ServerIo> {
-    plan.args(args);
-    native(plan)
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn launch_diagnostic(
     plan: sandbox::DiagnosticCommand,
     args: &[String],
 ) -> anyhow::Result<ServerIo> {
-    darwin_diagnostic::launch(&plan, args)
+    launch_diagnostic_checked(plan, args, &|| Ok(()))
 }
-
+#[cfg(target_os = "linux")]
+fn launch_diagnostic_checked(
+    mut plan: sandbox::DiagnosticCommand,
+    args: &[String],
+    authorize: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<ServerIo> {
+    plan.args(args);
+    native_checked(plan, authorize)
+}
+#[cfg(target_os = "macos")]
+fn launch_diagnostic_checked(
+    plan: sandbox::DiagnosticCommand,
+    args: &[String],
+    authorize: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<ServerIo> {
+    darwin_diagnostic::launch(&plan, args, authorize)
+}
 /// A policy combination we cannot implement with session-owned stdio.
 ///
 /// Windows' native shell attaches a job after spawn and cannot prove ownership
@@ -171,12 +191,20 @@ pub(super) fn spawn_io(
 }
 
 #[cfg(not(windows))]
-fn native(mut cmd: Command) -> anyhow::Result<ServerIo> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
+fn native(cmd: Command) -> anyhow::Result<ServerIo> {
+    native_checked(cmd, &|| Ok(()))
+}
+#[cfg(not(windows))]
+fn native_checked(
+    mut cmd: Command,
+    authorize: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<ServerIo> {
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    authorize()?;
+    let mut child = cmd
         .spawn()
         .map_err(|_| anyhow::anyhow!("could not start stdio server"))?;
     let tree = ProcessTree::of(&child);
@@ -273,6 +301,12 @@ mod tests {
         use std::os::unix::fs::MetadataExt as _;
         let mut plan = match sandbox::diagnostic_command(root, cat) {
             Ok(plan) => plan,
+            Err(error)
+                if !sandbox::diagnostic_backend_present()
+                    && error.to_string() == "untrusted diagnostic launcher" =>
+            {
+                return false
+            }
             Err(error)
                 if std::fs::metadata("/usr/lib").is_ok_and(|m| m.uid() != 0)
                     && error

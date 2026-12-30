@@ -30,7 +30,7 @@ use crate::project_config::{
     project_config_path, MiddlewareActivation, ToolActivation, ToolServiceActivation,
 };
 use crate::protocol::{Event, EventMsg, UserInputPayload};
-use crate::session::client::EventDetails;
+use crate::session::client::{EventDetails, LiveEventAnnotations};
 use crate::session::store::SessionStore;
 use crate::session::task_checklist::TaskChecklist;
 use crate::session::Session;
@@ -68,7 +68,7 @@ struct Mailbox {
 
 /// In-process local metadata travels with the exact event, without altering
 /// the public protocol shape or event correlation ids.
-pub(crate) type FrontendEvent = (Event, EventDetails);
+pub(crate) type FrontendEvent = (Event, LiveEventAnnotations);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) enum EventSender {
@@ -101,11 +101,11 @@ impl EventSender {
         }
     }
 
-    fn send(&self, event: Event, details: EventDetails) -> Result<(), anyhow::Error> {
+    fn send(&self, event: Event, annotations: LiveEventAnnotations) -> Result<(), anyhow::Error> {
         match self {
             Self::Null => Ok(()),
             Self::Channel(tx) => tx.send(event).map_err(anyhow::Error::from),
-            Self::Frontend(tx) => tx.send((event, details)).map_err(anyhow::Error::from),
+            Self::Frontend(tx) => tx.send((event, annotations)).map_err(anyhow::Error::from),
             Self::Contract(turn) => {
                 turn.observe(&event.msg);
                 Ok(())
@@ -828,6 +828,14 @@ impl AgentState {
             )
     }
 
+    pub(crate) fn user_shell_enabled(&self, name: &str) -> bool {
+        !self.planning
+            && self.resolve_tool_entry(name).is_some_and(|entry| {
+                entry.declared() == [ToolCapability::ProcessExec]
+                    && Arc::ptr_eq(entry.implementation(), &crate::tools::builtins::USER_SHELL)
+            })
+    }
+
     pub(crate) fn native_write_gate(
         self: &Arc<Self>,
         name: &str,
@@ -962,13 +970,22 @@ impl AgentState {
     }
 
     pub(crate) fn emit_with_details(&self, id: &str, msg: EventMsg, details: EventDetails) {
+        self.emit_with_annotations(id, msg, details.into());
+    }
+
+    pub(crate) fn emit_with_annotations(
+        &self,
+        id: &str,
+        msg: EventMsg,
+        annotations: LiveEventAnnotations,
+    ) {
         drop(self.tx_event.send(
             Event {
                 id: id.to_owned(),
                 sender_id: self.agent_id.clone(),
                 msg,
             },
-            details,
+            annotations,
         ));
     }
 
@@ -1228,7 +1245,7 @@ mod tests {
 
     use tokio_util::sync::CancellationToken;
 
-    use super::{AgentState, EventDetails, EventSender, MailType};
+    use super::{AgentState, EventSender, LiveEventAnnotations, MailType};
     use crate::client::message::Message;
     use crate::client::LlmClient;
     use crate::project_config::ToolActivation;
@@ -1345,7 +1362,7 @@ mod tests {
                         response_id: None,
                     },
                 },
-                EventDetails::default(),
+                LiveEventAnnotations::default(),
             )
             .unwrap();
 
@@ -1377,7 +1394,7 @@ mod tests {
                         sender_id: "agent-child".to_owned(),
                         msg,
                     },
-                    EventDetails::default(),
+                    LiveEventAnnotations::default(),
                 )
                 .unwrap();
         }

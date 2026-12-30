@@ -39,13 +39,29 @@ def run(binary, clangd, default_discovery=False):
     # header is then a NEW diagnostic, not a pre-existing invisible error.
     sdk_c = ('#include <stdio.h>\n#include <stdlib.h>\n'
              'int sdk_example(void) { return puts("sdk") < 0 ? EXIT_FAILURE : EXIT_SUCCESS; }\n')
-    if sys.platform == "darwin":
+    if sys.platform == "linux":
+        # glibc netdb transitively requires the package's rpc/netdb.h.
+        # Keep this fixture in the default compiler mode, not an artificially
+        # narrower feature profile in which the dependency is skipped.
+        sdk_c = sdk_c.replace('#include <stdlib.h>\n', '#include <stdlib.h>\n#include <netdb.h>\n')
+        sdk_c = sdk_c.replace('return puts', 'struct addrinfo *info = 0; (void)info; return puts')
+    if sys.platform in ("darwin", "linux"):
         calls.extend([
             ("write_file", {"path": "standard.c", "content": sdk_c}),
             ("edit_file", {"file_path": "standard.c", "old_string": "EXIT_SUCCESS",
                            "new_string": "oms_missing_sdk_value"}),
             ("edit_file", {"file_path": "standard.c", "old_string": "oms_missing_sdk_value",
                            "new_string": "EXIT_SUCCESS"}),
+        ])
+    uapi_c = ('#include <linux/time.h>\n'
+              'long long ticks(struct __kernel_timespec t) { return t.tv_sec; }\n')
+    if sys.platform == "linux":
+        calls.extend([
+            ("write_file", {"path": "uapi.c", "content": uapi_c}),
+            ("edit_file", {"file_path": "uapi.c", "old_string": "tv_sec",
+                           "new_string": "oms_missing_time_field"}),
+            ("edit_file", {"file_path": "uapi.c", "old_string": "oms_missing_time_field",
+                           "new_string": "tv_sec"}),
         ])
     replies = []
 
@@ -113,7 +129,7 @@ def run(binary, clangd, default_discovery=False):
             ("[LSP demo.c: 1 new, 0 cleared]", "[LSP api.h: 0 new, 0 cleared]", "answer"),
             ("[LSP demo.c: 0 new, 1 cleared]", "[LSP api.h: 0 new, 0 cleared]"),
         ]
-        if sys.platform == "darwin":
+        if sys.platform in ("darwin", "linux"):
             if (work / "standard.c").read_text() != sdk_c:
                 raise RuntimeError("did not restore the standard-header fixture")
             expected.extend([
@@ -121,6 +137,16 @@ def run(binary, clangd, default_discovery=False):
                 ("[LSP standard.c: 1 new, 0 cleared]", "oms_missing_sdk_value"),
                 ("[LSP standard.c: 0 new, 1 cleared]",),
             ])
+        if sys.platform == "linux":
+            if (work / "uapi.c").read_text() != uapi_c:
+                raise RuntimeError("did not restore the native UAPI header fixture")
+            expected.extend([
+                ("[LSP uapi.c: 0 new, 0 cleared]",),
+                ("[LSP uapi.c: 1 new, 0 cleared]", "oms_missing_time_field"),
+                ("[LSP uapi.c: 0 new, 1 cleared]",),
+            ])
+        if len(observations) != len(expected) or len(calls) != len(expected) + 1:
+            raise RuntimeError("incomplete installed-header smoke responses")
         for (name, _), reply, terms in zip(calls[1:], observations, expected):
             if "diagnostics unavailable" in reply or not all(term in reply for term in terms):
                 raise RuntimeError(f"{name}: {reply}")

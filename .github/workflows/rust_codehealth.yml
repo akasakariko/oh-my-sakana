@@ -103,8 +103,12 @@ jobs:
           - core
           - cli
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -225,6 +229,39 @@ jobs:
     - name: Exercise headless limit recovery against a local Responses server
       if: matrix.dir == 'cli'
       run: python3 cli/tests/headless_limits.py cli/target/debug/oms
+
+    # Exercise the production path, after unrelated CLI suites: no LSP env
+    # overrides, project build, model key, local-machine installs or extra job.
+    - name: Provision pinned native diagnostics on the disposable Linux CLI runner
+      if: matrix.dir == 'cli'
+      env:
+        OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -eu
+        test "$OMS_CI_RUNNER_ENVIRONMENT" = github-hosted
+        test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+        test "$(id -u)" != 0
+        sudo -n /usr/bin/apt-get update -o Acquire::Languages=none
+        sudo -n /usr/bin/apt-get install -y --no-install-recommends bubblewrap clangd g++ zlib1g-dev
+        # The separately isolated core lane has legacy settings; never copy
+        # its global sysctl to this VM. Keep the vendor AppArmor policy and
+        # normal user-namespace controls. Fail clearly if they're unavailable.
+        python3 -Bu scripts/lsp_smoke.py cli/target/debug/oms /usr/bin/clangd --default-discovery
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/oms_missing_preflight.py cli/target/debug/oms
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_test_native_lsp.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_jvm_sdk_provenance.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_ci_build_env.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_native_lsp.py
+
+    - name: Require real default-discovery OMS edits for every native language
+      if: matrix.dir == 'cli'
+      run: |
+        set -eu
+        bin="$PWD/cli/target/debug/oms"
+        python3 -Bu tools/diagnostics/oms_crps_smoke.py "$bin" --lane cpp --lane php --lane ruby --lane shell
+        python3 -Bu tools/diagnostics/oms_rust_web_go_cases.py "$bin" rust python javascript typescript javascriptreact typescriptreact go
+        python3 -Bu tools/diagnostics/oms_jvm_swift_cases.py "$bin" java kotlin csharp swift
+        python3 -Bu tools/diagnostics/oms_compiler_phases.py "$bin" go java kotlin csharp swift
 
   native_headless_linux:
     # Dedicated release-fidelity lane: keep the Core's cfg(test)-only local

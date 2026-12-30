@@ -30,7 +30,7 @@ fn newline(bytes: &[u8], at: usize) -> Result<usize> {
 }
 
 // Translation phase 2 precedes line comments and directive recognition.
-fn splice(text: &str) -> Result<Vec<u8>> {
+pub(super) fn splice(text: &str) -> Result<Vec<u8>> {
     ensure!(text.len() <= DOCUMENT_BYTES, "oversize C snapshot");
     // Trigraphs may change a directive marker or a splice depending on the
     // compiler mode. The existing bounded compiler view does not admit them.
@@ -70,7 +70,7 @@ fn ident(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn directive(line: &str) -> Option<(&str, &str)> {
+pub(super) fn directive(line: &str) -> Option<(&str, &str)> {
     let line = trim(line);
     let rest = trim(line.strip_prefix('#').or_else(|| line.strip_prefix("%:"))?);
     let n = rest.bytes().take_while(|&b| ident(b)).count();
@@ -81,7 +81,7 @@ fn directive(line: &str) -> Option<(&str, &str)> {
 /// in angle brackets are opaque. Recover an unfinished token at logical
 /// newline/EOF: real ordinary C syntax errors belong to clangd, while the
 /// active include visitor independently requires complete delimiters.
-fn literal_end(bytes: &[u8], at: usize, end: u8, escapes: bool) -> usize {
+pub(super) fn literal_end(bytes: &[u8], at: usize, end: u8, escapes: bool) -> usize {
     let mut i = at + 1;
     while i < bytes.len() {
         match bytes[i] {
@@ -253,11 +253,22 @@ impl Branch {
     }
 }
 
-pub(super) fn includes<F>(text: &str, mut visit: F) -> Result<()>
+pub(super) fn includes<F>(text: &str, visit: F) -> Result<()>
 where
     F: FnMut(&str) -> Result<()>,
 {
-    let (clean, unfinished_block_comment) = scrub(&splice(text)?)?;
+    includes_clean(scrub(&splice(text)?)?, visit)
+}
+
+// C++ first accounts for raw strings and digit separators. Share the
+// conditional state machine, not either language's lexical assumptions.
+pub(super) fn includes_clean<F>(
+    (clean, unfinished_block_comment): (String, bool),
+    mut visit: F,
+) -> Result<()>
+where
+    F: FnMut(&str) -> Result<()>,
+{
     let mut stack = Vec::<Branch>::new();
     let mut possible = true;
     for line in clean.split('\n') {

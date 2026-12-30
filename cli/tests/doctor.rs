@@ -53,23 +53,13 @@ fn closed_output_preserves_the_checks_and_their_diagnostics() {
 }
 
 #[test]
-fn an_unavailable_sandbox_names_the_platform_shell() {
+fn an_invalid_workspace_fails_before_the_doctor_report() {
     let home = tempfile::tempdir().unwrap();
-    // No command can start in a nonexistent directory, even on a host
-    // that can normally enforce the requested sandbox.
-    let output = doctor(home.path())
-        .args(["--permission-mode", "read-only", "-C"])
-        .arg(home.path().join("absent"))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{:?}", output.stderr);
-    let report = String::from_utf8_lossy(&output.stdout);
-    let expected = if cfg!(windows) {
-        "`powershell` is refused"
-    } else {
-        "`bash` is refused"
-    };
-    assert!(report.contains(expected), "{report}");
+    let output = doctor(home.path()).args(["-C", "absent"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot use workspace absent"));
+    assert!(!home.path().join("absent").exists());
 }
 
 #[cfg(target_os = "linux")]
@@ -83,4 +73,20 @@ fn other_output_errors_still_fail() {
     let output = doctor(home.path()).stdout(full).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("write doctor report"));
+}
+
+// This CLI integration target is also exercised by the native Windows job.
+#[cfg(not(feature = "keychain"))]
+#[test]
+fn validates_workspace_before_session_and_uses_its_physical_root() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/workspace_selection.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let status = std::process::Command::new(python)
+        .args(["-B", "-u"])
+        .arg(fixture)
+        .arg(env!("CARGO_BIN_EXE_oms"))
+        .status()
+        .expect("run workspace selection fixture");
+    assert!(status.success(), "workspace selection fixture: {status}");
 }

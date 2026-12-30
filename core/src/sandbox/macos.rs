@@ -32,6 +32,7 @@ pub struct DiagnosticCommand {
     pub(crate) program: std::path::PathBuf,
     pub(crate) cwd: std::path::PathBuf,
     pub(crate) sdk: Option<PathBuf>,
+    pub(crate) env: &'static [(&'static str, &'static str)],
 }
 
 /// The interactive shell intentionally can read most system files and contact
@@ -41,12 +42,20 @@ pub(super) fn diagnostic_command(
     root: &Path,
     program: &Path,
     secrets: &[std::path::PathBuf],
+    assets: super::DiagnosticAssets<'_>,
+    audit: &super::PlanAudit<'_>,
 ) -> anyhow::Result<DiagnosticCommand> {
-    let sdk = installed_sdk(root, program, secrets)?;
+    let sdk = if assets.profile.clang() {
+        installed_sdk(root, program, secrets, audit)?
+    } else {
+        None
+    };
+    audit.record(Path::new("/usr/bin/sandbox-exec"))?;
     Ok(DiagnosticCommand {
-        profile: diagnostic_profile(root, program, secrets, sdk.as_deref())?,
+        profile: diagnostic_profile_for(root, program, secrets, sdk.as_deref(), assets, audit)?,
         program: program.to_owned(),
         cwd: PathBuf::from("/"),
+        env: assets.env,
         sdk,
     })
 }
@@ -101,9 +110,10 @@ fn macos_sdk_name(path: &Path) -> bool {
 /// supply a file. Symlink entries do not grant their targets: the Seatbelt
 /// profile names only the canonical include subtree.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn sdk_headers_trusted(include: &Path) -> bool {
+fn sdk_headers_trusted(include: &Path, audit: &super::PlanAudit<'_>) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    if !include.canonicalize().is_ok_and(|p| p == include)
+    if audit.record(include).is_err()
+        || !include.canonicalize().is_ok_and(|p| p == include)
         || !include.is_dir()
         || !super::trusted_compiler_resource(include)
     {
@@ -125,6 +135,9 @@ fn sdk_headers_trusted(include: &Path) -> bool {
             }
             let Ok(item) = item else { return false };
             let path = item.path();
+            if audit.record(&path).is_err() {
+                return false;
+            }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 return false;
             };
@@ -138,6 +151,10 @@ fn sdk_headers_trusted(include: &Path) -> bool {
                 continue;
             }
             if meta.mode() & 0o022 != 0 {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            if !crate::sandbox::diagnostic_access::mac_controlled(&path, &meta) {
                 return false;
             }
             if meta.is_dir() {
@@ -155,6 +172,7 @@ fn installed_sdk(
     root: &Path,
     program: &Path,
     secrets: &[PathBuf],
+    audit: &super::PlanAudit<'_>,
 ) -> anyhow::Result<Option<PathBuf>> {
     use anyhow::{ensure, Context as _};
     let Some(base) = sdk_directory(program) else {
@@ -188,7 +206,7 @@ fn installed_sdk(
         "installed MacOSX SDK intersects a reserved location"
     );
     ensure!(
-        sdk_headers_trusted(&include),
+        sdk_headers_trusted(&include, audit),
         "untrusted installed SDK headers"
     );
     // Read only the named SDK descriptor Clang uses for platform inference.
@@ -201,6 +219,8 @@ fn installed_sdk(
                 .is_ok_and(|m| m.is_file() && m.nlink() == 1),
         "untrusted installed SDK settings"
     );
+    audit.record(&base.join("MacOSX.sdk"))?;
+    audit.record(&settings)?;
     Ok(Some(sdk))
 }
 
@@ -230,12 +250,30 @@ fn diagnostic_read_allowed(root: &Path, path: &Path, secrets: &[PathBuf]) -> boo
             .is_some_and(|actual| super::diagnostic_resource_allowed(root, &actual, secrets))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn diagnostic_profile(
     root: &Path,
     program: &Path,
     secrets: &[std::path::PathBuf],
     sdk: Option<&Path>,
+) -> anyhow::Result<String> {
+    diagnostic_profile_for(
+        root,
+        program,
+        secrets,
+        sdk,
+        super::DiagnosticAssets::CLANG,
+        &super::PlanAudit::NOOP,
+    )
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_profile_for(
+    root: &Path,
+    program: &Path,
+    secrets: &[PathBuf],
+    sdk: Option<&Path>,
+    assets: super::DiagnosticAssets<'_>,
+    audit: &super::PlanAudit<'_>,
 ) -> anyhow::Result<String> {
     use anyhow::Context as _;
     let mut p = String::from("(version 1)\n(deny default)\n(allow sysctl-read)\n(allow process-info* (target self))\n(allow signal (target self))\n");
@@ -252,57 +290,58 @@ fn diagnostic_profile(
     // execution, file writes, pasteboard/keychain services, or network grants.
     let mut metadata: BTreeSet<PathBuf> = program.ancestors().skip(1).map(Path::to_owned).collect();
     diagnostic_system_runtime(root, secrets, &mut p, &mut metadata)?;
-    let prefix = program
-        .parent()
-        .and_then(Path::parent)
-        .context("unsupported toolchain layout")?;
-    // Only these installed compiler libraries, never the toolchain prefix or
-    // an entire directory containing a user's other projects.
-    let lib = prefix.join("lib");
-    for name in [
-        "libclang-cpp.dylib",
-        "libclang.dylib",
-        "libLTO.dylib",
-        "libLLVM.dylib",
-        "liblldb.dylib",
-        "libclang_rt.osx_dynamic.dylib",
-    ] {
-        let location = lib.join(name);
-        if !super::trusted_compiler_resource(&location)
-            || !diagnostic_read_allowed(root, &location, secrets)
-        {
-            continue;
-        }
-        metadata.extend(location.ancestors().skip(1).map(Path::to_owned));
-        let _ = writeln!(
-            p,
-            "(allow file-read* file-map-executable (literal {}))",
-            diagnostic_path(&location)?
-        );
-    }
-    if let Ok(entries) = std::fs::read_dir(lib.join("clang")) {
-        for version in entries.take(16).flatten() {
-            if !version.file_name().to_str().is_some_and(|n| {
-                !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit() || c == b'.')
-            }) {
-                continue;
+    diagnostic_adapter_grants(root, secrets, assets, audit, &mut p, &mut metadata)?;
+    if assets.profile.clang() {
+        let prefix = program
+            .parent()
+            .and_then(Path::parent)
+            .context("unsupported toolchain layout")?;
+        // Only these installed compiler libraries, never the toolchain prefix or
+        // an entire directory containing a user's other projects.
+        let lib = prefix.join("lib");
+        diagnostic_toolchain_images(root, &lib, secrets, audit, &mut p, &mut metadata)?;
+        if let Ok(entries) = std::fs::read_dir(lib.join("clang")) {
+            for version in entries.take(16).flatten() {
+                if !version.file_name().to_str().is_some_and(|n| {
+                    !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+                }) {
+                    continue;
+                }
+                let headers = version.path().join("include");
+                if sdk_headers_trusted(&headers, audit)
+                    && diagnostic_read_allowed(root, &headers, secrets)
+                {
+                    metadata.extend(headers.ancestors().map(Path::to_owned));
+                    let _ = writeln!(
+                        p,
+                        "(allow file-read* (subpath {}))",
+                        diagnostic_path(&headers)?
+                    );
+                }
             }
-            let headers = version.path().join("include");
-            if super::trusted_compiler_resource(&headers)
-                && headers.canonicalize().is_ok_and(|s| s == headers)
-                && diagnostic_read_allowed(root, &headers, secrets)
+        }
+        if let Some(sdk) = sdk {
+            diagnostic_sdk_grants(root, sdk, secrets, &mut p, &mut metadata)?;
+            // Only the two known, already verified Apple installation layouts may
+            // have libc++ outside their SDK. No whole include/toolchain grant.
+            if assets.profile == super::DiagnosticProfile::Cpp
+                && !sdk.join("usr/include/c++/v1/vector").is_file()
             {
-                metadata.extend(headers.ancestors().map(Path::to_owned));
+                let libcxx = prefix.join("include/c++/v1");
+                anyhow::ensure!(
+                    sdk_directory(program).is_some()
+                        && diagnostic_read_allowed(root, &libcxx, secrets)
+                        && sdk_headers_trusted(&libcxx, audit),
+                    "untrusted installed C++ headers"
+                );
+                metadata.extend(libcxx.ancestors().map(Path::to_owned));
                 let _ = writeln!(
                     p,
                     "(allow file-read* (subpath {}))",
-                    diagnostic_path(&headers)?
+                    diagnostic_path(&libcxx)?
                 );
             }
         }
-    }
-    if let Some(sdk) = sdk {
-        diagnostic_sdk_grants(root, sdk, secrets, &mut p, &mut metadata)?;
     }
     // Dyld and Clang stat known ancestor directories while resolving
     // already-granted resources. Metadata only, never directory contents.
@@ -321,6 +360,99 @@ fn diagnostic_profile(
         );
     }
     Ok(p)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_toolchain_images(
+    root: &Path,
+    lib: &Path,
+    secrets: &[PathBuf],
+    audit: &super::PlanAudit<'_>,
+    p: &mut String,
+    metadata: &mut BTreeSet<PathBuf>,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    for name in [
+        "libclang-cpp.dylib",
+        "libclang.dylib",
+        "libLTO.dylib",
+        "libLLVM.dylib",
+        "liblldb.dylib",
+        "libclang_rt.osx_dynamic.dylib",
+    ] {
+        let location = lib.join(name);
+        if !super::trusted_compiler_resource(&location)
+            || !diagnostic_read_allowed(root, &location, secrets)
+        {
+            continue;
+        }
+        let actual = location.canonicalize()?;
+        let Ok(m) = actual.symlink_metadata() else {
+            continue;
+        };
+        if !m.is_file() || m.nlink() != 1 || m.uid() != 0 || m.mode() & 0o022 != 0 {
+            continue;
+        }
+        audit.record(&location)?;
+        audit.record(&actual)?;
+        metadata.extend(location.ancestors().skip(1).map(Path::to_owned));
+        let _ = writeln!(
+            p,
+            "(allow file-read* file-map-executable (literal {}))",
+            diagnostic_path(&location)?
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn diagnostic_adapter_grants(
+    root: &Path,
+    secrets: &[PathBuf],
+    assets: super::DiagnosticAssets<'_>,
+    audit: &super::PlanAudit<'_>,
+    p: &mut String,
+    metadata: &mut BTreeSet<PathBuf>,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let mut bytes = 0u64;
+    for &entry in assets.files {
+        audit.check()?;
+        let path = Path::new(entry);
+        audit.record(path)?;
+        let m = path.symlink_metadata()?;
+        anyhow::ensure!(
+            m.is_file()
+                && m.nlink() == 1
+                && m.uid() == 0
+                && m.mode() & 0o022 == 0
+                && path.canonicalize()? == path
+                && super::trusted_compiler_resource(path)
+                && diagnostic_read_allowed(root, path, secrets),
+            "untrusted adapter resource"
+        );
+        anyhow::ensure!(
+            assets.profile.empty() != Some(entry) || m.len() == 0,
+            "detached crate anchor must be empty"
+        );
+        bytes = bytes
+            .checked_add(m.len())
+            .context("adapter resource sizes")?;
+        anyhow::ensure!(bytes <= 1024 * 1024 * 1024, "adapter resource size limit");
+        metadata.extend(path.ancestors().skip(1).map(Path::to_owned));
+        let map = if entry.ends_with(".dylib") || (assets.profile==super::DiagnosticProfile::Swift && entry=="/opt/oms/diagnostics/swift/1/usr/lib/sourcekitdInProc.framework/Versions/A/sourcekitdInProc") {
+            " file-map-executable"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            p,
+            "(allow file-read*{map} (literal {}))",
+            diagnostic_path(path)?
+        );
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -598,10 +730,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let fabricated = root.join("CommandLineTools/usr/bin/clangd");
-        assert!(installed_sdk(&root, &fabricated, &[]).is_err());
-        assert!(installed_sdk(&root, Path::new("/opt/llvm/bin/clangd"), &[])
-            .unwrap()
-            .is_none());
+        assert!(installed_sdk(&root, &fabricated, &[], &super::super::PlanAudit::NOOP).is_err());
+        assert!(installed_sdk(
+            &root,
+            Path::new("/opt/llvm/bin/clangd"),
+            &[],
+            &super::super::PlanAudit::NOOP
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

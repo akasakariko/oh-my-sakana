@@ -175,26 +175,200 @@ pub(crate) use macos::DiagnosticCommand;
 #[cfg(target_os = "linux")]
 const DIAGNOSTIC_LAUNCHER: &str = "/usr/bin/bwrap";
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+const DIAGNOSTIC_LAUNCHER: &str = "/usr/bin/sandbox-exec";
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod diagnostic_access;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use diagnostic_access::effective_executable;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn diagnostic_backend_present() -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(DIAGNOSTIC_LAUNCHER).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+    let launcher = Path::new(DIAGNOSTIC_LAUNCHER);
+    effective_executable(launcher)
+        && launcher.canonicalize().is_ok_and(|p| p == launcher)
+        && trusted_compiler_resource(launcher)
+        && launcher.symlink_metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.uid() == 0
+                && m.nlink() == 1
+                && m.mode() & 0o111 != 0
+                && m.mode() & 0o6000 == 0
+        })
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) const fn diagnostic_backend_present() -> bool {
-    true
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod diagnostic_manifest;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use diagnostic_manifest::{DiagnosticManifest, PlanAudit};
+
+/// Capabilities are selected by the host's closed adapter registry, never by a peer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DiagnosticProfile {
+    #[cfg(test)]
+    InertFixture,
+    C,
+    Cpp,
+    Rust,
+    Ty,
+    TypeScript,
+    Go,
+    Swift,
+    Minimal,
+}
+impl DiagnosticProfile {
+    pub(crate) const fn clang(self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::InertFixture => true,
+            _ => self.requires_headers(),
+        }
+    }
+    pub(crate) const fn requires_headers(self) -> bool {
+        matches!(self, Self::C | Self::Cpp)
+    }
+    pub(crate) const fn empty(self) -> Option<&'static str> {
+        if matches!(self, Self::Rust) {
+            Some("/opt/oms/diagnostics/rust-analyzer/2026-12-21/standalone/lib.rs")
+        } else {
+            None
+        }
+    }
+    fn permits(self, key: &str, value: &str) -> bool {
+        match self {
+            Self::Rust | Self::Ty => (key, value) == ("RAYON_NUM_THREADS", "2"),
+            Self::TypeScript | Self::Go => {
+                matches!((key, value), ("GOMAXPROCS", "2") | ("GOMEMLIMIT", "192MiB"))
+            }
+            // Both names point to the *same* read-only virtual root that the
+            // backend already provides. Neither resolves to a user's directory.
+            Self::Swift => {
+                matches!(key, "HOME" | "XDG_CACHE_HOME") && value == "/__oms_c_lsp_buffers"
+            }
+            #[cfg(test)]
+            Self::InertFixture => false,
+            Self::C | Self::Cpp | Self::Minimal => false,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) struct DiagnosticAssets<'a> {
+    pub(crate) clang_resource_dir: Option<&'a Path>,
+    pub(crate) cpp_includes: &'a [std::path::PathBuf],
+    pub(crate) profile: DiagnosticProfile,
+    pub(crate) files: &'static [&'static str],
+    pub(crate) env: &'static [(&'static str, &'static str)],
+}
+impl DiagnosticAssets<'_> {
+    #[cfg(test)]
+    pub(crate) const CLANG: Self = Self {
+        clang_resource_dir: None,
+        cpp_includes: &[],
+        profile: DiagnosticProfile::InertFixture,
+        files: &[],
+        env: &[],
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn validate(&self) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(
+            self.profile.requires_headers() == self.clang_resource_dir.is_some(),
+            "compiler resource inventory unavailable"
+        );
+        #[cfg(target_os = "macos")]
+        anyhow::ensure!(
+            self.clang_resource_dir.is_none(),
+            "unexpected Linux compiler resource selection"
+        );
+        anyhow::ensure!(
+            self.cpp_includes.len() <= 2
+                && (self.profile == DiagnosticProfile::Cpp || self.cpp_includes.is_empty()),
+            "invalid C++ standard library selection"
+        );
+        anyhow::ensure!(
+            self.files.len() <= 384 && self.env.len() <= 2,
+            "adapter resource limit"
+        );
+        anyhow::ensure!(
+            self.profile
+                .empty()
+                .is_none_or(|path| self.files.contains(&path)),
+            "missing detached crate anchor"
+        );
+        for &path in self.files {
+            let p = Path::new(path);
+            anyhow::ensure!(
+                p.is_absolute()
+                    && p.components().all(|c| matches!(
+                        c,
+                        std::path::Component::RootDir | std::path::Component::Normal(_)
+                    ))
+                    && path.len() <= 1024,
+                "invalid adapter resource"
+            );
+        }
+        for &(key, value) in self.env {
+            anyhow::ensure!(
+                self.profile.permits(key, value),
+                "unsupported adapter environment"
+            );
+        }
+        Ok(())
+    }
+}
+/// Installed LLVM resource selection is a host inventory operation only. The
+/// returned path will be checked again against the actual sealed file plan.
+#[cfg(target_os = "linux")]
+pub(crate) fn installed_clang_resource_dir(
+    root: &Path,
+    program: &Path,
+    audit: &PlanAudit<'_>,
+) -> anyhow::Result<std::path::PathBuf> {
+    audit.check()?;
+    let home = dirs::home_dir().and_then(|p| p.canonicalize().ok());
+    let home = confined_credential_home(home.as_deref())?;
+    let secrets = Policy::planning(root).secret_paths(Some(home));
+    anyhow::ensure!(
+        root.parent().is_some()
+            && root.canonicalize()? == root
+            && root.is_dir()
+            && program.canonicalize()? == program
+            && diagnostic_resource_allowed(root, program, &secrets)
+            && !secrets.iter().any(|s| {
+                let secret = crate::policy::name_folded(s);
+                let workspace = crate::policy::name_folded(root);
+                secret.starts_with(&workspace) || workspace.starts_with(&secret)
+            }),
+        "invalid compiler inventory origin"
+    );
+    linux::installed_clang_resource_dir(root, program, &secrets, audit)
 }
 
 /// Private, read-only diagnostics namespace: never fall back to shell/MCP's
 /// broader OS access or to an unconfined process when a backend is missing.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn diagnostic_command(root: &Path, program: &Path) -> anyhow::Result<DiagnosticCommand> {
+    diagnostic_command_for(root, program, DiagnosticAssets::CLANG, &PlanAudit::NOOP)
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn diagnostic_command_for(
+    root: &Path,
+    program: &Path,
+    assets: DiagnosticAssets<'_>,
+    audit: &PlanAudit<'_>,
+) -> anyhow::Result<DiagnosticCommand> {
     use anyhow::ensure;
     use std::os::unix::fs::MetadataExt as _;
+    audit.check()?;
+    assets.validate()?;
+    audit.record(program)?;
     let executable = program.metadata()?;
     ensure!(
-        executable.is_file() && executable.nlink() == 1 && executable.mode() & 0o111 != 0,
+        executable.is_file()
+            && effective_executable(program)
+            && executable.nlink() == 1
+            && executable.mode() & 0o111 != 0
+            && executable.mode() & 0o6000 == 0,
         "expected a single-link installed executable"
     );
     let home = dirs::home_dir().and_then(|p| p.canonicalize().ok());
@@ -216,13 +390,13 @@ pub(crate) fn diagnostic_command(root: &Path, program: &Path) -> anyhow::Result<
     );
     #[cfg(target_os = "linux")]
     {
-        let mut cmd = linux::diagnostic_command(root, program, &secrets)?;
+        let mut cmd = linux::diagnostic_command_for(root, program, &secrets, assets, audit)?;
         cmd.current_dir("/").env_clear();
         detach_from_terminal(&mut cmd);
         Ok(cmd)
     }
     #[cfg(target_os = "macos")]
-    macos::diagnostic_command(root, program, &secrets)
+    macos::diagnostic_command(root, program, &secrets, assets, audit)
 }
 
 /// Install a harmless private fixture with a single inode name. Some Linux
@@ -280,9 +454,20 @@ pub(crate) fn trusted_compiler_resource(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     path.is_absolute()
         && path.canonicalize().is_ok_and(|actual| {
-            actual
-                .ancestors()
-                .all(|p| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0))
+            actual.ancestors().all(|p| {
+                std::fs::symlink_metadata(p).is_ok_and(|m| {
+                    m.uid() == 0 && m.mode() & 0o022 == 0 && {
+                        #[cfg(target_os = "macos")]
+                        {
+                            diagnostic_access::mac_controlled(p, &m)
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            true
+                        }
+                    }
+                })
+            })
         })
 }
 

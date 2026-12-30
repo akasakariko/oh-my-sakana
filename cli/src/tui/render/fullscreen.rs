@@ -17,6 +17,7 @@ pub(in crate::tui) fn draw_fullscreen(app: &mut App, frame: &mut Frame<'_>) {
         return;
     }
 
+    app.present_diagnostic_offer((width, height));
     let tail_height = app.fullscreen_tail_height(width, height);
     let chat = height.saturating_sub(tail_height);
     for (y, (original, selected)) in app.selection_frame(width, chat).enumerate() {

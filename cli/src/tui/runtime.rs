@@ -13,7 +13,7 @@ use crossterm::event::Event as CtEvent;
 use sakanacode_core::client::{LlmClient, LlmError};
 use sakanacode_core::protocol::Event;
 use sakanacode_core::providers::Quota;
-use sakanacode_core::session::client::{Conversation, EventDetails};
+use sakanacode_core::session::client::{Conversation, LiveEventAnnotations};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
 use tokio::sync::{mpsc, oneshot};
@@ -37,6 +37,9 @@ use crate::mcp_admission::{McpAdmission, PolicyDenial};
 use crate::spawn::{self, ClientSettings};
 
 mod fixed_login;
+
+type ExplicitShell =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, Option<i32>)>> + Send>>;
 
 /// Owns the terminal and the current conversation for the session loop.
 struct Runtime {
@@ -66,7 +69,9 @@ struct Runtime {
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
     // Owned/polled here, not spawned: dropping it closes only this transport.
+    explicit_shell: Option<ExplicitShell>,
     side_request: Option<sakanacode_core::session::side_question::SideRequest>,
+    advisor_request: Option<sakanacode_core::session::advisor::ReviewRequest>,
     /// Live background `/swarm` handle (structured event stream + stop + corrections).
     swarm_handle: Option<sakanacode_core::swarm::SwarmHandle>,
     builtin_broker: Option<sakanacode_core::swarm::BuiltinProjectBrokerHost>,
@@ -145,7 +150,13 @@ enum InputDrain {
     Continue,
 }
 
-fn fold_core_event(app: &mut App, convo: &Conversation, event: Event, details: EventDetails) {
+fn fold_core_event(
+    app: &mut App,
+    convo: &Conversation,
+    event: Event,
+    annotations: LiveEventAnnotations,
+) {
+    let details = annotations.details;
     // Match the checklist snap to this completion without losing the
     // independently supplied tool-interruption metadata. A cancelled
     // completion must not update the checklist.
@@ -155,7 +166,36 @@ fn fold_core_event(app: &mut App, convo: &Conversation, event: Event, details: E
     ) {
         app.on_task_checklist_update(&event.id, steps);
     }
-    app.on_core_event_with_details(event, details);
+    // Only a real native job can attest the monitored process exit. Middleware
+    // failures, replay, blocked or unknown invocations must not arm a review.
+    let observed = match &event.msg {
+        sakanacode_core::protocol::EventMsg::ToolCallEnd { exit_code, .. }
+            if app.advisor_watching() && details.interruption.is_none() =>
+        {
+            advisor_observed_status(
+                details
+                    .shell_job_id
+                    .and_then(|id| convo.shell_job_status(id)),
+                *exit_code,
+            )
+        }
+        _ => None,
+    };
+    app.on_live_core_event(event, annotations, observed);
+}
+
+pub(super) fn advisor_observed_status(
+    status: Option<sakanacode_core::session::ShellJobStatus>,
+    reported: Option<i32>,
+) -> Option<i32> {
+    match status {
+        Some(sakanacode_core::session::ShellJobStatus::ProcessStatus(code))
+            if (0..=125).contains(&code) && Some(code) == reported =>
+        {
+            Some(code)
+        }
+        _ => None,
+    }
 }
 
 async fn drain_after_input(
@@ -173,7 +213,7 @@ async fn drain_after_input(
     for _ in 0..64 {
         tokio::select! {
             biased;
-            maybe_core = convo.next_event_with_details() => match maybe_core {
+            maybe_core = convo.next_event_with_annotations() => match maybe_core {
                 Some((event, details)) => fold_core_event(app, convo, event, details),
                 None => return InputDrain::ConversationClosed,
             },
@@ -213,6 +253,8 @@ fn retires_swarm(request: &Request) -> bool {
         | Request::Edit(_)
         | Request::ShellJobs(_)
         | Request::ShellJobStatus(_)
+        | Request::Advisor(_)
+        | Request::ExplicitShell(_)
         | Request::SideQuestion(..)
         | Request::McpStatus
         // This check is read-only. A subsequent binding change retires the swarm.
@@ -697,6 +739,19 @@ async fn hand_off_approved(
     app.implement_plan(plan, fresh);
 }
 
+fn explicit_shell_cancel_key(event: &CtEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    let CtEvent::Key(key) = event else {
+        return false;
+    };
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+    let key = super::app::control_key(*key);
+    key.code == KeyCode::Esc
+        || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
@@ -834,10 +889,46 @@ impl Runtime {
         }
     }
 
+    /// Input accumulated while the command owned the terminal cannot
+    /// authorize sharing or become an ordinary draft on settlement.
+    fn discard_explicit_shell_input(&mut self) -> bool {
+        self.input.pause();
+        let mut cancel = false;
+        while let Ok(event) = self.term_rx.try_recv() {
+            cancel |= explicit_shell_cancel_key(&event);
+        }
+        // The parked input producer can still have an already-buffered
+        // terminal event below its channel boundary. Consume that backlog
+        // while we exclusively own the reader, with a fail-closed bound.
+        const MAX_BACKEND_EVENTS: usize = 128;
+        let mut drained = false;
+        for _ in 0..MAX_BACKEND_EVENTS {
+            match crossterm::event::poll(Duration::ZERO) {
+                Ok(false) => {
+                    drained = true;
+                    break;
+                }
+                Ok(true) => match crossterm::event::read() {
+                    Ok(event) => cancel |= explicit_shell_cancel_key(&event),
+                    Err(_) => break,
+                },
+                Err(_) => break,
+            }
+        }
+        // On overflow or read error, do not install a shareable result.
+        cancel |= !drained;
+        self.input.resume();
+        self.refresh_size();
+        cancel
+    }
+
     /// Wait for the next event and fold it; then drain whatever the core has
     /// already queued, so a token burst costs ONE repaint instead of one per
     /// token (the flood shows as tearing mid-stream).
     async fn pump(&mut self) -> Flow {
+        if !self.app.advisor_running() {
+            self.advisor_request = None;
+        }
         if !self.app.waiting_for_side_answer() {
             self.side_request = None;
         }
@@ -857,6 +948,14 @@ impl Runtime {
             () = self.app.finish_auto_copy(), if copy_active => {},
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
+                    if self.explicit_shell.is_some() && !matches!(ev, CtEvent::Resize(..)) {
+                        if explicit_shell_cancel_key(&ev) {
+                            self.explicit_shell = None;
+                            self.discard_explicit_shell_input();
+                            self.app.shell_cancelled();
+                        }
+                        return Flow::Continue;
+                    }
                     if self.fixed_login_probe.is_some() && fixed_login::retires_on_input(&ev) {
                         self.retire_fixed_login_probe();
                     }
@@ -891,7 +990,7 @@ impl Runtime {
                 }
                 None => return Flow::Quit, // input thread ended
             },
-            maybe_core = self.convo.next_event_with_details() => match maybe_core {
+            maybe_core = self.convo.next_event_with_annotations() => match maybe_core {
                 Some((ev, details)) => {
                     self.retire_fixed_login_probe();
                     self.app.set_ext_cmds(self.convo.ext_cmds());
@@ -900,7 +999,7 @@ impl Runtime {
                 None => return Flow::Quit, // session gone
             },
             changed = async { self.models_rx.as_mut().expect("guarded").recv().await },
-                if self.models_rx.is_some() =>
+                if self.models_rx.is_some() && self.explicit_shell.is_none() =>
             {
                 if let Some(changed) = changed {
                     self.app.catalog_arrived(&changed);
@@ -913,6 +1012,21 @@ impl Runtime {
                 self.startup_update = None;
                 if let Ok(version) = version {
                     self.app.offer_update(version, self.size);
+                }
+            },
+            answer = async { self.advisor_request.as_mut().expect("guarded").await },
+                if self.advisor_request.is_some() => {
+                self.advisor_request = None;
+                self.app.advisor_finished(Some(answer));
+            },
+            result = async { self.explicit_shell.as_mut().expect("guarded").await },
+                if self.explicit_shell.is_some() => {
+                self.explicit_shell = None;
+                if self.discard_explicit_shell_input() {
+                    self.app.shell_cancelled();
+                    self.app.note("· The runner settled at cancellation; no result was shared.".into());
+                } else {
+                    self.app.shell_result(result);
                 }
             },
             answer = async { self.side_request.as_mut().expect("guarded").await },
@@ -1028,7 +1142,7 @@ impl Runtime {
         self.drain_core_events().await
     }
 
-    /// Each `next_event_with_details()` poll acts as a try-recv — the ready() arm wins as
+    /// Each `next_event_with_annotations()` poll acts as a try-recv — the ready() arm wins as
     /// soon as the queue is empty, and the batch is folded into one repaint
     /// at the loop top.
     async fn drain_core_events(&mut self) -> Flow {
@@ -1136,6 +1250,19 @@ impl Runtime {
     async fn handle(&mut self, request: Request) -> Result<()> {
         // Requests may transfer the terminal or change session ownership.
         self.app.cancel_auto_copy().await?;
+        // This local action does not retire an unrelated background run.
+        // Confirm the live runtime can accept it before consuming the draft.
+        if let Request::ExplicitShell(command) = request {
+            let available = self.fullscreen.is_some()
+                && self.explicit_shell.is_none()
+                && self.swarm_handle.is_none();
+            if self.app.admit_explicit_shell(&command, available) {
+                self.explicit_shell = Some(Box::pin(self.convo.explicit_shell(command)));
+                self.app
+                    .note("· Running local command. Esc or Ctrl+C stops it.".into());
+            }
+            return Ok(());
+        }
         if let Request::SwarmCorrection(key) = &request {
             // Settle rejected corrections before the generic retirement
             // guard can discard the Request without restoring the draft.
@@ -1189,12 +1316,39 @@ impl Runtime {
         } else if self.swarm_is_retiring() {
             self.app
                 .note("· Waiting for /swarm to stop. This action wasn't run.".into());
+            if matches!(&request, Request::Advisor(_)) {
+                // The generic refusal must settle the review already admitted
+                // by the app. Its call budget remains spent, with no dispatch.
+                self.app.advisor_finished(None);
+            }
             return Ok(());
         }
         match request {
             // A permission-mode change or a `/model` pick: rebuild the
             // conversation, keeping the session id so the transcript context
             // carries over.
+            Request::Advisor(request) => {
+                if self.app.advisor_running() {
+                    let (route, packet, shared) = *request;
+                    let mut settings = self.app.client_settings();
+                    settings.model = route.model;
+                    settings.effort = None;
+                    settings.web_search = false;
+                    self.advisor_request = settings.client("oms").ok().and_then(|client| {
+                        self.convo.advisor_review(
+                            &route.source,
+                            &route.target,
+                            client,
+                            packet,
+                            shared,
+                        )
+                    });
+                    if self.advisor_request.is_none() {
+                        self.app.advisor_finished(None);
+                    }
+                }
+            }
+            Request::ExplicitShell(_) => unreachable!("handled above"),
             Request::SideQuestion(question, activity) => {
                 // A main event (e.g. a plan decision) can supersede the panel
                 // while we drain events. Never start an invisible request.
@@ -2920,7 +3074,9 @@ pub(crate) async fn run(
         painted_update: None,
         mcp_status_watch: McpStatusWatch::default(),
         quota_rx: None,
+        explicit_shell: None,
         side_request: None,
+        advisor_request: None,
         swarm_handle: None,
         builtin_broker: None,
         pending_builtin: None,
@@ -2958,6 +3114,39 @@ pub(crate) async fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_shell_cancel_recognizes_the_ordinary_ctrl_bracket_alias() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        let event = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        assert!(super::explicit_shell_cancel_key(&event(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        )));
+        assert!(super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('['),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('['),
+            KeyModifiers::NONE
+        )));
+        assert!(!super::explicit_shell_cancel_key(&event(
+            KeyCode::Char('['),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )));
+        assert!(!super::explicit_shell_cancel_key(&Event::Key(
+            KeyEvent::new_with_kind(
+                KeyCode::Char('['),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Release
+            )
+        )));
+    }
+
     use super::*;
 
     fn revocation_fixture_pair(cwd: &std::path::Path) -> (App, Conversation) {
@@ -3099,7 +3288,7 @@ mod tests {
             ScratchReview::Shown {
                 decision: Ok(ScratchDecision::CoreChanged(
                     core_update,
-                    EventDetails::default()
+                    LiveEventAnnotations::default()
                 )),
                 restored: Err(std::io::ErrorKind::BrokenPipe.into()),
             },
@@ -3525,7 +3714,7 @@ mod tests {
         let id = convo.submitter().compact();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                let (event, details) = convo.next_event_with_details().await.unwrap();
+                let (event, details) = convo.next_event_with_annotations().await.unwrap();
                 if event.id == id && event.msg == EventMsg::TurnStarted {
                     fold_core_event(&mut app, &convo, event, details);
                     break;

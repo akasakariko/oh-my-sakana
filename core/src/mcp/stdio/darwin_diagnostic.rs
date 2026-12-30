@@ -13,8 +13,12 @@ use tokio::net::unix::pipe::{Receiver, Sender};
 use super::{ChildGuard, Owner, ServerIo};
 use crate::sandbox::DiagnosticCommand;
 
-pub(super) fn launch(plan: &DiagnosticCommand, args: &[String]) -> Result<ServerIo> {
-    launch_with_stderr(plan, args, None)
+pub(super) fn launch(
+    plan: &DiagnosticCommand,
+    args: &[String],
+    authorize: &dyn Fn() -> Result<()>,
+) -> Result<ServerIo> {
+    launch_with_stderr(plan, args, None, authorize)
 }
 
 /// Keep the same executable, profile and descriptor admission as production.
@@ -27,7 +31,7 @@ pub(super) fn launch_cat_fixture(plan: &DiagnosticCommand) -> Result<(ServerIo, 
     );
     let (read, write) = io::pipe()?;
     let read = Receiver::from_owned_fd(read.into())?;
-    let io = launch_with_stderr(plan, &[], Some(&write))?;
+    let io = launch_with_stderr(plan, &[], Some(&write), &|| Ok(()))?;
     Ok((io, read))
 }
 
@@ -35,6 +39,7 @@ fn launch_with_stderr(
     plan: &DiagnosticCommand,
     args: &[String],
     fixture_stderr: Option<&io::PipeWriter>,
+    authorize: &dyn Fn() -> Result<()>,
 ) -> Result<ServerIo> {
     let (read, input) = io::pipe()?;
     let (output, write) = io::pipe()?;
@@ -75,11 +80,19 @@ fn launch_with_stderr(
             CString::new(value)
         })
         .transpose()?;
-    let envp = [
-        sdk.as_ref()
-            .map_or(ptr::null_mut(), |s| s.as_ptr().cast_mut()),
-        ptr::null_mut(),
-    ];
+    let mut env: Vec<_> = plan
+        .env
+        .iter()
+        .map(|(k, v)| CString::new(format!("{k}={v}")))
+        .collect::<Result<_, _>>()?;
+    if let Some(sdk) = sdk {
+        env.push(sdk);
+    }
+    let envp: Vec<_> = env
+        .iter()
+        .map(|s| s.as_ptr().cast_mut())
+        .chain(std::iter::once(ptr::null_mut()))
+        .collect();
     let cwd = CString::new(plan.cwd.as_os_str().as_bytes())?;
     let actions = pipe_actions(&cwd, &read, &write, fixture_stderr)?;
     // SAFETY: these APIs run in the parent. Owned fds, C strings, opaque
@@ -105,6 +118,7 @@ fn launch_with_stderr(
             flags as libc::c_short,
         ))?;
         let mut pid = 0;
+        authorize()?;
         status(libc::posix_spawn(
             &mut pid,
             argv[0].as_ptr(),

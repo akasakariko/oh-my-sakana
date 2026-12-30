@@ -14,6 +14,7 @@
 //!   show-license       → print the license texts to stdout.
 //!   --engine <engine>  → agent loop: `builtin` or a Wasm engine manifest.
 
+mod acp;
 mod cli;
 mod doctor;
 mod headless;
@@ -41,7 +42,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use sakanacode_core::client::{LlmError, DEFAULT_MODEL};
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
@@ -82,6 +83,13 @@ fn main() -> Result<()> {
     }
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
+    if let Some(Command::Acp { experimental }) = args.command {
+        anyhow::ensure!(
+            experimental,
+            "ACP transport preview requires --experimental"
+        );
+        return ignore_broken_pipe(acp::run()).map_err(Into::into);
+    }
     if let Err(error) = headless_swarm_preflight(&args) {
         if args.json {
             println!("{}", headless::startup_failure(&error));
@@ -154,11 +162,6 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    // The dedicated native swarm route is deliberately memory-only. Even a
-    // global log must not create or append anything before exact approval.
-    if !matches!(args.command, Some(Command::Swarm(_))) {
-        logger::init();
-    }
     let json_exec = args.json
         && (args.prompt.is_some()
             || matches!(args.command, Some(Command::Exec { .. } | Command::Swarm(_))));
@@ -181,17 +184,24 @@ fn headless_swarm_preflight(args: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the directory itself (including directory links), not just its spelling.
+fn workspace_dir(selected: Option<&Path>) -> Result<PathBuf> {
+    let path = selected.unwrap_or_else(|| Path::new("."));
+    // On Windows, return an ordinary DOS path when it represents the exact
+    // same file. Keep a verbatim path when stripping its prefix would change it.
+    dunce::canonicalize(path)
+        .and_then(|root| std::fs::read_dir(&root).map(|_| root))
+        .with_context(|| format!("cannot use workspace {}", path.display()))
+}
+
 async fn run(args: Cli) -> Result<()> {
     headless_swarm_preflight(&args)?;
-    // `-C/--cwd`: the workspace subcommands report on (and, later, the
-    // directory the agent's tools run in). Defaults to the process cwd.
-    let cwd = args
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    // Absolute, once: the sandbox changes root before it enters the folder,
-    // where a relative `-C project` would name `/project`.
-    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+    let cwd = workspace_dir(args.cwd.as_deref())?;
+    // The dedicated native swarm route is deliberately memory-only. Even a
+    // global log must not create or append anything before exact approval.
+    if !matches!(args.command, Some(Command::Swarm(_))) {
+        logger::init();
+    }
     if let Some(Command::Swarm(swarm_args)) = &args.command {
         // No ordinary session resolution, model-catalog fetch, plugin or
         // credential activity before the separate trusted headless route.
@@ -342,6 +352,7 @@ async fn run(args: Cli) -> Result<()> {
         }
         Some(
             Command::Update { .. }
+            | Command::Acp { .. }
             | Command::Install
             | Command::Mcp { .. }
             | Command::Notes { .. }

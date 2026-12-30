@@ -4,6 +4,7 @@
 //! owns the submission sender and event receiver, and spawns the
 //! `engine.main_loop`.
 
+pub mod advisor;
 pub mod client;
 pub(crate) mod code_state;
 mod error;
@@ -38,7 +39,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use self::client::EventDetails;
+use self::client::{EventDetails, LiveEventAnnotations};
 use crate::agent::{AgentState, MailType};
 use crate::client::message::{
     HistoricalShellReturn, Message, Reply, ShellProcessObservation, ToolExchange,
@@ -2131,12 +2132,14 @@ impl Session {
         &'a self,
         name: &str,
         turn: &mut ToolTurn,
+        cancel: &CancellationToken,
     ) -> Option<(&'a crate::lsp::Diagnostics, crate::lsp::Observer)> {
         if self.is_subagent || !matches!(name, "write_file" | "edit_file" | "apply_patch") {
             return None;
         }
         let lsp = self.lsp.as_ref()?;
-        let observer = lsp.observer()?;
+        let mut observer = lsp.observer()?;
+        observer.set_cancel(cancel);
         turn.lsp_edits = Some(observer.clone());
         Some((lsp, observer))
     }
@@ -2159,7 +2162,7 @@ impl Session {
         });
         let mut gate = self.gate_tool(id, &mut call).await;
 
-        let mut details = self.emit_tool_begin(id, &call);
+        let mut annotations = LiveEventAnnotations::from(self.emit_tool_begin(id, &call));
         // The model must see the outcome paired with the call it actually made,
         // not a different command substituted by a gate.
         let shell_return = unchanged_shell_capture(requested_shell, &call);
@@ -2177,15 +2180,16 @@ impl Session {
             (output, exit_code, Vec::new())
         } else {
             let mut prior_edits = Vec::new();
-            let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
+            let mut turn = ToolTurn::new(self, id, &call.id, annotations.details.shell_job_id);
             turn.code_call.clone_from(&code_call);
             gate.bind_turn(&mut turn, shell_return.as_ref());
             let (result, dispatch_ok) = self
-                .dispatch_gated_tool(&call, turn, cancel, &mut details, &mut prior_edits)
+                .dispatch_gated_tool(&call, turn, cancel, &mut annotations, &mut prior_edits)
                 .await;
             let mut output = result.output;
             let mut exit_code = result.exit_code;
-            disposition = ToolRunDisposition::from_dispatch(dispatch_ok, details.interruption);
+            disposition =
+                ToolRunDisposition::from_dispatch(dispatch_ok, annotations.details.interruption);
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
             // dropped and the model is told in-band.
@@ -2220,7 +2224,7 @@ impl Session {
                         *output = message;
                         cap_tool_output(output, max_bytes);
                         exit_code = code;
-                        details.interruption = interruption;
+                        annotations.details.interruption = interruption;
                         disposition = ToolRunDisposition::from_dispatch(false, interruption);
                         true
                     },
@@ -2254,10 +2258,10 @@ impl Session {
 
         let mut result = Message::tool_result(call.id, &output);
         result.exit_code = exit_code;
-        result.tool_interruption = details.interruption;
+        result.tool_interruption = annotations.details.interruption;
         result.historical_shell_return = historical_shell_return;
         result.observed_native_read = observed_native_read;
-        self.emit_and_record_tool_result(id, result, details, media);
+        self.emit_and_record_tool_result(id, result, annotations, media, cancel);
         Ok((output, exit_code, disposition))
     }
 
@@ -2268,10 +2272,10 @@ impl Session {
         call: &ToolCall,
         mut turn: ToolTurn,
         cancel: &CancellationToken,
-        details: &mut EventDetails,
+        details: &mut LiveEventAnnotations,
         prior_edits: &mut Vec<&'static str>,
     ) -> (DispatchedOutput, bool) {
-        let feedback = self.bind_edit_diagnostics(&call.function.name, &mut turn);
+        let feedback = self.bind_edit_diagnostics(&call.function.name, &mut turn, cancel);
         match self
             .agent_state()
             .dispatch_in_turn(
@@ -2287,16 +2291,18 @@ impl Session {
                 if let Some((lsp, edits)) =
                     feedback.filter(|_| result.exit_code.is_none_or(|code| code == 0))
                 {
-                    result
-                        .output
-                        .push_str(&lsp.report(&edits, self.agent_state.policy(), cancel).await);
+                    let (report, notices) = lsp
+                        .report_with_notices(&edits, self.agent_state.policy(), cancel)
+                        .await;
+                    result.output.push_str(&report);
+                    details.diagnostic_servers_missing = notices;
                 }
                 (result, true)
             }
             Err(e) => {
                 let (output, exit_code, interruption) =
                     tool_dispatch_failure(&e, self.tool_output_max_bytes(), prior_edits);
-                details.interruption = interruption;
+                details.details.interruption = interruption;
                 let mut result = DispatchedOutput::text(output);
                 result.exit_code = exit_code;
                 (result, false)
@@ -2340,9 +2346,11 @@ impl Session {
         &self,
         id: &str,
         result: Message,
-        details: EventDetails,
+        mut annotations: LiveEventAnnotations,
         media: Vec<ToolOutputImage>,
+        cancel: &CancellationToken,
     ) {
+        annotations.retain_successful_offers(cancel, result.exit_code);
         let call_id = result
             .tool_call_id
             .as_deref()
@@ -2358,7 +2366,7 @@ impl Session {
             .map(|attachment| attachment.data_url.clone())
             .collect();
 
-        self.agent_state.emit_with_details(
+        self.agent_state.emit_with_annotations(
             id,
             EventMsg::ToolCallEnd {
                 call_id: call_id.to_owned(),
@@ -2366,7 +2374,7 @@ impl Session {
                 exit_code: result.exit_code,
                 images: image_urls,
             },
-            details,
+            annotations,
         );
         self.record(result);
         // The wire tool result is text-only (see `Message::to_response_items`),
@@ -4153,7 +4161,13 @@ mod tests {
             Some(ShellJobStatus::Cancelled)
         );
         let events = std::iter::from_fn(|| event_rx.try_recv().ok())
-            .map(|(event, details)| (event.msg, details.interruption, details.shell_job_id))
+            .map(|(event, details)| {
+                (
+                    event.msg,
+                    details.details.interruption,
+                    details.details.shell_job_id,
+                )
+            })
             .collect::<Vec<_>>();
         assert!(matches!(
             events.as_slice(),
@@ -4218,7 +4232,7 @@ mod tests {
         let id = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|(event, details)| {
                 matches!(event.msg, EventMsg::ToolCallEnd { .. })
-                    .then_some(details.shell_job_id)
+                    .then_some(details.details.shell_job_id)
                     .flatten()
             })
             .expect("live native shell ID");

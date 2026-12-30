@@ -6,11 +6,13 @@
 //! folding in `events`, painting in `transcript`/`chrome`, permission modes
 //! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`.
 
+pub(in crate::tui) mod advisor;
 mod btw;
 mod checklist;
 mod chrome;
 mod clipboard;
 mod composer;
+mod diagnostic_install;
 mod diff;
 mod events;
 mod feedback;
@@ -37,6 +39,7 @@ mod tool;
 mod tool_view;
 mod transcript;
 mod usage;
+mod verbosity;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,6 +58,7 @@ use crate::cli::PermissionMode;
 use crate::spawn::ClientSettings;
 use chrome::cwd_label;
 use composer::Composer;
+pub(super) use keys::control_key;
 use modal::Modal;
 pub use transcript::Block;
 
@@ -136,6 +140,8 @@ pub enum Request {
     Login {
         renew: bool,
     },
+    /// One command explicitly typed in the ordinary fullscreen composer.
+    ExplicitShell(String),
     /// Inspect native foreground shells, or stop exactly one without cancelling the turn.
     ShellJobs(Option<u64>),
     /// Query a single local job without affecting it.
@@ -146,6 +152,13 @@ pub enum Request {
     SideQuestion(
         String,
         Vec<sakanacode_core::session::side_question::VisibleActivity>,
+    ),
+    Advisor(
+        Box<(
+            advisor::Route,
+            sakanacode_core::session::advisor::Packet,
+            bool,
+        )>,
     ),
     /// Retry ChatGPT discovery for the current /effort command.
     RefreshEffort(String),
@@ -215,6 +228,8 @@ pub struct App {
     // ── committed transcript ──
     transcript: transcript::Transcript,
     fullscreen: Option<scrollback::Scrollback>,
+    shell_confirmation: Option<String>,
+    pending_explicit_shell: Option<String>,
     selection: selection::Selection,
     auto_copy: Option<clipboard::AutoCopy>,
     prompt_mouse: prompt_mouse::PromptMouse,
@@ -308,6 +323,7 @@ pub struct App {
     /// Offer the other confined mode on the next intentional shortcut.
     plan_bind_refused: bool,
     checklist: checklist::Checklist,
+    advisor: advisor::Advisor,
 
     // ── lifecycle ──
     pub should_quit: bool,
@@ -328,13 +344,16 @@ pub struct App {
     /// What a command just did, shown on the words line at rest (`/copy`).
     /// Any key clears it, so it never reaches the transcript.
     transient_note: Option<&'static str>,
+    /// Explicit fullscreen detail feedback until the next key or paste.
+    verbosity_hint: Option<&'static str>,
     /// Selected row in the slash palette (only meaningful while it is open).
     palette_selected: usize,
-    /// Additional slash commands published by this conversation's middleware.
-    ext_cmds: Vec<ExtCmd>,
+    /// Layout-local built-ins and this conversation's middleware commands.
+    commands: slash::Commands,
     /// The bottom modal (`/usage`, `/status`, `/help`, `/model`). While open it owns
     /// the keyboard and paints in place of the composer and status line.
     modal: Option<Modal>,
+    diagnostic_offers: diagnostic_install::Offers,
     /// The Ctrl+O tool call view. While open it owns the keyboard and the
     /// whole screen (see [`tool_view`]).
     tool_view: Option<tool_view::ToolView>,
@@ -424,6 +443,8 @@ impl App {
             cwd,
             transcript: transcript::Transcript::new(),
             fullscreen: None,
+            shell_confirmation: None,
+            pending_explicit_shell: None,
             selection: selection::Selection::default(),
             auto_copy: None,
             prompt_mouse: prompt_mouse::PromptMouse::default(),
@@ -441,6 +462,7 @@ impl App {
             skip_plan_once: false,
             plan_bind_refused: false,
             checklist: Default::default(),
+            advisor: Default::default(),
             should_quit: false,
             exit_armed: false,
             clear_armed: false,
@@ -448,9 +470,11 @@ impl App {
             swap_armed: false,
             ctrl_d_armed: false,
             transient_note: None,
+            verbosity_hint: None,
             palette_selected: 0,
-            ext_cmds: Vec::new(),
+            commands: Default::default(),
             modal: None,
+            diagnostic_offers: Default::default(),
             tool_view: None,
             swarm: Default::default(),
             swarm_attached: None,
@@ -656,7 +680,7 @@ impl App {
         if self
             .modal
             .as_ref()
-            .is_some_and(|m| !m.update_fits(width, height.saturating_sub(Self::ACTIVITY_ROWS)))
+            .is_some_and(|m| !m.offer_fits(width, height.saturating_sub(Self::ACTIVITY_ROWS)))
         {
             self.modal = None;
         }
@@ -771,6 +795,7 @@ impl App {
 
     /// Point the app at the submitter of a freshly respawned session.
     pub fn restore_settings(&mut self, settings: ClientSettings) {
+        self.advisor.reset_binding();
         if self.model != settings.model {
             self.context_status = None;
             self.footer_totals = None;
@@ -796,7 +821,11 @@ impl App {
     }
 
     pub fn rebind(&mut self, submitter: Submitter) {
+        // A queued observation belongs to the old binding, even if the same
+        // session ID survives a policy or model change. Retain only seen IDs.
+        self.clear_pending_diagnostic_offers();
         self.dismiss_side_question();
+        self.advisor.reset_binding();
         if matches!(
             self.modal.as_ref().map(|m| &m.panel),
             Some(modal::Panel::SwarmGuide(_))
@@ -812,32 +841,43 @@ impl App {
         self.ctrl_d_armed = false;
         self.steering.clear();
         self.submitter = submitter;
-        self.ext_cmds.clear();
+        self.commands.extensions.clear();
         // The new session inherits no continuation from the old one.
         self.continuation_pending = None;
     }
 
     /// Replace the middleware commands offered by the current conversation.
     pub fn set_ext_cmds(&mut self, ext_cmds: Vec<ExtCmd>) {
-        let unchanged = self.ext_cmds.len() == ext_cmds.len()
-            && self.ext_cmds.iter().zip(&ext_cmds).all(|(current, next)| {
-                current.module_id == next.module_id
-                    && current.name == next.name
-                    && current.descriptions == next.descriptions
-            });
+        let unchanged = self.commands.extensions.len() == ext_cmds.len()
+            && self
+                .commands
+                .extensions
+                .iter()
+                .zip(&ext_cmds)
+                .all(|(current, next)| {
+                    current.module_id == next.module_id
+                        && current.name == next.name
+                        && current.descriptions == next.descriptions
+                });
         if !unchanged {
-            self.ext_cmds = ext_cmds;
+            self.commands.extensions = ext_cmds;
         }
     }
 
     /// Point the app at a fresh session id (`/clear` starts a new chat).
     pub fn set_session_id(&mut self, id: String) {
+        self.shell_confirmation = None;
+        self.pending_explicit_shell = None;
         if self.session_id != id {
+            self.clear_pending_diagnostic_offers();
+            self.verbosity_hint = None;
+            self.transcript.set_tool_detail(Default::default());
             self.reset_swarm_for_session_switch();
         }
         self.skip_plan_once = false;
         self.plan_bind_refused = false;
         self.dismiss_side_question();
+        self.advisor.reset_binding();
         self.learning = Default::default();
         self.file_checkpoints = Default::default();
         self.planning = None;
@@ -849,7 +889,7 @@ impl App {
         self.rewind_armed = None;
         self.footer_totals = None;
         self.session_id = id;
-        self.ext_cmds.clear();
+        self.commands.extensions.clear();
         self.has_turns = false;
         self.recent_sessions = session_picker::recent(&self.store, &self.cwd, &self.session_id);
         if let Some(view) = &mut self.fullscreen {
@@ -867,7 +907,10 @@ impl App {
     /// Whether a turn or compaction is running, or a continuation or a
     /// message sent mid-turn is about to start one.
     pub fn is_busy(&self) -> bool {
-        self.op.is_active() || self.continuation_pending.is_some() || !self.steering.is_empty()
+        self.pending_explicit_shell.is_some()
+            || self.op.is_active()
+            || self.continuation_pending.is_some()
+            || !self.steering.is_empty()
     }
 
     /// What the terminal is told the session is doing (OSC 7501). A finished

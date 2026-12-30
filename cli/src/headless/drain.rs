@@ -13,7 +13,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt, Stdout};
 
 use super::event_log::EventLog;
 use super::schema::{
-    command_execution, oneline, turn_failed, web_search, CommandPhase, ItemIds, Metrics,
+    command_execution, command_label, oneline, turn_failed, web_search, CommandPhase, ItemIds,
+    Metrics,
 };
 use super::Options;
 use crate::web_search::{describe, Search, Searches};
@@ -61,9 +62,10 @@ async fn drain_events(
     let mut last_message = String::new();
     let mut metrics = Metrics::default();
     let mut items = ItemIds::default();
-    // call_id → (item id, tool, args): the started/completed pair of a
-    // command shares one item id, like codex.
-    let mut open_tools: HashMap<String, (String, String, String)> = HashMap::new();
+    // call_id → (item id, display label): both lifecycle items share the
+    // same id and bounded argument preview. No raw arguments are retained
+    // here merely to recreate the completed item's label.
+    let mut open_tools: HashMap<String, (String, String)> = HashMap::new();
 
     // A continuation runs under a NEW submission id, so the chain is followed
     // by adopting that id.
@@ -166,11 +168,12 @@ async fn drain_events(
                     args,
                 } => {
                     let id = items.next();
+                    let label = command_label(tool, args);
                     let started = json!({
                         "type": "item.started",
-                        "item": command_execution(&id, tool, args, CommandPhase::Started),
+                        "item": command_execution(&id, &label, CommandPhase::Started),
                     });
-                    open_tools.insert(call_id.clone(), (id, tool.clone(), args.clone()));
+                    open_tools.insert(call_id.clone(), (id, label));
                     Some(started)
                 }
                 EventMsg::ToolCallEnd {
@@ -179,12 +182,12 @@ async fn drain_events(
                     exit_code: code,
                     ..
                 } => {
-                    let (id, tool, args) = open_tools
+                    let (id, label) = open_tools
                         .remove(call_id)
-                        .unwrap_or_else(|| (items.next(), String::new(), String::new()));
+                        .unwrap_or_else(|| (items.next(), command_label("", "")));
                     Some(json!({
                         "type": "item.completed",
-                        "item": command_execution(&id, &tool, &args, CommandPhase::Finished { output, exit_code: *code, interruption }),
+                        "item": command_execution(&id, &label, CommandPhase::Finished { output, exit_code: *code, interruption }),
                     }))
                 }
                 // Informational: the core is retrying a transient API failure.
@@ -513,6 +516,112 @@ mod tests {
             assert_eq!(end["item"]["exit_code"], serde_json::json!(code));
             assert_eq!(end["item"]["status"], status, "{output}");
         }
+    }
+
+    #[tokio::test]
+    async fn headless_json_retains_exact_tool_labels_across_retries_and_reused_ids() {
+        use super::{drain_events, Event, EventLog, EventMsg, Options, ToolInterruption};
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = EventLog::beside(&dir.path().join("session.jsonl"));
+        let opts = Options {
+            bare: false,
+            mcp_profile: Default::default(),
+            json: true,
+            output_last_message: None,
+            store: std::sync::Arc::new(sakanacode_core::session::store::SessionStore::in_memory()),
+            resume: None,
+        };
+        let event = |id: &str, msg| Event {
+            id: id.into(),
+            sender_id: "agent".into(),
+            msg,
+        };
+        let begin = |id: &str, tool: &str, args: &str| EventMsg::ToolCallBegin {
+            call_id: id.into(),
+            tool: tool.into(),
+            args: args.into(),
+        };
+        let end = |id: &str| EventMsg::ToolCallEnd {
+            call_id: id.into(),
+            output: "result".into(),
+            exit_code: None,
+            images: Vec::new(),
+        };
+        let long = format!("{}{}", "界".repeat(119), "x".repeat(4 * 1024 * 1024));
+        let expected = format!("read_file({}…)", "界".repeat(119));
+        let mut events = vec![
+            (event("turn", EventMsg::TurnStarted), None),
+            (event("turn", begin("long", "read_file", &long)), None),
+            (
+                event(
+                    "turn",
+                    EventMsg::StreamRetry {
+                        attempt: 1,
+                        max_attempts: Some(3),
+                        message: "retry".into(),
+                    },
+                ),
+                None,
+            ),
+            (event("foreign", begin("long", "foreign", "foreign")), None),
+            (event("turn", end("long")), None),
+            (event("turn", begin("reused", "first", "a")), None),
+            (event("turn", begin("reused", "second", "b")), None),
+            (
+                event("turn", end("reused")),
+                Some(ToolInterruption::Cancelled),
+            ),
+            (event("turn", end("missing")), None),
+            (event("turn", EventMsg::TurnAborted), None),
+        ]
+        .into_iter();
+        let mut stdout = Vec::new();
+        let (exit, _, _) =
+            drain_events(async || events.next(), "turn", &opts, &mut stdout, &mut log).await;
+        assert_eq!(exit, 130);
+        let lines: Vec<Value> = std::str::from_utf8(&stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 9);
+        assert_eq!(lines[0]["type"], "turn.started");
+        assert_eq!(lines[2]["type"], "turn.retrying");
+        assert_eq!(lines[8]["type"], "turn.failed");
+        for (idx, id, label, status) in [
+            (1, "item_0", expected.as_str(), "in_progress"),
+            (3, "item_0", expected.as_str(), "completed"),
+            (4, "item_1", "first(a)", "in_progress"),
+            (5, "item_2", "second(b)", "in_progress"),
+            (6, "item_2", "second(b)", "failed"),
+            (7, "item_3", "()", "completed"),
+        ] {
+            let started = status == "in_progress";
+            assert_eq!(
+                lines[idx],
+                json!({
+                    "type": if started { "item.started" } else { "item.completed" },
+                    "item": {
+                        "id": id,
+                        "type": "command_execution",
+                        "command": label,
+                        "status": status,
+                        "aggregated_output": if started { "" } else { "result" },
+                        "exit_code": null,
+                    }
+                })
+            );
+        }
+        let events: Vec<Event> = std::fs::read_to_string(log.path().unwrap())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 10);
+        assert!(matches!(&events[1].msg, EventMsg::ToolCallBegin { args, .. } if args == &long));
+        assert_eq!(events[3].id, "foreign");
     }
 
     #[tokio::test]
