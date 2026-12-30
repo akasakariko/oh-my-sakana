@@ -619,7 +619,6 @@ mod tests {
         assert!(!history[1].is_compaction_recap);
     }
 
-
     /// Compact the same kept files twice, crossing a real transcript reopen.
     /// Check the request parts as well as the persisted replacement: a filename
     /// in the transcript alone does not mean a provider received the image.
@@ -631,14 +630,15 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let server = MockServer::start().await;
-        let event = json!({"choices":[{"index":0,"delta":{"content":"summary"},"finish_reason":"stop"}]});
+        let event =
+            json!({"choices":[{"index":0,"delta":{"content":"summary"},"finish_reason":"stop"}]});
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(
                 format!("data: {event}\n\ndata: [DONE]\n\n"),
                 "text/event-stream",
             ))
-            .expect(2)
+            .expect(4)
             .mount(&server)
             .await;
         let client = LlmClient::Http(crate::client::HttpClient::standard_chat_fixture(
@@ -664,6 +664,7 @@ mod tests {
             row.attachments = kept;
             session.record(row);
         }
+        let mut snapshots = Vec::new();
         for _ in 0..2 {
             assert!(run_compaction(
                 &session,
@@ -678,15 +679,20 @@ mod tests {
             let live = session.messages();
             drop(session);
             session = Session::resume(ID.into(), Arc::clone(&agent)).unwrap();
+            session
+                .call_llm("next", &CancellationToken::new())
+                .await
+                .unwrap();
             for history in [live, session.messages()] {
                 let retained: Vec<_> = history
                     .iter()
                     .filter(|m| !m.attachments.is_empty())
-                    .map(|m| (m.content.as_deref(), m.attachments.len()))
+                    .map(|m| (m.content.clone(), m.attachments.len()))
                     .collect();
-                assert_eq!(retained, [(Some("caption"), 1), (Some(""), 1)]);
+                snapshots.push(retained);
             }
         }
+        let mut ordinary = Vec::new();
         for request in server.received_requests().await.unwrap() {
             let body: Value = request.body_json().unwrap();
             let images: Vec<_> = body["messages"]
@@ -695,11 +701,28 @@ mod tests {
                 .iter()
                 .filter_map(|m| m["content"].as_array())
                 .flatten()
-                .filter_map(|p| p["image_url"]["url"].as_str())
+                .filter_map(|p| p["image_url"]["url"].as_str().map(str::to_owned))
                 .collect();
-            assert_eq!(images, expected);
+            let is_summary = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"] == SUMMARIZATION_PROMPT);
+            if is_summary {
+                assert!(images.is_empty(), "do not add images to summary requests");
+            } else {
+                ordinary.push(images);
+            }
         }
         server.verify().await;
+        assert_eq!(ordinary.len(), 2);
+        let wanted = [(Some("caption".to_owned()), 1), (Some(String::new()), 1)];
+        for snapshot in snapshots {
+            assert_eq!(snapshot, wanted, "ordinary request images: {ordinary:?}");
+        }
+        for images in ordinary {
+            assert_eq!(images, expected);
+        }
     }
 
     /// A typed overflow trims the oldest exchange and re-asks instead of
