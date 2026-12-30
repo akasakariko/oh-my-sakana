@@ -9,7 +9,7 @@ pub use presets::direct::{
 pub(crate) use presets::{anthropic, direct, Preset};
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -24,6 +24,10 @@ use crate::constants::path::PROVIDERS_FILE;
 use crate::model_catalog::{CatalogEntry, ModelMetadata};
 
 const BUNDLED_FILE: &str = include_str!("../providers.json");
+
+// Keep small or duplicate-heavy model listings on the allocation-free
+// linear check. Larger lists seed a request-local set from accepted IDs.
+const MODEL_LIST_LINEAR_DEDUP_LIMIT: usize = 128;
 
 #[derive(Deserialize)]
 struct ProvidersFile {
@@ -605,6 +609,7 @@ impl Provider {
             .map_err(|e| LlmError::Transport(format!("list models: bad response: {e}")))?;
 
         let mut models: Vec<CatalogEntry> = Vec::with_capacity(parsed.data.len());
+        let mut seen = None::<HashSet<String>>;
         for mut value in parsed.data {
             if self.preset.is_some_and(|p| !p.normalize_model(&mut value)) {
                 continue;
@@ -621,10 +626,19 @@ impl Provider {
             }
             let entry = CatalogEntry::from_json_value(value)
                 .map_err(|e| LlmError::Transport(format!("list models: bad response: {e}")))?;
-            if !entry.model.id.is_empty()
-                && !entry.model.disabled
-                && !models.iter().any(|m| m.model.id == entry.model.id)
-            {
+            if entry.model.id.is_empty() || entry.model.disabled {
+                continue;
+            }
+            let unique = if models.len() < MODEL_LIST_LINEAR_DEDUP_LIMIT {
+                !models.iter().any(|m| m.model.id == entry.model.id)
+            } else {
+                // Seed only from accepted entries, not the response size.
+                // Keep the first accepted entry and its full metadata.
+                let ids =
+                    seen.get_or_insert_with(|| models.iter().map(|m| m.model.id.clone()).collect());
+                !ids.contains(&entry.model.id) && ids.insert(entry.model.id.clone())
+            };
+            if unique {
                 models.push(entry);
             }
         }
@@ -1677,6 +1691,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_catalog_keeps_first_accepted_metadata_across_dedup_threshold() {
+        use serde_json::json;
+
+        for count in [
+            16,
+            MODEL_LIST_LINEAR_DEDUP_LIMIT - 1,
+            MODEL_LIST_LINEAR_DEDUP_LIMIT,
+            MODEL_LIST_LINEAR_DEDUP_LIMIT + 1,
+            1024,
+        ] {
+            let server = MockServer::start().await;
+            let mut provider = provider_for(&server);
+            // The fixture must always stay on its loopback server.
+            provider.env_keys.base_url = None;
+            provider.model_override.insert(
+                "mapped-duplicate".into(),
+                json!({"id": " model-0000 ", "context_window": 999_999}),
+            );
+            provider.model_override.insert(
+                "new-alias".into(),
+                json!({
+                    "id": " renamed-model ",
+                    "context_window": 777,
+                    "name": "Renamed",
+                    "reasoning_efforts": ["low", "high"],
+                    "default_effort": "high",
+                }),
+            );
+            provider
+                .model_override
+                .insert("disabled-by-override".into(), json!({"disabled": true}));
+
+            let mut data = vec![json!({"id": ""}), json!({"id": "  "})];
+            for i in 0..count {
+                let id = format!("model-{i:04}");
+                // A disabled first occurrence must not claim the ID.
+                if i % 17 == 0 {
+                    data.push(json!({"id": id, "disabled": true}));
+                }
+                data.push(json!({
+                    "id": format!(" {id} "),
+                    "context_window": 1000 + i,
+                }));
+                if i % 7 == 0 {
+                    data.push(json!({"id": id, "context_window": 999_999}));
+                }
+            }
+            // These cross the lazy set boundary in the larger fixtures.
+            data.extend([
+                json!({"id": " mapped-duplicate "}),
+                json!({"id": "disabled-by-override"}),
+                json!({"id": "new-alias"}),
+                json!({"id": " renamed-model ", "context_window": 999_999}),
+                json!({"id": "model-0000", "disabled": true}),
+            ]);
+            Mock::given(method("GET"))
+                .and(path("/models"))
+                .and(header("authorization", "Bearer key"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": data})))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let entries = provider.catalog_entries("key").await.expect("catalog");
+            assert_eq!(entries.len(), count + 1, "fixture size: {count}");
+            for (i, entry) in entries[..count].iter().enumerate() {
+                assert_eq!(entry.model.id, format!("model-{i:04}"));
+                assert_eq!(entry.model.context_window, Some(1000 + i as u64));
+                assert!(!entry.model.disabled);
+            }
+            let renamed = &entries[count];
+            assert_eq!(renamed.model.id, "renamed-model");
+            assert_eq!(renamed.model.context_window, Some(777));
+            assert_eq!(renamed.name.as_deref(), Some("Renamed"));
+            assert_eq!(
+                renamed.reasoning_efforts.as_deref(),
+                Some(&["low".to_owned(), "high".to_owned()][..])
+            );
+            assert_eq!(renamed.default_effort.as_deref(), Some("high"));
+        }
+    }
+
+    #[tokio::test]
     async fn reads_metadata_and_drops_malformed_values() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1762,17 +1859,27 @@ mod tests {
 
     #[tokio::test]
     async fn an_item_with_a_bad_id_fails_the_listing() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/models"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": [{"id": 1}]})),
-            )
-            .mount(&server)
-            .await;
+        for prefix in [0, MODEL_LIST_LINEAR_DEDUP_LIMIT + 1] {
+            let server = MockServer::start().await;
+            let mut data: Vec<_> = (0..prefix)
+                .map(|i| serde_json::json!({"id": format!("model-{i}")}))
+                .collect();
+            // Validation still fails the entire listing, even after the set
+            // has been created and a substantial prefix has been accepted.
+            data.push(serde_json::json!({"id": 1}));
+            Mock::given(method("GET"))
+                .and(path("/models"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": data})),
+                )
+                .mount(&server)
+                .await;
 
-        let err = provider_for(&server).list_models("").await.unwrap_err();
-        assert!(matches!(&err, LlmError::Transport(m) if m.contains("bad response")));
+            let mut provider = provider_for(&server);
+            provider.env_keys.base_url = None;
+            let err = provider.list_models("").await.unwrap_err();
+            assert!(matches!(&err, LlmError::Transport(m) if m.contains("bad response")));
+        }
     }
 
     #[test]
