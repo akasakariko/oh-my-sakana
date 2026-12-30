@@ -22,6 +22,7 @@ pub(in crate::swarm) mod fixed_login;
 mod memory;
 pub(in crate::swarm) mod native_check;
 pub(in crate::swarm) mod retention;
+mod source;
 pub(super) mod storage;
 
 const MAX_FILES: usize = 128;
