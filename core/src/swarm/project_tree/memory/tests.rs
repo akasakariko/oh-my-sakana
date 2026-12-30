@@ -60,6 +60,7 @@ fn immutable_baseline_current_digest_and_exact_file_mode() {
     tree.replace(&second, "b.json", "{}", &CancellationToken::new())
         .unwrap();
     assert!(Arc::ptr_eq(&second.data, &tree.snapshot().unwrap().data));
+    drop(tree);
 }
 
 #[test]
@@ -87,6 +88,7 @@ fn foreign_stale_cancelled_and_revoked_do_not_publish() {
         .is_err());
     assert!(tree.snapshot().is_err());
     assert!(tree.texts(&current, "b.json").is_err());
+    drop(tree);
     drop(foreign);
     assert!(external.owner.live().is_err());
 }
@@ -134,6 +136,7 @@ fn byte_and_revision_boundaries_are_atomic() {
     assert!(tree.replace(&at_limit, &paths[n], "x", &cancel).is_err());
     assert!(tree.replace(&at_limit, &paths[0], &over, &cancel).is_err());
     assert!(Arc::ptr_eq(&at_limit.data, &tree.current));
+    drop(tree);
 
     let mut tree = fixture();
     for n in 1..=MAX_REVISIONS {
@@ -145,4 +148,5 @@ fn byte_and_revision_boundaries_are_atomic() {
     assert_eq!(last.data.number, MAX_REVISIONS);
     assert!(tree.replace(&last, "b.json", "exhausted", &cancel).is_err());
     assert!(Arc::ptr_eq(&last.data, &tree.current));
+    drop(tree);
 }

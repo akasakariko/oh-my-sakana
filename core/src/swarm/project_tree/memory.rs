@@ -162,6 +162,7 @@ impl MemoryTree {
                         .is_some_and(|i| i.matches_tree(self.current.number, &self.current.digest)),
                 "memory revision or operation retired"
             );
+            drop(live);
             return Ok(());
         }
         let next = self
@@ -208,12 +209,12 @@ impl MemoryTree {
             })
             .collect();
         let index = HostVersionIndex::capture(next, &files);
-        let candidate = Arc::new(Revision {
+        let mut candidate = Some(Arc::new(Revision {
             files,
             number: next,
             digest: index.tree_sha256.clone(),
             _slot: slot,
-        });
+        }));
         let mut live = self.owner.live()?;
         ensure!(
             !cancel.is_cancelled()
@@ -223,9 +224,13 @@ impl MemoryTree {
                     .is_some_and(|i| i.matches_tree(observed.data.number, &observed.data.digest)),
             "memory revision or operation retired"
         );
-        let old_revision = std::mem::replace(&mut self.current, candidate);
+        let old_revision = std::mem::replace(
+            &mut self.current,
+            candidate.take().expect("one prepared memory revision"),
+        );
         let old_index = live.current.replace(index);
         drop(live);
+        drop(candidate);
         drop(old_index);
         drop(old_revision);
         Ok(())
@@ -255,7 +260,9 @@ impl MemoryTree {
                 .and_then(|v| v.bytes.as_deref())
                 .context("unselected memory file")
         };
-        Ok((entry(&self.baseline)?, entry(&self.current)?))
+        let texts = (entry(&self.baseline)?, entry(&self.current)?);
+        drop(live);
+        Ok(texts)
     }
 }
 
