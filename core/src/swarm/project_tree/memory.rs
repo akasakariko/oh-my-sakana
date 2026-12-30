@@ -267,4 +267,6 @@ impl MemoryTree {
 }
 
 #[cfg(test)]
+pub(in crate::swarm) mod run;
+#[cfg(test)]
 mod tests;
