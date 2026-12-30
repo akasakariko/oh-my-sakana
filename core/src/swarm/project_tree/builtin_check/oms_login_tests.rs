@@ -1,4 +1,5 @@
 //! No operator service or account is activated by these scope and rejection tests.
+use super::super::MAX_FILE_BYTES;
 use super::*;
 
 #[test]
