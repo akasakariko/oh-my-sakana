@@ -102,7 +102,11 @@ impl Lifecycle {
         &self.direct[kind as usize]
     }
 
-    pub(super) fn track<F: Future>(self: &Arc<Self>, kind: DirectKind, inner: F) -> TrackedDirect<F> {
+    pub(super) fn track<F: Future>(
+        self: &Arc<Self>,
+        kind: DirectKind,
+        inner: F,
+    ) -> TrackedDirect<F> {
         TrackedDirect {
             inner: Some(Box::pin(inner)),
             lifecycle: Arc::clone(self),
@@ -151,9 +155,18 @@ impl Drop for Flight {
             &direct.abandoned
         };
         // Lifetime counters are diagnostic only and saturate rather than wrap.
-        let _ = terminal.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            Some(n.saturating_add(1))
-        });
+        let mut current = terminal.load(Ordering::Acquire);
+        while current != usize::MAX {
+            match terminal.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
         direct.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -176,7 +189,10 @@ impl<F: Future> Future for TrackedDirect<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        assert!(this.inner.is_some(), "direct future polled after completion");
+        assert!(
+            this.inner.is_some(),
+            "direct future polled after completion"
+        );
         if this.flight.is_none() {
             this.flight = Some(Flight::begin(&this.lifecycle, this.kind));
             #[cfg(test)]
@@ -307,12 +323,18 @@ mod tests {
         let fixture = park_next_initialization();
         let mut convo = Conversation::spawn(agent(work.path(), LlmClient::new_null())).unwrap();
         fixture.entered.await.unwrap();
-        assert_eq!(convo.lifecycle.observe_initialization(), InitStatus::Pending);
+        assert_eq!(
+            convo.lifecycle.observe_initialization(),
+            InitStatus::Pending
+        );
         fixture.start.send(true).unwrap();
         fixture.returned.await.unwrap();
         // AgentState::initialize has actually returned, but the task itself
         // is still parked; the local observer must not invent a joined result.
-        assert_eq!(convo.lifecycle.observe_initialization(), InitStatus::Pending);
+        assert_eq!(
+            convo.lifecycle.observe_initialization(),
+            InitStatus::Pending
+        );
         fixture.finish.send(()).unwrap();
         assert_eq!(
             initialization_settles(&convo.lifecycle).await,
@@ -344,6 +366,7 @@ mod tests {
                 panic!("expected actual parked initialization task");
             };
             task.abort();
+            drop(state);
         }
         assert_eq!(
             initialization_settles(&cancelled.lifecycle).await,
@@ -435,7 +458,10 @@ mod tests {
         let lifecycle = Arc::clone(&convo.lifecycle);
         let cold = convo.side_question("fixture".into(), Vec::new());
         drop(cold);
-        assert_eq!(counts(&lifecycle, DirectKind::SideQuestion), (0, 0, 0, false));
+        assert_eq!(
+            counts(&lifecycle, DirectKind::SideQuestion),
+            (0, 0, 0, false)
+        );
 
         let side_release = lifecycle.pause_next(DirectKind::SideQuestion);
         let shell_release = lifecycle.pause_next(DirectKind::Shell);
@@ -445,12 +471,18 @@ mod tests {
         assert_eq!(counts(&lifecycle, DirectKind::Shell), (0, 0, 0, false));
         assert!(futures::poll!(&mut side).is_pending());
         assert!(futures::poll!(&mut shell).is_pending());
-        assert_eq!(counts(&lifecycle, DirectKind::SideQuestion), (1, 0, 0, true));
+        assert_eq!(
+            counts(&lifecycle, DirectKind::SideQuestion),
+            (1, 0, 0, true)
+        );
         assert_eq!(counts(&lifecycle, DirectKind::Shell), (1, 0, 0, true));
 
         drop(side);
         drop(side_release);
-        assert_eq!(counts(&lifecycle, DirectKind::SideQuestion), (0, 0, 1, true));
+        assert_eq!(
+            counts(&lifecycle, DirectKind::SideQuestion),
+            (0, 0, 1, true)
+        );
         assert_eq!(counts(&lifecycle, DirectKind::Shell), (1, 0, 0, true));
         shell_release.send(()).unwrap();
         let error = shell.await.unwrap_err().to_string();
@@ -462,7 +494,10 @@ mod tests {
         assert_eq!(counts(&lifecycle, DirectKind::Shell), (0, 1, 0, true));
         let answer = convo.side_question("fixture".into(), Vec::new()).await;
         assert_eq!(answer.text, "No provider selected for this conversation.");
-        assert_eq!(counts(&lifecycle, DirectKind::SideQuestion), (0, 1, 1, true));
+        assert_eq!(
+            counts(&lifecycle, DirectKind::SideQuestion),
+            (0, 1, 1, true)
+        );
         convo.shutdown().await;
     }
 
@@ -471,8 +506,8 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let key = "inert-fixture-only";
         let transport = HttpClient::inert_native_handoff_fixture("fixture", Some(key));
-        let mut convo = Conversation::spawn(agent(work.path(), LlmClient::Http(transport.clone())))
-            .unwrap();
+        let mut convo =
+            Conversation::spawn(agent(work.path(), LlmClient::Http(transport.clone()))).unwrap();
         let lifecycle = Arc::clone(&convo.lifecycle);
         let packet = Packet {
             task: "synthetic review".into(),
@@ -520,6 +555,7 @@ mod tests {
     struct DropWitness {
         lifecycle: Arc<Lifecycle>,
         ready: bool,
+        panic_on_drop: bool,
         observed: Arc<AtomicBool>,
     }
 
@@ -536,8 +572,10 @@ mod tests {
 
     impl Drop for DropWitness {
         fn drop(&mut self) {
-            assert_eq!(counts(&self.lifecycle, DirectKind::Shell).0, 1);
-            self.observed.store(true, Ordering::Release);
+            let held = counts(&self.lifecycle, DirectKind::Shell).0 == 1;
+            self.observed.store(held, Ordering::Release);
+            assert!(held, "flight must outlive inner destruction");
+            assert!(!self.panic_on_drop, "synthetic inner destructor panic");
         }
     }
 
@@ -551,6 +589,7 @@ mod tests {
                 DropWitness {
                     lifecycle: Arc::clone(&lifecycle),
                     ready,
+                    panic_on_drop: false,
                     observed: Arc::clone(&observed),
                 },
             ));
@@ -561,5 +600,48 @@ mod tests {
             assert_eq!(counts(&lifecycle, DirectKind::Shell).0, 0);
         }
         assert_eq!(counts(&lifecycle, DirectKind::Shell), (0, 1, 1, true));
+    }
+
+    #[test]
+    fn direct_panicking_inner_drop_never_records_returned_or_leaks_flight() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let lifecycle = Lifecycle::native_host();
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let observed = Arc::new(AtomicBool::new(false));
+        let mut ready = Box::pin(lifecycle.track(
+            DirectKind::Shell,
+            DropWitness {
+                lifecycle: Arc::clone(&lifecycle),
+                ready: true,
+                panic_on_drop: true,
+                observed: Arc::clone(&observed),
+            },
+        ));
+        assert!(catch_unwind(AssertUnwindSafe(|| ready.as_mut().poll(&mut cx))).is_err());
+        assert!(observed.load(Ordering::Acquire));
+        // Poll unwound while dropping the returned inner future. Its flight
+        // is not counted as a local return; only dropping the wrapper retires it.
+        assert_eq!(counts(&lifecycle, DirectKind::Shell), (1, 0, 0, true));
+        drop(ready);
+        assert_eq!(counts(&lifecycle, DirectKind::Shell), (0, 0, 1, true));
+
+        let observed = Arc::new(AtomicBool::new(false));
+        let mut pending = Box::pin(lifecycle.track(
+            DirectKind::Shell,
+            DropWitness {
+                lifecycle: Arc::clone(&lifecycle),
+                ready: false,
+                panic_on_drop: true,
+                observed: Arc::clone(&observed),
+            },
+        ));
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        // Rust's field-drop cleanup still retires the flight after the inner
+        // destructor unwinds from cancellation; it cannot report a return.
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(pending))).is_err());
+        assert!(observed.load(Ordering::Acquire));
+        assert_eq!(counts(&lifecycle, DirectKind::Shell), (0, 0, 2, true));
     }
 }

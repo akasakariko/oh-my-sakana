@@ -3,9 +3,9 @@
 //! The module exposes [`Conversation`] that is a front-end interface of
 //! Sakana Code's chat sessions.
 
+mod lifecycle;
 #[path = "public_history.rs"]
 mod public_history;
-mod lifecycle;
 
 // No runtime issuer or caller until the complete parent lifetime is enrolled.
 #[cfg_attr(
