@@ -80,6 +80,25 @@ pub(super) fn check_oms_login_baseline(files: &BTreeMap<String, Version>) -> Res
 }
 
 impl BuiltinProjectCheck {
+    #[cfg(test)]
+    pub(super) fn is_portable(&self) -> bool {
+        matches!(self.kind, BuiltinCheckKind::Portable(_))
+    }
+
+    // Test-only sealed scheduler adapter: actual typed evaluation on the
+    // supplied immutable memory bytes, never a native process or receipt.
+    #[cfg(test)]
+    pub(super) fn run_portable_bytes(
+        &self,
+        text: Option<&str>,
+        stopping: &ProjectCheckCancellation<'_>,
+    ) -> Result<(CheckStatus, String)> {
+        let BuiltinCheckKind::Portable(recipe) = &self.kind else {
+            anyhow::bail!("portable fixture requires a JSON or pure JS recipe");
+        };
+        Ok(portable_record_parts(recipe.run(text, stopping)?))
+    }
+
     pub const OMS_LOGIN_PATH: &'static str = fixed_login::PATH;
     pub const OMS_LOGIN_BASE: &'static str = fixed_login::BASE;
     pub const OMS_LOGIN_MAX_RUNTIME: Duration = Duration::from_secs(fixed_login::RUNTIME_S);

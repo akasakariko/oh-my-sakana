@@ -8,6 +8,10 @@ use super::{
     ReviewInput, ReviewOutput, StepError, SwarmBackend, VerifyOutput, WorkerInput, WorkerOutput,
     WorkspaceDiff,
 };
+#[cfg(test)]
+use crate::swarm::project_tree::portable_run::{
+    PortableFixtureTree, PortableObservation, PortableReviewedEvidence,
+};
 use crate::swarm::project_tree::{CompletedProjectCheck, ProjectCheckJob};
 use crate::swarm::project_tree::{ProjectGate, ProjectObservation, ProjectReview};
 use crate::swarm::{
@@ -739,23 +743,166 @@ impl RoleAdmissionHost {
     }
 }
 
+// The release route still carries only the private disk tree. The portable
+// variant is available to the sealed internal test route, not to callers,
+// native brokers, consent issuance, or export.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::large_enum_variant,
+        reason = "preserve the release disk owner layout; only the sealed test route is boxed"
+    )
+)]
+enum ProjectRunTree {
+    Disk(PrivateProjectWorktree),
+    #[cfg(test)]
+    Portable(Box<dyn PortableFixtureTree>),
+}
+
+enum RunObservation {
+    Disk(ProjectObservation),
+    #[cfg(test)]
+    Portable(PortableObservation),
+}
+
+enum RunReviewed {
+    Disk(ReviewedProjectPatch),
+    #[cfg(test)]
+    Portable(PortableReviewedEvidence),
+}
+impl RunReviewed {
+    fn disk(&self) -> Result<&ReviewedProjectPatch> {
+        match self {
+            Self::Disk(reviewed) => Ok(reviewed),
+            #[cfg(test)]
+            Self::Portable(_) => anyhow::bail!("portable fixture evidence is not exportable"),
+        }
+    }
+    fn into_disk(self) -> Result<ReviewedProjectPatch> {
+        match self {
+            Self::Disk(reviewed) => Ok(reviewed),
+            #[cfg(test)]
+            Self::Portable(_) => anyhow::bail!("portable fixture evidence is not exportable"),
+        }
+    }
+}
+
+enum RunVerifier {
+    Disk(Arc<dyn ProjectCheckExecutor>),
+    #[cfg(test)]
+    Portable,
+}
+impl RunVerifier {
+    fn disk(&self) -> Result<&Arc<dyn ProjectCheckExecutor>> {
+        match self {
+            Self::Disk(verifier) => Ok(verifier),
+            #[cfg(test)]
+            Self::Portable => anyhow::bail!("portable fixture cannot invoke a native checker"),
+        }
+    }
+}
+
+impl ProjectRunTree {
+    fn disk(&self) -> Result<&PrivateProjectWorktree> {
+        match self {
+            Self::Disk(tree) => Ok(tree),
+            #[cfg(test)]
+            Self::Portable(_) => anyhow::bail!("portable fixture has no native disk authority"),
+        }
+    }
+    fn disk_mut(&mut self) -> Result<&mut PrivateProjectWorktree> {
+        match self {
+            Self::Disk(tree) => Ok(tree),
+            #[cfg(test)]
+            Self::Portable(_) => anyhow::bail!("portable fixture has no native disk authority"),
+        }
+    }
+    fn into_disk(self) -> Result<PrivateProjectWorktree> {
+        match self {
+            Self::Disk(tree) => Ok(tree),
+            #[cfg(test)]
+            Self::Portable(_) => anyhow::bail!("portable fixture cannot be exported"),
+        }
+    }
+    #[cfg(test)]
+    fn portable(&self) -> Result<&dyn PortableFixtureTree> {
+        match self {
+            Self::Portable(tree) => Ok(tree.as_ref()),
+            Self::Disk(_) => anyhow::bail!("not a portable fixture"),
+        }
+    }
+    #[cfg(test)]
+    fn portable_mut(&mut self) -> Result<&mut (dyn PortableFixtureTree + '_)> {
+        match self {
+            Self::Portable(tree) => Ok(tree.as_mut()),
+            Self::Disk(_) => anyhow::bail!("not a portable fixture"),
+        }
+    }
+    fn selected_names(&self) -> Vec<String> {
+        match self {
+            Self::Disk(tree) => tree.selected_files().map(str::to_owned).collect(),
+            #[cfg(test)]
+            Self::Portable(tree) => tree.selected_names(),
+        }
+    }
+    fn builtin_checks(&self) -> &[crate::swarm::BuiltinProjectCheck] {
+        match self {
+            Self::Disk(tree) => tree.builtin_checks(),
+            #[cfg(test)]
+            Self::Portable(tree) => tree.builtin_checks(),
+        }
+    }
+    fn native_session_revocation(&self) -> Option<CancellationToken> {
+        match self {
+            Self::Disk(tree) => tree.native_session_revocation(),
+            #[cfg(test)]
+            Self::Portable(_) => None,
+        }
+    }
+    fn review_input(&self) -> Result<ProjectReview> {
+        match self {
+            Self::Disk(tree) => tree.review_input(),
+            #[cfg(test)]
+            Self::Portable(tree) => tree.review_input(),
+        }
+    }
+    fn check_reviewed(&self, reviewed: &RunReviewed) -> Result<()> {
+        match (self, reviewed) {
+            (Self::Disk(tree), RunReviewed::Disk(reviewed)) => tree.check_reviewed(reviewed),
+            #[cfg(test)]
+            (Self::Portable(tree), RunReviewed::Portable(reviewed)) => {
+                tree.check_reviewed(reviewed)
+            }
+            #[cfg(test)]
+            _ => anyhow::bail!("reviewed evidence belongs to a different storage route"),
+        }
+    }
+}
+
 struct ExecutionState {
-    tree: Option<PrivateProjectWorktree>,
+    tree: Option<ProjectRunTree>,
     checked: Vec<ProjectCheckReceipt>,
-    reviewed: Option<ReviewedProjectPatch>,
+    reviewed: Option<RunReviewed>,
     receipts: BTreeMap<(u32, String), ProjectEditReceipt>,
 }
 
 impl ExecutionState {
-    fn tree(&self) -> Result<&PrivateProjectWorktree> {
+    fn run_tree(&self) -> Result<&ProjectRunTree> {
         self.tree
             .as_ref()
             .context("private project is no longer owned by this run")
     }
-    fn tree_mut(&mut self) -> Result<&mut PrivateProjectWorktree> {
+    fn run_tree_mut(&mut self) -> Result<&mut ProjectRunTree> {
         self.tree
             .as_mut()
             .context("private project is no longer owned by this run")
+    }
+    // Native brokers/approval and export continue to require the disk tree.
+    fn tree(&self) -> Result<&PrivateProjectWorktree> {
+        self.run_tree()?.disk()
+    }
+    fn tree_mut(&mut self) -> Result<&mut PrivateProjectWorktree> {
+        self.run_tree_mut()?.disk_mut()
     }
 }
 
@@ -768,7 +915,7 @@ pub(super) struct ProjectExecution {
     coordinator_assignment: crate::swarm::RoleAssignment,
     reviewer_assignment: crate::swarm::RoleAssignment,
     scheduler_token_ceiling: u64,
-    verifier: Arc<dyn ProjectCheckExecutor>,
+    verifier: RunVerifier,
     state: Arc<Mutex<ExecutionState>>,
     #[cfg(test)]
     reject_js_preflight: std::sync::atomic::AtomicBool,
@@ -936,13 +1083,13 @@ impl ProjectExecution {
             coordinator_assignment,
             reviewer_assignment,
             scheduler_token_ceiling,
-            verifier: route.verifier,
+            verifier: RunVerifier::Disk(route.verifier),
             #[cfg(all(test, target_os = "linux"))]
             after_accept: route.after_accept,
             #[cfg(test)]
             reject_js_preflight: std::sync::atomic::AtomicBool::new(false),
             state: Arc::new(Mutex::new(ExecutionState {
-                tree: Some(tree),
+                tree: Some(ProjectRunTree::Disk(tree)),
                 checked: Vec::new(),
                 reviewed: None,
                 receipts: BTreeMap::new(),
@@ -962,7 +1109,7 @@ impl ProjectExecution {
     async fn prepare_required_checker(&self, cancel: &CancellationToken) -> Result<(), StepError> {
         let (session, fixed_login, native_recipe) = {
             let state = self.state().map_err(state_error)?;
-            let tree = state.tree().map_err(state_error)?;
+            let tree = state.run_tree().map_err(state_error)?;
             let recipes = tree.builtin_checks();
             let fixed = recipes
                 .iter()
@@ -1063,7 +1210,7 @@ impl ProjectExecution {
 
     pub(super) fn current_diff(&self) -> Result<WorkspaceDiff> {
         let state = self.state()?;
-        let review = state.tree()?.review_input()?;
+        let review = state.run_tree()?.review_input()?;
         drop(state);
         Ok(workspace_diff(&review))
     }
@@ -1074,25 +1221,31 @@ impl ProjectExecution {
             .reviewed
             .as_ref()
             .context("private project has no current reviewed patch")?;
-        state.tree()?.check_reviewed(reviewed)
+        let current = state.run_tree()?.check_reviewed(reviewed);
+        drop(state);
+        current
     }
 
     pub(super) fn take_verified(&self) -> Result<(PrivateProjectWorktree, ReviewedProjectPatch)> {
         let mut state = self.state()?;
+        // Refuse a portable result before consuming either tree or evidence.
         state.tree()?.check_reviewed(
             state
                 .reviewed
                 .as_ref()
-                .context("private reviewed patch is unavailable")?,
+                .context("private reviewed patch is unavailable")?
+                .disk()?,
         )?;
         let reviewed = state
             .reviewed
             .take()
-            .context("private reviewed patch is unavailable")?;
+            .context("private reviewed patch is unavailable")?
+            .into_disk()?;
         let tree = state
             .tree
             .take()
-            .context("private reviewed tree is unavailable")?;
+            .context("private reviewed tree is unavailable")?
+            .into_disk()?;
         drop(state);
         Ok((tree, reviewed))
     }
@@ -1112,10 +1265,20 @@ impl ProjectExecution {
     fn worker_admission(
         &self,
         input: &WorkerInput,
-    ) -> Result<(ProjectObservation, ProjectWorkerRequest)> {
+    ) -> Result<(RunObservation, ProjectWorkerRequest)> {
         let state = self.state()?;
-        let tree = state.tree()?;
-        let admitted = project_worker_admission(tree, input)?;
+        let tree = state.run_tree()?;
+        let admitted = match tree {
+            ProjectRunTree::Disk(tree) => {
+                let (observed, request) = project_worker_admission(tree, input)?;
+                (RunObservation::Disk(observed), request)
+            }
+            #[cfg(test)]
+            ProjectRunTree::Portable(tree) => {
+                let (observed, request) = portable_worker_admission(tree.as_ref(), input)?;
+                (RunObservation::Portable(observed), request)
+            }
+        };
         drop(state);
         Ok(admitted)
     }
@@ -1123,18 +1286,35 @@ impl ProjectExecution {
     fn commit_worker(
         &self,
         input: &WorkerInput,
-        observed: ProjectObservation,
+        observed: RunObservation,
         reply: ProjectWorkerReply,
         cancel: &CancellationToken,
     ) -> Result<WorkerOutput, StepError> {
         let mut state = self.state().map_err(|e| with_usage(e, reply.usage))?;
-        let tree = state.tree_mut().map_err(|e| with_usage(e, reply.usage))?;
-        let receipt = match reply.publication {
-            Some(publication) => publication.accept(tree, observed, reply.edits, cancel),
-            None if cfg!(test) => tree.accept_edits(observed, reply.edits, cancel),
-            None => Err(anyhow::anyhow!(
-                "native worker reply lacks a current publication stamp"
-            )),
+        let receipt = match observed {
+            RunObservation::Disk(observed) => {
+                let tree = state.tree_mut().map_err(|e| with_usage(e, reply.usage))?;
+                match reply.publication {
+                    Some(publication) => publication.accept(tree, observed, reply.edits, cancel),
+                    None if cfg!(test) => tree.accept_edits(observed, reply.edits, cancel),
+                    None => Err(anyhow::anyhow!(
+                        "native worker reply lacks a current publication stamp"
+                    )),
+                }
+            }
+            #[cfg(test)]
+            RunObservation::Portable(observed) => {
+                if reply.publication.is_some() {
+                    return Err(with_usage(
+                        anyhow::anyhow!("portable fixture cannot consume a native publication"),
+                        reply.usage,
+                    ));
+                }
+                state
+                    .run_tree_mut()
+                    .and_then(ProjectRunTree::portable_mut)
+                    .and_then(|tree| tree.accept_edits(observed, reply.edits, cancel))
+            }
         }
         .map_err(|e| with_usage(e, reply.usage))?;
         state
@@ -1145,6 +1325,41 @@ impl ProjectExecution {
             summary: reply.summary,
             handoff_note: reply.handoff_note,
             usage: reply.usage,
+        })
+    }
+
+    #[cfg(test)]
+    async fn verify_portable_check(
+        &self,
+        check: &PlannedCheck,
+        cancel: &CancellationToken,
+    ) -> Result<VerifyOutput, StepError> {
+        let job = {
+            let state = self.state().map_err(state_error)?;
+            state
+                .run_tree()
+                .and_then(ProjectRunTree::portable)
+                .and_then(|tree| tree.prepare_check(check, cancel))
+                .map_err(state_error)?
+        };
+        let joined = job.execute().await.map_err(checker_state_error)?;
+        let mut state = self.state().map_err(state_error)?;
+        let checked = state
+            .run_tree()
+            .and_then(ProjectRunTree::portable)
+            .and_then(|tree| tree.accept_check(joined, cancel))
+            .map_err(checker_state_error)?;
+        let actual = checked
+            .checks()
+            .first()
+            .context("portable checker produced no record")
+            .map_err(state_error)?
+            .clone();
+        state.checked.push(checked);
+        drop(state);
+        Ok(VerifyOutput {
+            check: actual,
+            usage: CallUsage::default(),
         })
     }
 
@@ -1159,6 +1374,21 @@ impl ProjectExecution {
         let checked = std::mem::take(&mut state.checked);
         if cancel.is_cancelled() {
             return Err(StepError::new(BackendError::Cancelled, out.usage));
+        }
+        #[cfg(test)]
+        if let ProjectRunTree::Portable(tree) =
+            state.run_tree().map_err(|e| with_usage(e, out.usage))?
+        {
+            // Even a failed round must carry exact real joined evidence.
+            let accepted = AcceptedIndependentReview {
+                review: fresh,
+                verdict: out.verdict.clone(),
+            };
+            let reviewed = tree
+                .accept_review(accepted, checked, &input.checks, cancel)
+                .map_err(|e| with_usage(e, out.usage))?;
+            state.reviewed = reviewed.map(RunReviewed::Portable);
+            return Ok(());
         }
         // Repairable failed checks or findings do not produce an export receipt.
         if out.verdict.has_blocking_findings()
@@ -1185,7 +1415,7 @@ impl ProjectExecution {
         let reviewed = tree
             .accept_review(evidence, combined)
             .map_err(|e| with_usage(e, out.usage))?;
-        state.reviewed = Some(reviewed);
+        state.reviewed = Some(RunReviewed::Disk(reviewed));
         drop(state);
         Ok(())
     }
@@ -1215,6 +1445,35 @@ fn project_worker_admission(
             tree.builtin_checks(),
         ),
     };
+    Ok((owned, request))
+}
+
+#[cfg(test)]
+fn portable_worker_admission(
+    tree: &dyn PortableFixtureTree,
+    input: &WorkerInput,
+) -> Result<(PortableObservation, ProjectWorkerRequest)> {
+    let owned = tree.observe(&input.task.owned_files)?;
+    let context = tree.observe(&input.task.context_files)?;
+    let request = ProjectWorkerRequest {
+        run_id: tree.owner().run_id().to_owned(),
+        revision: tree.revision(),
+        tree_sha256: tree.tree_sha256(),
+        request: input.request.clone(),
+        task: input.task.clone(),
+        round: input.round,
+        owned: owned.files().to_vec(),
+        context: context.files().to_vec(),
+        board_updates: input.board_updates.clone(),
+        repair_feedback: input.repair_feedback.clone(),
+        foreign_notes: input.board.foreign_worker_notes(
+            &input.task,
+            input.round,
+            &input.board_updates,
+            tree.builtin_checks(),
+        ),
+    };
+    drop(context);
     Ok((owned, request))
 }
 
@@ -1289,11 +1548,9 @@ impl SwarmBackend for ProjectExecution {
             let scope: Vec<String> = self
                 .state()
                 .map_err(state_error)?
-                .tree()
+                .run_tree()
                 .map_err(state_error)?
-                .selected_files()
-                .map(str::to_owned)
-                .collect();
+                .selected_names();
             let admission = RoleAdmissionHost {
                 owner: Arc::clone(&self.owner),
                 assignment: self.coordinator_assignment.clone(),
@@ -1395,7 +1652,7 @@ impl SwarmBackend for ProjectExecution {
             let fresh = self
                 .state()
                 .map_err(state_error)?
-                .tree()
+                .run_tree()
                 .map_err(state_error)?
                 .review_input()
                 .map_err(state_error)?;
@@ -1467,6 +1724,10 @@ impl SwarmBackend for ProjectExecution {
                 )
                 .into());
             }
+            #[cfg(test)]
+            if matches!(&self.verifier, RunVerifier::Portable) {
+                return self.verify_portable_check(check, cancel).await;
+            }
             let host = CheckAdmissionHost {
                 owner: Arc::clone(&self.owner),
                 state: Arc::clone(&self.state),
@@ -1483,6 +1744,8 @@ impl SwarmBackend for ProjectExecution {
             // lock; it may await an independent native approval or join.
             let completed = self
                 .verifier
+                .disk()
+                .map_err(state_error)?
                 .execute(job, check.clone(), host, cancel)
                 .await?;
             let mut state = self.state().map_err(state_error)?;
@@ -1541,5 +1804,7 @@ pub use native_worker_contract::{
     NativeProjectWorkerSettings,
 };
 
+#[cfg(test)]
+mod portable_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
