@@ -1,7 +1,9 @@
 //! Dormant project reservation substrate. It orders one inert, exclusive
 //! reservation against the real submission publication gate. It does not
 //! establish idle session origin, authorize sources, or issue a worker lease.
-//! No runtime caller can create a reservation yet.
+//! No runtime caller can create a reservation yet. Occupying the slot is
+//! not proof of a live parent or a valid admission: independent channel
+//! closure is not serialized with the publication gate.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
@@ -48,12 +50,12 @@ impl Candidate {
             cancellation: gate.child_token(),
             expires,
         };
-        let current = candidate.current(&gate);
+        let current = candidate.observed_current(&gate);
         drop(gate);
         current.then_some(candidate)
     }
 
-    fn current(&self, gate: &CancellationToken) -> bool {
+    fn observed_current(&self, gate: &CancellationToken) -> bool {
         !gate.is_cancelled()
             && !self.cancellation.is_cancelled()
             && self.delivery.next_id.load(Ordering::Acquire) == self.revision
@@ -64,11 +66,15 @@ impl Candidate {
             && native_approval_now() < self.expires
     }
 
+    // This only occupies the slot. The weak sender's liveness observation
+    // may become stale even before the marker is installed, or immediately
+    // after this returns. A future admission must separately bind closure
+    // and publication to the real parent's lifetime.
     fn reserve(self) -> Option<Reservation> {
         let marker = {
             let gate = native_short_lock(&self.delivery.native_egress).ok()?;
             let mut occupied = slot(&self.delivery, &gate)?;
-            if occupied.is_some() || !self.current(&gate) {
+            if occupied.is_some() || !self.observed_current(&gate) {
                 return None;
             }
             let marker = Arc::new(());
@@ -94,15 +100,24 @@ impl Reservation {
 
     // Explicit finish for the dormant, no-launch substrate only. Future
     // runtime owners must separately prove all work joined before release.
-    fn finish(mut self) -> bool {
+    // A failed attempt retires the child but leaves the exact owner and
+    // marker intact: transient lock contention can be retried. Dropping
+    // this owner instead still abandons the occupied slot.
+    fn finish(&mut self) -> bool {
+        if self.finished {
+            return false;
+        }
         let cleared = {
             let Ok(gate) = native_short_lock(&self.candidate.delivery.native_egress) else {
-                return false;
-            };
-            let Some(mut occupied) = slot(&self.candidate.delivery, &gate) else {
+                // No arbitrary publication callback exists in this dormant
+                // substrate. Cancel fail-closed, without touching the slot.
+                self.candidate.cancellation.cancel();
                 return false;
             };
             self.candidate.cancellation.cancel();
+            let Some(mut occupied) = slot(&self.candidate.delivery, &gate) else {
+                return false;
+            };
             clear_exact(&mut occupied, &self.marker)
         };
         self.finished = cleared;
@@ -120,7 +135,7 @@ impl Reservation {
         occupied
             .as_ref()
             .is_some_and(|marker| Arc::ptr_eq(marker, &self.marker))
-            && self.candidate.current(&gate)
+            && self.candidate.observed_current(&gate)
     }
 }
 
@@ -175,7 +190,7 @@ mod tests {
         drop(item);
         assert!(Candidate::prepare(&sub, Instant::now() + Duration::from_secs(60)).is_none());
         drop(receipt);
-        let reservation = candidate(&sub).reserve().unwrap();
+        let mut reservation = candidate(&sub).reserve().unwrap();
         assert!(reservation.current_witness());
         assert!(reservation.finish());
     }
@@ -184,7 +199,7 @@ mod tests {
     fn submit_and_mint_invalidate_without_releasing_slot() {
         for mint in [false, true] {
             let (sub, mut rx) = sender();
-            let reservation = candidate(&sub).reserve().unwrap();
+            let mut reservation = candidate(&sub).reserve().unwrap();
             assert!(candidate(&sub).reserve().is_none());
             let clone = sub.clone();
             let _ = std::thread::spawn(move || {
@@ -202,7 +217,7 @@ mod tests {
             assert!(!reservation.current_witness());
             assert!(candidate(&sub).reserve().is_none());
             assert!(reservation.finish());
-            let next = candidate(&sub).reserve().unwrap();
+            let mut next = candidate(&sub).reserve().unwrap();
             assert!(next.current_witness());
             assert!(next.finish());
         }
@@ -212,7 +227,7 @@ mod tests {
     fn cancel_and_abandon_never_cancel_parent_or_free_slot() {
         let (sub, _rx) = sender();
         let parent = sub.delivery.native_egress.lock().unwrap().clone();
-        let reservation = candidate(&sub).reserve().unwrap();
+        let mut reservation = candidate(&sub).reserve().unwrap();
         reservation.cancel();
         assert!(!parent.is_cancelled());
         assert!(!reservation.current_witness());
@@ -231,15 +246,17 @@ mod tests {
     #[test]
     fn stale_marker_cannot_clear_new_reservation() {
         let (sub, _rx) = sender();
-        let first = candidate(&sub).reserve().unwrap();
+        let mut first = candidate(&sub).reserve().unwrap();
         let stale = Arc::clone(&first.marker);
         assert!(first.finish());
-        let next = candidate(&sub).reserve().unwrap();
+        let mut next = candidate(&sub).reserve().unwrap();
         {
             let gate = sub.delivery.native_egress.lock().unwrap();
             let mut occupied = slot(&sub.delivery, &gate).unwrap();
             assert!(!clear_exact(&mut occupied, &stale));
         }
+        assert!(next.current_witness());
+        assert!(!first.finish());
         assert!(next.current_witness());
         assert!(next.finish());
     }
@@ -258,7 +275,7 @@ mod tests {
         let now = Instant::now();
         let expires = now + Duration::from_secs(1);
         NATIVE_APPROVAL_CLOCK.set(Some(now));
-        let reservation = Candidate::prepare(&sub, expires)
+        let mut reservation = Candidate::prepare(&sub, expires)
             .unwrap()
             .reserve()
             .unwrap();
@@ -266,7 +283,7 @@ mod tests {
         assert!(!reservation.current_witness());
         assert!(candidate(&sub).reserve().is_none());
         assert!(reservation.finish());
-        let next = candidate(&sub).reserve().unwrap();
+        let mut next = candidate(&sub).reserve().unwrap();
         drop(rx);
         assert!(!next.current_witness());
         assert!(Candidate::prepare(&sub, expires + Duration::from_secs(60)).is_none());
@@ -274,10 +291,52 @@ mod tests {
     }
 
     #[test]
+    fn last_sender_drop_invalidates_observation_not_occupation() {
+        let (sub, _rx) = sender();
+        let pending = candidate(&sub);
+        let mut reservation = candidate(&sub).reserve().unwrap();
+        assert!(reservation.current_witness());
+        // Neither Candidate nor Reservation retains a strong sender.
+        // No ordinary submission advances the generation in this case.
+        drop(sub);
+        assert!(!reservation.current_witness());
+        assert!(reservation.finish());
+        assert!(pending.reserve().is_none());
+    }
+
+    #[test]
+    fn finish_contention_keeps_exact_owner_for_retry() {
+        let (sub, _rx) = sender();
+        let mut reservation = candidate(&sub).reserve().unwrap();
+        let delivery = Arc::clone(&sub.delivery);
+        let (ready, held) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _held = delivery.native_egress.lock().unwrap();
+            ready.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        held.recv().unwrap();
+        // The real lock stays occupied until this bounded attempt returns.
+        assert!(!reservation.finish());
+        assert!(reservation.candidate.cancellation.is_cancelled());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(!reservation.current_witness());
+        assert!(candidate(&sub).reserve().is_none());
+        assert!(reservation.finish());
+        let mut next = candidate(&sub).reserve().unwrap();
+        assert!(!reservation.finish());
+        drop(reservation);
+        assert!(next.current_witness());
+        assert!(next.finish());
+    }
+
+    #[test]
     fn contested_witness_observes_real_submit_before_retry() {
         use super::super::NATIVE_CONTENDED_HOOK;
         let (sub, mut rx) = sender();
-        let reservation = candidate(&sub).reserve().unwrap();
+        let mut reservation = candidate(&sub).reserve().unwrap();
         let clone = sub.clone();
         let (ready, held) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
@@ -310,7 +369,7 @@ mod tests {
     #[test]
     fn gate_contention_and_poison_refuse() {
         let (sub, _rx) = sender();
-        let reservation = candidate(&sub).reserve().unwrap();
+        let mut reservation = candidate(&sub).reserve().unwrap();
         {
             let _held = sub.delivery.native_egress.lock().unwrap();
             assert!(!reservation.current_witness());
@@ -328,6 +387,8 @@ mod tests {
         let cancellation = reservation.candidate.cancellation.clone();
         assert!(!reservation.finish());
         assert!(cancellation.is_cancelled());
+        assert!(!reservation.finish());
+        drop(reservation);
         assert!(sub.delivery.project_reservation.lock().unwrap().is_some());
     }
 
@@ -351,7 +412,7 @@ mod tests {
         // interactive-origin admission proof.
         let mut conversation = super::super::Conversation::spawn_unchecked(agent);
         let sub = conversation.submitter();
-        let reservation = candidate(&sub).reserve().unwrap();
+        let mut reservation = candidate(&sub).reserve().unwrap();
         assert!(reservation.current_witness());
         conversation.shutdown().await;
         assert!(!reservation.current_witness());
