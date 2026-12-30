@@ -455,6 +455,8 @@ mod tests {
                 .occupied
                 .as_ref()
                 .is_some_and(|entry| Arc::ptr_eq(&entry.marker, &reservation.marker)));
+            drop(project);
+            drop(gate);
         }
         assert!(Candidate::prepare(sub, Instant::now() + Duration::from_secs(60)).is_none());
         assert!(reservation.finish());
