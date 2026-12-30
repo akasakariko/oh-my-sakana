@@ -1,0 +1,74 @@
+name: DO NOT MERGE - 319 held source native test proof
+
+on:
+  push:
+    branches: [diagnose/319-source-native-5f72653]
+    paths: ['.github/workflows/diagnostic-319-source-native.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostic-319-source-native-5f72653
+  cancel-in-progress: true
+
+jobs:
+  named-source-tests:
+    if: github.ref == 'refs/heads/diagnose/319-source-native-5f72653' && github.repository == 'akasakariko/oh-my-sakana' && github.event.deleted == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C linker=rust-lld' || '' }}
+    steps:
+      - name: Use committed line endings in this disposable checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          ref: 5f72653ce8aeb484e558a260f2b35e9e18dbc76d
+          persist-credentials: false
+      - name: Confirm exact candidate and twelve source blobs
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = '5f72653ce8aeb484e558a260f2b35e9e18dbc76d'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree.rs)" = '5a23f198ff017b1c4bdf632508a331e6b95244d1'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/source.rs)" = 'ab631f32de80d0dece5b0a6b4fa23dc6aa679084'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/source/identity.rs)" = 'dbc6e4fd81767ca6d1fc2af689d1e33d572bc6a5'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/source/tests.rs)" = '2286d45b751da4e468012f693d5bd70dbd94729c'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/builtin_check.rs)" = '886af6f1372862e5c16e2d870920365201f10342'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/builtin_check/portable.rs)" = '0b3b584668920a44d1a6a44d00401f588a3c7368'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/builtin_check/portable/tests.rs)" = '81f5455d487ce3c66ae82da5481184f1d36672a4'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/builtin_check/oms_login_tests.rs)" = '0257c23d1211830fddbbeebe7254208ecc262dcc'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/memory.rs)" = 'f649233f561acaa18d7c013476eb0a85fcdd4454'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/memory/tests.rs)" = '882a4fae39c680a41986be4fe117c697ea82eec3'
+          test "$(git hash-object --no-filters core/src/session/client.rs)" = '4649fadb682b0279fe3d47091efbbd9964e4a2ab'
+          test "$(git hash-object --no-filters core/src/session/client/project_reservation.rs)" = '48d54fd08cfdd035adf96947957485a56cacf08e'
+          echo "Exact #347 candidate and merged #344/#345/#346 foundation bytes"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Materialize tracked core embeds on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem -LiteralPath std_modules -Directory | ForEach-Object {
+            $name = $_.Name
+            Remove-Item -LiteralPath "core/embedded_wasm/$name.wasm", "core/embedded_wasm/$name.toml" -Force
+            Copy-Item -LiteralPath "std_modules/$name/$name.wasm" -Destination "core/embedded_wasm/$name.wasm"
+            Copy-Item -LiteralPath "std_modules/$name/manifest.toml" -Destination "core/embedded_wasm/$name.toml"
+          }
+          if (!(Test-Path -LiteralPath core/protocol -PathType Container)) {
+            Remove-Item -LiteralPath core/protocol -Force
+            Copy-Item -LiteralPath protocol -Destination core/protocol -Recurse
+          }
+      - name: Execute nine actual held-source fixture tests
+        run: cargo test --locked --manifest-path core/Cargo.toml --lib swarm::project_tree::source::tests
