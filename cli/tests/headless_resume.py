@@ -39,6 +39,57 @@ class Fixture(BaseHTTPRequestHandler):
                        "".join("data: " + json.dumps(e) + "\n\n" for e in events).encode())
 
 
+def check_legacy_backfill(binary, root, server):
+    """The interactive --last still verifies the damaged latest transcript."""
+    work, home = root / "legacy_workspace", root / "legacy_home"
+    sessions = work / ".sakana/sessions"
+    sessions.mkdir(parents=True)
+    home.mkdir()
+    (work / ".sakana/config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
+    (home / "providers.json").write_text(json.dumps({"providers": [
+        {"id": "fixture", "base_url": f"http://127.0.0.1:{server.server_port}",
+         "reasoning_efforts": ["low"], "env_keys": {"api_key": "FIXTURE_KEY"}}
+    ]}))
+    env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "SYSTEMROOT", "WINDIR")
+           if k in os.environ}
+    env.update(HOME=str(home), USERPROFILE=str(home), SAKANA_HOME=str(home),
+               SAKANA_PROVIDER="fixture", SAKANA_MODEL="local", FIXTURE_KEY="dummy-legacy",
+               NO_PROXY="127.0.0.1", RAYON_NUM_THREADS="1")
+
+    def record(ts, role, content):
+        return (json.dumps({"type": "message", "ts": ts, "role": role, "content": content},
+                           ensure_ascii=False) + "\n").encode("utf-8")
+
+    older = "0000000001000-aaaaaaaa"
+    newer = "0000000002000-bbbbbbbb"
+    old_path, new_path = (sessions / f"{sid}.jsonl" for sid in (older, newer))
+    old_bytes = record(1500, "user", "older healthy prompt")
+    old_path.write_bytes(old_bytes)
+    new_bytes = (record(2001, "assistant", "not a title")
+                 + record(2002, "user", " \t\n") + record(2003, "user", "héllo\n 世界")
+                 + record(2500, "assistant", "x" * 512)
+                 + b'{"type":"message","ts":"bad"}\n')
+    new_path.write_bytes(new_bytes)
+    new_path.with_suffix(".name").write_text("Latest damaged fixture\n", encoding="utf-8")
+    count = len(server.calls)
+    assert not (home / "sessions.db").exists()
+    for selector in ("--last", "Latest damaged fixture"):
+        p = subprocess.run([binary, "--deny-network", "--permission-mode", "read-only",
+                            "--no-web-search", "resume", selector], cwd=work,
+                           env=env, capture_output=True, text=True, timeout=45)
+        assert p.returncode != 0 and "damaged transcript" in p.stderr, (p.stdout, p.stderr)
+        assert newer in p.stderr and "Latest damaged fixture" in p.stderr, p.stderr
+        assert len(server.calls) == count, "refusing damaged history must not submit a turn"
+        with sqlite3.connect(home / "sessions.db") as db:
+            rows = db.execute("select id,title,name,name_is_manual,turns,created_at,updated_at "
+                              "from sessions order by id").fetchall()
+        assert rows == [(older, "older healthy prompt", None, 0, 1, 1000, 1500),
+                        (newer, "héllo 世界", "Latest damaged fixture", 1, 2, 2000, 2500)], rows
+        assert old_path.read_bytes() == old_bytes and new_path.read_bytes() == new_bytes
+        assert sorted(x.stem for x in sessions.glob("*.jsonl")) == [older, newer]
+    print("legacy backfill: exact index metadata and damaged latest refusal passed")
+
+
 def check(binary, root, server):
     work, other, home = (root / v for v in ("work", "other", "home"))
     for w in [work, other]:
@@ -182,6 +233,7 @@ if __name__ == "__main__":
         server.gets = 0
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            check_legacy_backfill(str(Path(sys.argv[1]).resolve()), Path(tmp), server)
             check(str(Path(sys.argv[1]).resolve()), Path(tmp), server)
         finally:
             server.shutdown()
