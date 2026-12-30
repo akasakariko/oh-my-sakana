@@ -619,6 +619,89 @@ mod tests {
         assert!(!history[1].is_compaction_recap);
     }
 
+
+    /// Compact the same kept files twice, crossing a real transcript reopen.
+    /// Check the request parts as well as the persisted replacement: a filename
+    /// in the transcript alone does not mean a provider received the image.
+    #[tokio::test]
+    async fn user_images_survive_manual_compaction_and_resume() {
+        use serde_json::{json, Value};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let event = json!({"choices":[{"index":0,"delta":{"content":"summary"},"finish_reason":"stop"}]});
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("data: {event}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            ))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = LlmClient::Http(crate::client::HttpClient::standard_chat_fixture(
+            &server.uri(),
+        ));
+        let (agent, _events) = AgentState::test_with_cwd_and_event_rx(client, dir.path());
+        const ID: &str = "compact-images";
+        let mut session = Session::new(ID, Arc::clone(&agent));
+        let mut expected = Vec::new();
+        for (i, prompt) in ["caption", ""].into_iter().enumerate() {
+            let name = dir.path().join(format!("shot-{i}.png"));
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([i as u8, 2, 3, 255]))
+                .save(&name)
+                .unwrap();
+            let kept = crate::attachments::keep(
+                dir.path(),
+                ID,
+                vec![crate::attachments::inspect(&name).unwrap()],
+            )
+            .unwrap();
+            expected.push(crate::attachments::data_url(dir.path(), ID, &kept[0]).unwrap());
+            let mut row = Message::user(prompt);
+            row.attachments = kept;
+            session.record(row);
+        }
+        for _ in 0..2 {
+            assert!(run_compaction(
+                &session,
+                "manual",
+                CompactionReason::Manual,
+                &CancellationToken::new(),
+                None,
+                None
+            )
+            .await
+            .unwrap());
+            let live = session.messages();
+            drop(session);
+            session = Session::resume(ID.into(), Arc::clone(&agent)).unwrap();
+            for history in [live, session.messages()] {
+                let retained: Vec<_> = history
+                    .iter()
+                    .filter(|m| !m.attachments.is_empty())
+                    .map(|m| (m.content.as_deref(), m.attachments.len()))
+                    .collect();
+                assert_eq!(retained, [(Some("caption"), 1), (Some(""), 1)]);
+            }
+        }
+        for request in server.received_requests().await.unwrap() {
+            let body: Value = request.body_json().unwrap();
+            let images: Vec<_> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["content"].as_array())
+                .flatten()
+                .filter_map(|p| p["image_url"]["url"].as_str())
+                .collect();
+            assert_eq!(images, expected);
+        }
+        server.verify().await;
+    }
+
     /// A typed overflow trims the oldest exchange and re-asks instead of
     /// failing the compaction.
     #[tokio::test]
