@@ -61,7 +61,9 @@ mod sealed {
     impl Sealed for super::PortableRunTree {}
 }
 
-pub(in crate::swarm) trait PortableFixtureTree: sealed::Sealed + Send + Sync {
+pub(in crate::swarm) trait PortableFixtureTree:
+    sealed::Sealed + Send + Sync
+{
     fn owner(&self) -> &Arc<ProjectGate>;
     fn revision(&self) -> u64;
     fn tree_sha256(&self) -> String;
@@ -601,9 +603,11 @@ mod tests {
         let cancel = CancellationToken::new();
         let check = tree.builtin_checks()[0].planned();
         let retired = {
-            let mut expired = tree.prepare_check(&check, &cancel).unwrap();
-            expired.deadline = CheckDeadline::new(Instant::now());
-            expired.execute().await
+            let mut expired = Some(tree.prepare_check(&check, &cancel).unwrap());
+            expired.as_mut().unwrap().deadline = CheckDeadline::new(Instant::now());
+            let run = expired.take().unwrap().execute();
+            drop(expired);
+            run.await
         };
         assert!(retired.is_err());
         drop(retired);

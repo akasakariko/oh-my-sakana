@@ -1267,7 +1267,8 @@ impl ProjectExecution {
         input: &WorkerInput,
     ) -> Result<(RunObservation, ProjectWorkerRequest)> {
         let state = self.state()?;
-        let admitted = match state.run_tree()? {
+        let tree = state.run_tree()?;
+        let admitted = match tree {
             ProjectRunTree::Disk(tree) => {
                 let (observed, request) = project_worker_admission(tree, input)?;
                 (RunObservation::Disk(observed), request)

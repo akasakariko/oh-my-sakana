@@ -447,63 +447,63 @@ fn portable_batch_is_atomic_and_refuses_foreign_or_stale_observation() {
     let other = boxed_tree();
     let selected = vec![JSON.into(), JS.into()];
     let cancel = CancellationToken::new();
-    {
+    let refused = {
         let foreign = other.observe(&selected).unwrap();
         let foreign_edit = proposal(&foreign.files()[0], GOOD_JSON);
-        let refused = current.accept_edits(foreign, vec![foreign_edit], &cancel);
-        assert!(refused.is_err());
-    }
+        current.accept_edits(foreign, vec![foreign_edit], &cancel)
+    };
+    assert!(refused.is_err());
     drop(other);
-    {
+    let refused = {
         let invalid = current.observe(&selected).unwrap();
         let first = proposal(&invalid.files()[0], GOOD_JSON);
         let mut second = proposal(&invalid.files()[1], GOOD_JS);
         second.before_sha256 = "invalid".into();
-        let refused = current.accept_edits(invalid, vec![first, second], &cancel);
-        assert!(refused.is_err());
-    }
-    {
+        current.accept_edits(invalid, vec![first, second], &cancel)
+    };
+    assert!(refused.is_err());
+    let refused = {
         let duplicate = current.observe(&selected).unwrap();
         let edits = vec![
             proposal(&duplicate.files()[0], GOOD_JSON),
             proposal(&duplicate.files()[0], BAD_JSON),
         ];
-        let refused = current.accept_edits(duplicate, edits, &cancel);
-        assert!(refused.is_err());
-    }
-    {
+        current.accept_edits(duplicate, edits, &cancel)
+    };
+    assert!(refused.is_err());
+    let refused = {
         let unselected = current.observe(&[JSON.into()]).unwrap();
         let external = current.observe(&[JS.into()]).unwrap();
         let edit = proposal(&external.files()[0], GOOD_JS);
         drop(external);
-        let refused = current.accept_edits(unselected, vec![edit], &cancel);
-        assert!(refused.is_err());
-    }
-    {
+        current.accept_edits(unselected, vec![edit], &cancel)
+    };
+    assert!(refused.is_err());
+    let refused = {
         let deletion = current.observe(&[JSON.into()]).unwrap();
         let mut edit = proposal(&deletion.files()[0], GOOD_JSON);
         edit.text = None;
-        let refused = current.accept_edits(deletion, vec![edit], &cancel);
-        assert!(refused.is_err());
-    }
-    {
+        current.accept_edits(deletion, vec![edit], &cancel)
+    };
+    assert!(refused.is_err());
+    let refused = {
         let mode = current.observe(&[JSON.into()]).unwrap();
         let mut edit = proposal(&mode.files()[0], GOOD_JSON);
         edit.executable = Some(true);
-        let refused = current.accept_edits(mode, vec![edit], &cancel);
-        assert!(refused.is_err());
-    }
-    {
+        current.accept_edits(mode, vec![edit], &cancel)
+    };
+    assert!(refused.is_err());
+    let refused = {
         let retired = current.observe(&[JSON.into()]).unwrap();
         let edit = proposal(&retired.files()[0], GOOD_JSON);
         let stopping = CancellationToken::new();
         stopping.cancel();
-        let refused = current.accept_edits(retired, vec![edit], &stopping);
-        assert!(refused.is_err());
-    }
+        current.accept_edits(retired, vec![edit], &stopping)
+    };
+    assert!(refused.is_err());
     assert_eq!(current.revision(), 0);
     assert_eq!(current.fixture_texts(JSON).unwrap(), (BASE_JSON, BASE_JSON));
-    {
+    let refused = {
         let old = current.observe(&selected).unwrap();
         let receipt = {
             let exact = current.observe(&selected).unwrap();
@@ -517,9 +517,9 @@ fn portable_batch_is_atomic_and_refuses_foreign_or_stale_observation() {
         assert_eq!(receipt.changed_files, vec![JSON, JS]);
         assert_eq!(receipt.tree_sha256, current.tree_sha256());
         let old_edit = proposal(&old.files()[0], BAD_JSON);
-        let refused = current.accept_edits(old, vec![old_edit], &cancel);
-        assert!(refused.is_err());
-    }
+        current.accept_edits(old, vec![old_edit], &cancel)
+    };
+    assert!(refused.is_err());
     assert_eq!(current.revision(), 1);
     let receipt = {
         let noop = current.observe(&selected).unwrap();
@@ -544,12 +544,12 @@ fn portable_batch_retains_revision_slots_until_observations_drop() {
         }
         held.push(current.observe(&selected).unwrap());
     }
-    {
+    let refused = {
         let observed = current.observe(&selected).unwrap();
         let edit = proposal(&observed.files()[0], GOOD_JSON);
-        let refused = current.accept_edits(observed, vec![edit], &cancel);
-        assert!(refused.is_err());
-    }
+        current.accept_edits(observed, vec![edit], &cancel)
+    };
+    assert!(refused.is_err());
     assert_eq!(current.revision(), 3);
     drop(held.remove(0));
     {
@@ -578,18 +578,18 @@ async fn portable_checker_rejects_actual_foreign_stale_or_cancelled_completions(
         command: "unapproved".into(),
     };
     assert!(current.prepare_check(&wrong, &cancel).is_err());
-    {
+    let refused = {
         let foreign = current
             .prepare_check(&plan, &cancel)
             .unwrap()
             .execute()
             .await
             .unwrap();
-        let refused = other.accept_check(foreign, &cancel);
-        assert!(refused.is_err());
-    }
+        other.accept_check(foreign, &cancel)
+    };
+    assert!(refused.is_err());
     drop(other);
-    {
+    let refused = {
         let stale = current
             .prepare_check(&plan, &cancel)
             .unwrap()
@@ -601,10 +601,10 @@ async fn portable_checker_rejects_actual_foreign_stale_or_cancelled_completions(
             let edit = proposal(&observed.files()[0], GOOD_JSON);
             current.accept_edits(observed, vec![edit], &cancel).unwrap();
         }
-        let refused = current.accept_check(stale, &cancel);
-        assert!(refused.is_err());
-    }
-    {
+        current.accept_check(stale, &cancel)
+    };
+    assert!(refused.is_err());
+    let refused = {
         let joined = current
             .prepare_check(&plan, &cancel)
             .unwrap()
@@ -612,7 +612,7 @@ async fn portable_checker_rejects_actual_foreign_stale_or_cancelled_completions(
             .await
             .unwrap();
         cancel.cancel();
-        let refused = current.accept_check(joined, &cancel);
-        assert!(refused.is_err());
-    }
+        current.accept_check(joined, &cancel)
+    };
+    assert!(refused.is_err());
 }
