@@ -56,6 +56,9 @@ impl Language {
         if !matches!((os, arch), ("linux" | "macos", "x86_64" | "aarch64")) {
             return false;
         }
+        if os == "macos" && arch == "x86_64" && !self.clang() {
+            return false;
+        }
         match self {
             Self::Java | Self::CSharp | Self::Kotlin | Self::Swift => {
                 matches!((os, arch), ("linux", "x86_64") | ("macos", "aarch64"))
@@ -71,6 +74,29 @@ impl Language {
             | Self::JavaScriptReact
             | Self::TypeScriptReact => true,
         }
+    }
+    pub(super) const fn profile(self) -> crate::sandbox::DiagnosticProfile {
+        use crate::sandbox::DiagnosticProfile as P;
+        match self {
+            Self::C => P::C,
+            Self::Cpp => P::Cpp,
+            Self::Rust => P::Rust,
+            Self::Python => P::Ty,
+            Self::JavaScript | Self::JavaScriptReact | Self::TypeScript | Self::TypeScriptReact => {
+                P::TypeScript
+            }
+            Self::Go => P::Go,
+            Self::Java => P::Java,
+            Self::CSharp => P::Roslyn,
+            Self::Kotlin => P::Kotlin,
+            Self::Swift => P::Swift,
+            Self::Php => P::Mago,
+            Self::Ruby => P::Prism,
+            Self::Shell => P::Shuck,
+        }
+    }
+    pub(super) fn detached_rust(self) -> bool {
+        self == Self::Rust && !cfg!(target_os = "macos")
     }
     pub(super) fn clang(self) -> bool {
         matches!(self, Self::C | Self::Cpp)
@@ -144,6 +170,10 @@ pub(super) struct Recipe {
 pub(super) const RUST_EMPTY: &str =
     "/opt/oms/diagnostics/rust-analyzer/2026-12-21/standalone/lib.rs";
 pub(super) fn identity(lang: Language, name: &str, version: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    if lang.clang() {
+        return name == "oms-clang-cindex" && version == "1";
+    }
     match lang {
         Language::C => name == "clangd" && !version.is_empty(),
         Language::Cpp | Language::Php | Language::Ruby | Language::Shell => {
@@ -199,15 +229,20 @@ pub(super) fn complete_installed(
         spec.cpp_includes = cpp_system_includes(program)?;
     }
     progress()?;
-    spec.init = json!({"fallbackFlags":clang_flags::fallback_flags(
-        lang == Language::Cpp, spec.clang_resource_dir.as_deref(), &spec.cpp_includes,
-    )?});
+    // The isolated Apple peer selects its actual Clang and SDK through the
+    // reviewed host profile; no compiler argv are accepted from client data.
+    #[cfg(not(target_os = "macos"))]
+    {
+        spec.init = json!({"fallbackFlags":clang_flags::fallback_flags(
+            lang == Language::Cpp, spec.clang_resource_dir.as_deref(), &spec.cpp_includes,
+        )?});
+    }
     Ok(())
 }
 /// Discovery and labels do not depend on a caller's path. Dynamic init
 /// is built again for the actual verified virtual document before launch.
 pub(super) fn template(lang: Language) -> Option<Recipe> {
-    if lang == Language::Rust {
+    if lang.detached_rust() {
         return recipe(
             lang,
             "file:///opt/oms/diagnostics/rust-analyzer/2026-12-21/standalone/",
@@ -230,12 +265,35 @@ pub(super) fn template(lang: Language) -> Option<Recipe> {
         Language::Shell => "sh",
         Language::Kotlin => "kt",
         Language::Swift => "swift",
-        Language::Rust => unreachable!(),
+        Language::Rust => "rs",
     };
     let root = "file:///__oms_c_lsp_buffers/";
     recipe(lang, root, &format!("{root}Sample.{ext}"))
 }
 pub(super) fn recipe(lang: Language, root_uri: &str, doc_uri: &str) -> Option<Recipe> {
+    let spec = base_recipe(lang, root_uri, doc_uri)?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut spec = spec;
+        spec.argv = &[]; // the sealed entry has NO user or caller-selected arguments
+        if lang.clang() {
+            spec.server = "OMS Apple Clang CIndex";
+            spec.docs =
+                "https://developer.apple.com/documentation/xcode/installing-the-command-line-tools";
+            spec.scope = if lang == Language::C {
+                "Apple Clang CIndex; C with admitted headers"
+            } else {
+                "Apple Clang CIndex; C++17 with admitted headers and installed standard library"
+            };
+            spec.mode = Mode::Pull;
+            spec.init = json!({});
+        }
+        Some(spec)
+    }
+    #[cfg(not(target_os = "macos"))]
+    Some(spec)
+}
+fn base_recipe(lang: Language, root_uri: &str, doc_uri: &str) -> Option<Recipe> {
     match lang {
         Language::C => Some(Recipe {
             clang_resource_dir: None,
@@ -305,7 +363,8 @@ mod registry_tests {
             Language::Go,
             Language::Rust,
         ] {
-            assert!(lang.supported_on("macos", "x86_64") && lang.supported_on("linux", "aarch64"));
+            assert_eq!(lang.supported_on("macos", "x86_64"), lang.clang());
+            assert!(lang.supported_on("macos", "aarch64") && lang.supported_on("linux", "aarch64"));
             assert!(
                 !lang.supported_on("windows", "x86_64") && !lang.supported_on("linux", "riscv64")
             );
