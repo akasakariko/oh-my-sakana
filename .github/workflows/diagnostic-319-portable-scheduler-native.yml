@@ -1,0 +1,103 @@
+name: DO NOT MERGE - 319 portable scheduler native test proof
+
+on:
+  push:
+    branches: [diagnose/319-portable-scheduler-native-5763757]
+    paths: ['.github/workflows/diagnostic-319-portable-scheduler-native.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostic-319-portable-scheduler-native-5763757
+  cancel-in-progress: true
+
+jobs:
+  named-portable-scheduler-tests:
+    if: github.ref == 'refs/heads/diagnose/319-portable-scheduler-native-5763757' && github.repository == 'akasakariko/oh-my-sakana' && github.event.deleted == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C linker=rust-lld' || '' }}
+    steps:
+      - name: Use committed line endings in this disposable checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          ref: 5763757909294f5f05d8a70e0fb87d9653ccb4fc
+          persist-credentials: false
+      - name: Confirm exact candidate tree and source blobs
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = '5763757909294f5f05d8a70e0fb87d9653ccb4fc'
+          test "$(git rev-parse HEAD^{tree})" = 'd973e3297e4fb61935418267734a613dae690cac'
+          test "$(git hash-object --no-filters core/Cargo.lock)" = '1971b64aaf3fd0072fc6efd97121fd469ee21320'
+          test "$(git hash-object --no-filters core/Cargo.toml)" = '02927037640efc2c58e9ab0211d0d483b03ef37d'
+          test "$(git hash-object --no-filters core/src/swarm/orchestrator.rs)" = 'b9cac74b6d0b52e4d6f07b8c6b546039e0b92b4c'
+          test "$(git hash-object --no-filters core/src/swarm/orchestrator/project_execution.rs)" = '4bf3a9f15d6488f024e255d2ce9b5d982c07780c'
+          test "$(git hash-object --no-filters core/src/swarm/orchestrator/project_execution/portable_tests.rs)" = 'c732300eea67c646ac8c830c02e8f7a087a4fb3d'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree.rs)" = 'ad664f063274a3b43c1c1707a1194c807abfe93e'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/builtin_check.rs)" = '518950693ac92962da964cafad5b2309a0859e22'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/builtin_check/portable.rs)" = '0b3b584668920a44d1a6a44d00401f588a3c7368'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/builtin_check/portable/tests.rs)" = '81f5455d487ce3c66ae82da5481184f1d36672a4'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/memory.rs)" = '894508090593566083621816c477ed8ed36b953c'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/memory/run.rs)" = 'f4e312e0a541a50288b4f804e2a38264cef29cff'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/source.rs)" = 'ab631f32de80d0dece5b0a6b4fa23dc6aa679084'
+          test "$(git hash-object --no-filters core/src/swarm/project_tree/source/identity.rs)" = 'dbc6e4fd81767ca6d1fc2af689d1e33d572bc6a5'
+          test "$(git hash-object --no-filters core/src/session/client/project_reservation.rs)" = '48d54fd08cfdd035adf96947957485a56cacf08e'
+          test "$(git hash-object --no-filters core/src/session/client.rs)" = '4649fadb682b0279fe3d47091efbbd9964e4a2ab'
+          echo "Exact #348 portable scheduler candidate and inherited foundations; locked dependencies"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Materialize tracked core embeds on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem -LiteralPath std_modules -Directory | ForEach-Object {
+            $name = $_.Name
+            Remove-Item -LiteralPath "core/embedded_wasm/$name.wasm", "core/embedded_wasm/$name.toml" -Force
+            Copy-Item -LiteralPath "std_modules/$name/$name.wasm" -Destination "core/embedded_wasm/$name.wasm"
+            Copy-Item -LiteralPath "std_modules/$name/manifest.toml" -Destination "core/embedded_wasm/$name.toml"
+          }
+          if (!(Test-Path -LiteralPath core/protocol -PathType Container)) {
+            Remove-Item -LiteralPath core/protocol -Force
+            Copy-Item -LiteralPath protocol -Destination core/protocol -Recurse
+          }
+      - name: Execute and attest seven actual portable scheduler tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path core/Cargo.toml --lib swarm::orchestrator::project_execution::portable_tests:: -- --test-threads=1 2>&1 | tee portable-scheduler-native.log
+          tr -d '\r' < portable-scheduler-native.log > portable-scheduler-normalized.log
+          grep -Fx 'running 7 tests' portable-scheduler-normalized.log
+          for name in \
+            portable_batch_is_atomic_and_refuses_foreign_or_stale_observation \
+            portable_batch_retains_revision_slots_until_observations_drop \
+            portable_checker_rejects_actual_foreign_stale_or_cancelled_completions \
+            portable_scheduler_real_checks_fail_repair_and_accept_joined_review \
+            portable_scheduler_refuses_reordered_real_passing_receipts \
+            portable_scheduler_refuses_stale_reviewer_and_unavailable_preflight \
+            portable_scheduler_stop_keeps_joined_reviewer_owned; do
+            grep -Fx "test swarm::orchestrator::project_execution::portable_tests::$name ... ok" portable-scheduler-normalized.log
+          done
+          grep -F 'test result: ok. 7 passed; 0 failed; 0 ignored;' portable-scheduler-normalized.log
+      - name: Execute and attest actual portable checker deadline test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path core/Cargo.toml --lib swarm::project_tree::memory::run::tests:: -- --test-threads=1 2>&1 | tee portable-checker-native.log
+          tr -d '\r' < portable-checker-native.log > portable-checker-normalized.log
+          grep -Fx 'running 1 test' portable-checker-normalized.log
+          grep -Fx 'test swarm::project_tree::memory::run::tests::actual_portable_checker_refuses_expired_launch_and_joined_completion ... ok' portable-checker-normalized.log
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' portable-checker-normalized.log
