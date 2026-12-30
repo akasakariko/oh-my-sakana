@@ -80,13 +80,13 @@ impl Wire {
             | Language::Ruby
             | Language::Shell => P::Minimal,
         };
-        crate::sandbox::DiagnosticAssets {
-            clang_resource_dir: spec.clang_resource_dir.as_deref(),
-            cpp_includes: &spec.cpp_includes,
+        crate::sandbox::DiagnosticAssets::new(
+            spec.clang_resource_dir.as_deref(),
+            &spec.cpp_includes,
             profile,
-            files: spec.resources,
-            env: spec.env,
-        }
+            spec.resources,
+            spec.env,
+        )
     }
     #[cfg(test)]
     pub(super) fn fixture(input: Input, output: Output) -> Self {

@@ -19,8 +19,12 @@ use crate::session::client::IdleScratchBinding;
 mod approved_native;
 pub(in crate::swarm) mod builtin_check;
 pub(in crate::swarm) mod fixed_login;
+mod memory;
+#[cfg(test)]
+pub(in crate::swarm) use memory::run as portable_run;
 pub(in crate::swarm) mod native_check;
 pub(in crate::swarm) mod retention;
+mod source;
 pub(super) mod storage;
 
 const MAX_FILES: usize = 128;

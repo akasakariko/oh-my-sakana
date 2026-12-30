@@ -80,6 +80,7 @@ fn same_workspace(origin: &Workspace, path: &Path) -> bool {
     Workspace::open(path).is_ok_and(|actual| origin.same(&actual))
 }
 
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn select_explicit(path: &Path, cwd: &Path, root: &Path, identity: &Path) -> Option<PathBuf> {
     let has_parent = path
         .components()
@@ -109,36 +110,21 @@ fn trusted_installed(path: &Path) -> Option<PathBuf> {
     .then_some(actual)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn discover_installed(end: std::time::Instant) -> Option<PathBuf> {
     if std::time::Instant::now() >= end {
         return None;
     }
-    #[cfg(target_os = "linux")]
-    {
-        // Fixed system package locations only (never PATH or a project
-        // executable). Support distro packages named clangd-N as well.
-        trusted_installed(Path::new("/usr/bin/clangd")).or_else(|| {
-            (14..=99)
-                .rev()
-                .take_while(|_| std::time::Instant::now() < end)
-                .find_map(|version| {
-                    trusted_installed(&PathBuf::from(format!("/usr/bin/clangd-{version}")))
-                })
-        })
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Skip /usr/bin/clangd: this may be a dynamic Xcode selection shim.
-        ["/Library/Developer/CommandLineTools/usr/bin/clangd",
-         "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clangd"]
-            .into_iter().take_while(|_| std::time::Instant::now() < end)
-            .find_map(|path| trusted_installed(Path::new(path)))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
+    // Fixed system package locations only (never PATH or a project
+    // executable). Support distro packages named clangd-N as well.
+    trusted_installed(Path::new("/usr/bin/clangd")).or_else(|| {
+        (14..=99)
+            .rev()
+            .take_while(|_| std::time::Instant::now() < end)
+            .find_map(|version| {
+                trusted_installed(&PathBuf::from(format!("/usr/bin/clangd-{version}")))
+            })
+    })
 }
 
 // Reject known unlaunchable paths before taking any diagnostic snapshots.
@@ -405,7 +391,9 @@ impl Diagnostics {
         )
         .context("incompatible language adapter")?;
         ensure!(
-            !spec.server.is_empty() && spec.docs.starts_with("https://"),
+            !spec.server.is_empty()
+                && spec.docs.starts_with("https://")
+                && (lang.clang() || !spec.candidates.is_empty()),
             "incomplete built-in diagnostic recipe"
         );
         let (wire, spec) = self.prepare_wire(guard, lang, spec).await?;

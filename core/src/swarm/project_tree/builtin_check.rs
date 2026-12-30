@@ -3,22 +3,21 @@
 //! Source inputs are exact immutable private revisions.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use serde::de::IgnoredAny;
-use serde::Deserialize as _;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     fixed_login, storage, CheckDeadline, CompletedProjectCheck, PrivateProjectWorktree,
     ProjectCheckCancellation, ProjectCheckEvidence, ProjectCheckJob, ProjectGate, Version,
-    MAX_FILE_BYTES,
 };
 use crate::session::client::Conversation;
 use crate::swarm::{CheckRecord, CheckStatus, PlannedCheck};
+
+mod portable;
+use portable::{PortableOutcome, PortableRecipe};
 
 /// Host-enrolled checks. Name and command are display metadata, not executable
 /// strings. Model output cannot change the recipe or oracle.
@@ -29,129 +28,11 @@ pub struct BuiltinProjectCheck {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BuiltinCheckKind {
-    Json,
-    JavaScript(JsOracle),
+    Portable(PortableRecipe),
     OmsLogin,
     Native(super::approved_native::ApprovedNativeCheck),
 }
-const MAX_JS_VECTORS: usize = 8;
 pub(in crate::swarm) const MAX_JS_ORACLE_BYTES: usize = 4096;
-const MAX_JS_RESULT_BYTES: usize = 4096;
-const JS_CHECK_TIME: Duration = Duration::from_secs(5);
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JsVector {
-    input: serde_json::Value,
-    expected: serde_json::Value,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct JsOracle {
-    vectors: Vec<JsVector>,
-    canonical: String,
-    digest: String,
-}
-const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
-
-/// Exact mathematical decimal key for validated JSON number spellings.
-/// Strip insignificant zeroes and combine the decimal/exponent positions.
-/// No conversion to binary floating point is used for equality.
-fn decimal_key(text: &str) -> Option<(bool, String, i32)> {
-    let (mantissa, power) = text.find(['e', 'E']).map_or(Some((text, 0i32)), |index| {
-        Some((&text[..index], text[index + 1..].parse::<i32>().ok()?))
-    })?;
-    let negative = mantissa.starts_with('-');
-    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
-    let fraction = unsigned
-        .find('.')
-        .map_or(0, |index| unsigned.len() - index - 1);
-    let digits = unsigned.replace('.', "");
-    let significant = digits.trim_start_matches('0');
-    if significant.is_empty() {
-        return Some((false, "0".into(), 0));
-    }
-    let trimmed = significant.trim_end_matches('0');
-    let exponent = power
-        .checked_sub(i32::try_from(fraction).ok()?)?
-        .checked_add(i32::try_from(significant.len() - trimmed.len()).ok()?)?;
-    Some((negative, trimmed.to_owned(), exponent))
-}
-
-/// Only accept numerals whose precise decimal spelling round-trips through
-/// the host JSON parser, within the safe JS-number magnitude. This rejects
-/// hidden rounding/underflow/oversized integers before evaluating a guest.
-fn supported_number(raw: &str) -> bool {
-    let Ok(number) = serde_json::from_str::<serde_json::Number>(raw) else {
-        return false;
-    };
-    let in_range = match (number.as_u64(), number.as_i64()) {
-        (Some(integer), _) => integer <= MAX_SAFE_JS_INTEGER,
-        (None, Some(integer)) => integer.unsigned_abs() <= MAX_SAFE_JS_INTEGER,
-        (None, None) => number
-            .as_f64()
-            .is_some_and(|float| float.is_finite() && float.abs() <= 9_007_199_254_740_991.0),
-    };
-    let original = decimal_key(raw);
-    in_range && original.is_some() && original == decimal_key(&number.to_string())
-}
-
-/// Validate every numeric token in already parsed JSON, including nested
-/// arrays/objects; escaped quoted strings are data, not number spellings.
-fn supported_json_numbers(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => {
-                index += 1;
-                while index < bytes.len() {
-                    match bytes[index] {
-                        b'\\' => index = (index + 2).min(bytes.len()),
-                        b'"' => {
-                            index += 1;
-                            break;
-                        }
-                        _ => index += 1,
-                    }
-                }
-            }
-            b'-' | b'0'..=b'9' => {
-                let start = index;
-                index += 1;
-                while index < bytes.len()
-                    && matches!(bytes[index], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-                {
-                    index += 1;
-                }
-                if !supported_number(&raw[start..index]) {
-                    return false;
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    true
-}
-
-/// Both values have passed the original-token precision check. Compare
-/// recursively without treating integral/decimal/exponent forms differently.
-fn equal_json(left: &serde_json::Value, right: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    match (left, right) {
-        (Value::Number(a), Value::Number(b)) => {
-            let key = decimal_key(&a.to_string());
-            key.is_some() && key == decimal_key(&b.to_string())
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal_json(a, b))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(key, a)| b.get(key).is_some_and(|b| equal_json(a, b)))
-        }
-        _ => left == right,
-    }
-}
 
 // These are the public ordinary and deliberate persistence-negative versions
 // of exactly cli/src/prefs.rs at the enrolled public OMS base. Restrict the
@@ -199,6 +80,25 @@ pub(super) fn check_oms_login_baseline(files: &BTreeMap<String, Version>) -> Res
 }
 
 impl BuiltinProjectCheck {
+    #[cfg(test)]
+    pub(super) fn is_portable(&self) -> bool {
+        matches!(self.kind, BuiltinCheckKind::Portable(_))
+    }
+
+    // Test-only sealed scheduler adapter: actual typed evaluation on the
+    // supplied immutable memory bytes, never a native process or receipt.
+    #[cfg(test)]
+    pub(super) fn run_portable_bytes(
+        &self,
+        text: Option<&str>,
+        stopping: &ProjectCheckCancellation<'_>,
+    ) -> Result<(CheckStatus, String)> {
+        let BuiltinCheckKind::Portable(recipe) = &self.kind else {
+            anyhow::bail!("portable fixture requires a JSON or pure JS recipe");
+        };
+        Ok(portable_record_parts(recipe.run(text, stopping)?))
+    }
+
     pub const OMS_LOGIN_PATH: &'static str = fixed_login::PATH;
     pub const OMS_LOGIN_BASE: &'static str = fixed_login::BASE;
     pub const OMS_LOGIN_MAX_RUNTIME: Duration = Duration::from_secs(fixed_login::RUNTIME_S);
@@ -241,7 +141,7 @@ impl BuiltinProjectCheck {
         Self::checked_path(&path, ".json")?;
         Ok(Self {
             path,
-            kind: BuiltinCheckKind::Json,
+            kind: BuiltinCheckKind::Portable(PortableRecipe::json()),
         })
     }
     /// Intake is pure: no filesystem discovery, executable launch, capability
@@ -318,59 +218,26 @@ impl BuiltinProjectCheck {
     /// of mutable project bytes. Digest covers the actual canonical oracle.
     pub fn javascript(path: String, vectors_json: &str) -> Result<Self> {
         Self::checked_path(&path, ".js")?;
-        ensure!(
-            vectors_json.len() <= MAX_JS_ORACLE_BYTES,
-            "JS test oracle exceeds 4 KiB"
-        );
-        let vectors: Vec<JsVector> = serde_json::from_str(vectors_json).map_err(|_| {
-            anyhow::anyhow!("expected JSON array of input/expected JS test vectors")
-        })?;
-        ensure!(supported_json_numbers(vectors_json),
-            "unsupported JS oracle number; use an exact JSON string for values outside safe round-tripping precision");
-        Self::from_vectors(path, vectors)
+        Ok(Self {
+            path,
+            kind: BuiltinCheckKind::Portable(PortableRecipe::javascript(vectors_json)?),
+        })
     }
+
     /// Exactly one JSON array with optional internal whitespace, preserving
     /// the following task/flag. Parse a bounded byte prefix only.
     pub(in crate::swarm) fn javascript_prefix(path: String, rest: &str) -> Result<(Self, &str)> {
         Self::checked_path(&path, ".js")?;
-        let prefix = &rest[..rest.floor_char_boundary(rest.len().min(MAX_JS_ORACLE_BYTES))];
-        let mut stream = serde_json::Deserializer::from_str(prefix).into_iter::<Vec<JsVector>>();
-        let vectors = stream
-            .next()
-            .transpose()
-            .map_err(|_| anyhow::anyhow!("expected bounded JSON array of JS test vectors"))?
-            .context("missing JS test vector array")?;
-        let end = stream.byte_offset();
-        ensure!(supported_json_numbers(&rest[..end]),
-            "unsupported JS oracle number; use an exact JSON string for values outside safe round-tripping precision");
-        let next = &rest[end..];
-        ensure!(
-            next.is_empty() || next.starts_with(char::is_whitespace),
-            "JS test vectors must be followed by whitespace or end of command"
-        );
-        Ok((Self::from_vectors(path, vectors)?, next.trim_start()))
+        let (recipe, next) = PortableRecipe::javascript_prefix(rest)?;
+        Ok((
+            Self {
+                path,
+                kind: BuiltinCheckKind::Portable(recipe),
+            },
+            next,
+        ))
     }
-    fn from_vectors(path: String, vectors: Vec<JsVector>) -> Result<Self> {
-        use sha2::{Digest, Sha256};
-        ensure!(
-            (1..=MAX_JS_VECTORS).contains(&vectors.len()),
-            "register 1 to 8 JS test vectors"
-        );
-        let canonical = serde_json::to_string(&vectors)?;
-        ensure!(
-            canonical.len() <= MAX_JS_ORACLE_BYTES,
-            "canonical JS oracle exceeds 4 KiB"
-        );
-        let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
-        Ok(Self {
-            path,
-            kind: BuiltinCheckKind::JavaScript(JsOracle {
-                vectors,
-                canonical,
-                digest,
-            }),
-        })
-    }
+
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -378,20 +245,13 @@ impl BuiltinProjectCheck {
     /// commands and are never supplied to the evaluated function.
     pub fn javascript_oracle(&self) -> Option<(&str, &str, usize)> {
         match &self.kind {
-            BuiltinCheckKind::Json | BuiltinCheckKind::OmsLogin | BuiltinCheckKind::Native(_) => {
-                None
-            }
-            BuiltinCheckKind::JavaScript(oracle) => {
-                Some((&oracle.canonical, &oracle.digest, oracle.vectors.len()))
-            }
+            BuiltinCheckKind::Portable(recipe) => recipe.javascript_oracle(),
+            BuiltinCheckKind::OmsLogin | BuiltinCheckKind::Native(_) => None,
         }
     }
     pub fn planned(&self) -> PlannedCheck {
         match &self.kind {
-            BuiltinCheckKind::Json => PlannedCheck {
-                name: format!("JSON syntax: {}", self.path),
-                command: format!("builtin:json-syntax {}", self.path),
-            },
+            BuiltinCheckKind::Portable(recipe) => recipe.planned(&self.path),
             BuiltinCheckKind::OmsLogin => PlannedCheck {
                 name: format!("Fixed OMS two-terminal login: {}", fixed_login::PATH),
                 command: format!(
@@ -400,13 +260,7 @@ impl BuiltinProjectCheck {
                     fixed_login::BASE
                 ),
             },
-            BuiltinCheckKind::JavaScript(oracle) => PlannedCheck {
-                name: format!("Pure JS vectors: {}", self.path),
-                command: format!(
-                    "builtin:pure-js {} oracle-sha256:{}",
-                    self.path, oracle.digest
-                ),
-            },
+
             BuiltinCheckKind::Native(spec) => PlannedCheck {
                 name: format!("Approved offline native cases: {}", self.path),
                 command: format!(
@@ -626,129 +480,13 @@ impl BuiltinCheckPermit {
     }
 }
 
-/// The parser receives only this bounded stream. In particular, no error
-/// includes the source's contents, and a retired read cannot produce success.
-struct CheckedBytes<'a, 'b> {
-    remaining: &'a [u8],
-    stopping: &'b ProjectCheckCancellation<'b>,
-}
-
-impl Read for CheckedBytes<'_, '_> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.stopping.is_cancelled() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let count = out.len().min(4096).min(self.remaining.len());
-        out[..count].copy_from_slice(&self.remaining[..count]);
-        self.remaining = &self.remaining[count..];
-        Ok(count)
+/// A local pass/fail is only data. This private conversion does not mint
+/// a scheduler receipt; the existing joined admission/acceptance must do so.
+fn portable_record_parts(outcome: PortableOutcome) -> (CheckStatus, String) {
+    match outcome {
+        PortableOutcome::Passed(output) => (CheckStatus::Passed, output),
+        PortableOutcome::Failed(output) => (CheckStatus::Failed, output),
     }
-}
-
-fn validate_json(
-    text: Option<&str>,
-    stopping: &ProjectCheckCancellation<'_>,
-) -> Result<(CheckStatus, String)> {
-    ensure!(!stopping.is_cancelled(), "built-in checker retired");
-    let Some(text) = text else {
-        return Ok((CheckStatus::Failed, "selected JSON file is absent".into()));
-    };
-    ensure!(
-        text.len() <= MAX_FILE_BYTES,
-        "built-in check input exceeds bound"
-    );
-    let reader = CheckedBytes {
-        remaining: text.as_bytes(),
-        stopping,
-    };
-    let mut parser = serde_json::Deserializer::from_reader(reader);
-    // IgnoredAny consumes data without constructing an arbitrary JSON value
-    // tree. end() rejects trailing values, junk and invalid trailing bytes.
-    let result = IgnoredAny::deserialize(&mut parser).and_then(|_| parser.end());
-    ensure!(!stopping.is_cancelled(), "built-in checker retired");
-    Ok(match result {
-        Ok(_) => (
-            CheckStatus::Passed,
-            "built-in JSON syntax check passed (not schema or application tests)".into(),
-        ),
-        Err(error) => (
-            CheckStatus::Failed,
-            format!(
-                "built-in JSON syntax check failed near line {}, column {}",
-                error.line(),
-                error.column()
-            ),
-        ),
-    })
-}
-
-/// Actual source evaluation on an immutable project revision. Each case is
-/// a separate guest; the function receives only its input, never expected.
-fn validate_javascript(
-    text: Option<&str>,
-    oracle: &JsOracle,
-    stopping: &ProjectCheckCancellation<'_>,
-) -> Result<(CheckStatus, String)> {
-    ensure!(!stopping.is_cancelled(), "built-in checker retired");
-    let Some(source) = text else {
-        return Ok((CheckStatus::Failed, "selected JS file is absent".into()));
-    };
-    ensure!(
-        source.len() <= MAX_FILE_BYTES,
-        "built-in check input exceeds bound"
-    );
-    let deadline = stopping
-        .deadline
-        .context("missing absolute JS check deadline")?
-        .expires
-        .min(Instant::now() + JS_CHECK_TIME);
-    let mut cancels = vec![stopping.owner.clone(), stopping.external.clone()];
-    if let Some(session) = stopping.session {
-        cancels.push(session.clone());
-    }
-    for (index, vector) in oracle.vectors.iter().enumerate() {
-        ensure!(!stopping.is_cancelled(), "built-in checker retired");
-        ensure!(Instant::now() < deadline, "pure JS check timed out");
-        let input = serde_json::to_string(&vector.input)?;
-        let outcome = crate::tools::builtins::evaluate_pure_js_case(
-            source,
-            &input,
-            MAX_JS_RESULT_BYTES,
-            cancels.clone(),
-            deadline,
-        )?;
-        ensure!(!stopping.is_cancelled(), "built-in checker retired");
-        ensure!(Instant::now() < deadline, "pure JS check timed out");
-        let actual = outcome.and_then(|value| {
-            let parsed = serde_json::from_str::<serde_json::Value>(&value).ok()?;
-            supported_json_numbers(&value).then_some(parsed)
-        });
-        if !actual
-            .as_ref()
-            .is_some_and(|actual| equal_json(actual, &vector.expected))
-        {
-            let reason = if actual.is_some() {
-                "different JSON value"
-            } else {
-                "invalid synchronous JSON string result or guest error"
-            };
-            return Ok((
-                CheckStatus::Failed,
-                format!(
-                    "pure JS case {}/{} failed: {reason}",
-                    index + 1,
-                    oracle.vectors.len()
-                ),
-            ));
-        }
-    }
-    Ok((
-        CheckStatus::Passed,
-        format!(
-            "pure JS: all {} registered vectors passed (not Node/npm or native application tests)",
-            oracle.vectors.len()
-        ),
-    ))
 }
 
 /// Submit only one host-selected private snapshot. The worker has no path
@@ -858,9 +596,8 @@ pub(in crate::swarm) fn run_builtin_check(
         BuiltinCheckKind::OmsLogin => {
             validate_oms_login(&job, &stopping, fixed_source.as_ref(), launch_until)?
         }
-        BuiltinCheckKind::Json => validate_json(selected.bytes.as_deref(), &stopping)?,
-        BuiltinCheckKind::JavaScript(oracle) => {
-            validate_javascript(selected.bytes.as_deref(), oracle, &stopping)?
+        BuiltinCheckKind::Portable(portable) => {
+            portable_record_parts(portable.run(selected.bytes.as_deref(), &stopping)?)
         }
         BuiltinCheckKind::Native(spec) => {
             ensure!(
@@ -913,37 +650,6 @@ mod oms_login_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn actual_json_parser_rejects_invalid_and_missing_documents_without_echoing_bytes() {
-        let owner = CancellationToken::new();
-        let external = CancellationToken::new();
-        let deadline = CheckDeadline::new(Instant::now() + Duration::from_secs(5));
-        let stopping = ProjectCheckCancellation {
-            owner: &owner,
-            external: &external,
-            session: None,
-            deadline: Some(&deadline),
-        };
-        for (source, wanted) in [
-            (
-                Some(r#"{"name":"ordinary","array":[1,true,null]}"#),
-                CheckStatus::Passed,
-            ),
-            (Some("42"), CheckStatus::Passed),
-            (Some(""), CheckStatus::Failed),
-            (Some("{\"private-synthetic-marker\":}"), CheckStatus::Failed),
-            (Some("{} {}"), CheckStatus::Failed),
-            (Some("[1,]"), CheckStatus::Failed),
-            (None, CheckStatus::Failed),
-        ] {
-            let (actual, output) = validate_json(source, &stopping).unwrap();
-            assert_eq!(actual, wanted);
-            assert!(!output.contains("private-synthetic-marker"));
-        }
-        external.cancel();
-        assert!(validate_json(Some("{}"), &stopping).is_err());
-    }
 
     #[test]
     fn pure_js_oracle_is_canonical_bounded_and_distinct() {
@@ -1016,150 +722,6 @@ mod tests {
             .unwrap()
             .with_builtin_checks(vec![first, changed])
             .is_err());
-    }
-
-    #[test]
-    fn pure_js_numbers_are_precise_or_explicitly_refused() {
-        for raw in [
-            "1",
-            "1.0",
-            "1e0",
-            "-0.00",
-            "0.125",
-            "9007199254740991",
-            "-9007199254740991",
-        ] {
-            assert!(supported_number(raw), "{raw}");
-        }
-        for raw in [
-            "9007199254740992",
-            "9007199254740993",
-            "-9007199254740992",
-            "9007199254740990.9",
-            "1.00000000000000001",
-            "1e-400",
-        ] {
-            assert!(!supported_number(raw), "{raw}");
-            assert!(
-                BuiltinProjectCheck::javascript(
-                    "logic.js".into(),
-                    &format!("[{{\"input\":0,\"expected\":{{\"n\":[{raw}]}}}}]")
-                )
-                .is_err(),
-                "{raw}"
-            );
-        }
-        let a = serde_json::from_str(r#"{"nested":[1.0,{"n":1e0},0.125,-0.0]}"#).unwrap();
-        let b = serde_json::from_str(r#"{"nested":[1,{"n":1},0.125,0]}"#).unwrap();
-        assert!(equal_json(&a, &b));
-        assert!(supported_json_numbers(
-            r#"{"string":"9007199254740993 \"text\" -9e500","number":1.0}"#
-        ));
-        let owner = CancellationToken::new();
-        let external = CancellationToken::new();
-        let deadline = CheckDeadline::new(Instant::now() + Duration::from_secs(30));
-        let stopping = ProjectCheckCancellation {
-            owner: &owner,
-            external: &external,
-            session: None,
-            deadline: Some(&deadline),
-        };
-        let recipe = BuiltinProjectCheck::javascript(
-            "logic.js".into(),
-            r#"[{"input":1e0,"expected":{"n":[1.0,9007199254740991]}}]"#,
-        )
-        .unwrap();
-        let BuiltinCheckKind::JavaScript(oracle) = recipe.kind else {
-            panic!("JS recipe")
-        };
-        for (source, expected_status) in [
-            (
-                "raw => JSON.stringify({n:[JSON.parse(raw),Number.MAX_SAFE_INTEGER]})",
-                CheckStatus::Passed,
-            ),
-            (
-                r#"raw => '{"n":[1e0,9007199254740991]}'"#,
-                CheckStatus::Passed,
-            ),
-            (
-                r#"raw => '{"n":[1.00000000000000001,9007199254740991]}'"#,
-                CheckStatus::Failed,
-            ),
-            (
-                r#"raw => '{"n":[1,9007199254740992]}'"#,
-                CheckStatus::Failed,
-            ),
-        ] {
-            let (status, report) = validate_javascript(Some(source), &oracle, &stopping).unwrap();
-            assert_eq!(status, expected_status, "{source}: {report}");
-        }
-    }
-
-    #[test]
-    fn actual_pure_js_vectors_use_fresh_vm_and_reject_spurious_passes() {
-        let owner = CancellationToken::new();
-        let external = CancellationToken::new();
-        let check = BuiltinProjectCheck::javascript(
-            "logic.js".into(),
-            r#"[{"input":2,"expected":4},{"input":5,"expected":10}]"#,
-        )
-        .unwrap();
-        let BuiltinCheckKind::JavaScript(oracle) = check.kind else {
-            panic!("JS recipe")
-        };
-        for (source, wanted) in [
-            ("raw => JSON.stringify(JSON.parse(raw) * 2)", CheckStatus::Passed),
-            ("raw => JSON.stringify(JSON.parse(raw) + 2)", CheckStatus::Failed),
-            ("raw => 4", CheckStatus::Failed),
-            ("async raw => JSON.stringify(JSON.parse(raw) * 2)", CheckStatus::Failed),
-            ("raw => { throw new Error('private-marker') }", CheckStatus::Failed),
-            ("raw => 'x'.repeat(4097)", CheckStatus::Failed),
-            ("raw => { Promise.resolve().then(() => 1); return JSON.stringify(JSON.parse(raw)*2) }", CheckStatus::Failed),
-            ("raw => { globalThis.seen = (globalThis.seen || 0) + 1; return JSON.stringify(JSON.parse(raw)*2*seen) }", CheckStatus::Passed),
-            ("raw => { if (typeof tools !== 'undefined' || typeof require !== 'undefined' || typeof process !== 'undefined' || typeof fetch !== 'undefined') throw new Error('unavailable capability'); return JSON.stringify(JSON.parse(raw)*2) }", CheckStatus::Passed),
-        ] {
-            let deadline = CheckDeadline::new(Instant::now() + Duration::from_secs(30));
-            let stopping = ProjectCheckCancellation { owner: &owner, external: &external, session: None, deadline: Some(&deadline) };
-            let (status, report) = validate_javascript(Some(source), &oracle, &stopping).unwrap();
-            assert_eq!(status, wanted, "{source}: {report}");
-            assert!(!report.contains("private-marker"));
-        }
-        let deadline = CheckDeadline::new(Instant::now() + Duration::from_millis(100));
-        let stopping = ProjectCheckCancellation {
-            owner: &owner,
-            external: &external,
-            session: None,
-            deadline: Some(&deadline),
-        };
-        let started = Instant::now();
-        assert!(
-            validate_javascript(Some("raw => { while(true) {} }"), &oracle, &stopping).is_err()
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "infinite guest joined too late"
-        );
-        let deadline = CheckDeadline::new(Instant::now() + Duration::from_secs(30));
-        let stopping = ProjectCheckCancellation {
-            owner: &owner,
-            external: &external,
-            session: None,
-            deadline: Some(&deadline),
-        };
-        let token = external.clone();
-        let cancel = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            token.cancel();
-        });
-        let started = Instant::now();
-        assert!(
-            validate_javascript(Some("raw => { while(true) {} }"), &oracle, &stopping).is_err()
-        );
-        cancel.join().unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "cancelled guest joined too late"
-        );
     }
 
     #[test]

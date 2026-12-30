@@ -205,7 +205,7 @@ pub(crate) use diagnostic_manifest::{DiagnosticManifest, PlanAudit};
 /// Capabilities are selected by the host's closed adapter registry, never by a peer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DiagnosticProfile {
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     InertFixture,
     C,
     Cpp,
@@ -216,6 +216,7 @@ pub(crate) enum DiagnosticProfile {
     Swift,
     Minimal,
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl DiagnosticProfile {
     pub(crate) const fn clang(self) -> bool {
         match self {
@@ -251,6 +252,7 @@ impl DiagnosticProfile {
         }
     }
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub(crate) struct DiagnosticAssets<'a> {
     pub(crate) clang_resource_dir: Option<&'a Path>,
@@ -259,6 +261,39 @@ pub(crate) struct DiagnosticAssets<'a> {
     pub(crate) files: &'static [&'static str],
     pub(crate) env: &'static [(&'static str, &'static str)],
 }
+// An unsupported host cannot construct a native resource grant. Keep the
+// transport's shared signature, but do not retain any of the supplied paths,
+// environment or profile on a backend that must refuse every launch.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct DiagnosticAssets<'a>(std::marker::PhantomData<&'a Path>);
+
+impl<'a> DiagnosticAssets<'a> {
+    pub(crate) fn new(
+        clang_resource_dir: Option<&'a Path>,
+        cpp_includes: &'a [std::path::PathBuf],
+        profile: DiagnosticProfile,
+        files: &'static [&'static str],
+        env: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            Self {
+                clang_resource_dir,
+                cpp_includes,
+                profile,
+                files,
+                env,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (clang_resource_dir, cpp_includes, profile, files, env);
+            Self(std::marker::PhantomData)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl DiagnosticAssets<'_> {
     #[cfg(test)]
     pub(crate) const CLANG: Self = Self {
@@ -268,7 +303,6 @@ impl DiagnosticAssets<'_> {
         files: &[],
         env: &[],
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn validate(&self) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         anyhow::ensure!(

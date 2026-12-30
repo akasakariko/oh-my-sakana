@@ -479,6 +479,8 @@ jobs:
       run: cargo test --locked --manifest-path core/Cargo.toml --lib hashline
     - name: Verify credential floor on native file tools and Windows path rules
       run: cargo test --locked --manifest-path core/Cargo.toml --lib credential_floor
+    - name: Verify unsupported diagnostics never probe or launch on Windows
+      run: cargo nextest run --locked --manifest-path core/Cargo.toml --lib --no-tests=fail -E 'test(=lsp::discovery::windows_tests::no_native_diagnostics_backend_never_probes_or_launches)'
     - name: Test session writer ownership and replay
       run: cargo nextest run --locked --manifest-path cli/Cargo.toml --test session_owner
     - name: Test doctor with closed pipes and the platform shell

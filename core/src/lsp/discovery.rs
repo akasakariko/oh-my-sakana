@@ -1,9 +1,8 @@
 //! Distinguish an absent local package from a rejected or unusable one. Never
 //! ask a user to install over an unsafe executable, bad pin or missing sandbox.
-use super::{
-    adapters::{self, Language},
-    Settings,
-};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::adapters;
+use super::{adapters::Language, Settings};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -305,5 +304,58 @@ fn candidate(path: &Path) -> Status {
         Err(e) if e.kind() == ErrorKind::NotFound => Status::ConfirmedMissing,
         Err(_) => Status::Unavailable,
         Ok(_) => super::trusted_installed(path).map_or(Status::UnsafeOrWrongPin, Status::Ready),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::lsp::{adapters, Wire};
+
+    #[test]
+    fn no_native_diagnostics_backend_never_probes_or_launches() {
+        let workspace = tempfile::tempdir().unwrap();
+        let operator_path = workspace.path().with_extension("exe");
+        for program in [None, Some(operator_path.clone())] {
+            let registry = Registry::new(
+                workspace.path(),
+                Settings {
+                    enabled: true,
+                    workspace: None,
+                    program,
+                },
+            )
+            .unwrap();
+            for name in [
+                "x.c", "x.cpp", "x.rs", "x.py", "x.js", "x.ts", "x.jsx", "x.tsx", "x.go", "X.java",
+                "x.cs", "x.php", "x.rb", "x.sh", "x.kt", "x.swift",
+            ] {
+                let lang = Language::from_path(Path::new(name)).unwrap();
+                assert_eq!(
+                    registry.discover(lang, Instant::now(), &|| panic!(
+                        "probed unsupported language"
+                    )),
+                    Status::Unsupported,
+                    "{name}"
+                );
+            }
+        }
+        // Even a direct transport call must refuse, without consulting a
+        // backend or borrowing ordinary MCP/MXC launch authority.
+        let recipe = adapters::template(Language::C).unwrap();
+        let Err(err) = Wire::open_for(
+            &operator_path,
+            workspace.path(),
+            Language::C,
+            &recipe,
+            &|| panic!("planned an unsupported launch"),
+            &|| panic!("authorized an unsupported launch"),
+        ) else {
+            panic!("unsupported Windows transport must refuse");
+        };
+        assert_eq!(
+            err.to_string(),
+            "no workspace-only diagnostics sandbox available"
+        );
     }
 }

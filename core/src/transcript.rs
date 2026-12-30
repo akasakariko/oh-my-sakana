@@ -778,6 +778,21 @@ pub struct TranscriptSummary {
 /// Summarize the transcript at `path`. `None` when the file cannot be opened;
 /// unparsable lines inside it are skipped and flagged.
 pub fn summarize(path: &Path) -> Option<TranscriptSummary> {
+    summarize_impl(path, true, one_line)
+}
+
+/// Backfill needs the index metadata, not the discarded conversation tail.
+/// Parse the same complete records as a picker summary, including damage;
+/// only format user inputs while still looking for the first nonempty title.
+pub(crate) fn summarize_for_index(path: &Path) -> Option<TranscriptSummary> {
+    summarize_impl(path, false, one_line)
+}
+
+fn summarize_impl<F: FnMut(&str) -> String>(
+    path: &Path,
+    include_preview: bool,
+    mut format_line: F,
+) -> Option<TranscriptSummary> {
     use std::io::BufRead;
 
     let id = path.file_stem()?.to_str()?.to_owned();
@@ -821,15 +836,18 @@ pub fn summarize(path: &Path) -> Option<TranscriptSummary> {
                     // System prompts and tool results are plumbing.
                     _ => continue,
                 };
-                let text = one_line(message.content.as_deref().unwrap_or_default());
                 if is_user {
                     // A turn even when it is attachments alone.
                     turns += 1;
-                    if title.is_empty() {
-                        title.clone_from(&text);
-                    }
                 }
-                if text.is_empty() {
+                if !include_preview && (!is_user || !title.is_empty()) {
+                    continue;
+                }
+                let text = format_line(message.content.as_deref().unwrap_or_default());
+                if is_user && title.is_empty() {
+                    title.clone_from(&text);
+                }
+                if !include_preview || text.is_empty() {
                     continue;
                 }
                 if preview.len() == PREVIEW_LINES {
@@ -1808,6 +1826,108 @@ mod tests {
         remove_session_files(cwd.path(), id).unwrap();
         assert!(!path.exists() && !files.exists());
         remove_session_files(cwd.path(), id).unwrap();
+    }
+
+    #[test]
+    fn index_summary_avoids_discarded_preview_formatting() {
+        let cwd = tempfile::tempdir().unwrap();
+        // Deliberately use a nonstandard ID to test first-record timestamp
+        // fallback instead of deriving the creation time from its filename.
+        let path = cwd.path().join("legacy.jsonl");
+        let mut writer = std::io::BufWriter::new(File::create(&path).unwrap());
+        let mut append = |record: Record| {
+            serde_json::to_writer(&mut writer, &record).unwrap();
+            writer.write_all(b"\n").unwrap();
+        };
+        let msg = |ts, message| Record::Message { ts, message };
+        let mut attachment_only = Message::user("");
+        attachment_only.attachments = vec![attachment()];
+        for (ts, message) in [
+            (10, Message::system("system")),
+            (11, Message::assistant("assistant before title")),
+            (12, Message::user("   \t\n")),
+            (13, attachment_only),
+            (
+                14,
+                Message::sub_agent("report, not a user turn", "subagent"),
+            ),
+            (15, Message::user("  héllo\n  世界")),
+            (16, Message::tool_result("call", "tool")),
+        ] {
+            append(msg(ts, message));
+        }
+        let long = "x".repeat(512);
+        for i in 0..4096 {
+            append(msg(100 + i * 2, Message::user(&long)));
+            append(msg(101 + i * 2, Message::assistant(&long)));
+        }
+        append(Record::Compaction {
+            ts: 9000,
+            summary: "summary".into(),
+            replacement: vec![Message::user("compacted")],
+            reason: CompactionReason::Tokens,
+            tokens_before: 1234,
+            tokens_after: 56,
+            compaction_version: COMPACTION_FORMAT_VERSION,
+        });
+        writer
+            .write_all(br#"{"type":"message","ts":"bad"}"#)
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        // Observe actual formatting calls during the identical complete JSONL
+        // scan, not a timing threshold or a model of allocator internals.
+        let mut full_calls = 0;
+        let mut full_capacity = 0;
+        let mut full = summarize_impl(&path, true, |s| {
+            full_calls += 1;
+            let text = one_line(s);
+            full_capacity += text.capacity();
+            text
+        })
+        .unwrap();
+        assert_eq!(full, summarize(&path).unwrap());
+        assert_eq!(full.title, "héllo 世界");
+        assert_eq!(
+            (full.created_ms, full.updated_ms, full.turns),
+            (10, 9000, 4099)
+        );
+        assert!(full.compacted && full.damaged);
+        assert_eq!(full.preview.len(), PREVIEW_LINES);
+        assert_eq!(full_calls, 8196);
+        full.preview.clear();
+
+        let mut index_calls = 0;
+        let mut index_capacity = 0;
+        let index = summarize_impl(&path, false, |s| {
+            index_calls += 1;
+            let text = one_line(s);
+            index_capacity += text.capacity();
+            text
+        })
+        .unwrap();
+        assert_eq!(index, full);
+        assert_eq!(index, summarize_for_index(&path).unwrap());
+        assert_eq!(index_calls, 3);
+        // 8192 long user/assistant messages no longer each produce a
+        // 200-byte preview buffer. This is aggregate returned String
+        // capacity, not peak memory, allocation count, or end-to-end RSS.
+        assert!(full_capacity - index_capacity >= 8192 * SUMMARY_CHARS);
+        assert!(summarize_for_index(&cwd.path().join("missing.jsonl")).is_none());
+        // Keep existing empty/undecodable read behavior and an all-blank
+        // title indistinguishable from a full summary except for previews.
+        for bytes in [
+            b"".as_slice(),
+            b"\xff\n".as_slice(),
+            br#"{"type":"message","ts":42,"role":"user","content":"  \t "}"#.as_slice(),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut expected = summarize(&path).unwrap();
+            expected.preview.clear();
+            assert_eq!(summarize_for_index(&path).unwrap(), expected);
+        }
     }
 
     #[test]

@@ -14,6 +14,37 @@ import tempfile
 import threading
 
 
+SDK_TOKEN = "oms_missing_sdk_value"
+
+
+def sdk_source(linux):
+    # Keep every header in use outside the expression we deliberately break.
+    # Clang can drop a whole malformed expression from its AST; putting puts()
+    # beside the unknown identifier then fabricates an unused-stdio warning.
+    netdb = "#include <netdb.h>\n" if linux else ""
+    # A complete type and one of its fields, not a pointer to a forward
+    # declaration. glibc's netdb.h also needs the distro's rpc/netdb.h.
+    use_netdb = ("    const struct addrinfo hints = {0};\n"
+                 "    if (hints.ai_flags != 0) return EXIT_FAILURE;\n") if linux else ""
+    return ("#include <stdio.h>\n#include <stdlib.h>\n" + netdb
+            + "int sdk_example(void) {\n" + use_netdb
+            + '    if (fputs("sdk", stdout) == EOF) return EXIT_FAILURE;\n'
+            + "    return EXIT_SUCCESS;\n}\n")
+
+
+def require_sdk_error(reply, source):
+    # This ASCII fixture uses the same one-based UTF-16 range as the CLI.
+    before, token, rest = source.partition(SDK_TOKEN)
+    if not token or token in rest:
+        raise ValueError("SDK fixture must contain exactly one diagnostic marker")
+    line = before.count("\n") + 1
+    column = len(before.rsplit("\n", 1)[-1]) + 1
+    prefix = f"standard.c:{line}:{column}-{line}:{column + len(token)} error:"
+    if not any(text.startswith(prefix) and token in text[len(prefix):]
+               for text in map(str.strip, reply.splitlines())):
+        raise RuntimeError(f"missing SDK compiler error at {prefix} {token}: {reply}")
+
+
 def run(binary, clangd, default_discovery=False):
     clean = '#include "api.h"\nint main(void) { return answer(); }\n'
     bad = clean.replace("answer()", "miss_one")
@@ -37,20 +68,13 @@ def run(binary, clangd, default_discovery=False):
     ]
     # Creating a fresh C file is a positive SDK check: a missing standard
     # header is then a NEW diagnostic, not a pre-existing invisible error.
-    sdk_c = ('#include <stdio.h>\n#include <stdlib.h>\n'
-             'int sdk_example(void) { return puts("sdk") < 0 ? EXIT_FAILURE : EXIT_SUCCESS; }\n')
-    if sys.platform == "linux":
-        # glibc netdb transitively requires the package's rpc/netdb.h.
-        # Keep this fixture in the default compiler mode, not an artificially
-        # narrower feature profile in which the dependency is skipped.
-        sdk_c = sdk_c.replace('#include <stdlib.h>\n', '#include <stdlib.h>\n#include <netdb.h>\n')
-        sdk_c = sdk_c.replace('return puts', 'struct addrinfo *info = 0; (void)info; return puts')
+    sdk_c = sdk_source(sys.platform == "linux")
     if sys.platform in ("darwin", "linux"):
         calls.extend([
             ("write_file", {"path": "standard.c", "content": sdk_c}),
             ("edit_file", {"file_path": "standard.c", "old_string": "EXIT_SUCCESS",
-                           "new_string": "oms_missing_sdk_value"}),
-            ("edit_file", {"file_path": "standard.c", "old_string": "oms_missing_sdk_value",
+                           "new_string": SDK_TOKEN}),
+            ("edit_file", {"file_path": "standard.c", "old_string": SDK_TOKEN,
                            "new_string": "EXIT_SUCCESS"}),
         ])
     uapi_c = ('#include <linux/time.h>\n'
@@ -134,7 +158,7 @@ def run(binary, clangd, default_discovery=False):
                 raise RuntimeError("did not restore the standard-header fixture")
             expected.extend([
                 ("[LSP standard.c: 0 new, 0 cleared]",),
-                ("[LSP standard.c: 1 new, 0 cleared]", "oms_missing_sdk_value"),
+                ("[LSP standard.c: 1 new, 0 cleared]",),
                 ("[LSP standard.c: 0 new, 1 cleared]",),
             ])
         if sys.platform == "linux":
@@ -147,9 +171,11 @@ def run(binary, clangd, default_discovery=False):
             ])
         if len(observations) != len(expected) or len(calls) != len(expected) + 1:
             raise RuntimeError("incomplete installed-header smoke responses")
-        for (name, _), reply, terms in zip(calls[1:], observations, expected):
+        for (name, args), reply, terms in zip(calls[1:], observations, expected):
             if "diagnostics unavailable" in reply or not all(term in reply for term in terms):
                 raise RuntimeError(f"{name}: {reply}")
+            if name == "edit_file" and args.get("new_string") == SDK_TOKEN:
+                require_sdk_error(reply, sdk_c.replace("EXIT_SUCCESS", SDK_TOKEN))
             print(f"{name}: {reply.strip()}")
 
 
