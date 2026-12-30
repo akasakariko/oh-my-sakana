@@ -8,12 +8,12 @@ use super::{
     ReviewInput, ReviewOutput, StepError, SwarmBackend, VerifyOutput, WorkerInput, WorkerOutput,
     WorkspaceDiff,
 };
-use crate::swarm::project_tree::{CompletedProjectCheck, ProjectCheckJob};
-use crate::swarm::project_tree::{ProjectGate, ProjectObservation, ProjectReview};
 #[cfg(test)]
 use crate::swarm::project_tree::portable_run::{
-    PortableObservation, PortableReviewedEvidence, PortableRunTree,
+    PortableFixtureTree, PortableObservation, PortableReviewedEvidence,
 };
+use crate::swarm::project_tree::{CompletedProjectCheck, ProjectCheckJob};
+use crate::swarm::project_tree::{ProjectGate, ProjectObservation, ProjectReview};
 use crate::swarm::{
     BoardEntry, CheckStatus, PrivateProjectWorktree, ProjectCheckReceipt, ProjectEdit,
     ProjectEditReceipt, ProjectFile, ReviewedProjectPatch,
@@ -746,10 +746,17 @@ impl RoleAdmissionHost {
 // The release route still carries only the private disk tree. The portable
 // variant is available to the sealed internal test route, not to callers,
 // native brokers, consent issuance, or export.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::large_enum_variant,
+        reason = "preserve the release disk owner layout; only the sealed test route is boxed"
+    )
+)]
 enum ProjectRunTree {
     Disk(PrivateProjectWorktree),
     #[cfg(test)]
-    Portable(PortableRunTree),
+    Portable(Box<dyn PortableFixtureTree>),
 }
 
 enum RunObservation {
@@ -818,16 +825,16 @@ impl ProjectRunTree {
         }
     }
     #[cfg(test)]
-    fn portable(&self) -> Result<&PortableRunTree> {
+    fn portable(&self) -> Result<&dyn PortableFixtureTree> {
         match self {
-            Self::Portable(tree) => Ok(tree),
+            Self::Portable(tree) => Ok(tree.as_ref()),
             Self::Disk(_) => anyhow::bail!("not a portable fixture"),
         }
     }
     #[cfg(test)]
-    fn portable_mut(&mut self) -> Result<&mut PortableRunTree> {
+    fn portable_mut(&mut self) -> Result<&mut (dyn PortableFixtureTree + '_)> {
         match self {
-            Self::Portable(tree) => Ok(tree),
+            Self::Portable(tree) => Ok(tree.as_mut()),
             Self::Disk(_) => anyhow::bail!("not a portable fixture"),
         }
     }
@@ -835,7 +842,7 @@ impl ProjectRunTree {
         match self {
             Self::Disk(tree) => tree.selected_files().map(str::to_owned).collect(),
             #[cfg(test)]
-            Self::Portable(tree) => tree.selected_files().map(str::to_owned).collect(),
+            Self::Portable(tree) => tree.selected_names(),
         }
     }
     fn builtin_checks(&self) -> &[crate::swarm::BuiltinProjectCheck] {
@@ -863,7 +870,9 @@ impl ProjectRunTree {
         match (self, reviewed) {
             (Self::Disk(tree), RunReviewed::Disk(reviewed)) => tree.check_reviewed(reviewed),
             #[cfg(test)]
-            (Self::Portable(tree), RunReviewed::Portable(reviewed)) => tree.check_reviewed(reviewed),
+            (Self::Portable(tree), RunReviewed::Portable(reviewed)) => {
+                tree.check_reviewed(reviewed)
+            }
             #[cfg(test)]
             _ => anyhow::bail!("reviewed evidence belongs to a different storage route"),
         }
@@ -1212,7 +1221,9 @@ impl ProjectExecution {
             .reviewed
             .as_ref()
             .context("private project has no current reviewed patch")?;
-        state.run_tree()?.check_reviewed(reviewed)
+        let current = state.run_tree()?.check_reviewed(reviewed);
+        drop(state);
+        current
     }
 
     pub(super) fn take_verified(&self) -> Result<(PrivateProjectWorktree, ReviewedProjectPatch)> {
@@ -1263,7 +1274,7 @@ impl ProjectExecution {
             }
             #[cfg(test)]
             ProjectRunTree::Portable(tree) => {
-                let (observed, request) = portable_worker_admission(tree, input)?;
+                let (observed, request) = portable_worker_admission(tree.as_ref(), input)?;
                 (RunObservation::Portable(observed), request)
             }
         };
@@ -1438,7 +1449,7 @@ fn project_worker_admission(
 
 #[cfg(test)]
 fn portable_worker_admission(
-    tree: &PortableRunTree,
+    tree: &dyn PortableFixtureTree,
     input: &WorkerInput,
 ) -> Result<(PortableObservation, ProjectWorkerRequest)> {
     let owned = tree.observe(&input.task.owned_files)?;
@@ -1461,6 +1472,7 @@ fn portable_worker_admission(
             tree.builtin_checks(),
         ),
     };
+    drop(context);
     Ok((owned, request))
 }
 

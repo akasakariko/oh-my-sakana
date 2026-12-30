@@ -53,6 +53,110 @@ pub(in crate::swarm) struct PortableReviewedEvidence {
     checks: Vec<CheckRecord>,
 }
 
+// Keep the resident-revision permit implementation behind the one owning
+// test-only storage boundary. Observations and jobs themselves remain typed
+// and retain the real slots; native disk callers cannot access this trait.
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::PortableRunTree {}
+}
+
+pub(in crate::swarm) trait PortableFixtureTree: sealed::Sealed + Send + Sync {
+    fn owner(&self) -> &Arc<ProjectGate>;
+    fn revision(&self) -> u64;
+    fn tree_sha256(&self) -> String;
+    fn selected_names(&self) -> Vec<String>;
+    fn builtin_checks(&self) -> &[BuiltinProjectCheck];
+    fn observe(&self, selected: &[String]) -> Result<PortableObservation>;
+    fn accept_edits(
+        &mut self,
+        observed: PortableObservation,
+        edits: Vec<ProjectEdit>,
+        cancel: &CancellationToken,
+    ) -> Result<ProjectEditReceipt>;
+    fn review_input(&self) -> Result<ProjectReview>;
+    fn prepare_check(
+        &self,
+        check: &PlannedCheck,
+        cancel: &CancellationToken,
+    ) -> Result<PortableCheckJob>;
+    fn accept_check(
+        &self,
+        joined: JoinedPortableCheck,
+        cancel: &CancellationToken,
+    ) -> Result<ProjectCheckReceipt>;
+    fn accept_review(
+        &self,
+        accepted: AcceptedIndependentReview,
+        receipts: Vec<ProjectCheckReceipt>,
+        input: &[CheckRecord],
+        cancel: &CancellationToken,
+    ) -> Result<Option<PortableReviewedEvidence>>;
+    fn check_reviewed(&self, evidence: &PortableReviewedEvidence) -> Result<()>;
+    fn fixture_texts(&self, path: &str) -> Result<(&str, &str)>;
+}
+
+impl PortableFixtureTree for PortableRunTree {
+    fn owner(&self) -> &Arc<ProjectGate> {
+        self.owner()
+    }
+    fn revision(&self) -> u64 {
+        self.revision()
+    }
+    fn tree_sha256(&self) -> String {
+        self.tree_sha256()
+    }
+    fn selected_names(&self) -> Vec<String> {
+        self.selected_files().map(str::to_owned).collect()
+    }
+    fn builtin_checks(&self) -> &[BuiltinProjectCheck] {
+        self.builtin_checks()
+    }
+    fn observe(&self, selected: &[String]) -> Result<PortableObservation> {
+        self.observe(selected)
+    }
+    fn accept_edits(
+        &mut self,
+        observed: PortableObservation,
+        edits: Vec<ProjectEdit>,
+        cancel: &CancellationToken,
+    ) -> Result<ProjectEditReceipt> {
+        self.accept_edits(observed, edits, cancel)
+    }
+    fn review_input(&self) -> Result<ProjectReview> {
+        self.review_input()
+    }
+    fn prepare_check(
+        &self,
+        check: &PlannedCheck,
+        cancel: &CancellationToken,
+    ) -> Result<PortableCheckJob> {
+        self.prepare_check(check, cancel)
+    }
+    fn accept_check(
+        &self,
+        joined: JoinedPortableCheck,
+        cancel: &CancellationToken,
+    ) -> Result<ProjectCheckReceipt> {
+        self.accept_check(joined, cancel)
+    }
+    fn accept_review(
+        &self,
+        accepted: AcceptedIndependentReview,
+        receipts: Vec<ProjectCheckReceipt>,
+        input: &[CheckRecord],
+        cancel: &CancellationToken,
+    ) -> Result<Option<PortableReviewedEvidence>> {
+        self.accept_review(accepted, receipts, input, cancel)
+    }
+    fn check_reviewed(&self, evidence: &PortableReviewedEvidence) -> Result<()> {
+        self.check_reviewed(evidence)
+    }
+    fn fixture_texts(&self, path: &str) -> Result<(&str, &str)> {
+        self.fixture_texts(path)
+    }
+}
+
 impl PortableRunTree {
     pub(in crate::swarm) fn from_fixture(
         selection: &ProjectSelection,
@@ -98,8 +202,9 @@ impl PortableRunTree {
         ensure!(
             Arc::ptr_eq(&self.store.owner, &snapshot.owner)
                 && Arc::ptr_eq(&self.store.current, &snapshot.data)
-                && live.current.as_ref().is_some_and(|index| index
-                    .matches_tree(snapshot.data.number, &snapshot.data.digest)),
+                && live.current.as_ref().is_some_and(
+                    |index| index.matches_tree(snapshot.data.number, &snapshot.data.digest)
+                ),
             "foreign or stale portable revision"
         );
         drop(live);
@@ -168,9 +273,12 @@ impl PortableRunTree {
             ensure!(
                 edit.file_id == old.file_id
                     && edit.version == old.version
-                    && edit.before_sha256 == old.sha256
                     && edit.executable.is_none_or(|mode| mode == old.executable),
-                "portable edit identity, version, digest or mode changed"
+                "portable edit identity, version or mode changed"
+            );
+            ensure!(
+                edit.before_sha256 == old.sha256,
+                "portable edit before-image digest changed"
             );
             let before = old.text.as_deref().context("missing portable file")?;
             let text = edit.text.context("portable deletion is not allowed")?;
@@ -193,10 +301,13 @@ impl PortableRunTree {
             ensure!(
                 !cancel.is_cancelled()
                     && Arc::ptr_eq(&self.store.current, &observed.snapshot.data)
-                    && live.current.as_ref().is_some_and(|index| index.matches_tree(
-                        observed.snapshot.data.number,
-                        &observed.snapshot.data.digest,
-                    )),
+                    && live
+                        .current
+                        .as_ref()
+                        .is_some_and(|index| index.matches_tree(
+                            observed.snapshot.data.number,
+                            &observed.snapshot.data.digest,
+                        )),
                 "portable no-op retired"
             );
             drop(live);
@@ -226,28 +337,36 @@ impl PortableRunTree {
         let mut files = observed.data.files.clone();
         for (name, text) in changes {
             let file = files.get_mut(&name).context("portable file disappeared")?;
-            file.number = file.number.checked_add(1).context("portable version bound")?;
+            file.number = file
+                .number
+                .checked_add(1)
+                .context("portable version bound")?;
             file.bytes = Some(text);
         }
         let index = HostVersionIndex::capture(number, &files);
-        let candidate = Arc::new(Revision {
+        let mut candidate = Some(Arc::new(Revision {
             files,
             number,
             digest: index.tree_sha256.clone(),
             _slot: slot,
-        });
+        }));
         let mut live = self.store.owner.live()?;
         ensure!(
             !cancel.is_cancelled()
                 && Arc::ptr_eq(&self.store.owner, &observed.owner)
                 && Arc::ptr_eq(&self.store.current, &observed.data)
-                && live.current.as_ref().is_some_and(|index| index
-                    .matches_tree(observed.data.number, &observed.data.digest)),
+                && live.current.as_ref().is_some_and(
+                    |index| index.matches_tree(observed.data.number, &observed.data.digest)
+                ),
             "portable revision or operation retired"
         );
-        let old_revision = std::mem::replace(&mut self.store.current, candidate);
+        let old_revision = std::mem::replace(
+            &mut self.store.current,
+            candidate.take().expect("one prepared portable revision"),
+        );
         let old_index = live.current.replace(index);
         drop(live);
+        drop(candidate);
         drop(old_revision);
         drop(old_index);
         Ok(())
@@ -313,10 +432,13 @@ impl PortableRunTree {
         ensure!(
             Arc::ptr_eq(&self.store.owner, &joined.job.snapshot.owner)
                 && Arc::ptr_eq(&self.store.current, &joined.job.snapshot.data)
-                && live.current.as_ref().is_some_and(|index| index.matches_tree(
-                    joined.job.snapshot.data.number,
-                    &joined.job.snapshot.data.digest,
-                ))
+                && live
+                    .current
+                    .as_ref()
+                    .is_some_and(|index| index.matches_tree(
+                        joined.job.snapshot.data.number,
+                        &joined.job.snapshot.data.digest,
+                    ))
                 && !cancel.is_cancelled()
                 && !joined.job.operation.is_cancelled()
                 && !joined.job.deadline.expired()
@@ -324,7 +446,10 @@ impl PortableRunTree {
                 && plan.name == joined.record.name
                 && plan.command == joined.record.command
                 && joined.record.exit_code.is_none()
-                && matches!(joined.record.status, CheckStatus::Passed | CheckStatus::Failed),
+                && matches!(
+                    joined.record.status,
+                    CheckStatus::Passed | CheckStatus::Failed
+                ),
             "portable checker completion retired or differs from exact selection"
         );
         let receipt = ProjectCheckReceipt {
@@ -354,8 +479,10 @@ impl PortableRunTree {
                 && Arc::ptr_eq(&review.owner, &self.store.owner)
                 && self.revision() == review.revision
                 && self.store.current.digest == review.tree_sha256
-                && live.current.as_ref().is_some_and(|index|
-                    index.matches_tree(review.revision, &review.tree_sha256))
+                && live
+                    .current
+                    .as_ref()
+                    .is_some_and(|index| index.matches_tree(review.revision, &review.tree_sha256))
                 && receipts.len() == self.checks.len()
                 && input.len() == receipts.len(),
             "portable review lacks exact current checker evidence"
@@ -375,7 +502,9 @@ impl PortableRunTree {
         }
         let evidence = (verdict.approved
             && !verdict.has_blocking_findings()
-            && input.iter().all(|record| record.status == CheckStatus::Passed))
+            && input
+                .iter()
+                .all(|record| record.status == CheckStatus::Passed))
         .then(|| PortableReviewedEvidence {
             review,
             checks: input.to_vec(),
@@ -384,16 +513,22 @@ impl PortableRunTree {
         Ok(evidence)
     }
 
-    pub(in crate::swarm) fn check_reviewed(&self, evidence: &PortableReviewedEvidence) -> Result<()> {
+    pub(in crate::swarm) fn check_reviewed(
+        &self,
+        evidence: &PortableReviewedEvidence,
+    ) -> Result<()> {
         let live = self.store.owner.live()?;
         ensure!(
             Arc::ptr_eq(&evidence.review.owner, &self.store.owner)
                 && self.revision() == evidence.review.revision
                 && self.store.current.digest == evidence.review.tree_sha256
-                && live.current.as_ref().is_some_and(|index|
-                    index.matches_tree(evidence.review.revision, &evidence.review.tree_sha256))
+                && live.current.as_ref().is_some_and(|index| index
+                    .matches_tree(evidence.review.revision, &evidence.review.tree_sha256))
                 && evidence.checks.len() == self.checks.len()
-                && evidence.checks.iter().all(|record| record.status == CheckStatus::Passed),
+                && evidence
+                    .checks
+                    .iter()
+                    .all(|record| record.status == CheckStatus::Passed),
             "portable reviewed evidence is not current"
         );
         drop(live);
@@ -417,7 +552,10 @@ impl PortableCheckJob {
                 session: None,
                 deadline: Some(&self.deadline),
             };
-            ensure!(!stopping.is_cancelled(), "portable checker retired before start");
+            ensure!(
+                !stopping.is_cancelled(),
+                "portable checker retired before start"
+            );
             let selected = self
                 .snapshot
                 .data
@@ -427,7 +565,10 @@ impl PortableCheckJob {
             let (status, output) = self
                 .recipe
                 .run_portable_bytes(selected.bytes.as_deref(), &stopping)?;
-            ensure!(!stopping.is_cancelled(), "portable checker retired after execution");
+            ensure!(
+                !stopping.is_cancelled(),
+                "portable checker retired after execution"
+            );
             let plan = self.recipe.planned();
             Ok(JoinedPortableCheck {
                 job: self,
@@ -446,7 +587,6 @@ impl PortableCheckJob {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,12 +600,25 @@ mod tests {
         let tree = PortableRunTree::from_fixture(&selection, &[("a.json", "{}", false)]).unwrap();
         let cancel = CancellationToken::new();
         let check = tree.builtin_checks()[0].planned();
-        let mut expired = tree.prepare_check(&check, &cancel).unwrap();
-        expired.deadline = CheckDeadline::new(Instant::now());
-        assert!(expired.execute().await.is_err());
-        let mut joined = tree.prepare_check(&check, &cancel).unwrap().execute().await.unwrap();
-        assert_eq!(joined.record.status, CheckStatus::Passed);
-        joined.job.deadline = CheckDeadline::new(Instant::now());
-        assert!(tree.accept_check(joined, &cancel).is_err());
+        let retired = {
+            let mut expired = tree.prepare_check(&check, &cancel).unwrap();
+            expired.deadline = CheckDeadline::new(Instant::now());
+            expired.execute().await
+        };
+        assert!(retired.is_err());
+        drop(retired);
+        let retired = {
+            let mut joined = tree
+                .prepare_check(&check, &cancel)
+                .unwrap()
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(joined.record.status, CheckStatus::Passed);
+            joined.job.deadline = CheckDeadline::new(Instant::now());
+            tree.accept_check(joined, &cancel)
+        };
+        assert!(retired.is_err());
+        drop(tree);
     }
 }

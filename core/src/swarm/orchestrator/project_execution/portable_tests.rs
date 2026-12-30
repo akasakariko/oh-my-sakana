@@ -4,6 +4,7 @@
 use super::*;
 use crate::policy::Policy;
 use crate::swarm::orchestrator::{resolve_limits, start_swarm_scoped};
+use crate::swarm::project_tree::portable_run::PortableRunTree;
 use crate::swarm::{
     BoardEntryKind, BuiltinProjectCheck, FindingSeverity, ProjectSelection, ReviewFinding,
     ReviewVerdict, RoleAssignment, RoleExecutionKind, SwarmEvent, SwarmHandle, SwarmOutcome,
@@ -40,6 +41,10 @@ fn tree() -> PortableRunTree {
         &[(JSON, BASE_JSON, false), (JS, BASE_JS, false)],
     )
     .unwrap()
+}
+
+fn boxed_tree() -> Box<dyn PortableFixtureTree> {
+    Box::new(tree())
 }
 
 fn assignments() -> ResolvedAssignments {
@@ -202,9 +207,11 @@ impl ProjectRoles for LocalRoles {
                     .iter()
                     .all(|record| record.status == CheckStatus::Passed)
                     && [GOOD_JSON, GOOD_JS].iter().all(|expected| {
-                        input.diff.unified_diff.lines().any(|line| {
-                            line.strip_prefix('+') == Some(expected.trim_end())
-                        })
+                        input
+                            .diff
+                            .unified_diff
+                            .lines()
+                            .any(|line| line.strip_prefix('+') == Some(expected.trim_end()))
                     });
                 if stale {
                     call.nonce = Arc::new(());
@@ -243,13 +250,12 @@ impl ProjectRoles for LocalRoles {
     }
 }
 
-fn start(
-    roles: Arc<LocalRoles>,
-    reject_preflight: bool,
-) -> (Arc<ProjectExecution>, SwarmHandle) {
-    let tree = tree();
-    let owner = Arc::clone(tree.owner());
+fn start(roles: Arc<LocalRoles>, reject_preflight: bool) -> (Arc<ProjectExecution>, SwarmHandle) {
+    let mut tree = Some(tree());
+    let owner = Arc::clone(tree.as_ref().unwrap().owner());
     let checks = tree
+        .as_ref()
+        .unwrap()
         .builtin_checks()
         .iter()
         .map(BuiltinProjectCheck::planned)
@@ -274,7 +280,12 @@ fn start(
     };
     let (preset, limits) = resolve_limits(&request.user_config, &request.overrides).unwrap();
     assert_eq!(limits.max_agents, 1);
-    tree.bind_scheduler_token_ceiling(limits.token_budget).unwrap();
+    tree.as_ref()
+        .unwrap()
+        .bind_scheduler_token_ceiling(limits.token_budget)
+        .unwrap();
+    let portable: Box<dyn PortableFixtureTree> = Box::new(tree.take().unwrap());
+    drop(tree);
     let execution = Arc::new(ProjectExecution {
         owner,
         roles,
@@ -286,7 +297,7 @@ fn start(
         scheduler_token_ceiling: limits.token_budget,
         verifier: RunVerifier::Portable,
         state: Arc::new(Mutex::new(ExecutionState {
-            tree: Some(ProjectRunTree::Portable(tree)),
+            tree: Some(ProjectRunTree::Portable(portable)),
             checked: Vec::new(),
             reviewed: None,
             receipts: BTreeMap::new(),
@@ -295,7 +306,7 @@ fn start(
         #[cfg(target_os = "linux")]
         after_accept: None,
     });
-    let backend: Arc<dyn SwarmBackend> = execution.clone();
+    let backend: Arc<dyn SwarmBackend> = Arc::<ProjectExecution>::clone(&execution);
     let handle = start_swarm_scoped(
         request,
         preset,
@@ -338,9 +349,12 @@ async fn portable_scheduler_real_checks_fail_repair_and_accept_joined_review() {
     assert_eq!(roles.reviews.load(Ordering::SeqCst), 2);
     let board_events: Vec<_> = events
         .iter()
-        .filter_map(|event| match event {
-            SwarmEvent::BoardPosted { entry } => Some(entry),
-            _ => None,
+        .filter_map(|event| {
+            if let SwarmEvent::BoardPosted { entry } = event {
+                Some(entry)
+            } else {
+                None
+            }
         })
         .collect();
     for (round, kind, expected) in [
@@ -359,9 +373,15 @@ async fn portable_scheduler_real_checks_fail_repair_and_accept_joined_review() {
     }
     assert!(execution.ready().is_ok());
     assert!(handle.take_verified_project().is_err());
-    assert!(execution.ready().is_ok(), "refusal must not consume evidence");
+    assert!(
+        execution.ready().is_ok(),
+        "refusal must not consume evidence"
+    );
     let state = execution.state().unwrap();
-    assert!(state.tree().is_err(), "native authority must refuse portable");
+    assert!(
+        state.tree().is_err(),
+        "native authority must refuse portable"
+    );
     let tree = state.run_tree().unwrap().portable().unwrap();
     assert_eq!(tree.revision(), 2);
     assert_eq!(tree.fixture_texts(JSON).unwrap(), (BASE_JSON, GOOD_JSON));
@@ -369,8 +389,12 @@ async fn portable_scheduler_real_checks_fail_repair_and_accept_joined_review() {
     let review = tree.review_input().unwrap();
     assert_eq!(review.tree_sha256(), tree.tree_sha256());
     assert_eq!(review.changed_files(), &[JSON, JS]);
+    drop(state);
     assert_eq!(snapshot.checks.len(), 2);
-    assert!(snapshot.checks.iter().all(|record| record.status == CheckStatus::Passed));
+    assert!(snapshot
+        .checks
+        .iter()
+        .all(|record| record.status == CheckStatus::Passed));
 }
 
 #[tokio::test]
@@ -419,90 +443,134 @@ async fn portable_scheduler_stop_keeps_joined_reviewer_owned() {
 
 #[test]
 fn portable_batch_is_atomic_and_refuses_foreign_or_stale_observation() {
-    let mut current = tree();
-    let other = tree();
+    let mut current = boxed_tree();
+    let other = boxed_tree();
     let selected = vec![JSON.into(), JS.into()];
     let cancel = CancellationToken::new();
-    let foreign = other.observe(&selected).unwrap();
-    let foreign_edit = proposal(&foreign.files()[0], GOOD_JSON);
-    assert!(current.accept_edits(foreign, vec![foreign_edit], &cancel).is_err());
-    let invalid = current.observe(&selected).unwrap();
-    let first = proposal(&invalid.files()[0], GOOD_JSON);
-    let mut second = proposal(&invalid.files()[1], GOOD_JS);
-    second.before_sha256 = "invalid".into();
-    assert!(current.accept_edits(invalid, vec![first, second], &cancel).is_err());
-    let duplicate = current.observe(&selected).unwrap();
-    let edits = vec![
-        proposal(&duplicate.files()[0], GOOD_JSON),
-        proposal(&duplicate.files()[0], BAD_JSON),
-    ];
-    assert!(current.accept_edits(duplicate, edits, &cancel).is_err());
-    let unselected = current.observe(&[JSON.into()]).unwrap();
-    let external = current.observe(&[JS.into()]).unwrap();
-    let edit = proposal(&external.files()[0], GOOD_JS);
-    assert!(current.accept_edits(unselected, vec![edit], &cancel).is_err());
-    let deletion = current.observe(&[JSON.into()]).unwrap();
-    let mut edit = proposal(&deletion.files()[0], GOOD_JSON);
-    edit.text = None;
-    assert!(current.accept_edits(deletion, vec![edit], &cancel).is_err());
-    let mode = current.observe(&[JSON.into()]).unwrap();
-    let mut edit = proposal(&mode.files()[0], GOOD_JSON);
-    edit.executable = Some(true);
-    assert!(current.accept_edits(mode, vec![edit], &cancel).is_err());
-    let retired = current.observe(&[JSON.into()]).unwrap();
-    let edit = proposal(&retired.files()[0], GOOD_JSON);
-    let stopping = CancellationToken::new();
-    stopping.cancel();
-    assert!(current.accept_edits(retired, vec![edit], &stopping).is_err());
+    {
+        let foreign = other.observe(&selected).unwrap();
+        let foreign_edit = proposal(&foreign.files()[0], GOOD_JSON);
+        let refused = current.accept_edits(foreign, vec![foreign_edit], &cancel);
+        assert!(refused.is_err());
+    }
+    drop(other);
+    {
+        let invalid = current.observe(&selected).unwrap();
+        let first = proposal(&invalid.files()[0], GOOD_JSON);
+        let mut second = proposal(&invalid.files()[1], GOOD_JS);
+        second.before_sha256 = "invalid".into();
+        let refused = current.accept_edits(invalid, vec![first, second], &cancel);
+        assert!(refused.is_err());
+    }
+    {
+        let duplicate = current.observe(&selected).unwrap();
+        let edits = vec![
+            proposal(&duplicate.files()[0], GOOD_JSON),
+            proposal(&duplicate.files()[0], BAD_JSON),
+        ];
+        let refused = current.accept_edits(duplicate, edits, &cancel);
+        assert!(refused.is_err());
+    }
+    {
+        let unselected = current.observe(&[JSON.into()]).unwrap();
+        let external = current.observe(&[JS.into()]).unwrap();
+        let edit = proposal(&external.files()[0], GOOD_JS);
+        drop(external);
+        let refused = current.accept_edits(unselected, vec![edit], &cancel);
+        assert!(refused.is_err());
+    }
+    {
+        let deletion = current.observe(&[JSON.into()]).unwrap();
+        let mut edit = proposal(&deletion.files()[0], GOOD_JSON);
+        edit.text = None;
+        let refused = current.accept_edits(deletion, vec![edit], &cancel);
+        assert!(refused.is_err());
+    }
+    {
+        let mode = current.observe(&[JSON.into()]).unwrap();
+        let mut edit = proposal(&mode.files()[0], GOOD_JSON);
+        edit.executable = Some(true);
+        let refused = current.accept_edits(mode, vec![edit], &cancel);
+        assert!(refused.is_err());
+    }
+    {
+        let retired = current.observe(&[JSON.into()]).unwrap();
+        let edit = proposal(&retired.files()[0], GOOD_JSON);
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        let refused = current.accept_edits(retired, vec![edit], &stopping);
+        assert!(refused.is_err());
+    }
     assert_eq!(current.revision(), 0);
     assert_eq!(current.fixture_texts(JSON).unwrap(), (BASE_JSON, BASE_JSON));
-    let old = current.observe(&selected).unwrap();
-    let exact = current.observe(&selected).unwrap();
-    let edits = vec![
-        proposal(&exact.files()[0], GOOD_JSON),
-        proposal(&exact.files()[1], GOOD_JS),
-    ];
-    let receipt = current.accept_edits(exact, edits, &cancel).unwrap();
-    assert_eq!(receipt.revision, 1);
-    assert_eq!(receipt.changed_files, vec![JSON, JS]);
-    assert_eq!(receipt.tree_sha256, current.tree_sha256());
-    let old_edit = proposal(&old.files()[0], BAD_JSON);
-    assert!(current.accept_edits(old, vec![old_edit], &cancel).is_err());
+    {
+        let old = current.observe(&selected).unwrap();
+        let receipt = {
+            let exact = current.observe(&selected).unwrap();
+            let edits = vec![
+                proposal(&exact.files()[0], GOOD_JSON),
+                proposal(&exact.files()[1], GOOD_JS),
+            ];
+            current.accept_edits(exact, edits, &cancel).unwrap()
+        };
+        assert_eq!(receipt.revision, 1);
+        assert_eq!(receipt.changed_files, vec![JSON, JS]);
+        assert_eq!(receipt.tree_sha256, current.tree_sha256());
+        let old_edit = proposal(&old.files()[0], BAD_JSON);
+        let refused = current.accept_edits(old, vec![old_edit], &cancel);
+        assert!(refused.is_err());
+    }
     assert_eq!(current.revision(), 1);
-    let noop = current.observe(&selected).unwrap();
-    let same = proposal(&noop.files()[0], GOOD_JSON);
-    let receipt = current.accept_edits(noop, vec![same], &cancel).unwrap();
+    let receipt = {
+        let noop = current.observe(&selected).unwrap();
+        let same = proposal(&noop.files()[0], GOOD_JSON);
+        current.accept_edits(noop, vec![same], &cancel).unwrap()
+    };
     assert_eq!(receipt.revision, 1);
     assert!(receipt.changed_files.is_empty());
 }
 
 #[test]
 fn portable_batch_retains_revision_slots_until_observations_drop() {
-    let mut current = tree();
+    let mut current = boxed_tree();
     let cancel = CancellationToken::new();
     let selected = vec![JSON.into()];
     let mut held = Vec::new();
     for round in 1..=3 {
-        let observed = current.observe(&selected).unwrap();
-        let edit = proposal(&observed.files()[0], &format!("{{\"value\":{round}}}\n"));
-        current.accept_edits(observed, vec![edit], &cancel).unwrap();
+        {
+            let observed = current.observe(&selected).unwrap();
+            let edit = proposal(&observed.files()[0], &format!("{{\"value\":{round}}}\n"));
+            current.accept_edits(observed, vec![edit], &cancel).unwrap();
+        }
         held.push(current.observe(&selected).unwrap());
     }
-    let observed = current.observe(&selected).unwrap();
-    let edit = proposal(&observed.files()[0], GOOD_JSON);
-    assert!(current.accept_edits(observed, vec![edit], &cancel).is_err());
+    {
+        let observed = current.observe(&selected).unwrap();
+        let edit = proposal(&observed.files()[0], GOOD_JSON);
+        let refused = current.accept_edits(observed, vec![edit], &cancel);
+        assert!(refused.is_err());
+    }
     assert_eq!(current.revision(), 3);
     drop(held.remove(0));
-    let observed = current.observe(&selected).unwrap();
-    let edit = proposal(&observed.files()[0], GOOD_JSON);
-    current.accept_edits(observed, vec![edit], &cancel).unwrap();
+    {
+        let observed = current.observe(&selected).unwrap();
+        let edit = proposal(&observed.files()[0], GOOD_JSON);
+        current.accept_edits(observed, vec![edit], &cancel).unwrap();
+    }
     assert_eq!(current.revision(), 4);
+    // The boxed owning boundary never releases a pinned observation early.
+    // Dropping that owner revokes the real gate, even while snapshots remain.
+    let owner = Arc::clone(current.owner());
+    drop(current);
+    assert!(owner.revocation().is_cancelled());
+    assert!(owner.live().is_err());
+    drop(held);
 }
 
 #[tokio::test]
 async fn portable_checker_rejects_actual_foreign_stale_or_cancelled_completions() {
-    let mut current = tree();
-    let other = tree();
+    let mut current = boxed_tree();
+    let other = boxed_tree();
     let cancel = CancellationToken::new();
     let plan = current.builtin_checks()[0].planned();
     let wrong = PlannedCheck {
@@ -510,14 +578,41 @@ async fn portable_checker_rejects_actual_foreign_stale_or_cancelled_completions(
         command: "unapproved".into(),
     };
     assert!(current.prepare_check(&wrong, &cancel).is_err());
-    let foreign = current.prepare_check(&plan, &cancel).unwrap().execute().await.unwrap();
-    assert!(other.accept_check(foreign, &cancel).is_err());
-    let stale = current.prepare_check(&plan, &cancel).unwrap().execute().await.unwrap();
-    let observed = current.observe(&[JSON.into()]).unwrap();
-    let edit = proposal(&observed.files()[0], GOOD_JSON);
-    current.accept_edits(observed, vec![edit], &cancel).unwrap();
-    assert!(current.accept_check(stale, &cancel).is_err());
-    let joined = current.prepare_check(&plan, &cancel).unwrap().execute().await.unwrap();
-    cancel.cancel();
-    assert!(current.accept_check(joined, &cancel).is_err());
+    {
+        let foreign = current
+            .prepare_check(&plan, &cancel)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let refused = other.accept_check(foreign, &cancel);
+        assert!(refused.is_err());
+    }
+    drop(other);
+    {
+        let stale = current
+            .prepare_check(&plan, &cancel)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        {
+            let observed = current.observe(&[JSON.into()]).unwrap();
+            let edit = proposal(&observed.files()[0], GOOD_JSON);
+            current.accept_edits(observed, vec![edit], &cancel).unwrap();
+        }
+        let refused = current.accept_check(stale, &cancel);
+        assert!(refused.is_err());
+    }
+    {
+        let joined = current
+            .prepare_check(&plan, &cancel)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        cancel.cancel();
+        let refused = current.accept_check(joined, &cancel);
+        assert!(refused.is_err());
+    }
 }
