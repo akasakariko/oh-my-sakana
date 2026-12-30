@@ -79,17 +79,54 @@ struct SubmissionDelivery {
     // task locks, or filesystem reads may occur while holding this lock.
     native_egress: Mutex<tokio_util::sync::CancellationToken>,
     // Project-only occupation; always accessed under native_egress first.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "dormant project reservation substrate")
-    )]
-    project_reservation: Mutex<Option<Arc<()>>>,
+    project_reservation: Mutex<project_reservation::ProjectSlot>,
     // Submitter clones share this one owner. Each outstanding FIFO item
     // holds one extra strong reference until the engine has handled it.
     mailbox: Arc<()>,
 }
 
+impl SubmissionDelivery {
+    fn retire_project_under_gate(
+        &self,
+        _gate: &std::sync::MutexGuard<'_, tokio_util::sync::CancellationToken>,
+    ) {
+        // Irreversible teardown cannot skip retirement on contention. This
+        // lock order matches all candidate/reservation operations. Poisoned
+        // state is still retired, never reopened or cleared.
+        self.project_reservation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retire();
+    }
+
+    fn retire_project(&self) {
+        let gate = self
+            .native_egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.retire_project_under_gate(&gate);
+    }
+}
+
+// Captured in the launched future before its first poll. This fallback
+// witnesses local actor disposal, not joined external effects or admission.
+struct ProjectParentGuard(Arc<SubmissionDelivery>);
+
+impl Drop for ProjectParentGuard {
+    fn drop(&mut self) {
+        self.0.retire_project();
+    }
+}
+
 impl Submitter {
+    pub(crate) fn retire_project_parent(&self) {
+        self.delivery.retire_project();
+    }
+
+    fn project_parent_guard(&self) -> ProjectParentGuard {
+        ProjectParentGuard(Arc::clone(&self.delivery))
+    }
+
     pub(crate) fn new(tx: UnboundedSender<Submission>) -> Self {
         Self {
             native_model: None,
@@ -112,6 +149,9 @@ impl Submitter {
             .native_egress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(&op, Op::End) {
+            self.delivery.retire_project_under_gate(&gate);
+        }
         gate.cancel();
         *gate = tokio_util::sync::CancellationToken::new();
         let receipt = Arc::clone(&self.delivery.mailbox);
@@ -616,8 +656,12 @@ impl Conversation {
         // Keep the idle authority alive; any ordinary submission has already
         // revoked native approval via Submitter::submit and only ends this
         // actor. No engine initialization, child tasks or tool dispatch.
+        let guard = sub.project_parent_guard();
         let main_loop = tokio::spawn(async move {
-            let _ = rx_sub.recv().await;
+            let _guard = guard;
+            let submission = rx_sub.recv().await;
+            session.retire_project_parent();
+            drop(submission);
             drop(session);
         });
         Ok(Self {
@@ -1173,7 +1217,11 @@ impl Conversation {
         let session = Arc::new(session.with_submitter(sub.clone()));
         let weak = Arc::downgrade(&session);
         let lifecycle = Lifecycle::ordinary(session.spawn_agent_initialization());
-        let main_loop = tokio::spawn(engine.main_loop(session, rx_sub));
+        let guard = sub.project_parent_guard();
+        let main_loop = tokio::spawn(async move {
+            let _guard = guard;
+            engine.main_loop(session, rx_sub).await;
+        });
         Self {
             sub,
             rx_event: Arc::new(Mutex::new(rx_event)),
@@ -1734,6 +1782,7 @@ impl Conversation {
     /// End the session and wait until its engine loop and running turn are gone.
     /// Events emitted on the way out can still be drained afterwards.
     pub async fn shutdown(&mut self) {
+        self.sub.retire_project_parent();
         self.close_mcp();
         self.sub.interrupt();
         self.sub.submit(Op::End);
@@ -1758,6 +1807,7 @@ impl Conversation {
 impl Drop for Conversation {
     /// Nobody can read the session's events any more, so end it.
     fn drop(&mut self) {
+        self.sub.retire_project_parent();
         if self.main_loop.is_some() {
             self.close_mcp();
             self.sub.interrupt();

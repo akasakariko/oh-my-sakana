@@ -816,6 +816,12 @@ impl Session {
         self
     }
 
+    pub(crate) fn retire_project_parent(&self) {
+        if let Some(submitter) = &self.submitter {
+            submitter.retire_project_parent();
+        }
+    }
+
     pub(crate) const fn into_subagent(mut self) -> Self {
         self.is_subagent = true;
         self
