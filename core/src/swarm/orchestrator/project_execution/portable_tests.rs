@@ -421,6 +421,57 @@ async fn portable_scheduler_refuses_stale_reviewer_and_unavailable_preflight() {
 }
 
 #[tokio::test]
+async fn portable_scheduler_refuses_reordered_real_passing_receipts() {
+    let barrier = Arc::new(ReviewBarrier {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let roles = LocalRoles::new(false, Some(Arc::clone(&barrier)));
+    let (execution, mut handle) = start(Arc::clone(&roles), false);
+    // Let the real failed round's ordered receipts and review drive repair.
+    tokio::time::timeout(Duration::from_secs(30), barrier.entered.notified())
+        .await
+        .unwrap();
+    barrier.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), barrier.entered.notified())
+        .await
+        .unwrap();
+    {
+        let mut state = execution.state().unwrap();
+        assert_eq!(state.checked.len(), 2);
+        for (receipt, plan) in state.checked.iter().zip(execution.required_checks()) {
+            let [actual] = receipt.checks() else {
+                panic!("one authentic record per checker join");
+            };
+            assert_eq!(actual.name, plan.name);
+            assert_eq!(actual.command, plan.command);
+            assert_eq!(actual.status, CheckStatus::Passed);
+            assert_eq!(
+                receipt.evidence(),
+                crate::swarm::ProjectCheckEvidence::BuiltinHostChecks
+            );
+        }
+        // The actual scheduler always preserves declared order. Deliberately
+        // disorder its two already accepted real receipts at this test-only
+        // boundary, after the fresh reviewer saw the original exact input.
+        state.checked.reverse();
+        drop(state);
+    }
+    barrier.release.notify_one();
+    drain(&mut handle).await;
+    let snapshot = handle.snapshot();
+    assert!(matches!(
+        snapshot.outcome,
+        Some(SwarmOutcome::Blocked { ref reason })
+            if reason.contains("mismatched check receipt")
+    ));
+    assert_eq!(snapshot.last_reviewed_round, Some(1));
+    assert_eq!(roles.reviews.load(Ordering::SeqCst), 2);
+    assert!(execution.ready().is_err());
+    assert!(handle.take_verified_project().is_err());
+}
+
+#[tokio::test]
 async fn portable_scheduler_stop_keeps_joined_reviewer_owned() {
     let barrier = Arc::new(ReviewBarrier {
         entered: Notify::new(),
