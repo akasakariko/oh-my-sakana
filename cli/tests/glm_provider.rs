@@ -3,8 +3,7 @@
 #[cfg(all(target_os = "macos", not(feature = "keychain")))]
 #[test]
 fn glm_regional_login_tools_and_restart() {
-    let fixture =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/glm_provider.py");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/glm_provider.py");
     let home = tempfile::tempdir().expect("temporary fixture home");
     let status = std::process::Command::new("python3")
         .env_clear()

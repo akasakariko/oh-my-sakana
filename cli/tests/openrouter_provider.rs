@@ -19,5 +19,8 @@ fn openrouter_login_search_tools_and_restart() {
         .arg(env!("CARGO_BIN_EXE_oms"))
         .status()
         .expect("OpenRouter CLI fixture requires Python 3 and openssl");
-    assert!(status.success(), "OpenRouter CLI integration fixture failed");
+    assert!(
+        status.success(),
+        "OpenRouter CLI integration fixture failed"
+    );
 }
