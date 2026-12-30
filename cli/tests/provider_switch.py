@@ -57,7 +57,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/models" and getattr(self.server, "discovery_barrier", None):
             self.server.discovery_barrier.wait(timeout=60)
         if self.path == "/models":
-            data = {"data": [{"id": "vendor/shared", "context_window": self.server.window}]}
+            data = {"data": getattr(self.server, "catalog_rows", [
+                {"id": "vendor/shared", "context_window": self.server.window}
+            ])}
         elif self.path == "/usage":
             data = {"billing_mode": "subscription", "window_usage": {"usage_percent": 15}}
         else:
@@ -334,6 +336,85 @@ def removed_provider_cold_cache(binary, server, root):
     assert state.read_text() == original, "one-shot override rewrote the default"
 
 
+def large_catalog_filtering(binary, server, root):
+    """Discover a large listing in OMS, then use its published order offline."""
+    home = root / "large-catalog-home"
+    work = root / "large-catalog-work"
+    home.mkdir()
+    (work / ".sakana").mkdir(parents=True)
+    (work / ".sakana/config.toml").write_text("[runtime.middleware_activation]\nenabled = false\n")
+    (home / "providers.json").write_text(json.dumps({"providers": [server.config()]}))
+    env = {"PATH": os.defpath, "TERM": "xterm-256color", "HOME": str(home),
+           "SAKANA_HOME": str(home), "SAKANA_PROVIDER": server.label,
+           "SAKANA_THEME": "dark", "CATALOG_KEY": server.key, "NO_PROXY": "127.0.0.1"}
+
+    expected = [(f"catalog-model-{i:04}", 16_000 + i) for i in range(1024)]
+    rows = [{"id": "disabled-only", "disabled": True}, {"id": " "}]
+    for i, (mid, window) in enumerate(expected):
+        if i % 17 == 0:
+            rows.append({"id": mid, "disabled": True})
+        rows.append({"id": " " + mid + " ", "context_window": window})
+        if i % 7 == 0:
+            rows.append({"id": mid, "context_window": 999_999})
+    rows.append({"id": expected[0][0], "context_window": 999_999})
+    server.catalog_rows = rows
+
+    # The real fullscreen startup publishes the discovery result. No prompt
+    # is entered; this verifies the actual catalog/cache path, not inference.
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(work)
+        os.execve(binary, [binary, "--no-web-search", "--deny-network", "--permission-mode", "read-only"],
+                  dict(env, SAKANA_MODEL=expected[0][0]))
+    try:
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
+        deadline = time.monotonic() + 45
+        cache_path = home / "models.json"
+        published = None
+        while time.monotonic() < deadline:
+            try:
+                cache = json.loads(cache_path.read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                cache = {"providers": []}
+            found = [p["models"] for p in cache["providers"] if p["id"] == server.label]
+            if found:
+                assert len(found) == 1
+                published = found[0]
+                break
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    os.read(master, 65536)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+        assert published is not None, "OMS did not publish the loopback catalog"
+        actual = [(m["id"], m["context_window"]) for m in published]
+        assert actual == expected, "catalog order, duplicate filtering, or first metadata changed"
+        assert not any(m.get("disabled", False) for m in published)
+    finally:
+        close_pty_child(pid, master)
+    assert any(e[0] == "/models" for e in server.events)
+    assert all(e[1] and e[0] in ("/models", "/usage") for e in server.events), (
+        "unexpected/auth-mismatched loopback request during discovery")
+
+    # Copy the actual published cache to an isolated fresh home without a
+    # saved selection or SAKANA_MODEL. Doctor uses the first listed model
+    # without a provider request; disabled-only/duplicate rows cannot win.
+    cold = root / "large-catalog-cold-home"
+    cold.mkdir()
+    for name in ("providers.json", "models.json"):
+        (cold / name).write_bytes((home / name).read_bytes())
+    before = len(server.events)
+    result = subprocess.run([binary, "--no-web-search", "--deny-network", "doctor"], cwd=work,
+                            env=dict(env, HOME=str(cold), SAKANA_HOME=str(cold)),
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, "offline catalog-based doctor failed"
+    assert b"  model      catalog-model-0000" in result.stdout, "wrong cold catalog selection"
+    assert len(server.events) == before, "offline doctor unexpectedly made a provider request"
+    print("large catalog: exact ordered metadata, disabled and duplicate exclusion, cold selection passed")
+
+
 if __name__ == "__main__":
     with Endpoint("a", 16000, "low") as first, Endpoint("b", 64000, "high") as second:
         with tempfile.TemporaryDirectory() as tmp:
@@ -341,5 +422,7 @@ if __name__ == "__main__":
             exercise(binary, first, second, pathlib.Path(tmp))
             legacy_slug(binary, second, pathlib.Path(tmp))
             removed_provider_cold_cache(binary, second, pathlib.Path(tmp))
+            with Endpoint("catalog", 16000, "low") as catalog:
+                large_catalog_filtering(binary, catalog, pathlib.Path(tmp))
     print("PASS: same-session provider switch, picker, qualified headless and saved selection, "
           "independent auth, history, effort, quota, and catalog windows")
