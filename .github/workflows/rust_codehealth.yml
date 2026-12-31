@@ -269,6 +269,7 @@ jobs:
         python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_test_native_lsp.py
         python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_jvm_sdk_provenance.py
         python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_ci_build_env.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/swift/test_build_linux.py
         python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_prepare_linux_fixture_root.py
 
     - name: Require genuinely missing Python before any package staging

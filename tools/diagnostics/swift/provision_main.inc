@@ -2,7 +2,17 @@
 #include "bridge.h"
 #include <string.h>
 #include <stdio.h>
+#ifdef __linux__
+#include "linux_offline_probe.h"
+#endif
 int main(void) {
+#ifdef __linux__
+    if (!oms_bootstrap_socket_denied() || !oms_bootstrap_file_view()) {
+        fputs("Swift bootstrap confinement proof failed.\n", stderr);
+        return 3;
+    }
+    fputs("Swift bootstrap: sockets denied, isolated read-only file view, private cache writable.\n", stdout);
+#endif
     const char source[] = "let value: Int = 1\n";
     if (!oms_sk_start()) { fputs("Unable to initialize the fixed in-process SourceKit library.\n",stderr); return 1; }
     oms_sk_report *r=oms_sk_analyze(source, strlen(source), 1);
