@@ -20,6 +20,7 @@ pub(super) enum Item<'a> {
         args: &'a str,
         /// `None` while the call runs.
         output: Option<&'a str>,
+        edit_receipt_end: Option<usize>,
         status: CardStatus,
         duration: Option<Duration>,
     },
@@ -55,6 +56,7 @@ impl Item<'_> {
                 tool,
                 args,
                 output,
+                edit_receipt_end,
                 status,
                 duration,
                 ..
@@ -64,7 +66,17 @@ impl Item<'_> {
                     CardStatus::WaitingForApproval(_) => CardStatus::WaitingForApproval(frame),
                     settled => settled,
                 };
-                tool_card(tool, args, output, status, duration, width, detail, cwd)
+                tool_card(
+                    tool,
+                    args,
+                    output,
+                    edit_receipt_end,
+                    status,
+                    duration,
+                    width,
+                    detail,
+                    cwd,
+                )
             }
         }
     }
@@ -87,6 +99,7 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
                 tool,
                 args,
                 output,
+                edit_receipt_end,
                 status,
                 duration,
                 seq,
@@ -97,6 +110,7 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
                     tool,
                     args,
                     output: Some(output),
+                    edit_receipt_end: *edit_receipt_end,
                     status: *status,
                     duration: *duration,
                 },
@@ -111,6 +125,7 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
                 tool: &t.tool,
                 args: &t.args,
                 output: None,
+                edit_receipt_end: None,
                 status: CardStatus::Running(0),
                 duration: Some(t.started.elapsed()),
             };

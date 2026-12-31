@@ -98,6 +98,11 @@ pub struct Message {
     #[serde(skip)]
     #[ts(skip)]
     pub(crate) observed_native_read: bool,
+    /// A display hint only the local transcript codec stores. Provider,
+    /// extension and serialized Message payloads never carry this field.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) edit_file_receipt: Option<Box<crate::session::edit_receipt::EditReceipt>>,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,

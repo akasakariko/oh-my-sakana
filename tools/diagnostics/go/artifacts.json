@@ -1,12 +1,4 @@
 {
-  "darwin-amd64": {
-    "sha256": "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597",
-    "url": "https://dl.google.com/go/go1.27.5.darwin-amd64.tar.gz"
-  },
-  "darwin-arm64": {
-    "sha256": "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0",
-    "url": "https://dl.google.com/go/go1.27.5.darwin-arm64.tar.gz"
-  },
   "linux-amd64": {
     "sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
     "url": "https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz"

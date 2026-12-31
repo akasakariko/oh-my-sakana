@@ -4,6 +4,8 @@ The loopback peer only chooses tool calls and records their real results: it
 does not provide LSP messages, execute the edit, predict diagnostics or call a
 model provider. No user configuration, execution override or API key is used.
 """
+from __future__ import annotations
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -33,7 +35,8 @@ def _under(work: Path, file: str) -> Path:
 
 
 def run_scripted(binary: Path, calls: list[tuple[str, dict]],
-                 initial: dict[str, str], final: dict[str, str], *, snapshots=None) -> list[str]:
+                 initial: dict[str, str], final: dict[str, str], *, snapshots=None,
+                 explicit_clangd_pin: Path | None = None) -> list[str]:
     """Return the actual model-visible output for each issued tool, in order."""
     binary = Path(binary).resolve(strict=True)
     traces = []
@@ -97,6 +100,8 @@ def run_scripted(binary: Path, calls: list[tuple[str, dict]],
                        XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(base/"cache"),
                        NO_PROXY="127.0.0.1", SAKANA_BASE_URL=f"http://127.0.0.1:{server.server_port}",
                        SAKANA_MODEL="local-lsp-fixture")
+            if explicit_clangd_pin is not None:
+                env.update(OMS_LSP="1", OMS_LSP_C="1", OMS_LSP_CLANGD=str(explicit_clangd_pin))
             worker = threading.Thread(target=server.serve_forever,daemon=True)
             worker.start()
             try:

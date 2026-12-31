@@ -4,13 +4,13 @@ files into a NEW disposable directory. Never downloads, installs, invokes a
 package manager, touches /opt or participates in OMS runtime discovery.
 """
 import argparse
-import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
-import subprocess
-import sys
 import tarfile
+
+from crps_archive import verified_archive
 
 # SHA-256 values are for the complete release archives, not on-disk executables.
 # Mago: GitHub release API digest; Shuck: sha256.sum from v0.2.13;
@@ -22,9 +22,6 @@ PLATFORMS = {
     "linux-aarch64": ("aarch64-unknown-linux-musl",
                       "a2fc5d85aa8ed28e435383032e8dbd8c22cc33805cf39ba4ddef3698253c7f52",
                       "48186b285c184008f68691ce885cb5fab8636bc3b7210eac525598592ce2f574"),
-    "macos-aarch64": ("aarch64-apple-darwin",
-                      "764e7762d6698725e87ccc35fda1ddfc7eac8057c3e475e46b32fe1f08b28d3c",
-                      "fc19fab62febc8df19e943e706e0598db085dce69b7869305a7bad147a4b40ff"),
 }
 PRISM = "dc0e3e00e93160213dc2a65519d9002a4a1e7b962db57d444cf1a71565bb703e"
 
@@ -42,21 +39,17 @@ def plan(platform):
                        "url":"https://rubygems.org/downloads/prism-1.4.0.gem"},
     }
 
-def verified_file(source, digest):
-    h=hashlib.sha256()
-    with source.open("rb") as f:
-        while block:=f.read(512*1024):
-            h.update(block)
-    if h.hexdigest()!=digest:
-        raise ValueError(f"digest mismatch: {source.name}")
-    return source
-
 def stage(items, incoming, output, go):
-    sources={name:verified_file(incoming/item["filename"],item["sha256"]) for name,item in items.items()}
+    from ruby.build import build as build_prism
+
+    # Admit every archive before creating outputs. Extract and compile only
+    # from these exact bytes, never by reopening an administrator-supplied name.
+    sources = {name: verified_archive(incoming / item["filename"], item["sha256"])
+               for name, item in items.items()}
     # Do not replace, overlay or modify an existing install.
     output.mkdir(mode=0o700,exist_ok=False)
     for name in ("mago","shuck"):
-        with tarfile.open(sources[name]) as archive:
+        with tarfile.open(fileobj=io.BytesIO(sources[name]), mode="r:*") as archive:
             member=archive.getmember(items[name]["member"])
             if not member.isfile() or not 0<member.size<=160*1024*1024:
                 raise ValueError("unexpected native archive entry")
@@ -64,9 +57,7 @@ def stage(items, incoming, output, go):
             with archive.extractfile(member) as src, binary.open("xb") as dst:
                 shutil.copyfileobj(src,dst)
             binary.chmod(0o755)
-    helper=Path(__file__).resolve().parent/"ruby"/"build.py"
-    subprocess.run([sys.executable,str(helper),str(sources["ruby-prism"]),
-                    str(output/"oms-ruby-prism"),"--go",go],check=True)
+    build_prism(sources["ruby-prism"], output / "oms-ruby-prism", go)
 
 if __name__=="__main__":
     a=argparse.ArgumentParser(description=__doc__)

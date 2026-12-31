@@ -1,12 +1,4 @@
 {
-  "darwin-amd64": {
-    "sha256": "8108868f6654f3cd495f022d171397995d3490a22ae200e57c569c0778907402",
-    "url": "https://files.pythonhosted.org/packages/88/96/d7673a811c4977e068269303f4a2d9a98a9bc9a12de45e549bbc29407c9b/ty-1.5.0-py3-none-macosx_10_12_x86_64.whl"
-  },
-  "darwin-arm64": {
-    "sha256": "ad9f3530a051f37eae87a95abb52fb41d0ebc664c8dfed5e2b151da626423168",
-    "url": "https://files.pythonhosted.org/packages/b2/19/b6681ee5642d6ac2b3b40cc7599c14cd518238b14b7d94d67d8e1ab1f3ff/ty-1.5.0-py3-none-macosx_11_0_arm64.whl"
-  },
   "linux-amd64": {
     "sha256": "af44fb4ec1a86f03c1689e45428886a9c1758307ef39af094f143d067534543a",
     "url": "https://files.pythonhosted.org/packages/e9/55/3bd5e411bc3b41c457fb0c4a61e19db5223b47b2b7ce6a10273d7247fe44/ty-1.5.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"

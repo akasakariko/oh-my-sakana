@@ -7,7 +7,7 @@ stages the direct native `lib/tsc` and the pinned list of 116 `lib*.d.ts`
 files. OMS never grants a source directory, node_modules, plugin, package
 manager, or network access. On Linux, a synthetic read-only `/proc/self/exe`
 link to the already admitted executable provides its identity without mounting
-procfs. macOS uses native executable discovery.
+procfs.
 
 The virtual `jsconfig.json` for JS/JSX/TSX is an OMS-owned constant, not a
 workspace configuration. It enables checking ordinary JavaScript, preserves

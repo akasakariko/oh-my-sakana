@@ -48,49 +48,10 @@ fn readable_resource(path: &Path, expected: &Metadata, held: bool) -> io::Result
     }
     Ok(file)
 }
-#[cfg(target_os = "macos")]
-pub(super) fn mac_controlled(path: &Path, m: &Metadata) -> bool {
-    if m.is_file() {
-        return readable_resource(path, m, false)
-            .is_ok_and(|f| crate::pathutils::diagnostic_mode_only(&f).is_ok());
-    }
-    if !m.is_dir() {
-        return false;
-    }
-    // O_EVTONLY binds the directory for metadata. No enumeration or read
-    // of root directory data is authorized in the parent or the peer.
-    let Ok(dir) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY)
-        .open(path)
-    else {
-        return false;
-    };
-    dir.metadata().is_ok_and(|now| same(m, &now))
-        && crate::pathutils::diagnostic_mode_only(&dir).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_requires_positive_mode_only_evidence_on_the_held_resource() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("harmless-reference");
-        std::fs::write(&file, b"public test only").unwrap();
-        assert!(mac_controlled(&file, &file.metadata().unwrap()));
-        // Even a read-only harmless additional ACE is outside this bounded
-        // trust contract. The metadata belongs only to the temporary fixture.
-        assert!(std::process::Command::new("/bin/chmod")
-            .args(["+a", "everyone allow read"])
-            .arg(&file)
-            .status()
-            .unwrap()
-            .success());
-        assert!(!mac_controlled(&file, &file.metadata().unwrap()));
-    }
     #[test]
     fn installed_access_checks_use_current_permissions_and_exact_identity() {
         let work = tempfile::tempdir().unwrap();

@@ -43,7 +43,7 @@ Use `oms --classic` to run inline instead, with native terminal search and text
 selection. In either mode, `/copy` copies the last reply. Over SSH or without a
 local clipboard tool, this uses OSC 52, which the terminal must allow.
 
-After a successful edit in a trusted workspace, OMS may offer installation
+On supported Linux hosts, after a successful edit in a trusted workspace, OMS may offer installation
 instructions for a missing diagnostics server. Press `F2` to read the local
 guide or `Esc` for **Not now**. Typing and pasting go straight to your draft.
 The offer waits for an idle, empty composer and appears at most once per server

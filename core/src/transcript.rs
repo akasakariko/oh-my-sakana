@@ -26,6 +26,7 @@ use crate::constants::path::{SAKANA_DIR, SESSIONS_SUBDIR};
 use crate::constants::session_store::{PREVIEW_LINES, SUMMARY_CHARS};
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::protocol::{EventMsg, QueueMessageState, UserInputPayload};
+use crate::session::client::LiveEventAnnotations;
 
 mod workspace_gitignore;
 pub(crate) use workspace_gitignore::protect_workspace_records;
@@ -72,6 +73,59 @@ pub(crate) struct ContextObservation {
     pub window: u64,
 }
 
+// Store display provenance only on the host JSONL envelope, not as part of
+// a Message accepted from an extension, sent to a model, or replayed as an
+// install prompt. Old records simply lack this optional field.
+mod recorded_message {
+    use super::Message;
+    use crate::session::edit_receipt::EditReceipt;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(message: &Message, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Row<'a> {
+            #[serde(flatten)]
+            message: &'a Message,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            edit_file_receipt: Option<&'a EditReceipt>,
+        }
+        Row {
+            message,
+            edit_file_receipt: message.edit_file_receipt.as_deref(),
+        }
+        .serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Message, D::Error> {
+        #[derive(Deserialize)]
+        struct Row {
+            #[serde(flatten)]
+            message: Message,
+            // Malformed/later hints must not make a readable message disappear.
+            #[serde(default, deserialize_with = "present_hint")]
+            edit_file_receipt: Option<serde_json::Value>,
+        }
+        fn present_hint<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<serde_json::Value>, D::Error> {
+            serde_json::Value::deserialize(d).map(Some)
+        }
+        let Row {
+            mut message,
+            edit_file_receipt,
+        } = Row::deserialize(d)?;
+        if message.role == "tool"
+            && message.tool_interruption.is_none()
+            && message.exit_code.is_none_or(|code| code == 0)
+        {
+            message.edit_file_receipt = edit_file_receipt.map(|v| {
+                Box::new(serde_json::from_value::<EditReceipt>(v).unwrap_or(EditReceipt::Withheld))
+            });
+        }
+        Ok(message)
+    }
+}
+
 /// One line in the transcript. Internally tagged so non-message records
 /// (compaction steps, §4) share the same append-only log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,7 +135,7 @@ pub enum Record {
     Message {
         /// Unix epoch millis when appended.
         ts: u64,
-        #[serde(flatten)]
+        #[serde(flatten, with = "recorded_message")]
         message: Message,
     },
     /// A compaction step (ARCHITECTURE §4), like codex: the folded raw messages
@@ -1169,12 +1223,24 @@ pub fn history_events(path: &Path) -> Result<Vec<(u64, EventMsg)>> {
 pub fn history_events_with_interruptions(
     path: &Path,
 ) -> Result<Vec<(u64, EventMsg, Option<crate::protocol::ToolInterruption>)>> {
-    project_history_events(path, |at, event, interruption| (at, event, interruption))
+    project_history_events(path, |at, event, annotations| {
+        (at, event, annotations.and_then(|a| a.details.interruption))
+    })
+}
+
+/// Replay local display hints while keeping the public tool event and its
+/// full model-facing output intact. Live-only install offers never replay.
+pub fn history_events_with_annotations(
+    path: &Path,
+) -> Result<Vec<(u64, EventMsg, LiveEventAnnotations)>> {
+    project_history_events(path, |at, event, annotations| {
+        (at, event, annotations.unwrap_or_default())
+    })
 }
 
 fn project_history_events<T>(
     path: &Path,
-    row: impl Fn(u64, EventMsg, Option<crate::protocol::ToolInterruption>) -> T,
+    row: impl Fn(u64, EventMsg, Option<LiveEventAnnotations>) -> T,
 ) -> Result<Vec<T>> {
     let records = read_records(path)?;
     let queued = records.iter().rev().find_map(|record| {
@@ -1254,7 +1320,14 @@ fn project_history_events<T>(
                     exit_code: message.exit_code,
                     images: Vec::new(),
                 },
-                message.tool_interruption,
+                Some(LiveEventAnnotations {
+                    details: crate::session::client::EventDetails {
+                        interruption: message.tool_interruption,
+                        ..Default::default()
+                    },
+                    edit_file_receipt: message.edit_file_receipt,
+                    ..Default::default()
+                }),
             )),
             // System prompts are setup, not conversation.
             _ => {}

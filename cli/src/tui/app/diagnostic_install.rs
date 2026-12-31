@@ -25,18 +25,8 @@ pub(super) struct Guide {
     reference: &'static str,
 }
 
-#[cfg(target_os = "macos")]
-const CLANG_PROVISION: &str = "Install Apple's Command Line Tools or Xcode. OMS uses clangd inside the system toolchain, not the /usr/bin selection shim.";
-#[cfg(target_os = "macos")]
-const CLANG_LOCATION: &str = "/Library/Developer/CommandLineTools/usr/bin/clangd or the XcodeDefault.xctoolchain under /Applications/Xcode.app";
-#[cfg(not(target_os = "macos"))]
 const CLANG_PROVISION: &str = "Use the Debian/Ubuntu clangd and matching C development packages. C++ also requires the matching libstdc++ development package. OMS verifies installed package inventories; see tools/diagnostics/cpp/README.md.";
-#[cfg(not(target_os = "macos"))]
 const CLANG_LOCATION: &str = "/usr/bin/clangd or the distribution's versioned /usr/bin/clangd-N";
-#[cfg(target_os = "macos")]
-const CLANG_REFERENCE: &str =
-    "https://developer.apple.com/documentation/xcode/installing-the-command-line-tools";
-#[cfg(not(target_os = "macos"))]
 const CLANG_REFERENCE: &str = "https://clangd.llvm.org/installation";
 
 // Compiled UI copy only: the live signal carries server IDs, never a label,
@@ -180,7 +170,7 @@ pub(super) struct Offers {
 
 impl Offers {
     pub(super) fn queue(&mut self, session: &str, missing: MissingDiagnosticServers) {
-        if missing.is_empty() {
+        if !cfg!(target_os = "linux") || missing.is_empty() {
             return;
         }
         for id in missing.iter() {
@@ -224,7 +214,7 @@ impl App {
         let Some(&guide) = self.diagnostic_offers.pending.front() else {
             return;
         };
-        if !cfg!(any(target_os = "linux", target_os = "macos"))
+        if !cfg!(target_os = "linux")
             || !self.can_show_trusted_approval()
             || self.is_busy()
             || !self.composer.is_empty()
@@ -311,7 +301,7 @@ impl App {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::tui::app::test_support::{ev, k, mk};
@@ -619,5 +609,20 @@ mod tests {
             app.modal.is_none(),
             "a session switch is not permission to repeat the offer"
         );
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod unsupported_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_host_never_queues_an_install_offer_even_for_a_typed_notice() {
+        let mut missing = MissingDiagnosticServers::default();
+        missing.insert("clangd");
+        missing.insert("ty");
+        let mut offers = Offers::default();
+        offers.queue("trusted-session", missing);
+        assert!(offers.pending.is_empty() && offers.seen.is_empty());
     }
 }

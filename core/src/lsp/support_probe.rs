@@ -39,7 +39,7 @@ impl Probe {
         if let Some(check) = self.fixture.lock().unwrap().as_ref() {
             return Ok(check());
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             let Ok(permit) = Arc::clone(slot).try_acquire_owned() else {
                 return Ok(false);
@@ -54,7 +54,7 @@ impl Probe {
             guard.check().await?;
             Ok(matches!(result, Ok(Ok(()))))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = (root, slot);
             Ok(false)
@@ -62,15 +62,12 @@ impl Probe {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod native {
     use super::*;
     use crate::sandbox::{DiagnosticAssets, DiagnosticManifest, DiagnosticProfile};
     use anyhow::{ensure, Context as _};
-    #[cfg(target_os = "linux")]
     const CAT: &str = "/usr/bin/cat";
-    #[cfg(target_os = "macos")]
-    const CAT: &str = "/bin/cat";
 
     pub(super) async fn run(
         root: Arc<Path>,
@@ -86,15 +83,8 @@ mod native {
                 super::super::trusted_installed(path).as_deref() == Some(path)
                     && super::super::eligible_program(path, &root, true)
             };
-            #[cfg(target_os = "linux")]
             let path =
                 super::linux_cat::select(Path::new("/usr/bin/gnucat"), Path::new(CAT), trusted)?;
-            #[cfg(target_os = "macos")]
-            let path = {
-                let path = Path::new(CAT);
-                ensure!(trusted(path), "untrusted sandbox capability utility");
-                path
-            };
             let assets = DiagnosticAssets {
                 profile: DiagnosticProfile::Minimal,
                 files: &[],
@@ -115,7 +105,6 @@ mod native {
                         evidence.current(&progress),
                         "sandbox capability resources changed"
                     );
-                    #[cfg(target_os = "linux")]
                     ensure!(trusted(path), "sandbox capability utility changed");
                     token.check_now()
                 })?;

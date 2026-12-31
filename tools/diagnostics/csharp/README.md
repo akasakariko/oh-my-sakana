@@ -18,7 +18,7 @@ there is no host crypto configuration, certificate store or network grant. If th
 protected diagnostic sandbox are missing, diagnostics are unavailable. Referenced application
 and third-party project types are not available; this is not solution-wide compilation.
 
-The disposable native preparation command on Linux x86_64 or macOS arm64 is
+The disposable native preparation command on Linux x86_64 is
 
     python3 tools/diagnostics/prepare_jvm_dotnet_swift_ci.py --stage /tmp/new-stage csharp
 

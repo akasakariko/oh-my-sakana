@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the four fixed native packages for OMS's Linux/macOS acceptance job.
+"""Prepare the four fixed native packages for OMS's Linux acceptance job.
 
 Run unprivileged in CI. Nothing here is invoked by OMS or by the installation
 offer. No system destination, shell command from the project, package manager,
@@ -7,7 +7,6 @@ account, or API key is used. The workflow may subsequently install the staged
 files in the trusted image and run the common real OMS CLI edit fixtures.
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -20,6 +19,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
+from archive_input import verified_snapshot
 from rust_web_go_stage import stage
 
 HERE = Path(__file__).resolve().parent
@@ -48,16 +48,10 @@ def fetch(url, output):
 
 
 def unpack_sdk(archive, digest, dest):
-    # Verify and extract from the same open file. Even verified SDK archives
-    # admit only ordinary files and directories under a fresh private go/ root.
-    with archive.open("rb") as stream:
-        length=0; h=hashlib.sha256()
-        while block := stream.read(1024*1024):
-            length+=len(block)
-            if length>INPUT_LIMIT: raise ValueError("oversize SDK")
-            h.update(block)
-        if h.hexdigest()!=digest: raise ValueError("Go SDK digest mismatch")
-        stream.seek(0); total = 0
+    # Extract only a verified private snapshot. Admitted SDK members remain
+    # ordinary files and directories under the fresh go/ build root.
+    with verified_snapshot(archive,digest,INPUT_LIMIT,error="Go SDK digest mismatch") as stream:
+        total = 0
         with tarfile.open(fileobj=stream, mode="r:gz") as tar:
             for item in tar:
                 path = PurePosixPath(item.name)
@@ -82,7 +76,7 @@ def main():
     if os.getenv("CI", "").lower() != "true" or os.geteuid()==0:
         cli.error("run only in a non-root CI build, not during an OMS session")
     arch={"x86_64":"amd64","aarch64":"arm64","arm64":"arm64"}.get(platform.machine().lower())
-    if arch is None or sys.platform not in ("linux","darwin"): cli.error("unsupported native validation target")
+    if arch is None or sys.platform != "linux": cli.error("unsupported native validation target")
     target=sys.platform+"-"+arch; dest=args.stage.resolve();dest.mkdir(exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="oms-native-validation-") as tmp:
         work=Path(tmp)

@@ -12,11 +12,7 @@
 #define OMS_PACK "/opt/oms/diagnostics/java/1"
 #endif
 #endif
-#ifdef __APPLE__
-#define OMS_JVM "/jdk/lib/server/libjvm.dylib"
-#else
 #define OMS_JVM "/jdk/lib/server/libjvm.so"
-#endif
 #ifdef OMS_KOTLIN
 #define OMS_MAIN "oms/diagnostics/KotlinDiagnostics"
 #define OMS_CLASSPATH OMS_PACK "/peer.jar:" OMS_PACK "/gson.jar:" OMS_PACK "/kotlin-compiler.jar:" OMS_PACK "/kotlin-stdlib.jar:" OMS_PACK "/kotlinx-coroutines-core-jvm.jar:" OMS_PACK "/annotations-13.0.jar"
@@ -34,11 +30,6 @@ int main(int argc, char **argv) {
     Create create = (Create)dlsym(lib, "JNI_CreateJavaVM");
     if (!create) return 3;
     JavaVMOption options[] = {
-#ifdef __APPLE__
-        /* Do not opt into JIT entitlements for diagnostics. HotSpot still initializes its trusted
-         * interpreter; the normal native macOS gate must prove this works under the unmodified sandbox. */
-        {"-Xint", NULL},
-#endif
         {"-Djava.home=" OMS_PACK "/jdk", NULL}, {"-Djava.class.path=" OMS_CLASSPATH, NULL},
         {"-Djava.awt.headless=true", NULL}, {"-Djava.io.tmpdir=/__oms_c_lsp_buffers", NULL},
         {"-Duser.home=/__oms_c_lsp_buffers", NULL}, {"-Dfile.encoding=UTF-8", NULL},

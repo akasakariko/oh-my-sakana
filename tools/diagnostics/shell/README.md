@@ -6,8 +6,6 @@ verified official release or package build, not a shell or a Node launcher.
 The administrator controls installation; the program and ancestors must be
 root-owned. The SHA-256 for the Linux x86-64 musl archive is
 `455a4b5868702f6c416b7b1f3da6526e03b67f2d2b03a8ed275639d9763712ad`.
-The release lists a macOS ARM64 binary; an Intel macOS build must be separately
-built and validated before claiming support for that host.
 
 `shuck --isolated server` starts in an empty virtual workspace. The
 initialization options enable parser errors; they explicitly disable source

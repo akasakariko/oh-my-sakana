@@ -259,17 +259,32 @@ impl<'a> FromIterator<&'a str> for MissingDiagnosticServers {
 
 /// Optional local annotations for one live event.
 ///
-/// They do not change the event's wire format, replay or `EventDetails`.
+/// Missing-server offers are live-only. They do not change the event's wire format or `EventDetails`.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct LiveEventAnnotations {
     pub details: EventDetails,
     /// Only trusted core discovery after a successful edit sets a server bit.
     pub diagnostic_servers_missing: MissingDiagnosticServers,
+    pub(crate) edit_file_receipt: Option<Box<super::edit_receipt::EditReceipt>>,
 }
 
 impl LiveEventAnnotations {
-    pub(super) fn retain_successful_offers(
+    /// A display-only split for this exact edit_file call, when its native
+    /// receipt and host diagnostic annex reached the model without alteration.
+    /// None: legacy tool result; Some(0): known altered/unmatched native
+    /// result, so even plausible-looking replacement text is not a receipt.
+    pub fn edit_file_receipt_end(&self, id: &str, args: &str, output: &str) -> Option<usize> {
+        self.edit_file_receipt
+            .as_ref()
+            .map(|receipt| receipt.verified_end(id, args, output))
+    }
+    pub(super) fn withhold_edit_receipt(&mut self) {
+        if let Some(receipt) = self.edit_file_receipt.as_deref_mut() {
+            *receipt = super::edit_receipt::EditReceipt::Withheld;
+        }
+    }
+    pub(super) fn finish_native_annotations(
         &mut self,
         cancel: &tokio_util::sync::CancellationToken,
         code: Option<i32>,
@@ -279,6 +294,14 @@ impl LiveEventAnnotations {
             || code.is_some_and(|c| c != 0)
         {
             self.diagnostic_servers_missing = MissingDiagnosticServers::default();
+            self.withhold_edit_receipt();
+        } else if matches!(
+            self.edit_file_receipt.as_deref(),
+            Some(super::edit_receipt::EditReceipt::Ordinary)
+        ) {
+            // Clean, ordinary edits without a diagnostic annex keep the old
+            // exact native text parser and add no persisted metadata.
+            self.edit_file_receipt = None;
         }
     }
 }
@@ -3101,6 +3124,7 @@ mod diagnostic_annotation_tests {
             LiveEventAnnotations {
                 details: copied,
                 diagnostic_servers_missing: missing,
+                ..Default::default()
             },
         );
         host.emit_with_details("second", completion(), legacy);
@@ -3110,6 +3134,7 @@ mod diagnostic_annotation_tests {
             LiveEventAnnotations {
                 details: legacy,
                 diagnostic_servers_missing: missing,
+                ..Default::default()
             },
         );
         let (first, annotations) = conversation.next_event_with_annotations().await.unwrap();

@@ -10,7 +10,6 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context as _, Result};
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 use tokio::process::Command;
 
 use super::bwrap;
@@ -18,6 +17,7 @@ use crate::sandbox::{DiagnosticAssets, PlanAudit};
 
 mod headers;
 mod runtime;
+mod seccomp;
 struct Plan {
     files: BTreeMap<PathBuf, File>,
     headers: headers::HeaderPlan,
@@ -134,37 +134,6 @@ pub(in crate::sandbox) fn installed_clang_resource_dir(
     })
 }
 
-fn filter() -> Result<BpfProgram> {
-    // No AF_UNIX/abstract sockets or io_uring escape hatch; IPC namespaces do
-    // not by themselves isolate pathname sockets in a mounted project.
-    let denied = [
-        libc::SYS_socket,
-        libc::SYS_socketpair,
-        libc::SYS_io_uring_setup,
-        libc::SYS_io_uring_enter,
-        libc::SYS_io_uring_register,
-        libc::SYS_ptrace,
-        libc::SYS_keyctl,
-        libc::SYS_request_key,
-        libc::SYS_add_key,
-        libc::SYS_setns,
-        libc::SYS_unshare,
-        libc::SYS_mount,
-        libc::SYS_bpf,
-    ];
-    let rules = denied
-        .into_iter()
-        .map(|syscall| (syscall, Vec::new()))
-        .collect();
-    Ok(SeccompFilter::new(
-        rules,
-        SeccompAction::Allow,
-        SeccompAction::Errno(libc::EPERM as u32),
-        TargetArch::try_from(std::env::consts::ARCH)?,
-    )?
-    .try_into()?)
-}
-
 #[cfg(test)]
 fn command(root: &Path, program: &Path, secrets: &[PathBuf]) -> Result<Command> {
     command_for(
@@ -245,7 +214,7 @@ pub(in crate::sandbox) fn command_for(
     for &(key, value) in assets.env {
         cmd.args(["--setenv", key, value]);
     }
-    let seccomp = bwrap::piped(&filter()?)?;
+    let seccomp = bwrap::piped(&seccomp::filter()?)?;
     cmd.arg("--seccomp").arg(seccomp.as_raw_fd().to_string());
     held.push(seccomp.into());
     cmd.args([

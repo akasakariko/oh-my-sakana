@@ -166,8 +166,6 @@ pub(crate) fn stdio_command(policy: &Policy, cwd: &Path, program: &str) -> anyho
 
 #[cfg(target_os = "linux")]
 pub(crate) type DiagnosticCommand = Command;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::DiagnosticCommand;
 
 // Use the same fixed launcher as the Linux diagnostic sandbox. This cheap
 // metadata check can identify known unavailable backends before any editor
@@ -175,13 +173,11 @@ pub(crate) use macos::DiagnosticCommand;
 #[cfg(target_os = "linux")]
 const DIAGNOSTIC_LAUNCHER: &str = "/usr/bin/bwrap";
 
-#[cfg(target_os = "macos")]
-const DIAGNOSTIC_LAUNCHER: &str = "/usr/bin/sandbox-exec";
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod diagnostic_access;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(crate) use diagnostic_access::effective_executable;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn diagnostic_backend_present() -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let launcher = Path::new(DIAGNOSTIC_LAUNCHER);
@@ -197,15 +193,15 @@ pub(crate) fn diagnostic_backend_present() -> bool {
         })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod diagnostic_manifest;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(crate) use diagnostic_manifest::{DiagnosticManifest, PlanAudit};
 
 /// Capabilities are selected by the host's closed adapter registry, never by a peer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DiagnosticProfile {
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(test, target_os = "linux"))]
     InertFixture,
     C,
     Cpp,
@@ -216,7 +212,7 @@ pub(crate) enum DiagnosticProfile {
     Swift,
     Minimal,
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl DiagnosticProfile {
     pub(crate) const fn clang(self) -> bool {
         match self {
@@ -252,7 +248,7 @@ impl DiagnosticProfile {
         }
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 pub(crate) struct DiagnosticAssets<'a> {
     pub(crate) clang_resource_dir: Option<&'a Path>,
@@ -264,7 +260,7 @@ pub(crate) struct DiagnosticAssets<'a> {
 // An unsupported host cannot construct a native resource grant. Keep the
 // transport's shared signature, but do not retain any of the supplied paths,
 // environment or profile on a backend that must refuse every launch.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) struct DiagnosticAssets<'a>(std::marker::PhantomData<&'a Path>);
 
 impl<'a> DiagnosticAssets<'a> {
@@ -275,7 +271,7 @@ impl<'a> DiagnosticAssets<'a> {
         files: &'static [&'static str],
         env: &'static [(&'static str, &'static str)],
     ) -> Self {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             Self {
                 clang_resource_dir,
@@ -285,7 +281,7 @@ impl<'a> DiagnosticAssets<'a> {
                 env,
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = (clang_resource_dir, cpp_includes, profile, files, env);
             Self(std::marker::PhantomData)
@@ -293,7 +289,7 @@ impl<'a> DiagnosticAssets<'a> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl DiagnosticAssets<'_> {
     #[cfg(test)]
     pub(crate) const CLANG: Self = Self {
@@ -304,15 +300,9 @@ impl DiagnosticAssets<'_> {
         env: &[],
     };
     fn validate(&self) -> anyhow::Result<()> {
-        #[cfg(target_os = "linux")]
         anyhow::ensure!(
             self.profile.requires_headers() == self.clang_resource_dir.is_some(),
             "compiler resource inventory unavailable"
-        );
-        #[cfg(target_os = "macos")]
-        anyhow::ensure!(
-            self.clang_resource_dir.is_none(),
-            "unexpected Linux compiler resource selection"
         );
         anyhow::ensure!(
             self.cpp_includes.len() <= 2
@@ -380,11 +370,11 @@ pub(crate) fn installed_clang_resource_dir(
 
 /// Private, read-only diagnostics namespace: never fall back to shell/MCP's
 /// broader OS access or to an unconfined process when a backend is missing.
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn diagnostic_command(root: &Path, program: &Path) -> anyhow::Result<DiagnosticCommand> {
     diagnostic_command_for(root, program, DiagnosticAssets::CLANG, &PlanAudit::NOOP)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn diagnostic_command_for(
     root: &Path,
     program: &Path,
@@ -422,21 +412,16 @@ pub(crate) fn diagnostic_command_for(
             }),
         "workspace or installed server intersects an untrusted or reserved location"
     );
-    #[cfg(target_os = "linux")]
-    {
-        let mut cmd = linux::diagnostic_command_for(root, program, &secrets, assets, audit)?;
-        cmd.current_dir("/").env_clear();
-        detach_from_terminal(&mut cmd);
-        Ok(cmd)
-    }
-    #[cfg(target_os = "macos")]
-    macos::diagnostic_command(root, program, &secrets, assets, audit)
+    let mut cmd = linux::diagnostic_command_for(root, program, &secrets, assets, audit)?;
+    cmd.current_dir("/").env_clear();
+    detach_from_terminal(&mut cmd);
+    Ok(cmd)
 }
 
 /// Install a harmless private fixture with a single inode name. Some Linux
 /// distributions use multicall coreutils with hard-linked installed commands.
 /// Production admission remains strict; tests must supply an eligible program.
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn diagnostic_cat_fixture(parent: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::MetadataExt as _;
     let cat = parent.join("cat");
@@ -451,7 +436,7 @@ pub(crate) fn diagnostic_cat_fixture(parent: &Path) -> std::path::PathBuf {
 /// being below the selected root. Backends must check the mounted spelling
 /// and the actual opened/resolved path where these differ. Metadata-only
 /// ancestor rules are separate and do not grant directory contents.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn diagnostic_resource_allowed(root: &Path, path: &Path, secrets: &[std::path::PathBuf]) -> bool {
     let folded = crate::policy::name_folded(path);
     let disjoint = |other: &Path| {
@@ -469,7 +454,7 @@ fn diagnostic_resource_allowed(root: &Path, path: &Path, secrets: &[std::path::P
         && !diagnostic_ancestor_alias(path, root)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn diagnostic_ancestor_alias(anchor: &Path, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let Ok(meta) = anchor.metadata() else {
@@ -483,24 +468,13 @@ fn diagnostic_ancestor_alias(anchor: &Path, path: &Path) -> bool {
 
 /// Additional installed compiler resources are implicit, unlike the explicitly
 /// selected executable. Never extend those grants into a user-writable tree.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn trusted_compiler_resource(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     path.is_absolute()
         && path.canonicalize().is_ok_and(|actual| {
             actual.ancestors().all(|p| {
-                std::fs::symlink_metadata(p).is_ok_and(|m| {
-                    m.uid() == 0 && m.mode() & 0o022 == 0 && {
-                        #[cfg(target_os = "macos")]
-                        {
-                            diagnostic_access::mac_controlled(p, &m)
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            true
-                        }
-                    }
-                })
+                std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
             })
         })
 }
@@ -550,6 +524,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn diagnostic_grants_exclude_both_directions_and_existing_aliases() {
         let resource = Path::new("/toolchain/include");

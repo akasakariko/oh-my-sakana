@@ -75,14 +75,7 @@ impl Proof {
         let Ok(m) = path.symlink_metadata() else {
             return false;
         };
-        let same = self.matches(&Stamp::from_metadata(&m));
-        // stat mode alone cannot capture a newly granted Darwin ACL. Recheck
-        // the same descriptor-bound permission property as a fresh plan for
-        // ancestors, without needing to enumerate any sibling names.
-        #[cfg(target_os = "macos")]
-        let same = same
-            && (self.exact || (m.is_dir() && super::diagnostic_access::mac_controlled(path, &m)));
-        same
+        self.matches(&Stamp::from_metadata(&m))
     }
     fn matches(&self, current: &Stamp) -> bool {
         if self.exact {
@@ -147,28 +140,6 @@ impl DiagnosticManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_new_acl_on_a_traversal_only_ancestor_invalidates_its_package_proof() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().canonicalize().unwrap().join("runtime");
-        std::fs::create_dir(&dir).unwrap();
-        let file = dir.join("reference");
-        std::fs::write(&file, b"public fixture").unwrap();
-        let evidence =
-            DiagnosticManifest::capture(&|| Ok(()), |audit| audit.record(&file)).unwrap();
-        let ancestor = evidence.0.get(&dir).unwrap();
-        assert!(!ancestor.exact && ancestor.current(&dir));
-        // Adding a harmless read-only ACL must not leave an accepted cached
-        // mode-only directory. No installed package is modified by this test.
-        assert!(std::process::Command::new("/bin/chmod")
-            .args(["+a", "everyone allow read"])
-            .arg(&dir)
-            .status()
-            .unwrap()
-            .success());
-        assert!(!ancestor.current(&dir) && !evidence.current(&|| Ok(())));
-    }
     #[test]
     fn nested_package_resources_are_bound_by_inode_and_in_place_updates() {
         let tmp = tempfile::tempdir().unwrap();

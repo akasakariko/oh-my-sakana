@@ -100,7 +100,7 @@ pub(super) fn identity(lang: Language, name: &str, version: &str) -> bool {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn trusted_marker(dir: &Path, relative: &str) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let marker = dir.join(relative);
@@ -144,37 +144,7 @@ pub(in crate::lsp) fn cpp_system_includes(program: &Path) -> anyhow::Result<Vec<
             return Ok(vec![base]);
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let usr = program
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| anyhow::anyhow!("invalid Apple toolchain"))?;
-        let base = if program == Path::new("/Library/Developer/CommandLineTools/usr/bin/clangd") {
-            PathBuf::from("/Library/Developer/CommandLineTools/SDKs")
-        } else if program
-            == Path::new(
-                "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clangd",
-            )
-        {
-            PathBuf::from(
-                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs",
-            )
-        } else {
-            anyhow::bail!("unsupported Apple C++ toolchain")
-        };
-        if let Ok(sdk) = base.join("MacOSX.sdk").canonicalize() {
-            let h = sdk.join("usr/include/c++/v1");
-            if sdk.parent() == Some(base.as_path()) && trusted_marker(&h, "vector") {
-                return Ok(vec![h]);
-            }
-        }
-        let toolchain = usr.join("include/c++/v1");
-        if trusted_marker(&toolchain, "vector") {
-            return Ok(vec![toolchain]);
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(target_os = "linux"))]
     let _ = program;
     anyhow::bail!("trusted installed C++ standard library unavailable")
 }

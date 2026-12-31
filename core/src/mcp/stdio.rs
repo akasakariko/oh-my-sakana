@@ -16,13 +16,6 @@ use crate::policy::Policy;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 
-#[cfg(target_os = "macos")]
-mod darwin_diagnostic;
-#[cfg(test)]
-mod darwin_exit_reason;
-#[cfg(all(test, target_os = "macos"))]
-mod darwin_fixture_logs;
-
 pub struct ServerIo {
     pub(crate) stdin: Pin<Box<dyn AsyncWrite + Send + Unpin>>,
     pub(crate) stdout: Pin<Box<dyn AsyncRead + Send + Unpin>>,
@@ -38,8 +31,6 @@ pub struct ChildGuard {
 enum Owner {
     #[cfg(not(windows))]
     Native { _guard: NativeGuard },
-    #[cfg(target_os = "macos")]
-    Diagnostic { _guard: darwin_diagnostic::Child },
     #[cfg(windows)]
     Mxc { _guard: ContainerGuard },
 }
@@ -90,7 +81,7 @@ pub fn diagnostic_io_for(
     progress: &dyn Fn() -> anyhow::Result<()>,
     authorize: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<ServerIo> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         let plan = sandbox::diagnostic_command_for(
             root,
@@ -100,14 +91,14 @@ pub fn diagnostic_io_for(
         )?;
         launch_diagnostic_checked(plan, args, authorize)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (program, args, root, assets, progress, authorize);
         anyhow::bail!("no workspace-only diagnostics sandbox available")
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 fn launch_diagnostic(
     plan: sandbox::DiagnosticCommand,
     args: &[String],
@@ -122,14 +113,6 @@ fn launch_diagnostic_checked(
 ) -> anyhow::Result<ServerIo> {
     plan.args(args);
     native_checked(plan, authorize)
-}
-#[cfg(target_os = "macos")]
-fn launch_diagnostic_checked(
-    plan: sandbox::DiagnosticCommand,
-    args: &[String],
-    authorize: &dyn Fn() -> anyhow::Result<()>,
-) -> anyhow::Result<ServerIo> {
-    darwin_diagnostic::launch(&plan, args, authorize)
 }
 /// A policy combination we cannot implement with session-owned stdio.
 ///
@@ -341,68 +324,7 @@ mod tests {
         true
     }
 
-    #[cfg(target_os = "macos")]
-    async fn explain_cat_failure(root: &Path, cat: &Path, original: &ChildGuard) -> String {
-        use std::time::Duration;
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let status = |guard: &ChildGuard| match &guard._owner {
-            Owner::Diagnostic { _guard } => _guard.fixture_status(),
-            Owner::Native { .. } => "not a diagnostic child".to_owned(),
-        };
-        let pid = |guard: &ChildGuard| match &guard._owner {
-            Owner::Diagnostic { _guard } => _guard.fixture_pid(),
-            Owner::Native { .. } => 0,
-        };
-        let original_status = status(original);
-        // Required acceptance always uses the production /dev/null sink.
-        // Only after failure run this identical, harmless executable again
-        // with a bounded stderr capture to explain a failed native runner.
-        let reproduced = sandbox::diagnostic_command(root, cat).and_then(|plan| {
-            let (io, stderr) = darwin_diagnostic::launch_cat_fixture(&plan)?;
-            Ok((io, stderr, plan.profile))
-        });
-        let Ok((repro, stderr, profile)) = reproduced else {
-            let logs = darwin_fixture_logs::denied_operations(&[pid(original)], cat).await;
-            return format!("original status {original_status}; reproducer unavailable; {logs}");
-        };
-        let ServerIo {
-            mut stdin,
-            mut stdout,
-            guard,
-        } = repro;
-        let reply = tokio::time::timeout(Duration::from_secs(1), async {
-            stdin.write_all(b"A").await?;
-            stdin.flush().await?;
-            stdout.read_u8().await
-        })
-        .await;
-        let mut bytes = Vec::new();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(250),
-            stderr.take(4096).read_to_end(&mut bytes),
-        )
-        .await;
-        let repro_status = status(&guard);
-        // Both pids remain owned/unreaped until this query finishes.
-        let logs = darwin_fixture_logs::denied_operations(&[pid(original), pid(&guard)], cat).await;
-        let controls = darwin_fixture_logs::controls(cat, &profile).await;
-        let reply = match reply {
-            Ok(Ok(b'A')) => "pass",
-            Ok(Ok(_)) => "unexpected-byte",
-            Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => "eof",
-            Ok(Err(_)) => "io-error",
-            Err(_) => "timeout",
-        };
-        let stderr = if bytes.is_empty() {
-            "empty"
-        } else {
-            "nonempty-withheld"
-        };
-        format!("original status {original_status}; cat reproducer reply {reply}; status {repro_status}; bounded stderr: {stderr}; {logs}; {controls}")
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn automatic_diagnostic_closes_ambient_fd_but_keeps_protocol_pipes() {
         use std::io;
@@ -458,15 +380,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             stdin.write_all(b"A").await.unwrap();
             stdin.flush().await.unwrap();
-            let first = stdout.read_u8().await;
-            #[cfg(target_os = "macos")]
-            if first.is_err() {
-                panic!(
-                    "cat fixture first reply failed; {}",
-                    explain_cat_failure(&root, &cat, &guard).await
-                );
-            }
-            assert_eq!(first.unwrap(), b'A');
+            assert_eq!(stdout.read_u8().await.unwrap(), b'A');
             // EOF while cat is provably alive means no copy of the extra fd
             // survived. The second reply proves this wasn't process exit.
             assert_eq!(sentinel.read(&mut [0]).await.unwrap(), 0);

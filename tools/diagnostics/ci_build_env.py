@@ -20,10 +20,9 @@ PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
 def runner_indicators():
     actual = (sys.platform, platform.machine())
-    targets = {("linux", "x86_64"): ("Linux", "X64"),
-               ("darwin", "arm64"): ("macOS", "ARM64")}
+    targets = {("linux", "x86_64"): ("Linux", "X64")}
     if actual not in targets or os.geteuid() == 0:
-        raise RuntimeError("native packaging requires an unprivileged hosted Linux X64 or macOS ARM64 runner")
+        raise RuntimeError("native packaging requires an unprivileged hosted Linux X64 runner")
     system, arch = targets[actual]
     expected = {"CI": "true", "GITHUB_ACTIONS": "true",
                 "OMS_CI_RUNNER_ENVIRONMENT": "github-hosted",

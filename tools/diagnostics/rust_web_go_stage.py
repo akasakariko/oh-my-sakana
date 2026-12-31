@@ -15,6 +15,8 @@ import tarfile
 from pathlib import Path
 import zipfile
 
+from archive_input import bounded_bytes
+
 HERE = Path(__file__).resolve().parent
 LAYOUT = {"rust": "rust-analyzer/2026-12-21", "python": "ty/1.5.0", "typescript": "typescript/7.1.2"}
 MAX_ARCHIVE = 128 * 1024 * 1024
@@ -22,9 +24,7 @@ MAX_ARCHIVE = 128 * 1024 * 1024
 
 def stage(peer, platform, archive, dest):
     record = json.loads((HERE / peer / "artifacts.json").read_text())[platform]
-    with archive.open("rb") as raw:
-        contents = raw.read(MAX_ARCHIVE + 1)
-    if len(contents) > MAX_ARCHIVE: raise ValueError("oversize package")
+    contents = bounded_bytes(archive, MAX_ARCHIVE)
     if "sha256" in record:
         valid = hashlib.sha256(contents).hexdigest() == record["sha256"]
     else:
@@ -66,6 +66,6 @@ def stage(peer, platform, archive, dest):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("peer", choices=LAYOUT); ap.add_argument("platform", choices=["linux-amd64","linux-arm64","darwin-amd64","darwin-arm64"])
+    ap.add_argument("peer", choices=LAYOUT); ap.add_argument("platform", choices=["linux-amd64","linux-arm64"])
     ap.add_argument("archive", type=Path); ap.add_argument("staging_directory", type=Path)
     args = ap.parse_args(); print(stage(args.peer, args.platform, args.archive, args.staging_directory))

@@ -17,7 +17,7 @@ An administrator must deploy regular independent files owned by root under prote
 Do not point OMS at user-writable build outputs, the active Java installation or a project. After
 provisioning, the actual OMS integration gate is `tools/diagnostics/oms_jvm_swift_cases.py /path/to/oms java`.
 
-The disposable native preparation command on Linux x86_64 or macOS arm64 is
+The disposable native preparation command on Linux x86_64 is
 
     python3 tools/diagnostics/prepare_jvm_dotnet_swift_ci.py --stage /tmp/new-stage java
 

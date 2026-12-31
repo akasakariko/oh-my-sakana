@@ -14,9 +14,6 @@
 #if defined(OMS_PROVISION_SWIFT_SHIMS) && defined(OMS_PROVISION_LIBRARY)
 // The provisioner knows only its own temporary signed vendor member. Never compiled into the installed peer.
 #define LIB OMS_PROVISION_LIBRARY
-#elif defined(__APPLE__)
-// The similarly named sourcekitd.framework is the XPC client. Never open it or authorize a Mach service.
-#define LIB PACK "/usr/lib/sourcekitdInProc.framework/Versions/A/sourcekitdInProc"
 #else
 #define LIB PACK "/usr/lib/libsourcekitdInProc.so"
 #endif
@@ -74,13 +71,7 @@ static void arguments(sourcekitd_object_t req,const char *file) {
         "-Xcc","-fno-implicit-modules",
 #endif
         "-resource-dir",PACK "/usr/lib/swift",
-#ifdef __APPLE__
-        // The arm64 pure Swift standard library is shipped by swift.org. No Darwin SDK/framework is used
-        // by this checker. The existing resource root has no SDK contents and no host fallback is admitted.
-        "-target","arm64-apple-macosx14.0","-sdk",PACK "/usr/lib/swift",
-#else
         "-sdk",VIRTUAL,
-#endif
         "-Xfrontend","-disable-implicit-concurrency-module-import","-Xfrontend","-disable-implicit-string-processing-module-import",
         "-Xfrontend","-disable-objc-interop"};
     sourcekitd_object_t arr=sk_request_array_create(NULL,0);

@@ -15,6 +15,7 @@ from contextlib import contextmanager
 
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
+from archive_input import LARGE_ARCHIVE_LIMIT, verified_snapshot
 from ci_build_env import build_env,selected_go
 from linux_bootstrap import PREFIX, PROOF, run_confined
 ARCHIVE_PREFIX="swift-6.2.2-RELEASE-ubuntu22.04/"
@@ -27,13 +28,12 @@ def expected_files():
 def extract(archive, resource_dir, include_dir):
     if platform.system()!="Linux" or platform.machine()!="x86_64":
         raise ValueError("no verified Swift pack for this target")
-    with archive.open("rb") as f:
-        if hashlib.file_digest(f,"sha256").hexdigest()!=ARCHIVE_SHA:raise ValueError("wrong Swift release")
     pins=dict(line.split("  ",1)[::-1] for line in (HERE/"linux-x86_64.sha256").read_text().splitlines())
     if set(pins)!=(set(expected_files())-{"SwiftShims.pcm"})|{SOURCEKIT_HEADER}:
         raise ValueError("inconsistent swift manifests")
     got=set()
-    with tarfile.open(archive,"r|gz") as tf:
+    with verified_snapshot(archive,ARCHIVE_SHA,LARGE_ARCHIVE_LIMIT,error="wrong Swift release") as raw, \
+            tarfile.open(fileobj=raw,mode="r|gz") as tf:
         for item in tf:
             if not item.name.startswith(ARCHIVE_PREFIX):continue
             rel=item.name[len(ARCHIVE_PREFIX):]

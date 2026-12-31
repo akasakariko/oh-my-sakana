@@ -6,7 +6,7 @@ compiler driver to discover include paths. [clangd's header
 guide](https://clangd.llvm.org/guides/system-headers) explains why clangd
 also needs an installed C++ standard library.
 
-Use the normal system clangd (Linux package or Apple Command Line Tools/Xcode),
+Use the normal system clangd (Linux distribution package),
 plus the matching installed C++ development headers. The launcher chooses
 trusted standard library headers and explicitly passes their paths; it does
 not load compile_commands.json, .clangd, plugins or project module maps.

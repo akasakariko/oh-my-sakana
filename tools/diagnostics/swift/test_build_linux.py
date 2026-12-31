@@ -39,6 +39,10 @@ def interpret(data, arch, nr):
             acc = {0: nr, 4: arch}[k]
         elif code == 0x15:
             at += jt if acc == k else jf
+        elif code == 0x25:
+            at += jt if acc > k else jf
+        elif code == 0x35:
+            at += jt if acc >= k else jf
         elif code == 0x45:
             at += jt if acc & k else jf
         elif code == 0x06:
@@ -69,7 +73,7 @@ def fixture_cache_parent(path):
 @unittest.skipUnless(LINUX_X64, "fixed Linux x86-64 build proof")
 class OfflineBootstrap(unittest.TestCase):
     def test_matches_production_denial_and_native_uapi(self):
-        source = (HERE.parents[2] / "core/src/sandbox/linux/diagnostics.rs").read_text()
+        source = (HERE.parents[2] / "core/src/sandbox/linux/diagnostics/seccomp.rs").read_text()
         names = re.findall(r"libc::SYS_(\w+)", source.split("let denied = [",1)[1].split("];",1)[0])
         self.assertEqual(set(names), set(confined.DENIED_SYSCALLS))
         macros = subprocess.check_output(
@@ -83,7 +87,10 @@ class OfflineBootstrap(unittest.TestCase):
             self.assertEqual(interpret(data,0xc000003e,nr),expected)
         for arch in (0, 0x40000003, 0xc00000b7):
             self.assertEqual(interpret(data,arch,0),0x80000000)
-        for nr in (0,41,425):
+        for nr in range(512,548):
+            self.assertEqual(interpret(data,0xc000003e,nr),0x80000000)
+        self.assertEqual(interpret(data,0xc000003e,548),0x7fff0000)
+        for nr in (0,39,511,512,547,548,0x3fffffff):
             self.assertEqual(interpret(data,0xc000003e,0x40000000|nr),0x80000000)
         with patch.object(platform,"machine",return_value="aarch64"), self.assertRaises(ValueError):
             confined.filter_bytes()

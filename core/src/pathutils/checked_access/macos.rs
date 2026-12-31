@@ -62,46 +62,6 @@ fn require_local_acl_semantics(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// An installed compiler only needs immutability evidence, not a guarantee
-/// that an editor could copy its resource fork or other read-only attributes.
-pub(crate) fn diagnostic_mode_only(file: &File) -> io::Result<()> {
-    let fd = file.as_raw_fd();
-    require_local_acl_semantics(fd)?;
-    let mut request = libc::attrlist {
-        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-        reserved: 0,
-        commonattr: libc::ATTR_CMN_EXTENDED_SECURITY,
-        volattr: 0,
-        dirattr: 0,
-        fileattr: 0,
-        forkattr: 0,
-    };
-    // Darwin's fixed response is u32 length, signed relative offset, u32
-    // acl length. Do not request ACL bytes, principal names or permissions.
-    let mut answer = [0u32; 3];
-    // SAFETY: one held descriptor and initialized request, writable 12-byte
-    // aligned fixed response; no pointer from the response is dereferenced.
-    if unsafe {
-        libc::fgetattrlist(
-            fd,
-            ptr::from_mut(&mut request).cast(),
-            answer.as_mut_ptr().cast(),
-            size_of::<[u32; 3]>(),
-            libc::FSOPT_REPORT_FULLSIZE,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if answer != [12, 8, 0] {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "cannot verify mode-only installed resource",
-        ));
-    }
-    Ok(())
-}
-
 pub fn inspect(file: &File) -> io::Result<Access> {
     let fd = file.as_raw_fd();
     require_local_acl_semantics(fd)?;

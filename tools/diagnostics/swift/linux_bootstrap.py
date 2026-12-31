@@ -19,8 +19,8 @@ OUTPUT_LIMIT = 64 * 1024
 TIME_LIMIT = 60
 
 # Linux x86-64 syscall ABI. Match the production diagnostic filter's denial
-# set (core/src/sandbox/linux/diagnostics.rs), not a generic shell policy.
-# Reject both a non-x86-64 audit architecture and the x32 alternate ABI.
+# set (core/src/sandbox/linux/diagnostics/seccomp.rs), not a generic shell policy.
+# Reject a non-x86-64 audit architecture, x32 tags and its legacy reserved table.
 DENIED_SYSCALLS = {
     "socket": 41, "socketpair": 53,
     "io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427,
@@ -41,7 +41,9 @@ def filter_bytes():
         (0x15, 1, 0, 0xc000003e),   # BPF_JMP | BPF_JEQ | BPF_K: AUDIT_ARCH_X86_64
         (0x06, 0, 0, 0x80000000),   # SECCOMP_RET_KILL_PROCESS
         (0x20, 0, 0, 0),            # nr
-        (0x45, 0, 1, 0x40000000),   # BPF_JMP | BPF_JSET | BPF_K: __X32_SYSCALL_BIT
+        (0x45, 2, 0, 0x40000000),   # JSET: __X32_SYSCALL_BIT -> KILL
+        (0x35, 0, 2, 512),          # JGE: below reserved range -> native
+        (0x25, 1, 0, 547),          # JGT: above reserved range -> native
         (0x06, 0, 0, 0x80000000),
     ]
     for nr in DENIED_SYSCALLS.values():

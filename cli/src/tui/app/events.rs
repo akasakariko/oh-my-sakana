@@ -261,7 +261,11 @@ impl App {
                         self.advisor_observe(&lt.tool, &lt.args, observed_code);
                     }
                     let status = CardStatus::settled(exit_code, interruption);
+                    let edit_receipt_end = (lt.tool == "edit_file" && status == CardStatus::Ok)
+                        .then(|| annotations.edit_file_receipt_end(&call_id, &lt.args, &output))
+                        .flatten();
                     self.commit(Block::Tool {
+                        edit_receipt_end,
                         tool: lt.tool,
                         args: lt.args,
                         output,

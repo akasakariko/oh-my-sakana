@@ -4,8 +4,7 @@ Supply the exact Prism source gem yourself; this program never downloads or inst
 """
 import argparse
 import concurrent.futures
-import hashlib
-import os
+import io
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -15,17 +14,19 @@ import tempfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from ci_build_env import build_env,selected_go
+from crps_archive import verified_archive
 
 DIGEST = "dc0e3e00e93160213dc2a65519d9002a4a1e7b962db57d444cf1a71565bb703e"
 
 def build(gem, dest, go):
-    if hashlib.sha256(gem.read_bytes()).hexdigest()!=DIGEST:
-        raise ValueError("expected the official Prism 1.4.0 source gem")
+    snapshot = verified_archive(gem, DIGEST)
+    # The Go build runs in the peer source directory, not the caller's cwd.
+    dest = dest.resolve()
     src = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="oms-prism-build-") as temp:
         temp = Path(temp).resolve()
         go=selected_go(go);env=build_env(temp/"child-env",go=go)
-        with tarfile.open(gem) as outer, tarfile.open(fileobj=outer.extractfile("data.tar.gz"), mode="r:gz") as data:
+        with tarfile.open(fileobj=io.BytesIO(snapshot)) as outer, tarfile.open(fileobj=outer.extractfile("data.tar.gz"), mode="r:gz") as data:
             for f in data:
                 p = PurePosixPath(f.name)
                 if not p.parts or p.parts[0] not in ("include","src") or p.suffix not in (".c",".h"):
@@ -58,4 +59,4 @@ if __name__=="__main__":
     a.add_argument("output",type=Path)
     a.add_argument("--go",default="go")
     args=a.parse_args()
-    build(args.prism_gem.resolve(strict=True), args.output.resolve(), args.go)
+    build(args.prism_gem, args.output, args.go)

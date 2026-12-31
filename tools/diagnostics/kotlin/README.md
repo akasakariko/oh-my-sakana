@@ -16,7 +16,7 @@ The protected installation root is `/opt/oms/diagnostics/kotlin/1/`, with execut
 no system/user Kotlin installation is run. Run the real OMS CLI integration gate for `kotlin`
 after provisioning.
 
-The disposable native preparation command on Linux x86_64 or macOS arm64 is
+The disposable native preparation command on Linux x86_64 is
 
     python3 tools/diagnostics/prepare_jvm_dotnet_swift_ci.py --stage /tmp/new-stage kotlin
 

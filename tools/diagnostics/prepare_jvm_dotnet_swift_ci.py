@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Disposable Linux x86_64 or macOS arm64 CI/admin staging only. Never run by OMS, never modifies /opt or the host."""
+"""Disposable Linux x86_64 CI/admin staging only. Never run by OMS, never modifies /opt or the host."""
 import argparse
 from contextlib import ExitStack
-import hashlib
 import os
 from pathlib import Path
 import platform
@@ -12,6 +11,8 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+
+from archive_input import LARGE_ARCHIVE_LIMIT, copy_verified, verify_bounded, verified_snapshot
 
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE/"swift"))
@@ -35,68 +36,49 @@ NUGET = {
     "runtime.linux-x64.microsoft.dotnet.ilcompiler":"803eed4775fe42171f78d4067e3b53ae16ffa99953bb58630019fc03a0d6d0bf1030471a1fe18ad3fd68d24c6f37657a6455046996537d3566f95f455ed73849",
 }
 
-# Apple Silicon configuration, locked to the corresponding official release and NuGet catalog digests.
-MAC_JDK_URL="https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_aarch64_mac_hotspot_21.0.13.1_2.tar.gz"
-MAC_JDK_SHA="48067f2b7c958ed104a9d8a5749be7d25220b0a356b4d2d1bcfaab3e16ad0b14"
-MAC_NET_SDK="https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-osx-arm64.tar.gz"
-MAC_NET_SHA="4930fde3d05c805ea811953d18fdad639dc5b06d865a24a5cbfa19552ec136b5cd30795d73c9cac5df4ec7e3f8c9236df154d2edb3ee3adbee0156f674cf4543"
-MAC_NUGET = {
-    "microsoft.dotnet.ilcompiler":NUGET["microsoft.dotnet.ilcompiler"],
-    "microsoft.net.illink.tasks":NUGET["microsoft.net.illink.tasks"],
-    "microsoft.aspnetcore.app.runtime.osx-arm64":"597861cd93d2ac6ba11b9542f0ba657ede2227aa93d8f6dcfa88628ff9d8c04905287536795f69c235f1c3111cd17e3966c376a57e3804d273697c1963dcd811",
-    "microsoft.netcore.app.runtime.nativeaot.osx-arm64":"2922f0821b4e246df5136feac2a142962a8aa1be46e5be5b447948041bb4c64bb68f484dd96cf232c466559057939e2420e1e9a5a8916a8a48447c3af3765282",
-    "microsoft.netcore.app.runtime.osx-arm64":"cdd420a0417cd6506e5d08174a9b6f2ceb115f3748f4f12eb6ff2e157e363738a528ffd86ae83eaf6d2e03509bac40b1c19ff0330862e94759d7bd5cca196732",
-    "runtime.osx-arm64.microsoft.dotnet.ilcompiler":"ca9c676f2e41a585878f608a048c31444fbb915cd127c874e53bb8e70a836ef2b929e798f2f4621e9976be005895d1b896f2f0dfd587690c6abadc743f864586",
-}
-
 def artifact(url,sha,cache):
-    name=url.rsplit("/",1)[1];dst=cache/name;alg="sha256" if len(sha)==64 else "sha512"
+    name=url.rsplit("/",1)[1];dst=cache/name
     if not dst.exists():
         with urllib.request.urlopen(url,timeout=150) as response,dst.open("xb") as out:
             n=0
             while chunk:=response.read(1024*1024):
                 n+=len(chunk)
-                if n>1100*1024*1024:raise ValueError("oversized official distribution: "+name)
+                if n>LARGE_ARCHIVE_LIMIT:raise ValueError("oversized official distribution: "+name)
                 out.write(chunk)
     if not dst.is_file() or dst.is_symlink():raise ValueError("invalid cached package")
-    with dst.open("rb") as f:
-        if hashlib.file_digest(f,alg).hexdigest()!=sha:raise ValueError("wrong digest for "+name)
+    verify_bounded(dst,sha,LARGE_ARCHIVE_LIMIT,error="wrong digest for "+name)
     return dst
 
 def unpack_verified(archive,sha,dest):
-    # Verify and unpack the *same* open file. A version string or a preinstalled executable is not provenance.
-    with archive.open("rb") as raw:
-        if hashlib.file_digest(raw,"sha256" if len(sha)==64 else "sha512").hexdigest()!=sha:
-            raise ValueError("wrong SDK archive digest: "+archive.name)
-        raw.seek(0); dest.mkdir()
+    # Verify and unpack the same private snapshot, not a mutable source fd.
+    with verified_snapshot(archive,sha,LARGE_ARCHIVE_LIMIT,error="wrong SDK archive digest: "+archive.name) as raw:
+        dest.mkdir()
         with tarfile.open(fileobj=raw,mode="r:gz") as t:t.extractall(dest,filter="data")
 
-def verified_jdk_archive(archive,work,mac=False):
-    out=work/"temurin";unpack_verified(archive,MAC_JDK_SHA if mac else JDK_SHA,out)
-    targets=list(out.glob("*/Contents/Home/bin/java" if mac else "*/bin/java"))
+def verified_jdk_archive(archive,work):
+    out=work/"temurin";unpack_verified(archive,JDK_SHA,out)
+    targets=list(out.glob("*/bin/java"))
     if len(targets)!=1:raise ValueError("unexpected verified JDK layout")
     return targets[0].parent.parent
 
-def jdk21(cache,work,mac=False):
-    return verified_jdk_archive(artifact(MAC_JDK_URL if mac else JDK_URL,MAC_JDK_SHA if mac else JDK_SHA,cache),work,mac)
+def jdk21(cache,work):
+    return verified_jdk_archive(artifact(JDK_URL,JDK_SHA,cache),work)
 
-def dotnet_sdk(cache,work,mac=False):
-    sha=MAC_NET_SHA if mac else NET_SHA;dist=work/"dotnet"
-    unpack_verified(artifact(MAC_NET_SDK if mac else NET_SDK,sha,cache),sha,dist)
+def dotnet_sdk(cache,work):
+    sha=NET_SHA;dist=work/"dotnet"
+    unpack_verified(artifact(NET_SDK,sha,cache),sha,dist)
     return dist/"dotnet"
 
-def csharp(stage,cache,work,mac=False):
+def csharp(stage,cache,work):
     src=work/"roslyn-source";src.mkdir()
     for f in ("global.json","OmsRoslyn.csproj","Program.cs"):shutil.copyfile(HERE/"csharp"/f,src/f)
-    dotnet=dotnet_sdk(cache,work,mac)
+    dotnet=dotnet_sdk(cache,work)
     local=work/"locked-nuget";local.mkdir()
-    for name,sha in (MAC_NUGET if mac else NUGET).items():
+    for name,sha in NUGET.items():
         fn=name+".10.0.16.nupkg"
         pkg=artifact(f"https://api.nuget.org/v3-flatcontainer/{name}/10.0.16/{fn}",sha,cache)
         dest=local/fn
-        with pkg.open("rb") as source,dest.open("xb") as dst:shutil.copyfileobj(source,dst)
-        with dest.open("rb") as dst:
-            if hashlib.file_digest(dst,"sha512").hexdigest()!=sha:raise ValueError("staged NuGet digest changed")
+        copy_verified(pkg,dest,sha,LARGE_ARCHIVE_LIMIT,error="staged NuGet digest changed")
     config=work/"NuGet.Config"
     import xml.etree.ElementTree as ET
     root=ET.Element("configuration");sources=ET.SubElement(root,"packageSources");ET.SubElement(sources,"clear")
@@ -108,7 +90,7 @@ def csharp(stage,cache,work,mac=False):
         DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1",DOTNET_CLI_TELEMETRY_OPTOUT="1",DOTNET_NOLOGO="1",
         DOTNET_CLI_HOME=str(work/"cli-home"),NUGET_PACKAGES=str(work/"packages"),
         PATH=str(dotnet.parent)+os.pathsep+"/usr/bin:/bin")
-    common=["-r","osx-arm64" if mac else "linux-x64","-p:PublishAot=true","-p:NuGetAudit=false",
+    common=["-r","linux-x64","-p:PublishAot=true","-p:NuGetAudit=false",
             "-p:ImportDirectoryBuildProps=false","-p:ImportDirectoryBuildTargets=false","-p:ImportDirectoryPackagesProps=false"]
     # These exact signed NuGet tasks are build-only. Load them in the SDK's own MSBuild process,
     # not a mutable user extension/project and not an auxiliary socket task host.
@@ -121,7 +103,7 @@ def csharp(stage,cache,work,mac=False):
     out=work/"native"
     subprocess.run([dotnet,"publish","--no-restore","-c","Release",*common,
         "-p:CustomAfterMicrosoftCommonTargets="+str(override),
-        *([] if mac else ["-p:CppCompilerAndLinker=gcc"]),"-p:IlcSingleThreaded=true","-p:IlcOptimizationPreference=Size","-p:DebugType=None","-p:DebugSymbols=false",
+        "-p:CppCompilerAndLinker=gcc","-p:IlcSingleThreaded=true","-p:IlcOptimizationPreference=Size","-p:DebugType=None","-p:DebugSymbols=false",
         "-o",out],cwd=src,env=env,check=True)
     stage.mkdir(parents=True); shutil.copyfile(out/"oms-roslyn",stage/"oms-roslyn");(stage/"oms-roslyn").chmod(0o755)
 
@@ -132,8 +114,7 @@ def main():
     a=ap.parse_args();lang=a.languages or ["java","kotlin","csharp","swift"]
     if set(lang)-{"java","kotlin","csharp","swift"}:ap.error("unknown language")
     if os.geteuid()==0:ap.error("stage as a normal user; administrator installation is separate")
-    mac=(platform.system(),platform.machine())==("Darwin","arm64")
-    if not mac and (platform.system(),platform.machine())!=("Linux","x86_64"):
+    if (platform.system(),platform.machine())!=("Linux","x86_64"):
         ap.error("no pinned test pack available for this platform")
     stage=a.stage.absolute()
     if stage.exists():ap.error("staging must be a new directory")
@@ -143,7 +124,7 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             work=Path(tmp)
             if set(lang)&{"java","kotlin"}:
-                j=jdk21(cache,work,mac);gson=artifact(GSON_URL,GSON_SHA,cache)
+                j=jdk21(cache,work);gson=artifact(GSON_URL,GSON_SHA,cache)
                 for l in ("java","kotlin"):
                     if l in lang:
                         out=base/l/"1";out.parent.mkdir(parents=True)
@@ -153,12 +134,9 @@ def main():
                         kotlin=artifact(KOTLIN_URL,KOTLIN_SHA,cache) if l=="kotlin" else None
                         pack.stage_verified_jdk(l,out,j,gson,kotlin)
         if "csharp" in lang:
-            with tempfile.TemporaryDirectory() as tmp:csharp(base/"csharp/1",cache,Path(tmp),mac)
+            with tempfile.TemporaryDirectory() as tmp:csharp(base/"csharp/1",cache,Path(tmp))
         if "swift" in lang:
             with tempfile.TemporaryDirectory() as tmp:
-                if mac:
-                    import build_macos
-                    build_macos.build(base/"swift/1",Path(tmp),a.go,cache)
-                else:swift.build(base/"swift/1",Path(tmp),artifact(SWIFT_URL,swift.ARCHIVE_SHA,cache),a.go)
+                swift.build(base/"swift/1",Path(tmp),artifact(SWIFT_URL,swift.ARCHIVE_SHA,cache),a.go)
     print("Staged only the selected fixed runtime files:",base)
 if __name__=="__main__":main()

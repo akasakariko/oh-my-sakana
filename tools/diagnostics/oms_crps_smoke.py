@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict real default-install Linux/macOS test; missing tools are a FAILURE.
+"""Strict real default-install Linux test; missing tools are a FAILURE.
 
 Run after provisioning the fixed package paths on a native runner:
 python3 tools/diagnostics/oms_crps_smoke.py /absolute/path/to/oms

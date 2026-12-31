@@ -221,7 +221,7 @@ pub fn missing_default(agent: &AgentState, calls: Arc<AtomicUsize>) -> Option<Di
     })
 }
 
-fn approved_agent(root: &Path) -> AgentState {
+pub(super) fn approved_agent(root: &Path) -> AgentState {
     AgentState::new(crate::client::LlmClient::new_null(), root)
         .with_policy(Policy::workspace_write([root.to_owned()]))
         .with_approved_rules(Arc::new(
@@ -546,7 +546,7 @@ async fn untrusted_server_cannot_allocate_from_an_unbounded_header_or_length() {
 /// Status-only injection covers frontend signalling; installed compiler and
 /// namespace tests are separate and must never treat this as native evidence.
 pub fn status_fixture(agent: &AgentState, case: &str) -> Option<Diagnostics> {
-    let diag = Diagnostics::configured(agent)?;
+    let diag = Diagnostics::configured_registry(agent)?;
     let status = match case {
         "missing" | "missing_backend_rejected" => Status::ConfirmedMissing,
         "unsupported" => Status::Unsupported,

@@ -977,18 +977,22 @@ pub async fn invoke_wasm_tool(
     let args_json = serde_json::to_string(&args).context("serialize tool arguments")?;
     let cancel = tool_args.cancel().clone();
     let policy = tool_args.policy().clone();
-    let lsp_edits = tool_args
-        .turn
-        .as_ref()
-        .and_then(|t| t.lsp_edits.clone())
-        .filter(|_| {
-            matches!(
-                (module.manifest.name(), tool_name.as_str()),
-                ("@std/edit-file", "edit_file") | ("@std/apply-patch", "apply_patch")
-            ) && embedded_tools()
-                .iter()
-                .any(|builtin| Arc::ptr_eq(builtin, &module))
-        });
+    let turn = tool_args.turn.as_ref();
+    let observed = turn.is_some_and(|t| t.lsp_edits.is_some() || t.edit_receipt_origin.is_some());
+    let shipped = observed
+        && matches!(
+            (module.manifest.name(), tool_name.as_str()),
+            ("@std/edit-file", "edit_file") | ("@std/apply-patch", "apply_patch")
+        )
+        && embedded_tools()
+            .iter()
+            .any(|builtin| Arc::ptr_eq(builtin, &module));
+    if shipped && tool_name == "edit_file" {
+        if let Some(origin) = turn.and_then(|t| t.edit_receipt_origin.as_ref()) {
+            origin.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let lsp_edits = turn.filter(|_| shipped).and_then(|t| t.lsp_edits.clone());
     let mut task = tokio::task::spawn_blocking(move || {
         // A call may be cancelled while it waits for a blocking worker.
         if cancel.is_cancelled() {

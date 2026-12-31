@@ -591,6 +591,7 @@ mod tests {
         view.selected = Some(1);
         let mut header = |status, width, frame| {
             let edit = Item::Tool {
+                edit_receipt_end: None,
                 seq: 1,
                 tool: "edit_file",
                 args: r#"{"path":"a.rs","old_string":"old","new_string":"new"}"#,
@@ -1152,6 +1153,7 @@ mod tests {
         {
             let output = format!("{page}{body}");
             app.commit(Block::Tool {
+                edit_receipt_end: None,
                 tool: "read_file".into(),
                 args: r#"{"path":"note"}"#.into(),
                 output: output.clone(),

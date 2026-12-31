@@ -1226,3 +1226,129 @@ async fn only_a_successful_trusted_edit_with_a_confirmed_missing_server_offers_g
         assert_eq!(root.join("demo.py").is_file(), valid);
     }
 }
+
+/// Real native edit dispatch, event publication and transcript replay. The
+/// deterministic stdio peer here exercises receipt/provenance, not acceptance
+/// of any installed language server.
+#[tokio::test]
+async fn edit_receipt_preserves_clean_introduced_missing_and_timed_out_reports() {
+    use crate::agent::EventSender;
+    for (case, new, expected) in [
+        ("clean", "GOOD", "0 new"),
+        ("introduced", "BAD", "found BAD"),
+        ("missing", "GOOD", "LSP diagnostics unavailable"),
+        ("timeout", "HANG", "timed out"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = AgentState::new(LlmClient::new_null(), &root)
+            .with_policy(Policy::workspace_write([root.clone()]))
+            .with_event_sender(EventSender::Frontend(tx))
+            .with_middleware_activation_config(MiddlewareActivation {
+                enabled: false,
+                module_activation_flags: Default::default(),
+            });
+        let mut s = Session::new("edit-display-receipt", Arc::new(agent));
+        s.lsp = Some(
+            fixture(
+                &root,
+                case == "missing",
+                Duration::from_secs(if case == "timeout" { 1 } else { 8 }),
+            )
+            .0,
+        );
+        std::fs::write(root.join("demo.c"), "before [LSP fake]\nOLD\nafter 🐟\n").unwrap();
+        let args = json!({"file_path":"demo.c","old_string":"OLD","new_string":new});
+        let arguments = args.to_string();
+        let out = dispatch(&s, "edit_file", args, &CancellationToken::new()).await;
+        let (id, live, hints) = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|(ev, hints)| {
+                if let EventMsg::ToolCallEnd {
+                    call_id, output, ..
+                } = ev.msg
+                {
+                    Some((call_id, output, hints))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(out, live);
+        let end = hints.edit_file_receipt_end(&id, &arguments, &out).unwrap();
+        assert!(
+            out[..end].contains("     1\tbefore [LSP fake]"),
+            "{case}: {out}"
+        );
+        assert!(
+            out[..end].contains(&format!("     2\t{new}")),
+            "{case}: {out}"
+        );
+        assert!(out[end..].contains(expected), "{case}: {out}");
+        assert_eq!(
+            hints.edit_file_receipt_end("another", &arguments, &out),
+            Some(0)
+        );
+        assert_eq!(hints.edit_file_receipt_end(&id, "{}", &out), Some(0));
+        assert_eq!(
+            hints.edit_file_receipt_end(&id, &arguments, &format!("{out} extra")),
+            Some(0)
+        );
+
+        let path = s.transcript.path();
+        let saved = s.messages().pop().unwrap();
+        assert_eq!(saved.content.as_deref(), Some(out.as_str()));
+        let original = serde_json::to_value(Record::message(saved.clone())).unwrap();
+        assert!(original.get("edit_file_receipt").is_some());
+        // A generic Message/plugin JSON cannot supply a local transcript hint.
+        assert!(serde_json::to_value(&saved)
+            .unwrap()
+            .get("edit_file_receipt")
+            .is_none());
+        let injected: Message = serde_json::from_value(original.clone()).unwrap();
+        assert!(injected.edit_file_receipt.is_none());
+        for bad in [
+            json!("not a hint"),
+            json!(null),
+            json!({"state":"future-format"}),
+        ] {
+            let mut malformed = original.clone();
+            malformed["edit_file_receipt"] = bad;
+            let Record::Message { message, .. } = serde_json::from_value(malformed).unwrap() else {
+                panic!()
+            };
+            assert_eq!(message.content.as_deref(), Some(out.as_str()));
+            assert!(matches!(
+                message.edit_file_receipt.as_deref(),
+                Some(edit_receipt::EditReceipt::Withheld)
+            ));
+        }
+        let mut legacy = original;
+        legacy.as_object_mut().unwrap().remove("edit_file_receipt");
+        let Record::Message { message, .. } = serde_json::from_value(legacy).unwrap() else {
+            panic!()
+        };
+        assert!(message.edit_file_receipt.is_none());
+        let replay = transcript::history_events_with_annotations(path).unwrap();
+        let (replay_out, replay_hint) = replay
+            .into_iter()
+            .find_map(|(_, ev, hints)| {
+                if let EventMsg::ToolCallEnd { output, .. } = ev {
+                    Some((output, hints))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(replay_out, out);
+        assert_eq!(
+            replay_hint.edit_file_receipt_end(&id, &arguments, &replay_out),
+            Some(end)
+        );
+        assert!(replay_hint.diagnostic_servers_missing.is_empty());
+        assert!(transcript::history_events(path)
+            .unwrap()
+            .iter()
+            .any(|(_, e)| matches!(e, EventMsg::ToolCallEnd {output,..} if output == &out)));
+    }
+}

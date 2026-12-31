@@ -53,24 +53,10 @@ impl Language {
     /// Closed package inventory for each native backend. Being able to
     /// classify a file is not proof that this architecture has a valid pack.
     pub(super) fn supported_on(self, os: &str, arch: &str) -> bool {
-        if !matches!((os, arch), ("linux" | "macos", "x86_64" | "aarch64")) {
-            return false;
-        }
-        match self {
-            Self::Java | Self::CSharp | Self::Kotlin | Self::Swift => {
-                matches!((os, arch), ("linux", "x86_64") | ("macos", "aarch64"))
-            }
-            Self::Php | Self::Ruby | Self::Shell => os == "linux" || arch == "aarch64",
-            Self::C
-            | Self::Cpp
-            | Self::Rust
-            | Self::Go
-            | Self::Python
-            | Self::JavaScript
-            | Self::TypeScript
-            | Self::JavaScriptReact
-            | Self::TypeScriptReact => true,
-        }
+        os == "linux"
+            && (arch == "x86_64"
+                || (arch == "aarch64"
+                    && !matches!(self, Self::Java | Self::CSharp | Self::Kotlin | Self::Swift)))
     }
     pub(super) fn clang(self) -> bool {
         matches!(self, Self::C | Self::Cpp)
@@ -271,44 +257,25 @@ mod registry_tests {
     use super::*;
     #[test]
     fn unsupported_platforms_cannot_be_promoted_to_an_installable_missing_pack() {
-        for lang in [
-            Language::Java,
-            Language::CSharp,
-            Language::Kotlin,
-            Language::Swift,
-            Language::Php,
-            Language::Ruby,
-            Language::Shell,
+        for file in [
+            "a.c", "a.cc", "a.rs", "a.py", "a.js", "a.ts", "a.jsx", "a.tsx", "a.go", "A.java",
+            "a.cs", "a.php", "a.rb", "a.sh", "a.kt", "a.swift",
         ] {
-            assert!(
-                !lang.supported_on("macos", "x86_64")
-                    && lang.supported_on("macos", "aarch64")
-                    && lang.supported_on("linux", "x86_64")
+            let lang = Language::from_path(Path::new(file)).unwrap();
+            assert!(lang.supported_on("linux", "x86_64"));
+            let linux_arm = !matches!(
+                lang,
+                Language::Java | Language::CSharp | Language::Kotlin | Language::Swift
             );
-        }
-        for lang in [
-            Language::Java,
-            Language::CSharp,
-            Language::Kotlin,
-            Language::Swift,
-        ] {
-            assert!(!lang.supported_on("linux", "aarch64"));
-        }
-        for lang in [Language::Php, Language::Ruby, Language::Shell] {
-            assert!(lang.supported_on("linux", "aarch64"));
-        }
-        for lang in [
-            Language::C,
-            Language::Cpp,
-            Language::Python,
-            Language::JavaScript,
-            Language::Go,
-            Language::Rust,
-        ] {
-            assert!(lang.supported_on("macos", "x86_64") && lang.supported_on("linux", "aarch64"));
-            assert!(
-                !lang.supported_on("windows", "x86_64") && !lang.supported_on("linux", "riscv64")
-            );
+            assert_eq!(lang.supported_on("linux", "aarch64"), linux_arm);
+            for (os, arch) in [
+                ("macos", "aarch64"),
+                ("macos", "x86_64"),
+                ("windows", "x86_64"),
+                ("linux", "riscv64"),
+            ] {
+                assert!(!lang.supported_on(os, arch), "{file} on {os}/{arch}");
+            }
         }
     }
     #[test]

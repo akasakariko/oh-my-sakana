@@ -5,8 +5,6 @@
 //! path carries a drive or UNC prefix and separates components with `\`.
 
 mod checked_access;
-#[cfg(target_os = "macos")]
-pub(crate) use checked_access::diagnostic_mode_only;
 pub mod checked_identity;
 pub mod commit_gate;
 

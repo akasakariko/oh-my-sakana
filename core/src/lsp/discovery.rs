@@ -1,6 +1,6 @@
 //! Distinguish an absent local package from a rejected or unusable one. Never
 //! ask a user to install over an unsafe executable, bad pin or missing sandbox.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use super::adapters;
 use super::{adapters::Language, Settings};
 use std::collections::BTreeMap;
@@ -31,7 +31,7 @@ impl Status {
     }
 }
 enum Entry {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Verified(PathBuf, Vec<PathBuf>, crate::sandbox::DiagnosticManifest),
     Ineligible(Status),
     #[cfg(test)]
@@ -137,7 +137,7 @@ impl Registry {
                 return Status::Unavailable;
             }
             let discovered = this.discover(lang, end, &live);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             if let Some(Entry::Verified(path, selected, evidence)) = entry.as_ref() {
                 return if discovered == Status::Ready(path.clone())
                     && (lang != Language::Cpp
@@ -152,7 +152,7 @@ impl Registry {
                     Status::Unavailable
                 };
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             if let Status::Ready(path) = &discovered {
                 let mut selected = Vec::new();
                 let audited = crate::sandbox::DiagnosticManifest::capture(&progress, |audit| {
@@ -208,7 +208,7 @@ impl Registry {
         if !lang.supported_on(std::env::consts::OS, std::env::consts::ARCH) {
             return Status::Unsupported;
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             if !crate::sandbox::diagnostic_backend_present() {
                 return Status::Unavailable;
@@ -257,7 +257,7 @@ impl Registry {
             }
             Status::ConfirmedMissing
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = (lang, end, live);
             Status::Unsupported
@@ -284,11 +284,7 @@ fn clang_candidates() -> Vec<PathBuf> {
         )
         .collect()
 }
-#[cfg(target_os = "macos")]
-fn clang_candidates() -> Vec<PathBuf> {
-    ["/Library/Developer/CommandLineTools/usr/bin/clangd","/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clangd"].into_iter().map(PathBuf::from).collect()
-}
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn candidate(path: &Path) -> Status {
     use std::io::ErrorKind;
     // An inaccessible or dangling parent is not proof of an absent package.
@@ -308,15 +304,18 @@ fn candidate(path: &Path) -> Status {
     }
 }
 
-#[cfg(all(test, windows))]
-mod windows_tests {
+#[cfg(all(test, not(target_os = "linux")))]
+mod unsupported_tests {
     use super::*;
     use crate::lsp::{adapters, Wire};
 
     #[test]
     fn no_native_diagnostics_backend_never_probes_or_launches() {
         let workspace = tempfile::tempdir().unwrap();
-        let operator_path = workspace.path().with_extension("exe");
+        let root = workspace.path().canonicalize().unwrap();
+        let trusted = super::super::tests::approved_agent(&root);
+        assert!(super::super::Diagnostics::configured(&trusted).is_none());
+        let operator_path = root.with_extension("exe");
         for program in [None, Some(operator_path.clone())] {
             let registry = Registry::new(
                 workspace.path(),
@@ -352,7 +351,7 @@ mod windows_tests {
             &|| panic!("planned an unsupported launch"),
             &|| panic!("authorized an unsupported launch"),
         ) else {
-            panic!("unsupported Windows transport must refuse");
+            panic!("unsupported transport must refuse");
         };
         assert_eq!(
             err.to_string(),

@@ -82,7 +82,7 @@ fn same_workspace(origin: &Workspace, path: &Path) -> bool {
     Workspace::open(path).is_ok_and(|actual| origin.same(&actual))
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux"))]
 fn select_explicit(path: &Path, cwd: &Path, root: &Path, identity: &Path) -> Option<PathBuf> {
     let has_parent = path
         .components()
@@ -93,7 +93,7 @@ fn select_explicit(path: &Path, cwd: &Path, root: &Path, identity: &Path) -> Opt
         .filter(|p| !p.starts_with(identity) && p.is_file())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn trusted_installed(path: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
     if !path.is_absolute()
@@ -131,7 +131,7 @@ fn discover_installed(end: std::time::Instant) -> Option<PathBuf> {
 
 // Reject known unlaunchable paths before taking any diagnostic snapshots.
 // The actual sandbox still validates its opened handles and resource grants.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn eligible_program(program: &Path, identity: &Path, automatic: bool) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     crate::sandbox::diagnostic_backend_present()
@@ -144,7 +144,7 @@ fn eligible_program(program: &Path, identity: &Path, automatic: bool) -> bool {
         && (!automatic || crate::sandbox::trusted_compiler_resource(program))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 fn eligible_program(_program: &Path, _identity: &Path, _automatic: bool) -> bool {
     false
 }
@@ -177,6 +177,14 @@ pub struct Diagnostics {
 
 impl Diagnostics {
     pub(crate) fn configured(agent: &AgentState) -> Option<Self> {
+        // On unsupported systems do not even construct an observer: no extra
+        // snapshots, discovery, timing reports or install offers after an edit.
+        cfg!(target_os = "linux")
+            .then(|| Self::configured_registry(agent))
+            .flatten()
+    }
+
+    fn configured_registry(agent: &AgentState) -> Option<Self> {
         let global = Settings::from_values(std::env::var_os("OMS_LSP"), None, None);
         if !global.enabled || agent.planning || agent.parent_agent().is_some() {
             return None;
