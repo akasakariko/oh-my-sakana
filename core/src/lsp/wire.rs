@@ -61,29 +61,10 @@ impl Wire {
         language: Language,
         spec: &Recipe,
     ) -> crate::sandbox::DiagnosticAssets<'_> {
-        use crate::sandbox::DiagnosticProfile as P;
-        let profile = match language {
-            Language::C => P::C,
-            Language::Cpp => P::Cpp,
-            Language::Rust => P::Rust,
-            Language::Python => P::Ty,
-            Language::JavaScript
-            | Language::JavaScriptReact
-            | Language::TypeScript
-            | Language::TypeScriptReact => P::TypeScript,
-            Language::Go => P::Go,
-            Language::Swift => P::Swift,
-            Language::Java
-            | Language::CSharp
-            | Language::Kotlin
-            | Language::Php
-            | Language::Ruby
-            | Language::Shell => P::Minimal,
-        };
         crate::sandbox::DiagnosticAssets {
             clang_resource_dir: spec.clang_resource_dir.as_deref(),
             cpp_includes: &spec.cpp_includes,
-            profile,
+            profile: language.profile(),
             files: spec.resources,
             env: spec.env,
         }
@@ -248,7 +229,31 @@ pub(super) struct Findings {
 /// clangd attributes a fatal error in a dependency to the including source.
 /// In either case nothing downstream proves a source error was added or fixed.
 /// Check the whole bounded frame, not just the retained display/sample rows.
-fn require_complete_header_view(language: Language, rows: &Value) -> Result<()> {
+fn require_complete_header_view(language: Language, cindex: bool, rows: &Value) -> Result<()> {
+    if cindex && language.clang() {
+        // Only the verified Apple CIndex peer uses this typed contract. A
+        // user's #error may contain the exact compiler's include-error text.
+        // Demand an explicit code on every row; an older or malformed peer
+        // must not silently turn an incomplete view into a clean baseline.
+        let mut blocked = false;
+        for d in rows.as_array().context("invalid CIndex diagnostics")? {
+            ensure!(d["source"] == "oms-clang-cindex", "invalid CIndex source");
+            match d["code"].as_str() {
+                Some("oms_cindex_diagnostic") => {}
+                Some("oms_cindex_header_view") => {
+                    ensure!(
+                        d["severity"].as_u64() == Some(1),
+                        "invalid CIndex dependency diagnostic"
+                    );
+                    blocked = true;
+                }
+                _ => return Err(anyhow!("invalid CIndex diagnostic code")),
+            }
+        }
+        ensure!(!blocked, super::Unavailable::HeaderView);
+        return Ok(());
+    }
+    // Preserve the historical non-CIndex (clangd) diagnostic contract.
     let blocked = language.clang()
         && rows.as_array().is_some_and(|ds| {
             ds.iter().any(|d| {
@@ -273,15 +278,19 @@ fn findings(value: &Value, text: &str, encoding: Encoding) -> Result<Findings> {
         .iter()
         .map(|line| line.encode_utf16().count())
         .collect();
-    let mappings = (encoding == Encoding::Utf32).then(|| {
+    // Exact scalar boundaries only: libclang returns byte columns, Shuck
+    // returns scalar columns. Neither an invalid UTF-8 continuation offset
+    // nor an out-of-line position may be silently rounded into a finding.
+    let mappings = (encoding != Encoding::Utf16).then(|| {
         lines
             .iter()
             .map(|line| {
-                let mut units = 0u32;
-                std::iter::once(0)
+                let (mut column, mut utf16) = (0, 0);
+                std::iter::once((0, 0))
                     .chain(line.chars().map(|c| {
-                        units += c.len_utf16() as u32;
-                        units
+                        column += encoding.units(c);
+                        utf16 += c.len_utf16() as u32;
+                        (column, utf16)
                     }))
                     .collect::<Vec<_>>()
             })
@@ -289,10 +298,12 @@ fn findings(value: &Value, text: &str, encoding: Encoding) -> Result<Findings> {
     });
     let convert = |p: &mut Position| -> Result<()> {
         if let Some(m) = &mappings {
-            p.character = *m
-                .get(p.line as usize)
-                .and_then(|v| v.get(p.character as usize))
-                .context("invalid character offset")?;
+            let line = m.get(p.line as usize).context("invalid diagnostic line")?;
+            let index = line
+                .binary_search_by_key(&p.character, |&(offset, _)| offset)
+                .ok()
+                .context("invalid character boundary")?;
+            p.character = line[index].1;
         }
         ensure!(
             lengths
@@ -322,6 +333,35 @@ fn findings(value: &Value, text: &str, encoding: Encoding) -> Result<Findings> {
     })
 }
 
+/// Test-only bridge: route actual native CIndex rows through precisely the
+/// same peer-encoding conversion as the OMS edit-result renderer.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn native_cindex_utf16_span(
+    rows: &[Value],
+    source: &str,
+) -> Result<((u32, u32), (u32, u32))> {
+    let rows = Value::Array(rows.to_vec());
+    require_complete_header_view(Language::C, true, &rows)?;
+    let found = findings(&rows, source, Encoding::Utf8)?;
+    ensure!(found.rows.len() == 1, "expected one native finding");
+    let row = found.rows.first().context("missing native finding")?;
+    Ok((
+        (row.range.start.line, row.range.start.character),
+        (row.range.end.line, row.range.end.character),
+    ))
+}
+
+/// Test-only bridge for actual native peer rows; the production path rejects
+/// the same complete frame before extracting/recording any source findings.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn native_cindex_header_gap(rows: &[Value]) -> Result<bool> {
+    match require_complete_header_view(Language::C, true, &Value::Array(rows.to_vec())) {
+        Ok(()) => Ok(false),
+        Err(e) if matches!(e.downcast_ref(), Some(super::Unavailable::HeaderView)) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 struct Document {
     end: (u32, u32),
     digest: [u8; 32],
@@ -338,8 +378,34 @@ fn digest(text: &str) -> [u8; 32] {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Encoding {
+    Utf8,
     Utf16,
     Utf32,
+}
+impl Encoding {
+    fn for_peer(lang: Language, apple: bool) -> Self {
+        if lang == Language::Shell {
+            Self::Utf32
+        } else if apple && lang.clang() {
+            Self::Utf8
+        } else {
+            Self::Utf16
+        }
+    }
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Utf16 => "utf-16",
+            Self::Utf32 => "utf-32",
+        }
+    }
+    fn units(self, c: char) -> u32 {
+        match self {
+            Self::Utf8 => c.len_utf8() as u32,
+            Self::Utf16 => c.len_utf16() as u32,
+            Self::Utf32 => 1,
+        }
+    }
 }
 fn end_position(text: &str, encoding: Encoding) -> (u32, u32) {
     // LSP column units are UTF-16; CRLF is a single line ending.
@@ -353,11 +419,7 @@ fn end_position(text: &str, encoding: Encoding) -> (u32, u32) {
             line += 1;
             column = 0;
         } else {
-            column += if encoding == Encoding::Utf16 {
-                ch.len_utf16() as u32
-            } else {
-                1
-            };
+            column += encoding.units(ch);
         }
     }
     (line, column)
@@ -373,6 +435,7 @@ pub(super) struct Client {
     pub(super) epoch: Option<PathBuf>,
     mode: Mode,
     encoding: Encoding,
+    cindex: bool,
     request: i64,
 }
 
@@ -385,18 +448,10 @@ impl Client {
         spec: Recipe,
         verify: bool,
     ) -> Result<Self> {
-        let encoding = if language == Language::Shell {
-            Encoding::Utf32
-        } else {
-            Encoding::Utf16
-        };
-        let wire_encoding = if encoding == Encoding::Utf32 {
-            "utf-32"
-        } else {
-            "utf-16"
-        };
+        let encoding = Encoding::for_peer(language, cfg!(target_os = "macos"));
+        let wire_encoding = encoding.id();
         let mut caps = json!({"general":{"positionEncodings":[wire_encoding]},"textDocument":{"publishDiagnostics":{"versionSupport":true}}});
-        if language == Language::Rust {
+        if language.detached_rust() {
             caps["experimental"] = json!({"serverStatusNotification":true});
         }
         if spec.mode == Mode::Pull {
@@ -431,7 +486,8 @@ impl Client {
         );
         let mode = sync.as_u64().or_else(|| sync["change"].as_u64());
         ensure!(matches!(mode, Some(1 | 2)), "unsupported document sync");
-        wire.ts_registration = verify
+        wire.ts_registration = !cfg!(target_os = "macos")
+            && verify
             && matches!(
                 language,
                 Language::JavaScript
@@ -441,7 +497,7 @@ impl Client {
             );
         wire.send(&json!({"jsonrpc":"2.0","method":"initialized","params":{}}))
             .await?;
-        if language == Language::Rust {
+        if language.detached_rust() {
             // A detached crate can return a vacuously clean report while it
             // is still being indexed. Wait for the pinned analyzer's ready
             // announcement even before sending a single source byte.
@@ -466,6 +522,7 @@ impl Client {
             epoch,
             mode: spec.mode,
             encoding,
+            cindex: verify && cfg!(target_os = "macos") && language.clang(),
             request: 2,
         })
     }
@@ -492,7 +549,7 @@ impl Client {
                 "params":{"textDocument":{"uri":uri,"languageId":self.language.id(),"version":version,"text":text}}}),Some(guard)).await?;
             let (initial, _) = self.diagnostic_rows(uri, version).await?;
             ensure!(initial.is_array(), "invalid header diagnostics");
-            if require_complete_header_view(self.language, &initial).is_err() {
+            if require_complete_header_view(self.language, self.cindex, &initial).is_err() {
                 provisional_gaps.push((uri.to_owned(), text));
             }
             self.files.insert(
@@ -589,7 +646,7 @@ impl Client {
         let (rows, incomplete) = self.diagnostic_rows(uri, version).await?;
         // A project-specific include mechanism/SDK outside the private view is
         // not evidence that the user's real build has a new compiler error.
-        require_complete_header_view(self.language, &rows)?;
+        require_complete_header_view(self.language, self.cindex, &rows)?;
         let mut parsed = findings(&rows, text, self.encoding)?;
         parsed.incomplete = incomplete;
         let result = std::sync::Arc::new(parsed);
@@ -681,14 +738,52 @@ mod contract {
         rows.push(dependency);
         let rows = Value::Array(rows);
         for language in [Language::C, Language::Cpp] {
-            let e = require_complete_header_view(language, &rows).unwrap_err();
+            let e = require_complete_header_view(language, false, &rows).unwrap_err();
             assert!(matches!(
                 e.downcast_ref(),
                 Some(super::super::Unavailable::HeaderView)
             ));
-            assert!(require_complete_header_view(language, &json!([downstream])).is_ok());
+            assert!(require_complete_header_view(language, false, &json!([downstream])).is_ok());
         }
-        assert!(require_complete_header_view(Language::Go, &rows).is_ok());
+        assert!(require_complete_header_view(Language::Go, false, &rows).is_ok());
+    }
+
+    #[test]
+    fn cindex_dependency_code_rejects_complete_frame_not_user_error_text() {
+        let ordinary = json!({"source":"oms-clang-cindex","severity":1,
+            "code":"oms_cindex_diagnostic","message":"'missing.h' file not found"});
+        let denial = json!({"source":"oms-clang-cindex","severity":1,
+            "code":"oms_cindex_header_view","message":"cannot open file 'denied.h': Permission denied"});
+        let absent = json!({"source":"oms-clang-cindex","severity":1,
+            "code":"oms_cindex_header_view","message":"'missing.h' file not found"});
+        for language in [Language::C, Language::Cpp] {
+            assert!(require_complete_header_view(language, true, &json!([ordinary])).is_ok());
+            for dependency in [&denial, &absent] {
+                let mut rows = vec![ordinary.clone(); MAX_DIAGNOSTICS];
+                rows.push(dependency.clone());
+                let error = require_complete_header_view(language, true, &json!(rows)).unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref(),
+                    Some(super::super::Unavailable::HeaderView)
+                ));
+            }
+            for invalid in [
+                json!({"source":"oms-clang-cindex","severity":1,"message":"Permission denied"}),
+                json!({"source":"oms-clang-cindex","severity":1,"code":"unknown"}),
+                json!({"source":"clang","severity":1,"code":"oms_cindex_header_view"}),
+                json!({"source":"oms-clang-cindex","severity":2,"code":"oms_cindex_header_view"}),
+            ] {
+                let error =
+                    require_complete_header_view(language, true, &json!([invalid])).unwrap_err();
+                assert!(!matches!(
+                    error.downcast_ref(),
+                    Some(super::super::Unavailable::HeaderView)
+                ));
+            }
+        }
+        // The CIndex contract neither changes clangd nor other languages.
+        assert!(require_complete_header_view(Language::C, false, &json!([denial])).is_ok());
+        assert!(require_complete_header_view(Language::Go, false, &json!([absent])).is_ok());
     }
 
     #[tokio::test]
@@ -761,6 +856,20 @@ mod contract {
             init: json!({}),
             scope: "test",
         }
+    }
+    #[test]
+    fn apple_cindex_byte_columns_and_lsp_end_use_exact_unicode_boundaries() {
+        let source = "/*🌊*/ 你x\r\ny";
+        let row = |a, b| serde_json::json!([{"range":{"start":{"line":0,"character":a},"end":{"line":0,"character":b}},"message":"typed failure","severity":1}]);
+        assert_eq!(end_position("α\r\n🌊", Encoding::Utf8), (1, 4));
+        assert_eq!(Encoding::for_peer(Language::Cpp, true), Encoding::Utf8);
+        assert_eq!(Encoding::for_peer(Language::Cpp, false), Encoding::Utf16);
+        assert_eq!(Encoding::for_peer(Language::Shell, true), Encoding::Utf32);
+        let finding = findings(&row(9, 12), source, Encoding::Utf8).unwrap();
+        let range = &finding.rows.first().unwrap().range;
+        assert_eq!((range.start.character, range.end.character), (7, 8));
+        assert!(findings(&row(10, 12), source, Encoding::Utf8).is_err());
+        assert!(findings(&row(9, 14), source, Encoding::Utf8).is_err());
     }
     #[test]
     fn shell_scalar_positions_roundtrip_and_canonical_model_columns_are_utf16() {

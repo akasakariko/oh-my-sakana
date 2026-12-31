@@ -167,7 +167,7 @@ pub(crate) fn stdio_command(policy: &Policy, cwd: &Path, program: &str) -> anyho
 #[cfg(target_os = "linux")]
 pub(crate) type DiagnosticCommand = Command;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::DiagnosticCommand;
+pub(crate) use macos::{DiagnosticCommand, SealedLaunch};
 
 // Use the same fixed launcher as the Linux diagnostic sandbox. This cheap
 // metadata check can identify known unavailable backends before any editor
@@ -176,7 +176,9 @@ pub(crate) use macos::DiagnosticCommand;
 const DIAGNOSTIC_LAUNCHER: &str = "/usr/bin/bwrap";
 
 #[cfg(target_os = "macos")]
-const DIAGNOSTIC_LAUNCHER: &str = "/usr/bin/sandbox-exec";
+pub(crate) const DARWIN_SEALED_BOOTSTRAP: &str = "/opt/oms/libexec/diagnostics/1/oms-sealed-lsp";
+#[cfg(target_os = "macos")]
+const DIAGNOSTIC_LAUNCHER: &str = DARWIN_SEALED_BOOTSTRAP;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod diagnostic_access;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -185,6 +187,10 @@ pub(crate) use diagnostic_access::effective_executable;
 pub(crate) fn diagnostic_backend_present() -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let launcher = Path::new(DIAGNOSTIC_LAUNCHER);
+    #[cfg(target_os = "macos")]
+    if !eligible_sealed_program(launcher) {
+        return false;
+    }
     effective_executable(launcher)
         && launcher.canonicalize().is_ok_and(|p| p == launcher)
         && trusted_compiler_resource(launcher)
@@ -213,10 +219,33 @@ pub(crate) enum DiagnosticProfile {
     Ty,
     TypeScript,
     Go,
+    Java,
+    Roslyn,
+    Kotlin,
     Swift,
-    Minimal,
+    Mago,
+    Prism,
+    Shuck,
+    Capability,
 }
+#[cfg(any(target_os = "macos", test))]
+mod diagnostic_image;
+#[cfg(target_os = "macos")]
+pub(crate) fn eligible_sealed_program(path: &Path) -> bool {
+    path.canonicalize().is_ok_and(|p| p == path)
+        && trusted_compiler_resource(path)
+        && effective_executable(path)
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| diagnostic_image::trusted_program(path, &m))
+        && macos::audit_sealed_image(path, path != Path::new(DARWIN_SEALED_BOOTSTRAP)).is_ok()
+}
+
 impl DiagnosticProfile {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn sealed_program(self) -> Option<&'static Path> {
+        diagnostic_image::sealed_program(self)
+    }
     pub(crate) const fn clang(self) -> bool {
         match self {
             #[cfg(test)]
@@ -228,7 +257,7 @@ impl DiagnosticProfile {
         matches!(self, Self::C | Self::Cpp)
     }
     pub(crate) const fn empty(self) -> Option<&'static str> {
-        if matches!(self, Self::Rust) {
+        if matches!(self, Self::Rust) && !cfg!(target_os = "macos") {
             Some("/opt/oms/diagnostics/rust-analyzer/2026-12-21/standalone/lib.rs")
         } else {
             None
@@ -247,7 +276,15 @@ impl DiagnosticProfile {
             }
             #[cfg(test)]
             Self::InertFixture => false,
-            Self::C | Self::Cpp | Self::Minimal => false,
+            Self::C
+            | Self::Cpp
+            | Self::Java
+            | Self::Roslyn
+            | Self::Kotlin
+            | Self::Mago
+            | Self::Prism
+            | Self::Shuck
+            | Self::Capability => false,
         }
     }
 }
@@ -362,15 +399,6 @@ pub(crate) fn diagnostic_command_for(
     audit.check()?;
     assets.validate()?;
     audit.record(program)?;
-    let executable = program.metadata()?;
-    ensure!(
-        executable.is_file()
-            && effective_executable(program)
-            && executable.nlink() == 1
-            && executable.mode() & 0o111 != 0
-            && executable.mode() & 0o6000 == 0,
-        "expected a single-link installed executable"
-    );
     let home = dirs::home_dir().and_then(|p| p.canonicalize().ok());
     let home = confined_credential_home(home.as_deref())?;
     let secrets = Policy::planning(root).secret_paths(Some(home));
@@ -387,6 +415,27 @@ pub(crate) fn diagnostic_command_for(
                 root.starts_with(&s) || s.starts_with(&root)
             }),
         "workspace or installed server intersects an untrusted or reserved location"
+    );
+    let target = program.symlink_metadata()?;
+    #[cfg(target_os = "macos")]
+    if let Some(fixed) = assets.profile.sealed_program() {
+        ensure!(
+            program == fixed && eligible_sealed_program(program),
+            "ineligible fixed self-sealing diagnostic program"
+        );
+    } else if assets.profile == DiagnosticProfile::Capability {
+        ensure!(
+            program == Path::new(DARWIN_SEALED_BOOTSTRAP) && eligible_sealed_program(program),
+            "ineligible fixed diagnostic capability program"
+        );
+    }
+    ensure!(
+        target.is_file()
+            && target.nlink() == 1
+            && target.mode() & 0o6000 == 0
+            && effective_executable(program)
+            && target.mode() & 0o111 != 0,
+        "expected an eligible installed diagnostic image"
     );
     #[cfg(target_os = "linux")]
     {

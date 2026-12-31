@@ -24,6 +24,17 @@ pub fn confine(
     Ok(cmd)
 }
 
+#[cfg(target_os = "macos")]
+#[path = "macos_sealed.rs"]
+mod sealed;
+#[cfg(target_os = "macos")]
+pub use sealed::SealedLaunch;
+
+#[cfg(target_os = "macos")]
+pub(super) fn audit_sealed_image(path: &Path, embedded: bool) -> anyhow::Result<()> {
+    sealed::audit_sealed_image(path, embedded)
+}
+
 /// Only the Darwin close-by-default launcher can consume this plan. It
 /// cannot accidentally be spawned through the interactive MCP transport.
 #[cfg(target_os = "macos")]
@@ -33,6 +44,7 @@ pub struct DiagnosticCommand {
     pub(crate) cwd: std::path::PathBuf,
     pub(crate) sdk: Option<PathBuf>,
     pub(crate) env: &'static [(&'static str, &'static str)],
+    pub(crate) sealed: Option<SealedLaunch>,
 }
 
 /// The interactive shell intentionally can read most system files and contact
@@ -45,19 +57,22 @@ pub(super) fn diagnostic_command(
     assets: super::DiagnosticAssets<'_>,
     audit: &super::PlanAudit<'_>,
 ) -> anyhow::Result<DiagnosticCommand> {
-    let sdk = if assets.profile.clang() {
-        installed_sdk(root, program, secrets, audit)?
-    } else {
-        None
-    };
-    audit.record(Path::new("/usr/bin/sandbox-exec"))?;
-    Ok(DiagnosticCommand {
-        profile: diagnostic_profile_for(root, program, secrets, sdk.as_deref(), assets, audit)?,
-        program: program.to_owned(),
-        cwd: PathBuf::from("/"),
-        env: assets.env,
-        sdk,
-    })
+    // Only the pre-existing inert descriptor fixture retains sandbox-exec;
+    // real adapters must use the fixed trusted post-loader seal.
+    #[cfg(test)]
+    if assets.profile == super::DiagnosticProfile::InertFixture {
+        let sdk = installed_sdk(root, program, secrets, audit)?;
+        audit.record(Path::new("/usr/bin/sandbox-exec"))?;
+        return Ok(DiagnosticCommand {
+            profile: diagnostic_profile_for(root, program, secrets, sdk.as_deref(), assets, audit)?,
+            program: program.to_owned(),
+            cwd: PathBuf::from("/"),
+            env: assets.env,
+            sdk,
+            sealed: None,
+        });
+    }
+    sealed::command(root, program, secrets, assets, audit)
 }
 
 /// Recognize the Apple-installed layout relative to the explicitly selected
@@ -266,7 +281,7 @@ fn diagnostic_profile(
         &super::PlanAudit::NOOP,
     )
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn diagnostic_profile_for(
     root: &Path,
     program: &Path,
@@ -362,7 +377,7 @@ fn diagnostic_profile_for(
     Ok(p)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn diagnostic_toolchain_images(
     root: &Path,
     lib: &Path,

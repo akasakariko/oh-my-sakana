@@ -71,18 +71,43 @@ struct Proof {
     exact: bool,
 }
 impl Proof {
+    #[cfg(all(test, target_os = "macos"))]
     fn current(&self, path: &Path) -> bool {
+        self.failure(path).is_none()
+    }
+    // The existing exact match and descriptor-bound ancestor check are
+    // unchanged. This returns only a finite rejection category, never a
+    // raw path, stamp value, OS error, or a successful substitute for proof.
+    fn failure(&self, path: &Path) -> Option<&'static str> {
         let Ok(m) = path.symlink_metadata() else {
-            return false;
+            return Some("stat-unavailable");
         };
-        let same = self.matches(&Stamp::from_metadata(&m));
+        let stamp = Stamp::from_metadata(&m);
+        if !self.matches(&stamp) {
+            let old = &self.stamp;
+            return Some(if old.dev != stamp.dev || old.ino != stamp.ino {
+                "identity-changed"
+            } else if old.mode != stamp.mode || old.uid != stamp.uid || old.gid != stamp.gid {
+                "owner-mode-changed"
+            } else if old.links != stamp.links || old.bytes != stamp.bytes {
+                "size-links-changed"
+            } else {
+                "change-time-changed"
+            });
+        }
         // stat mode alone cannot capture a newly granted Darwin ACL. Recheck
         // the same descriptor-bound permission property as a fresh plan for
         // ancestors, without needing to enumerate any sibling names.
         #[cfg(target_os = "macos")]
-        let same = same
-            && (self.exact || (m.is_dir() && super::diagnostic_access::mac_controlled(path, &m)));
-        same
+        if !self.exact {
+            if !m.is_dir() {
+                return Some("ancestor-type");
+            }
+            if !super::diagnostic_access::mac_controlled(path, &m) {
+                return Some("ancestor-permission");
+            }
+        }
+        None
     }
     fn matches(&self, current: &Stamp) -> bool {
         if self.exact {
@@ -137,10 +162,53 @@ impl DiagnosticManifest {
         progress()?;
         Ok(Self(entries.into_inner()))
     }
+    fn first_failure(
+        &self,
+        progress: &dyn Fn() -> Result<()>,
+    ) -> Option<(Option<&Path>, &'static str)> {
+        for (path, old) in &self.0 {
+            if progress().is_err() {
+                return Some((None, "progress-refused"));
+            }
+            if let Some(reason) = old.failure(path) {
+                return Some((Some(path), reason));
+            }
+        }
+        None
+    }
     pub(crate) fn current(&self, progress: &dyn Fn() -> Result<()>) -> bool {
-        self.0
-            .iter()
-            .all(|(p, old)| progress().is_ok() && old.current(p))
+        self.first_failure(progress).is_none()
+    }
+    /// Test-only bounded reporting on the same first rejection checked by
+    /// current(). Classify only a fixed resource family; never emit its path.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn native_failure(
+        &self,
+        progress: &dyn Fn() -> Result<()>,
+    ) -> Option<(&'static str, &'static str)> {
+        let (path, reason) = self.first_failure(progress)?;
+        let family = if let Some(path) = path {
+            if path == Path::new("/") {
+                "root"
+            } else if path.starts_with("/opt/oms") || path == Path::new("/opt") {
+                "component"
+            } else if path.starts_with("/Library/Developer/CommandLineTools")
+                || path.starts_with("/Applications")
+            {
+                if path.components().any(|part| part.as_os_str() == "SDKs") {
+                    "apple-sdk"
+                } else {
+                    "apple-toolchain"
+                }
+            } else if path == Path::new("/Library") || path == Path::new("/Library/Developer") {
+                "apple-ancestor"
+            } else {
+                "other"
+            }
+        } else {
+            "none"
+        };
+        Some((reason, family))
     }
 }
 
@@ -168,6 +236,10 @@ mod tests {
             .unwrap()
             .success());
         assert!(!ancestor.current(&dir) && !evidence.current(&|| Ok(())));
+        assert_eq!(
+            evidence.native_failure(&|| Ok(())),
+            Some(("ancestor-permission", "other"))
+        );
     }
     #[test]
     fn nested_package_resources_are_bound_by_inode_and_in_place_updates() {

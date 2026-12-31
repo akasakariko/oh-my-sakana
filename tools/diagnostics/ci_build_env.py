@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 
 PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -49,7 +50,8 @@ def selected_go(go):
     return candidate
 
 
-def build_env(private_root: Path, *, hosted=False, go: Path | None = None):
+# Apple system Python 3.9 imports this module before the isolated native gate.
+def build_env(private_root: Path, *, hosted=False, go: Optional[Path] = None):
     private_root = Path(private_root)
     private_root.mkdir(mode=0o700, parents=False, exist_ok=True)
     st = private_root.lstat()
