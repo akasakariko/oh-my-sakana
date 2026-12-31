@@ -232,7 +232,8 @@ jobs:
 
     # Exercise the production path, after unrelated CLI suites: no LSP env
     # overrides, project build, model key, local-machine installs or extra job.
-    - name: Provision pinned native diagnostics on the disposable Linux CLI runner
+    - name: Prepare native diagnostics host on the disposable Linux CLI runner
+      id: native_diag_host
       if: matrix.dir == 'cli'
       env:
         OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -246,22 +247,58 @@ jobs:
         # The separately isolated core lane has legacy settings; never copy
         # its global sysctl to this VM. Keep the vendor AppArmor policy and
         # normal user-namespace controls. Fail clearly if they're unavailable.
+
+    - name: Require the genuine default C diagnostics edit loop
+      id: native_diag_c
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_host.outcome == 'success' }}
+      run: |
+        set -eu
         python3 -Bu scripts/lsp_smoke.py cli/target/debug/oms /usr/bin/clangd --default-discovery
-        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/oms_missing_preflight.py cli/target/debug/oms
+
+    - name: Validate the native fixture and secure its package parent
+      id: native_diag_root
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_host.outcome == 'success' }}
+      env:
+        OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -eu
+        # The Ubuntu runner image deliberately makes /opt world-writable.
+        # Secure only that existing directory on this disposable VM so the
+        # unmodified production discovery can distinguish absence from an
+        # untrusted ancestor. The native installer still refuses unsafe roots.
         python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_test_native_lsp.py
         python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_jvm_sdk_provenance.py
         python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_ci_build_env.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_prepare_linux_fixture_root.py
+
+    - name: Require genuinely missing Python before any package staging
+      id: native_diag_missing
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_root.outcome == 'success' }}
+      env:
+        OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -eu
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/oms_missing_preflight.py cli/target/debug/oms
+
+    # Preserve the failed missing/C result in the job conclusion, but do not
+    # mask independent installed-language failures. Never stage before the
+    # genuine missing gate has completed, or after an unsafe preparation.
+    - name: Provision pinned native diagnostics on the disposable Linux CLI runner
+      id: native_diag_stage
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_root.outcome == 'success' && (steps.native_diag_missing.outcome == 'success' || steps.native_diag_missing.outcome == 'failure') }}
+      env:
+        OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -eu
         python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_native_lsp.py
 
     - name: Require real default-discovery OMS edits for every native language
-      if: matrix.dir == 'cli'
+      id: native_diag_languages
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_stage.outcome == 'success' }}
       run: |
         set -eu
         bin="$PWD/cli/target/debug/oms"
-        python3 -Bu tools/diagnostics/oms_crps_smoke.py "$bin" --lane cpp --lane php --lane ruby --lane shell
-        python3 -Bu tools/diagnostics/oms_rust_web_go_cases.py "$bin" rust python javascript typescript javascriptreact typescriptreact go
-        python3 -Bu tools/diagnostics/oms_jvm_swift_cases.py "$bin" java kotlin csharp swift
-        python3 -Bu tools/diagnostics/oms_compiler_phases.py "$bin" go java kotlin csharp swift
+        python3 -Bu tools/diagnostics/ci_run_linux_native_lanes.py "$bin"
 
   native_headless_linux:
     # Dedicated release-fidelity lane: keep the Core's cfg(test)-only local

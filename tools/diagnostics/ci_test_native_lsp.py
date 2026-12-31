@@ -8,9 +8,239 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from contextlib import ExitStack, redirect_stdout
+import ast
+import re
+import stat
+from types import SimpleNamespace
 
 import ci_native_lsp as ci
+import ci_prepare_linux_fixture_root as fixture_root
+import ci_run_linux_native_lanes as lanes
 import oms_missing_preflight as preflight
+
+
+def directory_stat(mode, ino, uid=0, gid=0, kind=stat.S_IFDIR):
+    return SimpleNamespace(st_dev=1, st_ino=ino, st_mode=kind | mode,
+                           st_uid=uid, st_gid=gid)
+
+
+class RootFixture:
+    """Fake metadata and command only. Never change the test machine's /opt."""
+    def __init__(self):
+        root, opt = directory_stat(0o755, 1), directory_stat(0o777, 2)
+        self.names = {Path("/"): root, Path("/opt"): opt}
+        self.held = {30: root, 31: opt}
+        self.alias = None
+        self.package = [FileNotFoundError(), FileNotFoundError()]
+        self.mode_after = 0o755
+        self.after = lambda: None
+        self.stack = ExitStack()
+
+    def __enter__(self):
+        self.stack.__enter__()
+        def change_mode(*_args, **_kwargs):
+            secure = directory_stat(self.mode_after, 2)
+            self.names[Path("/opt")] = self.held[31] = secure
+            self.after()
+        self.host = self.stack.enter_context(patch.object(fixture_root, "runner_indicators",
+            return_value={"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}))
+        self.open = self.stack.enter_context(patch.object(os, "open", side_effect=[30, 31]))
+        self.close = self.stack.enter_context(patch.object(os, "close"))
+        self.stack.enter_context(patch.object(os, "fstat", side_effect=lambda fd: self.held[fd]))
+        self.stack.enter_context(patch.object(Path, "lstat", lambda path: self.names[path]))
+        self.stack.enter_context(patch.object(Path, "resolve",
+            lambda path, **kw: self.alias if path == Path("/opt") and self.alias else path))
+        self.stat = self.stack.enter_context(patch.object(os, "stat", side_effect=self.package))
+        self.run = self.stack.enter_context(patch.object(subprocess, "run", side_effect=change_mode))
+        self.stack.enter_context(redirect_stdout(io.StringIO()))
+        return self
+
+    def __exit__(self, *args):
+        return self.stack.__exit__(*args)
+
+
+class FixtureRoot(unittest.TestCase):
+    def test_unmodified_installer_rejects_insecure_opt(self):
+        root, loose, secure = (directory_stat(0o755,1), directory_stat(0o777,2),
+                               directory_stat(0o755,2))
+        for info in (loose,secure):
+            with patch.object(Path,"lstat",lambda path: root if path == Path("/") else info), \
+                    patch.object(os.path,"lexists",return_value=False), patch.object(subprocess,"run") as elevated:
+                if info is loose:
+                    with self.assertRaises(RuntimeError):
+                        ci.fresh_prefix()
+                else:
+                    ci.fresh_prefix()
+                elevated.assert_not_called()
+
+    def test_hosted_only_and_nonroot_before_any_filesystem_or_sudo(self):
+        expected = {"GITHUB_ACTIONS":"true", "CI":"true", "RUNNER_OS":"Linux",
+                    "RUNNER_ARCH":"X64", "OMS_CI_RUNNER_ENVIRONMENT":"github-hosted"}
+        with patch.object(sys, "platform", "linux"), patch("platform.machine", return_value="x86_64"):
+            for key in expected:
+                with patch.dict(os.environ, {**expected, key:"bad"}, clear=True), \
+                        patch.object(os,"geteuid",return_value=1000), patch.object(os,"open") as opened, \
+                        patch.object(subprocess,"run") as elevated, self.assertRaises(RuntimeError):
+                    fixture_root.prepare()
+                opened.assert_not_called()
+                elevated.assert_not_called()
+            with patch.dict(os.environ, expected, clear=True), patch.object(os,"geteuid",return_value=0), \
+                    patch.object(os,"open") as opened, self.assertRaises(RuntimeError):
+                fixture_root.prepare()
+            opened.assert_not_called()
+        with RootFixture() as fake:
+            fake.host.return_value = {"RUNNER_OS":"macOS", "RUNNER_ARCH":"ARM64"}
+            with self.assertRaises(RuntimeError):
+                fixture_root.prepare()
+            fake.open.assert_not_called()
+            fake.run.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux descriptor flags")
+    def test_only_known_mode_changes_one_fixed_directory_and_0755_is_noop(self):
+        with RootFixture() as fake:
+            fixture_root.prepare()
+            fake.run.assert_called_once_with(
+                ["/usr/bin/sudo", "-n", "/usr/bin/chmod", "0755", "--", "/opt"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=True)
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            self.assertEqual([((Path("/"),flags),{}), (("opt",flags),{"dir_fd":30})],
+                             fake.open.call_args_list)
+            self.assertEqual([((31,),{}), ((30,),{})], fake.close.call_args_list)
+            self.assertEqual([(("oms",),{"dir_fd":31,"follow_symlinks":False})]*2,
+                             fake.stat.call_args_list)
+        with RootFixture() as fake:
+            fake.names[Path("/opt")] = fake.held[31] = directory_stat(0o755,2)
+            fixture_root.prepare()
+            fake.run.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux descriptor flags")
+    def test_reject_unknown_modes_owners_links_aliases_and_existing_packages(self):
+        cases = [
+            directory_stat(0o775,2), directory_stat(0o1777,2),
+            directory_stat(0o777,2,uid=1000), directory_stat(0o777,2,gid=1000),
+            directory_stat(0o777,2,kind=stat.S_IFLNK), directory_stat(0o777,2,kind=stat.S_IFREG),
+        ]
+        for bad in cases:
+            with self.subTest(mode=bad.st_mode, uid=bad.st_uid, gid=bad.st_gid), RootFixture() as fake:
+                fake.names[Path("/opt")] = fake.held[31] = bad
+                with self.assertRaises(RuntimeError):
+                    fixture_root.prepare()
+                fake.run.assert_not_called()
+        for change in (
+            lambda f: setattr(f,"alias", Path("/somewhere")),
+            lambda f: f.names.__setitem__(Path("/"), directory_stat(0o777,1)),
+            lambda f: f.held.__setitem__(31, directory_stat(0o777,3)),
+            lambda f: setattr(f.stat,"side_effect", [directory_stat(0o755,5)]),
+            lambda f: setattr(f.stat,"side_effect", [directory_stat(0o777,5,kind=stat.S_IFLNK)]),
+            lambda f: setattr(f.stat,"side_effect", [PermissionError()]),
+            lambda f: setattr(f.open,"side_effect", [30, FileNotFoundError()]),
+        ):
+            with RootFixture() as fake:
+                change(fake)
+                with self.assertRaises((RuntimeError,OSError)):
+                    fixture_root.prepare()
+                fake.run.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux descriptor flags")
+    def test_reject_failed_postconditions_or_elevation_without_retry(self):
+        for change in (
+            lambda f: setattr(f,"mode_after",0o777),
+            lambda f: setattr(f,"after",lambda: f.names.__setitem__(Path("/opt"),directory_stat(0o755,3))),
+            lambda f: setattr(f,"after",lambda: f.held.__setitem__(30,directory_stat(0o755,4))),
+            lambda f: setattr(f,"after",lambda: f.names.__setitem__(Path("/opt"),directory_stat(0o755,2,uid=1000))),
+            lambda f: setattr(f.stat,"side_effect",[FileNotFoundError(),directory_stat(0o755,3)]),
+            lambda f: setattr(f.run,"side_effect",subprocess.CalledProcessError(1,"fixed chmod")),
+        ):
+            with RootFixture() as fake:
+                change(fake)
+                with self.assertRaises((RuntimeError,OSError,subprocess.SubprocessError)):
+                    fixture_root.prepare()
+                self.assertEqual(fake.run.call_count,1)
+
+
+class NativeGates(unittest.TestCase):
+    def test_all_original_lanes_are_mandatory_even_after_independent_failure(self):
+        binary = Path("/fixed/oms")
+        expected = [("oms_crps_smoke.py", ("--lane",lang)) for lang in ("cpp","php","ruby","shell")]
+        expected += [("oms_rust_web_go_cases.py", (lang,)) for lang in
+                     ("rust","python","javascript","typescript","javascriptreact","typescriptreact","go")]
+        expected += [("oms_jvm_swift_cases.py", (lang,)) for lang in ("java","kotlin","csharp","swift")]
+        expected += [("oms_compiler_phases.py", (lang,)) for lang in ("go","java","kotlin","csharp","swift")]
+        self.assertEqual(len(expected),20)
+        for failure in [None,*range(20)]:
+            outputs = [SimpleNamespace(returncode=int(i==failure)) for i in range(20)]
+            with patch.object(subprocess,"run",side_effect=outputs) as called, redirect_stdout(io.StringIO()):
+                self.assertEqual(lanes.run(binary), failure is not None)
+            self.assertEqual(called.call_count,20)
+            for call,(script,flags) in zip(called.call_args_list,expected):
+                self.assertEqual(call.args[0], [sys.executable,"-Bu",str(lanes.HERE/script),str(binary),*flags])
+                self.assertEqual(call.kwargs,{"check":False})
+        with patch.object(subprocess,"run",
+                          side_effect=[OSError(),*[SimpleNamespace(returncode=0)]*19]) as called, \
+                redirect_stdout(io.StringIO()):
+            self.assertTrue(lanes.run(binary))
+        self.assertEqual(called.call_count,20)
+
+    def test_workflow_prerequisites_and_job_failure_truth_table(self):
+        # Interpret only the fixed boolean grammar used by this workflow, no
+        # execution of workflow code or third-party YAML dependency.
+        content = (ci.REPO / ".github/workflows/rust_codehealth.yml").read_text()
+        steps = {}
+        for block in re.split(r"(?m)^    - name: ",content)[1:]:
+            match = re.search(r"(?m)^      id: (native_diag_\w+)\s*$",block)
+            if match:
+                ident = match.group(1)
+                self.assertNotIn("continue-on-error:",block)
+                steps[ident] = block
+        ids = ["native_diag_"+name for name in ("host","c","root","missing","stage","languages")]
+        self.assertEqual(list(steps),ids)
+        def condition(ident,cli,cancelled,outcomes,job_failed):
+            value = re.search(r"(?m)^      if: (.+)$",steps[ident]).group(1)
+            if value == "matrix.dir == 'cli'":
+                return cli and not cancelled and not job_failed
+            self.assertTrue(value.startswith("${{ !cancelled()") and value.endswith(" }}"))
+            value = value[3:-2].replace("!cancelled()",str(not cancelled))
+            value = value.replace("matrix.dir == 'cli'",str(cli))
+            value = re.sub(r"steps\.(native_diag_\w+)\.outcome == '(success|failure)'",
+                           lambda m: str(outcomes.get(m.group(1))==m.group(2)),value)
+            value = value.replace("&&","and").replace("||","or").strip()
+            def boolean(node):
+                if isinstance(node,ast.Constant) and type(node.value) is bool:
+                    return node.value
+                if isinstance(node,ast.BoolOp) and isinstance(node.op,(ast.And,ast.Or)):
+                    values = [boolean(v) for v in node.values]
+                    return all(values) if isinstance(node.op, ast.And) else any(values)
+                raise AssertionError("unexpected workflow expression")
+            return boolean(ast.parse(value, mode="eval").body)
+        def simulate(failed=(),cancel_before=None,cli=True,prior_failed=False):
+            outcomes = {}
+            job_failed = prior_failed
+            for ident in ids:
+                cancelled = cancel_before is not None and ids.index(ident)>=ids.index(cancel_before)
+                if condition(ident,cli,cancelled,outcomes,job_failed):
+                    outcomes[ident] = "failure" if ident in failed else "success"
+                    job_failed |= ident in failed
+                else:
+                    outcomes[ident] = "skipped"
+            return [i for i in ids if outcomes[i]!="skipped"], job_failed
+        h,c,r,m,s,l = ids
+        self.assertEqual(simulate(), (ids,False))
+        self.assertEqual(simulate(cli=False), ([],False))
+        self.assertEqual(simulate(prior_failed=True), ([],True))
+        self.assertEqual(simulate([h]), ([h],True))
+        self.assertEqual(simulate([c]), (ids,True))
+        self.assertEqual(simulate([r]), ([h,c,r],True))
+        self.assertEqual(simulate([m]), (ids,True))
+        self.assertEqual(simulate([s]), ([h,c,r,m,s],True))
+        self.assertEqual(simulate([l]), (ids,True))
+        for i,ident in enumerate(ids):
+            with self.subTest(cancel_before=ident):
+                self.assertEqual(simulate(cancel_before=ident),(ids[:i],False))
+        self.assertFalse(condition(s,True,False,{r:"success",m:"skipped"},False))
+        self.assertFalse(condition(s,True,False,{r:"success",m:"cancelled"},False))
+        self.assertFalse(condition(l,True,False,{s:"skipped"},False))
 
 
 class MissingPreflight(unittest.TestCase):
