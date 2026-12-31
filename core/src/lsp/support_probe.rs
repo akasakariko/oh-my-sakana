@@ -7,6 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+#[cfg(target_os = "linux")]
+mod linux_cat;
+
 #[derive(Default)]
 pub(super) struct Probe {
     #[cfg(test)]
@@ -68,6 +71,7 @@ mod native {
     const CAT: &str = "/usr/bin/cat";
     #[cfg(target_os = "macos")]
     const CAT: &str = "/bin/cat";
+
     pub(super) async fn run(
         root: Arc<Path>,
         permit: tokio::sync::OwnedSemaphorePermit,
@@ -78,12 +82,19 @@ mod native {
             token.check_now()?;
             // Do not accept a project-selected binary, even a syntactically
             // valid pin. This is always the literal, installed OS utility.
-            let path = Path::new(CAT);
-            ensure!(
+            let trusted = |path: &Path| {
                 super::super::trusted_installed(path).as_deref() == Some(path)
-                    && super::super::eligible_program(path, &root, true),
-                "untrusted sandbox capability utility"
-            );
+                    && super::super::eligible_program(path, &root, true)
+            };
+            #[cfg(target_os = "linux")]
+            let path =
+                super::linux_cat::select(Path::new("/usr/bin/gnucat"), Path::new(CAT), trusted)?;
+            #[cfg(target_os = "macos")]
+            let path = {
+                let path = Path::new(CAT);
+                ensure!(trusted(path), "untrusted sandbox capability utility");
+                path
+            };
             let assets = DiagnosticAssets {
                 profile: DiagnosticProfile::Minimal,
                 files: &[],
@@ -104,6 +115,8 @@ mod native {
                         evidence.current(&progress),
                         "sandbox capability resources changed"
                     );
+                    #[cfg(target_os = "linux")]
+                    ensure!(trusted(path), "sandbox capability utility changed");
                     token.check_now()
                 })?;
             Ok::<_, anyhow::Error>((io, permit))
@@ -146,6 +159,7 @@ mod native {
     mod tests {
         use super::*;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
         #[tokio::test]
         async fn capability_requires_exact_public_challenge_and_eof() {
             for (returned, yes) in [

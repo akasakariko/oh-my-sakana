@@ -10,6 +10,70 @@ import unittest
 from unittest.mock import patch
 
 import ci_native_lsp as ci
+import oms_missing_preflight as preflight
+
+
+class MissingPreflight(unittest.TestCase):
+    def test_only_one_exact_missing_record_is_actionable(self):
+        expected = ("[LSP diagnostics unavailable: python: installed language server unavailable "
+                    "(not installed in a supported system location); edit kept]")
+        written = "wrote 6 bytes to missing.py"
+        receipt = written + "\n" + expected
+        truncated = "[LSP: additional files not checked (per-edit limit)]"
+        for entry in (receipt, written + "\r\n\r\n" + expected + "\r\n"):
+            preflight.require_missing(entry)
+        for reply, reason in [
+            ("private text", "no-diagnostic-record"),
+            (expected, "other-or-conflicting-diagnostic"),
+            (expected + "\n" + written, "other-or-conflicting-diagnostic"),
+            ("wrote 5 bytes to missing.py\n" + expected, "other-or-conflicting-diagnostic"),
+            ("wrote 6 bytes to other.py\n" + expected, "other-or-conflicting-diagnostic"),
+            (receipt + "\n" + expected, "other-or-conflicting-diagnostic"),
+            (receipt + "\nno errors, no warnings, diagnostic clean, checks complete",
+             "other-or-conflicting-diagnostic"),
+            (written + "\n" + truncated + "\n" + expected, "other-or-conflicting-diagnostic"),
+            (receipt + "\n" + truncated, "other-or-conflicting-diagnostic"),
+            ("no errors\n" + receipt, "other-or-conflicting-diagnostic"),
+            (receipt + "\nsudo apt install", "other-or-conflicting-diagnostic"),
+            ("source-echo: " + expected, "no-diagnostic-record"),
+            (receipt + "\nInstall Now", "unexpected-install-action"),
+            ("[LSP diagnostics unavailable: language server timed out; edit kept]", "deadline"),
+            ("[LSP diagnostics unavailable: python: installed server or pin is not trusted; edit kept]",
+             "untrusted-package"),
+            ("[LSP diagnostics unavailable: python: server, sandbox or file snapshot unavailable; edit kept]",
+             "server-sandbox-or-snapshot-unavailable"),
+        ]:
+            with self.subTest(reason=reason), self.assertRaises(SystemExit) as failure:
+                preflight.require_missing(reply)
+            self.assertIn("status=" + reason, str(failure.exception))
+        with self.assertRaises(SystemExit) as redacted:
+            preflight.require_missing(receipt + "\nprivate-test-marker")
+        self.assertNotIn("private-test-marker", str(redacted.exception))
+
+    def test_driver_failures_stay_failures_without_raw_stderr_payload_or_path(self):
+        for error, label in (
+            (subprocess.TimeoutExpired("private-test-command", 1), "oms-process-timeout"),
+            (OSError("private-test-path"), "fixture-io"),
+            (RuntimeError("private-test-stderr-or-payload"), "unverified-tool-result"),
+        ):
+            with self.subTest(label=label), patch.object(preflight, "run_scripted", side_effect=error):
+                with self.assertRaises(SystemExit) as failure:
+                    preflight.committed_output(sys.executable)
+                self.assertEqual(str(failure.exception),
+                                 f"missing-server fixture did not verify the edit (status={label})")
+                self.assertIsNone(failure.exception.__cause__)
+
+    def test_leaf_labels_do_not_follow_a_link_or_print_its_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = Path(tmp) / "entry"
+            self.assertEqual(preflight.leaf_kind(entry), "absent")
+            entry.symlink_to("private-dangling-target")
+            self.assertEqual(preflight.leaf_kind(entry), "symlink")
+            entry.unlink()
+            entry.touch()
+            self.assertEqual(preflight.leaf_kind(entry), "regular-single-link")
+            os.link(entry, Path(tmp) / "other")
+            self.assertEqual(preflight.leaf_kind(entry), "regular-multiple-links")
 
 
 class Fixtures(unittest.TestCase):
