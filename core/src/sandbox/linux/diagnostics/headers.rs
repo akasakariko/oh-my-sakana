@@ -209,17 +209,20 @@ impl Scan<'_> {
             && (m.is_dir() || ((m.file_type().is_symlink() || m.is_file()) && m.nlink() == 1))
     }
     fn open_path(&self, path: &Path) -> Result<Option<File>> {
-        let mut fd = self.base.try_clone()?;
+        // The scan already owns the root descriptor; borrow it for the first
+        // component instead of dup/close on every complete path walk.
+        let mut held = None;
         let relative = path.strip_prefix(self.anchor)?;
         for c in relative.components() {
             let Component::Normal(name) = c else {
                 return Ok(None);
             };
-            let m = fd.metadata()?;
+            let dir = held.as_ref().unwrap_or(&self.base);
+            let m = dir.metadata()?;
             if !owned(&m, self.owner) || !m.is_dir() || self.aliases.contains(&(m.dev(), m.ino())) {
                 return Ok(None);
             }
-            let child = match open_child(&fd, name) {
+            let child = match open_child(dir, name) {
                 Ok(child) => child,
                 Err(e)
                     if e.downcast_ref::<io::Error>()
@@ -232,9 +235,14 @@ impl Scan<'_> {
             let Some(child) = child else {
                 return Ok(None);
             };
-            fd = child;
+            held = Some(child);
         }
-        Ok(Some(fd))
+        // The only caller needing an owned copy of the anchor itself still
+        // receives one, exactly as before. Every path's checks are unchanged.
+        Ok(Some(match held {
+            Some(fd) => fd,
+            None => self.base.try_clone()?,
+        }))
     }
     // O_PATH/stat alone proves neither readability nor an ordinary read
     // handle. Reopen the *same held inode* without consuming header bytes.
@@ -523,7 +531,12 @@ impl Scan<'_> {
         for p in names {
             (self.check)()?;
             for ancestor in p.ancestors().skip(1) {
-                dirs.insert(ancestor);
+                // A known ancestor's own ancestors have already been visited.
+                // The complete directory set is unchanged, including unnamed
+                // intermediary directories in package inventories.
+                if !dirs.insert(ancestor) {
+                    break;
+                }
             }
         }
         let mut required = BTreeSet::new();
@@ -700,10 +713,15 @@ fn listed_name(relative: &Path, names: &str) -> bool {
         .any(|name| relative == Path::new(name))
 }
 fn below(root: &Path, path: &Path, dirs: &[&str]) -> bool {
-    dirs.iter().any(|d| {
-        path.strip_prefix(root.join(d))
-            .is_ok_and(|r| !r.as_os_str().is_empty())
-    })
+    // All selectors list single directory components. Match the component
+    // without allocating a joined candidate prefix for each inventory path.
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = relative.components();
+    matches!(parts.next(), Some(Component::Normal(name)) if
+        dirs.iter().any(|d| name == OsStr::new(d)))
+        && parts.next().is_some()
 }
 fn c_selected(path: &Path, include: &Path, triplet: &str) -> bool {
     let Ok(relative) = path.strip_prefix(include) else {
@@ -766,6 +784,7 @@ fn builtin_root(
         .context("invalid installed clang layout")?;
     let root = prefix.join("lib/clang");
     let mut candidates = BTreeSet::new();
+    let mut checked_versions = BTreeSet::new();
     for p in names {
         check()?;
         let Ok(relative) = p.strip_prefix(&root) else {
@@ -781,6 +800,9 @@ fn builtin_root(
             || version.len() > 32
             || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         {
+            continue;
+        }
+        if !checked_versions.insert(version) {
             continue;
         }
         let dir = root.join(version).join("include");
@@ -1044,6 +1066,98 @@ mod tests {
             record,
         }
     }
+    #[test]
+    fn inventory_optimizations_preserve_directory_membership_and_exact_prefixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let first = root.join("include/left/deep/a.h");
+        let second = root.join("include/left/deep/b.h");
+        let third = root.join("include/right/other/c.h");
+        for p in [&first, &second, &third] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"fixture").unwrap();
+        }
+        // Inventories are allowed to omit intermediate directory names, so
+        // the declared grandparent must still be excluded from header files.
+        let names = [
+            root.join("include"),
+            root.join("include/left"),
+            root.join("include/right"),
+            first.clone(),
+            second.clone(),
+            third.clone(),
+        ]
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+        let observed = RefCell::new(Vec::new());
+        let record = |p: &Path| {
+            observed.borrow_mut().push(p.to_owned());
+            Ok(())
+        };
+        let mut scan = scanner(root, vec![root.join("include")], &|| Ok(()), &record);
+        let selected = scan.listed(&names, &|_| true).unwrap();
+        let expected = [first, second, third].into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(selected, expected);
+        assert_eq!(
+            scan.files.keys().cloned().collect::<BTreeSet<_>>(),
+            expected
+        );
+        assert_eq!(
+            observed.borrow().iter().cloned().collect::<BTreeSet<_>>(),
+            expected
+        );
+        let dir = scan.open_path(root).unwrap().unwrap();
+        assert_eq!(
+            Stamp::of(&dir.metadata().unwrap()),
+            Stamp::of(&scan.base.metadata().unwrap())
+        );
+
+        let include = Path::new("/usr/include");
+        for path in [
+            "/usr/include/bits",
+            "/usr/include/bits/a.h",
+            "/usr/include/bits/nested/a.h",
+            "/usr/include/bits-extra/a.h",
+            "/usr/include/sys/a.h",
+            "/usr/include/sys-extra",
+            "/usr/include-other/bits/a.h",
+            "/usr/include",
+            "/usr/include/./bits/a.h",
+            "/usr/include/bits/../other",
+        ] {
+            let path = Path::new(path);
+            let old = ["bits", "sys"].iter().any(|d| {
+                path.strip_prefix(include.join(d))
+                    .is_ok_and(|r| !r.as_os_str().is_empty())
+            });
+            assert_eq!(below(include, path, &["bits", "sys"]), old, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn builtin_inventory_dedup_does_not_hide_ambiguous_or_missing_versions() {
+        let program = Path::new("/usr/lib/llvm-21/bin/clangd");
+        let base = Path::new("/usr/lib/llvm-21/lib/clang");
+        let root = base.join("21/include");
+        let other = base.join("21.1/include");
+        let mut names = BTreeSet::from([
+            root.join("stddef.h"),
+            root.join("stdarg.h"),
+            root.join("extra.h"),
+            other.join("unrelated.h"),
+        ]);
+        assert_eq!(
+            builtin_root(program, &names, "21", &|| Ok(())).unwrap(),
+            root
+        );
+        names.extend([other.join("stddef.h"), other.join("stdarg.h")]);
+        assert!(builtin_root(program, &names, "21", &|| Ok(())).is_err());
+        names.remove(&other.join("stdarg.h"));
+        names.remove(&root.join("stddef.h"));
+        assert!(builtin_root(program, &names, "21", &|| Ok(())).is_err());
+        assert!(builtin_root(program, &names, "21", &|| anyhow::bail!("cancelled")).is_err());
+    }
+
     #[test]
     fn immutable_individual_headers_exclude_untrusted_data_and_new_names() {
         let temp = tempfile::tempdir().unwrap();
