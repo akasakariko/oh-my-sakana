@@ -158,6 +158,7 @@ pub(super) struct Admission {
     pub(super) cancel: tokio_util::sync::CancellationToken,
     closed: tokio_util::sync::CancellationToken,
     pub(super) end: tokio::time::Instant,
+    pub(super) timing: Arc<super::timing::Timing>,
 }
 impl Admission {
     pub(super) fn new(
@@ -171,6 +172,7 @@ impl Admission {
             cancel: cancel.clone(),
             closed: closed.clone(),
             end,
+            timing: Arc::new(super::timing::Timing::new(end)),
         }
     }
     pub(super) fn progress(&self) -> anyhow::Result<()> {
@@ -190,6 +192,12 @@ impl Admission {
             Verification::Unavailable => anyhow::bail!(super::Unavailable::TrustUnknown),
             Verification::Approved => self.progress(),
         }
+    }
+    /// No instrumentation or other work after the final admission returned
+    /// to the launcher. This is shared by the native and fixture launch paths.
+    pub(super) fn authorize_launch(&self) -> anyhow::Result<()> {
+        self.timing.enter(super::timing::Phase::Spawn);
+        self.check_now()
     }
     pub(super) async fn check(&self) -> anyhow::Result<()> {
         self.progress()?;

@@ -436,6 +436,45 @@ async fn prompt_changed_after_receipt_never_reaches_the_diagnostic_peer() {
 }
 
 #[tokio::test]
+async fn silent_initialize_reports_the_active_phase_without_leaking_source_or_extending_the_budget()
+{
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    let path = root.join("private-filename.c");
+    let policy = Policy::workspace_write([root.clone()]);
+    let (a, b) = tokio::io::duplex(4096);
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    let wire = Mutex::new(Some(Wire::fixture(Box::pin(ar), Box::pin(aw))));
+    let mut peer = Wire::fixture(Box::pin(br), Box::pin(bw));
+    let diag = Diagnostics::new(
+        root,
+        Arc::new(move || Ok(wire.lock().unwrap().take().unwrap())),
+        DEADLINE,
+    );
+    let receipt = diag.observer().unwrap();
+    let content = b"int private_source_token;";
+    let pending = receipt.prepare(&path, &policy, content).unwrap();
+    std::fs::write(&path, content).unwrap();
+    receipt.committed(pending);
+    let cancel = CancellationToken::new();
+    let (out, ()) = tokio::join!(diag.report(&receipt, &policy, &cancel), async {
+        let init = tokio::time::timeout(DEADLINE, peer.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(init["method"], "initialize");
+        // Wait for a real frame before advancing this test's virtual
+        // clock. No sensitivity to scheduling of the blocking launch.
+        tokio::time::pause();
+        tokio::time::advance(DEADLINE + Duration::from_secs(1)).await;
+    });
+    assert!(out.starts_with("\n[LSP diagnostics unavailable: language server timed out; edit kept]\n[LSP timeout timing (ms): active=peer-startup,"), "{out}");
+    assert!(!out.contains("private-filename") && !out.contains("private_source_token"));
+    assert_eq!(std::fs::read(path).unwrap(), content);
+}
+
+#[tokio::test]
 async fn failed_launch_and_failed_handshake_report_distinct_fixed_stages() {
     for (fail_launch, reason) in [
         (true, "could not start sandboxed language server"),

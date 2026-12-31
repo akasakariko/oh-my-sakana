@@ -186,7 +186,20 @@ async fn missing_timed_out_and_cancelled_diagnostics_leave_all_three_edits_commi
                 assert!(out.contains("cancelled"), "{out}");
             }
             if case == "timeout" {
-                assert!(out.contains("timed out"), "{out}");
+                assert!(
+                    out.contains(
+                        "[LSP diagnostics unavailable: language server timed out; edit kept]"
+                    ),
+                    "{out}"
+                );
+                let timing = out.lines().last().unwrap();
+                assert!(timing.starts_with("[LSP timeout timing (ms): "), "{out}");
+                assert!(
+                    !timing.contains("test.c") && !timing.contains("HANG"),
+                    "{out}"
+                );
+            } else {
+                assert!(!out.contains("timeout timing"), "{out}");
             }
             let expected = if case == "changed" {
                 "user edit\n"

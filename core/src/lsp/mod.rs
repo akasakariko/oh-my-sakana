@@ -10,6 +10,8 @@ use discovery::{Registry, Status};
 mod correlate;
 mod projection;
 mod support_probe;
+mod timing;
+use timing::Phase;
 #[cfg(test)]
 pub mod tests;
 mod wire;
@@ -422,6 +424,7 @@ impl Diagnostics {
                 return Err(e.context(Unavailable::Initialize));
             }
         };
+        guard.timing.enter(Phase::Overlay);
         client.load_view(&virtual_root, view, guard).await?;
         Ok(client)
     }
@@ -431,6 +434,7 @@ impl Diagnostics {
         lang: Language,
         mut spec: adapters::Recipe,
     ) -> Result<(Wire, adapters::Recipe)> {
+        guard.timing.enter(Phase::SandboxPlan);
         let registry = self.registry.clone();
         let root = Arc::clone(&self.root);
         let origin = self.origin.clone();
@@ -441,6 +445,7 @@ impl Diagnostics {
             let _slot = slot;
             admission.check_now()?;
             if let Some(reg) = registry {
+                admission.timing.enter(Phase::Package);
                 let token = admission.clone();
                 let Status::Ready(program) =
                     reg.status_with(lang, move || token.progress().is_ok())
@@ -452,6 +457,7 @@ impl Diagnostics {
                         && reg.still_eligible(lang, &program),
                     "launch path changed"
                 );
+                admission.timing.enter(Phase::SandboxPlan);
                 adapters::complete_installed(lang, &root, &program, &mut spec, &|| {
                     admission.progress()
                 })?;
@@ -463,22 +469,26 @@ impl Diagnostics {
                     &spec,
                     &|| admission.progress(),
                     &|| {
+                        admission.timing.enter(Phase::Package);
                         let token = admission.clone();
                         anyhow::ensure!(
                             reg.status_with(lang, move || token.progress().is_ok())
                                 == Status::Ready(program.clone()),
                             "package changed"
                         );
-                        admission.check_now()
+                        admission.authorize_launch()
                     },
                 )?;
                 Ok::<_, anyhow::Error>((wire, spec))
             } else {
-                admission.check_now()?;
+                admission.authorize_launch()?;
                 Ok((fixture()?, spec))
             }
         })
         .await?;
+        if prepared.is_ok() {
+            guard.timing.enter(Phase::PeerInit);
+        }
         guard.check().await?;
         prepared.map_err(|e| {
             if e.is::<Unavailable>() {
@@ -544,6 +554,7 @@ impl Diagnostics {
         lang: Language,
         guard: &Admission,
     ) -> Result<projection::Batch> {
+        guard.timing.enter(Phase::Projection);
         guard.check().await?;
         let root = Arc::clone(&self.root);
         let policy = policy.clone();
@@ -623,8 +634,15 @@ impl Diagnostics {
             result=tokio::time::timeout_at(end,work)=>match result{
                 Ok(Ok(r))=>r,
                 Ok(Err(e)) if matches!(e.downcast_ref::<Unavailable>(),Some(Unavailable::TrustRefused))=>{self.discard_idle();Default::default()},
-                Ok(Err(e))=>{self.discard_idle();(unavailable(e.downcast_ref::<Unavailable>().map_or_else(||"workspace trust or current edit could not be verified".to_owned(),ToString::to_string).as_str()),MissingDiagnosticServers::default())},
-                Err(_)=>(unavailable("language server timed out"),MissingDiagnosticServers::default()),
+                Ok(Err(e))=>{
+                    self.discard_idle();
+                    let msg = e.downcast_ref::<Unavailable>().map_or_else(
+                        || unavailable("workspace trust or current edit could not be verified"),
+                        |reason| reason.report(&guard)
+                    );
+                    (msg,MissingDiagnosticServers::default())
+                },
+                Err(_)=>(guard.timing.timeout_report(),MissingDiagnosticServers::default()),
             }
         }
     }
@@ -705,6 +723,7 @@ impl Diagnostics {
         }
         self.report_absent(registry, absent, &guard, &mut out, &mut notices)
             .await?;
+        guard.timing.enter(Phase::Verify);
         guard.check().await?;
         if mixed {
             self.recheck_mixed(registry, policy, budget).await?;
@@ -763,6 +782,7 @@ impl Diagnostics {
         Ok(())
     }
     async fn offer_backend(&self, guard: &Admission) -> Result<bool> {
+        guard.timing.enter(Phase::SandboxPlan);
         let _lane = self.lane.lock().await;
         self.discard_idle();
         self.support_probe
@@ -793,6 +813,7 @@ impl Diagnostics {
                     Unavailable::Launch
                 );
             }
+            guard.timing.enter(Phase::Verify);
             let permit = Arc::clone(&self.launch_slot).try_acquire_owned()?;
             let audit = guard.clone();
             let current = tokio::task::spawn_blocking(move || {
@@ -827,6 +848,7 @@ impl Diagnostics {
         // A failed/cancelled/partially framed client is never reused. Taking
         // its owner out of the slot also makes dropping this future safe.
         let work = async {
+            guard.timing.enter(Phase::Route);
             let _lane = self.lane.lock().await;
 
             let batch = Arc::new(self.capture_batch(policy, changes, lang, &guard).await?);
@@ -836,6 +858,7 @@ impl Diagnostics {
             });
             let old = if has_baseline {
                 let mut old = self.activate(&guard, &batch.before, lang, epoch).await?;
+                guard.timing.enter(Phase::Baseline);
                 for (path, (before, after)) in batch.changes.targets() {
                     if let (Snapshot::Text(text), Snapshot::Text(_)) = (before, after) {
                         guard.check().await?;
@@ -861,6 +884,7 @@ impl Diagnostics {
                 Some(client) => client,
                 None => self.activate(&guard, &batch.after, lang, epoch).await?,
             };
+            guard.timing.enter(Phase::Edited);
             let mut left = budget.remaining;
             let report = summarize(
                 &mut client,
@@ -871,6 +895,7 @@ impl Diagnostics {
                 &mut left,
             )
             .await?;
+            guard.timing.enter(Phase::Verify);
             // The last compiler response is another asynchronous boundary.
             // Dynamic admission may have expired during that wait: recheck
             // before reopening any of the final source or header snapshots.
@@ -914,10 +939,10 @@ impl Diagnostics {
                 Ok(Err(error))=>match error.downcast_ref::<Unavailable>() {
                     Some(Unavailable::TrustRefused) => {self.discard_idle();Err(Unavailable::TrustRefused)},
                     Some(Unavailable::TrustUnknown) => {self.discard_idle();Err(Unavailable::TrustUnknown)},
-                    Some(reason) => Ok(unavailable(&reason.to_string())),
+                    Some(reason) => Ok(reason.report(&guard)),
                     None => Ok(unavailable("server, sandbox or file snapshot unavailable")),
                 },
-                Err(_)=>Ok(unavailable("language server timed out")),
+                Err(_)=>Ok(guard.timing.timeout_report()),
             }
         }
     }
@@ -951,6 +976,16 @@ enum Unavailable {
     Changed,
     TrustRefused,
     TrustUnknown,
+}
+
+impl Unavailable {
+    fn report(&self, guard: &Admission) -> String {
+        if matches!(self, Self::Timeout) {
+            guard.timing.timeout_report()
+        } else {
+            unavailable(&self.to_string())
+        }
+    }
 }
 
 impl std::fmt::Display for Unavailable {

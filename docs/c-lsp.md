@@ -86,4 +86,9 @@ lists are explicitly marked as samples: a partial baseline never yields a
 definitive new/cleared count. A missing server,
 unavailable sandbox, versionless/stale-only result, cancellation or five-second
 deadline leaves the successful edit in place and identifies unavailable feedback.
+On timeout, the report names the active phase and shows cumulative whole
+milliseconds for phases lasting at least 1 ms. On Linux, `peer-startup` includes
+private filesystem setup after launcher exec, loading the compiler, and its LSP
+handshake. Timings are best effort: if observation is busy, they are omitted
+rather than delaying the edit. No filenames, source or server output are recorded.
 No extra model call or explicit check command is run.

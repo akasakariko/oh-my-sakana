@@ -193,6 +193,7 @@ impl Registry {
         lang: Language,
         guard: &super::Admission,
     ) -> anyhow::Result<Status> {
+        guard.timing.enter(super::Phase::Package);
         guard.progress()?;
         let registry = Arc::clone(self);
         let token = guard.clone();
