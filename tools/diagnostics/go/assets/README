@@ -1,0 +1,2 @@
+The release builder embeds only the SDK's public package type-export data here.
+The generated pack is never read from the user's machine at run time.

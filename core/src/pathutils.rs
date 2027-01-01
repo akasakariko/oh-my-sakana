@@ -198,6 +198,26 @@ fn open_regular_nofollow(path: &Path, write: bool) -> io::Result<std::fs::File> 
     let root = anchor(path);
     let rel = path.strip_prefix(&root).unwrap_or(path);
     let (dir, leaf) = open_parent_nofollow(&root, rel, false)?;
+    open_regular_entry_nofollow(&dir, leaf, write)
+}
+
+/// Open the regular entry in an already pinned directory (for writer
+/// observations). The leaf is never followed, including if it is replaced.
+pub fn open_regular_entry_nofollow(
+    dir: &Dir,
+    leaf: &Path,
+    write: bool,
+) -> io::Result<std::fs::File> {
+    let mut components = leaf.components();
+    if !matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected one file entry",
+        ));
+    }
     let refused = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,

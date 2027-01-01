@@ -33,6 +33,10 @@ pub(super) enum Panel {
     SwarmRunStatus(Vec<String>),
     SwarmStatus(Vec<String>),
     SwarmGuide(Box<super::swarm_guide::Guide>),
+    DiagnosticInstall(
+        &'static super::diagnostic_install::Guide,
+        super::diagnostic_install::Page,
+    ),
     Side(super::btw::SidePanel),
     Rewind(super::rewind::Picker),
     /// `/status`, with the facts captured when the command ran.
@@ -101,15 +105,25 @@ impl Modal {
         self.top.set(self.top.get().saturating_add_signed(rows));
     }
 
-    pub(super) fn update_fits(&self, width: u16, room: u16) -> bool {
-        if !matches!(self.panel, Panel::Update { .. }) {
+    pub(super) fn offer_fits(&self, width: u16, room: u16) -> bool {
+        if !matches!(
+            self.panel,
+            Panel::Update { .. }
+                | Panel::DiagnosticInstall(_, super::diagnostic_install::Page::Offer)
+        ) {
             return true;
         }
         // Include the rule prefix and use wide ambiguous glyphs for the
         // separator/arrow. Never show an actionable row under a clipped tag.
         let heading = format!("─ {}", self.title());
+        let lines = self.lines(width, u16::MAX);
         unicode_width::UnicodeWidthStr::width_cjk(heading.as_str()) <= usize::from(width)
-            && self.lines(width, u16::MAX).len() <= usize::from(room)
+            && lines.len() <= usize::from(room)
+            && (matches!(self.panel, Panel::Update { .. })
+                || lines
+                    .iter()
+                    .skip(1)
+                    .all(|line| line.width() <= usize::from(width)))
     }
 
     fn title(&self) -> String {
@@ -117,6 +131,7 @@ impl Modal {
             Panel::Update { version, .. } => {
                 format!("OMS update: {} → {version}", crate::update::VERSION)
             }
+            Panel::DiagnosticInstall(guide, page) => guide.title(*page),
             Panel::Side(_) => "Side question".into(),
             Panel::Diff(_) => "Working tree diff".into(),
             Panel::Rewind(_) => "Rewind conversation".into(),
@@ -158,6 +173,7 @@ impl Modal {
                 .flat_map(|row| markdown::wrap_plain(row, width.max(1)))
                 .map(Line::from)
                 .collect(),
+            Panel::DiagnosticInstall(guide, page) => guide.lines(*page, width),
             Panel::Side(panel) => panel.lines(width),
             Panel::Usage(None) => quiet("Checking usage…"),
             // Core reports a provider without a quota API and a failed query
@@ -225,6 +241,19 @@ impl Modal {
             _ => None,
         };
         let (keys, top) = match choice {
+            None if matches!(
+                self.panel,
+                Panel::DiagnosticInstall(_, super::diagnostic_install::Page::Offer)
+            ) =>
+            {
+                (
+                    ui::hints(
+                        &[("F2", "View installation instructions"), ("esc", "Not now")],
+                        width,
+                    ),
+                    0,
+                )
+            }
             Some((selected, enter, esc)) => {
                 let mut hints = vec![("↑↓", "browse"), ("enter", enter), ("esc", esc)];
                 if matches!(&self.panel, Panel::Model(p) if p.is_model_step()) {

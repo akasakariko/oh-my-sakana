@@ -361,7 +361,19 @@ async fn write_file(args: crate::tools::tooldefs::ToolArgs) -> anyhow::Result<To
         .turn
         .as_ref()
         .and_then(|t| t.write_commit_capture.clone());
+    // Observe only this registered host writer; neither tool names nor a
+    // plugin's output can mint a committed receipt. Failure to observe is
+    // never a failure of the edit.
+    let observer = args.turn.as_ref().and_then(|t| t.lsp_edits.clone());
+    let pending = observer.as_ref().and_then(|o| {
+        let path = args.cwd.join(args.args.get("path")?.as_str()?).clean();
+        let text = args.args.get("content")?.as_str()?;
+        o.prepare(&path, &args.policy, text.as_bytes())
+    });
     let output = write_file_native(args).await?;
+    if let (Some(o), Some(pending)) = (observer, pending) {
+        o.committed(pending);
+    }
     #[cfg(test)]
     if let Some(capture) = capture {
         // A fresh per-dispatch cell cannot be overwritten.

@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use sakanacode_core::protocol::{Event, EventMsg, QueueMessageState, ToolInterruption};
-use sakanacode_core::session::client::EventDetails;
+use sakanacode_core::session::client::{EventDetails, LiveEventAnnotations};
 
 use super::op::{Finish, Operation, TurnState};
 use super::{usage, App, Block, LiveTool};
@@ -47,19 +47,19 @@ impl App {
     }
 
     pub(in crate::tui) fn on_core_event_with_details(&mut self, ev: Event, details: EventDetails) {
-        self.on_live_core_event(ev, details, None);
+        self.on_live_core_event(ev, details.into(), None);
     }
 
     pub(in crate::tui) fn on_live_core_event(
         &mut self,
         ev: Event,
-        details: EventDetails,
+        annotations: LiveEventAnnotations,
         observed_code: Option<i32>,
     ) {
         let EventDetails {
             interruption,
             shell_job_id,
-        } = details;
+        } = annotations.details;
         // The core counts a turn when the engine records the prompt, and no
         // event says so: ask on each event until it has.
         if !self.has_turns {
@@ -69,7 +69,9 @@ impl App {
         if matches!(ev.msg, EventMsg::TurnStarted)
             && matches!(
                 self.modal.as_ref().map(|m| &m.panel),
-                Some(super::modal::Panel::Update { .. })
+                Some(
+                    super::modal::Panel::Update { .. } | super::modal::Panel::DiagnosticInstall(..)
+                )
             )
         {
             self.modal = None;
@@ -247,11 +249,23 @@ impl App {
                     .turn_mut()
                     .and_then(|t| t.on_tool_end(&call_id, shell_job_id));
                 if let Some(lt) = done {
+                    if matches_active
+                        && interruption.is_none()
+                        && exit_code.is_none_or(|code| code == 0)
+                        && matches!(lt.tool.as_str(), "edit_file" | "write_file" | "apply_patch")
+                    {
+                        self.diagnostic_offers
+                            .queue(&self.session_id, annotations.diagnostic_servers_missing);
+                    }
                     if matches_active && self.advisor_watching() {
                         self.advisor_observe(&lt.tool, &lt.args, observed_code);
                     }
                     let status = CardStatus::settled(exit_code, interruption);
+                    let edit_receipt_end = (lt.tool == "edit_file" && status == CardStatus::Ok)
+                        .then(|| annotations.edit_file_receipt_end(&call_id, &lt.args, &output))
+                        .flatten();
                     self.commit(Block::Tool {
+                        edit_receipt_end,
                         tool: lt.tool,
                         args: lt.args,
                         output,

@@ -43,6 +43,13 @@ Use `oms --classic` to run inline instead, with native terminal search and text
 selection. In either mode, `/copy` copies the last reply. Over SSH or without a
 local clipboard tool, this uses OSC 52, which the terminal must allow.
 
+On supported Linux hosts, after a successful edit in a trusted workspace, OMS may offer installation
+instructions for a missing diagnostics server. Press `F2` to read the local
+guide or `Esc` for **Not now**. Typing and pasting go straight to your draft.
+The offer waits for an idle, empty composer and appears at most once per server
+in that interactive session. It never opens a website, installs software, or
+asks you to turn diagnostics on. Headless commands do not show the offer.
+
 When you approve a plan containing top-level numbered steps or Markdown task
 items, OMS shows a compact checklist. Numbered steps start pending. Explicit
 markers mean pending `[ ]`, active `[>]`, completed `[x]`, failed `[!]`, or

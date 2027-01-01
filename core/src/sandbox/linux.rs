@@ -23,6 +23,8 @@
 //! home as the workspace.
 
 mod bwrap;
+mod diagnostics;
+pub(super) use diagnostics::{command_for as diagnostic_command_for, installed_clang_resource_dir};
 mod landlock;
 mod seccomp;
 
