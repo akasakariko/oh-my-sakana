@@ -11,6 +11,7 @@ use crate::tui::app::App;
 use crate::tui::markdown::split_link;
 
 pub(in crate::tui) fn draw_fullscreen(app: &mut App, frame: &mut Frame<'_>) {
+    app.clear_advisor_visibility();
     let area = frame.area();
     let (width, height) = (area.width, area.height);
     if width == 0 || height == 0 {
@@ -53,6 +54,8 @@ pub(in crate::tui) fn draw_fullscreen(app: &mut App, frame: &mut Frame<'_>) {
         let layout = Rect::new(0, 0, width, tail_height);
         let mut tail = Buffer::empty(layout);
         let cursor = app.render_fullscreen_tail_into(&mut tail, layout, height);
+        // An offscreen tail is not proof that every command and approval cue was shown.
+        app.clear_advisor_visibility();
         let clipped = tail_height - height;
         let visible = &tail.content[usize::from(clipped) * usize::from(width)..];
         frame.buffer_mut().content.clone_from_slice(visible);

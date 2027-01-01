@@ -15,6 +15,8 @@ use std::process::Stdio;
 
 use tokio::process::Command;
 
+pub(crate) mod verification;
+
 use crate::policy::Policy;
 use crate::providers;
 
@@ -118,8 +120,21 @@ fn name(_policy: &Policy) -> anyhow::Result<String> {
 /// command and never returns, or fails, and the host must exit.
 pub fn enter() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
-    linux::enter(std::env::args_os())?;
+    linux::enter(std::env::args_os(), false)?;
     Ok(())
+}
+
+/// Call as the first action in main. True means the already-confined child
+/// finished; return successfully without entering normal application code.
+pub fn enter_or_finish() -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::enter(std::env::args_os(), true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(false)
+    }
 }
 
 /// `program` confined to `policy` and started in `cwd`; plain when `policy`
@@ -591,7 +606,7 @@ mod tests {
                 .unwrap_or(&line)
                 .split(|byte| *byte == 0);
             let args = args.map(|arg| std::ffi::OsString::from_vec(arg.to_vec()));
-            linux::enter(args).expect("the sandbox's inner step");
+            linux::enter(args, false).expect("the sandbox's inner step");
         }
         enter
     };

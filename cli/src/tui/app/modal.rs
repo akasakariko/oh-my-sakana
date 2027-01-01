@@ -37,6 +37,10 @@ pub(super) enum Panel {
         &'static super::diagnostic_install::Guide,
         super::diagnostic_install::Page,
     ),
+    AdvisorVerify(
+        u64,
+        sakanacode_core::session::advisor::verification::CheckCommand,
+    ),
     Side(super::btw::SidePanel),
     Rewind(super::rewind::Picker),
     /// `/status`, with the facts captured when the command ran.
@@ -65,6 +69,10 @@ pub(super) struct Modal {
     /// First body row shown. A `Cell` because the bound depends on the
     /// terminal size, which only painting knows.
     top: Cell<usize>,
+    pub(super) check_frame_complete: Cell<bool>,
+    pub(super) check_ready: Option<crate::tui::input::Paint>,
+    pub(super) queued_warning: bool,
+    pub(super) retry_ready: bool,
 }
 
 impl Modal {
@@ -73,6 +81,10 @@ impl Modal {
             panel,
             asked: Instant::now(),
             top: Cell::new(0),
+            check_frame_complete: Cell::new(false),
+            check_ready: None,
+            queued_warning: false,
+            retry_ready: false,
         }
     }
 
@@ -109,6 +121,7 @@ impl Modal {
         if !matches!(
             self.panel,
             Panel::Update { .. }
+                | Panel::AdvisorVerify(..)
                 | Panel::DiagnosticInstall(_, super::diagnostic_install::Page::Offer)
         ) {
             return true;
@@ -131,6 +144,7 @@ impl Modal {
             Panel::Update { version, .. } => {
                 format!("OMS update: {} → {version}", crate::update::VERSION)
             }
+            Panel::AdvisorVerify(id, _) => format!("Local verification #{id}"),
             Panel::DiagnosticInstall(guide, page) => guide.title(*page),
             Panel::Side(_) => "Side question".into(),
             Panel::Diff(_) => "Working tree diff".into(),
@@ -173,6 +187,22 @@ impl Modal {
                 .flat_map(|row| markdown::wrap_plain(row, width.max(1)))
                 .map(Line::from)
                 .collect(),
+            Panel::AdvisorVerify(_, command) => {
+                let notice = if self.queued_warning && self.retry_ready {
+                    "Queued F8 ignored. Retry F8."
+                } else if self.queued_warning {
+                    "Queued F8 ignored."
+                } else {
+                    "Only this command runs."
+                };
+                // Reserve a distinct row. The actionable title/command/Ready
+                // cue never changes when a reader acknowledges a stale key.
+                markdown::wrap_plain(command.as_str(), width.max(1))
+                    .into_iter()
+                    .map(Line::from)
+                    .chain(std::iter::once(Line::from(notice)))
+                    .collect()
+            }
             Panel::DiagnosticInstall(guide, page) => guide.lines(*page, width),
             Panel::Side(panel) => panel.lines(width),
             Panel::Usage(None) => quiet("Checking usage…"),
@@ -241,6 +271,23 @@ impl Modal {
             _ => None,
         };
         let (keys, top) = match choice {
+            None if matches!(self.panel, Panel::AdvisorVerify(..)) => (
+                ui::hints(
+                    &[
+                        (
+                            "F8",
+                            if self.check_ready.is_some() {
+                                "Ready: run this local check"
+                            } else {
+                                "wait to run this local check"
+                            },
+                        ),
+                        ("esc", "cancel"),
+                    ],
+                    width,
+                ),
+                0,
+            ),
             None if matches!(
                 self.panel,
                 Panel::DiagnosticInstall(_, super::diagnostic_install::Page::Offer)

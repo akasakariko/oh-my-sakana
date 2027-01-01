@@ -38,8 +38,14 @@ use crate::spawn::{self, ClientSettings};
 
 mod fixed_login;
 
-type ExplicitShell =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, Option<i32>)>> + Send>>;
+enum LocalCompletion {
+    Shell(Result<(String, Option<i32>)>),
+    Check(
+        Arc<()>,
+        Option<sakanacode_core::session::advisor::verification::CheckedExit>,
+    ),
+}
+type ExplicitShell = std::pin::Pin<Box<dyn std::future::Future<Output = LocalCompletion> + Send>>;
 
 /// Owns the terminal and the current conversation for the session loop.
 struct Runtime {
@@ -253,6 +259,7 @@ fn retires_swarm(request: &Request) -> bool {
         | Request::Edit(_)
         | Request::ShellJobs(_)
         | Request::ShellJobStatus(_)
+        | Request::AdvisorCheck(..)
         | Request::Advisor(_)
         | Request::ExplicitShell(_)
         | Request::SideQuestion(..)
@@ -758,7 +765,11 @@ impl Runtime {
     /// Paint either the borrowed alternate-screen overlay (tool view or swarm
     /// board) or one inline chat frame (unless a resize debounce holds repaints).
     async fn draw(&mut self) -> Result<()> {
+        self.app.sync_advisor_ready(&self.input);
         let wants_alt = self.app.tool_view_open() || self.app.swarm_board_open();
+        super::terminal::advisor_focus(
+            self.fullscreen.is_some() && !wants_alt && self.app.is_advisor_offer(),
+        )?;
         match (wants_alt, self.alt.is_some()) {
             (true, false) => {
                 self.app.cancel_auto_copy().await?;
@@ -782,6 +793,8 @@ impl Runtime {
             Some(alt) => {
                 // The startup offer is not visible on the alternate screen.
                 self.painted_update = None;
+                self.app.mark_advisor_frame(None, 0);
+                self.input.set_offer(None);
                 let app = &mut self.app;
                 let editing_correction = app.editing_swarm_correction();
                 let mut correction_size = None;
@@ -842,6 +855,8 @@ impl Runtime {
         self.parked_classic_board = None;
         self.repaint_fullscreen = true;
         self.painted_update = None;
+        self.app.mark_advisor_frame(None, 0);
+        self.input.set_offer(None);
     }
 
     /// One chat frame, unless a resize debounce is holding repaints.
@@ -873,6 +888,16 @@ impl Runtime {
                     )?;
                     self.size
                 };
+                self.app.mark_advisor_frame(
+                    self.fullscreen
+                        .as_ref()
+                        .filter(|_| self.app.is_advisor_offer())
+                        .and_then(|_| {
+                            super::terminal::advisor_tty_size().filter(|actual| *actual == size)
+                        }),
+                    self.input.watermark(),
+                );
+                self.input.set_offer(self.app.advisor_paint_key());
                 self.painted_update = self
                     .app
                     .update_selection()
@@ -891,7 +916,7 @@ impl Runtime {
 
     /// Input accumulated while the command owned the terminal cannot
     /// authorize sharing or become an ordinary draft on settlement.
-    fn discard_explicit_shell_input(&mut self) -> bool {
+    fn discard_explicit_shell_input(&mut self, verifier: bool) -> bool {
         self.input.pause();
         let mut cancel = false;
         while let Ok(event) = self.term_rx.try_recv() {
@@ -905,7 +930,10 @@ impl Runtime {
         for _ in 0..MAX_BACKEND_EVENTS {
             match crossterm::event::poll(Duration::ZERO) {
                 Ok(false) => {
-                    drained = true;
+                    // poll() only looks for completed Events. Before allowing
+                    // an automatic side request, also rule out partial input
+                    // and any unread cancellation in the parked source.
+                    drained = !verifier || crossterm::event::oms_clean_input_boundary();
                     break;
                 }
                 Ok(true) => match crossterm::event::read() {
@@ -932,7 +960,7 @@ impl Runtime {
         if !self.app.waiting_for_side_answer() {
             self.side_request = None;
         }
-        let tick_active = self.app.needs_tick();
+        let tick_active = self.app.needs_tick() || self.app.is_advisor_offer();
         let bg_poll = self.app.needs_background_poll();
         let mcp_until = self.mcp_status_watch.deadline(
             self.alt.is_none() && self.app.mcp_status_open() && self.convo.mcp_has_profile(),
@@ -948,11 +976,13 @@ impl Runtime {
             () = self.app.finish_auto_copy(), if copy_active => {},
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
+                    if self.resize_hold.is_some() || matches!(ev, CtEvent::Resize(..)) { self.app.mark_advisor_frame(None, 0);
+                self.input.set_offer(None); }
                     if self.explicit_shell.is_some() && !matches!(ev, CtEvent::Resize(..)) {
                         if explicit_shell_cancel_key(&ev) {
                             self.explicit_shell = None;
-                            self.discard_explicit_shell_input();
-                            self.app.shell_cancelled();
+                            self.discard_explicit_shell_input(false);
+                            if !self.app.cancel_advisor_check() { self.app.shell_cancelled(); }
                         }
                         return Flow::Continue;
                     }
@@ -985,7 +1015,9 @@ impl Runtime {
                         self.resize_hold.is_some(),
                         read_size,
                     ) {
-                        self.app.on_received_input(ev, read_size, &self.input, &self.term_rx);
+                        if self.app.is_advisor_offer() {
+                            self.app.on_received_input(ev, super::terminal::advisor_tty_size, &self.input, &self.term_rx);
+                        } else { self.app.on_received_input(ev, read_size, &self.input, &self.term_rx); }
                     }
                 }
                 None => return Flow::Quit, // input thread ended
@@ -1022,11 +1054,14 @@ impl Runtime {
             result = async { self.explicit_shell.as_mut().expect("guarded").await },
                 if self.explicit_shell.is_some() => {
                 self.explicit_shell = None;
-                if self.discard_explicit_shell_input() {
-                    self.app.shell_cancelled();
+                if self.discard_explicit_shell_input(matches!(&result, LocalCompletion::Check(..))) {
+                    if !self.app.cancel_advisor_check() { self.app.shell_cancelled(); }
                     self.app.note("· The runner settled at cancellation; no result was shared.".into());
                 } else {
-                    self.app.shell_result(result);
+                    match result {
+                        LocalCompletion::Shell(result) => self.app.shell_result(result),
+                        LocalCompletion::Check(ticket, receipt) => self.app.finish_advisor_check(&ticket, receipt),
+                    }
                 }
             },
             answer = async { self.side_request.as_mut().expect("guarded").await },
@@ -1252,12 +1287,26 @@ impl Runtime {
         self.app.cancel_auto_copy().await?;
         // This local action does not retire an unrelated background run.
         // Confirm the live runtime can accept it before consuming the draft.
+        if let Request::AdvisorCheck(serial, command) = request {
+            let available = self.fullscreen.is_some()
+                && self.explicit_shell.is_none()
+                && self.swarm_handle.is_none();
+            if let Some(ticket) = self.app.begin_advisor_check(serial, &command, available) {
+                let run = self.convo.explicit_verification(command);
+                self.explicit_shell = Some(Box::pin(async move {
+                    LocalCompletion::Check(ticket, run.await.ok())
+                }));
+            }
+            return Ok(());
+        }
         if let Request::ExplicitShell(command) = request {
             let available = self.fullscreen.is_some()
                 && self.explicit_shell.is_none()
                 && self.swarm_handle.is_none();
             if self.app.admit_explicit_shell(&command, available) {
-                self.explicit_shell = Some(Box::pin(self.convo.explicit_shell(command)));
+                let job = self.convo.explicit_shell(command);
+                self.explicit_shell =
+                    Some(Box::pin(async move { LocalCompletion::Shell(job.await) }));
                 self.app
                     .note("· Running local command. Esc or Ctrl+C stops it.".into());
             }
@@ -1348,7 +1397,7 @@ impl Runtime {
                     }
                 }
             }
-            Request::ExplicitShell(_) => unreachable!("handled above"),
+            Request::AdvisorCheck(..) | Request::ExplicitShell(_) => unreachable!("handled above"),
             Request::SideQuestion(question, activity) => {
                 // A main event (e.g. a plan decision) can supersede the panel
                 // while we drain events. Never start an invisible request.

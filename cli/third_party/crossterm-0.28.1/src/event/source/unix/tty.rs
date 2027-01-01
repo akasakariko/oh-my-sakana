@@ -99,6 +99,13 @@ fn read_complete(fd: &FileDesc, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 impl EventSource for UnixInternalEventSource {
+    fn clean_input_boundary(&self) -> bool {
+        self.parser.buffer.is_empty()
+            && self.parser.internal_events.is_empty()
+            && super::terminal_input_empty(self.tty.raw_fd())
+    }
+
+
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
         let timeout = PollTimeout::new(timeout);
 

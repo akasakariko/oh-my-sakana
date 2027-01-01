@@ -22,3 +22,20 @@ fn ordinary_advisor_rejects_recursion_and_limits_actual_requests() {
         .expect("start isolated advisor limits fixture");
     assert!(result.success(), "advisor limits fixture: {result}");
 }
+
+#[cfg(unix)]
+#[test]
+fn ordinary_advisor_uses_verified_child_exits() {
+    let result = std::process::Command::new("python3")
+        .args(["-B", "-u"])
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/advisor_verification.py"))
+        .arg(env!("CARGO_BIN_EXE_oms"))
+        .args(match std::env::consts::OS {
+            "linux" => &[][..],
+            "macos" => &["--macos-product-gates"][..],
+            _ => &["--unavailable-host-negative"][..],
+        })
+        .status()
+        .expect("run isolated advisor verification fixture");
+    assert!(result.success(), "advisor verification fixture: {result}");
+}

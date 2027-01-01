@@ -1,5 +1,7 @@
 //! Local controls for an ephemeral, tool-free reviewer. No file discovery,
 //! transcript scraping, shell output or advisor output enters a review packet.
+mod automatic;
+
 use sakanacode_core::{
     providers,
     session::advisor::{Packet, ReviewResult, CALL_LIMIT, DIFF_BYTES, EVIDENCE_BYTES, TASK_BYTES},
@@ -7,7 +9,7 @@ use sakanacode_core::{
 
 use super::{App, Request};
 
-const HELP: &str = "Stage /advisor task TEXT, optionally /advisor diff HUNK and /advisor evidence TEXT. Then /advisor review (one provider call). /advisor model PROVIDER/MODEL selects a reviewer. /advisor watch COMMAND asks once whether to review after two matching nonzero shell reports; never auto-sends. /advisor unwatch, off, on, status.";
+const HELP: &str = "Stage /advisor task TEXT, optionally /advisor diff HUNK and /advisor evidence TEXT. Then /advisor review (one provider call). /advisor model PROVIDER/MODEL selects a reviewer. /advisor watch COMMAND asks once whether to review after two matching nonzero shell reports; never auto-sends. /advisor auto PROGRAM [args] arms one review after two failures from /advisor check; unwatch, off, on, status.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Route {
@@ -25,6 +27,13 @@ pub(super) struct Advisor {
     reviewer: Option<String>,
     pending: Option<Route>,
     watch: Option<(String, Option<i32>)>,
+    automatic: Option<automatic::Armed>,
+    serial: u64,
+    approved: Option<u64>,
+    pub(super) painted: Option<(u64, (u16, u16))>,
+    pub(super) painted_phase: Option<crate::tui::input::Offer>,
+    pub(super) input_floor: Option<(u64, std::time::Instant)>,
+    pub(super) checking: Option<std::sync::Arc<()>>,
 }
 
 impl Advisor {
@@ -32,6 +41,7 @@ impl Advisor {
         *self = Self {
             disabled: self.disabled,
             calls: self.calls,
+            serial: self.serial,
             ..Self::default()
         };
     }
@@ -39,6 +49,12 @@ impl Advisor {
     fn changed(&mut self) {
         self.pending = None;
         self.watch = None;
+        self.automatic = None;
+        self.approved = None;
+        self.painted = None;
+        self.input_floor = None;
+        self.painted_phase = None;
+        self.checking = None;
     }
 
     fn spent(&self) -> bool {
@@ -162,6 +178,11 @@ impl App {
             self.note("Advisor unavailable. Check /login and /advisor model; nothing sent.".into());
             return;
         };
+        // A manual request and an automatic request share one admission path.
+        // Do not leave an arm behind a pending manual consent dialog.
+        self.advisor.automatic = None;
+        self.advisor.approved = None;
+        self.advisor.painted = None;
         let cross = route.source != route.target;
         if cross && share.is_none() {
             self.note(format!("Cross-provider review needs consent. One call sends ONLY your staged task, diff and evidence to {}. /advisor share {} or /advisor deny.",route.model,route.model));
@@ -178,8 +199,7 @@ impl App {
             );
             return;
         }
-        self.advisor.pending = None;
-        self.advisor.watch = None;
+        self.advisor.changed();
         self.advisor.calls += 1;
         self.advisor.running = true;
         self.note(format!(
@@ -213,8 +233,9 @@ impl App {
                 } else {
                     "off"
                 };
+                let auto = self.automatic_unavailable().unwrap_or(if self.advisor.automatic.is_some() { "armed" } else { "off" });
                 let model = self.advisor.reviewer.as_deref().unwrap_or(&self.model);
-                self.note(format!("Advisor: {state}; {running}; reviewer {model}; attempts {}/{CALL_LIMIT}; automatic trigger {watch}.\n{HELP}",self.advisor.calls));
+                self.note(format!("Advisor: {state}; {running}; reviewer {model}; attempts {}/{CALL_LIMIT}; local reminder {watch}; verified automatic review {auto}.\n{HELP}",self.advisor.calls));
             }
             "off" => {
                 let in_flight = self.advisor.running;
@@ -238,7 +259,7 @@ impl App {
             }
             "deny" | "unwatch" => {
                 self.advisor.changed();
-                self.note("Nothing shared by this action; pending consent and local reminder cleared.".into());
+                self.note("Nothing shared by this action; pending consent and both triggers cleared.".into());
             }
             "task" | "diff" | "evidence" => {
                 self.advisor.changed();
@@ -288,6 +309,8 @@ impl App {
                 self.advisor.watch = Some((value.to_string(), None));
                 self.note("Watching locally. Two matching nonzero shell reports can suggest a review once; nothing is sent automatically.".into());
             }
+            "auto" => self.arm_advisor(value),
+            "check" if value.is_empty() => self.request_advisor_check(),
             "review" if value.is_empty() => self.advisor_send(None),
             "share" if !value.is_empty() => self.advisor_send(Some(value)),
             _ => self.note(HELP.into()),
@@ -304,6 +327,36 @@ mod tests {
         match app.transcript.blocks().last().unwrap() {
             Block::Raw(s) => s,
             _ => panic!("expected a local note"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_automatic_commands_never_dispatch_or_change_the_active_model() {
+        use crate::cli::PermissionMode::{FullAccess, ReadOnly, WorkspaceWrite};
+        for mode in [ReadOnly, WorkspaceWrite, FullAccess] {
+            let mut app = mk();
+            app.set_fullscreen(true);
+            app.mode = mode;
+            let original = app.model.clone();
+            app.advisor_command("task investigate");
+            app.advisor_command("watch cargo test");
+            for command in ["auto cargo test", "check", "status"] {
+                app.advisor_command(command);
+                assert!(last(&app).contains("unavailable on Windows"));
+                assert!(
+                    app.take_request().is_none(),
+                    "verifier/advisor cannot be dispatched"
+                );
+                assert!(!app.is_advisor_offer() && app.advisor.automatic.is_none());
+                assert!(app.advisor.checking.is_none());
+                assert_eq!(app.advisor.calls, 0);
+                assert_eq!(
+                    app.advisor.watch.as_ref().map(|w| w.0.as_str()),
+                    Some("cargo test")
+                );
+                assert_eq!(app.model, original);
+            }
         }
     }
 

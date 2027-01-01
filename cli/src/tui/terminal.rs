@@ -365,6 +365,7 @@ struct ScreenModes {
     keyboard: Option<KeyboardScreen>,
     mouse_enabled: bool,
     approval_focus: bool,
+    advisor_focus: bool,
 }
 
 static MODES: std::sync::Mutex<ScreenModes> = std::sync::Mutex::new(ScreenModes {
@@ -372,6 +373,7 @@ static MODES: std::sync::Mutex<ScreenModes> = std::sync::Mutex::new(ScreenModes 
     keyboard: None,
     mouse_enabled: false,
     approval_focus: false,
+    advisor_focus: false,
 });
 
 fn with_modes<T>(f: impl FnOnce(&mut ScreenModes) -> T) -> Option<T> {
@@ -389,6 +391,119 @@ fn with_modes<T>(f: impl FnOnce(&mut ScreenModes) -> T) -> Option<T> {
 fn enter_alt_screen(stdout: &mut impl Write) -> io::Result<()> {
     with_modes(|m| m.enter_alt(stdout, AlternateScreen::Picker))
         .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
+}
+
+/// The ordinary renderer uses the same representable linear cell indexes
+/// as native approval, but has its own layout (including a 40-column pane).
+pub(super) fn acceptable_advisor_size((width, height): (u16, u16)) -> bool {
+    width != 0
+        && height != 0
+        && width <= ApprovalViewport::MAX_WIDTH
+        && height <= ApprovalViewport::MAX_HEIGHT
+        && usize::from(width) * usize::from(height) <= ApprovalViewport::MAX_CELLS
+}
+
+/// Approving a local command binds the actual input and output surfaces,
+/// not the controlling terminal or environment of a potentially split session.
+pub(super) fn advisor_tty_size() -> Option<(u16, u16)> {
+    #[cfg(unix)]
+    {
+        measured_advisor_tty(libc::STDIN_FILENO, libc::STDOUT_FILENO)
+            .filter(|s| acceptable_advisor_size(*s))
+    }
+    #[cfg(not(unix))]
+    {
+        // Native Windows process handles are not proof that the foreground
+        // Console displayed the exact prompt written to inherited stdout.
+        None
+    }
+}
+
+/// A multiplexed PTY master can have the same device and inode as another
+/// unrelated master. Only accept a proven per-terminal kernel slave vnode.
+#[cfg(target_os = "linux")]
+fn verification_slave(fd: libc::c_int, _stat: &libc::stat) -> bool {
+    // devpts contains Unix98 slave nodes and its master clone node (ptmx).
+    // The kernel implements TIOCGPTN only on the master. An unexpected ioctl
+    // error is not positive evidence of a slave. Never admit alias /dev/tty.
+    unsafe {
+        let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        let mut index: libc::c_uint = 0;
+        libc::fstatfs(fd, fs.as_mut_ptr()) == 0
+            && fs.assume_init().f_type == libc::DEVPTS_SUPER_MAGIC
+            && libc::ioctl(fd, libc::TIOCGPTN, &raw mut index) == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTTY)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verification_slave(fd: libc::c_int, stat: &libc::stat) -> bool {
+    // XNU creates its unique ptsd slave as /dev/ttys%03d on devfs. Confirm
+    // the returned canonical name refers back to the same open vnode; never
+    // infer identity from the name of the master or from equal geometry.
+    use std::ffi::CStr;
+    unsafe {
+        let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if libc::fstatfs(fd, fs.as_mut_ptr()) != 0
+            || CStr::from_ptr(fs.assume_init().f_fstypename.as_ptr()).to_bytes() != b"devfs"
+        {
+            return false;
+        }
+        let mut name = [0; libc::PATH_MAX as usize];
+        if libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) != 0 {
+            return false;
+        }
+        let Some(number) = CStr::from_ptr(name.as_ptr())
+            .to_bytes()
+            .strip_prefix(b"/dev/ttys")
+        else {
+            return false;
+        };
+        if number.len() < 3 || !number.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        let mut node = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if libc::lstat(name.as_ptr(), node.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let node = node.assume_init();
+        node.st_mode & libc::S_IFMT == libc::S_IFCHR
+            && (node.st_dev, node.st_ino, node.st_rdev) == (stat.st_dev, stat.st_ino, stat.st_rdev)
+    }
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn verification_slave(_: libc::c_int, _: &libc::stat) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn measured_advisor_tty(input: libc::c_int, output: libc::c_int) -> Option<(u16, u16)> {
+    // SAFETY: fstat/ioctl write to initialized-by-kernel buffers of the exact
+    // native types. Both descriptors must be real, matching character ttys.
+    unsafe {
+        if libc::isatty(input) != 1 || libc::isatty(output) != 1 {
+            return None;
+        }
+        let mut a = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let mut b = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if libc::fstat(input, a.as_mut_ptr()) != 0 || libc::fstat(output, b.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let (a, b) = (a.assume_init(), b.assume_init());
+        if (a.st_dev, a.st_ino, a.st_rdev) != (b.st_dev, b.st_ino, b.st_rdev)
+            || a.st_mode & libc::S_IFMT != libc::S_IFCHR
+            || !verification_slave(input, &a)
+            || !verification_slave(output, &b)
+        {
+            return None;
+        }
+        let mut ws = std::mem::MaybeUninit::<libc::winsize>::uninit();
+        if libc::ioctl(output, libc::TIOCGWINSZ, ws.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let ws = ws.assume_init();
+        (ws.ws_col != 0 && ws.ws_row != 0).then_some((ws.ws_col, ws.ws_row))
+    }
 }
 
 /// Unlike Unix terminal::size(), do not fall back to tput/environment values:
@@ -440,7 +555,36 @@ fn set_mouse_capture(stdout: &mut impl Write, enable: bool) -> io::Result<()> {
     }
 }
 
+/// Ask supporting terminals for focus events only while the ordinary
+/// verification offer owns the screen. Not proof of physical focus.
+pub(super) fn advisor_focus(wanted: bool) -> io::Result<()> {
+    with_modes(|m| m.set_advisor_focus(&mut io::stdout(), wanted))
+        .ok_or_else(|| io::Error::other("terminal focus ownership is unavailable"))?
+}
+
 impl ScreenModes {
+    fn set_advisor_focus(&mut self, stdout: &mut impl Write, wanted: bool) -> io::Result<()> {
+        if wanted == self.advisor_focus {
+            return Ok(());
+        }
+        if wanted {
+            if self.alt != Some(AlternateScreen::Session) || self.approval_focus {
+                return Err(io::Error::other(
+                    "verification requires the ordinary full screen",
+                ));
+            }
+            // Even a late flush error can have enabled terminal focus reporting.
+            self.advisor_focus = true;
+            execute!(stdout, EnableFocusChange)?;
+        } else {
+            if !self.approval_focus {
+                execute!(stdout, DisableFocusChange)?;
+            }
+            self.advisor_focus = false;
+        }
+        Ok(())
+    }
+
     fn start_session(&mut self, stdout: &mut impl Write, fullscreen: bool) -> io::Result<()> {
         if fullscreen {
             self.enter_alt(stdout, AlternateScreen::Session)?;
@@ -464,6 +608,7 @@ impl ScreenModes {
     }
 
     fn enter_modal(&mut self, stdout: &mut impl Write) -> io::Result<ModalScreen> {
+        self.set_advisor_focus(stdout, false)?;
         match self.alt {
             Some(AlternateScreen::Session) => {
                 if let Err(error) = self.disable_mouse(stdout) {
@@ -618,6 +763,7 @@ impl ScreenModes {
     }
 
     fn restore(&mut self, stdout: &mut impl Write) {
+        let _ = self.set_advisor_focus(stdout, false);
         let _ = self.disable_approval_focus(stdout);
         let _ = self.disable_mouse(stdout);
         let on_main = self.leave_alt(stdout);
@@ -947,6 +1093,83 @@ mod tests {
         ] {
             assert_eq!(measured_board_size(missing), None);
         }
+    }
+
+    #[test]
+    fn advisor_geometry_fits_the_renderers_cell_indexes_without_requiring_wide_layout() {
+        assert!(acceptable_advisor_size((40, 34)));
+        assert!(acceptable_advisor_size((257, 255))); // 65,535 cells
+        for size in [
+            (256, 256),
+            (512, 160),
+            (0, 40),
+            (40, 0),
+            (513, 20),
+            (180, 257),
+        ] {
+            assert!(!acceptable_advisor_size(size));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn advisor_requires_the_same_real_input_and_output_tty() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        fn pair() -> (OwnedFd, OwnedFd) {
+            let (mut master, mut slave) = (-1, -1);
+            let size = libc::winsize {
+                ws_row: 31,
+                ws_col: 91,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: openpty initializes both new owned fds on success.
+            unsafe {
+                assert_eq!(
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut()
+                    ),
+                    0
+                );
+                assert_eq!(libc::ioctl(slave, libc::TIOCSWINSZ, &raw const size), 0);
+                (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+            }
+        }
+        let (m1, a) = pair();
+        let (m2, b) = pair();
+        assert_eq!(measured_advisor_tty(m1.as_raw_fd(), m1.as_raw_fd()), None);
+        assert_eq!(measured_advisor_tty(m1.as_raw_fd(), m2.as_raw_fd()), None);
+        let same = a.try_clone().unwrap();
+        assert_eq!(
+            measured_advisor_tty(a.as_raw_fd(), same.as_raw_fd()),
+            Some((91, 31))
+        );
+        assert_eq!(
+            measured_advisor_tty(a.as_raw_fd(), a.as_raw_fd()),
+            Some((91, 31))
+        );
+        assert_eq!(measured_advisor_tty(a.as_raw_fd(), b.as_raw_fd()), None);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(measured_advisor_tty(file.as_raw_fd(), a.as_raw_fd()), None);
+        assert_eq!(measured_advisor_tty(a.as_raw_fd(), file.as_raw_fd()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_advisor_temporarily_requests_and_resets_focus_reporting() {
+        let mut modes = ScreenModes::default();
+        let mut out = Vec::new();
+        modes.start_session(&mut out, true).unwrap();
+        assert!(!String::from_utf8_lossy(&out).contains("?1004"));
+        modes.set_advisor_focus(&mut out, true).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("?1004h"));
+        modes.set_advisor_focus(&mut out, false).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("?1004l"));
+        assert!(!modes.advisor_focus);
     }
 
     #[cfg(unix)]

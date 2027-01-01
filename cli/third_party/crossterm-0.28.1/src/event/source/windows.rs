@@ -41,6 +41,12 @@ impl WindowsEventSource {
 }
 
 impl EventSource for WindowsEventSource {
+    fn clean_input_boundary(&self) -> bool {
+        self.surrogate_buffer.is_none()
+            && matches!(self.console.number_of_console_input_events(), Ok(0))
+    }
+
+
     fn try_read(&mut self, timeout: Option<Duration>) -> std::io::Result<Option<InternalEvent>> {
         let poll_timeout = PollTimeout::new(timeout);
 

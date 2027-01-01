@@ -610,6 +610,42 @@ mod tests {
             "a session switch is not permission to repeat the offer"
         );
     }
+    #[tokio::test]
+    async fn diagnostic_input_never_accepts_a_replaced_advisor_offer() {
+        use sakanacode_core::session::advisor::verification::CheckCommand;
+        let mut app = mk();
+        for dismissal in [KeyCode::Esc, KeyCode::F(8)] {
+            app.modal = Some(Modal::new(Panel::AdvisorVerify(
+                10,
+                CheckCommand::parse("cargo test").unwrap(),
+            )));
+            app.modal.as_ref().unwrap().check_frame_complete.set(true);
+            app.mark_advisor_frame(Some(SIZE), 0);
+            // Even an externally replaced frame cannot leave latent consent.
+            app.modal = Some(Modal::new(Panel::DiagnosticInstall(
+                &GUIDES[0],
+                Page::Offer,
+            )));
+            app.on_term_event_with_size(k(dismissal), || Some(SIZE));
+            app.on_term_event_with_size(k(KeyCode::F(8)), || Some(SIZE));
+            assert!(app.take_request().is_none());
+        }
+        app.modal = Some(Modal::new(Panel::AdvisorVerify(
+            11,
+            CheckCommand::parse("cargo test").unwrap(),
+        )));
+        let id = app.session_id.clone();
+        let missing = ["ty"].into_iter().collect();
+        app.diagnostic_offers.queue(&id, missing);
+        app.present_diagnostic_offer(SIZE);
+        assert!(matches!(
+            app.modal.as_ref().map(|m| &m.panel),
+            Some(Panel::AdvisorVerify(11, _))
+        ));
+        app.on_term_event_with_size(k(KeyCode::Esc), || Some(SIZE));
+        app.present_diagnostic_offer(SIZE);
+        assert_eq!(page(&app), Some(Page::Offer));
+    }
 }
 
 #[cfg(all(test, not(target_os = "linux")))]

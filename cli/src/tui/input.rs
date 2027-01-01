@@ -29,15 +29,23 @@ pub(super) struct InputHandle {
 /// trailing record; an evicted origin is *never* permission to deduplicate.
 #[derive(Default)]
 struct PasteOrigins {
+    offer: Option<Offer>,
+    generation: u64,
+    ready: Option<u64>,
     bracketed: u128,
     sent: u64,
     last_chat: u64,
+    last_confirm: Option<(u64, Instant, Option<u64>)>,
 }
+
+pub(super) type Paint = (u64, (u16, u16));
+pub(super) type Offer = (Paint, bool); // false: disclosure; true: final Ready frame
 
 #[derive(Default)]
 pub(super) struct InputBoundary {
     pub(super) bracketed: bool,
     pub(super) missed_input: bool,
+    pub(super) verified_at: Option<(u64, Instant, Option<u64>)>,
 }
 
 impl PasteOrigins {
@@ -46,11 +54,17 @@ impl PasteOrigins {
         tx: &mpsc::UnboundedSender<CtEvent>,
         event: CtEvent,
         bracketed: bool,
+        read_at: Instant,
+        epoch: Option<u64>,
     ) -> Result<(), mpsc::error::SendError<CtEvent>> {
         let mut record = record.lock().unwrap_or_else(|e| e.into_inner());
+        let confirm = matches!(&event, CtEvent::Key(k) if k.code == KeyCode::F(8) && k.kind == KeyEventKind::Press && k.modifiers.is_empty());
         tx.send(event)?;
         record.bracketed = (record.bracketed << 1) | u128::from(bracketed);
         record.sent = record.sent.wrapping_add(1);
+        if confirm {
+            record.last_confirm = Some((record.sent, read_at, epoch));
+        }
         Ok(())
     }
 
@@ -58,6 +72,7 @@ impl PasteOrigins {
         let sequence = self.sent.wrapping_sub(later_events as u64);
         let previous = std::mem::replace(&mut self.last_chat, sequence);
         InputBoundary {
+            verified_at: self.last_confirm.filter(|(id, _, _)| *id == sequence),
             bracketed: later_events < u128::BITS as usize
                 && (self.bracketed >> later_events) & 1 != 0,
             // Borrowed screens use the same raw queue but do not dispatch into
@@ -86,13 +101,81 @@ impl Drop for AliveGuard {
 }
 
 impl InputHandle {
+    #[cfg(test)]
     pub(super) fn enqueue_fullscreen(
         &self,
         tx: &mpsc::UnboundedSender<CtEvent>,
         event: CtEvent,
         bracketed: bool,
     ) -> Result<(), mpsc::error::SendError<CtEvent>> {
-        PasteOrigins::enqueue(&self.origins, tx, event, bracketed)
+        let epoch = self.read_epoch(|| true);
+        PasteOrigins::enqueue(&self.origins, tx, event, bracketed, Instant::now(), epoch)
+    }
+
+    #[cfg(test)]
+    pub(super) fn enqueue_captured(
+        &self,
+        tx: &mpsc::UnboundedSender<CtEvent>,
+        ev: CtEvent,
+        epoch: Option<u64>,
+    ) -> Result<(), mpsc::error::SendError<CtEvent>> {
+        PasteOrigins::enqueue(&self.origins, tx, ev, false, Instant::now(), epoch)
+    }
+
+    /// Called after the actual first full command disclosure finishes flushing.
+    /// Each new or re-exposed offer gets a different generation.
+    pub(super) fn set_offer(&self, offer: Option<Offer>) {
+        let mut r = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        if r.offer != offer {
+            r.ready = None;
+            r.offer = None;
+            if let Some(next) = r.generation.checked_add(1) {
+                r.generation = next;
+                r.offer = offer;
+            }
+        }
+    }
+
+    /// Only the reader calls this in production, before polling or reading
+    /// ANY part of a burst. poll() itself caches decoded keys. A new offer
+    /// cannot stamp input until the reader has observed the underlying
+    /// crossterm event backlog empty *after* that offer's completed paint.
+    /// Cached events are still delivered normally, just without authority.
+    pub(super) fn read_epoch(&self, empty: impl FnOnce() -> bool) -> Option<u64> {
+        let (id, ready) = {
+            let r = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+            r.offer?;
+            (r.generation, r.ready)
+        };
+        if ready == Some(id) {
+            return ready;
+        }
+        if !empty() {
+            return None;
+        }
+        let mut r = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        if r.offer.is_some() && r.generation == id {
+            r.ready = Some(id);
+            return r.ready;
+        }
+        None
+    }
+
+    pub(super) fn current_offer(&self) -> Option<Offer> {
+        self.origins.lock().unwrap_or_else(|e| e.into_inner()).offer
+    }
+
+    pub(super) fn ready_for(&self, key: Option<Offer>) -> Option<u64> {
+        let r = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        if key.is_some() && key == r.offer {
+            r.ready
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn watermark(&self) -> u64 {
+        self.origins.lock().unwrap_or_else(|e| e.into_inner()).sent
     }
 
     /// Call immediately after the sole receiver pops this event, before its
@@ -107,6 +190,7 @@ impl InputHandle {
     ///
     /// Blocks for at most [`IDLE_POLL`] while the current poll cycle finishes.
     pub(super) fn pause(&self) {
+        self.set_offer(None);
         let (lock, cvar) = &*self.state;
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         s.want_pause = true;
@@ -171,11 +255,15 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
                     cvar.notify_all();
                 }
             }
+            let epoch = writer.read_epoch(event::oms_clean_input_boundary);
             match event::poll(IDLE_POLL) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(_) => break,
             }
+            // Stamp before the first physical read, not after regrouping/enqueue: a
+            // prefetched F8 must not authorize a subsequently painted offer.
+            let read_at = Instant::now();
             let Ok(ev) = event::read() else {
                 break;
             };
@@ -225,7 +313,14 @@ pub(super) fn spawn_thread(tx: mpsc::UnboundedSender<CtEvent>, fullscreen: bool)
                     }
                 }
                 let sent = if fullscreen {
-                    writer.enqueue_fullscreen(&tx, ev, bracketed_tail && i == last)
+                    PasteOrigins::enqueue(
+                        &writer.origins,
+                        &tx,
+                        ev,
+                        bracketed_tail && i == last,
+                        read_at,
+                        epoch,
+                    )
                 } else {
                     tx.send(ev)
                 };
@@ -333,6 +428,52 @@ mod tests {
     /// A paragraph and the blank line after it: the second Enter is what
     /// shows it was pasted, so neither submits.
     #[test]
+    fn cached_before_paint_and_partially_decoded_input_cannot_acquire_the_new_epoch() {
+        let input = InputHandle::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let offer = Some(((1, (80, 24)), false));
+        // Backend poll already cached F8 before the UI thread completed paint.
+        let cached_epoch = input.read_epoch(|| panic!("no active offer"));
+        input.set_offer(offer);
+        assert!(
+            input.read_epoch(|| false).is_none(),
+            "cached F8 or partial decoder is not a boundary"
+        );
+        PasteOrigins::enqueue(
+            &input.origins,
+            &tx,
+            key(KeyCode::F(8)),
+            false,
+            Instant::now(),
+            cached_epoch,
+        )
+        .unwrap();
+        rx.try_recv().unwrap();
+        assert_eq!(input.received_input(&rx).verified_at.unwrap().2, None);
+        // Confirmed source empty after paint. Only a subsequent acquisition owns this generation.
+        let epoch = input.read_epoch(|| true);
+        assert!(epoch.is_some() && epoch == input.ready_for(offer));
+        PasteOrigins::enqueue(
+            &input.origins,
+            &tx,
+            key(KeyCode::F(8)),
+            false,
+            Instant::now(),
+            epoch,
+        )
+        .unwrap();
+        rx.try_recv().unwrap();
+        assert_eq!(input.received_input(&rx).verified_at.unwrap().2, epoch);
+        input.set_offer(None);
+        input.set_offer(offer);
+        assert_ne!(
+            input.ready_for(offer),
+            epoch,
+            "a resumed display must reacquire a clean reader boundary"
+        );
+    }
+
+    #[test]
     fn a_line_with_two_enters_is_a_paste() {
         assert_eq!(
             regroup_fresh(typed("one\n\n")),
@@ -387,7 +528,9 @@ mod tests {
         let handle = InputHandle::default();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let paste = || CtEvent::Paste("same bytes".into());
-        let send = |ev, source| PasteOrigins::enqueue(&handle.origins, &tx, ev, source).unwrap();
+        let send = |ev, source| {
+            PasteOrigins::enqueue(&handle.origins, &tx, ev, source, Instant::now(), None).unwrap()
+        };
         send(paste(), true);
         rx.try_recv().unwrap(); // a modal consumes its own event, ignoring origins
         send(paste(), false);
