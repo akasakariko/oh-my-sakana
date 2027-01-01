@@ -131,6 +131,33 @@ def setup(root, server):
                SAKANA_HOME=str(cfg), SAKANA_MODEL="local", SAKANA_PROVIDER="fixture",
                SAKANA_THEME="dark", NO_PROXY="127.0.0.1",
                HTTPS_PROXY=url, HTTP_PROXY=url, ALL_PROXY=url)
+    # The test runner owns LLVM's output location. Without forwarding it,
+    # instrumented OMS children use default_*.profraw in the synthetic
+    # project, losing their coverage and polluting Git staging fixtures.
+    # Do not inherit the rest of the host environment; retain only this
+    # explicit test instrumentation setting, anchored before changing cwd.
+    profile = os.environ.get("LLVM_PROFILE_FILE")
+    if profile is not None:
+        if not profile:
+            raise ValueError("LLVM_PROFILE_FILE must name a coverage output file")
+        output = Path(profile).absolute()
+        # The collector supplies a real directory and a filename pattern
+        # (for example %p-%m.profraw). LLVM must not expand a directory token
+        # relative to the child's disposable HOME/workspace.
+        parent = output.parent.resolve()
+        if "%" in str(output.parent) or "%" in str(parent):
+            raise ValueError("LLVM_PROFILE_FILE needs an explicit coverage directory")
+        # Keep the supported cargo-llvm-cov filename tokens exactly. Other
+        # substitutions (including %t when TMPDIR is absent) or two merge
+        # specifiers can make LLVM fall back to a file inside the workspace.
+        tokens = r"%p|%[1-9]?m"
+        substitutions = re.findall(tokens, output.name)
+        if "%" in re.sub(tokens, "", output.name) or sum(t.endswith("m") for t in substitutions) > 1:
+            raise ValueError("LLVM_PROFILE_FILE filename permits only literal text, %p, and one %m or %1m..%9m")
+        output = parent / output.name
+        if output.resolve().is_relative_to(root.resolve()):
+            raise ValueError("LLVM_PROFILE_FILE must stay outside the fixture")
+        env["LLVM_PROFILE_FILE"] = str(output)
     return work, env
 
 

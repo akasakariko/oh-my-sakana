@@ -121,7 +121,35 @@ impl App {
         } else {
             Default::default()
         };
+        let stale_verification = self.is_advisor_offer()
+            && matches!(&ev,CtEvent::Key(k) if k.code == KeyCode::F(8))
+            && !origin
+                .verified_at
+                .zip(self.advisor.input_floor)
+                .is_some_and(|((id, read_at, epoch), (floor, painted))| {
+                    id > floor
+                        && read_at > painted
+                        && epoch.is_some()
+                        && epoch
+                            == reader
+                                .ready_for(self.advisor.painted_phase.filter(|(_, ready)| *ready))
+                });
+        if stale_verification {
+            if origin.missed_input {
+                self.modal = None;
+                self.advisor.painted = None;
+                self.advisor.painted_phase = None;
+                self.advisor.input_floor = None;
+            } else if let Some(modal) = &mut self.modal {
+                modal.queued_warning = true;
+            }
+            return;
+        }
         if origin.missed_input {
+            if self.is_advisor_offer() {
+                self.modal = None;
+            }
+            self.advisor.painted = None;
             self.shell_confirmation = None;
             self.composer.end_paste_repeat();
         }
@@ -134,6 +162,10 @@ impl App {
         read_size: impl FnOnce() -> Option<(u16, u16)>,
         bracketed: bool,
     ) {
+        if self.is_advisor_offer() {
+            self.advisor_offer_input(&ev, read_size());
+            return;
+        }
         if self.route_diagnostic_input(&ev) {
             return;
         }

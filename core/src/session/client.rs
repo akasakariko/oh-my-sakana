@@ -7,6 +7,9 @@ mod lifecycle;
 #[path = "public_history.rs"]
 mod public_history;
 
+#[cfg(all(test, unix))]
+mod advisor_verification_tests;
+
 // No runtime issuer or caller until the complete parent lifetime is enrolled.
 #[cfg_attr(
     not(test),
@@ -35,6 +38,57 @@ use crate::session::trusted_repos;
 use crate::session::OpenSessionError;
 use crate::session::Session;
 use crate::transcript;
+
+/// Ordinary local shell and observed verification share the exact same live
+/// registration, approval and immutable user-command gate.
+async fn gate_local_command(
+    session: &Session,
+    ordinary: bool,
+    command: &str,
+    id: &str,
+) -> anyhow::Result<crate::client::protocol::ToolCall> {
+    use crate::client::protocol::{FunctionCall, ToolCall};
+    let agent = session.agent_state();
+    let name = if cfg!(windows) { "powershell" } else { "bash" };
+    anyhow::ensure!(
+        ordinary
+            && !session.is_busy()
+            && agent.engine_builder().is_builtin()
+            && matches!(agent.ui_kind(), crate::agent::UiKind::Cli)
+            && agent.parent_agent().is_none()
+            && agent.policy().check_read(agent.cwd())
+            && agent.user_shell_enabled(name),
+        "native shell not available in this session"
+    );
+    anyhow::ensure!(
+        !command.trim().is_empty()
+            && command.len() <= 1000
+            && !command.chars().any(char::is_control),
+        "expected one short command"
+    );
+    let arguments = serde_json::json!({ "command": command }).to_string();
+    let mut call = ToolCall {
+        id: id.to_owned(),
+        kind: "function".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: arguments.clone(),
+        },
+    };
+    let gate = session.gate_tool(id, &mut call).await;
+    anyhow::ensure!(
+        gate.blocked_output.is_none(),
+        "shell command denied by policy"
+    );
+    anyhow::ensure!(
+        call.function.name == name
+            && call.function.arguments == arguments
+            && !session.is_busy()
+            && agent.user_shell_enabled(name),
+        "shell command or its registration changed during approval"
+    );
+    Ok(call)
+}
 
 /// A custom engine cannot be replaced in a live confined-mode or Plan handoff.
 #[derive(Debug)]
@@ -1407,75 +1461,84 @@ impl Conversation {
         command: String,
     ) -> impl std::future::Future<Output = anyhow::Result<(String, Option<i32>)>> + Send + 'static
     {
+        let run = self.local_user_shell(command, None);
+        async move {
+            let (output, code, _) = run.await?;
+            Ok((output, code))
+        }
+    }
+
+    /// Execute a user-enrolled local check once. Never called from a model
+    /// tool; uses the same native shell, live policy and before/after gates
+    /// as an ordinary `!` command. Raw output is never verification evidence.
+    pub fn explicit_verification(
+        &self,
+        command: super::advisor::verification::CheckCommand,
+    ) -> impl std::future::Future<Output = anyhow::Result<super::advisor::verification::CheckedExit>>
+           + Send
+           + 'static {
+        let run = self.local_user_shell(command.as_str().to_owned(), Some(command));
+        async move {
+            run.await?
+                .2
+                .ok_or_else(|| anyhow::anyhow!("no completed verification receipt"))
+        }
+    }
+
+    fn local_user_shell(
+        &self,
+        command: String,
+        verification: Option<super::advisor::verification::CheckCommand>,
+    ) -> impl std::future::Future<
+        Output = anyhow::Result<(
+            String,
+            Option<i32>,
+            Option<super::advisor::verification::CheckedExit>,
+        )>,
+    > + Send
+           + 'static {
         let session = Weak::clone(&self.session);
         let ordinary = !self.native_host_only && self.sub.mailbox_drained();
         let future = async move {
-            use crate::client::protocol::{FunctionCall, ToolCall};
             use crate::middleware::runtime::ToolResultTarget;
             use crate::tools::tooldefs::ToolArgs;
             use tokio_util::sync::CancellationToken;
             let session = session
                 .upgrade()
                 .ok_or_else(|| anyhow::anyhow!("session ended"))?;
-            let agent = session.agent_state();
-            let name = if cfg!(windows) { "powershell" } else { "bash" };
-            anyhow::ensure!(
-                ordinary
-                    && !session.is_busy()
-                    && agent.engine_builder().is_builtin()
-                    && matches!(agent.ui_kind(), crate::agent::UiKind::Cli)
-                    && agent.parent_agent().is_none()
-                    && agent.policy().check_read(agent.cwd())
-                    && agent.user_shell_enabled(name),
-                "native shell not available in this session"
-            );
-            anyhow::ensure!(
-                !command.trim().is_empty()
-                    && command.len() <= 1000
-                    && !command.chars().any(char::is_control),
-                "expected one short command"
-            );
-            let arguments = serde_json::json!({ "command": command }).to_string();
             let id = crate::transcript::new_session_id();
-            let mut call = ToolCall {
-                id: id.clone(),
-                kind: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: arguments.clone(),
-                },
-            };
-            let gate = session.gate_tool(&id, &mut call).await;
-            anyhow::ensure!(
-                gate.blocked_output.is_none(),
-                "shell command denied by policy"
-            );
-            anyhow::ensure!(
-                call.function.name == name
-                    && call.function.arguments == arguments
-                    && !session.is_busy()
-                    && agent.user_shell_enabled(name),
-                "shell command or its registration changed during approval"
-            );
+            let call = gate_local_command(&session, ordinary, &command, &id).await?;
+            let agent = session.agent_state();
             let cancel = CancellationToken::new();
             let _guard = cancel.clone().drop_guard();
-            let mut args = ToolArgs::new(
-                &arguments,
-                agent.cwd(),
-                agent.policy(),
-                &cancel,
-                Arc::clone(&agent),
-                &session.id,
-            )?;
-            args.explicit_shell_result = true;
-            // In particular a timeout error can contain raw captured output. Never
-            // put that on the display via an unredacted error string.
-            let mut result = crate::tools::builtins::USER_SHELL
-                .invoke(args)
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!("native runner failed, timed out, or execution was denied")
-                })?;
+            let (mut result, observed) = if let Some(check) = &verification {
+                // No shell, scripts or stdout parser in this path. Only a kernel
+                // child status from the existing restricted sandbox may count.
+                let observed = check.run(agent.policy(), agent.cwd(), &cancel).await.ok();
+                let mut result = crate::tools::tooldefs::ToolOutput::text(observed.map_or_else(
+                    || "Verification inconclusive.".into(),
+                    |exit| format!("Verification command exited {}.", exit.code()),
+                ));
+                result.exit_code = observed.map(super::advisor::verification::CheckedExit::code);
+                (result, observed)
+            } else {
+                let mut args = ToolArgs::new(
+                    &call.function.arguments,
+                    agent.cwd(),
+                    agent.policy(),
+                    &cancel,
+                    Arc::clone(&agent),
+                    &session.id,
+                )?;
+                args.explicit_shell_result = true;
+                let result = crate::tools::builtins::USER_SHELL
+                    .invoke(args)
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("native runner failed, timed out, or execution was denied")
+                    })?;
+                (result, None)
+            };
             let limit = session.tool_output_max_bytes().min(8192);
             let after = session
                 .middleware_host()
@@ -1501,7 +1564,10 @@ impl Conversation {
                 session.record_middleware(&id, Some(id.clone()), audit);
             }
             super::cap_tool_output(&mut result.output, limit);
-            Ok((result.output, result.exit_code))
+            let observed = observed.filter(|exit| {
+                result.output == format!("Verification command exited {}.", exit.code())
+            });
+            Ok((result.output, result.exit_code, observed))
         };
         self.lifecycle.track(DirectKind::Shell, future)
     }

@@ -76,7 +76,9 @@ fn report_warning(
 
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
-    sakanacode_core::sandbox::enter()?;
+    if sakanacode_core::sandbox::enter_or_finish()? {
+        return Ok(());
+    }
     #[cfg(any(unix, windows))]
     if update::managed_entrypoint()? {
         return Ok(());

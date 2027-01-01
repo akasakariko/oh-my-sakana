@@ -153,6 +153,10 @@ pub enum Request {
         String,
         Vec<sakanacode_core::session::side_question::VisibleActivity>,
     ),
+    AdvisorCheck(
+        u64,
+        sakanacode_core::session::advisor::verification::CheckCommand,
+    ),
     Advisor(
         Box<(
             advisor::Route,
@@ -677,11 +681,11 @@ impl App {
     /// A resize cannot turn a partially obscured label into install consent.
     /// If the whole offer no longer fits, treat it as Skip for now.
     pub(super) fn check_update_viewport(&mut self, (width, height): (u16, u16)) {
-        if self
-            .modal
-            .as_ref()
-            .is_some_and(|m| !m.offer_fits(width, height.saturating_sub(Self::ACTIVITY_ROWS)))
-        {
+        if self.modal.as_ref().is_some_and(|m| {
+            (matches!(m.panel, modal::Panel::AdvisorVerify(..))
+                && !super::terminal::acceptable_advisor_size((width, height)))
+                || !m.offer_fits(width, height.saturating_sub(Self::ACTIVITY_ROWS))
+        }) {
             self.modal = None;
         }
     }
@@ -908,6 +912,7 @@ impl App {
     /// message sent mid-turn is about to start one.
     pub fn is_busy(&self) -> bool {
         self.pending_explicit_shell.is_some()
+            || self.advisor.checking.is_some()
             || self.op.is_active()
             || self.continuation_pending.is_some()
             || !self.steering.is_empty()

@@ -28,6 +28,7 @@ enum Initialization {
 
 #[derive(Clone, Copy)]
 pub(super) enum DirectKind {
+    // Shared local-command flight: ordinary shell or user-enrolled verification.
     Shell,
     SideQuestion,
     Advisor,
@@ -499,6 +500,65 @@ mod tests {
             (0, 1, 1, true)
         );
         convo.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn actual_verification_flight_is_poll_bound_to_its_original_session() {
+        use crate::session::advisor::verification::CheckCommand;
+
+        let work = tempfile::tempdir().unwrap();
+        let command = CheckCommand::parse("never-run-lifecycle-fixture").unwrap();
+        let mut convo = Conversation::spawn(agent(work.path(), LlmClient::new_null())).unwrap();
+        let old = Arc::clone(&convo.lifecycle);
+        let release = old.pause_next(DirectKind::Shell);
+        let mut held = Box::pin(convo.explicit_verification(command.clone()));
+        assert_eq!(counts(&old, DirectKind::Shell), (0, 0, 0, false));
+        // The flight is registered before polling the actual command body.
+        // Keep it parked there throughout the real rebind and abandon it.
+        assert!(futures::poll!(&mut held).is_pending());
+        assert_eq!(counts(&old, DirectKind::Shell), (1, 0, 0, true));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            convo.rebind_agent(agent(work.path(), LlmClient::new_null())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!Arc::ptr_eq(&old, &convo.lifecycle));
+        assert_eq!(counts(&old, DirectKind::Shell), (1, 0, 0, true));
+        assert_eq!(
+            counts(&convo.lifecycle, DirectKind::Shell),
+            (0, 0, 0, false)
+        );
+        drop(held);
+        drop(release);
+        assert_eq!(counts(&old, DirectKind::Shell), (0, 0, 1, true));
+        assert_eq!(
+            counts(&convo.lifecycle, DirectKind::Shell),
+            (0, 0, 0, false)
+        );
+        convo.shutdown().await;
+
+        // The actual native-host guard refuses before any runner or middleware.
+        let root = work.path().canonicalize().unwrap();
+        let mut host = Conversation::spawn_native_swarm_host(
+            LlmClient::new_null(),
+            &root,
+            Policy::workspace_write([root.clone()]),
+        )
+        .unwrap();
+        let lifecycle = Arc::clone(&host.lifecycle);
+        let cold = host.explicit_verification(command.clone());
+        drop(cold);
+        assert_eq!(counts(&lifecycle, DirectKind::Shell), (0, 0, 0, false));
+        let error = host
+            .explicit_verification(command)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "native shell not available in this session");
+        assert_eq!(counts(&lifecycle, DirectKind::Shell), (0, 1, 0, true));
+        host.shutdown().await;
     }
 
     #[tokio::test]
