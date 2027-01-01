@@ -33,7 +33,7 @@ pub(super) fn closed(messages: &[Message], binding: &str) -> bool {
         if m.role != "tool"
             && (m.tool_call_id.is_some()
                 || m.exit_code.is_some()
-                || m.historical_shell_return.is_some())
+                || m.historical_shell_return().is_some())
         {
             return false;
         }
@@ -101,13 +101,13 @@ pub(super) fn closed(messages: &[Message], binding: &str) -> bool {
 
 fn result_matches(message: &Message, tool: &str, binding: &str, model: &str) -> bool {
     match tool {
-        "bash" | "powershell" => message.historical_shell_return.as_ref().is_some_and(|r| {
+        "bash" | "powershell" => message.historical_shell_return().is_some_and(|r| {
             r.observed.tool == tool
                 && message.exit_code == Some(r.observed.monitored_status)
                 && r.binding == binding
                 && r.model == model
         }),
-        _ => message.historical_shell_return.is_none(),
+        _ => message.historical_shell_return().is_none(),
     }
 }
 
@@ -170,14 +170,14 @@ mod tests {
             .into_iter()
             .map(|row| serde_json::from_value(row).unwrap())
             .collect();
-        rows[3].historical_shell_return = Some(Box::new(HistoricalShellReturn {
+        rows[3].set_historical_shell_return(Some(Box::new(HistoricalShellReturn {
             observed: ShellProcessObservation {
                 tool,
                 monitored_status: code,
             },
             binding: KEY.to_owned(),
             model: "a".to_owned(),
-        }));
+        })));
         rows
     }
 
@@ -222,14 +222,11 @@ mod tests {
         let mut wrong_model = shell_exchange("bash", 0);
         wrong_model[2].response_origin = Some(format!("{KEY}/b"));
         assert!(!closed(&wrong_model, KEY));
-        rows[3]
-            .historical_shell_return
-            .as_mut()
-            .unwrap()
-            .observed
-            .tool = "powershell";
+        let mut wrong_tool = rows[3].historical_shell_return().unwrap().clone();
+        wrong_tool.observed.tool = "powershell";
+        rows[3].set_historical_shell_return(Some(Box::new(wrong_tool)));
         assert!(!closed(&rows, KEY));
-        rows[3].historical_shell_return = None;
+        rows[3].set_historical_shell_return(None);
         for output in [
             "exit code 0",
             "command timed out",

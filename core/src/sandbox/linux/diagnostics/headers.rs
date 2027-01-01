@@ -3,7 +3,7 @@
 //! materialize individually verified immutable bytes into the empty sandbox;
 //! no host include directory is mounted, even if it was fully audited.
 use anyhow::{ensure, Context as _, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 const MAX_ENTRIES: usize = 65_536;
 #[cfg(test)]
@@ -156,9 +157,9 @@ fn link_target(at: &Path, raw: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
 // internals, and the selected C++17 standard library. No general /usr/include
 // walk, third-party development trees, host resource directories or packages
 // supplied by projects.
-const C_PUBLIC: &str = "aio.h alloca.h arpa/inet.h assert.h byteswap.h complex.h cpio.h ctype.h dirent.h dlfcn.h endian.h errno.h fcntl.h fenv.h features.h features-time64.h float.h fmtmsg.h fnmatch.h ftw.h glob.h grp.h iconv.h inttypes.h iso646.h langinfo.h libgen.h libintl.h limits.h locale.h malloc.h math.h memory.h monetary.h mqueue.h netdb.h nl_types.h paths.h poll.h pthread.h pwd.h regex.h rpc/netdb.h sched.h search.h semaphore.h setjmp.h signal.h spawn.h stdalign.h stdarg.h stdatomic.h stdbool.h stdc-predef.h stddef.h stdint.h stdio.h stdlib.h stdnoreturn.h string.h strings.h stropts.h syscall.h syslog.h tar.h termios.h tgmath.h threads.h time.h uchar.h ucontext.h ulimit.h unistd.h utime.h utmpx.h wchar.h wctype.h wordexp.h";
-const UAPI_PUBLIC: &str = "errno.h futex.h ioctl.h limits.h mman.h param.h poll.h posix_types.h prctl.h socket.h stat.h stddef.h time.h time_types.h types.h";
-const BUILTIN_PUBLIC: &str = "float.h inttypes.h iso646.h limits.h stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h stdnoreturn.h unwind.h";
+static C_PUBLIC: FixedNames = FixedNames::new("aio.h alloca.h arpa/inet.h assert.h byteswap.h complex.h cpio.h ctype.h dirent.h dlfcn.h endian.h errno.h fcntl.h fenv.h features.h features-time64.h float.h fmtmsg.h fnmatch.h ftw.h glob.h grp.h iconv.h inttypes.h iso646.h langinfo.h libgen.h libintl.h limits.h locale.h malloc.h math.h memory.h monetary.h mqueue.h netdb.h nl_types.h paths.h poll.h pthread.h pwd.h regex.h rpc/netdb.h sched.h search.h semaphore.h setjmp.h signal.h spawn.h stdalign.h stdarg.h stdatomic.h stdbool.h stdc-predef.h stddef.h stdint.h stdio.h stdlib.h stdnoreturn.h string.h strings.h stropts.h syscall.h syslog.h tar.h termios.h tgmath.h threads.h time.h uchar.h ucontext.h ulimit.h unistd.h utime.h utmpx.h wchar.h wctype.h wordexp.h");
+static UAPI_PUBLIC: FixedNames = FixedNames::new("errno.h futex.h ioctl.h limits.h mman.h param.h poll.h posix_types.h prctl.h socket.h stat.h stddef.h time.h time_types.h types.h");
+static BUILTIN_PUBLIC: FixedNames = FixedNames::new("float.h inttypes.h iso646.h limits.h stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h stdnoreturn.h unwind.h");
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FILE: u64 = 8 * 1024 * 1024;
 const MAX_HEADERS: usize = 3072;
@@ -665,7 +666,7 @@ fn native() -> Option<(&'static str, &'static str)> {
 // Walking a live include directory cannot establish that negative fact.
 const MAX_INVENTORY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_INVENTORY_ITEMS: usize = 32_768;
-const TR1_INTERNAL: &str = "gamma.tcc bessel_function.tcc beta_function.tcc ell_integral.tcc exp_integral.tcc hypergeometric.tcc legendre_function.tcc modified_bessel_func.tcc poly_hermite.tcc poly_laguerre.tcc riemann_zeta.tcc special_function_util.h";
+static TR1_INTERNAL: FixedNames = FixedNames::new("gamma.tcc bessel_function.tcc beta_function.tcc ell_integral.tcc exp_integral.tcc hypergeometric.tcc legendre_function.tcc modified_bessel_func.tcc poly_hermite.tcc poly_laguerre.tcc riemann_zeta.tcc special_function_util.h");
 
 fn package_arch() -> Result<&'static str> {
     match std::env::consts::ARCH {
@@ -707,11 +708,29 @@ fn inventory_names(data: &[u8], check: &dyn Fn() -> Result<()>) -> Result<BTreeS
     Ok(result)
 }
 
-fn listed_name(relative: &Path, names: &str) -> bool {
-    names
-        .split_whitespace()
-        .any(|name| relative == Path::new(name))
+/// Only index the four literal name lists compiled into OMS. No filesystem
+/// path observed from a package, metadata, handle, or previous admission is
+/// cached here. Keep `Path` equality (including its component semantics).
+struct FixedNames {
+    declaration: &'static str,
+    index: OnceLock<HashSet<&'static Path>>,
 }
+
+impl FixedNames {
+    const fn new(declaration: &'static str) -> Self {
+        Self {
+            declaration,
+            index: OnceLock::new(),
+        }
+    }
+
+    fn contains(&self, name: &Path) -> bool {
+        self.index
+            .get_or_init(|| self.declaration.split_whitespace().map(Path::new).collect())
+            .contains(name)
+    }
+}
+
 fn below(root: &Path, path: &Path, dirs: &[&str]) -> bool {
     // All selectors list single directory components. Match the component
     // without allocating a joined candidate prefix for each inventory path.
@@ -727,7 +746,7 @@ fn c_selected(path: &Path, include: &Path, triplet: &str) -> bool {
     let Ok(relative) = path.strip_prefix(include) else {
         return false;
     };
-    listed_name(relative, C_PUBLIC)
+    C_PUBLIC.contains(relative)
         || below(
             include,
             path,
@@ -740,7 +759,7 @@ fn uapi_selected(path: &Path, include: &Path, triplet: &str, native_uapi: &Path)
         .is_ok_and(|r| !r.as_os_str().is_empty())
         || path
             .strip_prefix(include.join("linux"))
-            .is_ok_and(|r| listed_name(r, UAPI_PUBLIC))
+            .is_ok_and(|r| UAPI_PUBLIC.contains(r))
         || below(include, path, &["asm", "asm-generic"])
         || below(&include.join(triplet), path, &["asm"])
 }
@@ -758,13 +777,13 @@ fn cpp_selected(path: &Path, cpp: &[PathBuf]) -> bool {
                 .is_ok_and(|r| r.components().count() == 1)
             || path
                 .strip_prefix(root.join("tr1"))
-                .is_ok_and(|r| listed_name(r, TR1_INTERNAL))
+                .is_ok_and(|r| TR1_INTERNAL.contains(r))
     })
 }
 fn builtin_selected(path: &Path, root: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|r| {
         r.components().count() == 1
-            && (listed_name(r, BUILTIN_PUBLIC)
+            && (BUILTIN_PUBLIC.contains(r)
                 || r.to_str()
                     .is_some_and(|n| n.starts_with("__stddef_") || n.starts_with("__stdarg_")))
     })
@@ -1132,6 +1151,41 @@ mod tests {
             });
             assert_eq!(below(include, path, &["bits", "sys"]), old, "{path:?}");
         }
+    }
+
+    #[test]
+    fn fixed_name_indices_preserve_exact_path_membership() {
+        for list in [&C_PUBLIC, &UAPI_PUBLIC, &BUILTIN_PUBLIC, &TR1_INTERNAL] {
+            let declared: Vec<_> = list.declaration.split_whitespace().map(Path::new).collect();
+            for name in list.declaration.split_whitespace().chain([
+                "",
+                "unlisted.h",
+                "StDiO.h",
+                "rpc",
+                "rpc/netdb.h.old",
+                "rpc//netdb.h",
+                "rpc/./netdb.h",
+                "rpc/../netdb.h",
+                "不存在.h",
+            ]) {
+                for candidate in [
+                    PathBuf::from(name),
+                    Path::new(".").join(name),
+                    Path::new("/").join(name),
+                    Path::new("third-party").join(name),
+                    Path::new(name).join("child.h"),
+                ] {
+                    assert_eq!(
+                        list.contains(&candidate),
+                        declared.contains(&candidate.as_path()),
+                        "{candidate:?}"
+                    );
+                }
+            }
+        }
+        assert!(C_PUBLIC.contains(Path::new("rpc/netdb.h")));
+        assert!(!C_PUBLIC.contains(Path::new("third-party/rpc/netdb.h")));
+        assert!(!UAPI_PUBLIC.contains(Path::new("netdb.h")));
     }
 
     #[test]

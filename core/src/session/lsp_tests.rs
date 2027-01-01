@@ -1227,6 +1227,88 @@ async fn only_a_successful_trusted_edit_with_a_confirmed_missing_server_offers_g
     }
 }
 
+#[test]
+fn edit_and_shell_receipts_are_independent_and_hidden_from_generic_message_json() {
+    use crate::client::message::{HistoricalShellReturn, ShellProcessObservation};
+    let mut message = Message::tool_result("fixture", "raw output");
+    let shell = HistoricalShellReturn {
+        observed: ShellProcessObservation {
+            tool: "bash",
+            monitored_status: 0,
+        },
+        binding: "provider".into(),
+        model: "model".into(),
+    };
+    let pristine_json = serde_json::to_value(&message).unwrap();
+    message.set_historical_shell_return(Some(Box::new(shell)));
+    message.set_edit_file_receipt(Some(Box::new(edit_receipt::EditReceipt::Withheld)));
+    assert_eq!(
+        message.historical_shell_return().unwrap().observed.tool,
+        "bash"
+    );
+    assert_eq!(serde_json::to_value(&message).unwrap(), pristine_json);
+    let encoded = serde_json::to_value(Record::message(message.clone())).unwrap();
+    assert!(encoded.get("historical_shell_return").is_none());
+    assert_eq!(encoded["edit_file_receipt"], json!({"state":"withheld"}));
+    let Record::Message {
+        message: restored, ..
+    } = serde_json::from_value(encoded).unwrap()
+    else {
+        panic!()
+    };
+    assert!(restored.historical_shell_return().is_none());
+    assert!(matches!(
+        restored.edit_file_receipt(),
+        Some(edit_receipt::EditReceipt::Withheld)
+    ));
+    message.set_historical_shell_return(None);
+    assert!(matches!(
+        message.edit_file_receipt(),
+        Some(edit_receipt::EditReceipt::Withheld)
+    ));
+    assert!(message.historical_shell_return().is_none());
+    assert!(matches!(
+        message.take_edit_file_receipt().as_deref(),
+        Some(edit_receipt::EditReceipt::Withheld)
+    ));
+    assert!(message.edit_file_receipt().is_none());
+    assert_eq!(serde_json::to_value(&message).unwrap(), pristine_json);
+}
+
+fn assert_receipt_codec(saved: &Message, out: &str) {
+    let original = serde_json::to_value(Record::message(saved.clone())).unwrap();
+    assert!(original.get("edit_file_receipt").is_some());
+    // A generic Message/plugin JSON cannot supply a local transcript hint.
+    assert!(serde_json::to_value(saved)
+        .unwrap()
+        .get("edit_file_receipt")
+        .is_none());
+    let injected: Message = serde_json::from_value(original.clone()).unwrap();
+    assert!(injected.edit_file_receipt().is_none());
+    for bad in [
+        json!("not a hint"),
+        json!(null),
+        json!({"state":"future-format"}),
+    ] {
+        let mut malformed = original.clone();
+        malformed["edit_file_receipt"] = bad;
+        let Record::Message { message, .. } = serde_json::from_value(malformed).unwrap() else {
+            panic!()
+        };
+        assert_eq!(message.content.as_deref(), Some(out));
+        assert!(matches!(
+            message.edit_file_receipt(),
+            Some(edit_receipt::EditReceipt::Withheld)
+        ));
+    }
+    let mut legacy = original;
+    legacy.as_object_mut().unwrap().remove("edit_file_receipt");
+    let Record::Message { message, .. } = serde_json::from_value(legacy).unwrap() else {
+        panic!()
+    };
+    assert!(message.edit_file_receipt().is_none());
+}
+
 /// Real native edit dispatch, event publication and transcript replay. The
 /// deterministic stdio peer here exercises receipt/provenance, not acceptance
 /// of any installed language server.
@@ -1298,37 +1380,7 @@ async fn edit_receipt_preserves_clean_introduced_missing_and_timed_out_reports()
         let path = s.transcript.path();
         let saved = s.messages().pop().unwrap();
         assert_eq!(saved.content.as_deref(), Some(out.as_str()));
-        let original = serde_json::to_value(Record::message(saved.clone())).unwrap();
-        assert!(original.get("edit_file_receipt").is_some());
-        // A generic Message/plugin JSON cannot supply a local transcript hint.
-        assert!(serde_json::to_value(&saved)
-            .unwrap()
-            .get("edit_file_receipt")
-            .is_none());
-        let injected: Message = serde_json::from_value(original.clone()).unwrap();
-        assert!(injected.edit_file_receipt.is_none());
-        for bad in [
-            json!("not a hint"),
-            json!(null),
-            json!({"state":"future-format"}),
-        ] {
-            let mut malformed = original.clone();
-            malformed["edit_file_receipt"] = bad;
-            let Record::Message { message, .. } = serde_json::from_value(malformed).unwrap() else {
-                panic!()
-            };
-            assert_eq!(message.content.as_deref(), Some(out.as_str()));
-            assert!(matches!(
-                message.edit_file_receipt.as_deref(),
-                Some(edit_receipt::EditReceipt::Withheld)
-            ));
-        }
-        let mut legacy = original;
-        legacy.as_object_mut().unwrap().remove("edit_file_receipt");
-        let Record::Message { message, .. } = serde_json::from_value(legacy).unwrap() else {
-            panic!()
-        };
-        assert!(message.edit_file_receipt.is_none());
+        assert_receipt_codec(&saved, &out);
         let replay = transcript::history_events_with_annotations(path).unwrap();
         let (replay_out, replay_hint) = replay
             .into_iter()

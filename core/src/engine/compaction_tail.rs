@@ -32,7 +32,7 @@ fn plain(m: &Message) -> bool {
         && m.anthropic.is_none()
         && m.gemini.is_none()
         && m.glm_reasoning_content.is_none()
-        && m.historical_shell_return.is_none()
+        && m.historical_shell_return().is_none()
         && m.tool_interruption.is_none()
         && m.author.is_none()
         && !m.is_cmd

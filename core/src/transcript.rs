@@ -91,7 +91,7 @@ mod recorded_message {
         }
         Row {
             message,
-            edit_file_receipt: message.edit_file_receipt.as_deref(),
+            edit_file_receipt: message.edit_file_receipt(),
         }
         .serialize(s)
     }
@@ -118,9 +118,9 @@ mod recorded_message {
             && message.tool_interruption.is_none()
             && message.exit_code.is_none_or(|code| code == 0)
         {
-            message.edit_file_receipt = edit_file_receipt.map(|v| {
+            message.set_edit_file_receipt(edit_file_receipt.map(|v| {
                 Box::new(serde_json::from_value::<EditReceipt>(v).unwrap_or(EditReceipt::Withheld))
-            });
+            }));
         }
         Ok(message)
     }
@@ -1254,7 +1254,7 @@ fn project_history_events<T>(
     let mut marks = conversation_marks(&records).into_iter().peekable();
 
     let mut events = Vec::new();
-    for ((position, ts), message) in crate::session::replay_timed(records) {
+    for ((position, ts), mut message) in crate::session::replay_timed(records) {
         // Log order, not time: a failure and the next input can share a millisecond.
         while let Some((_, marked_at, mark)) = marks.next_if(|(mark, ..)| *mark < position) {
             events.push(row(marked_at, mark, None));
@@ -1262,6 +1262,7 @@ fn project_history_events<T>(
         if message.role == "user" && !message.is_user_input() {
             continue;
         }
+        let edit_file_receipt = message.take_edit_file_receipt();
         let text = message.content.filter(|text| !text.trim().is_empty());
         match message.role.as_str() {
             // A message may be attachments alone.
@@ -1325,7 +1326,7 @@ fn project_history_events<T>(
                         interruption: message.tool_interruption,
                         ..Default::default()
                     },
-                    edit_file_receipt: message.edit_file_receipt,
+                    edit_file_receipt,
                     ..Default::default()
                 }),
             )),
@@ -1335,22 +1336,31 @@ fn project_history_events<T>(
     }
     events.extend(marks.map(|(_, marked_at, mark)| row(marked_at, mark, None)));
     if let Some((ts, pending)) = queued {
-        for input in pending {
-            let client_message_id = input.client_message_id().to_owned();
-            events.push(row(ts, EventMsg::UserMessage(input), None));
-            if !client_message_id.is_empty() {
-                events.push(row(
-                    ts,
-                    EventMsg::QueueMessageState {
-                        client_message_id,
-                        state: QueueMessageState::Queued,
-                    },
-                    None,
-                ));
-            }
-        }
+        append_queued_history(&mut events, ts, pending, &row);
     }
     Ok(events)
+}
+
+fn append_queued_history<T>(
+    events: &mut Vec<T>,
+    ts: u64,
+    pending: Vec<UserInputPayload>,
+    row: &impl Fn(u64, EventMsg, Option<LiveEventAnnotations>) -> T,
+) {
+    for input in pending {
+        let client_message_id = input.client_message_id().to_owned();
+        events.push(row(ts, EventMsg::UserMessage(input), None));
+        if !client_message_id.is_empty() {
+            events.push(row(
+                ts,
+                EventMsg::QueueMessageState {
+                    client_message_id,
+                    state: QueueMessageState::Queued,
+                },
+                None,
+            ));
+        }
+    }
 }
 
 /// Read a transcript back into the raw model-facing message history.

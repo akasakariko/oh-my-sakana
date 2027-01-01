@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum EditReceipt {
+pub enum EditReceipt {
     /// Pending ordinary shipped edit_file output. Cleared only after all
     /// success/filter checks; never accepted from or written to a transcript.
     #[serde(skip)]
@@ -23,16 +23,20 @@ pub(crate) enum EditReceipt {
 
 impl EditReceipt {
     pub(super) fn new(id: &str, args: &str, output: &str, end: usize) -> Self {
+        Self::Pristine {
+            end,
+            digest: Self::digest(id, args, output, end),
+        }
+    }
+
+    fn digest(id: &str, args: &str, output: &str, end: usize) -> [u8; 32] {
         let mut h = Sha256::new();
         for bytes in [id.as_bytes(), args.as_bytes(), output.as_bytes()] {
             h.update((bytes.len() as u64).to_le_bytes());
             h.update(bytes);
         }
         h.update((end as u64).to_le_bytes());
-        Self::Pristine {
-            end,
-            digest: h.finalize().into(),
-        }
+        h.finalize().into()
     }
 
     pub(super) fn verified_end(&self, id: &str, args: &str, output: &str) -> usize {
@@ -42,9 +46,10 @@ impl EditReceipt {
         if *end == 0 || *end >= output.len() || !output.is_char_boundary(*end) {
             return 0;
         }
-        match Self::new(id, args, output, *end) {
-            Self::Pristine { digest: actual, .. } if &actual == digest => *end,
-            _ => 0,
+        if &Self::digest(id, args, output, *end) == digest {
+            *end
+        } else {
+            0
         }
     }
 }

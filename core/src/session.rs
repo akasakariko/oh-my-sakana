@@ -2148,6 +2148,43 @@ impl Session {
         Some((lsp, observer))
     }
 
+    fn prepare_code_call(&self, call: &ToolCall) -> Option<Arc<code_state::CodeCall>> {
+        // This call's trust view predates its first gate, not just its guest.
+        (call.function.name == "code").then(|| {
+            Arc::new(code_state::CodeCall::new(
+                &self.code_state,
+                self.middleware_host(),
+            ))
+        })
+    }
+
+    fn begin_tool_annotations(&self, id: &str, call: &ToolCall) -> LiveEventAnnotations {
+        let mut annotations = LiveEventAnnotations::from(self.emit_tool_begin(id, call));
+        // A short-circuit or shadow implementation may return a perfectly
+        // numbered synthetic receipt. Only shipped dispatch can clear this.
+        if call.function.name == "edit_file" {
+            annotations.edit_file_receipt = Some(Box::new(edit_receipt::EditReceipt::Withheld));
+        }
+        annotations
+    }
+
+    fn settle_code_call(
+        &self,
+        staged: Option<&code_state::CodeCall>,
+        successful_and_clean: bool,
+        cancel: &CancellationToken,
+        max_bytes: usize,
+    ) -> Option<(String, Option<i32>, Option<ToolInterruption>)> {
+        let Err(error) = staged?.settle(self.middleware_host(), successful_and_clean, cancel)
+        else {
+            return None;
+        };
+        let (mut message, code, interruption) =
+            tool_dispatch_failure(&error, max_bytes, &mut Vec::new());
+        cap_tool_output(&mut message, max_bytes);
+        Some((message, code, interruption))
+    }
+
     async fn run_tool(
         &self,
         id: &str,
@@ -2157,136 +2194,151 @@ impl Session {
         let client = self.agent_state.client();
         let native_model = client.native_model_binding().zip(client.model_id());
         let requested_shell = native_shell_request(&call, native_model.is_some());
-        // This call's trust view predates its first gate, not just its guest.
-        let code_call = (call.function.name == "code").then(|| {
-            Arc::new(code_state::CodeCall::new(
-                &self.code_state,
-                self.middleware_host(),
-            ))
-        });
+        let code_call = self.prepare_code_call(&call);
         let requested_edit_args =
             (call.function.name == "edit_file").then(|| call.function.arguments.clone());
         let mut gate = self.gate_tool(id, &mut call).await;
 
-        let mut annotations = LiveEventAnnotations::from(self.emit_tool_begin(id, &call));
-        // A short-circuit or shadow implementation may return a perfectly
-        // numbered synthetic receipt. Only shipped dispatch can clear this.
-        if call.function.name == "edit_file" {
-            annotations.edit_file_receipt = Some(Box::new(edit_receipt::EditReceipt::Withheld));
-        }
+        let annotations = self.begin_tool_annotations(id, &call);
         // The model must see the outcome paired with the call it actually made,
         // not a different command substituted by a gate.
         let shell_return = unchanged_shell_capture(requested_shell, &call);
-        let mut historical_shell_return = None;
-        let mut observed_native_read = false;
-
         // Every result meets the hard limit once before it reaches events, the
         // transcript, or model history; one oversized result must never
         // overflow the next model request.
         let max_bytes = self.tool_output_max_bytes();
-        let mut disposition = ToolRunDisposition::MiddlewareIntercepted;
-        let blocked_output = gate.blocked_output.take();
-        let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
+        if let Some((mut output, exit_code)) = gate.blocked_output.take() {
             cap_tool_output(&mut output, max_bytes);
-            (output, exit_code, Vec::new())
-        } else {
-            let mut prior_edits = Vec::new();
-            let mut turn = ToolTurn::new(self, id, &call.id, annotations.details.shell_job_id);
-            turn.code_call.clone_from(&code_call);
-            gate.bind_turn(&mut turn, shell_return.as_ref());
-            let (result, dispatch_ok) = self
-                .dispatch_gated_tool(&call, turn, cancel, &mut annotations, &mut prior_edits)
-                .await;
-            let mut output = result.output;
-            let mut exit_code = result.exit_code;
-            disposition =
-                ToolRunDisposition::from_dispatch(dispatch_ok, annotations.details.interruption);
-            // Validate images centrally: a supported data:image within size and
-            // dimension bounds, never an arbitrary URL. Rejected images are
-            // dropped and the model is told in-band.
-            let (mut media, image_notice) = validate_tool_media(result.images, &mut prior_edits);
-            let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
-            // The host's own edits run inside the pass: after the handlers
-            // that may change the result and before those that cannot, so the
-            // latter see the result committed to session history.
-            let after = self
-                .middleware_host()
-                .reduce_tool_after_final(
-                    &self.middleware_turn_context(id),
-                    &call,
-                    &mut output,
-                    &mut media,
-                    success,
-                    &result.used,
-                    crate::middleware::runtime::ToolResultTarget::Model,
-                    prior_edits,
-                    |output| finish_tool_text(output, image_notice.as_deref(), max_bytes),
-                    |output, clean| {
-                        let Some(staged) = code_call.as_ref() else {
-                            return false;
-                        };
-                        let Err(error) =
-                            staged.settle(self.middleware_host(), success && clean, cancel)
-                        else {
-                            return false;
-                        };
-                        let (message, code, interruption) =
-                            tool_dispatch_failure(&error, max_bytes, &mut Vec::new());
-                        *output = message;
-                        cap_tool_output(output, max_bytes);
-                        exit_code = code;
-                        annotations.details.interruption = interruption;
-                        disposition = ToolRunDisposition::from_dispatch(false, interruption);
-                        true
-                    },
-                )
-                .await;
-            // Only the exact unmodified native result can carry a receipt split.
-            if requested_edit_args
-                .as_ref()
-                .is_some_and(|original| *original != call.function.arguments)
-                || !success
-                || !media.is_empty()
-                || image_notice.is_some()
-                || after.truncated
-                || after.audit.is_some()
-                || cancel.is_cancelled()
-            {
-                annotations.withhold_edit_receipt();
-            }
-            observed_native_read = native_read_is_observed(
-                gate.read_receipt.as_deref(),
-                &after,
-                success && image_notice.is_none() && media.is_empty() && !cancel.is_cancelled(),
-            );
-            #[cfg(test)]
-            if gate.write_observation.settled(
-                &after,
-                success && image_notice.is_none() && media.is_empty(),
+            let mut result = Message::tool_result(call.id, &output);
+            result.exit_code = exit_code;
+            result.tool_interruption = annotations.details.interruption;
+            self.emit_and_record_tool_result(id, result, annotations, Vec::new(), cancel);
+            return Ok((output, exit_code, ToolRunDisposition::MiddlewareIntercepted));
+        }
+
+        Ok(self
+            .run_dispatched_tool(
+                id,
+                call,
                 cancel,
-            ) {
-                disposition = ToolRunDisposition::NativeWriteCommitObserved;
-            }
-            if let Some(audit) = after.audit {
-                self.record_middleware(id, Some(call.id.clone()), audit);
-            }
-            historical_shell_return = historical_shell_observation(
-                shell_return.as_deref(),
-                native_model,
-                exit_code,
-                dispatch_ok && media.is_empty(),
-                cancel,
-            );
-            (output, exit_code, media)
-        };
+                GatedToolCall {
+                    gate,
+                    annotations,
+                    code_call,
+                    requested_edit_args,
+                    shell_return,
+                    native_model,
+                    max_bytes,
+                },
+            )
+            .await)
+    }
+
+    async fn run_dispatched_tool(
+        &self,
+        id: &str,
+        call: ToolCall,
+        cancel: &CancellationToken,
+        gated: GatedToolCall<'_>,
+    ) -> (String, Option<i32>, ToolRunDisposition) {
+        let GatedToolCall {
+            mut gate,
+            mut annotations,
+            code_call,
+            requested_edit_args,
+            shell_return,
+            native_model,
+            max_bytes,
+        } = gated;
+        let mut prior_edits = Vec::new();
+        let mut turn = ToolTurn::new(self, id, &call.id, annotations.details.shell_job_id);
+        turn.code_call.clone_from(&code_call);
+        gate.bind_turn(&mut turn, shell_return.as_ref());
+        let (result, dispatch_ok) = self
+            .dispatch_gated_tool(&call, turn, cancel, &mut annotations, &mut prior_edits)
+            .await;
+        let mut output = result.output;
+        let mut exit_code = result.exit_code;
+        let mut disposition =
+            ToolRunDisposition::from_dispatch(dispatch_ok, annotations.details.interruption);
+        // Validate images centrally: a supported data:image within size and
+        // dimension bounds, never an arbitrary URL. Rejected images are
+        // dropped and the model is told in-band.
+        let (mut media, image_notice) = validate_tool_media(result.images, &mut prior_edits);
+        let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
+        // The host's own edits run inside the pass: after the handlers
+        // that may change the result and before those that cannot, so the
+        // latter see the result committed to session history.
+        let after = self
+            .middleware_host()
+            .reduce_tool_after_final(
+                &self.middleware_turn_context(id),
+                &call,
+                &mut output,
+                &mut media,
+                success,
+                &result.used,
+                crate::middleware::runtime::ToolResultTarget::Model,
+                prior_edits,
+                |output| finish_tool_text(output, image_notice.as_deref(), max_bytes),
+                |output, clean| {
+                    let Some((message, code, interruption)) = self.settle_code_call(
+                        code_call.as_deref(),
+                        success && clean,
+                        cancel,
+                        max_bytes,
+                    ) else {
+                        return false;
+                    };
+                    *output = message;
+                    exit_code = code;
+                    annotations.details.interruption = interruption;
+                    disposition = ToolRunDisposition::from_dispatch(false, interruption);
+                    true
+                },
+            )
+            .await;
+        // Only the exact unmodified native result can carry a receipt split.
+        let clean_text = success && image_notice.is_none() && media.is_empty();
+        if !native_edit_receipt_is_unchanged(
+            requested_edit_args.as_deref(),
+            &call,
+            &after,
+            clean_text && !cancel.is_cancelled(),
+        ) {
+            annotations.withhold_edit_receipt();
+        }
+        let observed_native_read = native_read_is_observed(
+            gate.read_receipt.as_deref(),
+            &after,
+            clean_text && !cancel.is_cancelled(),
+        );
+        #[cfg(test)]
+        if gate.write_observation.settled(
+            &after,
+            success && image_notice.is_none() && media.is_empty(),
+            cancel,
+        ) {
+            disposition = ToolRunDisposition::NativeWriteCommitObserved;
+        }
+        if let Some(audit) = after.audit {
+            self.record_middleware(id, Some(call.id.clone()), audit);
+        }
+        let historical_shell_return = historical_shell_observation(
+            shell_return.as_deref(),
+            native_model,
+            exit_code,
+            dispatch_ok && media.is_empty(),
+            cancel,
+        );
 
         let mut result = Message::tool_result(call.id, &output);
         result.exit_code = exit_code;
         result.tool_interruption = annotations.details.interruption;
-        result.historical_shell_return = historical_shell_return;
+        result.set_historical_shell_return(historical_shell_return);
         result.observed_native_read = observed_native_read;
         self.emit_and_record_tool_result(id, result, annotations, media, cancel);
-        Ok((output, exit_code, disposition))
+        (output, exit_code, disposition)
     }
 
     /// Dispatch with the turn carrying the exact outer gate bindings. Keep
@@ -2397,9 +2449,7 @@ impl Session {
         cancel: &CancellationToken,
     ) {
         annotations.finish_native_annotations(cancel, result.exit_code);
-        result
-            .edit_file_receipt
-            .clone_from(&annotations.edit_file_receipt);
+        result.set_edit_file_receipt(annotations.edit_file_receipt.clone());
         let call_id = result
             .tool_call_id
             .as_deref()
@@ -2931,6 +2981,18 @@ fn tool_dispatch_failure(
     )
 }
 
+/// Prepared gate bindings, captured from the original request and kept alive
+/// until native dispatch and all its post-execution filters settle.
+struct GatedToolCall<'a> {
+    gate: ToolGateResult,
+    annotations: LiveEventAnnotations,
+    code_call: Option<Arc<code_state::CodeCall>>,
+    requested_edit_args: Option<String>,
+    shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
+    native_model: Option<(&'a str, &'a str)>,
+    max_bytes: usize,
+}
+
 struct ToolGateResult {
     blocked_output: Option<(String, Option<i32>)>,
     read_receipt: Option<Arc<AtomicBool>>,
@@ -2954,6 +3016,18 @@ impl ToolGateResult {
             turn.write_commit_capture = self.write_observation.capture();
         }
     }
+}
+
+fn native_edit_receipt_is_unchanged(
+    requested_args: Option<&str>,
+    call: &ToolCall,
+    after: &crate::middleware::runtime::ToolAfterResult,
+    uninterrupted_text: bool,
+) -> bool {
+    requested_args.is_none_or(|original| original == call.function.arguments)
+        && uninterrupted_text
+        && !after.truncated
+        && after.audit.is_none()
 }
 
 fn native_read_is_observed(
@@ -3807,36 +3881,10 @@ mod tests {
         }
     }
 
-    // The mutating fixture is global, so put each case in its own process.
-    #[tokio::test]
-    async fn edit_receipt_refuses_actual_middleware_rewrite_and_host_truncation() {
-        const CASE: &str = "OMS_TEST_EDIT_RECEIPT_FILTER";
-        let Ok(case) = std::env::var(CASE) else {
-            for case in [
-                "rewrite",
-                "no-annex-rewrite",
-                "short",
-                "shadow",
-                "truncated",
-                "ordinary",
-            ] {
-                let home = tempfile::tempdir().unwrap();
-                let child = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "session::tests::edit_receipt_refuses_actual_middleware_rewrite_and_host_truncation"])
-                    .env(CASE, case).env("SAKANA_HOME", home.path()).output().unwrap();
-                assert!(
-                    child.status.success()
-                        && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
-                    "{case}: {}{}",
-                    String::from_utf8_lossy(&child.stdout),
-                    String::from_utf8_lossy(&child.stderr)
-                );
-            }
-            return;
-        };
-        let cwd = tempfile::tempdir().unwrap();
-        let root = cwd.path().canonicalize().unwrap();
-        let with_hook = matches!(case.as_str(), "rewrite" | "no-annex-rewrite" | "short");
+    fn edit_receipt_fixture_activation(
+        case: &str,
+    ) -> (bool, crate::project_config::ToolActivation) {
+        let with_hook = matches!(case, "rewrite" | "no-annex-rewrite" | "short");
         if with_hook {
             let handler = if case == "short" {
                 "edit-preview-short"
@@ -3865,10 +3913,13 @@ mod tests {
             );
             activation.set_module_enabled(SHADOW.to_owned(), true);
         }
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        (with_hook, activation)
+    }
+
+    fn edit_receipt_fixture_client(case: &str) -> LlmClient {
         // This child never calls a provider: only use its catalog metadata
         // so the real *host* cap fires before the shipped WASM output limit.
-        let client = if case == "truncated" {
+        if case == "truncated" {
             const MODEL: &str = "fixture-edit-receipt-small-window";
             model_catalog::update(vec![ModelMetadata {
                 id: MODEL.into(),
@@ -3880,7 +3931,45 @@ mod tests {
             LlmClient::new_http("http://127.0.0.1:1", "", MODEL)
         } else {
             LlmClient::new_null()
+        }
+    }
+
+    fn run_edit_receipt_filter_cases(case_variable: &str) {
+        for case in [
+            "rewrite",
+            "no-annex-rewrite",
+            "short",
+            "shadow",
+            "truncated",
+            "ordinary",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "session::tests::edit_receipt_refuses_actual_middleware_rewrite_and_host_truncation"])
+                .env(case_variable, case).env("SAKANA_HOME", home.path()).output().unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{case}: {}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+        }
+    }
+
+    // The mutating fixture is global, so put each case in its own process.
+    #[tokio::test]
+    async fn edit_receipt_refuses_actual_middleware_rewrite_and_host_truncation() {
+        const CASE: &str = "OMS_TEST_EDIT_RECEIPT_FILTER";
+        let Ok(case) = std::env::var(CASE) else {
+            run_edit_receipt_filter_cases(CASE);
+            return;
         };
+        let cwd = tempfile::tempdir().unwrap();
+        let root = cwd.path().canonicalize().unwrap();
+        let (with_hook, activation) = edit_receipt_fixture_activation(&case);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = edit_receipt_fixture_client(&case);
         let state = AgentState::new(client, &root)
             .with_policy(crate::policy::Policy::workspace_write([root.clone()]))
             .with_tool_activation(&activation)
