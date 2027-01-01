@@ -3,6 +3,7 @@
 //! The module exposes [`Conversation`] that is a front-end interface of
 //! Sakana Code's chat sessions.
 
+mod lifecycle;
 #[path = "public_history.rs"]
 mod public_history;
 
@@ -12,6 +13,8 @@ mod public_history;
     allow(dead_code, reason = "dormant project reservation substrate")
 )]
 mod project_reservation;
+
+use lifecycle::{DirectKind, Lifecycle};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,17 +79,54 @@ struct SubmissionDelivery {
     // task locks, or filesystem reads may occur while holding this lock.
     native_egress: Mutex<tokio_util::sync::CancellationToken>,
     // Project-only occupation; always accessed under native_egress first.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "dormant project reservation substrate")
-    )]
-    project_reservation: Mutex<Option<Arc<()>>>,
+    project_reservation: Mutex<project_reservation::ProjectSlot>,
     // Submitter clones share this one owner. Each outstanding FIFO item
     // holds one extra strong reference until the engine has handled it.
     mailbox: Arc<()>,
 }
 
+impl SubmissionDelivery {
+    fn retire_project_under_gate(
+        &self,
+        _gate: &std::sync::MutexGuard<'_, tokio_util::sync::CancellationToken>,
+    ) {
+        // Irreversible teardown cannot skip retirement on contention. This
+        // lock order matches all candidate/reservation operations. Poisoned
+        // state is still retired, never reopened or cleared.
+        self.project_reservation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retire();
+    }
+
+    fn retire_project(&self) {
+        let gate = self
+            .native_egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.retire_project_under_gate(&gate);
+    }
+}
+
+// Captured in the launched future before its first poll. This fallback
+// witnesses local actor disposal, not joined external effects or admission.
+struct ProjectParentGuard(Arc<SubmissionDelivery>);
+
+impl Drop for ProjectParentGuard {
+    fn drop(&mut self) {
+        self.0.retire_project();
+    }
+}
+
 impl Submitter {
+    pub(crate) fn retire_project_parent(&self) {
+        self.delivery.retire_project();
+    }
+
+    fn project_parent_guard(&self) -> ProjectParentGuard {
+        ProjectParentGuard(Arc::clone(&self.delivery))
+    }
+
     pub(crate) fn new(tx: UnboundedSender<Submission>) -> Self {
         Self {
             native_model: None,
@@ -109,6 +149,9 @@ impl Submitter {
             .native_egress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(&op, Op::End) {
+            self.delivery.retire_project_under_gate(&gate);
+        }
         gate.cancel();
         *gate = tokio_util::sync::CancellationToken::new();
         let receipt = Arc::clone(&self.delivery.mailbox);
@@ -659,6 +702,7 @@ pub struct Conversation {
     session: Weak<Session>,
     main_loop: Option<JoinHandle<()>>,
     native_host_only: bool,
+    lifecycle: Arc<Lifecycle>,
     workspace_rules: Arc<crate::project_instructions::RuleSnapshot>,
 }
 
@@ -718,8 +762,12 @@ impl Conversation {
         // Keep the idle authority alive; any ordinary submission has already
         // revoked native approval via Submitter::submit and only ends this
         // actor. No engine initialization, child tasks or tool dispatch.
+        let guard = sub.project_parent_guard();
         let main_loop = tokio::spawn(async move {
-            let _ = rx_sub.recv().await;
+            let _guard = guard;
+            let submission = rx_sub.recv().await;
+            session.retire_project_parent();
+            drop(submission);
             drop(session);
         });
         Ok(Self {
@@ -730,6 +778,7 @@ impl Conversation {
             session: weak,
             main_loop: Some(main_loop),
             native_host_only: true,
+            lifecycle: Lifecycle::native_host(),
             workspace_rules: Arc::new(crate::project_instructions::RuleSnapshot::Empty),
         })
     }
@@ -1275,8 +1324,12 @@ impl Conversation {
             .map(str::to_owned);
         let session = Arc::new(session.with_submitter(sub.clone()));
         let weak = Arc::downgrade(&session);
-        session.spawn_agent_initialization();
-        let main_loop = tokio::spawn(engine.main_loop(session, rx_sub));
+        let lifecycle = Lifecycle::ordinary(session.spawn_agent_initialization());
+        let guard = sub.project_parent_guard();
+        let main_loop = tokio::spawn(async move {
+            let _guard = guard;
+            engine.main_loop(session, rx_sub).await;
+        });
         Self {
             sub,
             rx_event: Arc::new(Mutex::new(rx_event)),
@@ -1285,6 +1338,7 @@ impl Conversation {
             session: weak,
             main_loop: Some(main_loop),
             native_host_only: false,
+            lifecycle,
             workspace_rules,
         }
     }
@@ -1360,7 +1414,10 @@ impl Conversation {
                 .upgrade()
                 .and_then(|s| s.client().for_side_question())
         };
-        Box::pin(super::side_question::ask(client, question, activity))
+        Box::pin(self.lifecycle.track(
+            DirectKind::SideQuestion,
+            super::side_question::ask(client, question, activity),
+        ))
     }
 
     /// Start a single isolated review only if the original live binding and the
@@ -1383,7 +1440,10 @@ impl Conversation {
             return None;
         }
         let client = reviewer.for_side_question()?;
-        Some(Box::pin(super::advisor::review(client, packet)))
+        Some(Box::pin(self.lifecycle.track(
+            DirectKind::Advisor,
+            super::advisor::review(client, packet),
+        )))
     }
 
     /// A local user action bound to this live session, not a model tool call.
@@ -1397,7 +1457,7 @@ impl Conversation {
     {
         let session = Weak::clone(&self.session);
         let ordinary = !self.native_host_only && self.sub.mailbox_drained();
-        async move {
+        let future = async move {
             use crate::client::protocol::{FunctionCall, ToolCall};
             use crate::middleware::runtime::ToolResultTarget;
             use crate::tools::tooldefs::ToolArgs;
@@ -1490,7 +1550,8 @@ impl Conversation {
             }
             super::cap_tool_output(&mut result.output, limit);
             Ok((result.output, result.exit_code))
-        }
+        };
+        self.lifecycle.track(DirectKind::Shell, future)
     }
 
     /// A clonable submit handle, for driving the conversation from other tasks.
@@ -1837,6 +1898,7 @@ impl Conversation {
     /// End the session and wait until its engine loop and running turn are gone.
     /// Events emitted on the way out can still be drained afterwards.
     pub async fn shutdown(&mut self) {
+        self.sub.retire_project_parent();
         self.close_mcp();
         let session = self.session.upgrade();
         self.sub.interrupt();
@@ -1853,6 +1915,9 @@ impl Conversation {
     ///
     /// This is to provide a proper UI with auto completion.
     pub fn ext_cmds(&self) -> Vec<ExtCmd> {
+        // Retain the actual initialization task's terminal result if ready;
+        // command availability and the normal nonblocking launch are unchanged.
+        let _ = self.lifecycle.observe_initialization();
         self.session
             .upgrade()
             .map_or_default(|s| s.agent_state.ext_cmds())
@@ -1862,6 +1927,7 @@ impl Conversation {
 impl Drop for Conversation {
     /// Nobody can read the session's events any more, so end it.
     fn drop(&mut self) {
+        self.sub.retire_project_parent();
         if self.main_loop.is_some() {
             self.close_mcp();
             if let Some(s) = self.session.upgrade() {

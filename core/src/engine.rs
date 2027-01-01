@@ -124,6 +124,7 @@ impl EngineImpl {
                         continue;
                     };
                     if builtin::handle_submission(Arc::clone(&session), submission).is_break() {
+                        session.retire_project_parent();
                         break;
                     }
                 }
@@ -144,11 +145,13 @@ impl EngineImpl {
                     let is_end = matches!(submission.op, Op::End);
                     if handler.is_none() {
                         if is_end {
+                            session.retire_project_parent();
                             break;
                         }
                         match imp.submission_handler(Arc::clone(&session)).await {
                             Ok(started) => handler = Some(started),
                             Err(error) => {
+                                session.retire_project_parent();
                                 session.emit_turn_failed(
                                     &submission_id,
                                     &Coded::new(error, "engine.wasm.start")
@@ -160,9 +163,13 @@ impl EngineImpl {
                     }
                     let handler = handler.as_mut().expect("instantiated just above");
                     match handler.handle_submission(&submission).await {
-                        Ok(control) if control.is_break() => break,
+                        Ok(control) if control.is_break() => {
+                            session.retire_project_parent();
+                            break;
+                        }
                         Ok(_) => {}
                         Err(error) => {
+                            session.retire_project_parent();
                             session.emit_turn_failed(
                                 &submission_id,
                                 &Coded::new(error, "engine.wasm.handle_submission"),
@@ -172,11 +179,15 @@ impl EngineImpl {
                     }
                     // `End` stops the loop whatever the module answered.
                     if is_end {
+                        session.retire_project_parent();
                         break;
                     }
                 }
             }
         }
+        // Receiver closure also retires the project binding; no ordinary
+        // engine, scratch authority or external quiescence is implied.
+        session.retire_project_parent();
         // However the loop ended, an accepted continuation can no longer
         // start; close the slot so a still-running turn task cannot fill it.
         session.close_continuation_slot();
