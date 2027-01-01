@@ -79,6 +79,14 @@ impl HistoricalShellReturn {
     }
 }
 
+/// Keep the two independent host-only receipts behind one optional pointer.
+/// Neither generic Message serialization nor extension payloads carry them.
+#[derive(Clone, Debug, Default)]
+pub struct HostToolReceipts {
+    historical_shell_return: Option<Box<HistoricalShellReturn>>,
+    edit_file_receipt: Option<Box<crate::session::edit_receipt::EditReceipt>>,
+}
+
 /// One message in the conversation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields = nullable)]
@@ -98,6 +106,9 @@ pub struct Message {
     #[serde(skip)]
     #[ts(skip)]
     pub(crate) observed_native_read: bool,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) host_tool_receipts: Option<Box<HostToolReceipts>>,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
@@ -128,11 +139,6 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub(crate) tool_interruption: Option<crate::protocol::ToolInterruption>,
-    /// Available throughout the live session, including an in-process model
-    /// rebind. Saved transcripts retain the original output, not this witness.
-    #[serde(skip)]
-    #[ts(skip)]
-    pub(crate) historical_shell_return: Option<Box<HistoricalShellReturn>>,
     /// Exact output items returned by the Responses API.
     ///
     /// Replaying these keeps reasoning and function-call context intact
@@ -188,6 +194,50 @@ pub struct Message {
 }
 
 impl Message {
+    /// Available throughout the live session, including an in-process model
+    /// rebind. Saved transcripts retain the original output, not this witness.
+    pub(crate) fn historical_shell_return(&self) -> Option<&HistoricalShellReturn> {
+        self.host_tool_receipts
+            .as_ref()?
+            .historical_shell_return
+            .as_deref()
+    }
+
+    pub(crate) fn set_historical_shell_return(
+        &mut self,
+        receipt: Option<Box<HistoricalShellReturn>>,
+    ) {
+        if self.host_tool_receipts.is_some() || receipt.is_some() {
+            self.host_tool_receipts
+                .get_or_insert_with(Default::default)
+                .historical_shell_return = receipt;
+        }
+    }
+
+    /// Local display-only evidence, persisted exclusively by the transcript codec.
+    pub(crate) fn edit_file_receipt(&self) -> Option<&crate::session::edit_receipt::EditReceipt> {
+        self.host_tool_receipts
+            .as_ref()?
+            .edit_file_receipt
+            .as_deref()
+    }
+
+    pub(crate) fn set_edit_file_receipt(
+        &mut self,
+        receipt: Option<Box<crate::session::edit_receipt::EditReceipt>>,
+    ) {
+        if self.host_tool_receipts.is_some() || receipt.is_some() {
+            self.host_tool_receipts
+                .get_or_insert_with(Default::default)
+                .edit_file_receipt = receipt;
+        }
+    }
+
+    pub(crate) fn take_edit_file_receipt(
+        &mut self,
+    ) -> Option<Box<crate::session::edit_receipt::EditReceipt>> {
+        self.host_tool_receipts.as_mut()?.edit_file_receipt.take()
+    }
     pub(super) fn anthropic_state(&self) -> &AnthropicState {
         static EMPTY: AnthropicState = AnthropicState {
             public_only: false,

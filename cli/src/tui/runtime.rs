@@ -13,7 +13,7 @@ use crossterm::event::Event as CtEvent;
 use sakanacode_core::client::{LlmClient, LlmError};
 use sakanacode_core::protocol::Event;
 use sakanacode_core::providers::Quota;
-use sakanacode_core::session::client::{Conversation, EventDetails};
+use sakanacode_core::session::client::{Conversation, LiveEventAnnotations};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
 use tokio::sync::{mpsc, oneshot};
@@ -150,7 +150,13 @@ enum InputDrain {
     Continue,
 }
 
-fn fold_core_event(app: &mut App, convo: &Conversation, event: Event, details: EventDetails) {
+fn fold_core_event(
+    app: &mut App,
+    convo: &Conversation,
+    event: Event,
+    annotations: LiveEventAnnotations,
+) {
+    let details = annotations.details;
     // Match the checklist snap to this completion without losing the
     // independently supplied tool-interruption metadata. A cancelled
     // completion must not update the checklist.
@@ -175,7 +181,7 @@ fn fold_core_event(app: &mut App, convo: &Conversation, event: Event, details: E
         }
         _ => None,
     };
-    app.on_live_core_event(event, details, observed);
+    app.on_live_core_event(event, annotations, observed);
 }
 
 pub(super) fn advisor_observed_status(
@@ -207,7 +213,7 @@ async fn drain_after_input(
     for _ in 0..64 {
         tokio::select! {
             biased;
-            maybe_core = convo.next_event_with_details() => match maybe_core {
+            maybe_core = convo.next_event_with_annotations() => match maybe_core {
                 Some((event, details)) => fold_core_event(app, convo, event, details),
                 None => return InputDrain::ConversationClosed,
             },
@@ -984,7 +990,7 @@ impl Runtime {
                 }
                 None => return Flow::Quit, // input thread ended
             },
-            maybe_core = self.convo.next_event_with_details() => match maybe_core {
+            maybe_core = self.convo.next_event_with_annotations() => match maybe_core {
                 Some((ev, details)) => {
                     self.retire_fixed_login_probe();
                     self.app.set_ext_cmds(self.convo.ext_cmds());
@@ -1136,7 +1142,7 @@ impl Runtime {
         self.drain_core_events().await
     }
 
-    /// Each `next_event_with_details()` poll acts as a try-recv — the ready() arm wins as
+    /// Each `next_event_with_annotations()` poll acts as a try-recv — the ready() arm wins as
     /// soon as the queue is empty, and the batch is folded into one repaint
     /// at the loop top.
     async fn drain_core_events(&mut self) -> Flow {
@@ -3282,7 +3288,7 @@ mod tests {
             ScratchReview::Shown {
                 decision: Ok(ScratchDecision::CoreChanged(
                     core_update,
-                    EventDetails::default()
+                    LiveEventAnnotations::default()
                 )),
                 restored: Err(std::io::ErrorKind::BrokenPipe.into()),
             },
@@ -3708,7 +3714,7 @@ mod tests {
         let id = convo.submitter().compact();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                let (event, details) = convo.next_event_with_details().await.unwrap();
+                let (event, details) = convo.next_event_with_annotations().await.unwrap();
                 if event.id == id && event.msg == EventMsg::TurnStarted {
                     fold_core_event(&mut app, &convo, event, details);
                     break;

@@ -1,0 +1,10 @@
+{
+  "linux-amd64": {
+    "sha256": "af44fb4ec1a86f03c1689e45428886a9c1758307ef39af094f143d067534543a",
+    "url": "https://files.pythonhosted.org/packages/e9/55/3bd5e411bc3b41c457fb0c4a61e19db5223b47b2b7ce6a10273d7247fe44/ty-1.5.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+  },
+  "linux-arm64": {
+    "sha256": "6e73da1399c70f802c717f1bc2983e5dc86118f80dc63653788a450c166d45b7",
+    "url": "https://files.pythonhosted.org/packages/9f/00/71f2e242fb4194037a6f196e9289d9436fcf7b3161af9769eb1999db7e64/ty-1.5.0-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl"
+  }
+}

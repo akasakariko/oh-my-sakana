@@ -15,9 +15,16 @@ on:
       - core/src/pathutils/**
       - core/src/tools/builtins/hashline/**
       - core/src/sandbox.rs
-      - core/src/sandbox/macos.rs
+      - core/src/sandbox/**
+      - core/src/lsp/**
+      - core/src/mcp/stdio.rs
+      - core/src/mcp/stdio/**
+      - core/src/session.rs
+      - core/src/session/**
+      - tools/diagnostics/**
+      - scripts/lsp*.py
       - core/src/tools/builtins/fs.rs
-      - core/src/tools/builtins/code/reads.rs
+      - core/src/tools/builtins/code/**
       - .github/workflows/macos_tui.yml
   pull_request:
     paths: *paths
@@ -52,6 +59,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Install sccache
@@ -72,10 +81,18 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
         run: cargo test --locked --manifest-path core/Cargo.toml --lib hashline
+      - name: Verify native Mac refuses automatic diagnostics before probing or launching
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+        run: cargo nextest run --locked --manifest-path core/Cargo.toml --lib --no-tests=fail -E 'test(=lsp::discovery::unsupported_tests::no_native_diagnostics_backend_never_probes_or_launches)'
+      - name: Verify Mac TUI refuses even typed installation notices
+        run: cargo nextest run --locked --manifest-path cli/Cargo.toml --no-tests=fail -E 'test(=tui::app::diagnostic_install::unsupported_tests::unsupported_host_never_queues_an_install_offer_even_for_a_typed_notice)'
       - name: Run CLI tests
         run: cargo nextest run --locked --manifest-path cli/Cargo.toml
       - name: Build CLI binary for the headless exercises
         run: cargo build --locked --manifest-path cli/Cargo.toml
+      - name: Verify real Mac edits keep their ordinary receipts without LSP
+        run: perl -e 'alarm shift; exec @ARGV' 360 python3 -Bu tools/diagnostics/oms_unsupported_macos.py cli/target/debug/oms
       # Bound each native exercise individually so a timeout identifies the script.
       - name: Exercise the headless CLI
         run: |

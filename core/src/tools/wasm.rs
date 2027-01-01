@@ -511,6 +511,7 @@ struct HostState {
     /// Paths this invocation wrote, so `remove-file` can refuse to delete
     /// one of them under another name.
     written: Vec<String>,
+    lsp_edits: Option<crate::lsp::Observer>,
 }
 
 impl HostState {
@@ -522,9 +523,18 @@ impl HostState {
     }
 
     fn write_file(&mut self, path: String, content: &[u8]) -> Result<(), String> {
-        self.write_policy(&path)?
-            .confined_write(&native_separators(&path), content)
+        let target = native_separators(&path);
+        let policy = self.write_policy(&path)?;
+        let pending = self
+            .lsp_edits
+            .as_ref()
+            .and_then(|o| o.prepare(&target, policy, content));
+        policy
+            .confined_write(&target, content)
             .map_err(|e| format!("{e:#}"))?;
+        if let (Some(o), Some(pending)) = (&self.lsp_edits, pending) {
+            o.committed(pending);
+        }
         self.written.push(path);
         Ok(())
     }
@@ -586,9 +596,21 @@ impl sakanacode::tool::host::Host for HostState {
                 "cannot remove {path}: it is the file this call wrote as {written}"
             ));
         }
-        policy
-            .confined_remove(&removed)
-            .map_err(|e| format!("{e:#}"))
+        if let Some(observer) = &self.lsp_edits {
+            let pending = policy
+                .confined_remove_observed(&removed, |actual, dir, leaf| {
+                    observer.prepare_removal(&removed, actual, policy, dir, leaf)
+                })
+                .map_err(|e| format!("{e:#}"))?;
+            if let Some(pending) = pending {
+                observer.committed(pending);
+            }
+        } else {
+            policy
+                .confined_remove(&removed)
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(())
     }
 
     fn replace_binary_file(&mut self, path: String, content: Vec<u8>) -> Result<(), String> {
@@ -831,7 +853,18 @@ impl WasmTool {
         preopens: &[Preopen],
         policy: Option<Policy>,
     ) -> anyhow::Result<ToolOutput> {
-        let raw = self.call(preopens, policy, |rt, store| {
+        self.invoke_observed(tool_name, args_json, preopens, policy, None)
+    }
+
+    fn invoke_observed(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+        preopens: &[Preopen],
+        policy: Option<Policy>,
+        lsp_edits: Option<crate::lsp::Observer>,
+    ) -> anyhow::Result<ToolOutput> {
+        let raw = self.call(preopens, policy, lsp_edits, |rt, store| {
             rt.call_invoke(store, tool_name, args_json)
         })?;
         let max_output_bytes = self
@@ -853,6 +886,7 @@ impl WasmTool {
         &self,
         preopens: &[Preopen],
         policy: Option<Policy>,
+        lsp_edits: Option<crate::lsp::Observer>,
         f: impl FnOnce(&ToolModule, &mut Store<HostState>) -> wasmtime::Result<R>,
     ) -> anyhow::Result<R> {
         let pre = self.compiled.get_or_compile()?;
@@ -874,6 +908,7 @@ impl WasmTool {
                 limits,
                 policy,
                 written: Vec::new(),
+                lsp_edits,
             },
         );
         store.limiter(|s| &mut s.limits);
@@ -942,12 +977,28 @@ pub async fn invoke_wasm_tool(
     let args_json = serde_json::to_string(&args).context("serialize tool arguments")?;
     let cancel = tool_args.cancel().clone();
     let policy = tool_args.policy().clone();
+    let turn = tool_args.turn.as_ref();
+    let observed = turn.is_some_and(|t| t.lsp_edits.is_some() || t.edit_receipt_origin.is_some());
+    let shipped = observed
+        && matches!(
+            (module.manifest.name(), tool_name.as_str()),
+            ("@std/edit-file", "edit_file") | ("@std/apply-patch", "apply_patch")
+        )
+        && embedded_tools()
+            .iter()
+            .any(|builtin| Arc::ptr_eq(builtin, &module));
+    if shipped && tool_name == "edit_file" {
+        if let Some(origin) = turn.and_then(|t| t.edit_receipt_origin.as_ref()) {
+            origin.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let lsp_edits = turn.filter(|_| shipped).and_then(|t| t.lsp_edits.clone());
     let mut task = tokio::task::spawn_blocking(move || {
         // A call may be cancelled while it waits for a blocking worker.
         if cancel.is_cancelled() {
             bail!(ToolCancelled("cancelled"));
         }
-        module.invoke_with_preopens(&tool_name, &args_json, &preopens, Some(policy))
+        module.invoke_observed(&tool_name, &args_json, &preopens, Some(policy), lsp_edits)
     });
     tokio::select! {
         _ = tool_args.cancel().cancelled() => {
@@ -1451,6 +1502,7 @@ mod tests {
             policy: Some(Policy::workspace_write([ws.clone()])),
             parameters_json: String::new(),
             written: Vec::new(),
+            lsp_edits: None,
         };
         let bytes = vec![0, 255, 128, 13, 10];
         let path = ws.join("screenshots/nested/page.png");
@@ -1515,6 +1567,7 @@ mod tests {
             policy: Some(Policy::workspace_write([ws.clone()])),
             parameters_json: String::new(),
             written: Vec::new(),
+            lsp_edits: None,
         };
         use sakanacode::tool::host::Host as _;
 
@@ -1612,6 +1665,7 @@ mod tests {
             policy: Some(Policy::workspace_write([ws.clone()])),
             parameters_json: String::new(),
             written: Vec::new(),
+            lsp_edits: None,
         };
         use sakanacode::tool::host::Host as _;
         let path = |name: &str| ws.join(name).to_str().unwrap().to_owned();
@@ -1662,6 +1716,7 @@ mod tests {
             policy: Some(Policy::workspace_write([ws.clone()])),
             parameters_json: String::new(),
             written: Vec::new(),
+            lsp_edits: None,
         };
         use sakanacode::tool::host::Host as _;
 

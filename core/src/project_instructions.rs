@@ -33,6 +33,61 @@ impl Workspace {
                 .zip(other.dir.dir_metadata().ok())
                 .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
     }
+
+    // Diagnostics may receive project bytes only from the physical workspace
+    // which the ordinary trust check admitted, not a replacement at its name.
+    // Keep all relative opens anchored to the held directory, and reject
+    // redirected ancestors and leaves with the writer's existing no-follow API.
+    fn diagnostic_parent<'a>(&self, path: &'a Path) -> io::Result<(cap_std::fs::Dir, &'a Path)> {
+        let relative = path.strip_prefix(&self.path).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "outside approved workspace",
+            )
+        })?;
+        let (parent, leaf) = relative.parent().zip(relative.file_name()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid diagnostic entry")
+        })?;
+        Ok((
+            self.diagnostic_directory(&self.path.join(parent))?,
+            Path::new(leaf),
+        ))
+    }
+
+    pub fn diagnostic_directory(&self, path: &Path) -> io::Result<cap_std::fs::Dir> {
+        use cap_fs_ext::DirExt as _;
+        let relative = path.strip_prefix(&self.path).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "outside approved workspace",
+            )
+        })?;
+        let mut dir = self.dir.try_clone()?;
+        for part in relative.components() {
+            if !matches!(part, std::path::Component::Normal(_)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "outside approved workspace",
+                ));
+            }
+            dir = dir.open_dir_nofollow(part)?;
+        }
+        Ok(dir)
+    }
+
+    pub fn open_diagnostic_file(&self, path: &Path) -> io::Result<std::fs::File> {
+        let (dir, leaf) = self.diagnostic_parent(path)?;
+        crate::pathutils::open_regular_entry_nofollow(&dir, leaf, false)
+    }
+
+    pub fn diagnostic_parent_matches(&self, path: &Path, actual: &cap_std::fs::Dir) -> bool {
+        use cap_fs_ext::MetadataExt as _;
+        self.diagnostic_parent(path)
+            .ok()
+            .and_then(|(approved, _)| approved.dir_metadata().ok())
+            .zip(actual.dir_metadata().ok())
+            .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+    }
 }
 
 /// Checked sessions keep exactly the text at the approval boundary. Only the
@@ -41,6 +96,12 @@ impl Workspace {
 pub enum RuleSnapshot {
     #[default]
     DynamicLeaf,
+    /// Preserve the headless cwd-only prompt contract and retain its physical
+    /// workspace, without claiming that the optional diagnostic trust passed.
+    /// Only an eligible write observation may ask for that additional check.
+    DeferredDynamicLeaf {
+        origin: std::sync::Arc<Workspace>,
+    },
     Empty,
     Approved {
         origin: std::sync::Arc<Workspace>,
@@ -50,9 +111,17 @@ pub enum RuleSnapshot {
 }
 
 impl RuleSnapshot {
+    pub fn diagnostic_workspace(&self) -> Option<(std::sync::Arc<Workspace>, bool)> {
+        match self {
+            Self::Approved { origin, .. } => Some((std::sync::Arc::clone(origin), false)),
+            Self::DeferredDynamicLeaf { origin } => Some((std::sync::Arc::clone(origin), true)),
+            Self::Empty | Self::DynamicLeaf => None,
+        }
+    }
+
     pub fn input(&self, cwd: &Workspace) -> serde_json::Value {
         match self {
-            Self::DynamicLeaf => {
+            Self::DynamicLeaf | Self::DeferredDynamicLeaf { .. } => {
                 let local = open_in(&cwd.dir).and_then(read_content).ok().flatten();
                 serde_json::json!({"parents": [], "local": local})
             }
@@ -161,6 +230,30 @@ pub fn inherited(cwd: &Path) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_reads_remain_anchored_even_if_workspace_name_is_replaced() {
+        use std::io::Read as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("test.c"), "approved fixture").unwrap();
+        let approved = Workspace::open(&root).unwrap();
+        fs::rename(&root, tmp.path().join("retained")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("test.c"), "replacement fixture").unwrap();
+        let actual = Workspace::open(&root).unwrap();
+        assert!(!approved.same(&actual));
+        assert!(!approved.diagnostic_parent_matches(&root.join("test.c"), &actual.dir));
+        let mut text = String::new();
+        approved
+            .open_diagnostic_file(&root.join("test.c"))
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "approved fixture");
+    }
 
     #[test]
     fn approved_input_is_bound_to_one_physical_workspace() {

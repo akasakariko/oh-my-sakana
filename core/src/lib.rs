@@ -54,6 +54,7 @@ pub(crate) mod error;
 mod ioutils;
 pub mod learn;
 mod local_trace;
+mod lsp;
 pub use local_trace::flush_local_trace;
 pub mod login;
 pub mod mcp;

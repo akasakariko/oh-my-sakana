@@ -103,8 +103,12 @@ jobs:
           - core
           - cli
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -158,7 +162,7 @@ jobs:
       if: matrix.dir == 'core'
       run: |
         sudo apt-get update -o Acquire::Languages=none
-        sudo apt-get install -y --no-install-recommends bubblewrap
+        sudo apt-get install -y --no-install-recommends bubblewrap clangd
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
         # The tests run on Landlock alone where this fails: it must not here.
         /usr/bin/bwrap --unshare-user --cap-drop ALL --ro-bind / / /usr/bin/bwrap --version
@@ -168,6 +172,12 @@ jobs:
         command: test
         args: --verbose
         directory: ${{ matrix.dir }}
+
+    - name: Verify real C diagnostics with installed clangd in the dedicated sandbox
+      if: matrix.dir == 'core'
+      env:
+        OMS_TEST_REQUIRED_CLANGD: /usr/bin/clangd
+      run: cargo test --locked --manifest-path core/Cargo.toml --lib session::lsp_tests::installed_clangd::installed_clangd_reports_real_c_edits_in_the_diagnostic_sandbox -- --exact
 
     - name: Exercise OpenRouter account catalog, slash IDs and streamed function tools
       if: matrix.dir == 'cli'
@@ -219,6 +229,78 @@ jobs:
     - name: Exercise headless limit recovery against a local Responses server
       if: matrix.dir == 'cli'
       run: python3 cli/tests/headless_limits.py cli/target/debug/oms
+
+    # Exercise the production path, after unrelated CLI suites: no LSP env
+    # overrides, project build, model key, local-machine installs or extra job.
+    - name: Prepare native diagnostics host on the disposable Linux CLI runner
+      id: native_diag_host
+      if: matrix.dir == 'cli'
+      env:
+        OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -eu
+        test "$OMS_CI_RUNNER_ENVIRONMENT" = github-hosted
+        test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+        test "$(id -u)" != 0
+        sudo -n /usr/bin/apt-get update -o Acquire::Languages=none
+        sudo -n /usr/bin/apt-get install -y --no-install-recommends bubblewrap clangd g++ zlib1g-dev
+        # The separately isolated core lane has legacy settings; never copy
+        # its global sysctl to this VM. Keep the vendor AppArmor policy and
+        # normal user-namespace controls. Fail clearly if they're unavailable.
+
+    - name: Require the genuine default C diagnostics edit loop
+      id: native_diag_c
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_host.outcome == 'success' }}
+      run: |
+        set -eu
+        python3 -Bu scripts/lsp_smoke.py cli/target/debug/oms /usr/bin/clangd --default-discovery
+
+    - name: Validate the native fixture and secure its package parent
+      id: native_diag_root
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_host.outcome == 'success' }}
+      env:
+        OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -eu
+        # The Ubuntu runner image deliberately makes /opt world-writable.
+        # Secure only that existing directory on this disposable VM so the
+        # unmodified production discovery can distinguish absence from an
+        # untrusted ancestor. The native installer still refuses unsafe roots.
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_test_native_lsp.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_jvm_sdk_provenance.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_crps_archive.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/test_ci_build_env.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/swift/test_build_linux.py
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_prepare_linux_fixture_root.py
+
+    - name: Require genuinely missing Python before any package staging
+      id: native_diag_missing
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_root.outcome == 'success' }}
+      env:
+        OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -eu
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/oms_missing_preflight.py cli/target/debug/oms
+
+    # Preserve the failed missing/C result in the job conclusion, but do not
+    # mask independent installed-language failures. Never stage before the
+    # genuine missing gate has completed, or after an unsafe preparation.
+    - name: Provision pinned native diagnostics on the disposable Linux CLI runner
+      id: native_diag_stage
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_root.outcome == 'success' && (steps.native_diag_missing.outcome == 'success' || steps.native_diag_missing.outcome == 'failure') }}
+      env:
+        OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -eu
+        python3 -IBu tools/diagnostics/ci_build_env.py --hosted -- tools/diagnostics/ci_native_lsp.py
+
+    - name: Require real default-discovery OMS edits for every native language
+      id: native_diag_languages
+      if: ${{ !cancelled() && matrix.dir == 'cli' && steps.native_diag_stage.outcome == 'success' }}
+      run: |
+        set -eu
+        bin="$PWD/cli/target/debug/oms"
+        python3 -Bu tools/diagnostics/ci_run_linux_native_lanes.py "$bin"
 
   native_headless_linux:
     # Dedicated release-fidelity lane: keep the Core's cfg(test)-only local
@@ -436,6 +518,8 @@ jobs:
       run: cargo test --locked --manifest-path core/Cargo.toml --lib hashline
     - name: Verify credential floor on native file tools and Windows path rules
       run: cargo test --locked --manifest-path core/Cargo.toml --lib credential_floor
+    - name: Verify unsupported diagnostics never probe or launch on Windows
+      run: cargo nextest run --locked --manifest-path core/Cargo.toml --lib --no-tests=fail -E 'test(=lsp::discovery::unsupported_tests::no_native_diagnostics_backend_never_probes_or_launches)'
     - name: Test session writer ownership and replay
       run: cargo nextest run --locked --manifest-path cli/Cargo.toml --test session_owner
     - name: Test doctor with closed pipes and the platform shell

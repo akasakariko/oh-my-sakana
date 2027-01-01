@@ -12,6 +12,7 @@ mod checklist;
 mod chrome;
 mod clipboard;
 mod composer;
+mod diagnostic_install;
 mod diff;
 mod events;
 mod feedback;
@@ -352,6 +353,7 @@ pub struct App {
     /// The bottom modal (`/usage`, `/status`, `/help`, `/model`). While open it owns
     /// the keyboard and paints in place of the composer and status line.
     modal: Option<Modal>,
+    diagnostic_offers: diagnostic_install::Offers,
     /// The Ctrl+O tool call view. While open it owns the keyboard and the
     /// whole screen (see [`tool_view`]).
     tool_view: Option<tool_view::ToolView>,
@@ -472,6 +474,7 @@ impl App {
             palette_selected: 0,
             commands: Default::default(),
             modal: None,
+            diagnostic_offers: Default::default(),
             tool_view: None,
             swarm: Default::default(),
             swarm_attached: None,
@@ -677,7 +680,7 @@ impl App {
         if self
             .modal
             .as_ref()
-            .is_some_and(|m| !m.update_fits(width, height.saturating_sub(Self::ACTIVITY_ROWS)))
+            .is_some_and(|m| !m.offer_fits(width, height.saturating_sub(Self::ACTIVITY_ROWS)))
         {
             self.modal = None;
         }
@@ -818,6 +821,9 @@ impl App {
     }
 
     pub fn rebind(&mut self, submitter: Submitter) {
+        // A queued observation belongs to the old binding, even if the same
+        // session ID survives a policy or model change. Retain only seen IDs.
+        self.clear_pending_diagnostic_offers();
         self.dismiss_side_question();
         self.advisor.reset_binding();
         if matches!(
@@ -863,6 +869,7 @@ impl App {
         self.shell_confirmation = None;
         self.pending_explicit_shell = None;
         if self.session_id != id {
+            self.clear_pending_diagnostic_offers();
             self.verbosity_hint = None;
             self.transcript.set_tool_detail(Default::default());
             self.reset_swarm_for_session_switch();
