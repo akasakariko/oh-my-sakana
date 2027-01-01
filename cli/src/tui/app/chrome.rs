@@ -306,6 +306,11 @@ impl App {
                 )
                 .unwrap_or_else(|| (modal.lines(modal_area.width, modal_area.height), None));
             paint_live(live, chunks[0], buf);
+            if matches!(modal.panel, super::modal::Panel::AdvisorVerify(..)) {
+                modal
+                    .check_frame_complete
+                    .set(modal.offer_fits(modal_area.width, modal_area.height));
+            }
             Paragraph::new(lines).render(modal_area, buf);
             return caret.map(|p| Position::new(modal_area.x + p.x, modal_area.y + p.y));
         }

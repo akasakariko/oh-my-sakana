@@ -166,6 +166,14 @@ jobs:
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
         # The tests run on Landlock alone where this fails: it must not here.
         /usr/bin/bwrap --unshare-user --cap-drop ALL --ro-bind / / /usr/bin/bwrap --version
+    - name: Require native verifier containment for CLI tests
+      if: matrix.dir == 'cli'
+      run: |
+        set -eu
+        sudo -n apt-get update -o Acquire::Languages=none
+        sudo -n apt-get install -y --no-install-recommends bubblewrap
+        # Normal vendor profile only; never relax user-namespace or AppArmor policy.
+        /usr/bin/bwrap --unshare-user --cap-drop ALL --ro-bind / / /usr/bin/true
     - name: Run tests
       uses: ClementTsang/cargo-action@v0.0.7
       with:

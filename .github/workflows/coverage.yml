@@ -58,6 +58,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           /usr/bin/bwrap --unshare-user --cap-drop ALL --ro-bind / / /usr/bin/bwrap --version
+      - name: Require native verifier containment for CLI tests
+        if: matrix.dir == 'cli'
+        run: |
+          set -eu
+          sudo -n apt-get update -o Acquire::Languages=none
+          sudo -n apt-get install -y --no-install-recommends bubblewrap
+          # Normal vendor profile only; never relax user-namespace or AppArmor policy.
+          /usr/bin/bwrap --unshare-user --cap-drop ALL --ro-bind / / /usr/bin/true
       - name: Run tests under coverage
         env:
           DIR: ${{ matrix.dir }}

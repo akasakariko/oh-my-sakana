@@ -47,6 +47,7 @@ use crate::policy::Policy;
 /// the descriptors of the ruleset and of the command's environment follow,
 /// then the command.
 const INNER_STEP: &str = "--sandbox-inner-step";
+const VERIFY_STEP: &str = "--sandbox-inner-verification-step";
 
 /// Whether this program began with [`enter`], and so becomes the inner step
 /// when started as it. Another program built on this crate (a test binary)
@@ -116,6 +117,7 @@ pub(super) fn confine_stdio(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Environment {
     Shell,
+    Verifier,
     Isolated,
 }
 
@@ -140,6 +142,30 @@ fn build_command(
     let ruleset = Option::<OwnedFd>::from(ruleset).context("no Landlock ruleset was made")?;
     bwrap::confine(policy, home, cwd, ruleset, program, environment)
         .context("refusing to run: cannot build the sandbox")
+}
+
+/// Only the direct Landlock launch or the already-pinned and confined inner
+/// step can attest a selected verifier. Do not substitute a weaker backend.
+pub(super) fn verification_command(
+    policy: &Policy,
+    cwd: &Path,
+    program: &str,
+) -> anyhow::Result<(Command, bool)> {
+    let library_home = dirs::home_dir();
+    let home = super::confined_credential_home(library_home.as_deref())?;
+    let ruleset = landlock::ruleset(policy, Some(home))?;
+    if policy.protected_paths().is_empty() {
+        return Ok((landlocked(policy, ruleset, program)?, false));
+    }
+    anyhow::ensure!(
+        exposed(policy)?.is_none(),
+        "requested protected mount sandbox unavailable for verification"
+    );
+    let ruleset = Option::<OwnedFd>::from(ruleset).context("no Landlock ruleset was made")?;
+    Ok((
+        bwrap::confine(policy, home, cwd, ruleset, program, Environment::Verifier)?,
+        true,
+    ))
 }
 
 /// `program` under `ruleset`, applied by the child right before `exec`.
@@ -181,10 +207,18 @@ fn landlocked(
 /// Become the command when `args` are those of the step inside `bwrap`;
 /// `Ok` at once for any other run of this program. `Err`: this run was that
 /// step and enforced nothing, so the host must exit.
-pub fn enter<I: Iterator<Item = OsString>>(mut args: I) -> io::Result<()> {
-    if args.nth(1).as_deref() != Some(OsStr::new(INNER_STEP)) {
+pub fn enter<I: Iterator<Item = OsString>>(
+    mut args: I,
+    supports_verified_exit: bool,
+) -> io::Result<bool> {
+    let step = args.nth(1);
+    let verifier = step.as_deref() == Some(OsStr::new(VERIFY_STEP));
+    if !verifier && step.as_deref() != Some(OsStr::new(INNER_STEP)) {
         ENTERS.store(true, Ordering::Relaxed);
-        return Ok(());
+        return Ok(false);
+    }
+    if verifier && !supports_verified_exit {
+        return Err(io::Error::other("host has no early verified-exit entry"));
     }
     let descriptor = |arg: Option<OsString>| -> Option<RawFd> { arg?.to_str()?.parse().ok() };
     let (ruleset, environment) = (descriptor(args.next()), descriptor(args.next()));
@@ -224,8 +258,11 @@ pub fn enter<I: Iterator<Item = OsString>>(mut args: I) -> io::Result<()> {
     });
     // Under what a caller set on the launcher, which reached this step.
     let unset = variables.filter(|(name, _)| std::env::var_os(name).is_none());
-    Err(std::process::Command::new(program)
-        .args(args)
-        .envs(unset)
-        .exec())
+    let mut command = std::process::Command::new(program);
+    command.args(args).envs(unset);
+    if verifier {
+        super::verification::linux::inner(&mut command)?;
+        return Ok(true);
+    }
+    Err(command.exec())
 }

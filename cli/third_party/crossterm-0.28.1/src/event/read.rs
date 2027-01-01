@@ -33,6 +33,14 @@ impl Default for InternalEventReader {
 }
 
 impl InternalEventReader {
+    pub(crate) fn clean_input_boundary(&self) -> bool {
+        // Fully decoded query responses belong to their own consumers and
+        // cannot later yield terminal input. Do not remove or stall on them.
+        self.events.iter().chain(&self.skipped_events)
+            .all(|e| !matches!(e, InternalEvent::Event(_)))
+            && self.source.as_ref().map_or(false, |s| s.clean_input_boundary())
+    }
+
     /// Returns a `Waker` allowing to wake/force the `poll` method to return `Ok(false)`.
     #[cfg(feature = "event-stream")]
     pub(crate) fn waker(&self) -> Waker {

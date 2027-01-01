@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::process::Command;
 
-use super::{seccomp, Environment, ENTERS, INNER_STEP};
+use super::{seccomp, Environment, ENTERS, INNER_STEP, VERIFY_STEP};
 use crate::policy::Policy;
 use crate::providers;
 
@@ -196,13 +196,18 @@ pub(super) fn confine(
     // can be replaced (an update, or the agent when a writable root holds
     // it), and the step runs before Landlock confines anything.
     let image = File::open("/proc/self/exe")?;
+    let entry = if environment == Environment::Verifier {
+        VERIFY_STEP
+    } else {
+        INNER_STEP
+    };
     let environment = match environment {
-        Environment::Shell => inherited(std::env::vars_os())?,
+        Environment::Shell | Environment::Verifier => inherited(std::env::vars_os())?,
         Environment::Isolated => inherited(std::iter::empty())?,
     };
     launch
         .arg(format!("/proc/self/fd/{}", image.as_raw_fd()))
-        .arg(INNER_STEP)
+        .arg(entry)
         .arg(ruleset.as_raw_fd().to_string())
         .arg(environment.as_raw_fd().to_string())
         .arg(program);

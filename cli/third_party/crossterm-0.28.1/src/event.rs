@@ -203,6 +203,14 @@ pub fn poll(timeout: Duration) -> std::io::Result<bool> {
     poll_internal(Some(timeout), &EventFilter)
 }
 
+/// Non-consuming snapshot of the single input reader, including cached
+/// events, incomplete input sequences, and the native terminal input queue.
+/// False also means unsupported, interrupted, or unavailable. Unlike
+/// `!poll(Duration::ZERO)?`, this never mistakes a partial escape for idle.
+pub fn oms_clean_input_boundary() -> bool {
+    lock_internal_event_reader().clean_input_boundary()
+}
+
 /// Reads a single [`Event`](enum.Event.html).
 ///
 /// This function blocks until an [`Event`](enum.Event.html) is available. Combine it with the

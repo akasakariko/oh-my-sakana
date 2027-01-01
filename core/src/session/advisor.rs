@@ -1,5 +1,7 @@
 //! Ephemeral, tool-free reviews. A packet can only contain user-selected text:
 //! there is no transcript, workspace reader, submitter, or tool dispatcher.
+pub mod verification;
+
 use crate::client::message::Message;
 
 use super::side_question::{read_only_once, SideAnswer};

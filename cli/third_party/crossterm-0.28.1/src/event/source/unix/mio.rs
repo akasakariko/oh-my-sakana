@@ -116,6 +116,13 @@ impl UnixInternalEventSource {
 }
 
 impl EventSource for UnixInternalEventSource {
+    fn clean_input_boundary(&self) -> bool {
+        self.ready.is_empty() && !self.tty_pending && !self.tty_hup && self.tty_end.is_none() && self.parser.buffer.is_empty()
+            && self.parser.internal_events.is_empty()
+            && super::terminal_input_empty(self.tty_fd.raw_fd())
+    }
+
+
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
         if let Some(event) = self.parser.next() {
             return Ok(Some(event));

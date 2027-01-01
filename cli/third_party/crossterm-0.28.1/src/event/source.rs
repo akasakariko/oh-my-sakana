@@ -21,6 +21,12 @@ pub(crate) trait EventSource: Sync + Send {
     /// Returns `Ok(None)` if there's no event available and timeout expires.
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>>;
 
+    /// Can the single reader establish an empty OS input queue and no
+    /// partially decoded or cached input? Unknown and unsupported are false.
+    fn clean_input_boundary(&self) -> bool {
+        false
+    }
+
     /// Did this backend confirm that its terminal can never deliver input again?
     #[cfg(feature = "event-stream")]
     fn is_permanently_closed(&self) -> bool {

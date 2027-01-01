@@ -5,6 +5,22 @@ on:
     paths:
       - '.github/workflows/windows_mxc.yml'
       - '.cargo/config.toml'
+      - 'cli/src/tui/app/advisor*'
+      - 'cli/src/tui/app/advisor/**'
+      - 'cli/src/tui/app/keys.rs'
+      - 'cli/src/tui/app/modal.rs'
+      - 'cli/src/tui/input.rs'
+      - 'cli/src/tui/app.rs'
+      - 'cli/src/tui/render/fullscreen.rs'
+      - 'cli/src/tui/runtime.rs'
+      - 'cli/src/tui/terminal.rs'
+      - 'cli/third_party/crossterm-*/src/event*'
+      - 'cli/third_party/crossterm-*/src/event/**'
+      - 'cli/tests/advisor_windows_unavailable.py'
+      - 'cli/tests/advisor_windows_checker/**'
+      - 'cli/tests/windows_console_driver.py'
+      - 'core/src/session/advisor*'
+      - 'core/src/session/advisor/**'
       - 'cli/src/headless*'
       - 'cli/src/headless/**'
       - 'cli/src/mcp*'
@@ -79,6 +95,17 @@ jobs:
       - name: Run a native MCP tool through headless OMS in the live MXC sandbox
         timeout-minutes: 4
         run: python -B -u cli/tests/mcp_session_windows.py "$env:CARGO_TARGET_DIR/debug/oms.exe"
+
+      - name: Require the Windows advisor no-dispatch invariant
+        run: |
+          $name = "tui::app::advisor::tests::windows_automatic_commands_never_dispatch_or_change_the_active_model"
+          $log = cargo test --locked --manifest-path cli/Cargo.toml --bin oms $name -- --exact --nocapture
+          $log
+          if ($LASTEXITCODE -ne 0 -or !(($log -join "`n").Contains("test $name ... ok")) -or !(($log -join "`n").Contains("test result: ok. 1 passed; 0 failed; 0 ignored"))) { throw "exact Windows refusal invariant did not pass once" }
+
+      - name: Verify Windows refuses automatic advisor and preserves manual review
+        timeout-minutes: 8
+        run: python -B -u cli/tests/advisor_windows_unavailable.py "$env:CARGO_TARGET_DIR/debug/oms.exe"
 
   reproduce-parent:
     if: github.event_name == 'pull_request' && github.head_ref == 'port/windows-mxc-37'

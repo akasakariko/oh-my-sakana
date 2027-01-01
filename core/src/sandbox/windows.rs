@@ -162,6 +162,70 @@ pub fn spawn(
     Ok(child)
 }
 
+/// Both supported Windows modes launch an explicitly native executable. Rust
+/// otherwise delegates batch files to cmd.exe. Supply an exact .exe suffix
+/// even for bare cargo/go so PATHEXT cannot select a script instead.
+pub(super) fn verified_program(program: &str) -> anyhow::Result<String> {
+    let normalized = program.replace('\\', "/");
+    let raw = normalized.as_bytes();
+    let rest = if raw.len() >= 2 && raw[0].is_ascii_alphabetic() && raw[1] == b':' {
+        &normalized[2..]
+    } else {
+        &normalized
+    };
+    anyhow::ensure!(
+        !normalized.starts_with("//")
+            && !rest.contains(':')
+            && !rest.chars().any(|ch| ch.is_control() || ch == '"'),
+        "verification requires a local native executable"
+    );
+    let name = rest.rsplit('/').next().unwrap_or_default();
+    anyhow::ensure!(
+        !name.is_empty() && !name.ends_with(['.', ' ']),
+        "invalid verifier executable"
+    );
+    if !name.contains('.') {
+        return Ok(format!("{program}.exe"));
+    }
+    anyhow::ensure!(
+        name.len() > 4
+            && std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+        "verification requires a native .exe executable"
+    );
+    Ok(program.to_owned())
+}
+
+/// MXC returns a handle to the requested argv process. No intervening shell,
+/// and no attempt to replace unavailable MXC with a bare Windows process.
+pub(super) async fn verified_exit(
+    policy: &Policy,
+    cwd: &Path,
+    argv: &[&str],
+) -> anyhow::Result<i32> {
+    let (program, args) = argv.split_first().context("no Windows verifier selected")?;
+    let program = verified_program(program)?;
+    let mut line = String::new();
+    for word in std::iter::once(program.as_str()).chain(args.iter().copied()) {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        push_argv(&mut line, word);
+    }
+    let mut child = spawn(policy, dirs::home_dir().as_deref(), cwd, &line)?;
+    let drain = async |pipe: Option<tokio::fs::File>| -> std::io::Result<()> {
+        if let Some(mut pipe) = pipe {
+            tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+        }
+        Ok(())
+    };
+    let out = child.take_stdout();
+    let err = child.take_stderr();
+    let (status, (), ()) = tokio::try_join!(child.wait(), drain(out), drain(err))?;
+    Ok(status)
+}
+
 /// A pipe server gets the same containment and filesystem/network rules as
 /// the shell. Its input is retained for the configured protocol peer, not a
 /// terminal. No inherited user environment or shell command string is used.
@@ -769,6 +833,96 @@ mod tests {
             push_argv(&mut quoted, arg);
             assert_eq!(quoted, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn advisor_verification_never_routes_batch_files_through_a_shell() {
+        assert_eq!(verified_program("cargo").unwrap(), "cargo.exe");
+        assert_eq!(verified_program("tool.EXE").unwrap(), "tool.EXE");
+        for invalid in ["test.bat", "test.CmD", "test.cmd.", "tool:batch.exe", ""] {
+            assert!(verified_program(invalid).is_err());
+        }
+        let work = tempfile::tempdir().unwrap();
+        let where_exe =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\where.exe");
+        for (query, expected) in [("where.exe", 0), ("oms249-no-such-native-program", 1)] {
+            let token = tokio_util::sync::CancellationToken::new();
+            assert_eq!(
+                super::super::verification::run(
+                    &Policy::full_access(),
+                    work.path(),
+                    [where_exe.to_str().unwrap(), query].into_iter(),
+                    &token
+                )
+                .await
+                .unwrap(),
+                expected
+            );
+            token.cancel();
+            assert!(super::super::verification::run(
+                &Policy::full_access(),
+                work.path(),
+                [where_exe.to_str().unwrap(), query].into_iter(),
+                &token
+            )
+            .await
+            .is_err());
+        }
+        for name in ["example.bat", "example.cmd"] {
+            let path = work.path().join(name);
+            std::fs::write(&path, "@exit /b 7\r\n").unwrap();
+            let program = path.to_str().unwrap();
+            for policy in [
+                Policy::full_access(),
+                Policy::read_only([work.path().to_path_buf()]),
+            ] {
+                let token = tokio_util::sync::CancellationToken::new();
+                assert!(super::super::verification::run(
+                    &policy,
+                    work.path(),
+                    [program].into_iter(),
+                    &token
+                )
+                .await
+                .is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn advisor_direct_mxc_exit_or_unavailable_no_shell_fallback() {
+        let Some(f) = fixture() else {
+            assert!(
+                std::env::var_os("OMS_REQUIRE_LIVE_MXC").is_none(),
+                "hosted verifier gate requires live MXC"
+            );
+            let cwd = std::env::current_dir().unwrap();
+            let policy = Policy::read_only([cwd.clone()]);
+            assert!(verified_exit(&policy, &cwd, &["where.exe", "where.exe"])
+                .await
+                .is_err());
+            return;
+        };
+        let exe =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\where.exe");
+        let exe = exe.to_str().unwrap();
+        assert_eq!(
+            verified_exit(&f.policy(), f.ws.path(), &[exe, "where.exe"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            verified_exit(&f.policy(), f.ws.path(), &[exe, "oms249-no-such-program"])
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            verified_exit(&f.policy(), f.ws.path(), &["oms249-no-such-program.exe"])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
