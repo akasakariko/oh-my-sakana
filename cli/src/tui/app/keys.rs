@@ -134,6 +134,9 @@ impl App {
         read_size: impl FnOnce() -> Option<(u16, u16)>,
         bracketed: bool,
     ) {
+        if self.route_diagnostic_input(&ev) {
+            return;
+        }
         // In an unbracketed terminal, a very short paste can be identical
         // to typing. Text and Enter alone therefore never launch a process.
         if !matches!(&ev, CtEvent::Resize(..))

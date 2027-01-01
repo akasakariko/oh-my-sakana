@@ -211,6 +211,112 @@ pub struct EventDetails {
     pub shell_job_id: Option<u64>,
 }
 
+/// Fixed server identities, not file names, model text, URLs or install commands.
+/// A multi-file edit needs at most one bit per server, including shared peers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MissingDiagnosticServers(u16);
+
+impl MissingDiagnosticServers {
+    const IDS: [&'static str; 12] = [
+        "clangd",
+        "rust-analyzer",
+        "ty",
+        "typescript",
+        "go",
+        "java",
+        "csharp",
+        "mago",
+        "ruby",
+        "shuck",
+        "kotlin",
+        "swift",
+    ];
+
+    pub fn insert(&mut self, id: &str) {
+        if let Some(index) = Self::IDS.iter().position(|known| *known == id) {
+            self.0 |= 1u16 << index;
+        }
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = &'static str> {
+        Self::IDS
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(index, id)| (self.0 & (1u16 << index) != 0).then_some(id))
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl<'a> FromIterator<&'a str> for MissingDiagnosticServers {
+    fn from_iter<T: IntoIterator<Item = &'a str>>(ids: T) -> Self {
+        let mut set = Self::default();
+        for id in ids {
+            set.insert(id);
+        }
+        set
+    }
+}
+
+/// Optional local annotations for one live event.
+///
+/// Missing-server offers are live-only. They do not change the event's wire format or `EventDetails`.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct LiveEventAnnotations {
+    pub details: EventDetails,
+    /// Only trusted core discovery after a successful edit sets a server bit.
+    pub diagnostic_servers_missing: MissingDiagnosticServers,
+    pub(crate) edit_file_receipt: Option<Box<super::edit_receipt::EditReceipt>>,
+}
+
+impl LiveEventAnnotations {
+    /// A display-only split for this exact edit_file call, when its native
+    /// receipt and host diagnostic annex reached the model without alteration.
+    /// None: legacy tool result; Some(0): known altered/unmatched native
+    /// result, so even plausible-looking replacement text is not a receipt.
+    pub fn edit_file_receipt_end(&self, id: &str, args: &str, output: &str) -> Option<usize> {
+        self.edit_file_receipt
+            .as_ref()
+            .map(|receipt| receipt.verified_end(id, args, output))
+    }
+    pub(super) fn withhold_edit_receipt(&mut self) {
+        if let Some(receipt) = self.edit_file_receipt.as_deref_mut() {
+            *receipt = super::edit_receipt::EditReceipt::Withheld;
+        }
+    }
+    pub(super) fn finish_native_annotations(
+        &mut self,
+        cancel: &tokio_util::sync::CancellationToken,
+        code: Option<i32>,
+    ) {
+        if cancel.is_cancelled()
+            || self.details.interruption.is_some()
+            || code.is_some_and(|c| c != 0)
+        {
+            self.diagnostic_servers_missing = MissingDiagnosticServers::default();
+            self.withhold_edit_receipt();
+        } else if matches!(
+            self.edit_file_receipt.as_deref(),
+            Some(super::edit_receipt::EditReceipt::Ordinary)
+        ) {
+            // Clean, ordinary edits without a diagnostic annex keep the old
+            // exact native text parser and add no persisted metadata.
+            self.edit_file_receipt = None;
+        }
+    }
+}
+impl From<EventDetails> for LiveEventAnnotations {
+    fn from(details: EventDetails) -> Self {
+        Self {
+            details,
+            ..Self::default()
+        }
+    }
+}
+
 /// In-process binding for a private scratch consent; never serialized,
 /// exposed to a planner, or derived from text. A same-ID rebind still has a
 /// different submission counter. This tracks the idle frontend boundary,
@@ -649,7 +755,9 @@ impl Conversation {
                 RuleSnapshot::Approved { origin, .. } => {
                     !Workspace::open(agent.cwd()).is_ok_and(|target| origin.same(&target))
                 }
-                RuleSnapshot::Empty | RuleSnapshot::DynamicLeaf => false,
+                RuleSnapshot::Empty
+                | RuleSnapshot::DynamicLeaf
+                | RuleSnapshot::DeferredDynamicLeaf { .. } => false,
             };
         if changed {
             return Err(OpenSessionError::TranscriptUnavailable {
@@ -1650,6 +1758,14 @@ impl Conversation {
     /// Receive the event alongside its in-process details, including the
     /// host-local job ID if this was a shell call.
     pub async fn next_event_with_details(&mut self) -> Option<(Event, EventDetails)> {
+        self.next_event_with_annotations()
+            .await
+            .map(|(event, annotations)| (event, annotations.details))
+    }
+
+    /// Receive one event and all of its live frontend annotations atomically.
+    /// Existing consumers can keep using `next_event_with_details` unchanged.
+    pub async fn next_event_with_annotations(&mut self) -> Option<(Event, LiveEventAnnotations)> {
         std::future::poll_fn(|cx| {
             let Ok(mut rx) = self.rx_event.lock() else {
                 return std::task::Poll::Ready(None);
@@ -1735,8 +1851,12 @@ impl Conversation {
     /// Events emitted on the way out can still be drained afterwards.
     pub async fn shutdown(&mut self) {
         self.close_mcp();
+        let session = self.session.upgrade();
         self.sub.interrupt();
         self.sub.submit(Op::End);
+        if let Some(lsp) = session.as_ref().and_then(|s| s.lsp.as_ref()) {
+            lsp.shutdown().await;
+        }
         if let Some(main_loop) = self.main_loop.take() {
             let _ = main_loop.await;
         }
@@ -1760,6 +1880,11 @@ impl Drop for Conversation {
     fn drop(&mut self) {
         if self.main_loop.is_some() {
             self.close_mcp();
+            if let Some(s) = self.session.upgrade() {
+                if let Some(lsp) = &s.lsp {
+                    lsp.stop();
+                }
+            }
             self.sub.interrupt();
             self.sub.submit(Op::End);
         }
@@ -2978,3 +3103,77 @@ mod checklist_compatibility_tests {
 
 #[cfg(test)]
 mod instruction_hierarchy_tests;
+
+#[cfg(test)]
+mod diagnostic_annotation_tests {
+    use super::*;
+    use crate::protocol::EventMsg;
+
+    #[tokio::test]
+    async fn diagnostic_install_annotations_pair_with_the_exact_live_event_without_changing_legacy_apis(
+    ) {
+        let cwd = tempfile::tempdir().unwrap();
+        let agent = AgentState::new(crate::client::LlmClient::new_null(), cwd.path())
+            .with_session_store(Arc::new(super::super::store::SessionStore::in_memory()));
+        let mut conversation = Conversation::spawn_unchecked(agent);
+        let session = conversation.session.upgrade().unwrap();
+        // Public source compatibility: callers can still construct the original
+        // two-field value without ..Default::default(), copy it, and reuse it.
+        let legacy = EventDetails {
+            interruption: None,
+            shell_job_id: None,
+        };
+        let copied = legacy;
+        let host = &session.agent_state;
+        let completion = || EventMsg::ToolCallEnd {
+            call_id: "same-provider-call".into(),
+            output: "saved".into(),
+            exit_code: Some(0),
+            images: vec![],
+        };
+        let missing: MissingDiagnosticServers = ["ty", "ty", "untrusted://do-not-open", "mago"]
+            .into_iter()
+            .collect();
+        host.emit_with_annotations(
+            "first",
+            completion(),
+            LiveEventAnnotations {
+                details: copied,
+                diagnostic_servers_missing: missing,
+                ..Default::default()
+            },
+        );
+        host.emit_with_details("second", completion(), legacy);
+        host.emit_with_annotations(
+            "third",
+            completion(),
+            LiveEventAnnotations {
+                details: legacy,
+                diagnostic_servers_missing: missing,
+                ..Default::default()
+            },
+        );
+        let (first, annotations) = conversation.next_event_with_annotations().await.unwrap();
+        assert_eq!(first.id, "first");
+        assert_eq!(
+            annotations
+                .diagnostic_servers_missing
+                .iter()
+                .collect::<Vec<_>>(),
+            ["ty", "mago"]
+        );
+        let (second, blank) = conversation.next_event_with_annotations().await.unwrap();
+        assert_eq!(second.id, "second");
+        assert!(blank.diagnostic_servers_missing.is_empty());
+        let (old_event, _): (Event, EventDetails) =
+            conversation.next_event_with_details().await.unwrap();
+        assert_eq!(old_event.id, "third");
+        let expected = serde_json::json!({
+            "type":"tool_call_end", "call_id":"same-provider-call", "output":"saved",
+            "exit_code":0, "images":[]
+        });
+        assert_eq!(serde_json::to_value(first.msg).unwrap(), expected);
+        assert_eq!(serde_json::to_value(old_event.msg).unwrap(), expected);
+        conversation.shutdown().await;
+    }
+}

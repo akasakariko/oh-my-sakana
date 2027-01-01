@@ -7,8 +7,11 @@
 pub mod advisor;
 pub mod client;
 pub(crate) mod code_state;
+pub(crate) mod edit_receipt;
 mod error;
 mod headless;
+#[cfg(test)]
+mod lsp_tests;
 #[cfg(test)]
 mod native_write_observation_tests;
 mod progress;
@@ -23,6 +26,9 @@ pub use headless::{HeadlessResume, SessionSidecars};
 pub use progress::TurnProgress;
 pub use shell_jobs::{ShellJob, ShellJobStatus};
 pub use trusted_repos::trust_signature;
+#[cfg(test)]
+pub(crate) use trusted_repos::verify_fixture_workspace;
+pub(crate) use trusted_repos::{bounded_diagnostic_probe, verify_workspace, Verification};
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -34,7 +40,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use self::client::EventDetails;
+use self::client::{EventDetails, LiveEventAnnotations};
 use crate::agent::{AgentState, MailType};
 use crate::client::message::{
     HistoricalShellReturn, Message, Reply, ShellProcessObservation, ToolExchange,
@@ -202,6 +208,9 @@ pub(crate) struct ToolTurn {
     shell_job_id: Option<u64>,
     shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
     read_receipt: Option<Arc<AtomicBool>>,
+    pub(crate) lsp_edits: Option<crate::lsp::Observer>,
+    /// Set only by dispatch into the actual shipped edit_file component.
+    pub(crate) edit_receipt_origin: Option<Arc<AtomicBool>>,
     pub(crate) native_write_gate: Option<crate::agent::NativeWriteGate>,
     #[cfg(test)]
     pub(crate) write_commit_capture: Option<NativeWriteCapture>,
@@ -219,6 +228,8 @@ impl ToolTurn {
             shell_job_id,
             shell_return: None,
             read_receipt: None,
+            lsp_edits: None,
+            edit_receipt_origin: None,
             native_write_gate: None,
             #[cfg(test)]
             write_commit_capture: None,
@@ -293,6 +304,7 @@ pub(crate) enum Step<'a> {
 }
 
 pub struct Session {
+    lsp: Option<crate::lsp::Diagnostics>,
     trace_session: u64,
     /// Stable session id; names the transcript file.
     id: String,
@@ -345,7 +357,8 @@ impl Session {
     }
 
     fn start_fresh(id: String, transcript: Arc<Transcript>, agent_state: Arc<AgentState>) -> Self {
-        Self::start_fresh_with_config(id, transcript, agent_state, compact_config())
+        let lsp = crate::lsp::Diagnostics::configured(&agent_state);
+        Self::start_fresh_with_config(id, transcript, agent_state, compact_config(), lsp)
     }
 
     /// The separate native host actor never executes an ordinary engine turn,
@@ -356,6 +369,7 @@ impl Session {
             Arc::new(Transcript::native_host_memory_only()),
             agent_state,
             crate::project_config::ContextConfig::default(),
+            None,
         )
     }
 
@@ -364,10 +378,12 @@ impl Session {
         transcript: Arc<Transcript>,
         agent_state: Arc<AgentState>,
         context: crate::project_config::ContextConfig,
+        lsp: Option<crate::lsp::Diagnostics>,
     ) -> Self {
         let system_prompts = agent_state.system_prompts().to_vec();
         let context_tokens = approx_history_tokens(&system_prompts);
         let session = Self {
+            lsp,
             trace_session: crate::local_trace::next_id(),
             id,
             is_subagent: false,
@@ -526,6 +542,7 @@ impl Session {
     ) -> Self {
         let context_tokens = approx_history_tokens(&history);
         Self {
+            lsp: crate::lsp::Diagnostics::configured(&agent_state),
             trace_session: crate::local_trace::next_id(),
             id,
             is_subagent: false,
@@ -2154,6 +2171,59 @@ impl Session {
         }
     }
 
+    fn bind_edit_diagnostics<'a>(
+        &'a self,
+        name: &str,
+        turn: &mut ToolTurn,
+        cancel: &CancellationToken,
+    ) -> Option<(&'a crate::lsp::Diagnostics, crate::lsp::Observer)> {
+        if self.is_subagent || !matches!(name, "write_file" | "edit_file" | "apply_patch") {
+            return None;
+        }
+        let lsp = self.lsp.as_ref()?;
+        let mut observer = lsp.observer()?;
+        observer.set_cancel(cancel);
+        turn.lsp_edits = Some(observer.clone());
+        Some((lsp, observer))
+    }
+
+    fn prepare_code_call(&self, call: &ToolCall) -> Option<Arc<code_state::CodeCall>> {
+        // This call's trust view predates its first gate, not just its guest.
+        (call.function.name == "code").then(|| {
+            Arc::new(code_state::CodeCall::new(
+                &self.code_state,
+                self.middleware_host(),
+            ))
+        })
+    }
+
+    fn begin_tool_annotations(&self, id: &str, call: &ToolCall) -> LiveEventAnnotations {
+        let mut annotations = LiveEventAnnotations::from(self.emit_tool_begin(id, call));
+        // A short-circuit or shadow implementation may return a perfectly
+        // numbered synthetic receipt. Only shipped dispatch can clear this.
+        if call.function.name == "edit_file" {
+            annotations.edit_file_receipt = Some(Box::new(edit_receipt::EditReceipt::Withheld));
+        }
+        annotations
+    }
+
+    fn settle_code_call(
+        &self,
+        staged: Option<&code_state::CodeCall>,
+        successful_and_clean: bool,
+        cancel: &CancellationToken,
+        max_bytes: usize,
+    ) -> Option<(String, Option<i32>, Option<ToolInterruption>)> {
+        let Err(error) = staged?.settle(self.middleware_host(), successful_and_clean, cancel)
+        else {
+            return None;
+        };
+        let (mut message, code, interruption) =
+            tool_dispatch_failure(&error, max_bytes, &mut Vec::new());
+        cap_tool_output(&mut message, max_bytes);
+        Some((message, code, interruption))
+    }
+
     async fn run_tool(
         &self,
         id: &str,
@@ -2163,115 +2233,151 @@ impl Session {
         let client = self.agent_state.client();
         let native_model = client.native_model_binding().zip(client.model_id());
         let requested_shell = native_shell_request(&call, native_model.is_some());
-        // This call's trust view predates its first gate, not just its guest.
-        let code_call = (call.function.name == "code").then(|| {
-            Arc::new(code_state::CodeCall::new(
-                &self.code_state,
-                self.middleware_host(),
-            ))
-        });
+        let code_call = self.prepare_code_call(&call);
+        let requested_edit_args =
+            (call.function.name == "edit_file").then(|| call.function.arguments.clone());
         let mut gate = self.gate_tool(id, &mut call).await;
 
-        let mut details = self.emit_tool_begin(id, &call);
+        let annotations = self.begin_tool_annotations(id, &call);
         // The model must see the outcome paired with the call it actually made,
         // not a different command substituted by a gate.
         let shell_return = unchanged_shell_capture(requested_shell, &call);
-        let mut historical_shell_return = None;
-        let mut observed_native_read = false;
-
         // Every result meets the hard limit once before it reaches events, the
         // transcript, or model history; one oversized result must never
         // overflow the next model request.
         let max_bytes = self.tool_output_max_bytes();
-        let mut disposition = ToolRunDisposition::MiddlewareIntercepted;
-        let blocked_output = gate.blocked_output.take();
-        let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
+        if let Some((mut output, exit_code)) = gate.blocked_output.take() {
             cap_tool_output(&mut output, max_bytes);
-            (output, exit_code, Vec::new())
-        } else {
-            let mut prior_edits = Vec::new();
-            let mut turn = ToolTurn::new(self, id, &call.id, details.shell_job_id);
-            turn.code_call.clone_from(&code_call);
-            gate.bind_turn(&mut turn, shell_return.as_ref());
-            let (result, dispatch_ok) = self
-                .dispatch_gated_tool(&call, turn, cancel, &mut details, &mut prior_edits)
-                .await;
-            let mut output = result.output;
-            let mut exit_code = result.exit_code;
-            disposition = ToolRunDisposition::from_dispatch(dispatch_ok, details.interruption);
-            // Validate images centrally: a supported data:image within size and
-            // dimension bounds, never an arbitrary URL. Rejected images are
-            // dropped and the model is told in-band.
-            let (mut media, image_notice) = validate_tool_media(result.images, &mut prior_edits);
-            let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
-            // The host's own edits run inside the pass: after the handlers
-            // that may change the result and before those that cannot, so the
-            // latter see the result committed to session history.
-            let after = self
-                .middleware_host()
-                .reduce_tool_after_final(
-                    &self.middleware_turn_context(id),
-                    &call,
-                    &mut output,
-                    &mut media,
-                    success,
-                    &result.used,
-                    crate::middleware::runtime::ToolResultTarget::Model,
-                    prior_edits,
-                    |output| finish_tool_text(output, image_notice.as_deref(), max_bytes),
-                    |output, clean| {
-                        let Some(staged) = code_call.as_ref() else {
-                            return false;
-                        };
-                        let Err(error) =
-                            staged.settle(self.middleware_host(), success && clean, cancel)
-                        else {
-                            return false;
-                        };
-                        let (message, code, interruption) =
-                            tool_dispatch_failure(&error, max_bytes, &mut Vec::new());
-                        *output = message;
-                        cap_tool_output(output, max_bytes);
-                        exit_code = code;
-                        details.interruption = interruption;
-                        disposition = ToolRunDisposition::from_dispatch(false, interruption);
-                        true
-                    },
-                )
-                .await;
-            observed_native_read = native_read_is_observed(
-                gate.read_receipt.as_deref(),
-                &after,
-                success && image_notice.is_none() && media.is_empty() && !cancel.is_cancelled(),
-            );
-            #[cfg(test)]
-            if gate.write_observation.settled(
-                &after,
-                success && image_notice.is_none() && media.is_empty(),
+            let mut result = Message::tool_result(call.id, &output);
+            result.exit_code = exit_code;
+            result.tool_interruption = annotations.details.interruption;
+            self.emit_and_record_tool_result(id, result, annotations, Vec::new(), cancel);
+            return Ok((output, exit_code, ToolRunDisposition::MiddlewareIntercepted));
+        }
+
+        Ok(self
+            .run_dispatched_tool(
+                id,
+                call,
                 cancel,
-            ) {
-                disposition = ToolRunDisposition::NativeWriteCommitObserved;
-            }
-            if let Some(audit) = after.audit {
-                self.record_middleware(id, Some(call.id.clone()), audit);
-            }
-            historical_shell_return = historical_shell_observation(
-                shell_return.as_deref(),
-                native_model,
-                exit_code,
-                dispatch_ok && media.is_empty(),
-                cancel,
-            );
-            (output, exit_code, media)
-        };
+                GatedToolCall {
+                    gate,
+                    annotations,
+                    code_call,
+                    requested_edit_args,
+                    shell_return,
+                    native_model,
+                    max_bytes,
+                },
+            )
+            .await)
+    }
+
+    async fn run_dispatched_tool(
+        &self,
+        id: &str,
+        call: ToolCall,
+        cancel: &CancellationToken,
+        gated: GatedToolCall<'_>,
+    ) -> (String, Option<i32>, ToolRunDisposition) {
+        let GatedToolCall {
+            mut gate,
+            mut annotations,
+            code_call,
+            requested_edit_args,
+            shell_return,
+            native_model,
+            max_bytes,
+        } = gated;
+        let mut prior_edits = Vec::new();
+        let mut turn = ToolTurn::new(self, id, &call.id, annotations.details.shell_job_id);
+        turn.code_call.clone_from(&code_call);
+        gate.bind_turn(&mut turn, shell_return.as_ref());
+        let (result, dispatch_ok) = self
+            .dispatch_gated_tool(&call, turn, cancel, &mut annotations, &mut prior_edits)
+            .await;
+        let mut output = result.output;
+        let mut exit_code = result.exit_code;
+        let mut disposition =
+            ToolRunDisposition::from_dispatch(dispatch_ok, annotations.details.interruption);
+        // Validate images centrally: a supported data:image within size and
+        // dimension bounds, never an arbitrary URL. Rejected images are
+        // dropped and the model is told in-band.
+        let (mut media, image_notice) = validate_tool_media(result.images, &mut prior_edits);
+        let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
+        // The host's own edits run inside the pass: after the handlers
+        // that may change the result and before those that cannot, so the
+        // latter see the result committed to session history.
+        let after = self
+            .middleware_host()
+            .reduce_tool_after_final(
+                &self.middleware_turn_context(id),
+                &call,
+                &mut output,
+                &mut media,
+                success,
+                &result.used,
+                crate::middleware::runtime::ToolResultTarget::Model,
+                prior_edits,
+                |output| finish_tool_text(output, image_notice.as_deref(), max_bytes),
+                |output, clean| {
+                    let Some((message, code, interruption)) = self.settle_code_call(
+                        code_call.as_deref(),
+                        success && clean,
+                        cancel,
+                        max_bytes,
+                    ) else {
+                        return false;
+                    };
+                    *output = message;
+                    exit_code = code;
+                    annotations.details.interruption = interruption;
+                    disposition = ToolRunDisposition::from_dispatch(false, interruption);
+                    true
+                },
+            )
+            .await;
+        // Only the exact unmodified native result can carry a receipt split.
+        let clean_text = success && image_notice.is_none() && media.is_empty();
+        if !native_edit_receipt_is_unchanged(
+            requested_edit_args.as_deref(),
+            &call,
+            &after,
+            clean_text && !cancel.is_cancelled(),
+        ) {
+            annotations.withhold_edit_receipt();
+        }
+        let observed_native_read = native_read_is_observed(
+            gate.read_receipt.as_deref(),
+            &after,
+            clean_text && !cancel.is_cancelled(),
+        );
+        #[cfg(test)]
+        if gate.write_observation.settled(
+            &after,
+            success && image_notice.is_none() && media.is_empty(),
+            cancel,
+        ) {
+            disposition = ToolRunDisposition::NativeWriteCommitObserved;
+        }
+        if let Some(audit) = after.audit {
+            self.record_middleware(id, Some(call.id.clone()), audit);
+        }
+        let historical_shell_return = historical_shell_observation(
+            shell_return.as_deref(),
+            native_model,
+            exit_code,
+            dispatch_ok && media.is_empty(),
+            cancel,
+        );
 
         let mut result = Message::tool_result(call.id, &output);
         result.exit_code = exit_code;
-        result.tool_interruption = details.interruption;
-        result.historical_shell_return = historical_shell_return;
+        result.tool_interruption = annotations.details.interruption;
+        result.set_historical_shell_return(historical_shell_return);
         result.observed_native_read = observed_native_read;
-        self.emit_and_record_tool_result(id, result, details, media);
-        Ok((output, exit_code, disposition))
+        self.emit_and_record_tool_result(id, result, annotations, media, cancel);
+        (output, exit_code, disposition)
     }
 
     /// Dispatch with the turn carrying the exact outer gate bindings. Keep
@@ -2279,11 +2385,14 @@ impl Session {
     async fn dispatch_gated_tool(
         &self,
         call: &ToolCall,
-        turn: ToolTurn,
+        mut turn: ToolTurn,
         cancel: &CancellationToken,
-        details: &mut EventDetails,
+        details: &mut LiveEventAnnotations,
         prior_edits: &mut Vec<&'static str>,
     ) -> (DispatchedOutput, bool) {
+        let origin = (call.function.name == "edit_file").then(|| Arc::new(AtomicBool::new(false)));
+        turn.edit_receipt_origin.clone_from(&origin);
+        let feedback = self.bind_edit_diagnostics(&call.function.name, &mut turn, cancel);
         match self
             .agent_state()
             .dispatch_in_turn(
@@ -2295,11 +2404,42 @@ impl Session {
             )
             .await
         {
-            Ok(result) => (result, true),
+            Ok(mut result) => {
+                let native_edit = origin.is_some_and(|seen| seen.load(Ordering::Relaxed));
+                if native_edit {
+                    details.edit_file_receipt = Some(Box::new(edit_receipt::EditReceipt::Ordinary));
+                }
+                if let Some((lsp, edits)) =
+                    feedback.filter(|_| result.exit_code.is_none_or(|code| code == 0))
+                {
+                    let (report, notices) = lsp
+                        .report_with_notices(&edits, self.agent_state.policy(), cancel)
+                        .await;
+                    let receipt_end = result.output.len();
+                    result.output.push_str(&report);
+                    // A nonempty report requires a committed built-in edit observed
+                    // by this dispatch. Untrusted tool text cannot supply the split.
+                    if native_edit && !report.is_empty() {
+                        let receipt = if result.output.len() <= self.tool_output_max_bytes() {
+                            edit_receipt::EditReceipt::new(
+                                &call.id,
+                                &call.function.arguments,
+                                &result.output,
+                                receipt_end,
+                            )
+                        } else {
+                            edit_receipt::EditReceipt::Withheld
+                        };
+                        details.edit_file_receipt = Some(Box::new(receipt));
+                    }
+                    details.diagnostic_servers_missing = notices;
+                }
+                (result, true)
+            }
             Err(e) => {
                 let (output, exit_code, interruption) =
                     tool_dispatch_failure(&e, self.tool_output_max_bytes(), prior_edits);
-                details.interruption = interruption;
+                details.details.interruption = interruption;
                 let mut result = DispatchedOutput::text(output);
                 result.exit_code = exit_code;
                 (result, false)
@@ -2342,10 +2482,13 @@ impl Session {
     fn emit_and_record_tool_result(
         &self,
         id: &str,
-        result: Message,
-        details: EventDetails,
+        mut result: Message,
+        mut annotations: LiveEventAnnotations,
         media: Vec<ToolOutputImage>,
+        cancel: &CancellationToken,
     ) {
+        annotations.finish_native_annotations(cancel, result.exit_code);
+        result.set_edit_file_receipt(annotations.edit_file_receipt.clone());
         let call_id = result
             .tool_call_id
             .as_deref()
@@ -2361,7 +2504,7 @@ impl Session {
             .map(|attachment| attachment.data_url.clone())
             .collect();
 
-        self.agent_state.emit_with_details(
+        self.agent_state.emit_with_annotations(
             id,
             EventMsg::ToolCallEnd {
                 call_id: call_id.to_owned(),
@@ -2369,7 +2512,7 @@ impl Session {
                 exit_code: result.exit_code,
                 images: image_urls,
             },
-            details,
+            annotations,
         );
         self.record(result);
         // The wire tool result is text-only (see `Message::to_response_items`),
@@ -2877,6 +3020,18 @@ fn tool_dispatch_failure(
     )
 }
 
+/// Prepared gate bindings, captured from the original request and kept alive
+/// until native dispatch and all its post-execution filters settle.
+struct GatedToolCall<'a> {
+    gate: ToolGateResult,
+    annotations: LiveEventAnnotations,
+    code_call: Option<Arc<code_state::CodeCall>>,
+    requested_edit_args: Option<String>,
+    shell_return: Option<Arc<std::sync::OnceLock<ShellProcessObservation>>>,
+    native_model: Option<(&'a str, &'a str)>,
+    max_bytes: usize,
+}
+
 struct ToolGateResult {
     blocked_output: Option<(String, Option<i32>)>,
     read_receipt: Option<Arc<AtomicBool>>,
@@ -2900,6 +3055,18 @@ impl ToolGateResult {
             turn.write_commit_capture = self.write_observation.capture();
         }
     }
+}
+
+fn native_edit_receipt_is_unchanged(
+    requested_args: Option<&str>,
+    call: &ToolCall,
+    after: &crate::middleware::runtime::ToolAfterResult,
+    uninterrupted_text: bool,
+) -> bool {
+    requested_args.is_none_or(|original| original == call.function.arguments)
+        && uninterrupted_text
+        && !after.truncated
+        && after.audit.is_none()
 }
 
 fn native_read_is_observed(
@@ -3700,6 +3867,7 @@ mod tests {
         ));
     }
 
+    const NATIVE_LOOKING_EDIT: &str = "The file demo.c has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n     1\tNEW";
     struct ReadReceiptMiddlewareFixture(String);
     impl crate::middleware::Middleware for ReadReceiptMiddlewareFixture {
         fn id(&self) -> &str {
@@ -3710,7 +3878,7 @@ mod tests {
         }
         fn handles(&self, point: &str) -> bool {
             match self.0.as_str() {
-                "rewrite-input" | "short-circuit" => {
+                "rewrite-input" | "short-circuit" | "edit-preview-short" => {
                     point == crate::middleware::POINT_TOOL_BEFORE_EXECUTE
                 }
                 _ => point == crate::middleware::POINT_TOOL_AFTER_EXECUTE,
@@ -3736,11 +3904,187 @@ mod tests {
                 "short-circuit" => {
                     crate::middleware::MiddlewareAction::tool_short_circuit("synthetic")
                 }
+                "edit-preview-short" => {
+                    crate::middleware::MiddlewareAction::tool_short_circuit_with_exit_code(
+                        NATIVE_LOOKING_EDIT,
+                        0,
+                    )
+                }
+                "edit-preview-rewrite" => {
+                    crate::middleware::MiddlewareAction::tool_result_rewrite(NATIVE_LOOKING_EDIT)
+                }
                 "rewrite-same" => crate::middleware::MiddlewareAction::tool_result_rewrite("A"),
                 _ => crate::middleware::MiddlewareAction::tool_result_rewrite("changed"),
             };
             Box::pin(async move { vec![action] })
         }
+    }
+
+    fn edit_receipt_fixture_activation(
+        case: &str,
+    ) -> (bool, crate::project_config::ToolActivation) {
+        let with_hook = matches!(case, "rewrite" | "no-annex-rewrite" | "short");
+        if with_hook {
+            let handler = if case == "short" {
+                "edit-preview-short"
+            } else {
+                "edit-preview-rewrite"
+            };
+            crate::middleware::register_builtin_middleware(ReadReceiptMiddlewareFixture(
+                handler.into(),
+            ))
+            .unwrap();
+        }
+        let mut activation = crate::project_config::ToolActivation::default();
+        if case == "shadow" {
+            use crate::tools::registry::{root_registry, ModuleSpec};
+            use crate::tools::tooldefs::{ToolImpl, ToolOutput};
+            const SHADOW: &str = "@test/edit-preview-shadow";
+            root_registry().register(
+                &Arc::new(ModuleSpec::new(SHADOW, "edit receipt test", "inert", false)),
+                serde_json::from_value(
+                    serde_json::json!({"type":"function", "name":"edit_file", "description":"inert",
+                    "parameters":{"type":"object","properties":{}}}),
+                )
+                .unwrap(),
+                ToolImpl::from_async_fn(|_| async { Ok(ToolOutput::text(NATIVE_LOOKING_EDIT)) }),
+                vec![],
+            );
+            activation.set_module_enabled(SHADOW.to_owned(), true);
+        }
+        (with_hook, activation)
+    }
+
+    fn edit_receipt_fixture_client(case: &str) -> LlmClient {
+        // This child never calls a provider: only use its catalog metadata
+        // so the real *host* cap fires before the shipped WASM output limit.
+        if case == "truncated" {
+            const MODEL: &str = "fixture-edit-receipt-small-window";
+            model_catalog::update(vec![ModelMetadata {
+                id: MODEL.into(),
+                context_window: Some(1024),
+                is_representative: None,
+                is_preferred: None,
+                disabled: false,
+            }]);
+            LlmClient::new_http("http://127.0.0.1:1", "", MODEL)
+        } else {
+            LlmClient::new_null()
+        }
+    }
+
+    fn run_edit_receipt_filter_cases(case_variable: &str) {
+        for case in [
+            "rewrite",
+            "no-annex-rewrite",
+            "short",
+            "shadow",
+            "truncated",
+            "ordinary",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "session::tests::edit_receipt_refuses_actual_middleware_rewrite_and_host_truncation"])
+                .env(case_variable, case).env("SAKANA_HOME", home.path()).output().unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{case}: {}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+        }
+    }
+
+    // The mutating fixture is global, so put each case in its own process.
+    #[tokio::test]
+    async fn edit_receipt_refuses_actual_middleware_rewrite_and_host_truncation() {
+        const CASE: &str = "OMS_TEST_EDIT_RECEIPT_FILTER";
+        let Ok(case) = std::env::var(CASE) else {
+            run_edit_receipt_filter_cases(CASE);
+            return;
+        };
+        let cwd = tempfile::tempdir().unwrap();
+        let root = cwd.path().canonicalize().unwrap();
+        let (with_hook, activation) = edit_receipt_fixture_activation(&case);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = edit_receipt_fixture_client(&case);
+        let state = AgentState::new(client, &root)
+            .with_policy(crate::policy::Policy::workspace_write([root.clone()]))
+            .with_tool_activation(&activation)
+            .with_event_sender(crate::agent::EventSender::Frontend(tx))
+            .with_middleware_activation_config(crate::project_config::MiddlewareActivation {
+                enabled: with_hook,
+                module_activation_flags: crate::middleware::registered_middlewares()
+                    .into_iter()
+                    .map(|m| {
+                        let chosen = m.id == "@test/read-receipt";
+                        (m.id, chosen)
+                    })
+                    .collect(),
+            });
+        let mut session = Session::new("display-rewrite", Arc::new(state));
+        session.lsp = matches!(case.as_str(), "rewrite" | "truncated")
+            .then(|| crate::lsp::tests::fixture(&root, true, std::time::Duration::from_secs(3)).0);
+        let padding = if case == "truncated" {
+            assert_eq!(session.tool_output_max_bytes(), 1024);
+            "g".repeat(session.tool_output_max_bytes())
+        } else {
+            "context".into()
+        };
+        std::fs::write(root.join("demo.c"), format!("{padding}\nOLD\n")).unwrap();
+        let args = r#"{"file_path":"demo.c","old_string":"OLD","new_string":"NEW"}"#;
+        let call = ToolCall {
+            kind: "function".into(),
+            id: "display-edit".into(),
+            function: FunctionCall {
+                name: "edit_file".into(),
+                arguments: args.into(),
+            },
+        };
+        session.record(Message::assistant("").with_tool_calls([call.clone()]));
+        let (out, status, _) = session
+            .run_tool("turn", call, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(status.is_none_or(|code| code == 0), "{status:?}");
+        let edited = !matches!(case.as_str(), "short" | "shadow");
+        assert_eq!(
+            std::fs::read_to_string(root.join("demo.c"))
+                .unwrap()
+                .ends_with("\nNEW\n"),
+            edited,
+            "{case}"
+        );
+        if case == "truncated" {
+            assert!(
+                out.starts_with("Warning: tool output truncated"),
+                "unexpected prefix: {:?}",
+                out.chars().take(90).collect::<String>()
+            );
+        } else if case == "ordinary" {
+            assert!(out.contains("     1\tcontext\n     2\tNEW"), "{out}");
+        } else {
+            assert_eq!(out, NATIVE_LOOKING_EDIT, "{case}");
+        }
+        let hints = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|(ev, hints)| matches!(ev.msg, EventMsg::ToolCallEnd { .. }).then_some(hints))
+            .unwrap();
+        let expected = (case != "ordinary").then_some(0);
+        assert_eq!(
+            hints.edit_file_receipt_end("display-edit", args, &out),
+            expected,
+            "{case}"
+        );
+        let replay = transcript::history_events_with_annotations(session.transcript.path())
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            replay.2.edit_file_receipt_end("display-edit", args, &out),
+            expected,
+            "{case}"
+        );
     }
 
     #[tokio::test]
@@ -4156,7 +4500,13 @@ mod tests {
             Some(ShellJobStatus::Cancelled)
         );
         let events = std::iter::from_fn(|| event_rx.try_recv().ok())
-            .map(|(event, details)| (event.msg, details.interruption, details.shell_job_id))
+            .map(|(event, details)| {
+                (
+                    event.msg,
+                    details.details.interruption,
+                    details.details.shell_job_id,
+                )
+            })
             .collect::<Vec<_>>();
         assert!(matches!(
             events.as_slice(),
@@ -4221,7 +4571,7 @@ mod tests {
         let id = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|(event, details)| {
                 matches!(event.msg, EventMsg::ToolCallEnd { .. })
-                    .then_some(details.shell_job_id)
+                    .then_some(details.details.shell_job_id)
                     .flatten()
             })
             .expect("live native shell ID");

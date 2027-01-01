@@ -36,8 +36,7 @@ impl App {
         self.context_tokens = None;
         self.context_status = None;
         self.footer_totals = None;
-        let Ok(events) = sakanacode_core::transcript::history_events_with_interruptions(&path)
-        else {
+        let Ok(events) = sakanacode_core::transcript::history_events_with_annotations(&path) else {
             return 0;
         };
         let first = self.transcript.blocks().len();
@@ -46,7 +45,7 @@ impl App {
             sender_id: String::new(),
             msg,
         };
-        for (_, msg, interruption) in events {
+        for (_, msg, annotations) in events {
             match msg {
                 EventMsg::UserMessage(input) => {
                     if !input.text().trim().is_empty() {
@@ -79,7 +78,7 @@ impl App {
                     if !self.op.is_active() {
                         self.on_core_event(event(EventMsg::TurnStarted));
                     }
-                    self.on_core_event_with_interruption(event(msg), interruption);
+                    self.on_live_core_event(event(msg), annotations, None);
                 }
             }
         }
@@ -222,6 +221,7 @@ mod tests {
                 status,
                 duration,
                 seq: 0,
+                ..
             }, Block::Assistant(a2)] => {
                 assert_eq!(u, "build it");
                 assert_eq!(a1, "running the build");

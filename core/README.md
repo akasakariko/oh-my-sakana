@@ -225,3 +225,5 @@ on the tagged `type` field.
 First-party code in this repository is licensed under the
 [Apache License, Version 2.0](https://github.com/akasakariko/oh-my-sakana/blob/main/LICENSE).
 Third-party code and assets keep their own licenses.
+
+[Edit diagnostics](../docs/edit-diagnostics.md) are on by default in trusted workspaces on supported Linux hosts. After a successful edit, OMS reports new or cleared findings from the installed checker and leaves the change in place if feedback is unavailable. Use `OMS_LSP=0` to opt out for a launch.

@@ -507,8 +507,7 @@ impl<'a> History<'a, '_> {
                 // the second block is the original, untouched tool output.
                 if !active && !self.summary {
                     if let Some(label) = m
-                        .historical_shell_return
-                        .as_ref()
+                        .historical_shell_return()
                         .and_then(|r| r.projection_label(self.model, self.origin))
                     {
                         result["content"] = json!([text_block(&label), text_block(text)]);

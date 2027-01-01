@@ -32,6 +32,9 @@ pub enum Block {
         tool: String,
         args: String,
         output: String,
+        /// Trusted, per-result byte boundary. The full output is retained;
+        /// only the strict native diff parser takes the receipt prefix.
+        edit_receipt_end: Option<usize>,
         /// Final host-reported state, shared with the tool viewer.
         status: CardStatus,
         /// How long the call took. `None` for a replayed session: the
@@ -149,6 +152,7 @@ fn render_block_rows(
             tool,
             args,
             output,
+            edit_receipt_end,
             status,
             duration,
             ..
@@ -160,6 +164,7 @@ fn render_block_rows(
                 tool,
                 args,
                 Some(output),
+                *edit_receipt_end,
                 *status,
                 *duration,
                 width as usize,
@@ -294,6 +299,7 @@ pub(super) fn tool_card(
     tool: &str,
     args: &str,
     result: Option<&str>,
+    edit_receipt_end: Option<usize>,
     status: CardStatus,
     duration: Option<Duration>,
     width: usize,
@@ -304,6 +310,7 @@ pub(super) fn tool_card(
         tool,
         args,
         result,
+        edit_receipt_end,
         status,
         duration,
         width,
@@ -318,6 +325,7 @@ fn with_tool_card<T>(
     tool: &str,
     args: &str,
     result: Option<&str>,
+    edit_receipt_end: Option<usize>,
     status: CardStatus,
     duration: Option<Duration>,
     width: usize,
@@ -343,7 +351,11 @@ fn with_tool_card<T>(
             args,
             context,
             edit_cwd,
-            result.filter(|_| status == CardStatus::Ok),
+            result.filter(|_| status == CardStatus::Ok).map(|full| {
+                edit_receipt_end
+                    .and_then(|end| full.get(..end))
+                    .unwrap_or(full)
+            }),
         );
         let header = edit.as_ref().map(|e| e.header.clone());
         (edit, header)
@@ -1012,6 +1024,7 @@ impl App {
                         &lt.tool,
                         &lt.args,
                         None,
+                        None,
                         CardStatus::Running(self.anim_frame),
                         None,
                         width as usize,
@@ -1324,6 +1337,7 @@ mod tests {
             tool: "bash".into(),
             args: "ls".into(),
             output: "payload".into(),
+            edit_receipt_end: None,
             status: CardStatus::Ok,
             duration: None,
             seq: 0,
@@ -1457,6 +1471,7 @@ mod tests {
             tool: "bash".into(),
             args: "inert".into(),
             output: "exit code 0\nelapsed 0.0s\nXYA\tB\tQ\nXYB     C".into(),
+            edit_receipt_end: None,
             status: CardStatus::Ok,
             duration: None,
             seq: 0,
@@ -1594,6 +1609,72 @@ mod tests {
     /// line of the string it could not match, where a row would keep three
     /// lines of context.
     #[test]
+    fn edit_receipt_split_restores_context_without_trusting_a_fake_tail() {
+        let args = r#"{"file_path":"demo.c","old_string":"OLD","new_string":"NEW"}"#;
+        let receipt = "The file demo.c has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n     4\tline four\n     5\tline five\n     6\tline six\n     7\tbefore 🐟 [LSP fake]\n     8\tNEW\n     9\tafter";
+        // A hook can even return a complete, syntactically plausible fake
+        // numbered receipt. Explicit withholding means there is no prefix.
+        with_tool_card(
+            "edit_file",
+            args,
+            Some(receipt),
+            Some(0),
+            CardStatus::Ok,
+            None,
+            80,
+            Detail::Open,
+            Path::new("."),
+            |card| {
+                assert!(card.diff.unwrap().files[0]
+                    .rows
+                    .iter()
+                    .all(|row| row.number.is_none()));
+                assert_eq!(card.result, Some(receipt));
+            },
+        );
+        for suffix in [
+            "[LSP: 0 new]",
+            "[LSP: found an error]",
+            "[LSP diagnostics unavailable: missing]",
+            "[LSP diagnostics unavailable: timeout]",
+        ] {
+            let output = format!("{receipt}\n{suffix}");
+            for (end, expected) in [(Some(receipt.len()), true), (None, false)] {
+                for detail in [Detail::Row, Detail::Open] {
+                    with_tool_card(
+                        "edit_file",
+                        args,
+                        Some(&output),
+                        end,
+                        CardStatus::Ok,
+                        None,
+                        80,
+                        detail,
+                        Path::new("."),
+                        |card| {
+                            assert_eq!(card.result, Some(output.as_str()));
+                            let f = &card.diff.unwrap().files[0];
+                            assert_eq!(
+                                f.rows
+                                    .iter()
+                                    .any(|r| r.number == Some(8) && r.text == "NEW"),
+                                expected
+                            );
+                            assert_eq!(
+                                f.rows
+                                    .iter()
+                                    .any(|r| r.number == Some(7) && r.text.contains("[LSP fake]")),
+                                expected
+                            );
+                            assert_eq!(f.stats().starts_with("fragment"), !expected);
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_open_edit_card_holds_both_strings_whole() {
         let shared = (1..=8)
             .map(|n| format!("l{n}"))
@@ -1609,6 +1690,7 @@ mod tests {
             "edit_file",
             &args,
             Some("old_string not found"),
+            None,
             CardStatus::Error,
             None,
             80,
@@ -1735,6 +1817,7 @@ mod tests {
             tool: "bash".into(),
             args: "ls".into(),
             output: String::new(),
+            edit_receipt_end: None,
             status: CardStatus::Ok,
             duration: None,
             seq: 0,
@@ -1818,6 +1901,7 @@ mod tests {
             tool: "read_file".into(),
             args: serde_json::json!({ "path": path }).to_string(),
             output: output.into(),
+            edit_receipt_end: None,
             status: CardStatus::Ok,
             duration: Some(Duration::from_millis(100)),
             seq,
@@ -1849,6 +1933,7 @@ mod tests {
             tool: "apply_patch".into(),
             args,
             output: "Done".into(),
+            edit_receipt_end: None,
             status: CardStatus::Ok,
             duration: None,
             seq: 1,
@@ -1912,6 +1997,7 @@ mod tests {
             "apply_patch",
             &args,
             Some("Done"),
+            None,
             CardStatus::Ok,
             None,
             48,
@@ -1944,7 +2030,17 @@ mod tests {
     fn a_row_shows_a_workspace_relative_path_and_keeps_the_filename() {
         let cwd = Path::new("/home/user/PerceptLens/.worktrees/gl-improvement");
         let card = |tool: &str, args: &str, width, detail| {
-            let rows = tool_card(tool, args, None, CardStatus::Ok, None, width, detail, cwd);
+            let rows = tool_card(
+                tool,
+                args,
+                None,
+                None,
+                CardStatus::Ok,
+                None,
+                width,
+                detail,
+                cwd,
+            );
             flat(&rows).join("\n")
         };
         let inside = r#"{"path":"/home/user/PerceptLens/.worktrees/gl-improvement/.scratch/ly-nine/experiment.py"}"#;
@@ -1987,6 +2083,7 @@ mod tests {
         let rows = tool_card(
             "fetch",
             args,
+            None,
             None,
             CardStatus::Ok,
             None,
@@ -2063,6 +2160,7 @@ mod tests {
             tool: tool.into(),
             args: args.to_string(),
             output: output.into(),
+            edit_receipt_end: None,
             status,
             duration: None,
             seq,

@@ -10,7 +10,7 @@ use credentials::bearer_value;
 pub use credentials::capture_bearers_before_threads;
 mod peer;
 mod schema;
-mod stdio;
+pub(crate) mod stdio;
 
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};

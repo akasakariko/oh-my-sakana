@@ -43,6 +43,7 @@ pub(super) fn draw_frame_at<W: Write>(
     if tw == 0 || th == 0 {
         return Ok(());
     }
+    app.present_diagnostic_offer(size);
     let batch = app.peek_unflushed(tw);
     let idle_tail = App::compact_idle_tail_height(th);
     let editable = app.has_editable_draft();

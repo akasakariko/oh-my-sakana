@@ -458,12 +458,28 @@ impl Policy {
     /// Remove the file at `path`. A symlinked `path` is unlinked itself; its
     /// target stays.
     pub(crate) fn confined_remove(&self, path: &Path) -> anyhow::Result<()> {
+        self.confined_remove_observed(path, |_, _, _| ())
+    }
+
+    /// Observe exactly the no-follow entry selected by the ordinary removal
+    /// policy, while its parent is pinned. A receipt is returned only after
+    /// unlink succeeds; the observer cannot change what is removed.
+    pub(crate) fn confined_remove_observed<R, F>(
+        &self,
+        path: &Path,
+        observe: F,
+    ) -> anyhow::Result<R>
+    where
+        F: FnOnce(&Path, &cap_std::fs::Dir, &Path) -> R,
+    {
         let (root, rel) = self.locate_write(path, false)?;
         open_parent_nofollow(&root, &rel, false)
             .and_then(|(dir, leaf)| {
                 use crate::pathutils::commit_gate::{Gate, Operation};
                 let _gate = Gate::acquire(&dir, Operation::Ordinary)?;
-                dir.remove_file(leaf)
+                let receipt = observe(&root.join(&rel), &dir, leaf);
+                dir.remove_file(leaf)?;
+                Ok(receipt)
             })
             .with_context(|| format!("Failed to delete file {}", path.display()))
     }

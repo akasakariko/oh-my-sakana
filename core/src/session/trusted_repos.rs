@@ -16,6 +16,11 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use sha2::{Digest, Sha256};
 
+mod diagnostic;
+#[cfg(test)]
+pub use diagnostic::verify_fixture_workspace;
+pub use diagnostic::{bounded_diagnostic_probe, verify_workspace, Verification};
+
 use super::OpenSessionError;
 use crate::constants::agent::GLOBS_REPO_SPECIFIC_PROMPTS;
 use crate::constants::path::TRUSTED_REPOS_FILE;
@@ -70,13 +75,26 @@ pub(super) fn headless_rules(
     cwd: &Path,
     session_id: &str,
 ) -> Result<Arc<RuleSnapshot>, OpenSessionError> {
+    headless_rules_with(cwd, session_id, is_signature_trusted)
+}
+
+fn headless_rules_with(
+    cwd: &Path,
+    session_id: &str,
+    is_trusted: impl Fn(&str) -> bool,
+) -> Result<Arc<RuleSnapshot>, OpenSessionError> {
     let origin = Workspace::open(cwd).map_err(|e| verification_error(session_id, &e))?;
     let parents = crate::project_instructions::checked_inherited(&origin.path)
         .map_err(|e| verification_error(session_id, &e))?;
     if parents.is_empty() {
-        return Ok(Arc::default());
+        // Keep the historical cwd-only headless prompt contract. Retain its
+        // physical directory for the optional (separate, bounded and lazy)
+        // diagnostic admission, without scanning the repo prompt sources here.
+        return Ok(Arc::new(RuleSnapshot::DeferredDynamicLeaf {
+            origin: Arc::new(origin),
+        }));
     }
-    approve_parents(origin, session_id, parents, is_signature_trusted)
+    approve_parents(origin, session_id, parents, is_trusted)
 }
 
 fn approve_parents(
@@ -245,6 +263,22 @@ fn signature_with_parents(
             found = true;
         }
     }
+    Ok(signature_from_parts(
+        cwd,
+        parents,
+        hasher,
+        found,
+        selected_leaf,
+    ))
+}
+
+fn signature_from_parts(
+    cwd: &Path,
+    parents: &[(PathBuf, String)],
+    mut hasher: Sha256,
+    mut found: bool,
+    selected_leaf: Option<SelectedLeaf>,
+) -> (Option<String>, Option<String>) {
     if !parents.is_empty() || selected_leaf.is_some() || cwd.to_str().is_none() {
         // Do not reuse an old unframed approval to inject a selected local rule.
         // Legacy cwd-only signatures remain usable when no AGENTS text participates.
@@ -266,10 +300,10 @@ fn signature_with_parents(
         found |= !parents.is_empty();
     }
     let local = selected_leaf.and_then(|leaf| leaf.text);
-    Ok((
+    (
         found.then(|| format!("{}\t{:x}", cwd.display(), hasher.finalize())),
         local,
-    ))
+    )
 }
 
 /// List the existing prompt files under `cwd` in path order.
@@ -331,6 +365,27 @@ fn save_trusted(path: &Path, trusted: &BTreeSet<String>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_prompt_contract_does_not_imply_unchecked_compiler_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().canonicalize().unwrap();
+        let rules = headless_rules_with(&cwd, "fixture", |_| panic!("eager verification")).unwrap();
+        assert!(rules.diagnostic_workspace().unwrap().1);
+        std::fs::write(cwd.join(NAME), "user fixture instruction").unwrap();
+        let unchecked =
+            headless_rules_with(&cwd, "fixture", |_| panic!("eager verification")).unwrap();
+        assert!(unchecked.diagnostic_workspace().unwrap().1);
+        assert_eq!(
+            unchecked.input(&Workspace::open(&cwd).unwrap())["local"],
+            "user fixture instruction"
+        );
+        std::fs::write(cwd.join(NAME), "changed leaf").unwrap();
+        assert_eq!(
+            unchecked.input(&Workspace::open(&cwd).unwrap())["local"],
+            "changed leaf"
+        );
+    }
 
     #[test]
     fn non_agents_only_signature_keeps_legacy_path_order() {
