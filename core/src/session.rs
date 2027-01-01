@@ -70,6 +70,22 @@ use crate::tools::tooldefs::ToolOutput as DispatchedOutput;
 use crate::transcript;
 use crate::transcript::{CompactionReason, Record, Transcript};
 
+// Test-only parking of the very next real initialization task on this
+// launch thread. Production task creation and body have no extra waits.
+#[cfg(test)]
+struct InitializationProbe {
+    entered: tokio::sync::oneshot::Sender<()>,
+    start: tokio::sync::oneshot::Receiver<bool>,
+    returned: tokio::sync::oneshot::Sender<()>,
+    finish: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INITIALIZATION_PROBE: std::cell::RefCell<Option<InitializationProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Default)]
 pub struct TokenCounter {
     // The provider-scoped display sample, independent of estimated budgeting.
@@ -1428,9 +1444,32 @@ impl Session {
     ///
     /// Collecting middleware slash commands runs Wasm modules, so the
     /// conversation starts right away instead of waiting for it.
-    fn spawn_agent_initialization(&self) {
+    fn spawn_agent_initialization(&self) -> JoinHandle<()> {
         let agent_state = self.agent_state();
-        tokio::spawn(async move { agent_state.initialize().await });
+        #[cfg(test)]
+        let probe = INITIALIZATION_PROBE.with(|slot| slot.borrow_mut().take());
+        tokio::spawn(async move {
+            #[cfg(test)]
+            let after = if let Some(probe) = probe {
+                probe
+                    .entered
+                    .send(())
+                    .expect("initialization fixture entered");
+                assert!(
+                    probe.start.await.expect("initialization fixture start"),
+                    "synthetic initialization task panic"
+                );
+                Some((probe.returned, probe.finish))
+            } else {
+                None
+            };
+            agent_state.initialize().await;
+            #[cfg(test)]
+            if let Some((returned, finish)) = after {
+                returned.send(()).expect("initialization fixture returned");
+                finish.await.expect("initialization fixture finish");
+            }
+        })
     }
 
     pub(crate) fn client(&self) -> LlmClient {

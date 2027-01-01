@@ -3,6 +3,7 @@
 //! The module exposes [`Conversation`] that is a front-end interface of
 //! Sakana Code's chat sessions.
 
+mod lifecycle;
 #[path = "public_history.rs"]
 mod public_history;
 
@@ -15,6 +16,8 @@ mod advisor_verification_tests;
     allow(dead_code, reason = "dormant project reservation substrate")
 )]
 mod project_reservation;
+
+use lifecycle::{DirectKind, Lifecycle};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -713,6 +716,7 @@ pub struct Conversation {
     session: Weak<Session>,
     main_loop: Option<JoinHandle<()>>,
     native_host_only: bool,
+    lifecycle: Arc<Lifecycle>,
     workspace_rules: Arc<crate::project_instructions::RuleSnapshot>,
 }
 
@@ -784,6 +788,7 @@ impl Conversation {
             session: weak,
             main_loop: Some(main_loop),
             native_host_only: true,
+            lifecycle: Lifecycle::native_host(),
             workspace_rules: Arc::new(crate::project_instructions::RuleSnapshot::Empty),
         })
     }
@@ -1329,7 +1334,7 @@ impl Conversation {
             .map(str::to_owned);
         let session = Arc::new(session.with_submitter(sub.clone()));
         let weak = Arc::downgrade(&session);
-        session.spawn_agent_initialization();
+        let lifecycle = Lifecycle::ordinary(session.spawn_agent_initialization());
         let main_loop = tokio::spawn(engine.main_loop(session, rx_sub));
         Self {
             sub,
@@ -1339,6 +1344,7 @@ impl Conversation {
             session: weak,
             main_loop: Some(main_loop),
             native_host_only: false,
+            lifecycle,
             workspace_rules,
         }
     }
@@ -1414,7 +1420,10 @@ impl Conversation {
                 .upgrade()
                 .and_then(|s| s.client().for_side_question())
         };
-        Box::pin(super::side_question::ask(client, question, activity))
+        Box::pin(self.lifecycle.track(
+            DirectKind::SideQuestion,
+            super::side_question::ask(client, question, activity),
+        ))
     }
 
     /// Start a single isolated review only if the original live binding and the
@@ -1437,7 +1446,10 @@ impl Conversation {
             return None;
         }
         let client = reviewer.for_side_question()?;
-        Some(Box::pin(super::advisor::review(client, packet)))
+        Some(Box::pin(self.lifecycle.track(
+            DirectKind::Advisor,
+            super::advisor::review(client, packet),
+        )))
     }
 
     /// A local user action bound to this live session, not a model tool call.
@@ -1487,7 +1499,7 @@ impl Conversation {
            + 'static {
         let session = Weak::clone(&self.session);
         let ordinary = !self.native_host_only && self.sub.mailbox_drained();
-        async move {
+        let future = async move {
             use crate::middleware::runtime::ToolResultTarget;
             use crate::tools::tooldefs::ToolArgs;
             use tokio_util::sync::CancellationToken;
@@ -1556,7 +1568,8 @@ impl Conversation {
                 result.output == format!("Verification command exited {}.", exit.code())
             });
             Ok((result.output, result.exit_code, observed))
-        }
+        };
+        self.lifecycle.track(DirectKind::Shell, future)
     }
 
     /// A clonable submit handle, for driving the conversation from other tasks.
@@ -1919,6 +1932,9 @@ impl Conversation {
     ///
     /// This is to provide a proper UI with auto completion.
     pub fn ext_cmds(&self) -> Vec<ExtCmd> {
+        // Retain the actual initialization task's terminal result if ready;
+        // command availability and the normal nonblocking launch are unchanged.
+        let _ = self.lifecycle.observe_initialization();
         self.session
             .upgrade()
             .map_or_default(|s| s.agent_state.ext_cmds())
