@@ -1,0 +1,110 @@
+name: DO NOT MERGE - 319 local lifecycle native test proof
+
+on:
+  push:
+    branches: [diagnose/319-lifecycle-d2fcb93]
+    paths: ['.github/workflows/diagnostic-319-local-lifecycle-d2fcb93.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostic-319-local-lifecycle-d2fcb93
+  cancel-in-progress: true
+
+jobs:
+  named-local-lifecycle-tests:
+    if: github.ref == 'refs/heads/diagnose/319-lifecycle-d2fcb93' && github.repository == 'akasakariko/oh-my-sakana' && github.event.deleted == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C linker=rust-lld' || '' }}
+    steps:
+      - name: Use committed line endings in this disposable checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          ref: d2fcb933f9199fb390053866be9089b592127515
+          persist-credentials: false
+      - name: Confirm exact candidate tree and source blobs
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 'd2fcb933f9199fb390053866be9089b592127515'
+          test "$(git rev-parse HEAD^{tree})" = '34bf6dfb61c0fa94ebc162d90db4a44fb0dbf7ca'
+          test "$(git hash-object --no-filters core/Cargo.lock)" = '9f6e5fb29cd85f6f323ed82440e8e1d23aa1861f'
+          test "$(git hash-object --no-filters core/Cargo.toml)" = '793bcbc38ea281003fad7794458c82a95add6f45'
+          test "$(git hash-object --no-filters core/src/session.rs)" = '74c93ebe2756e9a5d94435d45804b88b16737bcc'
+          test "$(git hash-object --no-filters core/src/session/client.rs)" = 'c68cab55f5acf929c4cdb71ac9a9ccf941ed9089'
+          test "$(git hash-object --no-filters core/src/session/client/lifecycle.rs)" = '4b35de40f136c61addd14c1257cae7d90902b742'
+          test "$(git hash-object --no-filters core/src/session/client/project_reservation.rs)" = '48d54fd08cfdd035adf96947957485a56cacf08e'
+          test "$(git hash-object --no-filters core/src/agent.rs)" = '3ccd8ae48d19fb2fa940cc1a3766c15da9f4e304'
+          test "$(git hash-object --no-filters core/src/project_config.rs)" = '7983b0fa8701e05f8a08f30c13c06ad1c500d0e0'
+          test "$(git hash-object --no-filters core/src/session/side_question.rs)" = '586456c98aa58f0dd4fc751af2eb3ac9c97e5c9a'
+          test "$(git hash-object --no-filters core/src/session/advisor.rs)" = '3e01e66dbc8023c492d3a7ec208ddff4a9a3425a'
+          test "$(git hash-object --no-filters core/src/client.rs)" = 'c98cf282eed6b3bd86ca0e5d8b2c97388deb97dc'
+          test "$(git hash-object --no-filters core/src/client/http.rs)" = '7dbde91d53b86bb3d5d6c22d485346f795031bef'
+          test "$(git hash-object --no-filters core/src/client/anthropic_transport.rs)" = '207fd9c84b8fe8da28cb917ec114018ff625c1b0'
+          test "$(git hash-object --no-filters core/src/tools/builtins/shell.rs)" = 'c03b2a219d70f67e38d21508740d26b821578ec6'
+          test "$(git hash-object --no-filters core/src/tools/builtins/powershell.rs)" = '36a372fffbead22e72a322ded8692c6727bd4914'
+          test "$(git hash-object --no-filters core/src/tools/builtins/process_output.rs)" = '3017b92b50c359e00204c173cf45d59fcc6f7988'
+          test "$(git hash-object --no-filters core/src/process_tree.rs)" = 'd1efb5ceb7c65c391fa22505d55536cfbe85da4c'
+          test "$(git hash-object --no-filters core/src/policy.rs)" = '15a5090661480f18fb015dad150fe37823659009'
+          test "$(git hash-object --no-filters core/src/session/trusted_repos.rs)" = '1a155fbe0cf781ba66814b9a02e959bf264479fd'
+          test "$(git hash-object --no-filters core/src/engine.rs)" = '70d7a0edaeba99effcf7b150b658a3ba2d5eee14'
+          test "$(git hash-object --no-filters core/src/lsp/mod.rs)" = '5be9b5abc49617b5007c95c2683ccb4a53096387'
+          test "$(git hash-object --no-filters core/src/lsp/discovery.rs)" = 'e1706359f0572e6e50ed714b1f02c5a5d91c31c6'
+          test "$(git hash-object --no-filters core/src/mcp.rs)" = '080f743dc4f02b9b91aec5f892283a6f6f451136'
+          test "$(git hash-object --no-filters core/src/mcp/stdio.rs)" = '8802f3761abc29ddb7fc3418a376600c19285a50'
+          test "$(git hash-object --no-filters core/src/project_instructions.rs)" = '1ff2fc1671baa51a3f78254ee3c1af95dce8f059'
+          test "$(git hash-object --no-filters core/src/session/trusted_repos/diagnostic.rs)" = 'ae8a23e68393d1f81a824ffba1d77e4d8c3e3c6e'
+          echo "Exact #349 local lifecycle candidate and inherited boundaries; locked dependencies"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Materialize tracked core embeds on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem -LiteralPath std_modules -Directory | ForEach-Object {
+            $name = $_.Name
+            Remove-Item -LiteralPath "core/embedded_wasm/$name.wasm", "core/embedded_wasm/$name.toml" -Force
+            Copy-Item -LiteralPath "std_modules/$name/$name.wasm" -Destination "core/embedded_wasm/$name.wasm"
+            Copy-Item -LiteralPath "std_modules/$name/manifest.toml" -Destination "core/embedded_wasm/$name.toml"
+          }
+          if (!(Test-Path -LiteralPath core/protocol -PathType Container)) {
+            Remove-Item -LiteralPath core/protocol -Force
+            Copy-Item -LiteralPath protocol -Destination core/protocol -Recurse
+          }
+      - name: Execute and attest eight actual local lifecycle tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Crate tests then select no global config path, not the runner home.
+          unset SAKANA_HOME
+          # Disable optional owner diagnostics before this test process starts.
+          export OMS_LSP=0
+          cargo test --locked --manifest-path core/Cargo.toml --lib session::client::lifecycle::tests:: -- --test-threads=1 2>&1 | tee lifecycle-native.log
+          tr -d '\r' < lifecycle-native.log > lifecycle-normalized.log
+          grep -Fx 'running 8 tests' lifecycle-normalized.log
+          for name in \
+            actual_initialization_return_is_not_task_completion_until_join \
+            actual_initialization_task_panic_and_abort_are_not_returned \
+            real_rebind_does_not_wait_for_old_init_or_retag_old_direct_futures \
+            ordinary_initialization_retains_actual_return_and_native_host_is_not_applicable \
+            actual_direct_side_and_shell_flights_are_poll_owned_and_preserve_refusal \
+            actual_advisor_flights_preserve_binding_refusal_and_local_mismatch \
+            direct_inner_is_destroyed_before_its_exact_flight_retires \
+            direct_panicking_inner_drop_never_records_returned_or_leaks_flight; do
+            grep -Fx "test session::client::lifecycle::tests::$name ... ok" lifecycle-normalized.log
+          done
+          grep -F 'test result: ok. 8 passed; 0 failed; 0 ignored;' lifecycle-normalized.log
