@@ -184,4 +184,201 @@ mod tests {
             }
         }
     }
+
+    #[cfg(target_arch = "aarch64")]
+    const KERNEL_CHILD: &str =
+        "sandbox::linux::diagnostics::seccomp::tests::native_aarch64_kernel_socket_child";
+    #[cfg(target_arch = "aarch64")]
+    const KERNEL_CHILD_MARKER: &str = "OMS_TEST_OWNED_DIAGNOSTIC_KERNEL_CHILD";
+    #[cfg(target_arch = "aarch64")]
+    const KERNEL_CHILD_ARGS: [&str; 5] = [
+        "--exact",
+        KERNEL_CHILD,
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ];
+
+    #[cfg(target_arch = "aarch64")]
+    fn bounded_kernel_child() -> std::io::Result<std::process::Output> {
+        use std::io::{self, Read};
+        use std::os::fd::{AsRawFd, RawFd};
+        use std::process::{Child, Command, Output, Stdio};
+        use std::time::{Duration, Instant};
+
+        const OUTPUT_LIMIT: usize = 32 * 1024; // per pipe
+        const DEADLINE: Duration = Duration::from_secs(15);
+
+        // Child is owned from successful spawn on every return path, including
+        // pipe setup errors and a deadline. std::process::Child alone does not
+        // kill or reap on Drop.
+        struct OwnedChild {
+            child: Child,
+            reaped: bool,
+        }
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                if !self.reaped {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+            }
+        }
+
+        fn nonblocking(fd: RawFd) -> io::Result<()> {
+            // SAFETY: fd is an owned, live pipe descriptor in this process.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: same live descriptor and valid status flags; only
+            // our pipe's open file description is changed.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> io::Result<bool> {
+            let mut buf = [0_u8; 4096];
+            loop {
+                // Read at most one byte beyond the remaining bounded capacity.
+                let requested = buf.len().min(OUTPUT_LIMIT - bytes.len() + 1);
+                match pipe.read(&mut buf[..requested]) {
+                    Ok(0) => return Ok(true),
+                    Ok(n) => {
+                        if n > OUTPUT_LIMIT - bytes.len() {
+                            return Err(io::Error::other("kernel child output limit"));
+                        }
+                        bytes.extend_from_slice(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        let child = Command::new(std::env::current_exe()?)
+            .args(KERNEL_CHILD_ARGS)
+            .env_clear()
+            .env(KERNEL_CHILD_MARKER, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut owned = OwnedChild {
+            child,
+            reaped: false,
+        };
+        let deadline = Instant::now() + DEADLINE;
+        let mut out = owned
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("kernel child stdout missing"))?;
+        let mut err = owned
+            .child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("kernel child stderr missing"))?;
+        nonblocking(out.as_raw_fd())?;
+        nonblocking(err.as_raw_fd())?;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "kernel child deadline",
+                ));
+            }
+            drain(&mut out, &mut stdout)?;
+            drain(&mut err, &mut stderr)?;
+            if let Some(status) = owned.child.try_wait()? {
+                owned.reaped = true;
+                // Drain final buffered bytes, but never wait on a pipe that
+                // remains open after the owned child has exited.
+                if !drain(&mut out, &mut stdout)? || !drain(&mut err, &mut stderr)? {
+                    return Err(io::Error::other("kernel child pipes remained open"));
+                }
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn native_aarch64_kernel_installs_diagnostic_filter_and_denies_socket() {
+        // Re-exec only this ignored helper in a separate process. The normal
+        // test runner never installs an irreversible seccomp filter.
+        let output = bounded_kernel_child().expect("bounded owned kernel child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert_eq!(
+            stdout
+                .matches("OMS native kernel: baseline socket succeeded; installed filter denied socket with EPERM")
+                .count(),
+            1,
+            "{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "controlled child of native_aarch64_kernel_installs_diagnostic_filter_and_denies_socket"]
+    fn native_aarch64_kernel_socket_child() {
+        // An ignored-test sweep must not install a filter in its own runner.
+        // The marker is an invocation guard, not an authorization boundary.
+        assert_eq!(std::env::var(KERNEL_CHILD_MARKER).ok().as_deref(), Some("1"));
+        assert!(
+            std::env::args_os()
+                .skip(1)
+                .eq(KERNEL_CHILD_ARGS.map(std::ffi::OsString::from)),
+            "kernel helper must be an exact owned-child invocation"
+        );
+        // This is an unnamed, unconnected AF_UNIX socket. Nothing is bound,
+        // no connection is made, no bytes are sent, and no path is accessed.
+        // A baseline success distinguishes the new filter's denial from an
+        // already-restricted host. Never treat a missing baseline as a pass.
+        // SAFETY: valid constant socket arguments, no borrowed pointer.
+        let baseline = unsafe {
+            libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+        };
+        assert!(
+            baseline >= 0,
+            "baseline socket: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: baseline is a newly returned descriptor owned by this child.
+        assert_eq!(unsafe { libc::close(baseline) }, 0);
+
+        let program = filter().unwrap();
+        // seccompiler applies this exact production filter to the calling
+        // thread only. No changes to the parent's filter or to host policy.
+        seccompiler::apply_filter(&program).expect("install production diagnostic seccomp filter");
+
+        // SAFETY: same valid constant arguments, no pointer, no communication.
+        let denied = unsafe {
+            libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+        };
+        let error = std::io::Error::last_os_error();
+        if denied >= 0 {
+            // SAFETY: close the unexpected newly returned descriptor before
+            // failing, still without binding or connecting it.
+            assert_eq!(unsafe { libc::close(denied) }, 0);
+        }
+        assert_eq!(denied, -1, "filter unexpectedly allowed socket creation");
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        println!("OMS native kernel: baseline socket succeeded; installed filter denied socket with EPERM");
+    }
 }
