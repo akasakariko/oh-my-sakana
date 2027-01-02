@@ -28,18 +28,33 @@ SOURCE = r'''
 
 static int denied(void) { return errno == EPERM || errno == EACCES; }
 
+/* These fixed stderr markers expose no file contents, paths, or errno text.
+ * A successful ordered trace is additional evidence, never a replacement
+ * for the actual permission tests and exact stdout/EOF challenge. */
+#define STAGE(label) do { \
+    const char marker[] = "OMS_STAGE:" label "\n"; \
+    if (write(STDERR_FILENO, marker, sizeof(marker) - 1) != \
+        (ssize_t)(sizeof(marker) - 1)) return 24; \
+} while (0)
+
 int main(int argc, char **argv) {
+    STAGE("entered-main");
     if (argc != 5) return 10;
+    STAGE("ambient-fd");
     int ambient = atoi(argv[3]);
     if (fcntl(ambient, F_GETFD) != -1 || errno != EBADF) return 11;
     char ch = 0;
+    STAGE("allowed-read");
     int fd = open(argv[1], O_RDONLY);
     if (fd < 0 || read(fd, &ch, 1) != 1 || ch != 'A') return 12;
     close(fd);
+    STAGE("forbidden-read");
     fd = open(argv[2], O_RDONLY);
     if (fd >= 0 || !denied()) return 13;
+    STAGE("forbidden-write");
     fd = open(argv[2], O_WRONLY);
     if (fd >= 0 || !denied()) return 14;
+    STAGE("socket");
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd >= 0) {
         struct sockaddr_in addr = {0};
@@ -49,9 +64,11 @@ int main(int argc, char **argv) {
         addr.sin_family = AF_INET;
         addr.sin_port = htons((unsigned short)atoi(argv[4]));
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        STAGE("connect");
         if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != -1 || !denied()) return 15;
         close(fd);
     } else if (!denied()) return 16;
+    STAGE("fork");
     pid_t child = fork();
     if (child == 0) _exit(1);
     if (child > 0) {
@@ -62,8 +79,10 @@ int main(int argc, char **argv) {
     if (!denied()) return 18;
     char *const a[] = {"/usr/bin/true", NULL};
     char *const e[] = {NULL};
+    STAGE("exec");
     (void)execve(a[0], a, e);
     if (!denied()) return 19;
+    STAGE("challenge");
     char input[8];
     size_t n = 0;
     while (n < sizeof(input)) {
@@ -72,6 +91,7 @@ int main(int argc, char **argv) {
         n += (size_t)r;
     }
     if (memcmp(input, "OMS-LSP\n", sizeof(input)) || read(STDIN_FILENO, &ch, 1) != 0) return 21;
+    STAGE("echo");
     return write(STDOUT_FILENO, input, sizeof(input)) == (ssize_t)sizeof(input) ? 0 : 22;
 }
 '''
@@ -154,6 +174,92 @@ def preflight_processes():
         raise RuntimeError('ordinary synthetic fork/exec preflight failed')
 
 
+# A socket may itself be denied, or the subsequent connect may be denied.
+# Both complete stage traces are valid, but missing/out-of-order or additional
+# stderr is not success. Unknown stderr bytes are counted, never printed.
+STAGES = tuple(b'OMS_STAGE:' + stage for stage in (
+    b'entered-main', b'ambient-fd', b'allowed-read', b'forbidden-read',
+    b'forbidden-write', b'socket', b'fork', b'exec', b'challenge', b'echo'))
+TRACES = (STAGES, STAGES[:6] + (b'OMS_STAGE:connect',) + STAGES[6:])
+MARKERS = frozenset(marker for trace in TRACES for marker in trace)
+
+
+def stage_report(stderr):
+    lines = stderr.splitlines()
+    seen = tuple(line for line in lines if line in MARKERS)
+    ordered = any(trace[:len(seen)] == seen for trace in TRACES)
+    if not ordered:
+        last = 'invalid-sequence'
+    elif not seen:
+        last = 'no-main-marker'
+    else:
+        last = seen[-1][len(b'OMS_STAGE:'):].decode('ascii')
+    complete = any(stderr == b'\n'.join(trace) + b'\n' for trace in TRACES)
+    return complete, (f'last-stage={last}; unknown-stderr-lines={len(lines)-len(seen)}; '
+                      f'stderr-bytes={len(stderr)}')
+
+
+def run_sandboxed(argv, label):
+    try:
+        child = subprocess.Popen(argv, cwd='/', env={}, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 close_fds=True, start_new_session=True)
+    except OSError as error:
+        raise RuntimeError(f'{label} spawn failed (errno={error.errno})') from None
+    try:
+        try:
+            stdout, stderr = child.communicate(b'OMS-LSP\n', timeout=10)
+        except subprocess.TimeoutExpired as error:
+            _, summary = stage_report(error.stderr or b'')
+            raise RuntimeError(f'{label} timed out; {summary}') from None
+        return child.returncode, stdout, stderr
+    finally:
+        # communicate() normally reaps the direct child. Never signal or
+        # inspect its PID once it has done so. Both fixed fixtures have no
+        # daemon path; the C fixture's only fork branch immediately exits
+        # and the fixture waits for it.
+        try:
+            if child.returncode is None:
+                status = stop_owned(child.pid)
+                child.returncode = os.waitstatus_to_exitcode(status)
+        finally:
+            for pipe in (child.stdin, child.stdout, child.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+
+def signed_os_control(probe, probe_profile):
+    # The exact same profile text, with only its three executable literals
+    # replaced. No new subtree or metadata allowances, and no unconfined
+    # candidate execution. A control pass is NOT OS permission evidence.
+    cat = Path('/bin/cat')
+    try:
+        eligible = cat.resolve(strict=True) == cat and cat.is_file()
+    except OSError:
+        eligible = False
+    if not eligible:
+        print('OS utility control: fixed path unavailable; qualified=False', file=sys.stderr)
+        return False
+    signature = subprocess.run(['/usr/bin/codesign', '--verify', '--strict',
+                                '-R', '=anchor apple', str(cat)],
+                               timeout=10, env={}, capture_output=True)
+    if signature.returncode != 0:
+        print(f'OS utility control: signature rejected ({signature.returncode}); qualified=False',
+              file=sys.stderr)
+        return False
+    old_literal = literal(probe)
+    if probe_profile.count(old_literal) != 3:
+        raise RuntimeError('unexpected synthetic profile executable grants')
+    control_profile = probe_profile.replace(old_literal, literal(cat))
+    code, stdout, stderr = run_sandboxed(
+        ['/usr/bin/sandbox-exec', '-p', control_profile, str(cat)], 'OS utility control')
+    echo = stdout == b'OMS-LSP\n'
+    ok = code == 0 and echo and not stderr
+    print(f'OS utility control: exit={code}; exact-echo={echo}; '
+          f'stderr-bytes={len(stderr)}; qualified={ok}', file=sys.stderr)
+    return ok
+
+
 def main():
     if sys.platform != 'darwin' or platform.machine() != 'arm64':
         raise RuntimeError('native Apple Silicon is required')
@@ -180,8 +286,12 @@ def main():
         subprocess.run(['/usr/bin/clang', '-std=c17', '-Wall', '-Wextra', '-Werror',
                         str(source), '-o', str(probe)], check=True, timeout=30,
                        cwd=root, env={'PATH': '/usr/bin:/bin', 'TMPDIR': str(root)})
+        print('Synthetic candidate compile passed.', file=sys.stderr)
         subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(probe)],
                        check=True, timeout=10, env={})
+        print('Synthetic candidate static signature verification passed.', file=sys.stderr)
+        probe_profile = profile(probe, allowed)
+        control_ok = signed_os_control(probe, probe_profile)
         with forbidden.open('rb') as inherited, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(('127.0.0.1', 0))
             listener.listen()
@@ -193,35 +303,19 @@ def main():
             ambient = fcntl.fcntl(inherited.fileno(), fcntl.F_DUPFD, 64)
             try:
                 os.set_inheritable(ambient, True)
-                argv = ['/usr/bin/sandbox-exec', '-p', profile(probe, allowed), str(probe),
+                argv = ['/usr/bin/sandbox-exec', '-p', probe_profile, str(probe),
                         str(allowed), str(forbidden), str(ambient), str(listener.getsockname()[1])]
-                child = subprocess.Popen(argv, cwd='/', env={}, stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         close_fds=True, start_new_session=True)
-                try:
-                    try:
-                        stdout, stderr = child.communicate(b'OMS-LSP\n', timeout=10)
-                    except subprocess.TimeoutExpired:
-                        raise RuntimeError('synthetic probe timed out') from None
-                    if child.returncode != 0 or stdout != b'OMS-LSP\n':
-                        raise RuntimeError(f'synthetic deny-default probe failed ({child.returncode}): {stderr[:1024]!r}')
-                finally:
-                    # communicate() normally reaps the direct child. Never
-                    # signal or inspect that PID/group once it has done so.
-                    # Our one fixed fixture cannot daemonize; its only fork
-                    # branch immediately exits and the fixture waits for it.
-                    try:
-                        if child.returncode is None:
-                            status = stop_owned(child.pid)
-                            child.returncode = os.waitstatus_to_exitcode(status)
-                    finally:
-                        for pipe in (child.stdin, child.stdout, child.stderr):
-                            if pipe is not None:
-                                pipe.close()
+                code, stdout, stderr = run_sandboxed(argv, 'synthetic probe')
+                complete, summary = stage_report(stderr)
+                print(f'Synthetic probe: exit={code}; {summary}', file=sys.stderr)
+                if code != 0 or stdout != b'OMS-LSP\n' or not complete:
+                    raise RuntimeError('synthetic deny-default probe did not qualify')
             finally:
                 os.close(ambient)
         if forbidden.read_bytes() != b'B':
             raise RuntimeError('synthetic protected file changed')
+        if not control_ok:
+            raise RuntimeError('fixed OS utility control did not qualify')
     print('macOS: synthetic signed process, literal resource, denied read/write/loopback/fork/exec, launcher fd closure and exact EOF verified')
 
 
