@@ -1,0 +1,181 @@
+# Temporary branch-only diagnostic. Never include this file in the product PR.
+name: OMS 248 native ARM64 formatted kernel qualification (Rust 1.100.1)
+on:
+  push:
+    branches: [diagnostic/oms248-arm64-kernel-fmt-rust1001]
+permissions:
+  contents: read
+jobs:
+  native-arm64-seccomp:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/oms248-arm64-kernel-fmt-rust1001'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Require candidate, existing native toolchain and tracked WASM
+        env:
+          OMS_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/ARM64
+          test "$OMS_CI_RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = aarch64
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = d23c7cc33fe8d8130c1c5e036427e6ea7b0e67eb
+          test "$(git rev-list --parents -n 1 HEAD | wc -w)" = 2
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/diagnostic_oms248_arm64_seccomp.yml"
+          test "$(git hash-object core/src/sandbox/linux/diagnostics/seccomp.rs)" = 98bf6e432a5ad59d5f4b6dc8546d7e8489e37320
+          printf '%s  %s\n' 23cbfe71376c0db3712236777e7c9e71fa94b3aeddf1a5145f2d7dca37691623 core/src/sandbox/linux/diagnostics/seccomp.rs | sha256sum -c -
+          command -v rustup
+          command -v python3
+          command -v cc
+          command -v c++
+          command -v ar
+          command -v ld
+          # No install/update action, cargo-component, apt, sudo or QEMU.
+          # Resolve an already-installed compiler directly, avoiding rustup's
+          # toolchain selection shim during compilation.
+          rustup toolchain list | grep -E '^stable-aarch64-unknown-linux-gnu( |$)'
+          rustc_bin="$(rustup which --toolchain stable-aarch64-unknown-linux-gnu rustc)"
+          cargo_bin="$(rustup which --toolchain stable-aarch64-unknown-linux-gnu cargo)"
+          test -x "$rustc_bin"
+          test -x "$cargo_bin"
+          "$rustc_bin" -vV | tee "$RUNNER_TEMP/oms-rustc-version"
+          grep -Fx 'host: aarch64-unknown-linux-gnu' "$RUNNER_TEMP/oms-rustc-version"
+          grep -Fx 'release: 1.100.1' "$RUNNER_TEMP/oms-rustc-version"
+          grep -Fx 'commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf' "$RUNNER_TEMP/oms-rustc-version"
+          grep -Fx 'commit-date: 2026-11-25' "$RUNNER_TEMP/oms-rustc-version"
+          "$cargo_bin" --version
+          export OMS_RUSTC_BIN="$rustc_bin" OMS_CARGO_BIN="$cargo_bin"
+          python3 -IB - <<'PY'
+          import os
+          import re
+          import stat
+          from pathlib import Path
+
+          def check_elf(p):
+              with p.open("rb") as f:
+                  h = f.read(20)
+              if len(h) != 20 or h[:7] != b"\x7fELF\x02\x01\x01" or int.from_bytes(h[18:20],"little") != 183:
+                  raise SystemExit("not native ELF64 AArch64: " + str(p))
+          cpu = Path("/proc/cpuinfo").read_text()
+          if not re.search(r"(?m)^CPU implementer\s*:", cpu) or not re.search(r"(?m)^Features\s*:", cpu):
+              raise SystemExit("native ARM CPU indicators absent")
+          for p in [Path("/proc/self/exe"), Path(os.environ["OMS_RUSTC_BIN"]), Path(os.environ["OMS_CARGO_BIN"])]:
+              check_elf(p)
+          modules = ("agents_md_loader", "apply_patch", "base_system_prompt", "edit_file",
+                     "output_limit", "read_before_write", "session_title", "skills_loader")
+          repo = Path.cwd().resolve()
+          embed = repo / "core/embedded_wasm"
+          expected = {n + ext for n in modules for ext in (".wasm", ".toml")}
+          if {p.name for p in embed.iterdir()} != expected:
+              raise SystemExit("unexpected tracked embed inventory")
+          for n in modules:
+              for ext, name in ((".wasm", n + ".wasm"), (".toml", "manifest.toml")):
+                  link = embed / (n + ext)
+                  expected_file = repo / "std_modules" / n / name
+                  if (not link.is_symlink() or link.resolve(strict=True) != expected_file
+                          or not stat.S_ISREG(expected_file.lstat().st_mode)):
+                      raise SystemExit("unexpected embed link/target: " + str(link))
+                  if ext == ".wasm":
+                      with expected_file.open("rb") as f:
+                          if f.read(4) != b"\0asm":
+                              raise SystemExit("invalid tracked WASM: " + n)
+          print("ARM64 native indicators, 8 exact tracked WASM components and manifests verified")
+          PY
+          # Fresh target directory: no reused native executables or emulation.
+          target_dir="$(mktemp -d "$RUNNER_TEMP/oms248-arm64-target.XXXXXXXX")"
+          printf 'OMS_RUSTC_BIN=%s\nOMS_CARGO_BIN=%s\nCARGO_TARGET_DIR=%s\n' "$rustc_bin" "$cargo_bin" "$target_dir" >> "$GITHUB_ENV"
+      - name: Build native Core unit test harness with existing lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset SAKANA_CODE_BUILD_EMBED_MODULES RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+          export RUSTC="$OMS_RUSTC_BIN"
+          export PATH="$(dirname "$OMS_RUSTC_BIN"):$PATH"
+          "$OMS_CARGO_BIN" test --locked --manifest-path core/Cargo.toml --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/oms248-arm64-build.jsonl"
+          git diff --exit-code -- core/Cargo.lock core/Cargo.toml std_modules core/embedded_wasm
+      - name: Require exact generated BPF and actual kernel child tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -IB - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          expected_source = Path("core/src/lib.rs").resolve(strict=True)
+          target_dir = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
+          messages = Path(os.environ["RUNNER_TEMP"]) / "oms248-arm64-build.jsonl"
+          matches = []
+          with messages.open() as f:
+              for line in f:
+                  m = json.loads(line)
+                  target = m.get("target", {})
+                  if (m.get("reason") == "compiler-artifact"
+                          and m.get("profile", {}).get("test") is True
+                          and target.get("name") == "sakanacode_core"
+                          and "lib" in target.get("kind", [])
+                          and Path(target["src_path"]).resolve() == expected_source
+                          and m.get("executable")):
+                      matches.append(Path(m["executable"]))
+          if len(matches) != 1:
+              raise SystemExit("expected one actual Core unit-test executable")
+          binary = matches[0].resolve(strict=True)
+          if not binary.is_relative_to(target_dir) or not binary.is_file() or not os.access(binary, os.X_OK):
+              raise SystemExit("unexpected native test executable path")
+          with binary.open("rb") as f:
+              hdr = f.read(20)
+          if len(hdr) != 20 or hdr[:7] != b"\x7fELF\x02\x01\x01" or int.from_bytes(hdr[18:20], "little") != 183:
+              raise SystemExit("Core unit-test harness is not ELF64 AArch64")
+          print("Fresh native Core ELF64 AArch64 test executable:", binary, flush=True)
+          # The new parent test itself requires the unique child marker:
+          # baseline socket success, production generated filter installed,
+          # same socket rejected by the actual kernel with EPERM. Its helper
+          # is not run directly or as an ignored test sweep here.
+          cases = (
+              "sandbox::linux::diagnostics::seccomp::tests::actual_filter_accepts_only_the_native_aarch64_syscall_abi",
+              "sandbox::linux::diagnostics::seccomp::tests::native_aarch64_kernel_installs_diagnostic_filter_and_denies_socket",
+          )
+          passed = []
+          failed = []
+          for expected_name in cases:
+              try:
+                  listed = subprocess.run([str(binary), "--list", "--exact", expected_name],
+                                          text=True, check=True, capture_output=True, timeout=30)
+                  print(listed.stdout, end="", flush=True)
+                  if listed.stdout.splitlines().count(expected_name + ": test") != 1:
+                      raise RuntimeError("exact native test absent from actual harness")
+                  executed = subprocess.run([str(binary), "--exact", expected_name,
+                                             "--test-threads=1", "--nocapture"],
+                                            text=True, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, timeout=60)
+                  print(executed.stdout, end="", flush=True)
+                  lines = executed.stdout.splitlines()
+                  if (executed.returncode != 0 or lines.count("running 1 test") != 1
+                          or lines.count("test " + expected_name + " ... ok") != 1
+                          or len([x for x in lines if x.startswith("test result: ok. 1 passed; 0 failed; 0 ignored;")]) != 1):
+                      raise RuntimeError("exact native test did not pass once")
+                  passed.append(expected_name)
+              except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                  print(f"::error::{expected_name}: {exc}", flush=True)
+                  failed.append(expected_name)
+          print(f"Native AArch64 Rust 1.100.1: {len(passed)} passed, {len(failed)} failed (two separately executed tests)", flush=True)
+          for name in passed:
+              print("PASSED:", name, flush=True)
+          if failed or passed != list(cases):
+              raise SystemExit("native generated-BPF and kernel-child qualification incomplete")
+          PY
