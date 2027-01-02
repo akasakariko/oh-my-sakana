@@ -87,6 +87,14 @@ pub struct HostToolReceipts {
     edit_file_receipt: Option<Box<crate::session::edit_receipt::EditReceipt>>,
 }
 
+/// Provenance only the host's recorded-message codec can persist/restore.
+/// Submitted inputs and middleware messages cannot set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostMessageOrigin {
+    StreamRuleCorrection,
+}
+
 /// One message in the conversation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields = nullable)]
@@ -109,6 +117,11 @@ pub struct Message {
     #[serde(skip)]
     #[ts(skip)]
     pub(crate) host_tool_receipts: Option<Box<HostToolReceipts>>,
+    /// Not an input origin: no submitted, queued, or extension-provided
+    /// message can claim to be this host control, regardless of module ID.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) host_origin: Option<HostMessageOrigin>,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
@@ -278,10 +291,19 @@ impl Message {
         Self::text("user", content).with_author(Some(author.into()))
     }
 
-    /// An input in the user role, including middleware continuations but
-    /// not a sub-agent's report to its parent model.
+    /// A submitted input in the user role, including middleware continuations
+    /// but neither a host-issued correction nor a sub-agent's report.
     pub fn is_user_input(&self) -> bool {
-        self.role == "user" && self.author.is_none()
+        self.role == "user" && self.author.is_none() && self.host_origin.is_none()
+    }
+
+    /// Host attribution for transcript readers. A module ID or a line of
+    /// public text can never assert this origin.
+    pub const fn is_stream_rule_correction(&self) -> bool {
+        matches!(
+            self.host_origin,
+            Some(HostMessageOrigin::StreamRuleCorrection)
+        )
     }
 
     /// A human prompt, not a continuation, sub-agent report, or tool image.
@@ -289,6 +311,13 @@ impl Message {
         self.is_user_input()
             && self.input_origin.is_user()
             && self.tool_output_attachments.is_empty()
+    }
+
+    pub(crate) fn stream_rule_correction(text: String) -> Self {
+        Self {
+            host_origin: Some(HostMessageOrigin::StreamRuleCorrection),
+            ..Self::user(text)
+        }
     }
 
     pub fn user_from_input(input: &UserInputPayload) -> Self {
@@ -478,6 +507,10 @@ impl Message {
 /// the API reported (present only when the server includes it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reply {
+    /// Local receipt for an interrupted, guarded Responses request. Never
+    /// serialized, passed to middleware, or restored from conversation history.
+    #[serde(skip)]
+    guarded_interruption: Option<Box<super::sse_handler::GuardedInterruption>>,
     #[serde(skip)]
     pub(crate) prefix: Option<super::http::PreparedPrefix>,
     message: Message,
@@ -491,7 +524,31 @@ impl Reply {
             message,
             usage,
             prefix: None,
+            guarded_interruption: None,
         }
+    }
+
+    pub(super) fn with_guarded_interruption(
+        mut self,
+        plan: Option<Box<super::sse_handler::GuardedInterruption>>,
+    ) -> Self {
+        self.guarded_interruption = plan;
+        self
+    }
+
+    pub(crate) fn apply_guarded_interruption(&mut self) {
+        if let Some(plan) = self.guarded_interruption.take() {
+            plan.apply(&mut self.message);
+        }
+    }
+
+    pub(crate) fn into_guarded_interrupted(mut self) -> Self {
+        self.apply_guarded_interruption();
+        self
+    }
+
+    pub(crate) fn clear_guarded_interruption(&mut self) {
+        self.guarded_interruption = None;
     }
 
     /// Construct empty reply.

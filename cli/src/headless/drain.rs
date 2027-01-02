@@ -6,8 +6,10 @@
 
 use std::collections::HashMap;
 
-use sakanacode_core::protocol::{Event, EventMsg, ToolInterruption};
-use sakanacode_core::session::client::Conversation;
+#[cfg(test)]
+use sakanacode_core::protocol::ToolInterruption;
+use sakanacode_core::protocol::{Event, EventMsg};
+use sakanacode_core::session::client::{Conversation, LiveEventAnnotations};
 use serde_json::{json, Value};
 use tokio::io::{AsyncWrite, AsyncWriteExt, Stdout};
 
@@ -34,7 +36,7 @@ pub async fn drain_turn(
     log: &mut EventLog,
 ) -> (i32, String, Metrics) {
     drain_events(
-        async || convo.next_event_with_interruption().await,
+        async || convo.next_event_with_annotations().await,
         sub_id,
         opts,
         out,
@@ -44,7 +46,7 @@ pub async fn drain_turn(
 }
 
 async fn drain_events(
-    mut next_event: impl std::ops::AsyncFnMut() -> Option<(Event, Option<ToolInterruption>)>,
+    mut next_event: impl std::ops::AsyncFnMut() -> Option<(Event, LiveEventAnnotations)>,
     sub_id: &str,
     opts: &Options,
     out: &mut (impl AsyncWrite + Unpin),
@@ -55,6 +57,7 @@ async fn drain_events(
     // The in-flight model step's streamed text; committed to stdout only
     // when the step settles, discarded when a retry abandons the attempt.
     let mut step_buffer = String::new();
+    let mut guarded_preview = false;
     // Offsets in `step_buffer` where a web search fell between two pieces of
     // text: the final message joins the pieces with nothing between them.
     let mut breaks: Vec<usize> = Vec::new();
@@ -73,7 +76,8 @@ async fn drain_events(
     // The continuation the host announced, until it starts or is dropped.
     let mut awaiting_continuation: Option<String> = None;
 
-    while let Some((ev, interruption)) = next_event().await {
+    while let Some((ev, annotations)) = next_event().await {
+        let interruption = annotations.details.interruption;
         log.append(&ev);
         // The host abandoned the continuation it announced: the run is over.
         if let EventMsg::AutoContinuationDropped {
@@ -218,16 +222,19 @@ async fn drain_events(
         }
         match ev.msg {
             EventMsg::AgentMessageDelta { delta } => {
+                guarded_preview |= annotations.stream_rule_draft;
                 step_buffer.push_str(&delta);
             }
             EventMsg::AgentMessage { text, .. } => {
-                // Prefer the final text; fall back to the buffered deltas when
-                // it is empty (e.g. a middleware rewrote the reply away). A
-                // rewritten reply has no known break points.
+                // A guarded preview cannot stand in for an empty settled answer.
+                // Preserve the ordinary unguarded fallback and search breaks.
                 let streamed = std::mem::take(&mut step_buffer);
                 let breaks = std::mem::take(&mut breaks);
                 let stored = !text.is_empty();
-                let settled = without_pragmas(&if text.trim().is_empty() || text == streamed {
+                let preview = std::mem::take(&mut guarded_preview);
+                let settled = without_pragmas(&if (!preview && text.trim().is_empty())
+                    || text == streamed
+                {
                     with_breaks(streamed, &breaks)
                 } else {
                     text
@@ -259,14 +266,16 @@ async fn drain_events(
             EventMsg::StreamRetry {
                 attempt,
                 max_attempts,
-                ..
+                message,
             } => {
                 // Drop the failed attempt's text; the retry re-streams it.
                 step_buffer.clear();
+                guarded_preview = false;
                 breaks.clear();
                 searches.retry();
                 match max_attempts {
                     _ if opts.json => {}
+                    _ if annotations.stream_rule_retry => eprintln!("  · {message}"),
                     Some(max_attempts) => eprintln!("  · reconnecting {attempt}/{max_attempts}"),
                     None => eprintln!("  · reconnecting {attempt}"),
                 }
@@ -290,6 +299,10 @@ async fn drain_events(
             }
             EventMsg::TurnComplete => {
                 if awaiting_continuation.is_some() {
+                    if std::mem::take(&mut guarded_preview) {
+                        step_buffer.clear();
+                        breaks.clear();
+                    }
                     continue;
                 }
                 saw_terminal = true;
@@ -298,13 +311,17 @@ async fn drain_events(
             EventMsg::TurnAborted => {
                 saw_terminal = true;
                 if !opts.json {
-                    // An interrupt is not a retry: whatever streamed before
-                    // Esc is the reply the user saw — keep it.
-                    let partial =
-                        without_pragmas(&with_breaks(std::mem::take(&mut step_buffer), &breaks));
-                    if !partial.trim().is_empty() {
-                        let _ = out.write_all(partial.as_bytes()).await;
-                        finish_line(out).await;
+                    // Legacy streams expose their partial answer on Esc. A guarded
+                    // draft was never accepted and stdout cannot retract it.
+                    if !guarded_preview {
+                        let partial = without_pragmas(&with_breaks(
+                            std::mem::take(&mut step_buffer),
+                            &breaks,
+                        ));
+                        if !partial.trim().is_empty() {
+                            let _ = out.write_all(partial.as_bytes()).await;
+                            finish_line(out).await;
+                        }
                     }
                     eprintln!("[interrupted]");
                 }
@@ -487,8 +504,20 @@ mod tests {
         let mut events = events.into_iter();
         let mut stdout = Vec::new();
         let mut log = EventLog::from_file(std::path::Path::new("unused"), None);
-        let (exit, _, _) =
-            drain_events(async || events.next(), "turn", &opts, &mut stdout, &mut log).await;
+        let (exit, _, _) = drain_events(
+            async || {
+                events.next().map(|(ev, flag)| {
+                    let mut annotations = super::LiveEventAnnotations::default();
+                    annotations.details.interruption = flag;
+                    (ev, annotations)
+                })
+            },
+            "turn",
+            &opts,
+            &mut stdout,
+            &mut log,
+        )
+        .await;
 
         assert_eq!(exit, 130);
         let lines: Vec<Value> = std::str::from_utf8(&stdout)
@@ -578,8 +607,20 @@ mod tests {
         ]
         .into_iter();
         let mut stdout = Vec::new();
-        let (exit, _, _) =
-            drain_events(async || events.next(), "turn", &opts, &mut stdout, &mut log).await;
+        let (exit, _, _) = drain_events(
+            async || {
+                events.next().map(|(ev, flag)| {
+                    let mut annotations = super::LiveEventAnnotations::default();
+                    annotations.details.interruption = flag;
+                    (ev, annotations)
+                })
+            },
+            "turn",
+            &opts,
+            &mut stdout,
+            &mut log,
+        )
+        .await;
         assert_eq!(exit, 130);
         let lines: Vec<Value> = std::str::from_utf8(&stdout)
             .unwrap()
@@ -625,6 +666,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unaccepted_rule_drafts_are_not_plain_stdout_or_last_message() {
+        use super::{drain_events, Event, EventLog, EventMsg, LiveEventAnnotations, Options};
+
+        let opts = Options {
+            bare: false,
+            mcp_profile: Default::default(),
+            json: false,
+            output_last_message: None,
+            store: std::sync::Arc::new(sakanacode_core::session::store::SessionStore::in_memory()),
+            resume: None,
+        };
+        for guarded in [false, true] {
+            for settle_empty in [false, true] {
+                let stream = |s: &str| EventMsg::AgentMessageDelta { delta: s.into() };
+                let settle = |s: &str| EventMsg::AgentMessage {
+                    text: s.into(),
+                    response_id: None,
+                };
+                let mut steps = vec![
+                    (stream("accepted"), guarded),
+                    (settle("accepted"), false),
+                    (stream("unsettled"), guarded),
+                ];
+                if settle_empty {
+                    steps.push((settle(""), false));
+                }
+                steps.push((EventMsg::TurnAborted, false));
+                let mut steps = steps.into_iter();
+                let mut out = Vec::new();
+                let mut log = EventLog::from_file(std::path::Path::new("unused"), None);
+                let (exit, last, _) = drain_events(
+                    async || {
+                        steps.next().map(|(msg, preview)| {
+                            let mut annotations = LiveEventAnnotations::default();
+                            annotations.stream_rule_draft = preview;
+                            (
+                                Event {
+                                    id: "s".into(),
+                                    sender_id: "agent".into(),
+                                    msg,
+                                },
+                                annotations,
+                            )
+                        })
+                    },
+                    "s",
+                    &opts,
+                    &mut out,
+                    &mut log,
+                )
+                .await;
+                assert_eq!(exit, 130);
+                assert_eq!(last, "accepted");
+                assert_eq!(
+                    String::from_utf8(out).unwrap(),
+                    if guarded {
+                        "accepted\n"
+                    } else {
+                        "accepted\nunsettled\n"
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_closed_stream_flushes_the_last_delta_before_returning_failure() {
         use super::{drain_events, Event, EventLog, EventMsg, Options};
 
@@ -646,7 +753,11 @@ mod tests {
             },
         });
         let (exit, _, _) = drain_events(
-            async || events.take().map(|event| (event, None)),
+            async || {
+                events
+                    .take()
+                    .map(|event| (event, super::LiveEventAnnotations::default()))
+            },
             "turn",
             &opts,
             &mut tokio::io::stdout(),

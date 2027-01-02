@@ -77,6 +77,24 @@ impl App {
             self.modal = None;
         }
         let matches_active = self.op.matches(&ev.id);
+        if matches_active
+            && self
+                .op
+                .turn()
+                .is_some_and(|turn| turn.stream.is_rule_draft())
+            && matches!(
+                &ev.msg,
+                EventMsg::StreamRetry { .. }
+                    | EventMsg::AgentMessage { .. }
+                    | EventMsg::Error { .. }
+                    | EventMsg::TurnAborted
+                    | EventMsg::TurnComplete
+            )
+        {
+            if let Some(view) = &mut self.fullscreen {
+                view.discard_rule_previews();
+            }
+        }
         // A queued prompt or continuation can start without send_prompt.
         if matches!(ev.msg, EventMsg::TurnStarted)
             && !matches!(&self.op, Operation::Turn(t) if t.id == ev.id)
@@ -114,7 +132,12 @@ impl App {
                     // Text follows: a search that ended without its action
                     // is over, and its row goes above the text.
                     let searches = t.searches.on_text();
-                    let block = t.stream.push(&delta);
+                    let block = if annotations.stream_rule_draft {
+                        t.stream.preview_rule_delta(&delta);
+                        None
+                    } else {
+                        t.stream.push(&delta)
+                    };
                     self.commit_searches(searches);
                     if let Some(block) = block {
                         self.commit(Block::Assistant(block));
@@ -194,6 +217,9 @@ impl App {
                 self.context_tokens = Some(context_tokens);
             }
             // Names are persisted in the shared index; the picker reads them when opened.
+            EventMsg::StreamRuleNotice { text } => {
+                self.commit(Block::Raw(format!("· Automatic correction: {text}")));
+            }
             EventMsg::TitleUpdated { .. } => {}
             EventMsg::TurnComplete if matches_active => self.finish(Finish::Complete),
             EventMsg::TurnAborted if matches_active => self.finish(Finish::Aborted),
@@ -328,17 +354,18 @@ impl App {
             EventMsg::StreamRetry {
                 attempt,
                 max_attempts,
-                ..
+                message,
             } => {
                 // Drop the partial text (the retry re-streams it); progress
                 // shows on the working line. Paragraphs already committed are
                 // immutable — mark the discontinuity so the reader knows the
                 // partial above was abandoned by a reconnect.
-                let abandoned = self
-                    .op
-                    .turn_mut()
-                    .is_some_and(|t| t.on_retry(attempt, max_attempts));
-                if abandoned {
+                let abandoned = self.op.turn_mut().is_some_and(|t| {
+                    t.on_retry(attempt, max_attempts, annotations.stream_rule_retry)
+                });
+                if annotations.stream_rule_retry {
+                    self.commit(Block::Raw(format!("· {message}")));
+                } else if abandoned {
                     self.commit(Block::Raw(
                         "· Connection dropped — the reply restarts below".to_string(),
                     ));
@@ -988,6 +1015,39 @@ mod tests {
             "a recovered stream must not keep reading as reconnecting"
         );
         assert_eq!(app.op.turn().unwrap().stream.live, "partial again");
+    }
+
+    #[tokio::test]
+    async fn rule_retry_names_the_rule_and_does_not_claim_a_network_failure() {
+        let mut app = mk();
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        app.on_core_event(ev(
+            "s",
+            EventMsg::AgentMessageDelta {
+                delta: "draft".into(),
+            },
+        ));
+        let mut annotations = LiveEventAnnotations::default();
+        annotations.stream_rule_retry = true;
+        app.on_live_core_event(
+            ev(
+                "s",
+                EventMsg::StreamRetry {
+                    attempt: 1,
+                    max_attempts: Some(1),
+                    message: "Stream rule 'Plain answers'".into(),
+                },
+            ),
+            annotations,
+            None,
+        );
+        assert!(app.op.turn().unwrap().stream.live.is_empty());
+        assert_eq!(app.op.turn().unwrap().activity(None).verb, "Working");
+        assert!(app
+            .transcript
+            .blocks()
+            .iter()
+            .any(|block| matches!(block, Block::Raw(text) if text.contains("Plain answers"))));
     }
 
     /// An auto-continuation commits an attributed notice — never a User

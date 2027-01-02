@@ -22,7 +22,14 @@ pub(super) struct Native {
     model: String,
     selection: Selection,
     valid: bool,
-    compaction: bool,
+    mode: RequestMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestMode {
+    Ordinary,
+    Compaction,
+    StreamCorrection,
 }
 
 #[derive(Clone)]
@@ -118,7 +125,7 @@ impl Native {
                 thinking: None,
             }),
             valid: true,
-            compaction: false,
+            mode: RequestMode::Ordinary,
         }
     }
 
@@ -127,7 +134,11 @@ impl Native {
     }
 
     pub(super) fn mark_compaction(&mut self) {
-        self.compaction = true;
+        self.mode = RequestMode::Compaction;
+    }
+
+    pub(super) fn mark_stream_correction(&mut self) {
+        self.mode = RequestMode::StreamCorrection;
     }
 
     pub(super) fn invalidate_binding(&mut self) {
@@ -174,7 +185,7 @@ impl Native {
             model: model.into(),
             selection,
             valid: true,
-            compaction: false,
+            mode: RequestMode::Ordinary,
         })
     }
 }
@@ -345,7 +356,19 @@ pub(super) async fn stream<H: LlmStreamHandler>(
         _ = cancel.cancelled() => return Ok(Reply::cancelled_empty()),
         result = native.options(client.reasoning_effort.as_deref()) => result?,
     };
-    let body = native_body(client, messages, tools, &options, native.compaction)?;
+    // Native thinking replay validates the *actual* posted system/tool
+    // schemas. Preserve those schemas and use the provider's explicit
+    // no-tool choice, including with adaptive/extended thinking.
+    let mut body = native_body(
+        client,
+        messages,
+        tools,
+        &options,
+        native.mode == RequestMode::Compaction,
+    )?;
+    if native.mode == RequestMode::StreamCorrection && !tools.is_empty() {
+        body.body["tool_choice"] = serde_json::json!({"type":"none"});
+    }
     let request = client
         .http
         .post(format!("{}/messages", native.endpoint))
@@ -1215,7 +1238,9 @@ mod tests {
                     Some(&mut recovery),
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .continue_value()
+                .expect("ordinary model step");
             assert!(prior_request[0].content.as_ref().unwrap().len() < evidence.len());
         }
         assert!(native_compaction_with_recovery(
@@ -1625,7 +1650,9 @@ mod tests {
                 Some(&mut TurnRecovery::default()),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .continue_value()
+            .expect("ordinary model step");
         assert_eq!(done.message().content.as_deref(), Some("fixture reply"));
         assert!(done.message().tool_calls.is_none());
         session.emit_turn_complete("native-fixture");

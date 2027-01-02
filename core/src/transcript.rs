@@ -78,51 +78,105 @@ pub(crate) struct ContextObservation {
 // install prompt. Old records simply lack this optional field.
 mod recorded_message {
     use super::Message;
+    use crate::client::message::HostMessageOrigin;
     use crate::session::edit_receipt::EditReceipt;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    pub(super) fn serialize<S: Serializer>(message: &Message, s: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Row<'a> {
-            #[serde(flatten)]
-            message: &'a Message,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            edit_file_receipt: Option<&'a EditReceipt>,
+    #[derive(Serialize)]
+    struct RowRef<'a> {
+        #[serde(flatten)]
+        message: &'a Message,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        host_origin: Option<HostMessageOrigin>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edit_file_receipt: Option<&'a EditReceipt>,
+    }
+
+    impl<'a> RowRef<'a> {
+        fn new(message: &'a Message) -> Self {
+            Self {
+                message,
+                host_origin: message.host_origin,
+                edit_file_receipt: None,
+            }
         }
-        Row {
-            message,
+    }
+
+    #[derive(Deserialize)]
+    struct Row {
+        #[serde(flatten)]
+        message: Message,
+        #[serde(default)]
+        host_origin: Option<HostMessageOrigin>,
+        // Malformed/later hints must not make a readable message disappear.
+        #[serde(default, deserialize_with = "present_hint")]
+        edit_file_receipt: Option<serde_json::Value>,
+    }
+
+    fn present_hint<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<serde_json::Value>, D::Error> {
+        serde_json::Value::deserialize(d).map(Some)
+    }
+
+    impl Row {
+        fn into_message(self, original: bool) -> Message {
+            let mut message = self.message;
+            if message.is_user_input()
+                && message.input_origin.is_user()
+                && !message.is_cmd
+                && message.attachments.is_empty()
+                && message.tool_output_attachments.is_empty()
+            {
+                message.host_origin = self.host_origin;
+            }
+            if original
+                && message.role == "tool"
+                && message.tool_interruption.is_none()
+                && message.exit_code.is_none_or(|code| code == 0)
+            {
+                message.set_edit_file_receipt(self.edit_file_receipt.map(|v| {
+                    Box::new(
+                        serde_json::from_value::<EditReceipt>(v).unwrap_or(EditReceipt::Withheld),
+                    )
+                }));
+            }
+            message
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(message: &Message, s: S) -> Result<S::Ok, S::Error> {
+        RowRef {
             edit_file_receipt: message.edit_file_receipt(),
+            ..RowRef::new(message)
         }
         .serialize(s)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Message, D::Error> {
-        #[derive(Deserialize)]
-        struct Row {
-            #[serde(flatten)]
-            message: Message,
-            // Malformed/later hints must not make a readable message disappear.
-            #[serde(default, deserialize_with = "present_hint")]
-            edit_file_receipt: Option<serde_json::Value>,
+        Ok(Row::deserialize(d)?.into_message(true))
+    }
+
+    // A compaction can retain recent rows. Preserve their host origin there
+    // too, without promoting edit receipts or other skipped live fields.
+    pub(super) mod replacement {
+        use super::{Deserialize, Deserializer, Message, Row, RowRef, Serializer};
+
+        pub(in crate::transcript) fn serialize<S: Serializer>(
+            messages: &[Message],
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            s.collect_seq(messages.iter().map(RowRef::new))
         }
-        fn present_hint<'de, D: Deserializer<'de>>(
+
+        pub(in crate::transcript) fn deserialize<'de, D: Deserializer<'de>>(
             d: D,
-        ) -> Result<Option<serde_json::Value>, D::Error> {
-            serde_json::Value::deserialize(d).map(Some)
+        ) -> Result<Vec<Message>, D::Error> {
+            Ok(Vec::<Row>::deserialize(d)?
+                .into_iter()
+                .map(|r| r.into_message(false))
+                .collect())
         }
-        let Row {
-            mut message,
-            edit_file_receipt,
-        } = Row::deserialize(d)?;
-        if message.role == "tool"
-            && message.tool_interruption.is_none()
-            && message.exit_code.is_none_or(|code| code == 0)
-        {
-            message.set_edit_file_receipt(edit_file_receipt.map(|v| {
-                Box::new(serde_json::from_value::<EditReceipt>(v).unwrap_or(EditReceipt::Withheld))
-            }));
-        }
-        Ok(message)
     }
 }
 
@@ -147,6 +201,7 @@ pub enum Record {
         /// Handoff summary (suffix only, without the framing prefix).
         summary: String,
         /// The history the live conversation was replaced with.
+        #[serde(with = "recorded_message::replacement")]
         replacement: Vec<Message>,
         /// Why compaction ran.
         reason: CompactionReason,
@@ -1259,6 +1314,12 @@ fn project_history_events<T>(
         while let Some((_, marked_at, mark)) = marks.next_if(|(mark, ..)| *mark < position) {
             events.push(row(marked_at, mark, None));
         }
+        if message.is_stream_rule_correction() {
+            if let Some(text) = message.content {
+                events.push(row(ts, EventMsg::StreamRuleNotice { text }, None));
+            }
+            continue;
+        }
         if message.role == "user" && !message.is_user_input() {
             continue;
         }
@@ -1572,6 +1633,114 @@ mod tests {
             path: None,
             data_url: String::new(),
         }
+    }
+
+    #[test]
+    fn only_the_host_codec_restores_correction_provenance() {
+        use crate::client::message::HostMessageOrigin::StreamRuleCorrection;
+        use serde_json::json;
+
+        let message = Message::stream_rule_correction("plain cue".into());
+        assert!(!message.is_user_input() && !message.is_human_input());
+        let saved = serde_json::to_value(Record::message(message.clone())).unwrap();
+        assert_eq!(saved["host_origin"], "stream_rule_correction");
+        assert!(saved.get("input_origin").is_none());
+        assert!(serde_json::to_value(&message)
+            .unwrap()
+            .get("host_origin")
+            .is_none());
+        // Even using exactly the host's spelling in a generic extension
+        // message, submitted input, or middleware ID does not grant it.
+        let generic: Message = serde_json::from_value(saved.clone()).unwrap();
+        assert!(generic.is_human_input());
+        let input: UserInputPayload = serde_json::from_value(json!({
+            "text":"ordinary continuation","host_origin":"stream_rule_correction",
+            "origin":{"by":"middleware","module_id":"@oms/stream-rules"}
+        }))
+        .unwrap();
+        let ordinary = Message::user_from_input(&input);
+        assert!(ordinary.is_user_input() && !ordinary.is_human_input());
+        assert!(ordinary.host_origin.is_none());
+        let Record::Message {
+            message: decoded, ..
+        } = serde_json::from_value(saved).unwrap()
+        else {
+            panic!("message");
+        };
+        assert_eq!(decoded.host_origin, Some(StreamRuleCorrection));
+        let record = Record::compaction(
+            "summary".into(),
+            vec![ordinary, message],
+            CompactionReason::Manual,
+            10,
+            4,
+        );
+        let encoded = serde_json::to_value(record).unwrap();
+        assert!(encoded["replacement"][0].get("host_origin").is_none());
+        let Record::Compaction { replacement, .. } = serde_json::from_value(encoded).unwrap()
+        else {
+            panic!("compaction");
+        };
+        assert!(replacement[0].is_user_input());
+        assert_eq!(replacement[1].host_origin, Some(StreamRuleCorrection));
+    }
+
+    #[test]
+    fn attachment_only_prompt_and_real_module_collision_preserve_live_and_backfilled_counts() {
+        use crate::{agent::UiKind, session::store::SessionStore};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let id = "0000000005000-abcdef00";
+        let tx = Transcript::open(cwd.path(), id);
+        let store = SessionStore::in_memory();
+        store
+            .opened(id, cwd.path(), &UiKind::Cli, None, None)
+            .unwrap();
+        let mut image_only = Message::user("");
+        image_only.attachments.push(attachment());
+        let fake = UserInputPayload::synthetic("ordinary module", "@oms/stream-rules");
+        for message in [
+            image_only,
+            Message::stream_rule_correction("not a prompt".into()),
+            Message::user("first titled human question"),
+            Message::user_from_input(&fake),
+        ] {
+            let r = Record::message(message);
+            assert!(tx.append(&r));
+            store.touch(id, &r).unwrap();
+        }
+        let path = session_file_path(cwd.path(), id);
+        let summary = summarize(&path).unwrap();
+        assert_eq!(summary.turns, 3);
+        assert_eq!(summary.title, "first titled human question");
+        assert_eq!(
+            summary
+                .preview
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            ["first titled human question", "ordinary module"]
+        );
+        let backfill = SessionStore::in_memory();
+        backfill.backfill(cwd.path()).unwrap();
+        for index in [store, backfill] {
+            let row = index.get(id).unwrap().unwrap();
+            assert_eq!(
+                (row.turns, row.title.as_str()),
+                (3, "first titled human question")
+            );
+        }
+        let events: Vec<_> = history_events(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
+        assert!(matches!(&events[..], [
+            EventMsg::UserMessage(att), EventMsg::StreamRuleNotice { text },
+            EventMsg::UserMessage(human), EventMsg::UserMessage(module)
+        ] if att.attachments().len() == 1 && text == "not a prompt" && human.text() == "first titled human question" && module.text() == "ordinary module"));
+        let positions = rewind_prompt_positions(&read_records(&path).unwrap());
+        assert_eq!(positions.len(), 2);
     }
 
     /// The conversation as the events a live client would have received,

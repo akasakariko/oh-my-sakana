@@ -372,3 +372,21 @@ cargo build --release
 cargo test
 cargo run --release -- --version
 ```
+
+## Stream rules (optional)
+
+The built-in engine can interrupt an unwanted phrase in a foreground answer and try one correction, in both the TUI and `oms exec`. Rules are off by default. In the **user** config (`$SAKANA_HOME/config.toml`, normally `~/.sakana/config.toml`):
+
+```toml
+[runtime.stream_rules]
+enabled = true
+
+[[runtime.stream_rules.rules]]
+name = "Skip the boilerplate"
+pattern = "As an AI language model"
+correction = "Start with the answer itself."
+```
+
+Use 1–16 uniquely named, case-sensitive **literals**, not regexes. A pattern may span streamed chunks; matching uses the assistant’s public Markdown text, not reasoning, tool arguments/results or OMS hidden `<!-- pragma[...] -->` metadata. Literal code examples, Markdown punctuation, and ordinary HTML comments remain source text; renderers may display them differently. Ambiguous incomplete markup is settled only when enough text arrives or a complete answer ends. The earliest completed match wins; ties use config order. Names are limited to 64 UTF-8 bytes, patterns to 256, single-line corrections to 512. The project's config cannot opt you in. Set `enabled = false` or remove the section to turn it off.
+
+The notice names the rule. In the TUI, the current response is a live preview until it passes the check. A rejected draft is removed, not saved as an assistant answer. Earlier accepted replies and completed tool cards stay in place. Only the matching correction is sent to the selected provider, as user input for the **one text-only retry**. Do not put secrets in corrections. The native Anthropic Messages route keeps the original tool schemas for signed history but sends `tool_choice: none`. Only on that route, the accepted correction is also recorded as a host-generated control, not as a new human prompt, so the signed reply remains replayable. Completed tools and their results stay in history; no tool, hosted search or tool request returned by the correction is executed by OMS. A second match in the same turn, or an attempted action from the correction, stops the turn. So does a correction with no visible answer (for example, only a hidden pragma). When a provider supplies final public text without streaming it, the same rules apply. Conflicting public text, an unverified action, or a failed response mislabeled as complete stops the turn before a local tool runs. Private reasoning is never a substitute for an answer. An interrupted correction is not a reply: plain `oms exec` does not print it, and reply middleware does not receive an empty answer to rewrite. On a genuine interrupt, OMS does not retry or retain unverified final text; an unambiguous finished call can still have its ordinary aborted result. Send another prompt to request further work. Outside the correction, existing tool permissions and approvals are unchanged. On a ChatGPT subscription, a local call must match the `sakana` namespace and a function actually offered in that request; an API-key endpoint cannot claim that namespace. Rules do not run in summaries, subagents, custom engines, or middleware-only responses. Headless `--bare` refuses an enabled ruleset rather than silently ignoring it.

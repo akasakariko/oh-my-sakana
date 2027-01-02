@@ -21,6 +21,9 @@ pub(super) struct Streamer {
     /// blank-line boundaries). Finalize commits only what follows it, so
     /// nothing lands twice.
     prefix: String,
+    // A discardable attempt may be rendered live but can never manufacture
+    // a transcript paragraph or /copy result. The settled message owns both.
+    rule_draft: bool,
     /// Incremental boundary scanner — each delta scans only its own bytes.
     scanner: markdown::BoundaryScanner,
 }
@@ -42,10 +45,22 @@ impl Streamer {
         (!block.is_empty()).then_some(block)
     }
 
+    pub(super) fn preview_rule_delta(&mut self, delta: &str) {
+        self.rule_draft = true;
+        self.live.push_str(delta);
+    }
+
+    pub(super) const fn is_rule_draft(&self) -> bool {
+        self.rule_draft
+    }
+
     /// Close the paragraph in flight: something that is not text (a web
     /// search) comes next in the reply. Returns the text to commit ahead of
     /// it; finalize then treats it as committed, like any earlier chunk.
     pub(super) fn seal(&mut self) -> Option<String> {
+        if self.rule_draft {
+            return None;
+        }
         let chunk = std::mem::take(&mut self.live);
         // The scanner's offsets refer to the drained text.
         self.scanner = markdown::BoundaryScanner::default();
@@ -59,7 +74,7 @@ impl Streamer {
     /// [`Streamer::finalize`] takes). `/copy` reads this; committed blocks
     /// are trimmed per paragraph and split around a web search.
     pub(super) fn whole(&self, text: &str) -> String {
-        if text.trim().is_empty() {
+        if !self.rule_draft && text.trim().is_empty() {
             format!("{}{}", self.prefix, self.live)
         } else {
             text.to_owned()
@@ -75,7 +90,11 @@ impl Streamer {
     /// that no longer starts with the committed prefix returns in full —
     /// visible duplication beats silent loss.
     pub(super) fn finalize(&mut self, text: String) -> Option<String> {
-        let remainder = if text.trim().is_empty() {
+        let remainder = if self.rule_draft {
+            // Including error/abort with no accepted message: never promote
+            // the live tail or a complete paragraph from a rejected attempt.
+            text
+        } else if text.trim().is_empty() {
             // The canonical text is prefix + live, and the prefix is already
             // committed — the remainder IS the live tail, no rebuild needed.
             std::mem::take(&mut self.live)
@@ -109,6 +128,27 @@ impl Streamer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_paragraphs_are_live_but_never_copyable_or_committed_without_settlement() {
+        let mut stream = Streamer::default();
+        stream.preview_rule_delta("first preview\n\n");
+        stream.preview_rule_delta("tail");
+        assert_eq!(stream.live, "first preview\n\ntail");
+        assert!(stream.seal().is_none());
+        assert!(stream.whole("").is_empty());
+        assert!(!stream.on_retry(), "no draft paragraph was committed");
+        assert!(stream.live.is_empty());
+        stream.preview_rule_delta("rejected correction\n\nmore");
+        assert!(stream.finalize(String::new()).is_none());
+        stream.preview_rule_delta("accepted message");
+        assert_eq!(stream.whole("accepted message"), "accepted message");
+        assert_eq!(
+            stream.finalize("accepted message".into()).as_deref(),
+            Some("accepted message")
+        );
+        assert!(!stream.is_rule_draft());
+    }
 
     /// Deltas commit at boundaries; finalize returns only the remainder.
     #[test]

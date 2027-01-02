@@ -38,4 +38,4 @@ max_attempts: number | null,
 /**
  * Human-readable description of the failure being retried.
  */
-message: string, } | { "type": "auto_continuation", submission_id: string, module_id: string, content: string, } | { "type": "auto_continuation_dropped", submission_id: string, module_id: string, interrupted: boolean, detail: string, } | { "type": "turn_complete" } | { "type": "turn_aborted" } | { "type": "error", message: string, error_code: string, params: JsonValue, };
+message: string, } | { "type": "auto_continuation", submission_id: string, module_id: string, content: string, } | { "type": "auto_continuation_dropped", submission_id: string, module_id: string, interrupted: boolean, detail: string, } | { "type": "turn_complete" } | { "type": "turn_aborted" } | { "type": "error", message: string, error_code: string, params: JsonValue, } | { "type": "stream_rule_notice", text: string, };

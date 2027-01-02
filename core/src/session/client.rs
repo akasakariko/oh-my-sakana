@@ -320,6 +320,11 @@ pub struct LiveEventAnnotations {
     pub details: EventDetails,
     /// Only trusted core discovery after a successful edit sets a server bit.
     pub diagnostic_servers_missing: MissingDiagnosticServers,
+    /// Live assistant text that still awaits the active stream-rule check.
+    /// It is a retractable preview, not a settled transcript paragraph.
+    pub stream_rule_draft: bool,
+    /// Host-issued rule interruption, as distinct from a transport reconnect.
+    pub stream_rule_retry: bool,
     pub(crate) edit_file_receipt: Option<Box<super::edit_receipt::EditReceipt>>,
 }
 
@@ -3069,6 +3074,7 @@ mod checklist_compatibility_tests {
             | EventMsg::QueueMessageState { .. }
             | EventMsg::UserMessage(_)
             | EventMsg::Compacted { .. }
+            | EventMsg::StreamRuleNotice { .. }
             | EventMsg::TitleUpdated { .. }
             | EventMsg::TokenUsage { .. }
             | EventMsg::StreamRetry { .. }

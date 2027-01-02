@@ -26,7 +26,9 @@ use crate::transcript::CompactionReason;
 fn collect_user_messages(history: &[Message]) -> Vec<String> {
     history
         .iter()
-        .filter(|m| m.role == "user")
+        // Preserve existing collection of ordinary/module inputs; never
+        // re-author a native replay control as verbatim human intent.
+        .filter(|m| m.role == "user" && !m.is_stream_rule_correction())
         .filter_map(|m| m.content.as_deref())
         .filter(|c| !is_summary_message(c))
         .map(str::to_owned)
@@ -116,7 +118,12 @@ async fn stream_summary_with_trim(
             )
             .await
         {
-            Ok(reply) => return Ok(reply.message().content.clone().unwrap_or_default()),
+            Ok(std::ops::ControlFlow::Continue(reply)) => {
+                return Ok(reply.message().content.clone().unwrap_or_default());
+            }
+            Ok(std::ops::ControlFlow::Break(())) => {
+                return Err(LlmError::Other("No summary was produced".into()));
+            }
             Err(LlmError::ContextWindowExceeded(msg)) if recovery.is_none() => {
                 if session.trim_summary_exchange(&mut input, false) {
                     crate::local_trace::Span::start(crate::local_trace::Kind::RetryRecovery)
@@ -389,6 +396,27 @@ mod tests {
                 .with_cwd(cwd)
                 .with_event_sender(tx),
         )
+    }
+
+    #[test]
+    fn compacted_verbatim_intent_excludes_only_real_host_corrections() {
+        let ordinary =
+            crate::protocol::UserInputPayload::synthetic("ordinary module", "@oms/stream-rules");
+        let messages = [
+            Message::user("human request"),
+            Message::stream_rule_correction("private host cue".into()),
+            Message::user_from_input(&ordinary),
+        ];
+        let kept = collect_user_messages(&messages);
+        assert_eq!(kept, ["human request", "ordinary module"]);
+        let rebuilt = build_compacted_history(Vec::new(), &kept, "recap", 1024);
+        assert_eq!(
+            rebuilt
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>(),
+            ["human request", "ordinary module", "recap"]
+        );
     }
 
     async fn mount_read_tail_streams(server: &wiremock::MockServer) {

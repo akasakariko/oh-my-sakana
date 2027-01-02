@@ -405,6 +405,7 @@ enabled = true
                     | EventMsg::ToolCallEnd { .. }
                     | EventMsg::QueueMessageState { .. }
                     | EventMsg::Compacted { .. }
+                    | EventMsg::StreamRuleNotice { .. }
                     | EventMsg::TitleUpdated { .. }
                     | EventMsg::TokenUsage { .. }
                     | EventMsg::StreamRetry { .. }
@@ -484,6 +485,7 @@ enabled = true
                 | EventMsg::ToolCallEnd { .. }
                 | EventMsg::QueueMessageState { .. }
                 | EventMsg::Compacted { .. }
+                | EventMsg::StreamRuleNotice { .. }
                 | EventMsg::TitleUpdated { .. }
                 | EventMsg::TokenUsage { .. }
                 | EventMsg::StreamRetry { .. }
@@ -734,6 +736,7 @@ enabled = true
                         | EventMsg::ToolCallBegin { .. }
                         | EventMsg::ToolCallEnd { .. }
                         | EventMsg::Compacted { .. }
+                        | EventMsg::StreamRuleNotice { .. }
                         | EventMsg::TitleUpdated { .. }
                         | EventMsg::TokenUsage { .. }
                         | EventMsg::StreamRetry { .. }
@@ -833,6 +836,7 @@ enabled = true
                 | EventMsg::ToolCallBegin { .. }
                 | EventMsg::ToolCallEnd { .. }
                 | EventMsg::Compacted { .. }
+                | EventMsg::StreamRuleNotice { .. }
                 | EventMsg::TitleUpdated { .. }
                 | EventMsg::TokenUsage { .. }
                 | EventMsg::StreamRetry { .. }

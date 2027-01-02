@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::error::LlmError;
 use super::message::{Message, Reply};
 use super::protocol::ToolSpec;
+use super::response_tool_scope::{ResponseToolScope, CHATGPT_TOOL_NAMESPACE};
 use super::sse_handler::StreamAccumulator;
 use super::{LlmStreamHandler, LlmStreamOutput};
 use crate::constants::llm_api::DEFAULT_CLIENT_NAME;
@@ -254,6 +255,18 @@ impl Client {
             native.mark_compaction();
         }
         self.with_web_search(false)
+    }
+
+    /// The already bound Messages transport alone must preserve its tool
+    /// schemas for signed history; its outgoing request disables tool choice.
+    pub(super) fn for_stream_correction(mut self) -> (Self, bool) {
+        let preserve_native_schema = if let Auth::NativeAnthropic(native) = &mut self.auth {
+            native.mark_stream_correction();
+            true
+        } else {
+            false
+        };
+        (self.with_web_search(false), preserve_native_schema)
     }
 
     /// Attach (or drop) the provider's `web_search` tool on every request.
@@ -684,7 +697,7 @@ impl Client {
             }
             if !tools.is_empty() {
                 tools = vec![serde_json::json!({
-                    "type": "namespace", "name": "sakana", "description": "Oh My Sakana tools",
+                    "type": "namespace", "name": CHATGPT_TOOL_NAMESPACE, "description": "Oh My Sakana tools",
                     "tools": tools,
                 })];
             }
@@ -707,6 +720,17 @@ impl Client {
         }
 
         body
+    }
+
+    /// Bind tool destinations to the authenticated request.
+    ///
+    /// A response label or API-key URL cannot grant a subscription namespace.
+    fn response_tool_scope(&self, guarded: bool, body: &Value) -> ResponseToolScope {
+        if guarded && matches!(self.auth, Auth::ChatGpt) {
+            ResponseToolScope::chatgpt_request(body, &self.model)
+        } else {
+            ResponseToolScope::default()
+        }
     }
 
     fn can_prepare_summary(&self) -> bool {
@@ -831,9 +855,10 @@ impl Client {
                 }
             };
             let request = self.with_session_headers(request);
+            let tool_scope = self.response_tool_scope(handler.guards_response_projection(), &body);
             let mut reply = crate::local_trace::model_request(
                 &cancel,
-                self.send_response(request, handler, &cancel),
+                self.send_response(request, handler, &cancel, tool_scope),
             )
             .await?;
             if self.summary_body.is_none()
@@ -864,6 +889,7 @@ impl Client {
         request: reqwest::RequestBuilder,
         handler: H,
         cancel: &CancellationToken,
+        tool_scope: ResponseToolScope,
     ) -> Result<Reply, LlmError> {
         let resp =
             match check_timeout_and_cancel(|| request.send(), cancel, self.headers_timeout).await {
@@ -942,9 +968,26 @@ impl Client {
             }
             return Ok(acc.finish()?.with_origin(self.response_origin()));
         }
-        let mut acc = StreamAccumulator::new(handler);
-        self.read_lines(resp, cancel, |line| Ok(acc.ingest(line)))
-            .await?;
+        let mut acc = StreamAccumulator::for_guarded_request(handler, tool_scope);
+        let read = self
+            .read_lines(resp, cancel, |line| Ok(acc.ingest(line)))
+            .await;
+        // A known guarded provenance conflict stays a refusal even if the
+        // peer disconnects before its terminal frame: do not reconnect and
+        // give an unverified response a fresh chance to reach the observer.
+        if cancel.is_cancelled() && acc.has_invalid_guarded_projection() {
+            // A real interruption may race the invalid terminal envelope.
+            // Keep only independently confirmed, non-conflicting receipts.
+            return Ok(acc
+                .into_interrupted_reply()
+                .with_origin(self.response_origin()));
+        }
+        if !acc.is_complete() && acc.has_invalid_guarded_projection() {
+            return Err(LlmError::Other(
+                "Stream rules: stopped; the public assistant output could not be verified. No local tool was run for this response.".into(),
+            ));
+        }
+        read?;
         if let Some(error) = acc.take_error() {
             return Err(error);
         }
@@ -955,7 +998,7 @@ impl Client {
                 "stream ended before the response completed".to_owned(),
             ));
         }
-        Ok(acc.into_reply().with_origin(self.response_origin()))
+        Ok(project_user_interruption(acc.into_reply(), cancel).with_origin(self.response_origin()))
     }
 
     async fn read_lines<F>(
@@ -1027,6 +1070,16 @@ impl Client {
         }
 
         Ok(())
+    }
+}
+
+// Sample the user token after assembling the terminal reply. A subsequent
+// interrupt is checked again by the foreground session before validation.
+fn project_user_interruption(reply: Reply, cancel: &CancellationToken) -> Reply {
+    if cancel.is_cancelled() {
+        reply.into_guarded_interrupted()
+    } else {
+        reply
     }
 }
 
@@ -1331,6 +1384,61 @@ mod tests {
         assert_eq!(ordinary["metadata"]["client"], "test");
         assert_eq!(ordinary["input"][0]["role"], "system");
         assert_eq!(ordinary["tools"][0]["type"], "function");
+    }
+
+    #[test]
+    fn guarded_subscription_destination_comes_from_the_actual_outbound_model_and_function() {
+        let chatgpt = Client::chatgpt("slug");
+        let gateway = Client::new(&chatgpt.base_url, "fixture", "slug");
+        let tools = [ToolSpec::function(
+            "read_file".into(),
+            "Read".into(),
+            serde_json::json!({"type":"object"}),
+        )
+        .unwrap()];
+        let payload = chatgpt.build_request_payload(&[], &tools);
+        let action =
+            serde_json::json!({"type":"function_call","namespace":"sakana","name":"read_file"});
+        let flat = serde_json::json!({"type":"function_call","name":"read_file"});
+        let allowed = chatgpt.response_tool_scope(true, &payload);
+        assert!(allowed.allows_completed(&action));
+        assert!(!allowed.allows_completed(&flat));
+        assert!(!allowed.allows_completed(
+            &serde_json::json!({"type":"function_call","namespace":"other","name":"read_file"})
+        ));
+        assert!(!allowed.allows_completed(
+            &serde_json::json!({"type":"function_call","namespace":"sakana","name":"unadvertised"})
+        ));
+        let sparse = serde_json::json!({"type":"function_call","name":"read_file"});
+        assert!(allowed.allows_terminal(&action, &sparse));
+        assert!(!allowed.allows_terminal(&flat, &action));
+        let no_name = serde_json::json!({"type":"function_call"});
+        assert!(allowed.agrees_on_completed_destination(&action, &no_name));
+        assert!(!allowed.agrees_on_completed_destination(&flat, &no_name));
+        assert!(!allowed.agrees_on_completed_destination(
+            &action,
+            &serde_json::json!({"type":"function_call","name":"other"})
+        ));
+        assert!(!allowed.agrees_on_completed_destination(
+            &action,
+            &serde_json::json!({"type":"function_call","name":""})
+        ));
+        assert!(!ResponseToolScope::default().agrees_on_completed_destination(&flat, &no_name));
+        let without_tools = chatgpt.build_request_payload(&[], &[]);
+        assert!(!chatgpt
+            .response_tool_scope(true, &without_tools)
+            .allows_completed(&action));
+        assert!(!Client::chatgpt("another")
+            .response_tool_scope(true, &payload)
+            .allows_completed(&action));
+        // Even a byte-identical declaration on the same URL does not turn an
+        // API-key client into a ChatGPT client.
+        assert!(!gateway
+            .response_tool_scope(true, &payload)
+            .allows_completed(&action));
+        assert!(gateway
+            .response_tool_scope(true, &payload)
+            .allows_completed(&flat));
     }
 
     /// A 96x96 solid #DC1414 (unambiguously red) PNG, base64. Used by the live

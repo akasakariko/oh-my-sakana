@@ -19,6 +19,7 @@ pub(super) fn closed(messages: &[Message], binding: &str) -> bool {
             || m.author.is_some()
             || m.is_cmd
             || m.input_origin.is_synthetic()
+            || m.host_origin.is_some()
         {
             return false;
         }

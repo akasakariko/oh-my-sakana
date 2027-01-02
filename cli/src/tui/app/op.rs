@@ -185,11 +185,11 @@ impl TurnState {
 
     /// A stream retry replays from the start; returns whether committed
     /// paragraphs were abandoned (see [`Streamer::on_retry`]).
-    pub(super) fn on_retry(&mut self, attempt: u32, max_attempts: Option<u32>) -> bool {
+    pub(super) fn on_retry(&mut self, attempt: u32, max_attempts: Option<u32>, rule: bool) -> bool {
         let abandoned = self.stream.on_retry();
         self.searches.retry();
         self.progress.thinking = false;
-        self.reconnect = Some(RetryStatus {
+        self.reconnect = (!rule).then_some(RetryStatus {
             attempt,
             max_attempts,
         });
@@ -250,8 +250,7 @@ impl Operation {
         }
     }
 
-    /// Tests' read-only window; production paths match on the enum.
-    #[cfg(test)]
+    /// Read-only access to the active turn's stream and other live state.
     pub(super) fn turn(&self) -> Option<&TurnState> {
         match self {
             Operation::Turn(t) => Some(t),
