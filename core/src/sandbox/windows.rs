@@ -1373,6 +1373,88 @@ mod tests {
         (status, stdout, stderr)
     }
 
+    // FINDSTR may prefix its one matching line with a filename. Accept
+    // only the original GUID spelling followed by a colon and the exact
+    // marker, or the exact marker alone. Never accept a normalized alias.
+    fn diagnostic_guid_marker_shape(target: &Path, stdout: &[u8]) -> (bool, bool) {
+        let Some(target) = target
+            .to_str()
+            .filter(|s| s.is_ascii() && s.starts_with(r"\\?\Volume{"))
+        else {
+            return (false, false);
+        };
+        let marker_only = diagnostic_exact_marker(stdout);
+        let exact_prefix = stdout
+            .strip_prefix(target.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b":"))
+            .is_some_and(diagnostic_exact_marker);
+        (marker_only, exact_prefix)
+    }
+
+    fn diagnostic_guid_positive_shape(label: &str, target: &Path, stdout: &[u8]) -> (bool, bool) {
+        let shape = diagnostic_guid_marker_shape(target, stdout);
+        eprintln!(
+            "diagnostic findstr {label}: marker_only={} exact_guid_prefix={}",
+            shape.0, shape.1
+        );
+        assert_ne!(shape, (false, false), "unexpected GUID fixture output shape");
+        shape
+    }
+
+    async fn diagnostic_guid_host_calibration(approved: &Path, absent: &Path) -> (bool, bool) {
+        let environment = mcp_environment().unwrap();
+        let root = PathBuf::from(
+            &environment
+                .iter()
+                .find(|(k, _)| k == "SYSTEMROOT")
+                .unwrap()
+                .1,
+        );
+        let cwd = root.join("System32");
+        let exe = cwd.join("findstr.exe");
+        let (status, stdout, stderr) =
+            diagnostic_guid_host_findstr(&exe, &cwd, &environment, approved).await;
+        diagnostic_evidence("GUID host positive", status, &stdout, &stderr, approved);
+        assert_eq!(status, Some(0));
+        assert!(stderr.is_empty());
+        let shape = diagnostic_guid_positive_shape("GUID host positive", approved, &stdout);
+
+        let (status, stdout, stderr) =
+            diagnostic_guid_host_findstr(&exe, &cwd, &environment, absent).await;
+        diagnostic_evidence("GUID host missing", status, &stdout, &stderr, absent);
+        assert_eq!(status, Some(1));
+        assert!(stdout.is_empty());
+        assert!(diagnostic_open_error(absent, &stderr));
+        shape
+    }
+
+    #[test]
+    fn diagnostic_guid_marker_shape_requires_exact_line_and_spelling() {
+        let path = Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000001}\approved.txt");
+        let line = format!("{DIAGNOSTIC_MARKER}\r\n");
+        let prefixed = format!("{}:{line}", path.to_str().unwrap());
+        assert_eq!(
+            diagnostic_guid_marker_shape(path, line.as_bytes()),
+            (true, false)
+        );
+        assert_eq!(
+            diagnostic_guid_marker_shape(path, prefixed.as_bytes()),
+            (false, true)
+        );
+        for invalid in [
+            format!("C:\\approved.txt:{line}"),
+            format!("other:{line}"),
+            format!("{prefixed}{line}"),
+            format!("{prefixed}trailing"),
+            format!("{} {line}", path.to_str().unwrap()),
+        ] {
+            assert_eq!(
+                diagnostic_guid_marker_shape(path, invalid.as_bytes()),
+                (false, false)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn diagnostic_mxc_pinned_guid_leaf_with_synthetic_parent_metadata() {
         // Never exercise GUID policy on an ordinary developer/user host.
@@ -1384,12 +1466,13 @@ mod tests {
                 && std::env::var("RUNNER_ENVIRONMENT").is_ok_and(|value| value == "github-hosted"),
             "GUID qualification requires sanctioned disposable CI"
         );
+        use diagnostic_pinned_fs::PinnedDir;
         use std::ffi::OsStr;
         use std::io::{Read as _, Write as _};
-        use diagnostic_pinned_fs::PinnedDir;
         let f = fixture().expect("live MXC required");
         let home = PinnedDir::open(f.home.path()).expect("pin synthetic home");
-        home.require_enrollment_parent().expect("synthetic parent ACL");
+        home.require_enrollment_parent()
+            .expect("synthetic parent ACL");
         let assets = home
             .create_private_dir(OsStr::new("diagnostic-guid-assets"))
             .expect("private synthetic assets");
@@ -1408,7 +1491,9 @@ mod tests {
         let content = format!("{DIAGNOSTIC_MARKER}\r\n");
         let mut pins = Vec::new();
         for (parent, leaf) in fixture_leaves {
-            parent.require_private().expect("protected synthetic directory");
+            parent
+                .require_private()
+                .expect("protected synthetic directory");
             let leaf = OsStr::new(leaf);
             let mut writer = parent.create_payload(leaf).expect("new synthetic leaf");
             writer.write_all(content.as_bytes()).unwrap();
@@ -1429,44 +1514,32 @@ mod tests {
             .symlink_metadata()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
 
-        let environment = mcp_environment().unwrap();
-        let root = PathBuf::from(
-            &environment
-                .iter()
-                .find(|(k, _)| k == "SYSTEMROOT")
-                .unwrap()
-                .1,
-        );
-        let cwd = root.join("System32");
-        let exe = cwd.join("findstr.exe");
-        for (label, path, present) in [
-            ("GUID host positive", &approved, true),
-            ("GUID host missing", &absent, false),
-        ] {
-            let (status, stdout, stderr) =
-                diagnostic_guid_host_findstr(&exe, &cwd, &environment, path).await;
-            diagnostic_evidence(label, status, &stdout, &stderr, path);
-            if present {
-                assert_eq!(status, Some(0));
-                assert!(diagnostic_exact_marker(&stdout));
-                assert!(stderr.is_empty());
-            } else {
-                assert_eq!(status, Some(1));
-                assert!(stdout.is_empty());
-                assert!(diagnostic_open_error(path, &stderr));
-            }
-        }
+        let host_shape = diagnostic_guid_host_calibration(&approved, &absent).await;
         let (status, stdout, stderr) =
             diagnostic_guid_mxc_findstr(f.home.path(), &assets, Some(&approved), &approved).await;
-        diagnostic_evidence("GUID MXC positive", Some(status), &stdout, &stderr, &approved);
+        diagnostic_evidence(
+            "GUID MXC positive",
+            Some(status),
+            &stdout,
+            &stderr,
+            &approved,
+        );
         assert_eq!(status, 0);
-        assert!(diagnostic_exact_marker(&stdout));
         assert!(stderr.is_empty());
+        let mxc_shape = diagnostic_guid_positive_shape("GUID MXC positive", &approved, &stdout);
+        assert_eq!(
+            mxc_shape, host_shape,
+            "MXC GUID output differs from host calibration"
+        );
         for (label, grant, target) in [
             ("GUID MXC without grant", None, &approved),
             ("GUID MXC sibling", Some(approved.as_path()), &sibling),
             ("GUID MXC workspace", Some(approved.as_path()), &source),
-            ("GUID MXC synthetic secret", Some(approved.as_path()), &protected),
+            (
+                "GUID MXC synthetic secret",
+                Some(approved.as_path()),
+                &protected,
+            ),
         ] {
             let (status, stdout, stderr) =
                 diagnostic_guid_mxc_findstr(f.home.path(), &assets, grant, target).await;

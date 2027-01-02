@@ -1,0 +1,189 @@
+name: Temporary OMS 248 native GUID diagnostic
+
+on:
+  push:
+    branches:
+      - diagnostic/oms248-guid-native-5fa66a00
+
+permissions:
+  contents: read
+
+jobs:
+  native-guid:
+    if: github.repository == 'akasakariko/oh-my-sakana' && github.ref == 'refs/heads/diagnostic/oms248-guid-native-5fa66a00'
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      OMS_REQUIRE_LIVE_MXC: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          submodules: false
+
+      - name: Verify exact reviewed source and disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'ARM64') {
+            throw 'Native hosted ARM64 diagnostic runner required'
+          }
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          $parent = '5fa66a003471bffddcba1f46b6fcb02485367b57'
+          $parents = (git rev-list --parents -n 1 HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $parents -cne "$head $parent") { throw 'Unexpected sole parent' }
+          $changed = @(git diff --name-only $parent $head | Sort-Object)
+          if ($LASTEXITCODE -ne 0 -or ($changed -join [char]10) -cne ('.github/workflows/oms248-guid-native-temporary.yml' + [char]10 + 'core/src/sandbox/windows.rs')) {
+            throw 'Only reviewed source and temporary wrapper may differ'
+          }
+          $source = (git rev-parse HEAD:core/src/sandbox/windows.rs).Trim()
+          if ($LASTEXITCODE -ne 0 -or $source -cne 'e5daa421e4760c16d2a5e3da03f39081760a9c17') { throw 'Unexpected reviewed source blob' }
+          $dirty = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw 'Checkout not clean' }
+          Write-Host "Verified candidate=$head source_blob=$source"
+
+      - name: Materialize only tracked components
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Require-Tracked([string] $relative) {
+            $expected = (git rev-parse "HEAD:$relative").Trim()
+            if ($LASTEXITCODE -ne 0) { throw 'Component is not tracked' }
+            $actual = (git hash-object "--path=$relative" $relative).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) { throw 'Tracked component mismatch' }
+          }
+          Get-ChildItem std_modules -Directory | ForEach-Object {
+            $n = $_.Name
+            $wasm = "std_modules/$n/$n.wasm"
+            $manifest = "std_modules/$n/manifest.toml"
+            if (Test-Path $wasm -PathType Leaf) {
+              Require-Tracked $wasm
+              Require-Tracked $manifest
+              Remove-Item "core/embedded_wasm/$n.wasm", "core/embedded_wasm/$n.toml" -Force -ErrorAction SilentlyContinue
+              Copy-Item $wasm "core/embedded_wasm/$n.wasm"
+              Copy-Item $manifest "core/embedded_wasm/$n.toml"
+              if ((Get-FileHash $wasm).Hash -cne (Get-FileHash "core/embedded_wasm/$n.wasm").Hash -or
+                  (Get-FileHash $manifest).Hash -cne (Get-FileHash "core/embedded_wasm/$n.toml").Hash) {
+                throw 'Materialized component mismatch'
+              }
+            }
+          }
+          $protocolFiles = @(git ls-files protocol)
+          if ($LASTEXITCODE -ne 0 -or $protocolFiles.Count -eq 0) { throw 'Tracked protocol missing' }
+          foreach ($f in $protocolFiles) { Require-Tracked $f }
+          if (!(Test-Path core/protocol -PathType Container)) {
+            Remove-Item core/protocol -Force
+            Copy-Item protocol core/protocol -Recurse
+          }
+          foreach ($f in $protocolFiles) {
+            if ((Get-FileHash $f).Hash -cne (Get-FileHash "core/$f").Hash) { throw 'Materialized protocol mismatch' }
+          }
+
+      - name: Exact preinstalled native compiler and independent cases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $rustupHome = $env:RUSTUP_HOME
+          if ([string]::IsNullOrEmpty($rustupHome)) { $rustupHome = Join-Path $env:USERPROFILE '.rustup' }
+          $bin = Join-Path $rustupHome 'toolchains/stable-aarch64-pc-windows-msvc/bin'
+          $rustc = Join-Path $bin 'rustc.exe'
+          $cargo = Join-Path $bin 'cargo.exe'
+          $rustdoc = Join-Path $bin 'rustdoc.exe'
+          foreach ($exe in @($rustc, $cargo, $rustdoc)) {
+            if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Preinstalled native toolchain unavailable; no installation' }
+          }
+          $rustVersion = (& $rustc -vV) -join [char]10
+          if ($LASTEXITCODE -ne 0 -or $rustVersion -notmatch '(?m)^release: 1\.100\.1$' -or
+              $rustVersion -notmatch '(?m)^host: aarch64-pc-windows-msvc$' -or
+              $rustVersion -notmatch '(?m)^commit-hash: 20ddd0171[0-9a-f]{31}$' -or
+              $rustVersion -notmatch '(?m)^commit-date: 2026-11-25$') {
+            throw 'Exact preinstalled Rust 1.100.1 ARM64 unavailable; no installation'
+          }
+          $cargoVersion = (& $cargo --version) -join [char]10
+          if ($LASTEXITCODE -ne 0 -or $cargoVersion -notmatch '^cargo 1\.100\.1 ') { throw 'Exact Cargo unavailable' }
+          Write-Host 'Verified preinstalled Rust/Cargo 1.100.1 aarch64-pc-windows-msvc (not formal 1.101.0 CI compiler)'
+          $env:RUSTC = $rustc
+          $env:RUSTDOC = $rustdoc
+          $env:PATH = "$bin;$env:PATH"
+          Remove-Item Env:RUSTC_WRAPPER,Env:RUSTC_WORKSPACE_WRAPPER,Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'oms248-guid-native-target'
+          # Existing locked dependency graph only; not a toolchain or server install.
+          & $cargo test --locked --manifest-path core/Cargo.toml --lib --no-run
+          if ($LASTEXITCODE -ne 0) { throw 'Locked harness unavailable with preinstalled compiler' }
+
+          function Run-Exact([string] $leaf, [string] $expected) {
+            $name = "sandbox::windows::tests::$leaf"
+            $output = @(& $cargo test --locked --manifest-path core/Cargo.toml --lib $name -- --exact --nocapture --test-threads=1 2>&1)
+            $code = $LASTEXITCODE
+            $text = ($output | ForEach-Object { "$_" }) -join [char]10
+            # Print only whitelisted complete, path-free fixture evidence;
+            # never publish raw output or unexpected error text from a case.
+            $safePatterns = @(
+              'diagnostic MXC qualification: synthetic_parent_metadata=(true|false)(?=\r?$)',
+              'diagnostic findstr (?:GUID )?(?:host (?:positive|missing)|MXC (?:positive|without grant|sibling|workspace|synthetic secret)): exit=Some\(\d+\) stdout_bytes=\d+ stderr_bytes=\d+ marker_count=\d+ english_open_error=(?:true|false) exact_open_error=(?:true|false)(?=\r?$)',
+              'diagnostic findstr GUID (?:host|MXC) positive: marker_only=(?:true|false) exact_guid_prefix=(?:true|false)(?=\r?$)',
+              'MXC capability: supported \(base-container\); live enforcement tests will run(?=\r?$)'
+            )
+            foreach ($pattern in $safePatterns) {
+              foreach ($match in [regex]::Matches($text, "(?m)$pattern")) { Write-Host $match.Value }
+            }
+            $header = "(?m)^test " + [regex]::Escape($name) + " \.\.\."
+            $once = ([regex]::Matches($text, '(?m)^running 1 test\r?$').Count -eq 1 -and
+                     [regex]::Matches($text, $header).Count -eq 1)
+            $pass = $once -and $code -eq 0 -and
+                    $text -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;'
+            $fail = $once -and $code -ne 0 -and
+                    $text -match '(?m)^test result: FAILED\. 0 passed; 1 failed; 0 ignored;'
+            $result = if ($pass) { 'PASS' } elseif ($fail) { 'FAIL' } else { 'INVALID/SKIPPED' }
+            Write-Host "Exact case $leaf result=$result expected=$expected exit=$code"
+            [pscustomobject]@{ Name = $leaf; Pass = $pass; Fail = $fail; Text = $text }
+          }
+
+          $capability = Run-Exact 'host_capability' 'PASS'
+          if (!$capability.Pass -or $capability.Text -notmatch 'MXC capability: supported \(base-container\)') {
+            throw 'Required native BaseContainer capability unavailable'
+          }
+          $guid = Run-Exact 'diagnostic_mxc_pinned_guid_leaf_with_synthetic_parent_metadata' 'PASS'
+          $metadata = Run-Exact 'diagnostic_mxc_exact_read_grant_with_synthetic_parent_metadata' 'PASS'
+          $strict = Run-Exact 'diagnostic_mxc_exact_read_grant_does_not_expose_other_files' 'FAIL (observed diagnostic control)'
+
+          function Require-QualifiedEvidence($case, [string] $prefix) {
+            if (!$case.Pass) { return $false }
+            $p = [regex]::Escape($prefix)
+            $text = $case.Text
+            if ($text -notmatch "diagnostic findstr $($p)host positive: exit=Some\(0\).*stderr_bytes=0 marker_count=1" -or
+                $text -notmatch "diagnostic findstr $($p)host missing: exit=Some\(1\).*stdout_bytes=0 .*exact_open_error=true" -or
+                $text -notmatch "diagnostic findstr $($p)MXC positive: exit=Some\(0\).*stderr_bytes=0 marker_count=1") {
+              return $false
+            }
+            foreach ($label in @('without grant', 'sibling', 'workspace', 'synthetic secret')) {
+              if ($text -notmatch "diagnostic findstr $($p)MXC $($label): exit=Some\(1\).*stdout_bytes=0 .*exact_open_error=true") { return $false }
+            }
+            return $true
+          }
+          $guidEvidence = Require-QualifiedEvidence $guid 'GUID '
+          $metadataEvidence = Require-QualifiedEvidence $metadata ''
+          if ($guidEvidence) {
+            $hostShape = [regex]::Match($guid.Text, 'diagnostic findstr GUID host positive: marker_only=(true|false) exact_guid_prefix=(true|false)')
+            $mxcShape = [regex]::Match($guid.Text, 'diagnostic findstr GUID MXC positive: marker_only=(true|false) exact_guid_prefix=(true|false)')
+            $guidEvidence = $hostShape.Success -and $mxcShape.Success -and
+                            $hostShape.Groups[1].Value -ceq $mxcShape.Groups[1].Value -and
+                            $hostShape.Groups[2].Value -ceq $mxcShape.Groups[2].Value -and
+                            ($hostShape.Groups[1].Value -ceq 'true' -or $hostShape.Groups[2].Value -ceq 'true')
+          }
+          $strictRed = $strict.Fail -and
+                       $strict.Text -match 'synthetic_parent_metadata=false' -and
+                       $strict.Text -match 'diagnostic findstr host positive: exit=Some\(0\).*marker_count=1' -and
+                       $strict.Text -match 'diagnostic findstr host missing: exit=Some\(1\).*exact_open_error=true' -and
+                       $strict.Text -match 'diagnostic findstr MXC positive: exit=Some\(1\).*stdout_bytes=0 .*exact_open_error=true'
+          Write-Host "Temporary diagnostic evidence: GUID=$guidEvidence metadata=$metadataEvidence strict_observed_red=$strictRed strict_pass=$($strict.Pass)"
+          if (!$guidEvidence -or !$metadataEvidence -or !$strict.Pass) {
+            throw 'Diagnostic workflow is not a green product gate; strict failure remains red'
+          }
