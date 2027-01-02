@@ -968,17 +968,60 @@ mod tests {
             let path = path.canonicalize().unwrap();
             assert!(path.starts_with(&home));
             let path = native(&path);
-            let mut line = String::new();
-            for arg in [
-                exe.to_str().unwrap(),
-                "/L",
-                MARKER,
-                path.to_str().unwrap(),
-            ] {
-                if !line.is_empty() {
-                    line.push(' ');
+            let mut tail = String::new();
+            for arg in ["/L", MARKER, path.to_str().unwrap()] {
+                if !tail.is_empty() {
+                    tail.push(' ');
                 }
-                push_argv(&mut line, arg);
+                push_argv(&mut tail, arg);
+            }
+            let mut line = String::new();
+            push_argv(&mut line, exe.to_str().unwrap());
+            line.push(' ');
+            line.push_str(&tail);
+
+            // Independently establish the fixed fixture's argument and file
+            // semantics before testing MXC. This is not a fallback: only the
+            // synthetic positive leaf can reach this host control, and the
+            // MXC positive and every negative below remain mandatory.
+            if granted.is_some_and(|p| p.canonicalize().is_ok_and(|p| native(&p) == path)) {
+                use std::os::windows::process::CommandExt as _;
+                use std::process::Stdio;
+                assert!(path == native(&home.join("diagnostic-assets").join("approved.txt")));
+                let mut command = std::process::Command::new(&exe);
+                command
+                    .raw_arg(&tail)
+                    .current_dir(&cwd)
+                    .env_clear()
+                    .envs(environment.iter().map(|(key, value)| (key, value)))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut child = tokio::process::Command::from(command)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .expect("start fixed host findstr control");
+                let mut out = child.stdout.take().unwrap().take(256);
+                let mut err = child.stderr.take().unwrap().take(256);
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let result = tokio::time::timeout(Duration::from_secs(15), async {
+                    tokio::try_join!(
+                        child.wait(),
+                        out.read_to_end(&mut stdout),
+                        err.read_to_end(&mut stderr),
+                    )
+                })
+                .await;
+                drop(child);
+                drop(out);
+                drop(err);
+                let (status, _, _) = result
+                    .expect("host findstr control timed out")
+                    .expect("host findstr control failed");
+                evidence("host positive", status.code(), &stdout, &stderr);
+                assert_eq!(status.code(), Some(0), "host fixture must match first");
+                assert!(exact_marker(&stdout), "host fixture output mismatch");
             }
 
             let mut req = request(&Policy::strict(), Some(&home), &cwd, &line, environment);
@@ -1026,16 +1069,32 @@ mod tests {
             (status, stdout, stderr)
         }
 
-        let (status, stdout, _) = check(f.home.path(), Some(&approved), &approved).await;
+        fn exact_marker(bytes: &[u8]) -> bool {
+            bytes.strip_suffix(b"\r\n") == Some(MARKER.as_bytes()) || bytes.strip_suffix(b"\n") == Some(MARKER.as_bytes())
+        }
+        fn evidence(label: &str, status: Option<i32>, stdout: &[u8], stderr: &[u8]) {
+            let marker_count = stdout.windows(MARKER.len())
+                .filter(|window| *window == MARKER.as_bytes())
+                .count();
+            eprintln!(
+                "diagnostic findstr {label}: exit={status:?} stdout_bytes={} stderr_bytes={} marker_count={marker_count}",
+                stdout.len(),
+                stderr.len(),
+            );
+        }
+
+        let (status, stdout, stderr) = check(f.home.path(), Some(&approved), &approved).await;
+        evidence("MXC positive", Some(status), &stdout, &stderr);
         assert_eq!(status, 0);
-        assert_eq!(String::from_utf8(stdout).unwrap().trim(), MARKER);
-        for (grant, path) in [
-            (None, &approved),
-            (Some(approved.as_path()), &sibling),
-            (Some(approved.as_path()), &workspace),
-            (Some(approved.as_path()), &secret),
+        assert!(exact_marker(&stdout), "MXC fixture output mismatch");
+        for (label, grant, path) in [
+            ("MXC without grant", None, &approved),
+            ("MXC sibling", Some(approved.as_path()), &sibling),
+            ("MXC workspace", Some(approved.as_path()), &workspace),
+            ("MXC synthetic secret", Some(approved.as_path()), &secret),
         ] {
             let (status, stdout, stderr) = check(f.home.path(), grant, path).await;
+            evidence(label, Some(status), &stdout, &stderr);
             // Every synthetic file contains an identical matching line; an
             // ordinary no-match exit is not proof that its contents were denied.
             assert_eq!(status, 2, "expected findstr file-open error");
