@@ -927,6 +927,15 @@ mod tests {
 
     #[tokio::test]
     async fn diagnostic_mxc_exact_read_grant_does_not_expose_other_files() {
+        qualify_diagnostic_mxc_read_grant(false).await;
+    }
+
+    #[tokio::test]
+    async fn diagnostic_mxc_exact_read_grant_with_synthetic_parent_metadata() {
+        qualify_diagnostic_mxc_read_grant(true).await;
+    }
+
+    async fn qualify_diagnostic_mxc_read_grant(enumerate_assets: bool) {
         let Some(f) = fixture() else {
             assert!(
                 std::env::var_os("OMS_REQUIRE_LIVE_MXC").is_none(),
@@ -954,7 +963,12 @@ mod tests {
         // environment or the broad interactive shell/MCP policy. Only a
         // newly created synthetic leaf may be granted. System32 supplies
         // the same inert fixture executable as the existing stdio test.
-        async fn check(home: &Path, granted: Option<&Path>, path: &Path) -> (i32, Vec<u8>, Vec<u8>) {
+        async fn check(
+            home: &Path,
+            granted: Option<&Path>,
+            path: &Path,
+            enumerate_assets: bool,
+        ) -> (i32, Vec<u8>, Vec<u8>) {
             let environment = mcp_environment().unwrap();
             let root = PathBuf::from(
                 &environment.iter().find(|(k, _)| k == "SYSTEMROOT").unwrap().1,
@@ -1035,8 +1049,30 @@ mod tests {
                 rules.readonly_paths.push(native(&granted).to_str().unwrap().to_owned());
             }
 
-            // A startup or stdio failure cannot count as an inaccessible file.
-            let mut process = v1::spawn(req, SpawnOptions::default()).expect("start MXC fixture");
+            // Independent test-only variant: PSEC 1.1 can query/list the
+            // synthetic asset parent without granting its file contents.
+            // Never grant the workspace, the fake home or any volume root.
+            // Exact-leaf control stays a separate mandatory test.
+            if enumerate_assets {
+                let parent = home.join("diagnostic-assets").canonicalize().unwrap();
+                assert!(parent == home.join("diagnostic-assets"));
+                let mut filesystem = v1::configs::ProcessContainerFilesystem::default();
+                filesystem
+                    .enumerate_paths
+                    .push(native(&parent).to_str().unwrap().to_owned());
+                let mut config = ProcessContainerConfig::default();
+                config.filesystem = Some(filesystem);
+                req.containment = Containment::ProcessContainer(config);
+            }
+
+            // An unsupported metadata-only policy or startup/stdio failure
+            // cannot count as an inaccessible file. Never retry with a wider
+            // grant or an unmanaged process. Keep any startup error private.
+            let mut process = v1::spawn(req, SpawnOptions::default()).unwrap_or_else(|_| {
+                panic!(
+                    "MXC diagnostic qualification spawn unavailable (metadata={enumerate_assets})"
+                )
+            });
             let pipes = process.take_native_stdio().unwrap().unwrap();
             drop(pipes.stdin);
             let file = |pipe: Option<OwnedHandle>| {
@@ -1076,14 +1112,23 @@ mod tests {
             let marker_count = stdout.windows(MARKER.len())
                 .filter(|window| *window == MARKER.as_bytes())
                 .count();
+            // Fixed English error signature only, not the path or the text.
+            // On localized hosts a false value is simply unclassified.
+            let open_error = b"FINDSTR: Cannot open";
+            let english_open_error = stderr
+                .windows(open_error.len())
+                .any(|window| window.eq_ignore_ascii_case(open_error));
             eprintln!(
-                "diagnostic findstr {label}: exit={status:?} stdout_bytes={} stderr_bytes={} marker_count={marker_count}",
+                "diagnostic findstr {label}: exit={status:?} stdout_bytes={} stderr_bytes={} \
+                 marker_count={marker_count} english_open_error={english_open_error}",
                 stdout.len(),
                 stderr.len(),
             );
         }
 
-        let (status, stdout, stderr) = check(f.home.path(), Some(&approved), &approved).await;
+        eprintln!("diagnostic MXC qualification: synthetic_parent_metadata={enumerate_assets}");
+        let (status, stdout, stderr) =
+            check(f.home.path(), Some(&approved), &approved, enumerate_assets).await;
         evidence("MXC positive", Some(status), &stdout, &stderr);
         assert_eq!(status, 0);
         assert!(exact_marker(&stdout), "MXC fixture output mismatch");
@@ -1093,7 +1138,8 @@ mod tests {
             ("MXC workspace", Some(approved.as_path()), &workspace),
             ("MXC synthetic secret", Some(approved.as_path()), &secret),
         ] {
-            let (status, stdout, stderr) = check(f.home.path(), grant, path).await;
+            let (status, stdout, stderr) =
+                check(f.home.path(), grant, path, enumerate_assets).await;
             evidence(label, Some(status), &stdout, &stderr);
             // Every synthetic file contains an identical matching line; an
             // ordinary no-match exit is not proof that its contents were denied.
