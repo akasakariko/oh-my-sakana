@@ -926,6 +926,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diagnostic_mxc_exact_read_grant_does_not_expose_other_files() {
+        let Some(f) = fixture() else {
+            assert!(
+                std::env::var_os("OMS_REQUIRE_LIVE_MXC").is_none(),
+                "diagnostic grant qualification requires live MXC"
+            );
+            return;
+        };
+
+        const MARKER: &str = "OMS_DIAGNOSTIC_GRANT_FIXTURE";
+        let assets = f.home.path().join("diagnostic-assets");
+        let private = f.home.path().join(".ssh");
+        std::fs::create_dir(&assets).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let approved = assets.join("approved.txt");
+        let sibling = assets.join("sibling.txt");
+        let workspace = f.ws.path().join("source.txt");
+        let secret = private.join("synthetic.txt");
+        let content = format!("{MARKER}\r\n");
+        for path in [&approved, &sibling, &workspace, &secret] {
+            std::fs::write(path, &content).unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+        }
+
+        // The test never derives any grant from the real workspace, home,
+        // environment or the broad interactive shell/MCP policy. Only a
+        // newly created synthetic leaf may be granted. System32 supplies
+        // the same inert fixture executable as the existing stdio test.
+        async fn check(home: &Path, granted: Option<&Path>, path: &Path) -> (i32, Vec<u8>, Vec<u8>) {
+            let environment = mcp_environment().unwrap();
+            let root = PathBuf::from(
+                &environment.iter().find(|(k, _)| k == "SYSTEMROOT").unwrap().1,
+            );
+            let cwd = root.join("System32");
+            let exe = cwd.join("findstr.exe");
+            let home = home.canonicalize().unwrap();
+            let root = root.canonicalize().unwrap();
+            assert!(!name_folded(&home).starts_with(name_folded(&root)));
+            assert!(!name_folded(&root).starts_with(name_folded(&home)));
+            let path = path.canonicalize().unwrap();
+            assert!(path.starts_with(&home));
+            let path = native(&path);
+            let mut line = String::new();
+            for arg in [
+                exe.to_str().unwrap(),
+                "/L",
+                MARKER,
+                path.to_str().unwrap(),
+            ] {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                push_argv(&mut line, arg);
+            }
+
+            let mut req = request(&Policy::strict(), Some(&home), &cwd, &line, environment);
+            let rules = req.filesystem.as_mut().unwrap();
+            assert!(rules.readwrite_paths.is_empty());
+            assert!(rules.readonly_paths.is_empty());
+            if let Some(granted) = granted {
+                let granted = granted.canonicalize().unwrap();
+                assert!(granted.starts_with(home.join("diagnostic-assets")));
+                assert!(granted.is_file());
+                rules.readonly_paths.push(native(&granted).to_str().unwrap().to_owned());
+            }
+
+            // A startup or stdio failure cannot count as an inaccessible file.
+            let mut process = v1::spawn(req, SpawnOptions::default()).expect("start MXC fixture");
+            let pipes = process.take_native_stdio().unwrap().unwrap();
+            drop(pipes.stdin);
+            let file = |pipe: Option<OwnedHandle>| {
+                pipe.map(|pipe| tokio::fs::File::from_std(std::fs::File::from(pipe)))
+            };
+            let mut child = Sandboxed {
+                process,
+                stdout: file(pipes.stdout),
+                stderr: file(pipes.stderr),
+                _held: Vec::new(),
+            };
+            let mut out = child.take_stdout().unwrap().take(256);
+            let mut err = child.take_stderr().unwrap().take(256);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::try_join!(
+                    child.wait(),
+                    out.read_to_end(&mut stdout),
+                    err.read_to_end(&mut stderr),
+                )
+            })
+            .await;
+            // Even on timeout or pipe failure, drop the container owner
+            // before reporting the failure. No detached waiter or fallback.
+            drop(child);
+            drop(out);
+            drop(err);
+            let (status, _, _) = result.expect("MXC fixture timed out").expect("MXC fixture failed");
+            (status, stdout, stderr)
+        }
+
+        let (status, stdout, _) = check(f.home.path(), Some(&approved), &approved).await;
+        assert_eq!(status, 0);
+        assert_eq!(String::from_utf8(stdout).unwrap().trim(), MARKER);
+        for (grant, path) in [
+            (None, &approved),
+            (Some(approved.as_path()), &sibling),
+            (Some(approved.as_path()), &workspace),
+            (Some(approved.as_path()), &secret),
+        ] {
+            let (status, stdout, stderr) = check(f.home.path(), grant, path).await;
+            // Every synthetic file contains an identical matching line; an
+            // ordinary no-match exit is not proof that its contents were denied.
+            assert_eq!(status, 2, "expected findstr file-open error");
+            assert!(stdout.is_empty());
+            assert!(!stderr.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn stdio_server_uses_the_mxc_input_and_output_pipes() {
         use tokio::io::AsyncWriteExt as _;
 
