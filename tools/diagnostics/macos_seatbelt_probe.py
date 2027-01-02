@@ -5,10 +5,12 @@ Compiler/signature setup uses fixed tools and direct-child timeouts; this is not
 a proof of containment for compiler/linker descendants. The synthetic probe's
 only possible fork branch exits immediately; its parent waits for it.
 """
+import ctypes
 import fcntl
 import os
 from pathlib import Path
 import platform
+import selectors
 import signal
 import socket
 import subprocess
@@ -155,6 +157,90 @@ def stop_owned(pid):
     return wait_owned(pid, 2)
 
 
+# Apple's XNU declares this private flavor and packed layout. It is used
+# ONLY for this disposable native diagnostic and never for OMS admission.
+# Source: xnu/bsd/sys/proc_info_private.h and xnu/bsd/sys/proc_info.h.
+# proc_pidexitreasoninfo in xnu/bsd/kern/proc_info.c authorizes the child's
+# parent and supports zombie lookup. We request basic metadata, not payload.
+PROC_PIDEXITREASONBASICINFO = 25
+KNOWN_REASON_NAMESPACES = frozenset(range(1, 48)) - {37}
+
+
+class ExitReasonBasic(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = (('namespace', ctypes.c_uint32), ('code', ctypes.c_uint64),
+                ('flags', ctypes.c_uint64), ('payload_size', ctypes.c_uint32))
+
+
+def load_exit_reason_api():
+    required = ('waitid', 'P_PID', 'WEXITED', 'WNOWAIT', 'WNOHANG',
+                'CLD_EXITED', 'CLD_KILLED', 'CLD_DUMPED')
+    if not all(hasattr(os, name) for name in required):
+        raise RuntimeError('native nonreaping waitid unavailable')
+    if (ctypes.sizeof(ExitReasonBasic) != 24 or ExitReasonBasic.code.offset != 4
+            or ExitReasonBasic.flags.offset != 12 or ExitReasonBasic.payload_size.offset != 20):
+        raise RuntimeError('unexpected native exit-reason metadata layout')
+    try:
+        proc_pidinfo = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True).proc_pidinfo
+    except (OSError, AttributeError):
+        raise RuntimeError('native basic exit-reason API unavailable') from None
+    proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                            ctypes.c_void_p, ctypes.c_int)
+    proc_pidinfo.restype = ctypes.c_int
+    return proc_pidinfo
+
+
+def wait_terminal_unreaped(pid, deadline):
+    # Only a direct child of this sole waiter, never a global process query.
+    # WNOWAIT retains its PID until explicit waitpid below or cleanup.
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError('native nonreaping wait timed out')
+        result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        if result is not None and result.si_pid:
+            if result.si_pid != pid:
+                raise RuntimeError('unexpected native wait identity')
+            terminal_exit(result)
+            return result
+        if time.monotonic() >= deadline:
+            raise TimeoutError('native nonreaping wait timed out')
+        time.sleep(0.01)
+
+
+def terminal_exit(result):
+    if result.si_code == os.CLD_EXITED and 0 <= result.si_status <= 255:
+        return result.si_status
+    if (result.si_code in (os.CLD_KILLED, os.CLD_DUMPED)
+            and 0 < result.si_status < signal.NSIG):
+        return -result.si_status
+    raise RuntimeError('unexpected native wait status')
+
+
+def exit_reason_for_child(child, terminal, proc_pidinfo):
+    # Never inspect a reaped or unrelated PID. The direct child was just
+    # observed terminal via WNOWAIT and no other code reaps it here.
+    if child.returncode is not None or terminal.si_pid != child.pid:
+        raise RuntimeError('native exit-reason child ownership unavailable')
+    expected = terminal_exit(terminal)
+    if expected >= 0:
+        return 'exit-reason=not-requested'
+    reason = ExitReasonBasic()
+    size = ctypes.sizeof(reason)
+    ctypes.set_errno(0)
+    result = proc_pidinfo(child.pid, PROC_PIDEXITREASONBASICINFO, 0,
+                          ctypes.byref(reason), size)
+    if result != size:
+        return f'exit-reason=unavailable; metadata-bytes={result}; errno={ctypes.get_errno()}'
+    if reason.namespace not in KNOWN_REASON_NAMESPACES:
+        return 'exit-reason=unavailable; invalid namespace'
+    # XNU namespace 2 is SIGNAL: its code must match the observed signal.
+    # Other namespaces' codes are returned as opaque uint64 values, without
+    # guessing which resource or permission caused the termination.
+    if reason.namespace == 2 and reason.code != -expected:
+        return 'exit-reason=unavailable; inconsistent signal code'
+    return f'exit-reason=namespace:{reason.namespace},code:0x{reason.code:x}'
+
+
 def preflight_processes():
     # A benign fixed OS utility, not the candidate fixture, establishes
     # ordinary fork and exec availability without touching user files.
@@ -166,11 +252,12 @@ def preflight_processes():
             os._exit(127)
     status = None
     try:
+        terminal = wait_terminal_unreaped(pid, time.monotonic() + 2)
         status = wait_owned(pid, 2)
     finally:
         if status is None:
             stop_owned(pid)
-    if os.waitstatus_to_exitcode(status) != 0:
+    if os.waitstatus_to_exitcode(status) != 0 or terminal_exit(terminal) != 0:
         raise RuntimeError('ordinary synthetic fork/exec preflight failed')
 
 
@@ -199,25 +286,72 @@ def stage_report(stderr):
                       f'stderr-bytes={len(stderr)}')
 
 
-def run_sandboxed(argv, label):
+def collect_pipes(child, deadline, label):
+    # Keep actual protocol pipes, not preopened output files. Do not call
+    # communicate()/poll()/wait() here: they may reap the owned PID before
+    # the parent-only diagnostic. Only the constant challenge enters it.
+    challenge = b'OMS-LSP\n'
+    sent = False
+    try:
+        os.set_blocking(child.stdin.fileno(), False)
+        sent = os.write(child.stdin.fileno(), challenge) == len(challenge)
+    except (BrokenPipeError, BlockingIOError):
+        pass
+    finally:
+        child.stdin.close()
+
+    buffers = {child.stdout: bytearray(), child.stderr: bytearray()}
+    with selectors.DefaultSelector() as selector:
+        for pipe in buffers:
+            os.set_blocking(pipe.fileno(), False)
+            selector.register(pipe, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _, summary = stage_report(bytes(buffers[child.stderr]))
+                raise RuntimeError(f'{label} timed out collecting pipes; {summary}')
+            for key, _ in selector.select(remaining):
+                try:
+                    chunk = os.read(key.fd, 1024)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                buf = buffers[key.fileobj]
+                if len(buf) + len(chunk) > 4096:
+                    raise RuntimeError(f'{label} exceeded synthetic pipe output bound')
+                buf.extend(chunk)
+    return sent, bytes(buffers[child.stdout]), bytes(buffers[child.stderr])
+
+
+def run_sandboxed(argv, label, proc_pidinfo):
     try:
         child = subprocess.Popen(argv, cwd='/', env={}, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 close_fds=True, start_new_session=True)
+                                 close_fds=True, start_new_session=True, bufsize=0)
     except OSError as error:
         raise RuntimeError(f'{label} spawn failed (errno={error.errno})') from None
     try:
+        deadline = time.monotonic() + 10
+        sent, stdout, stderr = collect_pipes(child, deadline, label)
         try:
-            stdout, stderr = child.communicate(b'OMS-LSP\n', timeout=10)
-        except subprocess.TimeoutExpired as error:
-            _, summary = stage_report(error.stderr or b'')
-            raise RuntimeError(f'{label} timed out; {summary}') from None
-        return child.returncode, stdout, stderr
+            terminal = wait_terminal_unreaped(child.pid, deadline)
+        except TimeoutError:
+            _, summary = stage_report(stderr)
+            raise RuntimeError(f'{label} timed out awaiting terminal child; {summary}') from None
+        # Kernel parent-only read while this exact child is still unreaped.
+        # Never request a payload or query after waitpid.
+        reason = exit_reason_for_child(child, terminal, proc_pidinfo)
+        status = wait_owned(child.pid, 2)
+        child.returncode = os.waitstatus_to_exitcode(status)
+        if child.returncode != terminal_exit(terminal):
+            raise RuntimeError('native terminal status disagreed with reap')
+        return child.returncode, sent, stdout, stderr, reason
     finally:
-        # communicate() normally reaps the direct child. Never signal or
-        # inspect its PID once it has done so. Both fixed fixtures have no
-        # daemon path; the C fixture's only fork branch immediately exits
-        # and the fixture waits for it.
+        # The fixed fixture's only fork branch immediately exits and is
+        # waited for; no daemon path. Direct PID ownership was maintained
+        # until reaping. Never signal a PID/group after reaping.
         try:
             if child.returncode is None:
                 status = stop_owned(child.pid)
@@ -228,7 +362,7 @@ def run_sandboxed(argv, label):
                     pipe.close()
 
 
-def signed_os_control(probe, probe_profile):
+def signed_os_control(probe, probe_profile, proc_pidinfo):
     # The exact same profile text, with only its three executable literals
     # replaced. No new subtree or metadata allowances, and no unconfined
     # candidate execution. A control pass is NOT OS permission evidence.
@@ -251,12 +385,12 @@ def signed_os_control(probe, probe_profile):
     if probe_profile.count(old_literal) != 3:
         raise RuntimeError('unexpected synthetic profile executable grants')
     control_profile = probe_profile.replace(old_literal, literal(cat))
-    code, stdout, stderr = run_sandboxed(
-        ['/usr/bin/sandbox-exec', '-p', control_profile, str(cat)], 'OS utility control')
+    code, sent, stdout, stderr, reason = run_sandboxed(
+        ['/usr/bin/sandbox-exec', '-p', control_profile, str(cat)], 'OS utility control', proc_pidinfo)
     echo = stdout == b'OMS-LSP\n'
-    ok = code == 0 and echo and not stderr
-    print(f'OS utility control: exit={code}; exact-echo={echo}; '
-          f'stderr-bytes={len(stderr)}; qualified={ok}', file=sys.stderr)
+    ok = code == 0 and sent and echo and not stderr
+    print(f'OS utility control: exit={code}; challenge-sent={sent}; exact-echo={echo}; '
+          f'stderr-bytes={len(stderr)}; {reason}; qualified={ok}', file=sys.stderr)
     return ok
 
 
@@ -267,6 +401,7 @@ def main():
         raise RuntimeError('unexpected child reaper')
     if not Path('/usr/bin/true').is_file() or not os.access('/usr/bin/true', os.X_OK):
         raise RuntimeError('benign exec-denial target unavailable')
+    proc_pidinfo = load_exit_reason_api()
     preflight_processes()
     with tempfile.TemporaryDirectory(prefix='oms-seatbelt-') as tmp:
         root = Path(tmp).resolve(strict=True)
@@ -291,7 +426,7 @@ def main():
                        check=True, timeout=10, env={})
         print('Synthetic candidate static signature verification passed.', file=sys.stderr)
         probe_profile = profile(probe, allowed)
-        control_ok = signed_os_control(probe, probe_profile)
+        control_ok = signed_os_control(probe, probe_profile, proc_pidinfo)
         with forbidden.open('rb') as inherited, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(('127.0.0.1', 0))
             listener.listen()
@@ -305,10 +440,11 @@ def main():
                 os.set_inheritable(ambient, True)
                 argv = ['/usr/bin/sandbox-exec', '-p', probe_profile, str(probe),
                         str(allowed), str(forbidden), str(ambient), str(listener.getsockname()[1])]
-                code, stdout, stderr = run_sandboxed(argv, 'synthetic probe')
+                code, sent, stdout, stderr, reason = run_sandboxed(argv, 'synthetic probe', proc_pidinfo)
                 complete, summary = stage_report(stderr)
-                print(f'Synthetic probe: exit={code}; {summary}', file=sys.stderr)
-                if code != 0 or stdout != b'OMS-LSP\n' or not complete:
+                print(f'Synthetic probe: exit={code}; challenge-sent={sent}; {summary}; {reason}',
+                      file=sys.stderr)
+                if code != 0 or not sent or stdout != b'OMS-LSP\n' or not complete:
                     raise RuntimeError('synthetic deny-default probe did not qualify')
             finally:
                 os.close(ambient)
