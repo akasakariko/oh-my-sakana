@@ -925,6 +925,250 @@ mod tests {
         );
     }
 
+    const DIAGNOSTIC_MARKER: &str = "OMS_DIAGNOSTIC_GRANT_FIXTURE";
+
+    fn diagnostic_exact_marker(bytes: &[u8]) -> bool {
+        bytes.strip_suffix(b"\r\n") == Some(DIAGNOSTIC_MARKER.as_bytes())
+            || bytes.strip_suffix(b"\n") == Some(DIAGNOSTIC_MARKER.as_bytes())
+    }
+
+    // Accept only the observed English file-open failure for the intended
+    // synthetic path. An ordinary no-match status alone is not evidence.
+    // A localized or ambiguously formatted error must fail qualification.
+    fn diagnostic_open_error(path: &Path, stderr: &[u8]) -> bool {
+        const PREFIX: &[u8] = b"FINDSTR: Cannot open ";
+        let Some(line) = stderr
+            .strip_suffix(b"\r\n")
+            .or_else(|| stderr.strip_suffix(b"\n"))
+        else {
+            return false;
+        };
+        let Some((prefix, target)) = line.split_at_checked(PREFIX.len()) else {
+            return false;
+        };
+        let Some(expected) = path.to_str().filter(|s| s.is_ascii()) else {
+            return false;
+        };
+        let target = target
+            .strip_prefix(b"\"")
+            .and_then(|target| target.strip_suffix(b"\""))
+            .unwrap_or(target);
+        prefix.eq_ignore_ascii_case(PREFIX) && target == expected.as_bytes()
+    }
+
+    fn diagnostic_evidence(
+        label: &str,
+        status: Option<i32>,
+        stdout: &[u8],
+        stderr: &[u8],
+        path: &Path,
+    ) {
+        let marker_count = stdout
+            .windows(DIAGNOSTIC_MARKER.len())
+            .filter(|window| *window == DIAGNOSTIC_MARKER.as_bytes())
+            .count();
+        let open_error = b"FINDSTR: Cannot open";
+        let english_open_error = stderr
+            .windows(open_error.len())
+            .any(|window| window.eq_ignore_ascii_case(open_error));
+        let exact_open_error = diagnostic_open_error(path, stderr);
+        eprintln!(
+            "diagnostic findstr {label}: exit={status:?} stdout_bytes={} stderr_bytes={} \
+             marker_count={marker_count} english_open_error={english_open_error} \
+             exact_open_error={exact_open_error}",
+            stdout.len(),
+            stderr.len(),
+        );
+    }
+
+    fn diagnostic_findstr_tail(path: &Path) -> String {
+        let mut tail = String::new();
+        for arg in ["/L", DIAGNOSTIC_MARKER, path.to_str().unwrap()] {
+            if !tail.is_empty() {
+                tail.push(' ');
+            }
+            push_argv(&mut tail, arg);
+        }
+        tail
+    }
+
+    // Independent fixed host controls, not a fallback. The only paths this
+    // direct inert process receives are the synthetic approved and absent
+    // leaf names, both under the canonical fixture asset directory.
+    async fn diagnostic_host_controls(
+        home: &Path,
+        cwd: &Path,
+        exe: &Path,
+        environment: &[(String, String)],
+    ) {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Stdio;
+        for (label, leaf, present) in [
+            ("host positive", "approved.txt", true),
+            ("host missing", "missing.txt", false),
+        ] {
+            let path = home.join("diagnostic-assets").join(leaf);
+            if present {
+                assert!(path.canonicalize().is_ok_and(|actual| actual == path));
+                assert!(path.is_file());
+            } else {
+                assert!(
+                    path.symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                );
+            }
+            let path = native(&path);
+            let mut command = std::process::Command::new(exe);
+            command
+                .raw_arg(diagnostic_findstr_tail(&path))
+                .current_dir(cwd)
+                .env_clear()
+                .envs(environment.iter().map(|(key, value)| (key, value)))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .spawn()
+                .expect("start fixed host findstr control");
+            let mut out = child.stdout.take().unwrap().take(257);
+            let mut err = child.stderr.take().unwrap().take(257);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::try_join!(
+                    child.wait(),
+                    out.read_to_end(&mut stdout),
+                    err.read_to_end(&mut stderr),
+                )
+            })
+            .await;
+            drop(child);
+            drop(out);
+            drop(err);
+            let (status, _, _) = result
+                .expect("host findstr control timed out")
+                .expect("host findstr control failed");
+            // Reading one extra byte detects truncation before interpretation.
+            assert!(
+                stdout.len() <= 256 && stderr.len() <= 256,
+                "host fixture output overflow"
+            );
+            diagnostic_evidence(label, status.code(), &stdout, &stderr, &path);
+            if present {
+                assert_eq!(status.code(), Some(0), "host fixture must match first");
+                assert!(diagnostic_exact_marker(&stdout), "host fixture output mismatch");
+                assert!(stderr.is_empty(), "host fixture emitted unexpected stderr");
+            } else {
+                assert_eq!(status.code(), Some(1), "host missing-file exit mismatch");
+                assert!(stdout.is_empty());
+                assert!(diagnostic_open_error(&path, &stderr), "host open-error mismatch");
+            }
+        }
+    }
+
+    async fn diagnostic_mxc_check(
+        home: &Path,
+        granted: Option<&Path>,
+        path: &Path,
+        enumerate_assets: bool,
+    ) -> (i32, Vec<u8>, Vec<u8>) {
+        let environment = mcp_environment().unwrap();
+        let root = PathBuf::from(
+            &environment
+                .iter()
+                .find(|(k, _)| k == "SYSTEMROOT")
+                .unwrap()
+                .1,
+        );
+        let cwd = root.join("System32");
+        let exe = cwd.join("findstr.exe");
+        let home = home.canonicalize().unwrap();
+        let root = root.canonicalize().unwrap();
+        assert!(!name_folded(&home).starts_with(name_folded(&root)));
+        assert!(!name_folded(&root).starts_with(name_folded(&home)));
+        let path = path.canonicalize().unwrap();
+        assert!(path.starts_with(&home));
+        let path = native(&path);
+        let mut line = String::new();
+        push_argv(&mut line, exe.to_str().unwrap());
+        line.push(' ');
+        line.push_str(&diagnostic_findstr_tail(&path));
+
+        if granted.is_some_and(|p| p.canonicalize().is_ok_and(|p| native(&p) == path)) {
+            assert!(path == native(&home.join("diagnostic-assets").join("approved.txt")));
+            diagnostic_host_controls(&home, &cwd, &exe, &environment).await;
+        }
+
+        let mut req = request(&Policy::strict(), Some(&home), &cwd, &line, environment);
+        let rules = req.filesystem.as_mut().unwrap();
+        assert!(rules.readwrite_paths.is_empty());
+        assert!(rules.readonly_paths.is_empty());
+        if let Some(granted) = granted {
+            let granted = granted.canonicalize().unwrap();
+            assert!(granted.starts_with(home.join("diagnostic-assets")));
+            assert!(granted.is_file());
+            rules
+                .readonly_paths
+                .push(native(&granted).to_str().unwrap().to_owned());
+        }
+
+        // The second qualification grants metadata on the synthetic asset
+        // parent only, not its file contents or any other directory.
+        if enumerate_assets {
+            let parent = home.join("diagnostic-assets").canonicalize().unwrap();
+            assert!(parent == home.join("diagnostic-assets"));
+            let mut filesystem = v1::configs::ProcessContainerFilesystem::default();
+            filesystem
+                .enumerate_paths
+                .push(native(&parent).to_str().unwrap().to_owned());
+            let mut config = ProcessContainerConfig::default();
+            config.filesystem = Some(filesystem);
+            req.containment = Containment::ProcessContainer(config);
+        }
+
+        // Fail closed if the requested capability or process is unavailable.
+        let mut process = v1::spawn(req, SpawnOptions::default()).unwrap_or_else(|_| {
+            panic!("MXC diagnostic qualification spawn unavailable (metadata={enumerate_assets})")
+        });
+        let pipes = process.take_native_stdio().unwrap().unwrap();
+        drop(pipes.stdin);
+        let file = |pipe: Option<OwnedHandle>| {
+            pipe.map(|pipe| tokio::fs::File::from_std(std::fs::File::from(pipe)))
+        };
+        let mut child = Sandboxed {
+            process,
+            stdout: file(pipes.stdout),
+            stderr: file(pipes.stderr),
+            _held: Vec::new(),
+        };
+        let mut out = child.take_stdout().unwrap().take(257);
+        let mut err = child.take_stderr().unwrap().take(257);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::try_join!(
+                child.wait(),
+                out.read_to_end(&mut stdout),
+                err.read_to_end(&mut stderr),
+            )
+        })
+        .await;
+        // Drop the owning container even when the wait or pipe read fails.
+        drop(child);
+        drop(out);
+        drop(err);
+        let (status, _, _) = result
+            .expect("MXC fixture timed out")
+            .expect("MXC fixture failed");
+        // Neither stream may be a truncated prefix of a longer response.
+        assert!(
+            stdout.len() <= 256 && stderr.len() <= 256,
+            "MXC fixture output overflow"
+        );
+        (status, stdout, stderr)
+    }
+
     #[tokio::test]
     async fn diagnostic_mxc_exact_read_grant_does_not_expose_other_files() {
         qualify_diagnostic_mxc_read_grant(false).await;
@@ -944,194 +1188,28 @@ mod tests {
             return;
         };
 
-        const MARKER: &str = "OMS_DIAGNOSTIC_GRANT_FIXTURE";
         let assets = f.home.path().join("diagnostic-assets");
         let private = f.home.path().join(".ssh");
-        std::fs::create_dir(&assets).unwrap();
-        std::fs::create_dir(&private).unwrap();
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
         let approved = assets.join("approved.txt");
         let sibling = assets.join("sibling.txt");
         let workspace = f.ws.path().join("source.txt");
         let secret = private.join("synthetic.txt");
-        let content = format!("{MARKER}\r\n");
+        let content = format!("{DIAGNOSTIC_MARKER}\r\n");
         for path in [&approved, &sibling, &workspace, &secret] {
             std::fs::write(path, &content).unwrap();
             assert_eq!(std::fs::read_to_string(path).unwrap(), content);
         }
 
-        // The test never derives any grant from the real workspace, home,
-        // environment or the broad interactive shell/MCP policy. Only a
-        // newly created synthetic leaf may be granted. System32 supplies
-        // the same inert fixture executable as the existing stdio test.
-        async fn check(
-            home: &Path,
-            granted: Option<&Path>,
-            path: &Path,
-            enumerate_assets: bool,
-        ) -> (i32, Vec<u8>, Vec<u8>) {
-            let environment = mcp_environment().unwrap();
-            let root = PathBuf::from(
-                &environment.iter().find(|(k, _)| k == "SYSTEMROOT").unwrap().1,
-            );
-            let cwd = root.join("System32");
-            let exe = cwd.join("findstr.exe");
-            let home = home.canonicalize().unwrap();
-            let root = root.canonicalize().unwrap();
-            assert!(!name_folded(&home).starts_with(name_folded(&root)));
-            assert!(!name_folded(&root).starts_with(name_folded(&home)));
-            let path = path.canonicalize().unwrap();
-            assert!(path.starts_with(&home));
-            let path = native(&path);
-            let mut tail = String::new();
-            for arg in ["/L", MARKER, path.to_str().unwrap()] {
-                if !tail.is_empty() {
-                    tail.push(' ');
-                }
-                push_argv(&mut tail, arg);
-            }
-            let mut line = String::new();
-            push_argv(&mut line, exe.to_str().unwrap());
-            line.push(' ');
-            line.push_str(&tail);
-
-            // Independently establish the fixed fixture's argument and file
-            // semantics before testing MXC. This is not a fallback: only the
-            // synthetic positive leaf can reach this host control, and the
-            // MXC positive and every negative below remain mandatory.
-            if granted.is_some_and(|p| p.canonicalize().is_ok_and(|p| native(&p) == path)) {
-                use std::os::windows::process::CommandExt as _;
-                use std::process::Stdio;
-                assert!(path == native(&home.join("diagnostic-assets").join("approved.txt")));
-                let mut command = std::process::Command::new(&exe);
-                command
-                    .raw_arg(&tail)
-                    .current_dir(&cwd)
-                    .env_clear()
-                    .envs(environment.iter().map(|(key, value)| (key, value)))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let mut child = tokio::process::Command::from(command)
-                    .kill_on_drop(true)
-                    .spawn()
-                    .expect("start fixed host findstr control");
-                let mut out = child.stdout.take().unwrap().take(256);
-                let mut err = child.stderr.take().unwrap().take(256);
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                let result = tokio::time::timeout(Duration::from_secs(15), async {
-                    tokio::try_join!(
-                        child.wait(),
-                        out.read_to_end(&mut stdout),
-                        err.read_to_end(&mut stderr),
-                    )
-                })
-                .await;
-                drop(child);
-                drop(out);
-                drop(err);
-                let (status, _, _) = result
-                    .expect("host findstr control timed out")
-                    .expect("host findstr control failed");
-                evidence("host positive", status.code(), &stdout, &stderr);
-                assert_eq!(status.code(), Some(0), "host fixture must match first");
-                assert!(exact_marker(&stdout), "host fixture output mismatch");
-            }
-
-            let mut req = request(&Policy::strict(), Some(&home), &cwd, &line, environment);
-            let rules = req.filesystem.as_mut().unwrap();
-            assert!(rules.readwrite_paths.is_empty());
-            assert!(rules.readonly_paths.is_empty());
-            if let Some(granted) = granted {
-                let granted = granted.canonicalize().unwrap();
-                assert!(granted.starts_with(home.join("diagnostic-assets")));
-                assert!(granted.is_file());
-                rules.readonly_paths.push(native(&granted).to_str().unwrap().to_owned());
-            }
-
-            // Independent test-only variant: PSEC 1.1 can query/list the
-            // synthetic asset parent without granting its file contents.
-            // Never grant the workspace, the fake home or any volume root.
-            // Exact-leaf control stays a separate mandatory test.
-            if enumerate_assets {
-                let parent = home.join("diagnostic-assets").canonicalize().unwrap();
-                assert!(parent == home.join("diagnostic-assets"));
-                let mut filesystem = v1::configs::ProcessContainerFilesystem::default();
-                filesystem
-                    .enumerate_paths
-                    .push(native(&parent).to_str().unwrap().to_owned());
-                let mut config = ProcessContainerConfig::default();
-                config.filesystem = Some(filesystem);
-                req.containment = Containment::ProcessContainer(config);
-            }
-
-            // An unsupported metadata-only policy or startup/stdio failure
-            // cannot count as an inaccessible file. Never retry with a wider
-            // grant or an unmanaged process. Keep any startup error private.
-            let mut process = v1::spawn(req, SpawnOptions::default()).unwrap_or_else(|_| {
-                panic!(
-                    "MXC diagnostic qualification spawn unavailable (metadata={enumerate_assets})"
-                )
-            });
-            let pipes = process.take_native_stdio().unwrap().unwrap();
-            drop(pipes.stdin);
-            let file = |pipe: Option<OwnedHandle>| {
-                pipe.map(|pipe| tokio::fs::File::from_std(std::fs::File::from(pipe)))
-            };
-            let mut child = Sandboxed {
-                process,
-                stdout: file(pipes.stdout),
-                stderr: file(pipes.stderr),
-                _held: Vec::new(),
-            };
-            let mut out = child.take_stdout().unwrap().take(256);
-            let mut err = child.take_stderr().unwrap().take(256);
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let result = tokio::time::timeout(Duration::from_secs(15), async {
-                tokio::try_join!(
-                    child.wait(),
-                    out.read_to_end(&mut stdout),
-                    err.read_to_end(&mut stderr),
-                )
-            })
-            .await;
-            // Even on timeout or pipe failure, drop the container owner
-            // before reporting the failure. No detached waiter or fallback.
-            drop(child);
-            drop(out);
-            drop(err);
-            let (status, _, _) = result.expect("MXC fixture timed out").expect("MXC fixture failed");
-            (status, stdout, stderr)
-        }
-
-        fn exact_marker(bytes: &[u8]) -> bool {
-            bytes.strip_suffix(b"\r\n") == Some(MARKER.as_bytes()) || bytes.strip_suffix(b"\n") == Some(MARKER.as_bytes())
-        }
-        fn evidence(label: &str, status: Option<i32>, stdout: &[u8], stderr: &[u8]) {
-            let marker_count = stdout.windows(MARKER.len())
-                .filter(|window| *window == MARKER.as_bytes())
-                .count();
-            // Fixed English error signature only, not the path or the text.
-            // On localized hosts a false value is simply unclassified.
-            let open_error = b"FINDSTR: Cannot open";
-            let english_open_error = stderr
-                .windows(open_error.len())
-                .any(|window| window.eq_ignore_ascii_case(open_error));
-            eprintln!(
-                "diagnostic findstr {label}: exit={status:?} stdout_bytes={} stderr_bytes={} \
-                 marker_count={marker_count} english_open_error={english_open_error}",
-                stdout.len(),
-                stderr.len(),
-            );
-        }
-
         eprintln!("diagnostic MXC qualification: synthetic_parent_metadata={enumerate_assets}");
         let (status, stdout, stderr) =
-            check(f.home.path(), Some(&approved), &approved, enumerate_assets).await;
-        evidence("MXC positive", Some(status), &stdout, &stderr);
+            diagnostic_mxc_check(f.home.path(), Some(&approved), &approved, enumerate_assets).await;
+        let target = native(&approved.canonicalize().unwrap());
+        diagnostic_evidence("MXC positive", Some(status), &stdout, &stderr, &target);
         assert_eq!(status, 0);
-        assert!(exact_marker(&stdout), "MXC fixture output mismatch");
+        assert!(diagnostic_exact_marker(&stdout), "MXC fixture output mismatch");
+        assert!(stderr.is_empty(), "MXC fixture emitted unexpected stderr");
         for (label, grant, path) in [
             ("MXC without grant", None, &approved),
             ("MXC sibling", Some(approved.as_path()), &sibling),
@@ -1139,13 +1217,14 @@ mod tests {
             ("MXC synthetic secret", Some(approved.as_path()), &secret),
         ] {
             let (status, stdout, stderr) =
-                check(f.home.path(), grant, path, enumerate_assets).await;
-            evidence(label, Some(status), &stdout, &stderr);
-            // Every synthetic file contains an identical matching line; an
-            // ordinary no-match exit is not proof that its contents were denied.
-            assert_eq!(status, 2, "expected findstr file-open error");
+                diagnostic_mxc_check(f.home.path(), grant, path, enumerate_assets).await;
+            let target = native(&path.canonicalize().unwrap());
+            diagnostic_evidence(label, Some(status), &stdout, &stderr, &target);
+            // All four files are present and have identical contents. Require
+            // the calibrated open-error status, no stdout and exact target.
+            assert_eq!(status, 1, "expected findstr file-open error");
             assert!(stdout.is_empty());
-            assert!(!stderr.is_empty());
+            assert!(diagnostic_open_error(&target, &stderr), "MXC open-error mismatch");
         }
     }
 
