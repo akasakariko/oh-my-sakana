@@ -339,7 +339,10 @@ mod tests {
     fn native_aarch64_kernel_socket_child() {
         // An ignored-test sweep must not install a filter in its own runner.
         // The marker is an invocation guard, not an authorization boundary.
-        assert_eq!(std::env::var(KERNEL_CHILD_MARKER).ok().as_deref(), Some("1"));
+        assert_eq!(
+            std::env::var(KERNEL_CHILD_MARKER).ok().as_deref(),
+            Some("1")
+        );
         assert!(
             std::env::args_os()
                 .skip(1)
@@ -351,9 +354,8 @@ mod tests {
         // A baseline success distinguishes the new filter's denial from an
         // already-restricted host. Never treat a missing baseline as a pass.
         // SAFETY: valid constant socket arguments, no borrowed pointer.
-        let baseline = unsafe {
-            libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
-        };
+        let baseline =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         assert!(
             baseline >= 0,
             "baseline socket: {}",
@@ -368,9 +370,8 @@ mod tests {
         seccompiler::apply_filter(&program).expect("install production diagnostic seccomp filter");
 
         // SAFETY: same valid constant arguments, no pointer, no communication.
-        let denied = unsafe {
-            libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
-        };
+        let denied =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         let error = std::io::Error::last_os_error();
         if denied >= 0 {
             // SAFETY: close the unexpected newly returned descriptor before
