@@ -1,0 +1,41 @@
+name: Native macOS Seatbelt qualification (51622c2)
+
+on:
+  push:
+    branches:
+      - diagnose/248-macos-seatbelt-51622c2
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-seatbelt:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Check out the exact reviewed candidate
+        uses: actions/checkout@v7
+        with:
+          ref: 51622c2902d09a61a6662e85872ff2a57d9d5433
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify candidate identity and execute the native synthetic probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/diagnose/248-macos-seatbelt-51622c2
+          test "$(git rev-parse --verify HEAD)" = 51622c2902d09a61a6662e85872ff2a57d9d5433
+          test "$(git rev-parse --verify 'HEAD^{tree}')" = fa9efd90ca8c14c00993714939aa7b9e401a6a5b
+          test "$(git rev-parse --verify HEAD:tools/diagnostics/macos_seatbelt_probe.py)" = 237ad24a8016b86df0dd71593aa803a040951296
+          test -f tools/diagnostics/macos_seatbelt_probe.py
+          test ! -L tools/diagnostics/macos_seatbelt_probe.py
+          test "$(git hash-object --no-filters tools/diagnostics/macos_seatbelt_probe.py)" = 237ad24a8016b86df0dd71593aa803a040951296
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          python3 -B -c 'import platform, sys; assert sys.platform == "darwin" and platform.machine() == "arm64"'
+          printf '%s\n' 'Verified exact candidate commit, tree, script bytes and native arm64 host.'
+          probe_log="$(mktemp "${RUNNER_TEMP}/oms248-seatbelt.XXXXXX")"
+          trap 'rm -f -- "$probe_log"' EXIT
+          python3 -Bu tools/diagnostics/macos_seatbelt_probe.py | tee "$probe_log"
+          cmp -s "$probe_log" <(printf '%s\n' 'macOS: synthetic signed process, literal resource, denied read/write/loopback/fork/exec, launcher fd closure and exact EOF verified')
+          printf '%s\n' 'Exact probe stdout and successful process exit verified.'
