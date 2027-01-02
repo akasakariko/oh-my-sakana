@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use super::common_tasks::{run_compaction, spawn_compaction};
 use crate::client::message::Message;
 use crate::protocol::{Op, Submission, UserInputPayload};
-use crate::session::{Session, TurnRecovery};
+use crate::session::{stream_rules, Session, TurnRecovery};
 use crate::transcript::CompactionReason;
 
 pub fn handle_submission(session: Arc<Session>, sub: Submission) -> ControlFlow<()> {
@@ -91,6 +91,13 @@ pub async fn run_turn(
     // Off once compaction can't get under the limit, so steps aren't all re-summarized.
     let mut compaction_helps = true;
     let mut previous = None;
+    let mut rules = match stream_rules::Turn::for_session(session) {
+        Ok(rules) => rules,
+        Err(error) => {
+            session.finish_turn_failed(id, &error).await;
+            return;
+        }
+    };
     let mut recovery = session
         .agent_state()
         .recover_token_limits
@@ -128,11 +135,13 @@ pub async fn run_turn(
             }
         }
 
-        let Ok((reply, sent)) = session
-            .call_llm_with_recovery(id, cancel, recovery.as_mut())
+        let (reply, sent) = match session
+            .call_llm_with_recovery(id, cancel, recovery.as_mut(), rules.as_mut())
             .await
-        else {
-            return;
+        {
+            Ok(ControlFlow::Continue(settled)) => settled,
+            Ok(ControlFlow::Break(())) => break, // genuine interrupt; no reply to record
+            Err(_) => return,
         };
 
         previous = sent;

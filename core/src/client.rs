@@ -1,6 +1,7 @@
 //! Minimal OpenAI-compatible Responses API client with SSE streaming.
 
 use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ pub(crate) mod message;
 #[cfg(test)]
 pub(crate) mod mock;
 pub(crate) mod protocol;
+pub(crate) mod response_tool_scope;
 pub(crate) mod restricted_budget;
 pub(crate) mod retryable;
 pub(crate) mod sse_handler;
@@ -28,6 +30,7 @@ use protocol::ToolSpec;
 pub use crate::constants::llm_api::DEFAULT_MODEL;
 pub use error::LlmError;
 pub use http::Client as HttpClient;
+pub use sse_handler::{FinalizedResponsePart, FinalizedResponsePartKind, FinalizedResponseParts};
 
 // TODO: significant overlap with `BoxFuture` in tools/tooldefs.rs, consider merging.
 pub type LlmStreamOutput<'a, T> =
@@ -136,6 +139,21 @@ impl LlmClient {
             Self::Null | Self::Http(_) | Self::Retryable(_) => 0,
             #[cfg(test)]
             Self::Mock(_) => 0,
+        }
+    }
+
+    /// Exactly one corrective request: never retry a provider failure or
+    /// authorize hosted search, and preserve the already selected transport.
+    pub(crate) fn for_stream_correction(self) -> (Self, bool) {
+        match self {
+            Self::Http(client) => {
+                let (client, native_schema) = client.for_stream_correction();
+                (Self::Http(client), native_schema)
+            }
+            Self::Retryable(client) => client.into_inner().for_stream_correction(),
+            Self::Null => (Self::Null, false),
+            #[cfg(test)]
+            Self::Mock(_) => (self, false),
         }
     }
 
@@ -455,6 +473,19 @@ impl LlmClient {
     }
 }
 
+/// The host deliberately interrupted a matched stream rule. Other legacy
+/// Responses observers can still reject a displayed delta without stopping I/O.
+#[derive(Debug)]
+pub(crate) struct StreamRuleInterrupt;
+
+impl std::fmt::Display for StreamRuleInterrupt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stream rule interrupted this attempt")
+    }
+}
+
+impl std::error::Error for StreamRuleInterrupt {}
+
 /// Trait for types that can make LLM calls.
 pub trait LlmStreamHandler: Send {
     /// This attempt has received a healthy provider response frame, even if
@@ -491,6 +522,43 @@ pub trait LlmStreamHandler: Send {
     /// Observe the kind (not contents) of a Responses output item, including
     /// items in the final response envelope. Ordinary consumers need not use it.
     fn on_response_output_kind(&mut self, _kind: Option<&str>) {}
+
+    /// Opt in to the bounded, position-aware public Responses projection.
+    /// This also lets a guarded foreground observer keep only the delivered
+    /// text (not unfinished output items) on interruption.
+    fn guards_response_projection(&self) -> bool {
+        false
+    }
+
+    /// A corrective request must establish the public assistant role before
+    /// normalizing a native provider's delta or ignoring legacy action fields.
+    fn guarded_text_only_correction(&self) -> bool {
+        false
+    }
+
+    /// Reconcile completed Responses item frames and the optional terminal
+    /// output with the public text deltas. A consumer may supply verified
+    /// public text for a provider that sent no text deltas. The default keeps
+    /// ordinary streams unchanged. Never called for truncated/failed streams.
+    fn on_settled_output(
+        &mut self,
+        _done: &BTreeMap<usize, Value>,
+        _envelope: Option<&Value>,
+        _streamed: &str,
+        _parts: &FinalizedResponseParts,
+    ) -> Option<String> {
+        None
+    }
+
+    /// The active projection guard may filter unsafe raw action receipts
+    /// when no authoritative final response was available on user interrupt.
+    fn retain_interrupted_action_item(
+        &self,
+        _item: &Value,
+        _evidence: &FinalizedResponseParts,
+    ) -> bool {
+        true
+    }
 
     /// Report a terminal incomplete response for accounting. It is still a failed call.
     fn on_response_incomplete(&mut self, _response: &Value) {}
@@ -560,6 +628,40 @@ impl<'a> LlmStreamHandler for Arc<Mutex<dyn LlmStreamHandler + 'a>> {
         self.lock()
             .expect("shared pointer for LLM event handler is poisoned")
             .on_response_output_kind(kind);
+    }
+
+    fn guards_response_projection(&self) -> bool {
+        self.lock()
+            .expect("shared pointer for LLM event handler is poisoned")
+            .guards_response_projection()
+    }
+
+    fn on_settled_output(
+        &mut self,
+        done: &BTreeMap<usize, Value>,
+        envelope: Option<&Value>,
+        streamed: &str,
+        parts: &FinalizedResponseParts,
+    ) -> Option<String> {
+        self.lock()
+            .expect("shared pointer for LLM event handler is poisoned")
+            .on_settled_output(done, envelope, streamed, parts)
+    }
+
+    fn guarded_text_only_correction(&self) -> bool {
+        self.lock()
+            .expect("shared pointer for LLM event handler is poisoned")
+            .guarded_text_only_correction()
+    }
+
+    fn retain_interrupted_action_item(
+        &self,
+        item: &Value,
+        evidence: &FinalizedResponseParts,
+    ) -> bool {
+        self.lock()
+            .expect("shared pointer for LLM event handler is poisoned")
+            .retain_interrupted_action_item(item, evidence)
     }
 
     fn on_response_incomplete(&mut self, response: &Value) {

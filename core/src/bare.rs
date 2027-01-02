@@ -87,6 +87,7 @@ pub fn verify_startup(cwd: &Path) -> Result<()> {
         "--bare found workspace middleware overrides; use normal headless mode to honor them"
     );
     let path = global_config_path().context("--bare could not locate the user configuration")?;
+    crate::session::stream_rules::check_bare(&path)?;
     let parameters = ComponentParametersConfig::load(&path).map_err(|_| {
         anyhow::anyhow!("--bare could not verify configured prompt or module parameters")
     })?;

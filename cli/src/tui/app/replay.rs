@@ -122,6 +122,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_rule_replay_is_a_control_not_a_human_command() {
+        let raw = serde_json::json!({"type":"message","ts":1,"role":"user","content":"host cue",
+            "host_origin":"stream_rule_correction"})
+        .to_string();
+        let (cwd, id) = seed(
+            "stream_rule_control",
+            &[message("user", "actual question"), raw],
+        );
+        let app = replayed(&cwd, &id);
+        assert!(
+            matches!(shown(&app), [Block::User(question), Block::Raw(control)]
+            if question == "actual question" && control == "· Automatic correction: host cue")
+        );
+        let _ = std::fs::remove_dir_all(cwd);
+    }
+
+    #[tokio::test]
     async fn attachment_only_replay_keeps_the_user_boundary_without_opening_or_naming_files() {
         let file = serde_json::json!({
             "name": "private-name.png", "mime": "image/png", "size": 7, "sha256": "0".repeat(64),

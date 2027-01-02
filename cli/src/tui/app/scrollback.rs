@@ -96,11 +96,17 @@ struct LiveFrame {
     rows: Vec<Row>,
     fixed: usize,
     text: Option<(String, bool)>,
+    rule_draft: bool,
     starts: Vec<(usize, usize)>,
 }
 
 impl LiveFrame {
-    fn new(mut cards: Vec<Row>, text: Option<(String, bool)>, width: u16) -> Self {
+    fn new(
+        mut cards: Vec<Row>,
+        text: Option<(String, bool)>,
+        width: u16,
+        rule_draft: bool,
+    ) -> Self {
         if text.is_some() {
             cards.push(Row::from(Line::raw("")));
         }
@@ -108,10 +114,21 @@ impl LiveFrame {
             fixed: cards.len(),
             rows: cards,
             text,
+            rule_draft,
             starts: Vec::new(),
         };
         frame.rewrap(width);
         frame
+    }
+
+    fn discard_rule_preview(&mut self) {
+        if self.rule_draft && self.text.take().is_some() {
+            // The separator precedes preview text, not the real tool cards.
+            self.fixed = self.fixed.saturating_sub(1);
+            self.rows.truncate(self.fixed);
+            self.starts.clear();
+        }
+        self.rule_draft = false;
     }
 
     fn rewrap(&mut self, width: u16) {
@@ -227,6 +244,14 @@ pub(super) struct Scrollback {
 }
 
 impl Scrollback {
+    pub(super) fn discard_rule_previews(&mut self) {
+        self.live.discard_rule_preview();
+        self.later_live.discard_rule_preview();
+        for band in &mut self.prior {
+            band.live.discard_rule_preview();
+        }
+    }
+
     pub(super) fn detached(&self) -> bool {
         self.top.is_some()
     }
@@ -505,7 +530,12 @@ impl App {
             width,
             view.width != width,
         );
-        view.later_live = LiveFrame::new(cards, live, width);
+        view.later_live = LiveFrame::new(
+            cards,
+            live,
+            width,
+            self.op.turn().is_some_and(|t| t.stream.is_rule_draft()),
+        );
     }
 
     fn layout_fullscreen(&mut self, width: u16, advance: bool) {
@@ -527,6 +557,7 @@ impl App {
                 self.live_card_rows(width),
                 self.live_transcript_text(),
                 width,
+                self.op.turn().is_some_and(|t| t.stream.is_rule_draft()),
             );
             view.later_settled = Settled::default();
             view.later_live = LiveFrame::default();
@@ -797,6 +828,40 @@ mod tests {
     }
 
     #[test]
+    fn discard_only_guarded_live_text_in_detached_frames_not_their_tool_rows() {
+        use super::{HeldBand, LiveFrame, Row, Scrollback, Settled};
+
+        let draft = LiveFrame::new(
+            vec![Row::from(Line::raw("completed tool"))],
+            Some(("draft".into(), true)),
+            39,
+            true,
+        );
+        let confirmed = LiveFrame::new(
+            Vec::new(),
+            Some(("not a rule draft".into(), true)),
+            39,
+            false,
+        );
+        let mut view = Scrollback {
+            live: draft,
+            prior: vec![HeldBand {
+                settled: Settled::default(),
+                live: confirmed,
+            }],
+            ..Scrollback::default()
+        };
+        view.discard_rule_previews();
+        assert_eq!(view.live.rows.len(), 1);
+        assert_eq!(text(&view.live.rows[0].line), "completed tool");
+        assert!(view.live.text.is_none() && view.live.starts.is_empty());
+        assert_eq!(
+            view.prior[0].live.text.as_ref().unwrap().0,
+            "not a rule draft"
+        );
+    }
+
+    #[test]
     fn width_reflow_preserves_the_held_text_offset_and_wide_graphemes() {
         use super::{LiveAnchor, LiveFrame};
 
@@ -804,7 +869,7 @@ mod tests {
             "first source line\n{}\nlast source line",
             "界👩‍💻A".repeat(40)
         );
-        let mut frame = LiveFrame::new(Vec::new(), Some((source, true)), 39);
+        let mut frame = LiveFrame::new(Vec::new(), Some((source, true)), 39, false);
         let anchor @ LiveAnchor::Text { source, byte } = frame.anchor_for(4) else {
             panic!("expected a wrapped text row");
         };

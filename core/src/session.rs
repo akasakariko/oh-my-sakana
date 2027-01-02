@@ -18,6 +18,7 @@ mod progress;
 pub(crate) mod shell_jobs;
 pub mod side_question;
 pub mod store;
+pub(crate) mod stream_rules;
 pub mod task_checklist;
 mod trusted_repos;
 
@@ -33,6 +34,7 @@ pub(crate) use trusted_repos::{bounded_diagnostic_probe, verify_workspace, Verif
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -277,13 +279,26 @@ fn rejects_prepared_summary(err: &LlmError) -> bool {
     ) || matches!(err, LlmError::Api{code:Some(code),..} if matches!(code.as_str(), "invalid_request_error" | "invalid_prompt" | "unsupported_parameter"))
 }
 
+fn summary_has_tools(reply: &Message) -> bool {
+    reply.tool_calls.is_some()
+        || reply
+            .response_items
+            .iter()
+            .any(|item| item["type"] == "web_search_call")
+}
+
 /// Passed only along the builtin turn's stack, never through session state.
 pub(crate) struct PriorStep {
     prefix: crate::client::http::PreparedPrefix,
     history_len: usize,
 }
+/// A host-discarded stream-rule draft is a control-flow break, not an empty
+/// assistant answer. It must never reach reply middleware, display or history.
+pub(crate) type ModelStep<T> = ControlFlow<(), T>;
+
 pub(crate) enum Step<'a> {
     Model(&'a [ToolSpec]),
+    GuardedModel(&'a [ToolSpec], &'a mut stream_rules::Turn),
     Summary(Option<Box<LlmClient>>),
 }
 
@@ -1741,9 +1756,14 @@ impl Session {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<Message, SessionError> {
-        self.call_llm_with_recovery(id, cancel, None)
+        self.call_llm_with_recovery(id, cancel, None, None)
             .await
-            .map(|(reply, _)| reply)
+            .and_then(|step| match step {
+                ControlFlow::Continue((reply, _)) => Ok(reply),
+                ControlFlow::Break(()) => Err(SessionError::LlmCall(LlmError::Other(
+                    "An unguarded call cannot discard a stream-rule correction".into(),
+                ))),
+            })
     }
 
     pub(crate) async fn call_llm_with_recovery(
@@ -1751,8 +1771,12 @@ impl Session {
         id: &str,
         cancel: &CancellationToken,
         mut recovery: Option<&mut TurnRecovery>,
-    ) -> Result<(Message, Option<PriorStep>), SessionError> {
+        mut rules: Option<&mut stream_rules::Turn>,
+    ) -> Result<ModelStep<(Message, Option<PriorStep>)>, SessionError> {
         let agent_state = self.agent_state();
+        if let Some(turn) = rules.as_deref_mut() {
+            turn.begin_step();
+        }
         let history = self.with_current_default_prompt(self.messages());
         let history_len = history.len();
         let mut prior = None;
@@ -1779,13 +1803,18 @@ impl Session {
                 .stream_step(
                     id,
                     &mut messages,
-                    Step::Model(&tool_specs),
+                    rules
+                        .as_deref_mut()
+                        .map_or(Step::Model(&tool_specs), |turn| {
+                            Step::GuardedModel(&tool_specs, turn)
+                        }),
                     cancel,
                     recovery.as_deref_mut(),
                 )
                 .await
             {
-                Ok(reply) => reply,
+                Ok(ControlFlow::Continue(reply)) => reply,
+                Ok(ControlFlow::Break(())) => return Ok(ControlFlow::Break(())),
                 Err(e) => {
                     if matches!(e, LlmError::ContextWindowExceeded(_)) {
                         self.token_count.mark_full(self.compact_limit());
@@ -1801,16 +1830,11 @@ impl Session {
             });
             let mut reply_msg = reply.message().clone();
 
-            let response_audit = self
-                .middleware_host()
-                .reduce_model_response(&self.middleware_turn_context(id), &mut reply_msg)
-                .await;
-            if let Some(audit) = response_audit {
-                reply_msg.portable_chat_complete = false;
-                self.record_middleware(id, None, audit);
-            }
+            self.settle_model_response(id, reply.message(), &mut reply_msg, rules.as_deref())
+                .await?;
             if request_changed
                 || cancel.is_cancelled()
+                || rules.as_deref().is_some_and(stream_rules::Turn::corrected)
                 || recovery.as_ref().is_some_and(|state| state.retries > 0)
             {
                 reply_msg.portable_chat_complete = false;
@@ -1818,19 +1842,15 @@ impl Session {
             reply_msg
         };
 
-        if let Some(state) = recovery {
-            for call in reply_msg.tool_calls.iter().flatten() {
-                let fresh = state.call_ids.insert(call.id.clone());
-                if state.retries > 0 && (!fresh || call.id.trim().is_empty()) {
-                    let error =
-                        LlmError::Other("missing or repeated tool call ID after recovery".into());
-                    self.finish_turn_failed(id, &error).await;
-                    return Err(SessionError::LlmCall(error));
-                }
-            }
-            // The turn moved forward, so each limit may be retried again.
-            state.regenerated = false;
-            state.clipped = false;
+        if let Err(error) = validate_step_calls(&reply_msg, rules.as_deref(), recovery) {
+            self.finish_turn_failed(id, &error).await;
+            return Err(SessionError::LlmCall(error));
+        }
+        // The streaming step discards the control on interruption. Once an
+        // answer has settled, always keep its exact native prefix with it,
+        // even if a real cancellation races this already settled pair.
+        if let Some(control) = rules.and_then(stream_rules::Turn::take_control) {
+            self.record(control);
         }
         self.emit(
             id,
@@ -1842,7 +1862,37 @@ impl Session {
                 response_id: reply_msg.response_id.clone(),
             },
         );
-        Ok((reply_msg, prior))
+        Ok(ControlFlow::Continue((reply_msg, prior)))
+    }
+
+    async fn settle_model_response(
+        &self,
+        id: &str,
+        before: &Message,
+        after: &mut Message,
+        rules: Option<&stream_rules::Turn>,
+    ) -> Result<(), SessionError> {
+        let audit = self
+            .middleware_host()
+            .reduce_model_response(&self.middleware_turn_context(id), after)
+            .await;
+        let rewritten = audit.as_ref().is_some_and(|audit| {
+            audit
+                .applied
+                .iter()
+                .any(|action| action.action == "model.response.rewrite")
+        });
+        if let Some(audit) = audit {
+            after.portable_chat_complete = false;
+            self.record_middleware(id, None, audit);
+        }
+        if let Some(turn) = rules {
+            if let Err(error) = turn.settle_reply(before, after, rewritten) {
+                self.finish_turn_failed(id, &error).await;
+                return Err(SessionError::LlmCall(error));
+            }
+        }
+        Ok(())
     }
 
     /// Add model facts to the built-in root prompt on the request copy only.
@@ -1947,14 +1997,16 @@ impl Session {
         step: Step<'_>,
         cancel: &CancellationToken,
         mut recovery: Option<&mut TurnRecovery>,
-    ) -> Result<Reply, LlmError> {
-        let summary = !matches!(step, Step::Model(_));
-        let (client, tools, mut preferred) = match step {
-            Step::Model(tools) => (self.client(), tools, None),
+    ) -> Result<ModelStep<Reply>, LlmError> {
+        let summary = matches!(step, Step::Summary(_));
+        let (client, tools, mut preferred, mut rules) = match step {
+            Step::Model(tools) => (self.client(), tools, None, None),
+            Step::GuardedModel(tools, turn) => (self.client(), tools, None, Some(turn)),
             Step::Summary(prepared) => (
                 self.client().for_compaction(),
                 &[][..],
                 prepared.filter(|_| recovery.as_deref().is_none_or(|r| r.clips.is_empty())),
+                None,
             ),
         };
         let can_clip =
@@ -1975,24 +2027,28 @@ impl Session {
                 recover_limits: recovery.is_some(),
                 output_limit: false,
                 web_search: false,
+                rule: None,
             };
             let request = preferred.take();
-            let err = match request
-                .as_deref()
-                .unwrap_or(&client)
-                .stream(messages, tools, &mut handler, cancel)
-                .await
-            {
-                Ok(reply) => {
+            let result = if let Some(turn) = rules.as_deref_mut() {
+                turn.stream(&client, messages, tools, &mut handler, cancel)
+                    .await
+            } else {
+                request
+                    .as_deref()
+                    .unwrap_or(&client)
+                    .stream(messages, tools, &mut handler, cancel)
+                    .await
+                    .map(ControlFlow::Continue)
+            };
+            let err = match result {
+                Ok(ControlFlow::Break(())) => {
+                    self.live_progress.lock().unwrap().finish();
+                    return Ok(ControlFlow::Break(()));
+                }
+                Ok(ControlFlow::Continue(reply)) => {
                     self.finish_step_usage(&reply);
-                    if summary
-                        && (reply.message().tool_calls.is_some()
-                            || reply
-                                .message()
-                                .response_items
-                                .iter()
-                                .any(|v| v["type"] == "web_search_call"))
-                    {
+                    if summary && summary_has_tools(reply.message()) {
                         if request.is_some() && !cancel.is_cancelled() {
                             continue;
                         }
@@ -2000,7 +2056,7 @@ impl Session {
                             "compaction returned a tool call instead of a summary".into(),
                         ));
                     }
-                    return Ok(reply);
+                    return Ok(ControlFlow::Continue(reply));
                 }
                 Err(err)
                     if request.is_some()
@@ -2015,6 +2071,7 @@ impl Session {
                 return Err(err);
             };
             if cancel.is_cancelled()
+                || rules.as_deref().is_some_and(stream_rules::Turn::corrected)
                 || handler.web_search
                 || state.retries >= TurnRecovery::MAX_RETRIES
             {
@@ -2691,6 +2748,32 @@ impl TurnRecovery {
     }
 }
 
+/// Validate the actual engine-facing reply, after response middleware. Neither
+/// an abandoned generation nor a substituted action may escape a correction.
+fn validate_step_calls(
+    message: &Message,
+    rules: Option<&stream_rules::Turn>,
+    recovery: Option<&mut TurnRecovery>,
+) -> Result<(), LlmError> {
+    if let Some(turn) = rules {
+        turn.check_reply(message)?;
+    }
+    if let Some(state) = recovery {
+        for call in message.tool_calls.iter().flatten() {
+            let fresh = state.call_ids.insert(call.id.clone());
+            if state.retries > 0 && (!fresh || call.id.trim().is_empty()) {
+                return Err(LlmError::Other(
+                    "missing or repeated tool call ID after recovery".into(),
+                ));
+            }
+        }
+        // The turn moved forward, so each token limit may be retried again.
+        state.regenerated = false;
+        state.clipped = false;
+    }
+    Ok(())
+}
+
 struct EventEmitter<'a> {
     id: &'a str,
     session: &'a Session,
@@ -2699,6 +2782,7 @@ struct EventEmitter<'a> {
     recover_limits: bool,
     output_limit: bool,
     web_search: bool,
+    rule: Option<Box<stream_rules::Attempt>>,
 }
 
 impl LlmStreamHandler for &mut EventEmitter<'_> {
@@ -2719,11 +2803,48 @@ impl LlmStreamHandler for &mut EventEmitter<'_> {
     }
 
     fn on_arguments_delta(&mut self, delta: &str) {
+        if let Some(rule) = &mut self.rule {
+            rule.observe_action();
+        }
         self.session
             .live_progress
             .lock()
             .unwrap()
             .text(delta, false);
+    }
+
+    fn on_response_output_kind(&mut self, kind: Option<&str>) {
+        if let Some(rule) = &mut self.rule {
+            rule.observe_kind(kind);
+        }
+    }
+
+    fn on_settled_output(
+        &mut self,
+        done: &std::collections::BTreeMap<usize, serde_json::Value>,
+        envelope: Option<&serde_json::Value>,
+        streamed: &str,
+        parts: &crate::client::FinalizedResponseParts,
+    ) -> Option<String> {
+        self.rule
+            .as_mut()?
+            .observe_output(done, envelope, streamed, parts)
+    }
+
+    fn guards_response_projection(&self) -> bool {
+        self.rule.is_some()
+    }
+
+    fn guarded_text_only_correction(&self) -> bool {
+        self.rule.as_ref().is_some_and(|rule| rule.is_text_only())
+    }
+
+    fn retain_interrupted_action_item(
+        &self,
+        item: &serde_json::Value,
+        evidence: &crate::client::FinalizedResponseParts,
+    ) -> bool {
+        self.rule.is_none() || stream_rules::safe_cancelled_item(evidence.tool_scope(), item)
     }
 
     fn on_response_incomplete(&mut self, response: &serde_json::Value) {
@@ -2763,10 +2884,21 @@ impl LlmStreamHandler for &mut EventEmitter<'_> {
         if self.summary {
             return Ok(());
         }
-        self.session.emit(
+        if self
+            .rule
+            .as_mut()
+            .is_some_and(|rule| !rule.inspect(content))
+        {
+            return Err(crate::client::StreamRuleInterrupt.into());
+        }
+        self.session.agent_state.emit_with_annotations(
             self.id,
             EventMsg::AgentMessageDelta {
                 delta: content.to_owned(),
+            },
+            LiveEventAnnotations {
+                stream_rule_draft: self.rule.is_some(),
+                ..Default::default()
             },
         );
         Ok(())
@@ -2799,6 +2931,14 @@ impl LlmStreamHandler for &mut EventEmitter<'_> {
         action: Option<&serde_json::Value>,
     ) -> Result<(), anyhow::Error> {
         self.web_search = true;
+        if let Some(rule) = &mut self.rule {
+            rule.observe_action();
+            // Corrections have no hosted search capability. A provider's
+            // forbidden item is evidence to stop, not a reportable tool result.
+            if rule.is_text_only() {
+                return Ok(());
+            }
+        }
         if self.summary {
             return Ok(());
         }
@@ -2814,6 +2954,9 @@ impl LlmStreamHandler for &mut EventEmitter<'_> {
         Ok(())
     }
     fn on_retry(&mut self, err: &LlmError, retry_delay: Duration, max_attempts: Option<usize>) {
+        if let Some(rule) = &mut self.rule {
+            rule.reset_transport();
+        }
         self.session.live_progress.lock().unwrap().retry();
         self.retry_count += 1;
 
@@ -6419,6 +6562,7 @@ mod tests {
             recover_limits: true,
             output_limit: false,
             web_search: false,
+            rule: None,
         };
         let response = serde_json::json!({"incomplete_details":{"reason":"max_output_tokens"},
             "usage":{"input_tokens":100,"output_tokens":20}});

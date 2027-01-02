@@ -210,9 +210,21 @@ pub(super) struct Accumulator<H> {
     usage: Value,
     thinking: bool,
     portable_schema: bool,
+    guarded_projection: bool,
+    guarded_text_only: bool,
     finish_reason: Option<String>,
     active: bool,
     done: bool,
+}
+
+fn verified_public_chat_delta(delta: &Value) -> bool {
+    delta.is_object()
+        && (delta["role"].is_null() || delta["role"] == "assistant")
+        && (delta["content"].is_null() || delta["content"].is_string())
+        && delta["function_call"].is_null() && delta["tool_call_id"].is_null()
+        && (delta["tool_calls"].is_null() || delta["tool_calls"].as_array().is_some_and(Vec::is_empty))
+        // This adapter does not project a separate refusal/content-parts field.
+        && (delta["refusal"].is_null() || delta["refusal"].as_str() == Some(""))
 }
 
 impl<H: LlmStreamHandler> Accumulator<H> {
@@ -221,7 +233,11 @@ impl<H: LlmStreamHandler> Accumulator<H> {
         Self::with_mode(handler, Dialect::Glm)
     }
     pub(super) fn with_mode(handler: H, dialect: Dialect) -> Self {
+        let guarded_projection = handler.guards_response_projection();
+        let guarded_text_only = handler.guarded_text_only_correction();
         Self {
+            guarded_projection,
+            guarded_text_only,
             handler,
             dialect,
             calls: BTreeMap::new(),
@@ -305,6 +321,19 @@ impl<H: LlmStreamHandler> Accumulator<H> {
             self.active = true;
         }
         let delta = &choice["delta"];
+        if self.guarded_text_only && !verified_public_chat_delta(delta) {
+            // Do not normalize a foreign role or discarded legacy tool call
+            // into Message::assistant. Notify the host before any text delta.
+            self.handler.on_response_output_kind(None);
+            return Err(invalid("expected a text-only assistant delta"));
+        }
+        if self.guarded_projection && !delta["role"].is_null() && delta["role"] != "assistant" {
+            // A foreign role cannot initiate a style correction or become
+            // model-facing assistant text, even on the initial tool-capable step.
+            return Err(LlmError::Other(
+                "Stream rules: stopped; expected an assistant role in the chat stream. No local tool was run for this response.".into(),
+            ));
+        }
         if let Some(text) = delta["reasoning_content"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -493,6 +522,26 @@ mod tests {
             "data: {}",
             json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]})
         )
+    }
+
+    #[test]
+    fn text_only_gate_checks_nonnormalized_chat_role_and_action_fields() {
+        use serde_json::json;
+        assert!(verified_public_chat_delta(
+            &json!({"role":"assistant","content":"text"})
+        ));
+        assert!(verified_public_chat_delta(
+            &json!({"content":"text", "function_call":null})
+        ));
+        for extra in [
+            json!({"role":"tool","content":"text"}),
+            json!({"role":"developer","content":"text"}),
+            json!({"function_call":{"name":"read_file","arguments":"{}"},"content":"text"}),
+            json!({"tool_calls":[{}],"content":"text"}),
+            json!({"content":[{"type":"text","text":"text"}]}),
+        ] {
+            assert!(!verified_public_chat_delta(&extra));
+        }
     }
 
     #[test]

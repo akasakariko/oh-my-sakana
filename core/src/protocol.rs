@@ -433,6 +433,8 @@ pub enum EventMsg {
         error_code: String,
         params: serde_json::Value,
     },
+    /// Historical host-issued instruction, never a submitted user message.
+    StreamRuleNotice { text: String },
 }
 
 impl EventMsg {
