@@ -86,7 +86,12 @@ fn native_x86_64_only(native: BpfProgram) -> Result<BpfProgram> {
     Ok(program)
 }
 
-#[cfg(all(test, target_arch = "x86_64", target_pointer_width = "64"))]
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 mod tests {
     use super::*;
 
@@ -123,6 +128,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn actual_filter_accepts_only_the_native_x86_64_syscall_abi() {
         const NATIVE: u32 = 0xc000_003e;
@@ -149,6 +155,31 @@ mod tests {
         }
         for arch in [0, 0x4000_0003, 0xc000_00b7] {
             for nr in [0, 39, 512, 548, 0x4000_0000] {
+                assert_eq!(decision(&program, arch, nr), kill);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn actual_filter_accepts_only_the_native_aarch64_syscall_abi() {
+        // Independent Linux UAPI pins: asm-generic/unistd.h and linux/audit.h.
+        const NATIVE: u32 = 0xc000_00b7;
+        let program = filter().unwrap();
+        let denied = [
+            40, 97, 117, 198, 199, 217, 218, 219, 268, 280, 425, 426, 427,
+        ];
+        for nr in 0..512 {
+            let expected = if denied.contains(&nr) {
+                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32
+            } else {
+                libc::SECCOMP_RET_ALLOW
+            };
+            assert_eq!(decision(&program, NATIVE, nr), expected, "native {nr}");
+        }
+        let kill = libc::SECCOMP_RET_KILL_PROCESS;
+        for arch in [0, 0x4000_0028, 0xc000_003e] {
+            for nr in [0, 40, 63, 198, 425, 511] {
                 assert_eq!(decision(&program, arch, nr), kill);
             }
         }
