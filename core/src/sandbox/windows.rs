@@ -1012,10 +1012,9 @@ mod tests {
                 assert!(path.canonicalize().is_ok_and(|actual| actual == path));
                 assert!(path.is_file());
             } else {
-                assert!(
-                    path.symlink_metadata()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                );
+                assert!(path
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
             }
             let path = native(&path);
             let mut command = std::process::Command::new(exe);
@@ -1057,12 +1056,18 @@ mod tests {
             diagnostic_evidence(label, status.code(), &stdout, &stderr, &path);
             if present {
                 assert_eq!(status.code(), Some(0), "host fixture must match first");
-                assert!(diagnostic_exact_marker(&stdout), "host fixture output mismatch");
+                assert!(
+                    diagnostic_exact_marker(&stdout),
+                    "host fixture output mismatch"
+                );
                 assert!(stderr.is_empty(), "host fixture emitted unexpected stderr");
             } else {
                 assert_eq!(status.code(), Some(1), "host missing-file exit mismatch");
                 assert!(stdout.is_empty());
-                assert!(diagnostic_open_error(&path, &stderr), "host open-error mismatch");
+                assert!(
+                    diagnostic_open_error(&path, &stderr),
+                    "host open-error mismatch"
+                );
             }
         }
     }
@@ -1208,7 +1213,10 @@ mod tests {
         let target = native(&approved.canonicalize().unwrap());
         diagnostic_evidence("MXC positive", Some(status), &stdout, &stderr, &target);
         assert_eq!(status, 0);
-        assert!(diagnostic_exact_marker(&stdout), "MXC fixture output mismatch");
+        assert!(
+            diagnostic_exact_marker(&stdout),
+            "MXC fixture output mismatch"
+        );
         assert!(stderr.is_empty(), "MXC fixture emitted unexpected stderr");
         for (label, grant, path) in [
             ("MXC without grant", None, &approved),
@@ -1224,7 +1232,10 @@ mod tests {
             // the calibrated open-error status, no stdout and exact target.
             assert_eq!(status, 1, "expected findstr file-open error");
             assert!(stdout.is_empty());
-            assert!(diagnostic_open_error(&target, &stderr), "MXC open-error mismatch");
+            assert!(
+                diagnostic_open_error(&target, &stderr),
+                "MXC open-error mismatch"
+            );
         }
     }
 
